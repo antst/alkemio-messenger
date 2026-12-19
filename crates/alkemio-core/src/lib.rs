@@ -5757,46 +5757,17 @@ impl MessengerEngine {
             if existing.is_archived {
                 self.unarchive_direct_room_best_effort(&rt, existing.id)
                     .await;
-                self.ensure_same_runtime(&rt).await?;
-                if rt.store.get_room(existing.id)?.is_none() {
-                    return Err(DomainError::Unavailable(
-                        "conversation is no longer available".into(),
-                    ));
-                }
             }
             return Ok(existing.id);
         }
 
-        let departure_seq_before = rt.store.current_room_departure_seq()?;
         match rt.matrix.create_direct(peer).await {
-            Ok(room_id) => {
-                if let Some((membership_gen, needs_profile)) = self
-                    .seed_direct_room_cache(&rt, room_id, peer, Some(departure_seq_before))
-                    .await?
-                    && needs_profile
-                {
-                    self.enrich_direct_room_profile(&rt, room_id, peer, membership_gen)
-                        .await;
-                }
-                self.ensure_same_runtime(&rt).await?;
-                if rt.store.get_room(room_id)?.is_none() {
-                    return Err(DomainError::Unavailable(
-                        "conversation is no longer available".into(),
-                    ));
-                }
-                Ok(room_id)
-            }
+            Ok(room_id) => Ok(room_id),
             Err(DomainError::Forbidden(msg)) if is_duplicate_direct_room_error(&msg) => {
                 if let Some(existing) = rt.store.find_direct_room_by_peer(peer)? {
                     if existing.is_archived {
                         self.unarchive_direct_room_best_effort(&rt, existing.id)
                             .await;
-                        self.ensure_same_runtime(&rt).await?;
-                        if rt.store.get_room(existing.id)?.is_none() {
-                            return Err(DomainError::Unavailable(
-                                "conversation is no longer available".into(),
-                            ));
-                        }
                     }
                     return Ok(existing.id);
                 }
@@ -5807,7 +5778,6 @@ impl MessengerEngine {
                     && !candidates.is_empty()
                 {
                     let mut chosen: Option<(RoomId, bool)> = None;
-                    let mut first_non_departed: Option<RoomId> = None;
                     for &rid in candidates {
                         if let Some(cached) = rt.store.get_room(rid)? {
                             if !cached.is_archived {
@@ -5817,41 +5787,13 @@ impl MessengerEngine {
                             if chosen.is_none() {
                                 chosen = Some((rid, true));
                             }
-                        } else if first_non_departed.is_none() && !rt.store.is_room_departed(rid)? {
-                            first_non_departed = Some(rid);
                         }
                     }
-                    let Some((room_id, needs_unarchive, was_uncached)) = (match chosen {
-                        Some((rid, is_archived)) => Some((rid, is_archived, false)),
-                        // An uncached candidate on a fresh client may be archived on the server;
-                        // `DELETE .../tags/m.lowpriority` is idempotent, so unarchive it cleanly.
-                        // Departed candidates are skipped so stale `m.direct` never resurrects them.
-                        None => first_non_departed.map(|rid| (rid, true, true)),
-                    }) else {
-                        return Err(DomainError::Unavailable(
-                            "conversation is no longer available".into(),
-                        ));
-                    };
-                    let seeded = if was_uncached {
-                        self.seed_direct_room_cache(&rt, room_id, peer, None)
-                            .await?
-                    } else {
-                        None
-                    };
+                    // An uncached candidate may be archived on the server; `DELETE .../tags/m.lowpriority`
+                    // is idempotent, so unarchive it best-effort and let Sliding Sync own `rooms`.
+                    let (room_id, needs_unarchive) = chosen.unwrap_or((candidates[0], true));
                     if needs_unarchive {
                         self.unarchive_direct_room_best_effort(&rt, room_id).await;
-                    }
-                    if let Some((membership_gen, needs_profile)) = seeded
-                        && needs_profile
-                    {
-                        self.enrich_direct_room_profile(&rt, room_id, peer, membership_gen)
-                            .await;
-                    }
-                    self.ensure_same_runtime(&rt).await?;
-                    if rt.store.get_room(room_id)?.is_none() {
-                        return Err(DomainError::Unavailable(
-                            "conversation is no longer available".into(),
-                        ));
                     }
                     return Ok(room_id);
                 }
@@ -5861,139 +5803,6 @@ impl MessengerEngine {
                 ))
             }
             Err(err) => Err(err),
-        }
-    }
-
-    /// Synchronously seeds a minimal local placeholder `RoomSummary` (`is_placeholder: true`,
-    /// `last_message_ts_ms: None`) when `room_id` is absent from SQLite and not blocked by
-    /// `room_departures`. Propagates runtime/storage errors and rejects departed rooms so
-    /// callers never report success without a valid cached room.
-    async fn seed_direct_room_cache(
-        &self,
-        rt: &Arc<ActiveRuntime>,
-        room_id: RoomId,
-        peer: ActorId,
-        reject_departed_after_seq: Option<i64>,
-    ) -> DomainResult<Option<(i64, bool)>> {
-        self.ensure_same_runtime(rt).await?;
-        if rt.store.is_retired() {
-            return Err(DomainError::Unauthenticated(
-                "session retired while opening direct chat".into(),
-            ));
-        }
-        if rt.store.get_room(room_id)?.is_some() {
-            return Ok(None);
-        }
-        let cached_profile = rt.store.get_actor_profiles(&[peer])?.remove(&peer);
-        let (display_name, avatar_mxc, needs_profile) = match cached_profile {
-            Some(profile) if profile.display_name.is_some() || profile.avatar_mxc.is_some() => {
-                (profile.display_name, profile.avatar_mxc, false)
-            }
-            _ => (None, None, true),
-        };
-        let title = display_name
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or("Chat")
-            .to_string();
-        let peer_id_str = peer.0.to_string();
-        let summary = RoomSummary {
-            id: room_id,
-            matrix_room_id: rt.matrix.codec().format_room(room_id),
-            kind: RoomKind::Direct,
-            title: title.clone(),
-            topic: None,
-            avatar_mxc,
-            avatar_monogram: alkemio_domain::compute_avatar_monogram(&title),
-            avatar_color_index: alkemio_domain::compute_avatar_color_index(&peer_id_str),
-            unread_count: 0,
-            highlight_count: 0,
-            last_message_id: None,
-            last_message_preview: None,
-            last_message_ts_ms: None,
-            typing_actors: vec![],
-            is_pinned: false,
-            is_muted: false,
-            is_archived: false,
-            is_marked_unread: false,
-            draft_text: None,
-            peer_presence: None,
-            fully_read_event_id: None,
-            fully_read_up_to_ts_ms: None,
-            peer_read_event_id: None,
-            peer_read_up_to_ts_ms: None,
-            direct_peer_id: Some(peer),
-            is_virtual_contributor: false,
-            active_call_id: None,
-            active_call_participants: vec![],
-            active_call_memberships: vec![],
-            is_placeholder: true,
-            context: None,
-            capabilities: alkemio_domain::RoomCapabilities::default(),
-        };
-        let membership_gen = match rt
-            .store
-            .insert_room_if_absent(&summary, reject_departed_after_seq)?
-        {
-            alkemio_store::InsertPlaceholderOutcome::Inserted(mgen) => mgen,
-            alkemio_store::InsertPlaceholderOutcome::AlreadyCached => return Ok(None),
-            alkemio_store::InsertPlaceholderOutcome::RejectedDeparted => {
-                return Err(DomainError::Unavailable(
-                    "conversation is no longer available".into(),
-                ));
-            }
-        };
-        if let Ok((reset_epoch, all)) = rt.store.list_conversations_fenced(&ChatFilter::All, false)
-        {
-            let _ = self
-                .events
-                .send_rooms_snapshot(rt.session_epoch, &rt.store, reset_epoch, all);
-        }
-        Ok(Some((membership_gen, needs_profile)))
-    }
-
-    /// Best-effort profile enrichment for a locally seeded direct room placeholder.
-    /// Updates the row ONLY if it still exists at `expected_membership_gen`, so a concurrent
-    /// room departure (`leave_room` or sync removal) can never be resurrected.
-    async fn enrich_direct_room_profile(
-        &self,
-        rt: &Arc<ActiveRuntime>,
-        room_id: RoomId,
-        peer: ActorId,
-        expected_membership_gen: i64,
-    ) {
-        let Ok((display_name, avatar_mxc)) = rt.matrix.get_profile(peer).await else {
-            return;
-        };
-        if display_name.is_none() && avatar_mxc.is_none() {
-            return;
-        }
-        if self.ensure_same_runtime(rt).await.is_err() || rt.store.is_retired() {
-            return;
-        }
-        let _ = rt
-            .store
-            .upsert_actor_profiles(&[alkemio_domain::ObservedActorProfile {
-                actor_id: peer,
-                display_name: display_name.clone(),
-                avatar_mxc: avatar_mxc.clone(),
-            }]);
-        if rt
-            .store
-            .update_placeholder_room_profile(
-                room_id,
-                expected_membership_gen,
-                display_name.as_deref(),
-                avatar_mxc.as_deref(),
-            )
-            .unwrap_or(false)
-            && let Ok((reset_epoch, all)) =
-                rt.store.list_conversations_fenced(&ChatFilter::All, false)
-        {
-            let _ = self
-                .events
-                .send_rooms_snapshot(rt.session_epoch, &rt.store, reset_epoch, all);
         }
     }
 
@@ -10488,7 +10297,6 @@ mod tests {
                 active_call_id: None,
                 active_call_participants: vec![],
                 active_call_memberships: vec![],
-                is_placeholder: false,
                 context: None,
                 capabilities: alkemio_domain::RoomCapabilities::default(),
             })
@@ -10722,7 +10530,6 @@ mod tests {
             active_call_id: None,
             active_call_participants: vec![],
             active_call_memberships: vec![],
-            is_placeholder: false,
             context: None,
             capabilities: alkemio_domain::RoomCapabilities::default(),
         };
@@ -10816,7 +10623,6 @@ mod tests {
                     call_id: "call-1".into(),
                 },
             ],
-            is_placeholder: false,
             context: None,
             capabilities: alkemio_domain::RoomCapabilities::default(),
         };
@@ -11000,7 +10806,6 @@ mod tests {
                 active_call_id: None,
                 active_call_participants: vec![],
                 active_call_memberships: vec![],
-                is_placeholder: false,
                 context: None,
                 capabilities: alkemio_domain::RoomCapabilities::default(),
             })
@@ -11260,7 +11065,6 @@ mod tests {
             active_call_id: None,
             active_call_participants: vec![],
             active_call_memberships: vec![],
-            is_placeholder: false,
             context: None,
             capabilities: alkemio_domain::RoomCapabilities::default(),
         };
@@ -11585,7 +11389,6 @@ mod tests {
                 active_call_id: None,
                 active_call_participants: vec![],
                 active_call_memberships: vec![],
-                is_placeholder: false,
                 context: None,
                 capabilities: alkemio_domain::RoomCapabilities::default(),
             };
@@ -11964,7 +11767,6 @@ mod tests {
             active_call_id: None,
             active_call_participants: vec![],
             active_call_memberships: vec![],
-            is_placeholder: false,
             context: None,
             capabilities: alkemio_domain::RoomCapabilities::default(),
         };
@@ -12808,7 +12610,6 @@ mod tests {
             active_call_id: None,
             active_call_participants: vec![],
             active_call_memberships: vec![],
-            is_placeholder: false,
             context: None,
             capabilities: alkemio_domain::RoomCapabilities::default(),
         };
@@ -13126,7 +12927,6 @@ mod tests {
             active_call_id: None,
             active_call_participants: vec![],
             active_call_memberships: vec![],
-            is_placeholder: false,
             context: None,
             capabilities: alkemio_domain::RoomCapabilities::default(),
         };
@@ -13422,7 +13222,6 @@ mod tests {
                 active_call_id: None,
                 active_call_participants: vec![],
                 active_call_memberships: vec![],
-                is_placeholder: false,
                 context: None,
                 capabilities: alkemio_domain::RoomCapabilities::default(),
             })

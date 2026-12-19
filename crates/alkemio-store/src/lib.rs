@@ -39,13 +39,7 @@ CREATE TABLE IF NOT EXISTS rooms (
     reset_cutoff_ts_ms INTEGER,
     reset_cutoff_unverified INTEGER NOT NULL DEFAULT 0,
     pending_unverified_sync_json TEXT,
-    verified_rejected_sync_key TEXT,
-    is_placeholder INTEGER NOT NULL DEFAULT 0
-);
-
-CREATE TABLE IF NOT EXISTS room_departures (
-    room_id TEXT PRIMARY KEY,
-    departure_seq INTEGER NOT NULL
+    verified_rejected_sync_key TEXT
 );
 
 CREATE INDEX IF NOT EXISTS idx_rooms_sort
@@ -231,17 +225,6 @@ CREATE TABLE IF NOT EXISTS actor_profiles (
     updated_at_ms INTEGER NOT NULL
 );
 "#;
-
-/// Result of attempting to seed a locally created/discovered placeholder room in SQLite.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum InsertPlaceholderOutcome {
-    /// A new placeholder row (`is_placeholder = 1`) was inserted at the returned `membership_gen`.
-    Inserted(i64),
-    /// An existing room row was already cached locally (no-op).
-    AlreadyCached,
-    /// Blocked by an active `room_departures` tombstone so a departed room is never resurrected.
-    RejectedDeparted,
-}
 
 /// Atomic snapshot of a room's pending reconciliation state captured before HTTP requests
 /// so concurrent sync ticks bumping `dirty_rev`, leave/rejoin bumping `membership_gen`,
@@ -480,12 +463,6 @@ impl LocalStore {
             "rooms",
             "membership_gen",
             "INTEGER NOT NULL DEFAULT 1",
-        )?;
-        ensure_column(
-            &conn,
-            "rooms",
-            "is_placeholder",
-            "INTEGER NOT NULL DEFAULT 0",
         )?;
         ensure_column(
             &conn,
@@ -1108,14 +1085,6 @@ impl LocalStore {
                     params![id],
                 )
                 .map_err(sql_err)?;
-                let departure_seq = allocate_room_departure_seq(&tx)?;
-                tx.execute(
-                    "INSERT INTO room_departures (room_id, departure_seq)
-                     VALUES (?1, ?2)
-                     ON CONFLICT(room_id) DO UPDATE SET departure_seq = excluded.departure_seq",
-                    params![id, departure_seq],
-                )
-                .map_err(sql_err)?;
                 if let Ok(uuid) = Uuid::parse_str(id) {
                     departed_rooms.push(RoomId(uuid));
                 }
@@ -1332,12 +1301,6 @@ impl LocalStore {
                 merged.last_message_preview = None;
             }
             apply_direct_peer_kind_on(&tx, &mut merged)?;
-            merged.is_placeholder = false;
-            tx.execute(
-                "DELETE FROM room_departures WHERE room_id = ?1",
-                params![room_key],
-            )
-            .map_err(sql_err)?;
             let new_membership_gen = if existing.is_some() {
                 0
             } else {
@@ -1346,8 +1309,8 @@ impl LocalStore {
             let json = serde_json::to_string(&merged).map_err(ser_err)?;
             tx.execute(
                 r#"
-                INSERT INTO rooms (id, kind, is_pinned, is_muted, is_archived, is_marked_unread, unread_count, last_message_ts_ms, summary_json, updated_at_ms, membership_gen, is_placeholder)
-                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 0)
+                INSERT INTO rooms (id, kind, is_pinned, is_muted, is_archived, is_marked_unread, unread_count, last_message_ts_ms, summary_json, updated_at_ms, membership_gen)
+                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
                 ON CONFLICT(id) DO UPDATE SET
                     kind = excluded.kind,
                     is_pinned = excluded.is_pinned,
@@ -1357,8 +1320,7 @@ impl LocalStore {
                     unread_count = excluded.unread_count,
                     last_message_ts_ms = excluded.last_message_ts_ms,
                     summary_json = excluded.summary_json,
-                    updated_at_ms = excluded.updated_at_ms,
-                    is_placeholder = 0
+                    updated_at_ms = excluded.updated_at_ms
                 "#,
                 params![
                     room_key,
@@ -2937,12 +2899,6 @@ impl LocalStore {
             allocate_membership_gen(&tx)?
         };
         let mut sanitized = room.clone();
-        sanitized.is_placeholder = false;
-        tx.execute(
-            "DELETE FROM room_departures WHERE room_id = ?1",
-            params![room_key],
-        )
-        .map_err(sql_err)?;
         if let Some(last_id) = sanitized.last_message_id
             && is_event_redacted_on(&tx, &room_key, &last_id.0.to_string())?
         {
@@ -2951,8 +2907,8 @@ impl LocalStore {
         let json = serde_json::to_string(&sanitized).map_err(ser_err)?;
         tx.execute(
             r#"
-            INSERT INTO rooms (id, kind, is_pinned, is_muted, is_archived, is_marked_unread, unread_count, last_message_ts_ms, summary_json, updated_at_ms, membership_gen, is_placeholder)
-            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 0)
+            INSERT INTO rooms (id, kind, is_pinned, is_muted, is_archived, is_marked_unread, unread_count, last_message_ts_ms, summary_json, updated_at_ms, membership_gen)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
             ON CONFLICT(id) DO UPDATE SET
                 kind = excluded.kind,
                 is_pinned = excluded.is_pinned,
@@ -2962,8 +2918,7 @@ impl LocalStore {
                 unread_count = excluded.unread_count,
                 last_message_ts_ms = excluded.last_message_ts_ms,
                 summary_json = excluded.summary_json,
-                updated_at_ms = excluded.updated_at_ms,
-                is_placeholder = 0
+                updated_at_ms = excluded.updated_at_ms
             "#,
             params![
                 room_key,
@@ -3000,181 +2955,6 @@ impl LocalStore {
         let mut room: RoomSummary = serde_json::from_str(&s).map_err(ser_err)?;
         apply_direct_peer_kind_on(&conn, &mut room)?;
         Ok(Some(room))
-    }
-
-    /// Returns the store's current monotonic room-departure sequence number.
-    pub fn current_room_departure_seq(&self) -> DomainResult<i64> {
-        let conn = self.lock()?;
-        let seq: i64 = conn
-            .query_row(
-                "SELECT CAST(value AS INTEGER) FROM kv_meta WHERE key = 'room_departure_seq'",
-                [],
-                |r| r.get(0),
-            )
-            .optional()
-            .map_err(sql_err)?
-            .unwrap_or(0);
-        Ok(seq)
-    }
-
-    /// Returns `true` if `room_id` has an active departure tombstone (removed by `leave_room`
-    /// or Sliding Sync departure and not yet rejoined by a subsequent sync/create).
-    pub fn is_room_departed(&self, room_id: RoomId) -> DomainResult<bool> {
-        let conn = self.lock()?;
-        let exists: Option<i64> = conn
-            .query_row(
-                "SELECT 1 FROM room_departures WHERE room_id = ?1",
-                params![room_id.0.to_string()],
-                |r| r.get(0),
-            )
-            .optional()
-            .map_err(sql_err)?;
-        Ok(exists.is_some())
-    }
-
-    /// Inserts a placeholder `room` (`is_placeholder = 1`) into the local room cache ONLY when
-    /// no row for `room.id` exists yet and no conflicting departure tombstone blocks it:
-    /// - `reject_departed_after_seq == None` (unverified `m.direct` fallback): rejects ANY
-    ///   recorded departure tombstone for `room.id`.
-    /// - `reject_departed_after_seq == Some(seq_before)` (authoritative `POST /createRoom`):
-    ///   rejects only departures recorded strictly after `seq_before`, clearing any older
-    ///   pre-create tombstone.
-    pub fn insert_room_if_absent(
-        &self,
-        room: &RoomSummary,
-        reject_departed_after_seq: Option<i64>,
-    ) -> DomainResult<InsertPlaceholderOutcome> {
-        let mut conn = self.lock()?;
-        let tx = conn.transaction().map_err(sql_err)?;
-        let room_key = room.id.0.to_string();
-        let existing: Option<i64> = tx
-            .query_row(
-                "SELECT 1 FROM rooms WHERE id = ?1",
-                params![room_key],
-                |r| r.get(0),
-            )
-            .optional()
-            .map_err(sql_err)?;
-        if existing.is_some() {
-            return Ok(InsertPlaceholderOutcome::AlreadyCached);
-        }
-        let departed_seq: Option<i64> = tx
-            .query_row(
-                "SELECT departure_seq FROM room_departures WHERE room_id = ?1",
-                params![room_key],
-                |r| r.get(0),
-            )
-            .optional()
-            .map_err(sql_err)?;
-        if let Some(dep_seq) = departed_seq {
-            match reject_departed_after_seq {
-                None => return Ok(InsertPlaceholderOutcome::RejectedDeparted),
-                Some(seq_before) if dep_seq > seq_before => {
-                    return Ok(InsertPlaceholderOutcome::RejectedDeparted);
-                }
-                Some(_) => {
-                    tx.execute(
-                        "DELETE FROM room_departures WHERE room_id = ?1",
-                        params![room_key],
-                    )
-                    .map_err(sql_err)?;
-                }
-            }
-        }
-        let membership_gen = allocate_membership_gen(&tx)?;
-        let mut placeholder = room.clone();
-        placeholder.is_placeholder = true;
-        let json = serde_json::to_string(&placeholder).map_err(ser_err)?;
-        let inserted = tx
-            .execute(
-                r#"
-                INSERT OR IGNORE INTO rooms (id, kind, is_pinned, is_muted, is_archived, is_marked_unread, unread_count, last_message_ts_ms, summary_json, updated_at_ms, membership_gen, is_placeholder)
-                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 1)
-                "#,
-                params![
-                    room_key,
-                    room_kind_key(placeholder.kind),
-                    i64::from(placeholder.is_pinned),
-                    i64::from(placeholder.is_muted),
-                    i64::from(placeholder.is_archived),
-                    i64::from(placeholder.is_marked_unread),
-                    i64::from(placeholder.unread_count),
-                    placeholder.last_message_ts_ms,
-                    json,
-                    now_ms(),
-                    membership_gen,
-                ],
-            )
-            .map_err(sql_err)?;
-        tx.commit().map_err(sql_err)?;
-        if inserted > 0 {
-            Ok(InsertPlaceholderOutcome::Inserted(membership_gen))
-        } else {
-            Ok(InsertPlaceholderOutcome::AlreadyCached)
-        }
-    }
-
-    /// Updates a locally seeded placeholder room's title/avatar ONLY when the row still exists
-    /// at `expected_membership_gen` AND `is_placeholder = 1` (never reinserting a departed room
-    /// or overwriting an authoritative synced room, even if the synced room is titled `"Chat"` or
-    /// has a cleared avatar). Returns `true` if the row was modified.
-    pub fn update_placeholder_room_profile(
-        &self,
-        room_id: RoomId,
-        expected_membership_gen: i64,
-        display_name: Option<&str>,
-        avatar_mxc: Option<&str>,
-    ) -> DomainResult<bool> {
-        let trimmed_name = display_name.map(str::trim).filter(|s| !s.is_empty());
-        let trimmed_avatar = avatar_mxc.map(str::trim).filter(|s| !s.is_empty());
-        if trimmed_name.is_none() && trimmed_avatar.is_none() {
-            return Ok(false);
-        }
-        let mut conn = self.lock()?;
-        let tx = conn.transaction().map_err(sql_err)?;
-        let room_key = room_id.0.to_string();
-        let existing: Option<(i64, i64, String)> = tx
-            .query_row(
-                "SELECT membership_gen, is_placeholder, summary_json FROM rooms WHERE id = ?1",
-                params![room_key],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-            )
-            .optional()
-            .map_err(sql_err)?;
-        let Some((current_gen, is_placeholder, raw_summary)) = existing else {
-            return Ok(false);
-        };
-        if current_gen != expected_membership_gen || is_placeholder == 0 {
-            return Ok(false);
-        }
-        let mut summary: RoomSummary = serde_json::from_str(&raw_summary).map_err(ser_err)?;
-        let mut changed = false;
-        if let Some(name) = trimmed_name
-            && summary.title != name
-        {
-            summary.title = name.to_string();
-            summary.avatar_monogram = alkemio_domain::compute_avatar_monogram(name);
-            changed = true;
-        }
-        if let Some(mxc) = trimmed_avatar
-            && summary.avatar_mxc.as_deref() != Some(mxc)
-        {
-            summary.avatar_mxc = Some(mxc.to_string());
-            changed = true;
-        }
-        if !changed {
-            return Ok(false);
-        }
-        summary.is_placeholder = true;
-        let updated_json = serde_json::to_string(&summary).map_err(ser_err)?;
-        let updated = tx
-            .execute(
-                "UPDATE rooms SET summary_json = ?1, updated_at_ms = ?2 WHERE id = ?3 AND membership_gen = ?4 AND is_placeholder = 1",
-                params![updated_json, now_ms(), room_key, expected_membership_gen],
-            )
-            .map_err(sql_err)?;
-        tx.commit().map_err(sql_err)?;
-        Ok(updated > 0)
     }
 
     /// Finds an existing 1-on-1 direct chat with `peer_actor_id` (including archived chats,
@@ -3305,14 +3085,6 @@ impl LocalStore {
         tx.execute(
             "DELETE FROM room_rechecked_markers WHERE room_id = ?1",
             params![room_key],
-        )
-        .map_err(sql_err)?;
-        let departure_seq = allocate_room_departure_seq(&tx)?;
-        tx.execute(
-            "INSERT INTO room_departures (room_id, departure_seq)
-             VALUES (?1, ?2)
-             ON CONFLICT(room_id) DO UPDATE SET departure_seq = excluded.departure_seq",
-            params![room_key, departure_seq],
         )
         .map_err(sql_err)?;
         tx.commit().map_err(sql_err)?;
@@ -7546,28 +7318,6 @@ fn allocate_membership_gen(tx: &rusqlite::Transaction<'_>) -> DomainResult<i64> 
     Ok(next)
 }
 
-fn allocate_room_departure_seq(tx: &rusqlite::Transaction<'_>) -> DomainResult<i64> {
-    let current: i64 = tx
-        .query_row(
-            "SELECT CAST(value AS INTEGER) FROM kv_meta WHERE key = 'room_departure_seq'",
-            [],
-            |r| r.get(0),
-        )
-        .optional()
-        .map_err(sql_err)?
-        .unwrap_or(0);
-    let next = current + 1;
-    tx.execute(
-        r#"
-        INSERT INTO kv_meta (key, value) VALUES ('room_departure_seq', ?1)
-        ON CONFLICT(key) DO UPDATE SET value = excluded.value
-        "#,
-        params![next.to_string()],
-    )
-    .map_err(sql_err)?;
-    Ok(next)
-}
-
 fn delete_room_sync_state_on(tx: &rusqlite::Transaction<'_>, room_key: &str) -> DomainResult<()> {
     tx.execute(
         "DELETE FROM room_sync_state WHERE room_id = ?1",
@@ -8816,7 +8566,6 @@ mod tests {
             active_call_id: None,
             active_call_participants: vec![],
             active_call_memberships: vec![],
-            is_placeholder: false,
             context: None,
             capabilities: RoomCapabilities::default(),
         }
@@ -9282,7 +9031,6 @@ mod tests {
                 active_call_id: None,
                 active_call_participants: vec![],
                 active_call_memberships: vec![],
-                is_placeholder: false,
                 context: None,
                 capabilities: alkemio_domain::RoomCapabilities::default(),
             })
@@ -14134,158 +13882,5 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
-    }
-
-    #[test]
-    fn placeholder_direct_room_preserves_older_sync_preview_and_never_resurrects_departed_room() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = LocalStore::open(dir.path(), 1024 * 1024).unwrap();
-        let room_id = RoomId(Uuid::new_v4());
-        let peer_id = ActorId(Uuid::new_v4());
-
-        // Seed placeholder with `last_message_ts_ms: None` (Finding #3).
-        let mut placeholder = sample_room(room_id.0, RoomKind::Direct, false, 0, 0);
-        placeholder.title = "Chat".into();
-        placeholder.last_message_ts_ms = None;
-        placeholder.last_message_id = None;
-        placeholder.last_message_preview = None;
-        placeholder.direct_peer_id = Some(peer_id);
-
-        let gen1 = match store.insert_room_if_absent(&placeholder, None).unwrap() {
-            InsertPlaceholderOutcome::Inserted(mgen) => mgen,
-            other => panic!("placeholder must insert, got {other:?}"),
-        };
-        assert!(store.get_room(room_id).unwrap().unwrap().is_placeholder);
-        assert_eq!(
-            store.insert_room_if_absent(&placeholder, None).unwrap(),
-            InsertPlaceholderOutcome::AlreadyCached,
-            "second insert_room_if_absent must be a no-op"
-        );
-
-        // Subsequent Sliding Sync with an older real timestamp MUST populate preview & timestamp,
-        // and flip `is_placeholder` to false even if the synced room is literally titled "Chat"
-        // with no avatar (Finding #3 + Finding #4).
-        let mut synced = placeholder.clone();
-        synced.title = "Chat".into();
-        synced.avatar_mxc = None;
-        synced.last_message_id = Some(MessageId(Uuid::new_v4()));
-        synced.last_message_preview = Some("Hello from last week".into());
-        synced.last_message_ts_ms = Some(1_700_000_000_000);
-        synced.unread_count = 3;
-        store.sync_rooms(&[synced]).unwrap();
-
-        let after_sync = store.get_room(room_id).unwrap().unwrap();
-        assert!(!after_sync.is_placeholder);
-        assert_eq!(after_sync.title, "Chat");
-        assert_eq!(after_sync.avatar_mxc, None);
-        assert_eq!(after_sync.unread_count, 3);
-        assert_eq!(
-            after_sync.last_message_preview.as_deref(),
-            Some("Hello from last week")
-        );
-        assert_eq!(after_sync.last_message_ts_ms, Some(1_700_000_000_000));
-
-        // Delayed placeholder profile enrichment must NOT overwrite a synced room titled "Chat"
-        // or put back a cleared avatar once `is_placeholder = 0` (Finding #4).
-        assert!(
-            !store
-                .update_placeholder_room_profile(
-                    room_id,
-                    gen1,
-                    Some("Stale Name"),
-                    Some("mxc://alkem.io/stale")
-                )
-                .unwrap()
-        );
-        let unchanged = store.get_room(room_id).unwrap().unwrap();
-        assert_eq!(unchanged.title, "Chat");
-        assert_eq!(unchanged.avatar_mxc, None);
-
-        // Departure during delayed profile fetch must NEVER resurrect the room (Finding #4)
-        // AND unverified `m.direct` insert (`reject_departed_after_seq = None`) must be rejected
-        // by the departure tombstone (Finding #3).
-        let room_departed = RoomId(Uuid::new_v4());
-        let mut departed_placeholder = sample_room(room_departed.0, RoomKind::Direct, false, 0, 0);
-        departed_placeholder.title = "Chat".into();
-        departed_placeholder.last_message_ts_ms = None;
-        let seq_before_dep = store.current_room_departure_seq().unwrap();
-        let dep_gen = match store
-            .insert_room_if_absent(&departed_placeholder, Some(seq_before_dep))
-            .unwrap()
-        {
-            InsertPlaceholderOutcome::Inserted(mgen) => mgen,
-            other => panic!("departed placeholder inserts, got {other:?}"),
-        };
-        store.remove_room_locally(room_departed).unwrap();
-        assert!(store.get_room(room_departed).unwrap().is_none());
-        assert!(store.is_room_departed(room_departed).unwrap());
-        assert!(
-            !store
-                .update_placeholder_room_profile(
-                    room_departed,
-                    dep_gen,
-                    Some("Ghost Peer"),
-                    Some("mxc://alkem.io/ghost")
-                )
-                .unwrap()
-        );
-        assert_eq!(
-            store
-                .insert_room_if_absent(&departed_placeholder, None)
-                .unwrap(),
-            InsertPlaceholderOutcome::RejectedDeparted,
-            "stale m.direct must never resurrect a departed room"
-        );
-        assert_eq!(
-            store
-                .insert_room_if_absent(&departed_placeholder, Some(seq_before_dep))
-                .unwrap(),
-            InsertPlaceholderOutcome::RejectedDeparted,
-            "create_direct racing a concurrent departure must never resurrect the departed room"
-        );
-        assert!(
-            store.get_room(room_departed).unwrap().is_none(),
-            "delayed profile enrichment and stale inserts must never reinsert a departed room"
-        );
-
-        // Authoritative fresh creation AFTER the departure clears the older tombstone and
-        // allocates a fresh membership_gen; stale pre-leave gen must NOT mutate the new room.
-        let seq_after_dep = store.current_room_departure_seq().unwrap();
-        let rejoin_gen = match store
-            .insert_room_if_absent(&departed_placeholder, Some(seq_after_dep))
-            .unwrap()
-        {
-            InsertPlaceholderOutcome::Inserted(mgen) => mgen,
-            other => panic!("fresh creation after departure inserts, got {other:?}"),
-        };
-        assert_ne!(rejoin_gen, dep_gen);
-        assert!(
-            !store
-                .update_placeholder_room_profile(
-                    room_departed,
-                    dep_gen,
-                    Some("Stale Pre-Leave Name"),
-                    None
-                )
-                .unwrap()
-        );
-        assert_eq!(
-            store.get_room(room_departed).unwrap().unwrap().title,
-            "Chat"
-        );
-        assert!(
-            store
-                .update_placeholder_room_profile(
-                    room_departed,
-                    rejoin_gen,
-                    Some("Fresh Peer"),
-                    Some("mxc://alkem.io/fresh")
-                )
-                .unwrap()
-        );
-        let updated = store.get_room(room_departed).unwrap().unwrap();
-        assert!(updated.is_placeholder);
-        assert_eq!(updated.title, "Fresh Peer");
-        assert_eq!(updated.avatar_mxc.as_deref(), Some("mxc://alkem.io/fresh"));
     }
 }

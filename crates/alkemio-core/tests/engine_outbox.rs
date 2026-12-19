@@ -282,7 +282,6 @@ async fn outbox_failure_marks_echo_failed_and_media_retry_reuses_uploaded_mxc() 
                 active_call_id: None,
                 active_call_participants: vec![],
                 active_call_memberships: vec![],
-                is_placeholder: false,
                 context: None,
                 capabilities: alkemio_domain::RoomCapabilities::default(),
             })
@@ -673,7 +672,6 @@ async fn room_reconcile_backfills_across_multiple_pages_and_retries_after_failur
             active_call_id: None,
             active_call_participants: vec![],
             active_call_memberships: vec![],
-            is_placeholder: false,
             context: None,
             capabilities: alkemio_domain::RoomCapabilities::default(),
         })
@@ -1303,7 +1301,6 @@ async fn reconcile_tracks_backfill_mutations_cascades_redacted_reactions_and_his
             active_call_id: None,
             active_call_participants: vec![],
             active_call_memberships: vec![],
-            is_placeholder: false,
             context: None,
             capabilities: alkemio_domain::RoomCapabilities::default(),
         })
@@ -8909,7 +8906,6 @@ async fn reconcile_preserves_concurrent_dirty_room_and_target_revisions() {
             active_call_id: None,
             active_call_participants: vec![],
             active_call_memberships: vec![],
-            is_placeholder: false,
             context: None,
             capabilities: alkemio_domain::RoomCapabilities::default(),
         })
@@ -9540,7 +9536,6 @@ async fn stale_reconcile_cannot_clear_or_overwrite_rejoined_room_membership_gene
         active_call_id: None,
         active_call_participants: vec![],
         active_call_memberships: vec![],
-        is_placeholder: false,
         context: None,
         capabilities: alkemio_domain::RoomCapabilities::default(),
     };
@@ -9763,7 +9758,6 @@ async fn overlapping_reconcile_pending_rooms_passes_are_serialized() {
             active_call_id: None,
             active_call_participants: vec![],
             active_call_memberships: vec![],
-            is_placeholder: false,
             context: None,
             capabilities: alkemio_domain::RoomCapabilities::default(),
         })
@@ -10083,7 +10077,6 @@ async fn pre_redaction_messages_response_cannot_restore_redacted_preview_or_body
             active_call_id: None,
             active_call_participants: vec![],
             active_call_memberships: vec![],
-            is_placeholder: false,
             context: None,
             capabilities: alkemio_domain::RoomCapabilities::default(),
         })
@@ -10228,7 +10221,6 @@ async fn late_forbidden_cannot_erase_newer_dirty_target_in_same_membership_gener
             active_call_id: None,
             active_call_participants: vec![],
             active_call_memberships: vec![],
-            is_placeholder: false,
             context: None,
             capabilities: alkemio_domain::RoomCapabilities::default(),
         })
@@ -10403,7 +10395,6 @@ async fn manual_reconcile_cancels_on_same_actor_relogin_and_cannot_commit_stale_
             active_call_id: None,
             active_call_participants: vec![],
             active_call_memberships: vec![],
-            is_placeholder: false,
             context: None,
             capabilities: alkemio_domain::RoomCapabilities::default(),
         })
@@ -10862,7 +10853,6 @@ async fn history_first_redaction_clears_preview_and_preserves_thread_root() {
             active_call_id: None,
             active_call_participants: vec![],
             active_call_memberships: vec![],
-            is_placeholder: false,
             context: None,
             capabilities: alkemio_domain::RoomCapabilities::default(),
         })
@@ -11560,7 +11550,6 @@ async fn catchup_messages_redacted_reaction_clears_my_reaction_ownership_when_ot
             active_call_id: None,
             active_call_participants: vec![],
             active_call_memberships: vec![],
-            is_placeholder: false,
             context: None,
             capabilities: alkemio_domain::RoomCapabilities::default(),
         })
@@ -12050,7 +12039,6 @@ async fn stale_background_reconcile_does_not_overwrite_newer_reaction_toggle_agg
             active_call_id: None,
             active_call_participants: vec![],
             active_call_memberships: vec![],
-            is_placeholder: false,
             context: None,
             capabilities: alkemio_domain::RoomCapabilities::default(),
         })
@@ -12291,7 +12279,6 @@ async fn stalled_reaction_toggle_refresh_does_not_overwrite_newer_reconciliation
             active_call_id: None,
             active_call_participants: vec![],
             active_call_memberships: vec![],
-            is_placeholder: false,
             context: None,
             capabilities: alkemio_domain::RoomCapabilities::default(),
         })
@@ -12534,7 +12521,6 @@ async fn cancelled_reaction_toggle_keeps_target_dirty_past_stale_in_flight_recon
             active_call_id: None,
             active_call_participants: vec![],
             active_call_memberships: vec![],
-            is_placeholder: false,
             context: None,
             capabilities: alkemio_domain::RoomCapabilities::default(),
         })
@@ -12703,7 +12689,6 @@ async fn room_mute_optimistic_mark_read_and_url_preview_ssrf_guard() {
             active_call_id: None,
             active_call_participants: vec![],
             active_call_memberships: vec![],
-            is_placeholder: false,
             context: None,
             capabilities: alkemio_domain::RoomCapabilities::default(),
         })
@@ -12969,7 +12954,6 @@ async fn reconcile_resolves_non_message_reaction_fully_read_marker_timestamp_via
             active_call_id: None,
             active_call_participants: vec![],
             active_call_memberships: vec![],
-            is_placeholder: false,
             context: None,
             capabilities: alkemio_domain::RoomCapabilities::default(),
         }])
@@ -13222,7 +13206,6 @@ async fn reconcile_causally_resolves_b_to_c_sync_skipping_http_installed_404_mar
         active_call_id: None,
         active_call_participants: vec![],
         active_call_memberships: vec![],
-        is_placeholder: false,
         context: None,
         capabilities: alkemio_domain::RoomCapabilities::default(),
     };
@@ -13363,7 +13346,6 @@ async fn reconcile_causally_resolves_b_to_c_sync_skipping_http_installed_404_mar
         active_call_id: None,
         active_call_participants: vec![],
         active_call_memberships: vec![],
-        is_placeholder: false,
         context: None,
         capabilities: alkemio_domain::RoomCapabilities::default(),
     };
@@ -13569,7 +13551,6 @@ async fn dual_503_reconciler_and_recheck_workers_respect_backoff() {
         active_call_id: None,
         active_call_participants: vec![],
         active_call_memberships: vec![],
-        is_placeholder: false,
         context: None,
         capabilities: alkemio_domain::RoomCapabilities::default(),
     };
@@ -13957,7 +13938,6 @@ async fn unbundled_messages_replace_folds_on_reconcile_and_persists_across_histo
             active_call_id: None,
             active_call_participants: vec![],
             active_call_memberships: vec![],
-            is_placeholder: false,
             context: None,
             capabilities: alkemio_domain::RoomCapabilities::default(),
         }])
@@ -14243,7 +14223,6 @@ async fn failing_replace_lookup_does_not_block_timeline_commit_and_retries_out_o
             active_call_id: None,
             active_call_participants: vec![],
             active_call_memberships: vec![],
-            is_placeholder: false,
             context: None,
             capabilities: alkemio_domain::RoomCapabilities::default(),
         }])
@@ -14434,7 +14413,6 @@ async fn reconcile_applies_messages_redaction_immediately_even_when_event_lookup
             active_call_id: None,
             active_call_participants: vec![],
             active_call_memberships: vec![],
-            is_placeholder: false,
             context: None,
             capabilities: alkemio_domain::RoomCapabilities::default(),
         }])
@@ -14680,7 +14658,6 @@ async fn reconcile_merges_fresh_reactions_and_thread_summary_onto_cached_edited_
             active_call_id: None,
             active_call_participants: vec![],
             active_call_memberships: vec![],
-            is_placeholder: false,
             context: None,
             capabilities: alkemio_domain::RoomCapabilities::default(),
         }])
@@ -17077,7 +17054,6 @@ async fn edit_message_updates_cache_and_list_message_reactions_hydrates_profiles
             active_call_id: None,
             active_call_participants: vec![],
             active_call_memberships: vec![],
-            is_placeholder: false,
             context: None,
             capabilities: alkemio_domain::RoomCapabilities::default(),
         })
@@ -17348,7 +17324,6 @@ async fn media_upload_503_is_never_auto_retried_while_post_upload_send_503_retri
                 active_call_id: None,
                 active_call_participants: vec![],
                 active_call_memberships: vec![],
-                is_placeholder: false,
                 context: None,
                 capabilities: alkemio_domain::RoomCapabilities::default(),
             })
@@ -17890,7 +17865,6 @@ async fn wp_m3_moderation_vc_reset_and_leave_room_update_local_state_and_events(
             active_call_id: None,
             active_call_participants: vec![],
             active_call_memberships: vec![],
-            is_placeholder: false,
             context: None,
             capabilities: alkemio_domain::RoomCapabilities::default(),
         })
@@ -17926,7 +17900,6 @@ async fn wp_m3_moderation_vc_reset_and_leave_room_update_local_state_and_events(
             active_call_id: None,
             active_call_participants: vec![],
             active_call_memberships: vec![],
-            is_placeholder: false,
             context: None,
             capabilities: alkemio_domain::RoomCapabilities {
                 can_send_message: true,
@@ -18259,7 +18232,6 @@ async fn wp_m3_review_fixes_join_token_leave_room_serialization_and_stale_pre_re
             active_call_id: None,
             active_call_participants: vec![],
             active_call_memberships: vec![],
-            is_placeholder: false,
             context: None,
             capabilities: alkemio_domain::RoomCapabilities::default(),
         })
@@ -18571,7 +18543,6 @@ async fn wp_m3b_media_transfer_progress_and_cancellation() {
             active_call_id: None,
             active_call_participants: vec![],
             active_call_memberships: vec![],
-            is_placeholder: false,
             context: None,
             capabilities: alkemio_domain::RoomCapabilities::default(),
         })
@@ -18993,7 +18964,6 @@ async fn wp_m3b_forward_message_thread_drafts_and_mark_unread() {
             active_call_id: None,
             active_call_participants: vec![],
             active_call_memberships: vec![],
-            is_placeholder: false,
             context: None,
             capabilities: alkemio_domain::RoomCapabilities::default(),
         };
@@ -19364,7 +19334,6 @@ async fn wp_m3b_round1_forward_redacted_mid_download_fenced_mark_read_and_thread
                 active_call_id: None,
                 active_call_participants: vec![],
                 active_call_memberships: vec![],
-                is_placeholder: false,
                 context: None,
                 capabilities: alkemio_domain::RoomCapabilities::default(),
             })
@@ -19888,7 +19857,6 @@ async fn wp_m3b_round6_batch_gen_fence_and_authoritative_mark_room_as_read() {
             active_call_id: None,
             active_call_participants: vec![],
             active_call_memberships: vec![],
-            is_placeholder: false,
             context: None,
             capabilities: alkemio_domain::RoomCapabilities::default(),
         })
@@ -19966,7 +19934,6 @@ async fn wp_m3b_round6_batch_gen_fence_and_authoritative_mark_room_as_read() {
             active_call_id: None,
             active_call_participants: vec![],
             active_call_memberships: vec![],
-            is_placeholder: false,
             context: None,
             capabilities: alkemio_domain::RoomCapabilities::default(),
         })
@@ -20309,7 +20276,6 @@ async fn wp_m3b_round7_mark_room_as_read_clock_skew_pagination_cold_cache_and_re
             active_call_id: None,
             active_call_participants: vec![],
             active_call_memberships: vec![],
-            is_placeholder: false,
             context: None,
             capabilities: alkemio_domain::RoomCapabilities::default(),
         }
@@ -20779,7 +20745,6 @@ async fn wp_m3b_round8_thread_reply_unthreaded_receipt_cancelled_history_and_sta
             active_call_id: None,
             active_call_participants: vec![],
             active_call_memberships: vec![],
-            is_placeholder: false,
             context: None,
             capabilities: alkemio_domain::RoomCapabilities::default(),
         };
@@ -21046,7 +21011,6 @@ async fn wp_m3b_round9_mark_room_as_read_reset_before_post_and_cancel_during_rea
             active_call_id: None,
             active_call_participants: vec![],
             active_call_memberships: vec![],
-            is_placeholder: false,
             context: None,
             capabilities: alkemio_domain::RoomCapabilities::default(),
         };
@@ -21329,7 +21293,6 @@ async fn mark_read_aborts_before_read_markers_when_vc_reset_runs_during_receipt(
         active_call_id: None,
         active_call_participants: vec![],
         active_call_memberships: vec![],
-        is_placeholder: false,
         context: None,
         capabilities: alkemio_domain::RoomCapabilities::default(),
     };
@@ -21496,15 +21459,6 @@ async fn open_or_create_direct_reuses_cached_unarchives_and_resolves_duplicate_r
             }))
             .unwrap();
             (200, body)
-        } else if req.method == "GET" && req.path.contains("/profile/") {
-            (
-                200,
-                serde_json::to_vec(&json!({
-                    "displayname": "Maya Lin",
-                    "avatar_url": "mxc://alkem.io/maya-av"
-                }))
-                .unwrap(),
-            )
         } else {
             (200, b"{}".to_vec())
         }
@@ -21573,7 +21527,6 @@ async fn open_or_create_direct_reuses_cached_unarchives_and_resolves_duplicate_r
         active_call_id: None,
         active_call_participants: vec![],
         active_call_memberships: vec![],
-        is_placeholder: false,
         context: None,
         capabilities: alkemio_domain::RoomCapabilities::default(),
     };
@@ -21615,8 +21568,8 @@ async fn open_or_create_direct_reuses_cached_unarchives_and_resolves_duplicate_r
             .any(|r| r.method == "DELETE" && r.path.ends_with("/tags/m.lowpriority"))
     );
 
-    // 3. Uncached duplicate race (`403 direct conversation already exists`) resolves via `m.direct`,
-    //    unarchives it on the server, and hydrates a RoomSummary into local cache immediately.
+    // 3. Uncached duplicate race (`403 direct conversation already exists`) resolves via `m.direct`
+    //    and idempotently unarchives on the server without fabricating synthetic SQLite rows.
     let before_unarchive_count = recorded
         .lock()
         .unwrap()
@@ -21645,20 +21598,9 @@ async fn open_or_create_direct_reuses_cached_unarchives_and_resolves_duplicate_r
         before_unarchive_count + 1,
         "uncached m.direct room must be idempotently unarchived"
     );
-    let cached_race = store
-        .get_room(room_race)
-        .unwrap()
-        .expect("uncached m.direct room must be hydrated into local cache immediately");
-    assert_eq!(cached_race.title, "Maya Lin");
-    assert_eq!(cached_race.direct_peer_id, Some(peer_race));
-    assert!(!cached_race.is_archived);
     assert!(
-        cached_race.is_placeholder,
-        "locally seeded direct room must be flagged as placeholder until Sliding Sync delivers real state"
-    );
-    assert_eq!(
-        cached_race.last_message_ts_ms, None,
-        "synthetic placeholder must not stamp client clock as last_message_ts_ms"
+        store.get_room(room_race).unwrap().is_none(),
+        "Sliding Sync remains the sole authoritative writer of cached room summaries"
     );
 
     // 3b. Transient 503 during `m.direct` lookup propagates `Unavailable`, NOT `Forbidden`.
@@ -21680,295 +21622,11 @@ async fn open_or_create_direct_reuses_cached_unarchives_and_resolves_duplicate_r
         .unwrap_err();
     assert!(matches!(err, DomainError::Forbidden(_)));
 
-    // 5. Genuine new chat creates normally via `POST /createRoom` and hydrates into local cache.
+    // 5. Genuine new chat creates normally via `POST /createRoom`.
     assert_eq!(
         engine.open_or_create_direct(peer_new).await.unwrap(),
         room_new
     );
-    let cached_new = store
-        .get_room(room_new)
-        .unwrap()
-        .expect("newly created direct room must be hydrated into local cache immediately");
-    assert_eq!(cached_new.direct_peer_id, Some(peer_new));
-    assert_eq!(
-        cached_new.last_message_ts_ms, None,
-        "newly created direct room placeholder must leave last_message_ts_ms unset"
-    );
-
-    // 6. Real older server sync preview overwrites the placeholder cleanly (never suppressed).
-    let mut synced_race = cached_race.clone();
-    synced_race.last_message_id = Some(MessageId(Uuid::new_v4()));
-    synced_race.last_message_preview = Some("Earlier real message".into());
-    synced_race.last_message_ts_ms = Some(1_700_000_000_000);
-    store.sync_rooms(&[synced_race]).unwrap();
-    let after_sync = store.get_room(room_race).unwrap().unwrap();
-    assert!(
-        !after_sync.is_placeholder,
-        "Sliding Sync commit must clear is_placeholder flag"
-    );
-    assert_eq!(
-        after_sync.last_message_preview.as_deref(),
-        Some("Earlier real message")
-    );
-    assert_eq!(after_sync.last_message_ts_ms, Some(1_700_000_000_000));
 
     engine.shutdown().await.unwrap();
-}
-
-#[tokio::test]
-async fn open_or_create_direct_never_resurrects_departed_room_and_propagates_cache_failure() {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let base = Url::parse(&format!("http://127.0.0.1:{port}")).unwrap();
-
-    let me = ActorId(Uuid::new_v4());
-    let peer_depart = ActorId(Uuid::new_v4());
-    let peer_stale_mdirect = ActorId(Uuid::new_v4());
-    let peer_fail_cache = ActorId(Uuid::new_v4());
-    let room_depart = RoomId(Uuid::new_v4());
-    let room_stale_mdirect = RoomId(Uuid::new_v4());
-    let room_fail_cache = RoomId(Uuid::new_v4());
-    let codec = alkemio_domain::MatrixIdCodec::new("alkem.io").unwrap();
-
-    let peer_depart_mxid = codec.format_user(peer_depart);
-    let peer_stale_mdirect_mxid = codec.format_user(peer_stale_mdirect);
-    let peer_fail_cache_mxid = codec.format_user(peer_fail_cache);
-    let room_depart_mxid = codec.format_room(room_depart);
-    let room_stale_mdirect_mxid = codec.format_room(room_stale_mdirect);
-    let room_fail_cache_mxid = codec.format_room(room_fail_cache);
-
-    let profile_entered = Arc::new(tokio::sync::Notify::new());
-    let release_profile = Arc::new(tokio::sync::Notify::new());
-    let mdirect_entered = Arc::new(tokio::sync::Notify::new());
-    let release_mdirect = Arc::new(tokio::sync::Notify::new());
-    let create_fail_entered = Arc::new(tokio::sync::Notify::new());
-    let release_create_fail = Arc::new(tokio::sync::Notify::new());
-
-    let profile_entered_s = profile_entered.clone();
-    let release_profile_s = release_profile.clone();
-    let mdirect_entered_s = mdirect_entered.clone();
-    let release_mdirect_s = release_mdirect.clone();
-    let create_fail_entered_s = create_fail_entered.clone();
-    let release_create_fail_s = release_create_fail.clone();
-    let peer_depart_mxid_s = peer_depart_mxid.clone();
-    let peer_stale_mdirect_mxid_s = peer_stale_mdirect_mxid.clone();
-    let peer_fail_cache_mxid_s = peer_fail_cache_mxid.clone();
-    let room_depart_mxid_s = room_depart_mxid.clone();
-    let room_stale_mdirect_mxid_s = room_stale_mdirect_mxid.clone();
-    let room_fail_cache_mxid_s = room_fail_cache_mxid.clone();
-
-    let srv = tokio::spawn(async move {
-        loop {
-            let Ok((mut socket, _)) = listener.accept().await else {
-                break;
-            };
-            let profile_entered = profile_entered_s.clone();
-            let release_profile = release_profile_s.clone();
-            let mdirect_entered = mdirect_entered_s.clone();
-            let release_mdirect = release_mdirect_s.clone();
-            let create_fail_entered = create_fail_entered_s.clone();
-            let release_create_fail = release_create_fail_s.clone();
-            let peer_depart_mxid = peer_depart_mxid_s.clone();
-            let peer_stale_mdirect_mxid = peer_stale_mdirect_mxid_s.clone();
-            let peer_fail_cache_mxid = peer_fail_cache_mxid_s.clone();
-            let room_depart_mxid = room_depart_mxid_s.clone();
-            let room_stale_mdirect_mxid = room_stale_mdirect_mxid_s.clone();
-            let room_fail_cache_mxid = room_fail_cache_mxid_s.clone();
-            tokio::spawn(async move {
-                let mut raw_buf = Vec::new();
-                let mut chunk = [0u8; 4096];
-                let header_end = loop {
-                    let n = socket.read(&mut chunk).await.unwrap_or(0);
-                    if n == 0 {
-                        return;
-                    }
-                    raw_buf.extend_from_slice(&chunk[..n]);
-                    if let Some(pos) = raw_buf.windows(4).position(|w| w == b"\r\n\r\n") {
-                        break pos + 4;
-                    }
-                };
-                let headers_str = String::from_utf8_lossy(&raw_buf[..header_end]).to_string();
-                let content_len: usize = headers_str
-                    .lines()
-                    .find_map(|l| {
-                        let (k, v) = l.split_once(':')?;
-                        k.eq_ignore_ascii_case("content-length")
-                            .then(|| v.trim().parse().ok())
-                            .flatten()
-                    })
-                    .unwrap_or(0);
-                while raw_buf.len() < header_end + content_len {
-                    let n = socket.read(&mut chunk).await.unwrap_or(0);
-                    if n == 0 {
-                        break;
-                    }
-                    raw_buf.extend_from_slice(&chunk[..n]);
-                }
-                let first_line = headers_str.lines().next().unwrap_or("");
-                let mut parts = first_line.split_whitespace();
-                let method = parts.next().unwrap_or("");
-                let path = parts.next().unwrap_or("");
-                let req_body = String::from_utf8_lossy(&raw_buf[header_end..]).to_string();
-                let (status, body) = if method == "POST" && path == "/_matrix/client/v3/createRoom"
-                {
-                    if req_body.contains(&peer_depart_mxid) {
-                        (
-                            200,
-                            serde_json::to_vec(&json!({ "room_id": room_depart_mxid })).unwrap(),
-                        )
-                    } else if req_body.contains(&peer_stale_mdirect_mxid) {
-                        (
-                            403,
-                            serde_json::to_vec(&json!({
-                                "errcode": "M_FORBIDDEN",
-                                "error": "direct conversation already exists"
-                            }))
-                            .unwrap(),
-                        )
-                    } else if req_body.contains(&peer_fail_cache_mxid) {
-                        create_fail_entered.notify_one();
-                        release_create_fail.notified().await;
-                        (
-                            200,
-                            serde_json::to_vec(&json!({ "room_id": room_fail_cache_mxid }))
-                                .unwrap(),
-                        )
-                    } else {
-                        (500, b"{}".to_vec())
-                    }
-                } else if method == "GET" && path.ends_with("/account_data/m.direct") {
-                    mdirect_entered.notify_one();
-                    release_mdirect.notified().await;
-                    (
-                        200,
-                        serde_json::to_vec(&json!({
-                            peer_stale_mdirect_mxid: [room_stale_mdirect_mxid]
-                        }))
-                        .unwrap(),
-                    )
-                } else if method == "GET" && path.contains("/profile/") {
-                    profile_entered.notify_one();
-                    release_profile.notified().await;
-                    (
-                        200,
-                        serde_json::to_vec(&json!({
-                            "displayname": "Departed Peer",
-                            "avatar_url": "mxc://alkem.io/dep"
-                        }))
-                        .unwrap(),
-                    )
-                } else {
-                    (200, b"{}".to_vec())
-                };
-                let reason = if status == 200 { "OK" } else { "Error" };
-                let resp = format!(
-                    "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                    body.len()
-                );
-                let _ = socket.write_all(resp.as_bytes()).await;
-                let _ = socket.write_all(&body).await;
-            });
-        }
-    });
-
-    let tmp = tempfile::tempdir().unwrap();
-    let config = EngineConfig::new(
-        base.clone(),
-        base.join("/graphql").unwrap(),
-        "alkem.io",
-        tmp.path().to_path_buf(),
-        OidcConfig::default(),
-    );
-    let engine =
-        Arc::new(MessengerEngine::new(config, Arc::new(InMemorySecureStore::default())).unwrap());
-    engine
-        .login_with_session(AuthSession {
-            homeserver_url: base.clone(),
-            graphql_url: base.join("/graphql").unwrap(),
-            server_name: "alkem.io".into(),
-            actor_id: me,
-            matrix_user_id: codec.format_user(me),
-            device_id: DeviceId(Uuid::new_v4().to_string()),
-            access_token: "tok-direct-race".into(),
-            refresh_token: None,
-            expires_at_unix_secs: Some(9_999_999_999),
-        })
-        .await
-        .unwrap();
-
-    let acct_dir = alkemio_core::account_storage_dir(
-        tmp.path(),
-        &base,
-        &base.join("/graphql").unwrap(),
-        "alkem.io",
-        me,
-    );
-    let store = alkemio_store::LocalStore::open(&acct_dir, 4 * 1024 * 1024).unwrap();
-
-    // 1. Leave room while delayed `get_profile` is paused -> room MUST NOT be resurrected AND
-    //    `open_or_create_direct` must return `Unavailable` (not `Ok(departed_room)`).
-    let engine_t = engine.clone();
-    let mut open_task =
-        tokio::spawn(async move { engine_t.open_or_create_direct(peer_depart).await });
-    tokio::select! {
-        _ = profile_entered.notified() => {}
-        res = &mut open_task => panic!("open_task exited before get_profile: {res:?}"),
-    }
-    assert!(
-        store.get_room(room_depart).unwrap().is_some(),
-        "room placeholder must be seeded before get_profile runs"
-    );
-    engine.leave_room(room_depart).await.unwrap();
-    assert!(store.get_room(room_depart).unwrap().is_none());
-    release_profile.notify_one();
-    let departed_open_res = open_task.await.unwrap();
-    assert!(
-        matches!(departed_open_res, Err(DomainError::Unavailable(_))),
-        "opening a concurrently departed room must fail with Unavailable, got {departed_open_res:?}"
-    );
-    assert!(
-        store.get_room(room_depart).unwrap().is_none(),
-        "delayed profile hydration must never resurrect a departed room"
-    );
-
-    // 2. Room removed via departure while delayed `m.direct` response is in flight ->
-    //    `open_or_create_direct` MUST NOT recreate the departed room.
-    let engine_t_md = engine.clone();
-    let mut mdirect_task =
-        tokio::spawn(async move { engine_t_md.open_or_create_direct(peer_stale_mdirect).await });
-    tokio::select! {
-        _ = mdirect_entered.notified() => {}
-        res = &mut mdirect_task => panic!("mdirect_task exited before m.direct: {res:?}"),
-    }
-    store.remove_room_locally(room_stale_mdirect).unwrap();
-    release_mdirect.notify_one();
-    let stale_mdirect_res = mdirect_task.await.unwrap();
-    assert!(
-        matches!(stale_mdirect_res, Err(DomainError::Unavailable(_))),
-        "delayed m.direct listing a departed room must fail with Unavailable, got {stale_mdirect_res:?}"
-    );
-    assert!(
-        store.get_room(room_stale_mdirect).unwrap().is_none(),
-        "delayed m.direct response must never resurrect a departed room"
-    );
-
-    // 3. Runtime shutdown during `createRoom` -> `seed_direct_room_cache` propagates error
-    //    instead of silently succeeding without caching the room.
-    let engine_t2 = engine.clone();
-    let mut open_fail_task =
-        tokio::spawn(async move { engine_t2.open_or_create_direct(peer_fail_cache).await });
-    tokio::select! {
-        _ = create_fail_entered.notified() => {}
-        res = &mut open_fail_task => panic!("open_fail_task exited before createRoom: {res:?}"),
-    }
-    engine.shutdown().await.unwrap();
-    release_create_fail.notify_one();
-    let res = open_fail_task.await.unwrap();
-    assert!(
-        res.is_err(),
-        "open_or_create_direct must fail if runtime/cache cannot persist the opened room, got {res:?}"
-    );
-    assert!(store.get_room(room_fail_cache).unwrap().is_none());
-
-    srv.abort();
 }

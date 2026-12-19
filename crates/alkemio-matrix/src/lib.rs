@@ -1259,7 +1259,6 @@ impl MatrixAdapter {
                 active_call_id,
                 active_call_participants,
                 active_call_memberships,
-                is_placeholder: false,
                 context: None,
                 capabilities,
             },

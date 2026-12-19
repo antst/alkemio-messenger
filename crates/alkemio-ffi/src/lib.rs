@@ -1007,7 +1007,6 @@ pub struct FfiRoomSummary {
     pub active_call_id: Option<String>,
     pub active_call_participants: Vec<String>,
     pub active_call_memberships: Vec<FfiActiveCallMembership>,
-    pub is_placeholder: bool,
 }
 
 impl From<RoomSummary> for FfiRoomSummary {
@@ -1058,7 +1057,6 @@ impl From<RoomSummary> for FfiRoomSummary {
                 .into_iter()
                 .map(Into::into)
                 .collect(),
-            is_placeholder: r.is_placeholder,
         }
     }
 }
