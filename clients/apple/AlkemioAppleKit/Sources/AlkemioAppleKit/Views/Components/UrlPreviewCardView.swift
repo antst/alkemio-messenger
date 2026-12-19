@@ -58,7 +58,7 @@ public extension FfiTimelineItem {
             case .spoiler, .code:
                 // CRITICAL: Never unfurl or expose URLs hidden inside spoilers or inline code.
                 continue
-            case .link(_, let urlString):
+            case .link(_, let urlString), .styledLink(_, let urlString, _, _, _, _):
                 if isSafeHttpURL(urlString) {
                     found.append(urlString)
                 }

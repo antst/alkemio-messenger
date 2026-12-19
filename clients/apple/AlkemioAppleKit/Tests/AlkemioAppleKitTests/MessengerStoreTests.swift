@@ -11067,10 +11067,12 @@ final class MessengerStoreTests: XCTestCase {
             "Hand-typed mentions inside inline backticks or spoilers must be rejected by Rust prose check"
         )
 
-        // Round 8 #1a: Same actor `alex2` with BOTH a non-`@` profile link `"Alex"` AND an
-        // explicit `"@Alex"` mention (`mentionedUserIds = [alex2Id]`):
-        // - Unrelated edit keeps `userIds = [alex2Id]`, `mentionSpans = [@Alex]`, `preservedLinks = [Alex]`.
-        // - Deleting `"@Alex"` drops `userIds = []` / `mentionSpans = []` and keeps `preservedLinks = [Alex]`.
+        // Round 8 #1a + Round 9 #4: Same actor `alex2` with BOTH a non-`@` `"Alex"` link AND an
+        // `"@Alex"` link (`mentionedUserIds = [alex2Id]`): without an `@`-prefix heuristic, BOTH
+        // links bind as a `.preservedActor` group:
+        // - Unrelated edit keeps `userIds = [alex2Id]` and both spans in `mentionSpans`.
+        // - Deleting `"@Alex"` drops `userIds = []` / `mentionSpans = []` and keeps `"Alex"` in `preservedLinks`.
+        // - Deleting `"Alex"` ALSO drops `userIds = []` / `mentionSpans = []` and keeps `"@Alex"` in `preservedLinks`.
         let sameActorProfileAndMention = FfiTimelineItem(
             id: "evt-edit-same-actor-profile-and-mention",
             matrixEventId: "$evt-edit-same-actor-profile-and-mention",
@@ -11114,10 +11116,16 @@ final class MessengerStoreTests: XCTestCase {
             allowRoomMention: false
         )
         XCTAssertEqual(sameActorUnrelated.userIds, [alex2Id])
-        XCTAssertEqual(sameActorUnrelated.mentionSpans, [FfiMentionSpan(startUtf8: 17, endUtf8: 22, actorUuid: alex2Id)])
-        XCTAssertEqual(sameActorUnrelated.preservedLinks, [FfiLinkSpan(startUtf8: 4, endUtf8: 8, url: profileURL)])
+        XCTAssertEqual(
+            sameActorUnrelated.mentionSpans,
+            [
+                FfiMentionSpan(startUtf8: 4, endUtf8: 8, actorUuid: alex2Id),
+                FfiMentionSpan(startUtf8: 17, endUtf8: 22, actorUuid: alex2Id),
+            ]
+        )
+        XCTAssertTrue(sameActorUnrelated.preservedLinks.isEmpty)
 
-        let sameActorDeletedMention = MentionParser.extractMentions(
+        let sameActorDeletedAtMention = MentionParser.extractMentions(
             in: "See Alex and ask ",
             members: [alex2],
             selections: MentionParser.reconcileSelections(
@@ -11128,9 +11136,149 @@ final class MessengerStoreTests: XCTestCase {
             ),
             allowRoomMention: false
         )
-        XCTAssertTrue(sameActorDeletedMention.userIds.isEmpty)
-        XCTAssertTrue(sameActorDeletedMention.mentionSpans.isEmpty)
-        XCTAssertEqual(sameActorDeletedMention.preservedLinks, [FfiLinkSpan(startUtf8: 4, endUtf8: 8, url: profileURL)])
+        XCTAssertTrue(sameActorDeletedAtMention.userIds.isEmpty)
+        XCTAssertTrue(sameActorDeletedAtMention.mentionSpans.isEmpty)
+        XCTAssertEqual(sameActorDeletedAtMention.preservedLinks, [FfiLinkSpan(startUtf8: 4, endUtf8: 8, url: profileURL)])
+
+        let sameActorDeletedBareMention = MentionParser.extractMentions(
+            in: "See  and ask @Alex",
+            members: [alex2],
+            selections: MentionParser.reconcileSelections(
+                sameActorSels,
+                from: "See Alex and ask @Alex",
+                to: "See  and ask @Alex",
+                edit: TextEditRange(replacedRange: 4..<8, replacementLength: 0)
+            ),
+            allowRoomMention: false
+        )
+        XCTAssertTrue(sameActorDeletedBareMention.userIds.isEmpty)
+        XCTAssertTrue(sameActorDeletedBareMention.mentionSpans.isEmpty)
+        XCTAssertEqual(
+            sameActorDeletedBareMention.preservedLinks,
+            [FfiLinkSpan(startUtf8: 13, endUtf8: 18, url: profileURL)],
+            "Deleting the bare Alex link must also drop alex2 from userIds and preserve @Alex in preservedLinks"
+        )
+
+        // Round 9 #1: Styled mentions (`**@Anna**`, `*@Anna*`, `~~@Anna~~`, `<u>@Anna</u>`) must
+        // work in trailingMentionQuery, selected mentions, and hand-typed fallback while still
+        // rejecting emails (`user@example.com`).
+        XCTAssertEqual(MentionParser.trailingMentionQuery(in: "**@An")?.query, "An")
+        XCTAssertEqual(MentionParser.trailingMentionQuery(in: "<u>@An")?.query, "An")
+        XCTAssertNil(MentionParser.trailingMentionQuery(in: "user@example.com"))
+        let styledHandTyped = MentionParser.extractMentions(
+            in: "**@Anna** *@Anna* ~~@Anna~~ <u>@Anna</u>",
+            members: [annaUnique],
+            selections: [],
+            allowRoomMention: false
+        )
+        XCTAssertEqual(styledHandTyped.userIds, [annaUnique.actorId])
+        XCTAssertEqual(styledHandTyped.mentionSpans.count, 4)
+        let styledSelected = MentionParser.extractMentions(
+            in: "**@Alex**",
+            members: [alex1, alex2],
+            selections: [SelectedMention(target: .actor(alex2Id), token: "@Alex", location: 2)],
+            allowRoomMention: false
+        )
+        XCTAssertEqual(styledSelected.userIds, [alex2Id])
+        XCTAssertEqual(styledSelected.mentionSpans, [FfiMentionSpan(startUtf8: 2, endUtf8: 7, actorUuid: alex2Id)])
+
+        // Round 9 #2: `FfiInlineSpan.styledLink` works in preview extraction, spoilerMaskedPreview,
+        // and `reconstructSelections`.
+        let styledLinkItem = FfiTimelineItem(
+            id: "evt-edit-styled-link",
+            matrixEventId: "$evt-edit-styled-link",
+            roomId: roomId,
+            senderId: "user-self",
+            senderName: "Self",
+            timestampMs: 1_693,
+            bodyPlain: "**@Alex** check **Alkemio**",
+            bodyHtml: "<strong><a href=\"\(profileURL)\">@Alex</a></strong> check <strong><a href=\"https://alkem.io\">Alkemio</a></strong>",
+            richBlocks: [
+                .paragraph(spans: [
+                    .styledLink(label: "@Alex", url: profileURL, bold: true, italic: false, underline: false, strikethrough: false),
+                    .text(text: " check "),
+                    .styledLink(label: "Alkemio", url: "https://alkem.io", bold: true, italic: false, underline: false, strikethrough: false),
+                ])
+            ],
+            mentionedUserIds: [alex2Id],
+            mediaMxcUri: nil,
+            mediaMimeType: nil,
+            mediaFilename: nil,
+            isVoiceNote: false,
+            isRedacted: false,
+            isEdited: false,
+            replyToId: nil,
+            threadRootId: nil,
+            threadReplyCount: 0,
+            reactions: [],
+            sendState: .sent
+        )
+        XCTAssertEqual(styledLinkItem.firstPreviewableURL, "https://alkem.io")
+        XCTAssertEqual(styledLinkItem.maskedPreviewText, "@Alex check Alkemio")
+        let styledLinkSels = MentionParser.reconstructSelections(from: styledLinkItem)
+        let styledLinkExtract = MentionParser.extractMentions(
+            in: "**@Alex** check **Alkemio**!",
+            members: [alex1, alex2],
+            selections: MentionParser.reconcileSelections(
+                styledLinkSels,
+                from: "**@Alex** check **Alkemio**",
+                to: "**@Alex** check **Alkemio**!",
+                edit: TextEditRange(replacedRange: 27..<27, replacementLength: 1)
+            ),
+            allowRoomMention: false
+        )
+        XCTAssertEqual(styledLinkExtract.userIds, [alex2Id])
+        XCTAssertEqual(styledLinkExtract.mentionSpans, [FfiMentionSpan(startUtf8: 2, endUtf8: 7, actorUuid: alex2Id)])
+        XCTAssertEqual(styledLinkExtract.preservedLinks, [FfiLinkSpan(startUtf8: 18, endUtf8: 25, url: "https://alkem.io")])
+
+        // Round 9 #3: Explicit HTTP(S) link ending in punctuation that bare-URL auto-linking would
+        // trim (`https://example.com/story!`) must be preserved in `preservedLinks` across edits.
+        let bangUrl = "https://example.com/story!"
+        let bangUrlItem = FfiTimelineItem(
+            id: "evt-edit-bang-url",
+            matrixEventId: "$evt-edit-bang-url",
+            roomId: roomId,
+            senderId: "user-self",
+            senderName: "Self",
+            timestampMs: 1_694,
+            bodyPlain: "Read \(bangUrl)",
+            bodyHtml: "Read <a href=\"\(bangUrl)\">\(bangUrl)</a>",
+            richBlocks: [
+                .paragraph(spans: [
+                    .text(text: "Read "),
+                    .link(label: bangUrl, url: bangUrl),
+                ])
+            ],
+            mentionedUserIds: [],
+            mediaMxcUri: nil,
+            mediaMimeType: nil,
+            mediaFilename: nil,
+            isVoiceNote: false,
+            isRedacted: false,
+            isEdited: false,
+            replyToId: nil,
+            threadRootId: nil,
+            threadReplyCount: 0,
+            reactions: [],
+            sendState: .sent
+        )
+        let bangSels = MentionParser.reconstructSelections(from: bangUrlItem)
+        let bangExtract = MentionParser.extractMentions(
+            in: "Read \(bangUrl) now",
+            members: [],
+            selections: MentionParser.reconcileSelections(
+                bangSels,
+                from: "Read \(bangUrl)",
+                to: "Read \(bangUrl) now",
+                edit: TextEditRange(replacedRange: 31..<31, replacementLength: 4)
+            ),
+            allowRoomMention: false
+        )
+        XCTAssertEqual(
+            bangExtract.preservedLinks,
+            [FfiLinkSpan(startUtf8: 5, endUtf8: 31, url: bangUrl)],
+            "Explicit HTTP(S) link ending in '!' must be preserved verbatim via preservedLinks"
+        )
 
         // Round 8 #1b: Same actor `alex2` with TWO `"@Alex"` links (`mentionedUserIds = [alex2Id]`):
         // - Unrelated edit keeps `userIds = [alex2Id]` and both `mentionSpans`.

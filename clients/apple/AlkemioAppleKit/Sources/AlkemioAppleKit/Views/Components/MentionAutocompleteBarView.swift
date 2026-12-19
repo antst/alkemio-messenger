@@ -91,7 +91,9 @@ public enum MentionParser {
         guard !text.isEmpty, let atIdx = text.lastIndex(of: "@") else { return nil }
         if atIdx > text.startIndex {
             let prev = text[text.index(before: atIdx)]
-            guard prev.isWhitespace || prev == "(" || prev == "[" else { return nil }
+            guard prev.isWhitespace || prev == "(" || prev == "[" || prev == "*" || prev == "~" || prev == ">" else {
+                return nil
+            }
         }
         let afterAt = text.index(after: atIdx)
         let query = String(text[afterAt...])
@@ -261,7 +263,9 @@ public enum MentionParser {
         }
         if location > 0 {
             let prev = chars[location - 1]
-            guard prev.isWhitespace || prev == "(" || prev == "[" else { return false }
+            guard prev.isWhitespace || prev == "(" || prev == "[" || prev == "*" || prev == "~" || prev == ">" else {
+                return false
+            }
         }
         let end = location + tokenChars.count
         if end < chars.count {
@@ -770,7 +774,8 @@ public enum MentionParser {
                     advanceCursorPastInlineCode(s)
                 case .spoiler(let s):
                     advanceCursor(past: s, excludeFromRoomMention: true)
-                case .link(let label, let urlString):
+                case .link(let label, let urlString),
+                     .styledLink(let label, let urlString, _, _, _, _):
                     let trimmed = label.trimmingCharacters(in: .whitespacesAndNewlines)
                     guard !trimmed.isEmpty else { continue }
                     let parsedMatrix = URL(string: urlString).flatMap { MessengerStore.parseMatrixLink($0) }
@@ -874,9 +879,18 @@ public enum MentionParser {
                         )
                     } else {
                         // Rust's bare-URL auto-linker only auto-links exact lowercase `http://`
-                        // and `https://` — NOT `mailto:` or uppercase schemes.
+                        // and `https://` URLs that do not end with punctuation `trim_trailing_url_punctuation`
+                        // would strip (`.`, `,`, `!`, `?`, `;`, `:`, `)`, `]`) and contain no
+                        // delimiter/whitespace characters. Otherwise preserve the exact anchor via
+                        // `.preservedLink` so edits never truncate `https://example.com/story!`.
+                        let trailingTrimChars: Set<Character> = [".", ",", "!", "?", ";", ":", ")", "]"]
+                        let invalidBareChars: Set<Character> = ["<", ">", "\"", "'"]
+                        let hasTrimmedTail = trimmedUrl.last.map { trailingTrimChars.contains($0) } ?? false
+                        let hasForbiddenBareChar = trimmedUrl.contains { $0.isWhitespace || invalidBareChars.contains($0) }
                         let isBareAutoLinkedHttpUrl = (trimmed == trimmedUrl)
                             && (trimmedUrl.hasPrefix("https://") || trimmedUrl.hasPrefix("http://"))
+                            && !hasTrimmedTail
+                            && !hasForbiddenBareChar
                         if !isBareAutoLinkedHttpUrl {
                             claimedRanges.append(range)
                             let target: SelectedMention.Target = isSafeLinkURL(trimmedUrl)
@@ -909,31 +923,14 @@ public enum MentionParser {
         }
 
         // Resolve per-actor `matrix.to` links for actors present in `item.mentionedUserIds`:
-        // - If both `@`-prefixed and non-`@`-prefixed links exist for the same actor, every
-        //   non-`@` link is a profile link (`.preservedLink`), never a mention.
-        // - If >1 mention-candidate links exist for the same actor, bind them as a
-        //   `.preservedActor` group so deleting any occurrence drops the mention while keeping
-        //   surviving links in `preservedLinks`.
+        // - Single link -> `.actor` (unambiguous mention).
+        // - Multiple links -> `.preservedActor` group requiring ALL occurrences intact (no `@`
+        //   prefix heuristic), so deleting ANY occurrence drops the actor from `m.mentions` while
+        //   keeping surviving link(s) in `preservedLinks`.
         for key in mentionedActorKeyOrder {
             guard let links = mentionedActorLinksByKey[key], !links.isEmpty else { continue }
-            let atLinks = links.filter { $0.token.hasPrefix("@") }
-            let nonAtLinks = links.filter { !$0.token.hasPrefix("@") }
-            let mentionCandidates: [(actorId: String, url: String, token: String, location: Int)]
-            if !atLinks.isEmpty && !nonAtLinks.isEmpty {
-                for link in nonAtLinks {
-                    let target: SelectedMention.Target = isSafeLinkURL(link.url)
-                        ? .preservedLink(url: link.url)
-                        : .literal
-                    selections.append(
-                        SelectedMention(target: target, token: link.token, location: link.location)
-                    )
-                }
-                mentionCandidates = atLinks
-            } else {
-                mentionCandidates = links
-            }
-            if mentionCandidates.count == 1 {
-                let single = mentionCandidates[0]
+            if links.count == 1 {
+                let single = links[0]
                 selections.append(
                     SelectedMention(
                         target: .actor(single.actorId),
@@ -941,10 +938,10 @@ public enum MentionParser {
                         location: single.location
                     )
                 )
-            } else if mentionCandidates.count > 1 {
+            } else {
                 let groupId = UUID()
-                let requiredCount = mentionCandidates.count
-                for link in mentionCandidates {
+                let requiredCount = links.count
+                for link in links {
                     selections.append(
                         SelectedMention(
                             target: .preservedActor(

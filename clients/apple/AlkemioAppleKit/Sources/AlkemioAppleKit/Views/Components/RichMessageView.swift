@@ -229,35 +229,76 @@ public struct RichMessageView: View {
                     result += attr
                 }
             case .link(let label, let urlString):
-                let parsedURL = URL(string: urlString)
-                let isUserMention: Bool = {
-                    guard let parsedURL else { return false }
-                    if case .user = MessengerStore.parseMatrixLink(parsedURL) {
-                        return true
-                    }
-                    return false
-                }()
-                let displayLabel = isUserMention
-                    ? " \(label.hasPrefix("@") ? label : "@\(label)") "
-                    : label
-                var attr = AttributedString(displayLabel)
-                attr.foregroundColor = Color.accentColor
-                if isUserMention {
-                    attr.font = .system(size: fontSize, weight: .semibold)
-                    attr.backgroundColor = Color.accentColor.opacity(0.14)
-                } else {
-                    attr.underlineStyle = .single
-                }
-                if let url = parsedURL,
-                   let scheme = url.scheme?.lowercased(),
-                   scheme == "https" || scheme == "http" || scheme == "mailto" || scheme == "matrix"
-                {
-                    attr.link = url
-                }
-                result += attr
+                result += Self.renderLinkSpan(
+                    label: label,
+                    urlString: urlString,
+                    bold: false,
+                    italic: false,
+                    underline: false,
+                    strikethrough: false,
+                    fontSize: fontSize
+                )
+            case .styledLink(let label, let urlString, let bold, let italic, let underline, let strikethrough):
+                result += Self.renderLinkSpan(
+                    label: label,
+                    urlString: urlString,
+                    bold: bold,
+                    italic: italic,
+                    underline: underline,
+                    strikethrough: strikethrough,
+                    fontSize: fontSize
+                )
             }
         }
         return result
+    }
+
+    private static func renderLinkSpan(
+        label: String,
+        urlString: String,
+        bold: Bool,
+        italic: Bool,
+        underline: Bool,
+        strikethrough: Bool,
+        fontSize: CGFloat
+    ) -> AttributedString {
+        let parsedURL = URL(string: urlString)
+        let isUserMention: Bool = {
+            guard let parsedURL else { return false }
+            if case .user = MessengerStore.parseMatrixLink(parsedURL) {
+                return true
+            }
+            return false
+        }()
+        let displayLabel = isUserMention
+            ? " \(label.hasPrefix("@") ? label : "@\(label)") "
+            : label
+        var attr = AttributedString(displayLabel)
+        attr.foregroundColor = Color.accentColor
+        if isUserMention {
+            var font: Font = .system(size: fontSize, weight: bold ? .bold : .semibold)
+            if italic { font = font.italic() }
+            attr.font = font
+            attr.backgroundColor = Color.accentColor.opacity(0.14)
+            if underline { attr.underlineStyle = .single }
+        } else {
+            var font: Font = bold
+                ? .system(size: fontSize, weight: .bold)
+                : .system(size: fontSize)
+            if italic { font = font.italic() }
+            if bold || italic { attr.font = font }
+            attr.underlineStyle = .single
+        }
+        if strikethrough {
+            attr.strikethroughStyle = .single
+        }
+        if let url = parsedURL,
+           let scheme = url.scheme?.lowercased(),
+           scheme == "https" || scheme == "http" || scheme == "mailto" || scheme == "matrix"
+        {
+            attr.link = url
+        }
+        return attr
     }
 }
 
@@ -353,7 +394,7 @@ public extension FfiTimelineItem {
                 return t
             case .spoiler:
                 return "████"
-            case .link(let label, _):
+            case .link(let label, _), .styledLink(let label, _, _, _, _, _):
                 return label
             }
         }.joined()
