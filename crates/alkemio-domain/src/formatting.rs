@@ -66,65 +66,16 @@ pub fn format_message_markdown(plain: &str) -> Option<String> {
 /// ranges `[start_byte..end_byte)` inside plain prose (`InlineSpan::Text`) into standard Matrix
 /// `<a href="https://matrix.to/#/@..."><slice></a>` mention links.
 ///
-/// Ranges that land inside inline code, fenced code blocks, spoilers, formatting spans, or
-/// existing Markdown links are restored verbatim without emitting a link, and invalid, multiline,
-/// or overlapping ranges are ignored safely.
+/// Markdown parsing always runs on the unmodified `plain` text FIRST so a mention range can never
+/// hide or alter a spoiler (`||`), inline code (`` ` ``), fence, link, or formatting delimiter.
+/// Ranges that overlap any protected or formatted construct (or invalid/multiline/overlapping
+/// ranges) are skipped without emitting a link.
 pub fn format_message_markdown_with_mention_ranges(
     plain: &str,
     ranges: &[MentionRangeTarget],
 ) -> Option<String> {
-    // 1. Validate, sort, and deduplicate non-overlapping mention ranges against `plain`.
-    let mut valid: Vec<&MentionRangeTarget> = ranges
-        .iter()
-        .filter(|r| {
-            r.start_byte < r.end_byte
-                && r.end_byte <= plain.len()
-                && plain.is_char_boundary(r.start_byte)
-                && plain.is_char_boundary(r.end_byte)
-                && !plain[r.start_byte..r.end_byte].contains(['\r', '\n'])
-                && is_safe_link_url(r.matrix_to_url.trim())
-        })
-        .collect();
-    valid.sort_by(|a, b| {
-        a.start_byte
-            .cmp(&b.start_byte)
-            .then_with(|| b.end_byte.cmp(&a.end_byte))
-    });
-    let mut accepted: Vec<(&str, &str)> = Vec::new();
-    let mut last_end = 0usize;
-    let mut accepted_bounds: Vec<(usize, usize)> = Vec::new();
-    for r in valid {
-        if r.start_byte < last_end {
-            continue;
-        }
-        accepted.push((&plain[r.start_byte..r.end_byte], r.matrix_to_url.trim()));
-        accepted_bounds.push((r.start_byte, r.end_byte));
-        last_end = r.end_byte;
-    }
-
-    let (parsed, injected_mentions) = if accepted.is_empty() {
-        (parse_markdown_document(plain), false)
-    } else if let Some((open_ch, close_ch)) = pick_unused_pua_delimiters(plain) {
-        let mut substituted = String::with_capacity(plain.len() + accepted.len() * 8);
-        let mut cursor = 0usize;
-        for (idx, &(start, end)) in accepted_bounds.iter().enumerate() {
-            substituted.push_str(&plain[cursor..start]);
-            substituted.push(open_ch);
-            substituted.push_str(&idx.to_string());
-            substituted.push(close_ch);
-            cursor = end;
-        }
-        substituted.push_str(&plain[cursor..]);
-
-        let mut parsed = parse_markdown_document(&substituted);
-        let injected =
-            resolve_mention_sentinels_in_blocks(&mut parsed.blocks, open_ch, close_ch, &accepted);
-        (parsed, injected)
-    } else {
-        (parse_markdown_document(plain), false)
-    };
-
-    if !parsed.has_explicit_markup && !injected_mentions {
+    let parsed = parse_markdown_document_with_mentions(plain, ranges);
+    if !parsed.has_explicit_markup {
         return None;
     }
 
@@ -177,194 +128,6 @@ pub fn format_message_markdown_with_mention_ranges(
         }
     }
     Some(html)
-}
-
-fn pick_unused_pua_delimiters(text: &str) -> Option<(char, char)> {
-    let mut first: Option<char> = None;
-    for code in 0xE000u32..=0xF8FFu32 {
-        let Some(ch) = char::from_u32(code) else {
-            continue;
-        };
-        if !text.contains(ch) {
-            if let Some(open_ch) = first {
-                return Some((open_ch, ch));
-            }
-            first = Some(ch);
-        }
-    }
-    None
-}
-
-fn resolve_mention_sentinels_in_blocks(
-    blocks: &mut [RichBlock],
-    open_ch: char,
-    close_ch: char,
-    accepted: &[(&str, &str)],
-) -> bool {
-    let mut any_injected = false;
-    for block in blocks {
-        match block {
-            RichBlock::Paragraph { spans } | RichBlock::Quote { spans } => {
-                if resolve_mention_sentinels_in_spans(spans, open_ch, close_ch, accepted) {
-                    any_injected = true;
-                }
-            }
-            RichBlock::BulletList { items } | RichBlock::OrderedList { items, .. } => {
-                for item in items {
-                    if resolve_mention_sentinels_in_spans(item, open_ch, close_ch, accepted) {
-                        any_injected = true;
-                    }
-                }
-            }
-            RichBlock::CodeBlock { code, .. } => {
-                *code = restore_sentinels_plain(code, open_ch, close_ch, accepted);
-            }
-        }
-    }
-    any_injected
-}
-
-fn resolve_mention_sentinels_in_spans(
-    spans: &mut Vec<InlineSpan>,
-    open_ch: char,
-    close_ch: char,
-    accepted: &[(&str, &str)],
-) -> bool {
-    let mut injected = false;
-    let original = std::mem::take(spans);
-    for span in original {
-        match span {
-            InlineSpan::Text(text) => {
-                let (expanded, did_inject) =
-                    expand_sentinels_in_text(&text, open_ch, close_ch, accepted);
-                if did_inject {
-                    injected = true;
-                }
-                spans.extend(expanded);
-            }
-            InlineSpan::Bold(t) => {
-                spans.push(InlineSpan::Bold(restore_sentinels_plain(
-                    &t, open_ch, close_ch, accepted,
-                )));
-            }
-            InlineSpan::Italic(t) => {
-                spans.push(InlineSpan::Italic(restore_sentinels_plain(
-                    &t, open_ch, close_ch, accepted,
-                )));
-            }
-            InlineSpan::Underline(t) => {
-                spans.push(InlineSpan::Underline(restore_sentinels_plain(
-                    &t, open_ch, close_ch, accepted,
-                )));
-            }
-            InlineSpan::Strikethrough(t) => {
-                spans.push(InlineSpan::Strikethrough(restore_sentinels_plain(
-                    &t, open_ch, close_ch, accepted,
-                )));
-            }
-            InlineSpan::Code(t) => {
-                spans.push(InlineSpan::Code(restore_sentinels_plain(
-                    &t, open_ch, close_ch, accepted,
-                )));
-            }
-            InlineSpan::Spoiler(t) => {
-                spans.push(InlineSpan::Spoiler(restore_sentinels_plain(
-                    &t, open_ch, close_ch, accepted,
-                )));
-            }
-            InlineSpan::Link { label, url } => {
-                spans.push(InlineSpan::Link {
-                    label: restore_sentinels_plain(&label, open_ch, close_ch, accepted),
-                    url: restore_sentinels_plain(&url, open_ch, close_ch, accepted),
-                });
-            }
-        }
-    }
-    injected
-}
-
-fn expand_sentinels_in_text(
-    text: &str,
-    open_ch: char,
-    close_ch: char,
-    accepted: &[(&str, &str)],
-) -> (Vec<InlineSpan>, bool) {
-    if !text.contains(open_ch) {
-        return (vec![InlineSpan::Text(text.to_string())], false);
-    }
-    let open_len = open_ch.len_utf8();
-    let close_len = close_ch.len_utf8();
-    let mut out = Vec::new();
-    let mut cursor = 0usize;
-    let mut injected = false;
-
-    while let Some(rel_open) = text[cursor..].find(open_ch) {
-        let open_idx = cursor + rel_open;
-        let after_open = open_idx + open_len;
-        let Some(rel_close) = text[after_open..].find(close_ch) else {
-            break;
-        };
-        let close_idx = after_open + rel_close;
-        if let Ok(idx) = text[after_open..close_idx].parse::<usize>()
-            && let Some(&(label, url)) = accepted.get(idx)
-        {
-            if open_idx > cursor {
-                out.push(InlineSpan::Text(text[cursor..open_idx].to_string()));
-            }
-            out.push(InlineSpan::Link {
-                label: label.to_string(),
-                url: url.to_string(),
-            });
-            injected = true;
-            cursor = close_idx + close_len;
-            continue;
-        }
-        cursor = after_open;
-    }
-
-    if !injected {
-        return (vec![InlineSpan::Text(text.to_string())], false);
-    }
-    if cursor < text.len() {
-        out.push(InlineSpan::Text(text[cursor..].to_string()));
-    }
-    (out, true)
-}
-
-fn restore_sentinels_plain(
-    text: &str,
-    open_ch: char,
-    close_ch: char,
-    accepted: &[(&str, &str)],
-) -> String {
-    if !text.contains(open_ch) {
-        return text.to_string();
-    }
-    let open_len = open_ch.len_utf8();
-    let close_len = close_ch.len_utf8();
-    let mut out = String::with_capacity(text.len());
-    let mut cursor = 0usize;
-
-    while let Some(rel_open) = text[cursor..].find(open_ch) {
-        let open_idx = cursor + rel_open;
-        let after_open = open_idx + open_len;
-        let Some(rel_close) = text[after_open..].find(close_ch) else {
-            break;
-        };
-        let close_idx = after_open + rel_close;
-        if let Ok(idx) = text[after_open..close_idx].parse::<usize>()
-            && let Some(&(label, _)) = accepted.get(idx)
-        {
-            out.push_str(&text[cursor..open_idx]);
-            out.push_str(label);
-            cursor = close_idx + close_len;
-            continue;
-        }
-        out.push_str(&text[cursor..after_open]);
-        cursor = after_open;
-    }
-    out.push_str(&text[cursor..]);
-    out
 }
 
 fn render_spans_html(out: &mut String, spans: &[InlineSpan]) {
@@ -550,8 +313,132 @@ struct ParsedMarkdown {
 }
 
 fn parse_markdown_document(input: &str) -> ParsedMarkdown {
-    let normalized = input.replace("\r\n", "\n").replace('\r', "\n");
-    let lines: Vec<&str> = normalized.split('\n').collect();
+    parse_markdown_document_with_mentions(input, &[])
+}
+
+fn normalize_with_mention_ranges<'a>(
+    input: &str,
+    ranges: &'a [MentionRangeTarget],
+) -> (String, Vec<(usize, usize, &'a str)>) {
+    if ranges.is_empty() {
+        return (input.replace("\r\n", "\n").replace('\r', "\n"), Vec::new());
+    }
+
+    let mut valid: Vec<&MentionRangeTarget> = ranges
+        .iter()
+        .filter(|r| {
+            r.start_byte < r.end_byte
+                && r.end_byte <= input.len()
+                && input.is_char_boundary(r.start_byte)
+                && input.is_char_boundary(r.end_byte)
+                && !input[r.start_byte..r.end_byte].contains(['\r', '\n'])
+                && is_safe_link_url(r.matrix_to_url.trim())
+        })
+        .collect();
+    valid.sort_by(|a, b| {
+        a.start_byte
+            .cmp(&b.start_byte)
+            .then_with(|| b.end_byte.cmp(&a.end_byte))
+    });
+    let mut non_overlapping: Vec<&MentionRangeTarget> = Vec::with_capacity(valid.len());
+    let mut last_end = 0usize;
+    for r in valid {
+        if r.start_byte < last_end {
+            continue;
+        }
+        non_overlapping.push(r);
+        last_end = r.end_byte;
+    }
+
+    let bytes = input.as_bytes();
+    let mut normalized = String::with_capacity(input.len());
+    let mut orig_to_norm = vec![0usize; bytes.len() + 1];
+    let mut i = 0usize;
+    while i < bytes.len() {
+        orig_to_norm[i] = normalized.len();
+        if bytes[i] == b'\r' {
+            normalized.push('\n');
+            if i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
+                orig_to_norm[i + 1] = normalized.len();
+                i += 2;
+            } else {
+                i += 1;
+            }
+        } else {
+            let ch = input[i..].chars().next().unwrap();
+            let len = ch.len_utf8();
+            normalized.push(ch);
+            for k in 1..len {
+                orig_to_norm[i + k] = normalized.len();
+            }
+            i += len;
+        }
+    }
+    orig_to_norm[bytes.len()] = normalized.len();
+
+    let norm_mentions = non_overlapping
+        .into_iter()
+        .map(|r| {
+            (
+                orig_to_norm[r.start_byte],
+                orig_to_norm[r.end_byte],
+                r.matrix_to_url.trim(),
+            )
+        })
+        .collect();
+    (normalized, norm_mentions)
+}
+
+fn split_lines_with_offsets(normalized: &str) -> Vec<(usize, &str)> {
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    for line in normalized.split('\n') {
+        out.push((start, line));
+        start += line.len() + 1;
+    }
+    out
+}
+
+fn project_lines_mentions<'a>(
+    lines: &[(usize, &str)],
+    norm_mentions: &[(usize, usize, &'a str)],
+) -> (String, Vec<(usize, usize, &'a str)>) {
+    let mut joined = String::new();
+    let mut projected = Vec::new();
+    let mut m_cursor = 0usize;
+    for (idx, &(line_start, line_text)) in lines.iter().enumerate() {
+        if idx > 0 {
+            joined.push('\n');
+        }
+        let joined_line_start = joined.len();
+        joined.push_str(line_text);
+        let line_end = line_start + line_text.len();
+        while m_cursor < norm_mentions.len() && norm_mentions[m_cursor].1 <= line_start {
+            m_cursor += 1;
+        }
+        let mut scan = m_cursor;
+        while scan < norm_mentions.len() && norm_mentions[scan].0 < line_end {
+            let (ms, me, url) = norm_mentions[scan];
+            if ms >= line_start && me <= line_end {
+                projected.push((
+                    joined_line_start + (ms - line_start),
+                    joined_line_start + (me - line_start),
+                    url,
+                ));
+            }
+            scan += 1;
+        }
+        m_cursor = scan;
+    }
+    (joined, projected)
+}
+
+fn parse_markdown_document_with_mentions(
+    input: &str,
+    ranges: &[MentionRangeTarget],
+) -> ParsedMarkdown {
+    let (normalized, norm_mentions) = normalize_with_mention_ranges(input, ranges);
+    let lines = split_lines_with_offsets(&normalized);
 
     // Precompute suffix maximum closing-fence lengths in O(N) so unmatched opening fences
     // fail in O(1), while matched fences jump `i = end + 1`, guaranteeing strict O(N) time.
@@ -562,7 +449,7 @@ fn parse_markdown_document(input: &str) -> ParsedMarkdown {
     for idx in (0..lines.len()).rev() {
         max_close_backtick[idx] = suffix_bt;
         max_close_tilde[idx] = suffix_tl;
-        if let Some((ch, len)) = parse_fence_close_len(lines[idx]) {
+        if let Some((ch, len)) = parse_fence_close_len(lines[idx].1) {
             if ch == '`' {
                 suffix_bt = suffix_bt.max(len);
             } else {
@@ -572,13 +459,15 @@ fn parse_markdown_document(input: &str) -> ParsedMarkdown {
     }
 
     let mut blocks = Vec::new();
-    let mut prose_lines: Vec<&str> = Vec::new();
+    let mut prose_lines: Vec<(usize, &str)> = Vec::new();
     let mut has_explicit_markup = false;
     let mut i = 0;
 
     while i < lines.len() {
+        let (line_start, line) = lines[i];
+
         // 1. Fenced code block (``` or ~~~)
-        if let Some((fence_char, fence_len, lang)) = parse_fence_open(lines[i]) {
+        if let Some((fence_char, fence_len, lang)) = parse_fence_open(line) {
             let max_after = if fence_char == '`' {
                 max_close_backtick[i]
             } else {
@@ -588,15 +477,24 @@ fn parse_markdown_document(input: &str) -> ParsedMarkdown {
                 let mut close_idx = None;
                 let mut j = i + 1;
                 while j < lines.len() {
-                    if is_fence_close(lines[j], fence_char, fence_len) {
+                    if is_fence_close(lines[j].1, fence_char, fence_len) {
                         close_idx = Some(j);
                         break;
                     }
                     j += 1;
                 }
                 if let Some(end) = close_idx {
-                    flush_prose_lines(&mut blocks, &mut prose_lines, &mut has_explicit_markup);
-                    let code = lines[i + 1..end].join("\n");
+                    flush_prose_lines(
+                        &mut blocks,
+                        &mut prose_lines,
+                        &norm_mentions,
+                        &mut has_explicit_markup,
+                    );
+                    let code = lines[i + 1..end]
+                        .iter()
+                        .map(|&(_, l)| l)
+                        .collect::<Vec<_>>()
+                        .join("\n");
                     blocks.push(RichBlock::CodeBlock {
                         language: lang,
                         code,
@@ -609,19 +507,24 @@ fn parse_markdown_document(input: &str) -> ParsedMarkdown {
         }
 
         // 2. Blockquote (`> text` or `>`)
-        if strip_blockquote_prefix(lines[i]).is_some() {
-            flush_prose_lines(&mut blocks, &mut prose_lines, &mut has_explicit_markup);
-            let mut quote_lines = Vec::new();
+        if strip_blockquote_prefix_with_offset(line).is_some() {
+            flush_prose_lines(
+                &mut blocks,
+                &mut prose_lines,
+                &norm_mentions,
+                &mut has_explicit_markup,
+            );
+            let mut quote_lines: Vec<(usize, &str)> = Vec::new();
             while i < lines.len() {
-                if let Some(q) = strip_blockquote_prefix(lines[i]) {
-                    quote_lines.push(q);
+                if let Some((delta, q)) = strip_blockquote_prefix_with_offset(lines[i].1) {
+                    quote_lines.push((lines[i].0 + delta, q));
                     i += 1;
                 } else {
                     break;
                 }
             }
-            let joined = quote_lines.join("\n");
-            let (spans, _) = parse_inline_markdown(&joined);
+            let (joined, quote_mentions) = project_lines_mentions(&quote_lines, &norm_mentions);
+            let (spans, _) = parse_inline_markdown_with_mentions(&joined, &quote_mentions);
             if !spans.is_empty() {
                 blocks.push(RichBlock::Quote { spans });
                 has_explicit_markup = true;
@@ -630,12 +533,19 @@ fn parse_markdown_document(input: &str) -> ParsedMarkdown {
         }
 
         // 3. Bullet list (`- item` or `* item`)
-        if strip_bullet_prefix(lines[i]).is_some() {
-            flush_prose_lines(&mut blocks, &mut prose_lines, &mut has_explicit_markup);
+        if strip_bullet_prefix_with_offset(line).is_some() {
+            flush_prose_lines(
+                &mut blocks,
+                &mut prose_lines,
+                &norm_mentions,
+                &mut has_explicit_markup,
+            );
             let mut items = Vec::new();
             while i < lines.len() {
-                if let Some(item_text) = strip_bullet_prefix(lines[i]) {
-                    let (spans, _) = parse_inline_markdown(item_text);
+                if let Some((delta, item_text)) = strip_bullet_prefix_with_offset(lines[i].1) {
+                    let (_, item_mentions) =
+                        project_lines_mentions(&[(lines[i].0 + delta, item_text)], &norm_mentions);
+                    let (spans, _) = parse_inline_markdown_with_mentions(item_text, &item_mentions);
                     if !spans.is_empty() {
                         items.push(spans);
                     }
@@ -652,12 +562,19 @@ fn parse_markdown_document(input: &str) -> ParsedMarkdown {
         }
 
         // 4. Ordered list (`1. item`, `2. item`)
-        if let Some((start_num, _)) = strip_ordered_prefix(lines[i]) {
-            flush_prose_lines(&mut blocks, &mut prose_lines, &mut has_explicit_markup);
+        if let Some((start_num, _, _)) = strip_ordered_prefix_with_offset(line) {
+            flush_prose_lines(
+                &mut blocks,
+                &mut prose_lines,
+                &norm_mentions,
+                &mut has_explicit_markup,
+            );
             let mut items = Vec::new();
             while i < lines.len() {
-                if let Some((_, item_text)) = strip_ordered_prefix(lines[i]) {
-                    let (spans, _) = parse_inline_markdown(item_text);
+                if let Some((_, delta, item_text)) = strip_ordered_prefix_with_offset(lines[i].1) {
+                    let (_, item_mentions) =
+                        project_lines_mentions(&[(lines[i].0 + delta, item_text)], &norm_mentions);
+                    let (spans, _) = parse_inline_markdown_with_mentions(item_text, &item_mentions);
                     if !spans.is_empty() {
                         items.push(spans);
                     }
@@ -676,29 +593,40 @@ fn parse_markdown_document(input: &str) -> ParsedMarkdown {
             continue;
         }
 
-        prose_lines.push(lines[i]);
+        prose_lines.push((line_start, line));
         i += 1;
     }
 
-    flush_prose_lines(&mut blocks, &mut prose_lines, &mut has_explicit_markup);
+    flush_prose_lines(
+        &mut blocks,
+        &mut prose_lines,
+        &norm_mentions,
+        &mut has_explicit_markup,
+    );
     ParsedMarkdown {
         blocks,
         has_explicit_markup,
     }
 }
 
-fn strip_blockquote_prefix(line: &str) -> Option<&str> {
+fn strip_blockquote_prefix_with_offset(line: &str) -> Option<(usize, &str)> {
     let trimmed = line.trim_start_matches(' ');
-    if line.len() - trimmed.len() > 3 {
+    let leading = line.len() - trimmed.len();
+    if leading > 3 {
         return None;
     }
     let after = trimmed.strip_prefix('>')?;
-    Some(after.strip_prefix(' ').unwrap_or(after))
+    if let Some(rest) = after.strip_prefix(' ') {
+        Some((leading + 2, rest))
+    } else {
+        Some((leading + 1, after))
+    }
 }
 
-fn strip_bullet_prefix(line: &str) -> Option<&str> {
+fn strip_bullet_prefix_with_offset(line: &str) -> Option<(usize, &str)> {
     let trimmed = line.trim_start_matches(' ');
-    if line.len() - trimmed.len() > 3 {
+    let leading = line.len() - trimmed.len();
+    if leading > 3 {
         return None;
     }
     if let Some(rest) = trimmed
@@ -706,14 +634,15 @@ fn strip_bullet_prefix(line: &str) -> Option<&str> {
         .or_else(|| trimmed.strip_prefix("* "))
         && !rest.trim().is_empty()
     {
-        return Some(rest);
+        return Some((leading + 2, rest));
     }
     None
 }
 
-fn strip_ordered_prefix(line: &str) -> Option<(u32, &str)> {
+fn strip_ordered_prefix_with_offset(line: &str) -> Option<(u32, usize, &str)> {
     let trimmed = line.trim_start_matches(' ');
-    if line.len() - trimmed.len() > 3 {
+    let leading = line.len() - trimmed.len();
+    if leading > 3 {
         return None;
     }
     let digit_len = trimmed.bytes().take_while(|b| b.is_ascii_digit()).count();
@@ -726,7 +655,7 @@ fn strip_ordered_prefix(line: &str) -> Option<(u32, &str)> {
         return None;
     }
     let num: u32 = trimmed[..digit_len].parse().ok()?;
-    Some((num, rest))
+    Some((num, leading + digit_len + 2, rest))
 }
 
 fn parse_fence_close_len(line: &str) -> Option<(char, usize)> {
@@ -786,24 +715,26 @@ fn is_fence_close(line: &str, fence_char: char, min_len: usize) -> bool {
 
 fn flush_prose_lines(
     blocks: &mut Vec<RichBlock>,
-    prose_lines: &mut Vec<&str>,
+    prose_lines: &mut Vec<(usize, &str)>,
+    norm_mentions: &[(usize, usize, &str)],
     has_explicit_markup: &mut bool,
 ) {
     if prose_lines.is_empty() {
         return;
     }
     // Trim blank separator lines adjacent to fenced/block elements in O(N) via slice bounds.
-    let Some(first) = prose_lines.iter().position(|l| !l.is_empty()) else {
+    let Some(first) = prose_lines.iter().position(|&(_, l)| !l.is_empty()) else {
         prose_lines.clear();
         return;
     };
     let last = prose_lines
         .iter()
-        .rposition(|l| !l.is_empty())
+        .rposition(|&(_, l)| !l.is_empty())
         .unwrap_or(first);
-    let joined = prose_lines[first..=last].join("\n");
+    let (joined, prose_mentions) =
+        project_lines_mentions(&prose_lines[first..=last], norm_mentions);
     prose_lines.clear();
-    let (spans, explicit) = parse_inline_markdown(&joined);
+    let (spans, explicit) = parse_inline_markdown_with_mentions(&joined, &prose_mentions);
     if explicit {
         *has_explicit_markup = true;
     }
@@ -819,26 +750,31 @@ fn flush_prose_lines(
 ///    (`pair_spoilers_across_tokens`), preserving and masking any code spans enclosed inside a
 ///    spoiler (`||secret `code`||`, `` ||prefix `a || b` suffix|| ``).
 /// 3. Parses `**bold**`, `~~strike~~`, `<u>underline</u>`, `*italic*`, `[label](url)` links,
-///    and bare `http://` / `https://` auto-links in remaining segments using pre-indexed
-///    delimiter positions and monotonic cursors (guaranteed O(N)).
-fn parse_inline_markdown(text: &str) -> (Vec<InlineSpan>, bool) {
+///    bare `http://` / `https://` auto-links, and exact composer-bound mention ranges in remaining
+///    plain-text segments using pre-indexed delimiter positions and monotonic cursors (strict O(N)).
+fn parse_inline_markdown_with_mentions(
+    text: &str,
+    mentions: &[(usize, usize, &str)],
+) -> (Vec<InlineSpan>, bool) {
     let tokens = split_inline_code(text);
     let primary_split = pair_spoilers_across_tokens(&tokens);
     let mut out = Vec::new();
     let mut has_explicit = false;
+    let mut mention_cursor = 0usize;
 
     for seg in primary_split {
         match seg {
-            InlineSpan::Code(c) => {
+            PrimarySegment::Code(c) => {
                 has_explicit = true;
                 out.push(InlineSpan::Code(c));
             }
-            InlineSpan::Spoiler(s) => {
+            PrimarySegment::Spoiler(s) => {
                 has_explicit = true;
                 out.push(InlineSpan::Spoiler(s));
             }
-            InlineSpan::Text(raw) => {
-                let (parsed, explicit) = parse_non_code_inline(&raw);
+            PrimarySegment::Text { start, text: raw } => {
+                let (parsed, explicit) =
+                    parse_non_code_inline(raw, start, mentions, &mut mention_cursor);
                 if explicit {
                     has_explicit = true;
                 }
@@ -849,25 +785,30 @@ fn parse_inline_markdown(text: &str) -> (Vec<InlineSpan>, bool) {
                     }
                 }
             }
-            other => out.push(other),
         }
     }
     (out, has_explicit)
 }
 
 enum InlineToken<'a> {
-    Text(&'a str),
+    Text { start: usize, text: &'a str },
     Code { raw: &'a str, code: String },
 }
 
-/// Stage 1 (CommonMark Section 6.1): split `text` into literal text slices and matched
-/// backtick code spans in strict O(N) time.
+enum PrimarySegment<'a> {
+    Text { start: usize, text: &'a str },
+    Code(String),
+    Spoiler(String),
+}
+
+/// Stage 1 (CommonMark Section 6.1): split `text` into literal text slices (with exact byte
+/// start offsets) and matched backtick code spans in strict O(N) time.
 fn split_inline_code(text: &str) -> Vec<InlineToken<'_>> {
     if text.is_empty() {
         return Vec::new();
     }
     if !text.contains('`') {
-        return vec![InlineToken::Text(text)];
+        return vec![InlineToken::Text { start: 0, text }];
     }
 
     let bytes = text.as_bytes();
@@ -930,7 +871,10 @@ fn split_inline_code(text: &str) -> Vec<InlineToken<'_>> {
                 };
                 if !code.is_empty() {
                     if start > text_start {
-                        tokens.push(InlineToken::Text(&text[text_start..start]));
+                        tokens.push(InlineToken::Text {
+                            start: text_start,
+                            text: &text[text_start..start],
+                        });
                     }
                     tokens.push(InlineToken::Code {
                         raw: &text[start..close_end],
@@ -946,17 +890,21 @@ fn split_inline_code(text: &str) -> Vec<InlineToken<'_>> {
     }
 
     if text_start < text.len() {
-        tokens.push(InlineToken::Text(&text[text_start..]));
+        tokens.push(InlineToken::Text {
+            start: text_start,
+            text: &text[text_start..],
+        });
     }
     tokens
 }
 
 /// Stage 2 (ADR-0010): pair `||...||` spoiler delimiters strictly across `InlineToken::Text`
-/// tokens in O(N) time, masking any enclosed `InlineToken::Code` spans inside the spoiler.
-fn pair_spoilers_across_tokens(tokens: &[InlineToken<'_>]) -> Vec<InlineSpan> {
+/// tokens in O(N) time, masking any enclosed `InlineToken::Code` spans inside the spoiler and
+/// preserving exact byte offsets for every surviving plain-text slice.
+fn pair_spoilers_across_tokens<'a>(tokens: &[InlineToken<'a>]) -> Vec<PrimarySegment<'a>> {
     let mut text_pipes: Vec<(usize, usize)> = Vec::new();
     for (tok_idx, tok) in tokens.iter().enumerate() {
-        if let InlineToken::Text(s) = tok {
+        if let InlineToken::Text { text: s, .. } = tok {
             let bytes = s.as_bytes();
             let mut i = 0;
             while i < bytes.len() {
@@ -977,69 +925,102 @@ fn pair_spoilers_across_tokens(tokens: &[InlineToken<'_>]) -> Vec<InlineSpan> {
         return tokens
             .iter()
             .map(|tok| match tok {
-                InlineToken::Text(s) => InlineSpan::Text((*s).to_string()),
-                InlineToken::Code { code, .. } => InlineSpan::Code(code.clone()),
+                InlineToken::Text { start, text } => PrimarySegment::Text {
+                    start: *start,
+                    text,
+                },
+                InlineToken::Code { code, .. } => PrimarySegment::Code(code.clone()),
             })
             .collect();
     }
 
-    let mut spans: Vec<InlineSpan> = Vec::new();
-    let mut text_buf = String::new();
+    let mut segments: Vec<PrimarySegment<'a>> = Vec::new();
     let mut pipe_cursor = 0;
     let mut tok_idx = 0;
     let mut byte_pos = 0;
+    let mut seg_start = 0;
 
     while tok_idx < tokens.len() {
         match &tokens[tok_idx] {
             InlineToken::Code { code, .. } => {
-                if !text_buf.is_empty() {
-                    push_text_span(&mut spans, std::mem::take(&mut text_buf));
-                }
-                spans.push(InlineSpan::Code(code.clone()));
+                segments.push(PrimarySegment::Code(code.clone()));
                 tok_idx += 1;
                 byte_pos = 0;
+                seg_start = 0;
             }
-            InlineToken::Text(s) => {
+            InlineToken::Text {
+                start: tok_start,
+                text: s,
+            } => {
                 while pipe_cursor < text_pipes.len()
                     && text_pipes[pipe_cursor] < (tok_idx, byte_pos)
                 {
                     pipe_cursor += 1;
                 }
                 let Some(&(pipe_tok, open_off)) = text_pipes.get(pipe_cursor) else {
-                    text_buf.push_str(&s[byte_pos..]);
+                    if seg_start < s.len() {
+                        segments.push(PrimarySegment::Text {
+                            start: *tok_start + seg_start,
+                            text: &s[seg_start..],
+                        });
+                    }
                     tok_idx += 1;
                     byte_pos = 0;
+                    seg_start = 0;
                     continue;
                 };
                 if pipe_tok != tok_idx {
-                    text_buf.push_str(&s[byte_pos..]);
+                    if seg_start < s.len() {
+                        segments.push(PrimarySegment::Text {
+                            start: *tok_start + seg_start,
+                            text: &s[seg_start..],
+                        });
+                    }
                     tok_idx += 1;
                     byte_pos = 0;
+                    seg_start = 0;
                     continue;
                 }
 
-                text_buf.push_str(&s[byte_pos..open_off]);
-
                 let Some(&(close_tok, close_off)) = text_pipes.get(pipe_cursor + 1) else {
                     // Unmatched trailing `||`: emit rest of this text token literally.
-                    text_buf.push_str(&s[open_off..]);
+                    if seg_start < s.len() {
+                        segments.push(PrimarySegment::Text {
+                            start: *tok_start + seg_start,
+                            text: &s[seg_start..],
+                        });
+                    }
                     tok_idx += 1;
                     byte_pos = 0;
+                    seg_start = 0;
                     pipe_cursor += 1;
                     continue;
                 };
 
                 if close_tok == tok_idx && close_off == open_off + 2 {
-                    // Empty `||||`: consume both delimiters literally so it never skews the
-                    // parity of subsequent `||...||` spoilers in the same paragraph.
-                    text_buf.push_str("||||");
+                    // Empty `||||`: keep it contiguous inside the current literal text slice so
+                    // it never skews the parity of subsequent `||...||` spoilers.
                     byte_pos = close_off + 2;
                     pipe_cursor += 2;
                     if byte_pos >= s.len() {
+                        if seg_start < s.len() {
+                            segments.push(PrimarySegment::Text {
+                                start: *tok_start + seg_start,
+                                text: &s[seg_start..],
+                            });
+                        }
                         tok_idx += 1;
                         byte_pos = 0;
+                        seg_start = 0;
                     }
                     continue;
+                }
+
+                if open_off > seg_start {
+                    segments.push(PrimarySegment::Text {
+                        start: *tok_start + seg_start,
+                        text: &s[seg_start..open_off],
+                    });
                 }
 
                 let mut spoiler_buf = String::new();
@@ -1049,37 +1030,33 @@ fn pair_spoilers_across_tokens(tokens: &[InlineToken<'_>]) -> Vec<InlineSpan> {
                     spoiler_buf.push_str(&s[open_off + 2..]);
                     for mid_tok in &tokens[(tok_idx + 1)..close_tok] {
                         match mid_tok {
-                            InlineToken::Text(mid_s) => spoiler_buf.push_str(mid_s),
+                            InlineToken::Text { text: mid_s, .. } => spoiler_buf.push_str(mid_s),
                             InlineToken::Code { raw, .. } => spoiler_buf.push_str(raw),
                         }
                     }
-                    if let InlineToken::Text(close_s) = tokens[close_tok] {
+                    if let InlineToken::Text { text: close_s, .. } = tokens[close_tok] {
                         spoiler_buf.push_str(&close_s[..close_off]);
                     }
                 }
 
-                if !text_buf.is_empty() {
-                    push_text_span(&mut spans, std::mem::take(&mut text_buf));
-                }
-                spans.push(InlineSpan::Spoiler(spoiler_buf));
+                segments.push(PrimarySegment::Spoiler(spoiler_buf));
 
                 tok_idx = close_tok;
                 byte_pos = close_off + 2;
+                seg_start = byte_pos;
                 pipe_cursor += 2;
-                if let InlineToken::Text(close_s) = tokens[tok_idx]
+                if let InlineToken::Text { text: close_s, .. } = tokens[tok_idx]
                     && byte_pos >= close_s.len()
                 {
                     tok_idx += 1;
                     byte_pos = 0;
+                    seg_start = 0;
                 }
             }
         }
     }
 
-    if !text_buf.is_empty() {
-        push_text_span(&mut spans, text_buf);
-    }
-    spans
+    segments
 }
 
 /// Pre-indexed monotonic lookup for closing delimiters to guarantee O(N) worst-case runtime
@@ -1190,20 +1167,18 @@ impl DelimiterIndex {
     }
 }
 
-fn parse_non_code_inline(text: &str) -> (Vec<InlineSpan>, bool) {
+fn parse_non_code_inline(
+    text: &str,
+    base_offset: usize,
+    mentions: &[(usize, usize, &str)],
+    mention_cursor: &mut usize,
+) -> (Vec<InlineSpan>, bool) {
     let bytes = text.as_bytes();
     let mut index = DelimiterIndex::build(text);
     let mut spans: Vec<InlineSpan> = Vec::new();
-    let mut text_buf = String::new();
+    let mut plain_start = 0usize;
     let mut has_explicit = false;
     let mut i = 0;
-
-    let flush_buf = |spans: &mut Vec<InlineSpan>, text_buf: &mut String| {
-        if !text_buf.is_empty() {
-            let chunk = std::mem::take(text_buf);
-            push_autolinked_text(spans, &chunk);
-        }
-    };
 
     while i < bytes.len() {
         // 1. Bold: `**text**`
@@ -1216,14 +1191,23 @@ fn parse_non_code_inline(text: &str) -> (Vec<InlineSpan>, bool) {
             ) {
                 let inner = &text[content_start..close];
                 if !inner.is_empty() && !inner.starts_with(' ') && !inner.ends_with(' ') {
-                    flush_buf(&mut spans, &mut text_buf);
+                    if i > plain_start {
+                        push_autolinked_text_with_mentions(
+                            &mut spans,
+                            &text[plain_start..i],
+                            base_offset + plain_start,
+                            mentions,
+                            mention_cursor,
+                            &mut has_explicit,
+                        );
+                    }
                     spans.push(InlineSpan::Bold(inner.to_string()));
                     has_explicit = true;
                     i = close + 2;
+                    plain_start = i;
                     continue;
                 }
             }
-            text_buf.push_str("**");
             i += 2;
             continue;
         }
@@ -1238,14 +1222,23 @@ fn parse_non_code_inline(text: &str) -> (Vec<InlineSpan>, bool) {
             ) {
                 let inner = &text[content_start..close];
                 if !inner.is_empty() && !inner.starts_with(' ') && !inner.ends_with(' ') {
-                    flush_buf(&mut spans, &mut text_buf);
+                    if i > plain_start {
+                        push_autolinked_text_with_mentions(
+                            &mut spans,
+                            &text[plain_start..i],
+                            base_offset + plain_start,
+                            mentions,
+                            mention_cursor,
+                            &mut has_explicit,
+                        );
+                    }
                     spans.push(InlineSpan::Strikethrough(inner.to_string()));
                     has_explicit = true;
                     i = close + 2;
+                    plain_start = i;
                     continue;
                 }
             }
-            text_buf.push_str("~~");
             i += 2;
             continue;
         }
@@ -1258,14 +1251,23 @@ fn parse_non_code_inline(text: &str) -> (Vec<InlineSpan>, bool) {
             {
                 let inner = &text[content_start..close];
                 if !inner.is_empty() {
-                    flush_buf(&mut spans, &mut text_buf);
+                    if i > plain_start {
+                        push_autolinked_text_with_mentions(
+                            &mut spans,
+                            &text[plain_start..i],
+                            base_offset + plain_start,
+                            mentions,
+                            mention_cursor,
+                            &mut has_explicit,
+                        );
+                    }
                     spans.push(InlineSpan::Underline(inner.to_string()));
                     has_explicit = true;
                     i = close + 4;
+                    plain_start = i;
                     continue;
                 }
             }
-            text_buf.push_str(&text[i..i + 3]);
             i += 3;
             continue;
         }
@@ -1287,14 +1289,23 @@ fn parse_non_code_inline(text: &str) -> (Vec<InlineSpan>, bool) {
                 let inner = &text[content_start..close];
                 if !inner.is_empty() && !inner.starts_with(' ') && !inner.ends_with(' ') && !has_nl
                 {
-                    flush_buf(&mut spans, &mut text_buf);
+                    if i > plain_start {
+                        push_autolinked_text_with_mentions(
+                            &mut spans,
+                            &text[plain_start..i],
+                            base_offset + plain_start,
+                            mentions,
+                            mention_cursor,
+                            &mut has_explicit,
+                        );
+                    }
                     spans.push(InlineSpan::Italic(inner.to_string()));
                     has_explicit = true;
                     i = close + 1;
+                    plain_start = i;
                     continue;
                 }
             }
-            text_buf.push('*');
             i += 1;
             continue;
         }
@@ -1343,76 +1354,100 @@ fn parse_non_code_inline(text: &str) -> (Vec<InlineSpan>, bool) {
                                 || (url_bytes.len() > 7
                                     && url_bytes[..7].eq_ignore_ascii_case(b"mailto:"));
                             if has_safe_scheme {
-                                flush_buf(&mut spans, &mut text_buf);
+                                if i > plain_start {
+                                    push_autolinked_text_with_mentions(
+                                        &mut spans,
+                                        &text[plain_start..i],
+                                        base_offset + plain_start,
+                                        mentions,
+                                        mention_cursor,
+                                        &mut has_explicit,
+                                    );
+                                }
                                 spans.push(InlineSpan::Link {
                                     label: format_anti_spoof_label(label, url),
                                     url: url.to_string(),
                                 });
                                 has_explicit = true;
                                 i = paren_pos + 1;
+                                plain_start = i;
                                 continue;
                             }
                         }
                     }
                 }
             }
-            text_buf.push('[');
             i += 1;
             continue;
         }
 
         let ch = text[i..].chars().next().unwrap();
-        text_buf.push(ch);
         i += ch.len_utf8();
     }
 
-    flush_buf(&mut spans, &mut text_buf);
+    if plain_start < bytes.len() {
+        push_autolinked_text_with_mentions(
+            &mut spans,
+            &text[plain_start..],
+            base_offset + plain_start,
+            mentions,
+            mention_cursor,
+            &mut has_explicit,
+        );
+    }
     (spans, has_explicit)
 }
 
-/// Auto-links bare `https://...` and `http://...` URLs in plain text spans in strict O(N)
-/// using a single-pass `"://"` search (never scanning the suffix twice per URL).
 fn push_autolinked_text(spans: &mut Vec<InlineSpan>, text: &str) {
-    let mut rest = text;
-    while !rest.is_empty() {
-        let Some(sep_pos) = rest.find("://") else {
-            push_text_span(spans, rest.to_string());
+    let mut cursor = 0usize;
+    let mut unused = false;
+    push_autolinked_text_with_mentions(spans, text, 0, &[], &mut cursor, &mut unused);
+}
+
+/// Auto-links bare `https://...` and `http://...` URLs and emits exact composer-bound mention
+/// pills strictly inside surviving plain-text spans in strict O(N).
+fn push_autolinked_text_with_mentions(
+    spans: &mut Vec<InlineSpan>,
+    text: &str,
+    base_offset: usize,
+    mentions: &[(usize, usize, &str)],
+    mention_cursor: &mut usize,
+    has_explicit: &mut bool,
+) {
+    let mut scan = 0usize;
+    let mut plain_start = 0usize;
+    while scan < text.len() {
+        let Some(rel_sep) = text[scan..].find("://") else {
             break;
         };
+        let sep_pos = scan + rel_sep;
 
-        let scheme_start = if sep_pos >= 5 && &rest.as_bytes()[sep_pos - 5..sep_pos] == b"https" {
+        let scheme_start = if sep_pos >= 5 && &text.as_bytes()[sep_pos - 5..sep_pos] == b"https" {
             Some(sep_pos - 5)
-        } else if sep_pos >= 4 && &rest.as_bytes()[sep_pos - 4..sep_pos] == b"http" {
+        } else if sep_pos >= 4 && &text.as_bytes()[sep_pos - 4..sep_pos] == b"http" {
             Some(sep_pos - 4)
         } else {
             None
         };
 
-        let Some(pos) = scheme_start else {
-            let advance = sep_pos + 3;
-            push_text_span(spans, rest[..advance].to_string());
-            rest = &rest[advance..];
+        let Some(pos) = scheme_start.filter(|&p| p >= scan) else {
+            scan = sep_pos + 3;
             continue;
         };
 
         // Ensure URL is not glued to an alphanumeric prefix (e.g. `foohttps://...`).
         let valid_boundary = pos == 0
-            || !rest[..pos]
+            || !text[..pos]
                 .chars()
                 .next_back()
                 .is_some_and(|c| c.is_ascii_alphanumeric());
 
         if !valid_boundary {
-            let advance = sep_pos + 3;
-            push_text_span(spans, rest[..advance].to_string());
-            rest = &rest[advance..];
+            scan = sep_pos + 3;
             continue;
         }
 
-        if pos > 0 {
-            push_text_span(spans, rest[..pos].to_string());
-        }
-        let after = &rest[pos..];
+        let after = &text[pos..];
         let raw_end = after
             .find(|c: char| c.is_whitespace() || matches!(c, '<' | '>' | '"' | '\''))
             .unwrap_or(after.len());
@@ -1420,15 +1455,81 @@ fn push_autolinked_text(spans: &mut Vec<InlineSpan>, text: &str) {
         let trimmed_url = trim_trailing_url_punctuation(raw_url);
         let scheme_len = sep_pos - pos + 3;
         if trimmed_url.len() > scheme_len && is_safe_link_url(trimmed_url) {
+            if pos > plain_start {
+                push_plain_text_with_mentions(
+                    spans,
+                    &text[plain_start..pos],
+                    base_offset + plain_start,
+                    mentions,
+                    mention_cursor,
+                    has_explicit,
+                );
+            }
             spans.push(InlineSpan::Link {
                 label: trimmed_url.to_string(),
                 url: trimmed_url.to_string(),
             });
-            rest = &after[trimmed_url.len()..];
+            scan = pos + trimmed_url.len();
+            plain_start = scan;
         } else {
-            push_text_span(spans, raw_url.to_string());
-            rest = &after[raw_end..];
+            scan = pos + raw_end;
         }
+    }
+
+    if plain_start < text.len() {
+        push_plain_text_with_mentions(
+            spans,
+            &text[plain_start..],
+            base_offset + plain_start,
+            mentions,
+            mention_cursor,
+            has_explicit,
+        );
+    }
+}
+
+fn push_plain_text_with_mentions(
+    spans: &mut Vec<InlineSpan>,
+    piece: &str,
+    piece_start: usize,
+    mentions: &[(usize, usize, &str)],
+    mention_cursor: &mut usize,
+    has_explicit: &mut bool,
+) {
+    if mentions.is_empty() {
+        push_text_span(spans, piece.to_string());
+        return;
+    }
+    let piece_end = piece_start + piece.len();
+    while *mention_cursor < mentions.len() && mentions[*mention_cursor].1 <= piece_start {
+        *mention_cursor += 1;
+    }
+    let mut local_cursor = 0usize;
+    while *mention_cursor < mentions.len() && mentions[*mention_cursor].0 < piece_end {
+        let (ms, me, url) = mentions[*mention_cursor];
+        if ms >= piece_start && me <= piece_end {
+            let rel_s = ms - piece_start;
+            let rel_e = me - piece_start;
+            if rel_s > local_cursor {
+                push_text_span(spans, piece[local_cursor..rel_s].to_string());
+            }
+            spans.push(InlineSpan::Link {
+                label: piece[rel_s..rel_e].to_string(),
+                url: url.to_string(),
+            });
+            *has_explicit = true;
+            local_cursor = rel_e;
+            *mention_cursor += 1;
+        } else if me <= piece_end {
+            // Mention began before this plain-text piece (e.g. overlapped a protected span): skip.
+            *mention_cursor += 1;
+        } else {
+            // Mention extends past this plain-text piece into a protected/formatted span: stop here.
+            break;
+        }
+    }
+    if local_cursor < piece.len() {
+        push_text_span(spans, piece[local_cursor..].to_string());
     }
 }
 
@@ -3033,5 +3134,69 @@ mod tests {
         assert!(protected.contains("<code>@Anna</code>"));
         assert!(protected.contains("<span data-mx-spoiler>@Anna</span>"));
         assert!(protected.contains("<pre><code>@Anna</code></pre>"));
+
+        // Finding #1 (Round 2): a mention range that includes a closing `||`, closing `` ` ``,
+        // or closing `]` MUST NEVER hide Markdown delimiters or expose spoiler text!
+        let spoiler_close_plain = "||secret @Anna||";
+        let at_pos = spoiler_close_plain.find("@Anna||").unwrap();
+        let spoiler_html = format_message_markdown_with_mention_ranges(
+            spoiler_close_plain,
+            &[MentionRangeTarget {
+                start_byte: at_pos,
+                end_byte: spoiler_close_plain.len(),
+                matrix_to_url: anna_url.into(),
+            }],
+        )
+        .unwrap();
+        assert_eq!(
+            spoiler_html,
+            "<p><span data-mx-spoiler>secret @Anna</span></p>"
+        );
+
+        let code_close_plain = "`secret @Anna`";
+        let code_at = code_close_plain.find("@Anna`").unwrap();
+        let code_html = format_message_markdown_with_mention_ranges(
+            code_close_plain,
+            &[MentionRangeTarget {
+                start_byte: code_at,
+                end_byte: code_close_plain.len(),
+                matrix_to_url: anna_url.into(),
+            }],
+        )
+        .unwrap();
+        assert_eq!(code_html, "<p><code>secret @Anna</code></p>");
+
+        // CRLF line endings + quote + bullet list + ordered list preserve exact byte offsets.
+        let structured = "> Hi @Anna\r\n- Ping @Anna Smith\r\n1. Also @Anna";
+        let q_pos = structured.find("@Anna").unwrap();
+        let b_pos = structured.find("@Anna Smith").unwrap();
+        let o_pos = structured.rfind("@Anna").unwrap();
+        let structured_html = format_message_markdown_with_mention_ranges(
+            structured,
+            &[
+                MentionRangeTarget {
+                    start_byte: q_pos,
+                    end_byte: q_pos + 5,
+                    matrix_to_url: anna_url.into(),
+                },
+                MentionRangeTarget {
+                    start_byte: b_pos,
+                    end_byte: b_pos + "@Anna Smith".len(),
+                    matrix_to_url: anna_smith_url.into(),
+                },
+                MentionRangeTarget {
+                    start_byte: o_pos,
+                    end_byte: o_pos + 5,
+                    matrix_to_url: anna_url.into(),
+                },
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            structured_html,
+            format!(
+                "<blockquote><p>Hi <a href=\"{anna_url}\">@Anna</a></p></blockquote><ul><li>Ping <a href=\"{anna_smith_url}\">@Anna Smith</a></li></ul><ol><li>Also <a href=\"{anna_url}\">@Anna</a></li></ol>"
+            )
+        );
     }
 }
