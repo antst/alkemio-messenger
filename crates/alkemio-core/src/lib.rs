@@ -5755,8 +5755,17 @@ impl MessengerEngine {
 
         if let Some(existing) = rt.store.find_direct_room_by_peer(peer)? {
             if existing.is_archived {
-                self.unarchive_direct_room_best_effort(&rt, existing.id)
+                let expected_gen = rt.store.room_membership_gen(existing.id)?;
+                self.unarchive_direct_room_best_effort(&rt, existing.id, expected_gen)
                     .await;
+                self.ensure_same_runtime(&rt).await?;
+                if let Some(gen_before) = expected_gen
+                    && rt.store.room_membership_gen(existing.id)? != Some(gen_before)
+                {
+                    return Err(DomainError::Unavailable(
+                        "conversation is no longer available".into(),
+                    ));
+                }
             }
             return Ok(existing.id);
         }
@@ -5766,8 +5775,17 @@ impl MessengerEngine {
             Err(DomainError::Forbidden(msg)) if is_duplicate_direct_room_error(&msg) => {
                 if let Some(existing) = rt.store.find_direct_room_by_peer(peer)? {
                     if existing.is_archived {
-                        self.unarchive_direct_room_best_effort(&rt, existing.id)
+                        let expected_gen = rt.store.room_membership_gen(existing.id)?;
+                        self.unarchive_direct_room_best_effort(&rt, existing.id, expected_gen)
                             .await;
+                        self.ensure_same_runtime(&rt).await?;
+                        if let Some(gen_before) = expected_gen
+                            && rt.store.room_membership_gen(existing.id)? != Some(gen_before)
+                        {
+                            return Err(DomainError::Unavailable(
+                                "conversation is no longer available".into(),
+                            ));
+                        }
                     }
                     return Ok(existing.id);
                 }
@@ -5777,23 +5795,35 @@ impl MessengerEngine {
                 if let Some(candidates) = direct_map.get(&peer)
                     && !candidates.is_empty()
                 {
-                    let mut chosen: Option<(RoomId, bool)> = None;
+                    let mut chosen: Option<(RoomId, bool, Option<i64>)> = None;
                     for &rid in candidates {
                         if let Some(cached) = rt.store.get_room(rid)? {
+                            let mgen = rt.store.room_membership_gen(rid)?;
                             if !cached.is_archived {
-                                chosen = Some((rid, false));
+                                chosen = Some((rid, false, mgen));
                                 break;
                             }
                             if chosen.is_none() {
-                                chosen = Some((rid, true));
+                                chosen = Some((rid, true, mgen));
                             }
                         }
                     }
                     // An uncached candidate may be archived on the server; `DELETE .../tags/m.lowpriority`
-                    // is idempotent, so unarchive it best-effort and let Sliding Sync own `rooms`.
-                    let (room_id, needs_unarchive) = chosen.unwrap_or((candidates[0], true));
+                    // is idempotent, so unarchive it best-effort on the server while keeping Sliding Sync
+                    // as the sole authoritative writer of `rooms` (no unfenced SQLite write).
+                    let (room_id, needs_unarchive, expected_gen) =
+                        chosen.unwrap_or((candidates[0], true, None));
                     if needs_unarchive {
-                        self.unarchive_direct_room_best_effort(&rt, room_id).await;
+                        self.unarchive_direct_room_best_effort(&rt, room_id, expected_gen)
+                            .await;
+                        self.ensure_same_runtime(&rt).await?;
+                        if let Some(gen_before) = expected_gen
+                            && rt.store.room_membership_gen(room_id)? != Some(gen_before)
+                        {
+                            return Err(DomainError::Unavailable(
+                                "conversation is no longer available".into(),
+                            ));
+                        }
                     }
                     return Ok(room_id);
                 }
@@ -5806,13 +5836,19 @@ impl MessengerEngine {
         }
     }
 
-    async fn unarchive_direct_room_best_effort(&self, rt: &Arc<ActiveRuntime>, room_id: RoomId) {
+    async fn unarchive_direct_room_best_effort(
+        &self,
+        rt: &Arc<ActiveRuntime>,
+        room_id: RoomId,
+        expected_membership_gen: Option<i64>,
+    ) {
         match rt.matrix.set_room_archived(room_id, false).await {
             Ok(()) => {
-                if self.ensure_same_runtime(rt).await.is_ok()
+                if let Some(expected_gen) = expected_membership_gen
+                    && self.ensure_same_runtime(rt).await.is_ok()
                     && rt
                         .store
-                        .set_room_archived(room_id, false)
+                        .set_room_archived_fenced(room_id, false, expected_gen)
                         .ok()
                         .flatten()
                         .is_some()

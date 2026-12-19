@@ -21630,3 +21630,139 @@ async fn open_or_create_direct_reuses_cached_unarchives_and_resolves_duplicate_r
 
     engine.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn open_or_create_direct_rejects_departed_or_rejoined_membership_during_unarchive() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let base = Url::parse(&format!("http://127.0.0.1:{port}")).unwrap();
+
+    let me = ActorId(Uuid::new_v4());
+    let peer = ActorId(Uuid::new_v4());
+    let room_id = RoomId(Uuid::new_v4());
+    let codec = alkemio_domain::MatrixIdCodec::new("alkem.io").unwrap();
+
+    let unarchive_entered = Arc::new(tokio::sync::Notify::new());
+    let release_unarchive = Arc::new(tokio::sync::Notify::new());
+    let unarchive_entered_s = unarchive_entered.clone();
+    let release_unarchive_s = release_unarchive.clone();
+
+    let srv = tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let unarchive_entered = unarchive_entered_s.clone();
+            let release_unarchive = release_unarchive_s.clone();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let n = socket.read(&mut buf).await.unwrap_or(0);
+                if n == 0 {
+                    return;
+                }
+                let raw = String::from_utf8_lossy(&buf[..n]);
+                let first_line = raw.lines().next().unwrap_or("");
+                if first_line.starts_with("DELETE ") && first_line.contains("/tags/m.lowpriority") {
+                    unarchive_entered.notify_one();
+                    release_unarchive.notified().await;
+                }
+                let resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+                let _ = socket.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let tmp = tempfile::tempdir().unwrap();
+    let config = EngineConfig::new(
+        base.clone(),
+        base.join("/graphql").unwrap(),
+        "alkem.io",
+        tmp.path().to_path_buf(),
+        OidcConfig::default(),
+    );
+    let engine =
+        Arc::new(MessengerEngine::new(config, Arc::new(InMemorySecureStore::default())).unwrap());
+    engine
+        .login_with_session(AuthSession {
+            homeserver_url: base.clone(),
+            graphql_url: base.join("/graphql").unwrap(),
+            server_name: "alkem.io".into(),
+            actor_id: me,
+            matrix_user_id: codec.format_user(me),
+            device_id: DeviceId(Uuid::new_v4().to_string()),
+            access_token: "tok-unarchive-gen".into(),
+            refresh_token: None,
+            expires_at_unix_secs: Some(9_999_999_999),
+        })
+        .await
+        .unwrap();
+
+    let acct_dir = alkemio_core::account_storage_dir(
+        tmp.path(),
+        &base,
+        &base.join("/graphql").unwrap(),
+        "alkem.io",
+        me,
+    );
+    let store = alkemio_store::LocalStore::open(&acct_dir, 4 * 1024 * 1024).unwrap();
+    let archived_dm = alkemio_domain::RoomSummary {
+        id: room_id,
+        matrix_room_id: codec.format_room(room_id),
+        kind: alkemio_domain::RoomKind::Direct,
+        title: "Maya Lin".into(),
+        topic: None,
+        avatar_mxc: None,
+        avatar_monogram: "ML".into(),
+        avatar_color_index: 0,
+        unread_count: 0,
+        highlight_count: 0,
+        last_message_id: None,
+        last_message_preview: None,
+        last_message_ts_ms: Some(1_000),
+        typing_actors: vec![],
+        is_pinned: false,
+        is_muted: false,
+        is_archived: true,
+        is_marked_unread: false,
+        draft_text: None,
+        peer_presence: None,
+        fully_read_event_id: None,
+        fully_read_up_to_ts_ms: None,
+        peer_read_event_id: None,
+        peer_read_up_to_ts_ms: None,
+        direct_peer_id: Some(peer),
+        is_virtual_contributor: false,
+        active_call_id: None,
+        active_call_participants: vec![],
+        active_call_memberships: vec![],
+        context: None,
+        capabilities: alkemio_domain::RoomCapabilities::default(),
+    };
+    store.upsert_room(&archived_dm).unwrap();
+
+    // Pause during `DELETE .../tags/m.lowpriority`, leave + rejoin the same room ID as archived,
+    // then release unarchive: the stale call must fail with `Unavailable` AND leave the rejoined
+    // membership's archive state untouched.
+    let engine_t = engine.clone();
+    let mut open_task = tokio::spawn(async move { engine_t.open_or_create_direct(peer).await });
+    tokio::select! {
+        _ = unarchive_entered.notified() => {}
+        res = &mut open_task => panic!("open_task exited before unarchive: {res:?}"),
+    }
+    store.remove_room_locally(room_id).unwrap();
+    store.upsert_room(&archived_dm).unwrap();
+    release_unarchive.notify_one();
+
+    let res = open_task.await.unwrap();
+    assert!(
+        matches!(res, Err(DomainError::Unavailable(_))),
+        "stale unarchive across leave/rejoin must return Unavailable, got {res:?}"
+    );
+    assert!(
+        store.get_room(room_id).unwrap().unwrap().is_archived,
+        "stale unarchive must not overwrite rejoined membership archive state"
+    );
+
+    engine.shutdown().await.unwrap();
+    srv.abort();
+}

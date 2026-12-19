@@ -3355,6 +3355,55 @@ impl LocalStore {
         Ok(Some(room))
     }
 
+    /// Fenced variant of [`Self::set_room_archived`]: mutates `is_archived` ONLY when `room_id`
+    /// still exists at `expected_membership_gen`, so a delayed unarchive can never mutate a
+    /// leave/rejoin replacement row.
+    pub fn set_room_archived_fenced(
+        &self,
+        room_id: RoomId,
+        archived: bool,
+        expected_membership_gen: i64,
+    ) -> DomainResult<Option<RoomSummary>> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction().map_err(sql_err)?;
+        let room_key = room_id.0.to_string();
+        let Some((current_gen, raw)): Option<(i64, String)> = tx
+            .query_row(
+                "SELECT membership_gen, summary_json FROM rooms WHERE id = ?1",
+                params![room_key],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(sql_err)?
+        else {
+            return Ok(None);
+        };
+        if current_gen != expected_membership_gen {
+            return Ok(None);
+        }
+        let mut room: RoomSummary = serde_json::from_str(&raw).map_err(ser_err)?;
+        room.is_archived = archived;
+        let updated_json = serde_json::to_string(&room).map_err(ser_err)?;
+        let updated = tx
+            .execute(
+                "UPDATE rooms SET is_archived = ?1, summary_json = ?2, updated_at_ms = ?3 WHERE id = ?4 AND membership_gen = ?5",
+                params![
+                    archived as i64,
+                    updated_json,
+                    now_ms(),
+                    room_key,
+                    expected_membership_gen
+                ],
+            )
+            .map_err(sql_err)?;
+        tx.commit().map_err(sql_err)?;
+        if updated > 0 {
+            Ok(Some(room))
+        } else {
+            Ok(None)
+        }
+    }
+
     /// Returns the current `membership_gen` for `room_id`, or `None` if the room is not in `rooms`.
     pub fn room_membership_gen(&self, room_id: RoomId) -> DomainResult<Option<i64>> {
         let conn = self.lock()?;
@@ -13881,6 +13930,39 @@ mod tests {
                 .find_direct_room_by_peer(peer_missing)
                 .unwrap()
                 .is_none()
+        );
+
+        // `set_room_archived_fenced` updates only when `membership_gen` still matches,
+        // preventing delayed unarchive from mutating a leave/rejoin replacement row.
+        let archived_gen = store
+            .room_membership_gen(only_archived.id)
+            .unwrap()
+            .unwrap();
+        assert!(
+            store
+                .set_room_archived_fenced(only_archived.id, false, archived_gen + 999)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            store
+                .get_room(only_archived.id)
+                .unwrap()
+                .unwrap()
+                .is_archived
+        );
+        assert!(
+            store
+                .set_room_archived_fenced(only_archived.id, false, archived_gen)
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            !store
+                .get_room(only_archived.id)
+                .unwrap()
+                .unwrap()
+                .is_archived
         );
     }
 }
