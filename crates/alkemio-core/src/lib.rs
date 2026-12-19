@@ -5860,21 +5860,35 @@ impl MessengerEngine {
     ) {
         let archive_lock = rt.archive_op_lock(room_id);
         let _archive_guard = archive_lock.lock().await;
-        if let Some(expected_fence) = expected_archive_fence {
-            // Re-verify `(membership_gen, archive_rev)` inside the per-room archive lock BEFORE
-            // issuing Matrix `DELETE .../tags/m.lowpriority` so a delayed open never undoes a
-            // newer Archive on the server OR in SQLite.
-            if self.ensure_same_runtime(rt).await.is_err()
-                || rt.store.is_retired()
-                || rt
+        if self.ensure_same_runtime(rt).await.is_err() || rt.store.is_retired() {
+            return;
+        }
+        match expected_archive_fence {
+            Some(expected_fence) => {
+                // Re-verify `(membership_gen, archive_rev)` inside the per-room archive lock
+                // BEFORE issuing Matrix `DELETE .../tags/m.lowpriority` so a delayed open never
+                // undoes a newer Archive on the server OR in SQLite.
+                if rt
                     .store
                     .get_room_with_archive_fence(room_id)
                     .ok()
                     .flatten()
                     .map(|(_, fence)| fence)
                     != Some(expected_fence)
-            {
-                return;
+                {
+                    return;
+                }
+            }
+            None => {
+                // Uncached `m.direct` fallback: if the room entered the local cache while we
+                // waited for the lock and is already active OR has a newer explicit archive
+                // mutation (`archive_rev > 0`), do NOT send a stale `DELETE`.
+                if let Ok(Some((cached, (_, archive_rev)))) =
+                    rt.store.get_room_with_archive_fence(room_id)
+                    && (!cached.is_archived || archive_rev > 0)
+                {
+                    return;
+                }
             }
         }
         match rt.matrix.set_room_archived(room_id, false).await {
@@ -6154,18 +6168,38 @@ impl MessengerEngine {
 
     pub async fn set_room_archived(&self, room_id: RoomId, archived: bool) -> DomainResult<()> {
         let rt = self.require_runtime().await?;
+        let initial_gen = rt.store.room_membership_gen(room_id)?;
         let archive_lock = rt.archive_op_lock(room_id);
         let _archive_guard = archive_lock.lock().await;
-        rt.matrix.set_room_archived(room_id, archived).await?;
-        if self.ensure_same_runtime(&rt).await.is_ok()
-            && rt.store.set_room_archived(room_id, archived)?.is_some()
-            && !rt.store.is_retired()
-            && let Ok((reset_epoch, all)) =
-                rt.store.list_conversations_fenced(&ChatFilter::All, false)
+        self.ensure_same_runtime(&rt).await?;
+        let locked_fence = rt
+            .store
+            .get_room_with_archive_fence(room_id)?
+            .map(|(_, fence)| fence);
+        if let Some(gen_before) = initial_gen
+            && locked_fence.map(|(mgen, _)| mgen) != Some(gen_before)
         {
-            let _ = self
-                .events
-                .send_rooms_snapshot(rt.session_epoch, &rt.store, reset_epoch, all);
+            return Err(DomainError::Unavailable(
+                "conversation is no longer available".into(),
+            ));
+        }
+        rt.matrix.set_room_archived(room_id, archived).await?;
+        if self.ensure_same_runtime(&rt).await.is_ok() && !rt.store.is_retired() {
+            let updated = match locked_fence {
+                Some(fence) => rt
+                    .store
+                    .set_room_archived_fenced(room_id, archived, fence)?
+                    .is_some(),
+                None => rt.store.set_room_archived(room_id, archived)?.is_some(),
+            };
+            if updated
+                && let Ok((reset_epoch, all)) =
+                    rt.store.list_conversations_fenced(&ChatFilter::All, false)
+            {
+                let _ =
+                    self.events
+                        .send_rooms_snapshot(rt.session_epoch, &rt.store, reset_epoch, all);
+            }
         }
         Ok(())
     }
