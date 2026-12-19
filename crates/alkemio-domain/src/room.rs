@@ -114,6 +114,10 @@ pub struct RoomSummary {
     /// `actor_id`, state `event_id`, and `call_id` together for strict incoming-ring validation.
     #[serde(default)]
     pub active_call_memberships: Vec<ActiveCallMembership>,
+    /// True when this summary was seeded locally (e.g., immediately after `open_or_create_direct`)
+    /// and has not yet been replaced by an authoritative Sliding Sync room summary.
+    #[serde(default)]
+    pub is_placeholder: bool,
     pub context: Option<RoomContext>,
     pub capabilities: RoomCapabilities,
 }
