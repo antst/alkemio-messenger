@@ -5763,7 +5763,13 @@ impl MessengerEngine {
 
         match rt.matrix.create_direct(peer).await {
             Ok(room_id) => {
-                self.ensure_direct_room_cached(&rt, room_id, peer).await;
+                if let Some((membership_gen, needs_profile)) =
+                    self.seed_direct_room_cache(&rt, room_id, peer).await?
+                    && needs_profile
+                {
+                    self.enrich_direct_room_profile(&rt, room_id, peer, membership_gen)
+                        .await;
+                }
                 Ok(room_id)
             }
             Err(DomainError::Forbidden(msg)) if is_duplicate_direct_room_error(&msg) => {
@@ -5782,7 +5788,7 @@ impl MessengerEngine {
                 {
                     let mut chosen: Option<(RoomId, bool)> = None;
                     for &rid in candidates {
-                        if let Ok(Some(cached)) = rt.store.get_room(rid) {
+                        if let Some(cached) = rt.store.get_room(rid)? {
                             if !cached.is_archived {
                                 chosen = Some((rid, false));
                                 break;
@@ -5798,11 +5804,19 @@ impl MessengerEngine {
                         // `DELETE .../tags/m.lowpriority` is idempotent, so unarchive it cleanly.
                         None => (candidates[0], true, true),
                     };
+                    let seeded = if was_uncached {
+                        self.seed_direct_room_cache(&rt, room_id, peer).await?
+                    } else {
+                        None
+                    };
                     if needs_unarchive {
                         self.unarchive_direct_room_best_effort(&rt, room_id).await;
                     }
-                    if was_uncached {
-                        self.ensure_direct_room_cached(&rt, room_id, peer).await;
+                    if let Some((membership_gen, needs_profile)) = seeded
+                        && needs_profile
+                    {
+                        self.enrich_direct_room_profile(&rt, room_id, peer, membership_gen)
+                            .await;
                     }
                     return Ok(room_id);
                 }
@@ -5815,28 +5829,31 @@ impl MessengerEngine {
         }
     }
 
-    async fn ensure_direct_room_cached(
+    /// Synchronously seeds a minimal local `RoomSummary` when `room_id` is absent from SQLite
+    /// (with `last_message_ts_ms: None` so subsequent sync never treats real history as older).
+    /// Propagates runtime/storage errors so callers never report success without a cached room.
+    /// Returns `Ok(Some((membership_gen, needs_profile)))` when a new placeholder was inserted.
+    async fn seed_direct_room_cache(
         &self,
         rt: &Arc<ActiveRuntime>,
         room_id: RoomId,
         peer: ActorId,
-    ) {
-        if self.ensure_same_runtime(rt).await.is_err() || rt.store.is_retired() {
-            return;
+    ) -> DomainResult<Option<(i64, bool)>> {
+        self.ensure_same_runtime(rt).await?;
+        if rt.store.is_retired() {
+            return Err(DomainError::Unauthenticated(
+                "session retired while opening direct chat".into(),
+            ));
         }
-        if matches!(rt.store.get_room(room_id), Ok(Some(_))) {
-            return;
+        if rt.store.get_room(room_id)?.is_some() {
+            return Ok(None);
         }
-        let cached_profile = rt
-            .store
-            .get_actor_profiles(&[peer])
-            .ok()
-            .and_then(|mut map| map.remove(&peer));
-        let (display_name, avatar_mxc) = match cached_profile {
+        let cached_profile = rt.store.get_actor_profiles(&[peer])?.remove(&peer);
+        let (display_name, avatar_mxc, needs_profile) = match cached_profile {
             Some(profile) if profile.display_name.is_some() || profile.avatar_mxc.is_some() => {
-                (profile.display_name, profile.avatar_mxc)
+                (profile.display_name, profile.avatar_mxc, false)
             }
-            _ => rt.matrix.get_profile(peer).await.unwrap_or((None, None)),
+            _ => (None, None, true),
         };
         let title = display_name
             .as_deref()
@@ -5858,7 +5875,7 @@ impl MessengerEngine {
             highlight_count: 0,
             last_message_id: None,
             last_message_preview: None,
-            last_message_ts_ms: Some(now_ms()),
+            last_message_ts_ms: None,
             typing_actors: vec![],
             is_pinned: false,
             is_muted: false,
@@ -5878,9 +5895,53 @@ impl MessengerEngine {
             context: None,
             capabilities: alkemio_domain::RoomCapabilities::default(),
         };
-        if self.ensure_same_runtime(rt).await.is_ok()
-            && !rt.store.is_retired()
-            && rt.store.insert_room_if_absent(&summary).unwrap_or(false)
+        let Some(membership_gen) = rt.store.insert_room_if_absent(&summary)? else {
+            return Ok(None);
+        };
+        if let Ok((reset_epoch, all)) = rt.store.list_conversations_fenced(&ChatFilter::All, false)
+        {
+            let _ = self
+                .events
+                .send_rooms_snapshot(rt.session_epoch, &rt.store, reset_epoch, all);
+        }
+        Ok(Some((membership_gen, needs_profile)))
+    }
+
+    /// Best-effort profile enrichment for a locally seeded direct room placeholder.
+    /// Updates the row ONLY if it still exists at `expected_membership_gen`, so a concurrent
+    /// room departure (`leave_room` or sync removal) can never be resurrected.
+    async fn enrich_direct_room_profile(
+        &self,
+        rt: &Arc<ActiveRuntime>,
+        room_id: RoomId,
+        peer: ActorId,
+        expected_membership_gen: i64,
+    ) {
+        let Ok((display_name, avatar_mxc)) = rt.matrix.get_profile(peer).await else {
+            return;
+        };
+        if display_name.is_none() && avatar_mxc.is_none() {
+            return;
+        }
+        if self.ensure_same_runtime(rt).await.is_err() || rt.store.is_retired() {
+            return;
+        }
+        let _ = rt
+            .store
+            .upsert_actor_profiles(&[alkemio_domain::ObservedActorProfile {
+                actor_id: peer,
+                display_name: display_name.clone(),
+                avatar_mxc: avatar_mxc.clone(),
+            }]);
+        if rt
+            .store
+            .update_placeholder_room_profile(
+                room_id,
+                expected_membership_gen,
+                display_name.as_deref(),
+                avatar_mxc.as_deref(),
+            )
+            .unwrap_or(false)
             && let Ok((reset_epoch, all)) =
                 rt.store.list_conversations_fenced(&ChatFilter::All, false)
         {

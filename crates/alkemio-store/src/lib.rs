@@ -2958,8 +2958,9 @@ impl LocalStore {
     }
 
     /// Inserts `room` into the local room cache ONLY when no row for `room.id` exists yet,
-    /// returning `true` if inserted and `false` if a richer synced summary is already present.
-    pub fn insert_room_if_absent(&self, room: &RoomSummary) -> DomainResult<bool> {
+    /// returning `Some(membership_gen)` if inserted and `None` if a richer synced summary is
+    /// already present.
+    pub fn insert_room_if_absent(&self, room: &RoomSummary) -> DomainResult<Option<i64>> {
         let mut conn = self.lock()?;
         let tx = conn.transaction().map_err(sql_err)?;
         let room_key = room.id.0.to_string();
@@ -2972,7 +2973,7 @@ impl LocalStore {
             .optional()
             .map_err(sql_err)?;
         if existing.is_some() {
-            return Ok(false);
+            return Ok(None);
         }
         let membership_gen = allocate_membership_gen(&tx)?;
         let json = serde_json::to_string(room).map_err(ser_err)?;
@@ -2998,7 +2999,67 @@ impl LocalStore {
             )
             .map_err(sql_err)?;
         tx.commit().map_err(sql_err)?;
-        Ok(inserted > 0)
+        Ok((inserted > 0).then_some(membership_gen))
+    }
+
+    /// Updates a locally seeded placeholder room's title/avatar ONLY when the row still exists
+    /// at `expected_membership_gen` (never reinserting a departed room or overwriting a newer
+    /// synced title/avatar). Returns `true` if the row was modified.
+    pub fn update_placeholder_room_profile(
+        &self,
+        room_id: RoomId,
+        expected_membership_gen: i64,
+        display_name: Option<&str>,
+        avatar_mxc: Option<&str>,
+    ) -> DomainResult<bool> {
+        let trimmed_name = display_name.map(str::trim).filter(|s| !s.is_empty());
+        let trimmed_avatar = avatar_mxc.map(str::trim).filter(|s| !s.is_empty());
+        if trimmed_name.is_none() && trimmed_avatar.is_none() {
+            return Ok(false);
+        }
+        let mut conn = self.lock()?;
+        let tx = conn.transaction().map_err(sql_err)?;
+        let room_key = room_id.0.to_string();
+        let existing: Option<(i64, String)> = tx
+            .query_row(
+                "SELECT membership_gen, summary_json FROM rooms WHERE id = ?1",
+                params![room_key],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(sql_err)?;
+        let Some((current_gen, raw_summary)) = existing else {
+            return Ok(false);
+        };
+        if current_gen != expected_membership_gen {
+            return Ok(false);
+        }
+        let mut summary: RoomSummary = serde_json::from_str(&raw_summary).map_err(ser_err)?;
+        let mut changed = false;
+        if let Some(name) = trimmed_name
+            && summary.title == "Chat"
+        {
+            summary.title = name.to_string();
+            summary.avatar_monogram = alkemio_domain::compute_avatar_monogram(name);
+            changed = true;
+        }
+        if let Some(mxc) = trimmed_avatar
+            && summary.avatar_mxc.is_none()
+        {
+            summary.avatar_mxc = Some(mxc.to_string());
+            changed = true;
+        }
+        if !changed {
+            return Ok(false);
+        }
+        let updated_json = serde_json::to_string(&summary).map_err(ser_err)?;
+        tx.execute(
+            "UPDATE rooms SET summary_json = ?1, updated_at_ms = ?2 WHERE id = ?3 AND membership_gen = ?4",
+            params![updated_json, now_ms(), room_key, expected_membership_gen],
+        )
+        .map_err(sql_err)?;
+        tx.commit().map_err(sql_err)?;
+        Ok(true)
     }
 
     /// Finds an existing 1-on-1 direct chat with `peer_actor_id` (including archived chats,
@@ -13926,5 +13987,114 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[test]
+    fn placeholder_direct_room_preserves_older_sync_preview_and_never_resurrects_departed_room() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = LocalStore::open(dir.path(), 1024 * 1024).unwrap();
+        let room_id = RoomId(Uuid::new_v4());
+        let peer_id = ActorId(Uuid::new_v4());
+
+        // Seed placeholder with `last_message_ts_ms: None` (Finding #3).
+        let mut placeholder = sample_room(room_id.0, RoomKind::Direct, false, 0, 0);
+        placeholder.title = "Chat".into();
+        placeholder.last_message_ts_ms = None;
+        placeholder.last_message_id = None;
+        placeholder.last_message_preview = None;
+        placeholder.direct_peer_id = Some(peer_id);
+
+        let gen1 = store
+            .insert_room_if_absent(&placeholder)
+            .unwrap()
+            .expect("placeholder must insert");
+        assert!(
+            store.insert_room_if_absent(&placeholder).unwrap().is_none(),
+            "second insert_room_if_absent must be a no-op"
+        );
+
+        // Subsequent Sliding Sync with an older real timestamp MUST populate preview & timestamp.
+        let mut synced = placeholder.clone();
+        synced.title = "Maya Lin".into();
+        synced.last_message_id = Some(MessageId(Uuid::new_v4()));
+        synced.last_message_preview = Some("Hello from last week".into());
+        synced.last_message_ts_ms = Some(1_700_000_000_000);
+        store.sync_rooms(&[synced]).unwrap();
+
+        let after_sync = store.get_room(room_id).unwrap().unwrap();
+        assert_eq!(after_sync.title, "Maya Lin");
+        assert_eq!(
+            after_sync.last_message_preview.as_deref(),
+            Some("Hello from last week")
+        );
+        assert_eq!(after_sync.last_message_ts_ms, Some(1_700_000_000_000));
+
+        // Delayed placeholder profile enrichment must NOT overwrite a richer synced title.
+        assert!(
+            !store
+                .update_placeholder_room_profile(room_id, gen1, Some("Stale Name"), None)
+                .unwrap()
+        );
+        assert_eq!(store.get_room(room_id).unwrap().unwrap().title, "Maya Lin");
+
+        // Departure during delayed profile fetch must NEVER resurrect the room (Finding #4).
+        let room_departed = RoomId(Uuid::new_v4());
+        let mut departed_placeholder = sample_room(room_departed.0, RoomKind::Direct, false, 0, 0);
+        departed_placeholder.title = "Chat".into();
+        departed_placeholder.last_message_ts_ms = None;
+        let dep_gen = store
+            .insert_room_if_absent(&departed_placeholder)
+            .unwrap()
+            .expect("departed placeholder inserts");
+        store.remove_room_locally(room_departed).unwrap();
+        assert!(store.get_room(room_departed).unwrap().is_none());
+        assert!(
+            !store
+                .update_placeholder_room_profile(
+                    room_departed,
+                    dep_gen,
+                    Some("Ghost Peer"),
+                    Some("mxc://alkem.io/ghost")
+                )
+                .unwrap()
+        );
+        assert!(
+            store.get_room(room_departed).unwrap().is_none(),
+            "delayed profile enrichment must never reinsert a departed room"
+        );
+
+        // Rejoin allocates a fresh membership_gen; stale gen must NOT mutate the rejoined room.
+        let rejoin_gen = store
+            .insert_room_if_absent(&departed_placeholder)
+            .unwrap()
+            .expect("rejoin inserts with new gen");
+        assert_ne!(rejoin_gen, dep_gen);
+        assert!(
+            !store
+                .update_placeholder_room_profile(
+                    room_departed,
+                    dep_gen,
+                    Some("Stale Pre-Leave Name"),
+                    None
+                )
+                .unwrap()
+        );
+        assert_eq!(
+            store.get_room(room_departed).unwrap().unwrap().title,
+            "Chat"
+        );
+        assert!(
+            store
+                .update_placeholder_room_profile(
+                    room_departed,
+                    rejoin_gen,
+                    Some("Fresh Peer"),
+                    Some("mxc://alkem.io/fresh")
+                )
+                .unwrap()
+        );
+        let updated = store.get_room(room_departed).unwrap().unwrap();
+        assert_eq!(updated.title, "Fresh Peer");
+        assert_eq!(updated.avatar_mxc.as_deref(), Some("mxc://alkem.io/fresh"));
     }
 }
