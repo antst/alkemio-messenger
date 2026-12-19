@@ -601,77 +601,94 @@ public enum AttachmentFileActions {
             .appendingPathComponent("alkemio-open-ephemeral-\(scopeId)", isDirectory: true)
     }
 
-    private static let originalDigestSidecarName = ".alkemio-sha256"
-
-    private static func sha256Hex(of fileURL: URL) -> String? {
-        guard let handle = try? FileHandle(forReadingFrom: fileURL) else { return nil }
+    private static func sha256Hex(of fileURL: URL) throws -> String {
+        let handle = try FileHandle(forReadingFrom: fileURL)
         defer { try? handle.close() }
         var hasher = SHA256()
-        while true {
-            let chunk = (try? handle.read(upToCount: 65_536)) ?? nil
-            guard let chunk, !chunk.isEmpty else { break }
+        while let chunk = try handle.read(upToCount: 65_536), !chunk.isEmpty {
             hasher.update(data: chunk)
         }
         return hasher.finalize().map { String(format: "%02x", $0) }.joined()
     }
 
-    /// Removes unmodified staged copies under `root` while preserving any file whose current
-    /// SHA-256 differs from its `.alkemio-sha256` sidecar (i.e. externally edited by the user).
+    private static func parseContentDigestPrefix(_ dirName: String) -> String? {
+        guard dirName.count == 64 || (dirName.count > 65 && dirName[dirName.index(dirName.startIndex, offsetBy: 64)] == "-") else {
+            return nil
+        }
+        let prefix = dirName.prefix(64)
+        guard prefix.allSatisfy({ ("0"..."9").contains($0) || ("a"..."f").contains($0) }) else {
+            return nil
+        }
+        return String(prefix)
+    }
+
+    /// Fail-closed sweep of a staged root directory: enumerates ALL entries (including dotfiles
+    /// such as `.env` or `.alkemio-sha256`) without `.skipsHiddenFiles`, deleting a file ONLY
+    /// when its parent directory carries a valid 64-hex `<contentSHA256>` prefix AND streaming
+    /// SHA-256 of the file succeeds and strictly equals `<contentSHA256>`. Unreadable, unknown, or
+    /// externally modified files are always preserved untouched; directories are removed only when
+    /// completely empty.
     private static func sweepStagedRootPreservingEdits(_ root: URL, fm: FileManager) {
         guard fm.fileExists(atPath: root.path) else { return }
         guard let subdirs = try? fm.contentsOfDirectory(
             at: root,
-            includingPropertiesForKeys: [.isDirectoryKey],
+            includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey],
             options: []
         ) else { return }
         for subdir in subdirs {
-            let isDir = (try? subdir.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
-            guard isDir else {
-                try? fm.removeItem(at: subdir)
+            let values = try? subdir.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
+            guard values?.isDirectory == true,
+                  values?.isSymbolicLink != true,
+                  let expectedDigest = parseContentDigestPrefix(subdir.lastPathComponent)
+            else {
                 continue
             }
-            let sidecarURL = subdir.appendingPathComponent(originalDigestSidecarName)
-            let expectedDigest = (try? String(contentsOf: sidecarURL, encoding: .utf8))?
-                .trimmingCharacters(in: .whitespacesAndNewlines)
             guard let files = try? fm.contentsOfDirectory(
                 at: subdir,
-                includingPropertiesForKeys: [.isRegularFileKey],
-                options: [.skipsHiddenFiles]
+                includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey],
+                options: []
             ) else { continue }
-            var preservedEditedFile = false
             for file in files {
-                if let expectedDigest, !expectedDigest.isEmpty,
-                   let currentDigest = sha256Hex(of: file),
-                   currentDigest != expectedDigest
-                {
-                    preservedEditedFile = true
+                let fileVals = try? file.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
+                guard fileVals?.isRegularFile == true,
+                      fileVals?.isSymbolicLink != true,
+                      let currentDigest = try? sha256Hex(of: file),
+                      currentDigest == expectedDigest
+                else {
                     continue
                 }
                 try? fm.removeItem(at: file)
             }
-            if !preservedEditedFile {
+            if let remaining = try? fm.contentsOfDirectory(
+                at: subdir,
+                includingPropertiesForKeys: nil,
+                options: []
+            ), remaining.isEmpty {
                 try? fm.removeItem(at: subdir)
             }
         }
-        if let remaining = try? fm.contentsOfDirectory(atPath: root.path), remaining.isEmpty {
+        if let remaining = try? fm.contentsOfDirectory(
+            at: root,
+            includingPropertiesForKeys: nil,
+            options: []
+        ), remaining.isEmpty {
             try? fm.removeItem(at: root)
         }
     }
 
     /// Sweeps unmodified staged attachment copies for a single `MessengerStore` instance on
-    /// session teardown / sign-out / quit while preserving any copy the user externally modified
-    /// in place (whose SHA-256 differs from `.alkemio-sha256`), never touching other live clients.
+    /// session teardown / sign-out / quit while preserving any externally modified or unreadable
+    /// copy untouched, never touching other live clients.
     public static func cleanupStagedOpenFiles(scopeId: String) {
         let fm = FileManager()
         sweepStagedRootPreservingEdits(stagedOpenRootDirectory(scopeId: scopeId), fm: fm)
-        try? fm.removeItem(at: ephemeralOpenRootDirectory(scopeId: scopeId))
+        sweepStagedRootPreservingEdits(ephemeralOpenRootDirectory(scopeId: scopeId), fm: fm)
     }
 
-    /// Sweeps orphaned `alkemio-open-pid<pid>-*` / `alkemio-open-ephemeral-pid<pid>-*` staging
-    /// directories left behind by dead processes (`kill(pid, 0) != 0 && errno == ESRCH`), as well
-    /// as legacy pre-PID directories (`alkemio-open`, `alkemio-open-ephemeral`, and UUID-only
-    /// `alkemio-open-<UUID>` / `alkemio-open-ephemeral-<UUID>`), preserving any externally edited
-    /// files and never touching live peer processes.
+    /// Sweeps ONLY orphaned `alkemio-open-pid<pid>-*` and `alkemio-open-ephemeral-pid<pid>-*`
+    /// staging directories left behind by dead processes (`kill(pid, 0) != 0 && errno == ESRCH`),
+    /// using the same fail-closed digest verification so externally edited files are never deleted
+    /// and live or non-PID client directories are never touched.
     public static func cleanupOrphanedDeadProcessStagingDirs(
         in baseDirectory: URL = FileManager.default.temporaryDirectory,
         isProcessAlive: (pid_t) -> Bool = { pid in
@@ -682,86 +699,40 @@ public enum AttachmentFileActions {
         guard let entries = try? fm.contentsOfDirectory(
             at: baseDirectory,
             includingPropertiesForKeys: nil,
-            options: [.skipsHiddenFiles]
+            options: []
         ) else { return }
+        let prefixes = ["alkemio-open-pid", "alkemio-open-ephemeral-pid"]
         for entry in entries {
             let name = entry.lastPathComponent
-            if name == "alkemio-open" {
-                sweepStagedRootPreservingEdits(entry, fm: fm)
-                continue
-            }
-            if name == "alkemio-open-ephemeral" {
-                try? fm.removeItem(at: entry)
-                continue
-            }
-            let isEphemeral: Bool
-            let suffix: Substring
-            if name.hasPrefix("alkemio-open-ephemeral-") {
-                isEphemeral = true
-                suffix = name.dropFirst("alkemio-open-ephemeral-".count)
-            } else if name.hasPrefix("alkemio-open-") {
-                isEphemeral = false
-                suffix = name.dropFirst("alkemio-open-".count)
-            } else {
-                continue
-            }
-
-            let shouldSweep: Bool
-            if suffix.hasPrefix("pid") {
-                let pidPart = suffix.dropFirst("pid".count)
-                if let dashIdx = pidPart.firstIndex(of: "-"),
-                   let pid = pid_t(pidPart[..<dashIdx]),
-                   pid > 0
-                {
-                    shouldSweep = !isProcessAlive(pid)
-                } else {
-                    shouldSweep = false
-                }
-            } else if UUID(uuidString: String(suffix)) != nil {
-                // Legacy pre-PID UUID-scoped staging directory from an earlier build.
-                shouldSweep = true
-            } else {
-                shouldSweep = false
-            }
-
-            guard shouldSweep else { continue }
-            if isEphemeral {
-                try? fm.removeItem(at: entry)
-            } else {
-                sweepStagedRootPreservingEdits(entry, fm: fm)
-            }
+            guard let prefix = prefixes.first(where: { name.hasPrefix($0) }) else { continue }
+            let remainder = name.dropFirst(prefix.count)
+            guard let dashIdx = remainder.firstIndex(of: "-"),
+                  let pid = pid_t(remainder[..<dashIdx]),
+                  pid > 0,
+                  !isProcessAlive(pid)
+            else { continue }
+            sweepStagedRootPreservingEdits(entry, fm: fm)
         }
     }
 
     private static func copyReadOnly(from cachedURL: URL, to dest: URL, in dir: URL) throws {
         let fm = FileManager.default
-        let originalDigest = sha256Hex(of: cachedURL)
         let tmp = dir.appendingPathComponent(".\(UUID().uuidString).tmp")
         do {
             try fm.copyItem(at: cachedURL, to: tmp)
             try? fm.setAttributes([.posixPermissions: NSNumber(value: Int16(0o444))], ofItemAtPath: tmp.path)
             try fm.moveItem(at: tmp, to: dest)
-            if let originalDigest {
-                let sidecarURL = dir.appendingPathComponent(originalDigestSidecarName)
-                try? originalDigest.write(to: sidecarURL, atomically: true, encoding: .utf8)
-            }
         } catch {
             try? fm.removeItem(at: tmp)
             throw error
         }
     }
 
-    /// Stages an isolated read-only (`0o444`) copy in a dedicated temp directory with the
-    /// attachment's real filename so external apps (Preview, PowerPoint, Keynote, etc.) open it
-    /// with the proper title and in-place edits in external apps can never mutate Messenger's
-    /// cached original.
-    ///
-    /// When `contentKey` is provided (e.g. `mxcUri` for macOS open), stages into a deterministic
-    /// per-content-key subdirectory under `stagedOpenRootDirectory(scopeId:)` and reuses an
-    /// existing regular file (at `<hash>/<safeName>` or any `<hash>-*/<safeName>` fallback) ONLY
-    /// when its bytes match `cachedURL` (`contentsEqual`). If the deterministic copy was modified
-    /// externally and no matching fallback exists yet, preserves the edited file untouched and
-    /// stages the original into a fresh non-colliding sibling directory.
+    /// Stages an isolated read-only (`0o444`) copy under a content-addressed directory encoding
+    /// the original file's streaming 64-hex SHA-256 (`<contentSHA256>[-<nonce>]/<safeName>`) with
+    /// zero sidecar files so external apps open it with its real filename, dotfiles like `.env`
+    /// and `.alkemio-sha256` never collide, and fail-closed cleanup preserves any externally
+    /// modified file untouched.
     public static func stageOpenableCopy(
         cachedURL: URL,
         filename: String?,
@@ -771,11 +742,10 @@ public enum AttachmentFileActions {
     ) throws -> URL {
         let fm = FileManager.default
         let safeName = sanitizedFilename(filename, fallbackMimeType: mimeType)
+        let contentDigest = try sha256Hex(of: cachedURL)
         if let contentKey, !contentKey.isEmpty {
-            let digest = SHA256.hash(data: Data("\(contentKey)|\(safeName)".utf8))
-            let hex = digest.map { String(format: "%02x", $0) }.joined()
             let root = stagedOpenRootDirectory(scopeId: scopeId)
-            let dir = root.appendingPathComponent(hex, isDirectory: true)
+            let dir = root.appendingPathComponent(contentDigest, isDirectory: true)
             try fm.createDirectory(at: dir, withIntermediateDirectories: true)
             let dest = dir.appendingPathComponent(safeName)
             if fm.fileExists(atPath: dest.path) {
@@ -785,12 +755,12 @@ public enum AttachmentFileActions {
                 {
                     return dest
                 }
-                // Check existing `<hash>-*` fallback directories before allocating a new UUID dir.
-                let fallbackPrefix = "\(hex)-"
+                // Check existing `<contentDigest>-*` fallback directories before allocating a new one.
+                let fallbackPrefix = "\(contentDigest)-"
                 if let siblings = try? fm.contentsOfDirectory(
                     at: root,
                     includingPropertiesForKeys: nil,
-                    options: [.skipsHiddenFiles]
+                    options: []
                 ) {
                     for sibling in siblings
                         where sibling.lastPathComponent.hasPrefix(fallbackPrefix)
@@ -809,7 +779,7 @@ public enum AttachmentFileActions {
                 }
                 // External modification or non-regular entry at deterministic path with no matching
                 // fallback yet: preserve it untouched and stage original bytes into a fresh dir.
-                let fallbackDir = root.appendingPathComponent("\(hex)-\(UUID().uuidString)", isDirectory: true)
+                let fallbackDir = root.appendingPathComponent("\(contentDigest)-\(UUID().uuidString)", isDirectory: true)
                 try fm.createDirectory(at: fallbackDir, withIntermediateDirectories: true)
                 let fallbackDest = fallbackDir.appendingPathComponent(safeName)
                 try copyReadOnly(from: cachedURL, to: fallbackDest, in: fallbackDir)
@@ -819,7 +789,7 @@ public enum AttachmentFileActions {
             return dest
         }
         let dir = ephemeralOpenRootDirectory(scopeId: scopeId)
-            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+            .appendingPathComponent("\(contentDigest)-\(UUID().uuidString)", isDirectory: true)
         try fm.createDirectory(at: dir, withIntermediateDirectories: true)
         let dest = dir.appendingPathComponent(safeName)
         try fm.copyItem(at: cachedURL, to: dest)
@@ -827,8 +797,9 @@ public enum AttachmentFileActions {
     }
 
     #if os(macOS)
-    /// Opens a staged attachment copy on macOS, immediately removing its staged directory if
-    /// `opener` returns `false` so failed launches never leave copies behind on disk.
+    /// Opens a staged attachment copy on macOS, immediately removing that staged file (and its
+    /// parent directory if empty) if `opener` returns `false` so failed launches never leave
+    /// copies behind on disk.
     @discardableResult
     public static func openStagedFileOnMac(
         _ fileURL: URL,
@@ -837,7 +808,16 @@ public enum AttachmentFileActions {
         if opener(fileURL) {
             return true
         }
-        try? FileManager.default.removeItem(at: fileURL.deletingLastPathComponent())
+        let fm = FileManager.default
+        let parentDir = fileURL.deletingLastPathComponent()
+        try? fm.removeItem(at: fileURL)
+        if let remaining = try? fm.contentsOfDirectory(
+            at: parentDir,
+            includingPropertiesForKeys: nil,
+            options: []
+        ), remaining.isEmpty {
+            try? fm.removeItem(at: parentDir)
+        }
         return false
     }
     #endif

@@ -1,5 +1,6 @@
 import AlkemioAppleKit
 import AlkemioFFI
+import CryptoKit
 import Foundation
 import XCTest
 
@@ -13750,32 +13751,48 @@ final class MessengerStoreTests: XCTestCase {
             "Tearing down scopeA must NOT delete scopeB's staged files"
         )
 
-        // Round 42 #2: Dead-PID & legacy pre-PID staging directory sweep removes dead-process and
-        // legacy directories while leaving live-process directories untouched.
+        // Round 43 #1–#4: Content-addressed staging (no sidecar), dotfile preservation, fail-closed
+        // sweep, and PID-only dead-process reclamation (never touching non-PID or live-PID dirs).
         let pidSweepBase = FileManager.default.temporaryDirectory
             .appendingPathComponent("alkemio-pid-sweep-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: pidSweepBase, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: pidSweepBase) }
         let livePid = ProcessInfo.processInfo.processIdentifier
+        let oldContent = Data("verified-unmodified-bytes".utf8)
+        let oldDigest = SHA256.hash(data: oldContent).map { String(format: "%02x", $0) }.joined()
+
+        // Dead-PID directory with verified unmodified content -> MUST be swept cleanly.
         let deadDir = pidSweepBase.appendingPathComponent("alkemio-open-pid999991-dead", isDirectory: true)
+        let deadVerifiedLeaf = deadDir.appendingPathComponent(oldDigest, isDirectory: true)
+        try FileManager.default.createDirectory(at: deadVerifiedLeaf, withIntermediateDirectories: true)
+        try oldContent.write(to: deadVerifiedLeaf.appendingPathComponent("file.pdf"))
+
+        // Dead-PID directory with invalid (non-64-hex) subdir name -> MUST be preserved fail-closed.
+        let deadUnverifiedDir = pidSweepBase.appendingPathComponent("alkemio-open-pid999992-unverified", isDirectory: true)
+        let invalidLeaf = deadUnverifiedDir.appendingPathComponent("not-a-sha256", isDirectory: true)
+        try FileManager.default.createDirectory(at: invalidLeaf, withIntermediateDirectories: true)
+        let unverifiedFile = invalidLeaf.appendingPathComponent("precious.pdf")
+        try oldContent.write(to: unverifiedFile)
+
+        // Live-PID and non-PID directories -> MUST NEVER be deleted by orphan sweep.
         let liveDir = pidSweepBase.appendingPathComponent("alkemio-open-pid\(livePid)-live", isDirectory: true)
-        let legacyFlatDir = pidSweepBase.appendingPathComponent("alkemio-open", isDirectory: true)
-        let legacyUuidDir = pidSweepBase.appendingPathComponent("alkemio-open-\(UUID().uuidString)", isDirectory: true)
-        let legacyEphemeralDir = pidSweepBase.appendingPathComponent("alkemio-open-ephemeral-\(UUID().uuidString)", isDirectory: true)
-        for dir in [deadDir, liveDir, legacyFlatDir, legacyUuidDir, legacyEphemeralDir] {
-            let leaf = dir.appendingPathComponent("leaf", isDirectory: true)
+        let nonPidFlatDir = pidSweepBase.appendingPathComponent("alkemio-open", isDirectory: true)
+        let nonPidUuidDir = pidSweepBase.appendingPathComponent("alkemio-open-\(UUID().uuidString)", isDirectory: true)
+        for dir in [liveDir, nonPidFlatDir, nonPidUuidDir] {
+            let leaf = dir.appendingPathComponent(oldDigest, isDirectory: true)
             try FileManager.default.createDirectory(at: leaf, withIntermediateDirectories: true)
-            try Data("old".utf8).write(to: leaf.appendingPathComponent("file.pdf"))
+            try oldContent.write(to: leaf.appendingPathComponent("file.pdf"))
         }
+
         AttachmentFileActions.cleanupOrphanedDeadProcessStagingDirs(
             in: pidSweepBase,
             isProcessAlive: { $0 == livePid }
         )
-        XCTAssertFalse(FileManager.default.fileExists(atPath: deadDir.path), "Dead-PID staging dir must be swept")
-        XCTAssertFalse(FileManager.default.fileExists(atPath: legacyFlatDir.path), "Legacy alkemio-open dir must be reclaimed")
-        XCTAssertFalse(FileManager.default.fileExists(atPath: legacyUuidDir.path), "Legacy UUID-scoped dir must be reclaimed")
-        XCTAssertFalse(FileManager.default.fileExists(atPath: legacyEphemeralDir.path), "Legacy ephemeral UUID dir must be reclaimed")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: deadDir.path), "Dead-PID dir with verified unmodified file must be swept")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: unverifiedFile.path), "Subdir without valid 64-hex digest prefix must be preserved fail-closed")
         XCTAssertTrue(FileManager.default.fileExists(atPath: liveDir.path), "Live-PID staging dir must be untouched")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: nonPidFlatDir.path), "Non-PID staging dir must NOT be deleted by orphan sweep")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: nonPidUuidDir.path), "Non-PID UUID staging dir must NOT be deleted by orphan sweep")
         #endif
 
         // Round 40 #3: Transient failure of unfiltered non-archived cache read under a narrowed
@@ -13884,14 +13901,53 @@ final class MessengerStoreTests: XCTestCase {
         )
         badgeMock.cachedConversationsUnfilteredNonArchivedError = nil
 
-        // Round 42 #1: Normal quit (`shutdown()`) sweeps unmodified staged files while preserving
-        // any staged copy the user externally modified in place.
+        // Round 43 #1 & #2: Normal quit (`shutdown()`) sweeps unmodified staged files (including
+        // dotfiles like `.env` and `.alkemio-sha256` with zero sidecar collision) while preserving
+        // any staged file (including edited `.env`) modified in place.
         #if os(macOS)
         defer {
             try? FileManager.default.removeItem(
                 at: AttachmentFileActions.stagedOpenRootDirectory(scopeId: badgeStore.stagingScopeId)
             )
         }
+        let sidecarNamedURL = try AttachmentFileActions.stageOpenableCopy(
+            cachedURL: sampleSource,
+            filename: ".alkemio-sha256",
+            mimeType: "text/plain",
+            contentKey: "mxc://alkem.io/literal-sidecar-name",
+            scopeId: badgeStore.stagingScopeId
+        )
+        XCTAssertEqual(
+            try Data(contentsOf: sidecarNamedURL),
+            Data("PDF-TEST-CONTENT".utf8),
+            "Attachment literally named .alkemio-sha256 must stage with original bytes intact"
+        )
+        let dotEnvSource = FileManager.default.temporaryDirectory
+            .appendingPathComponent("alkemio-r43-env-\(UUID().uuidString)")
+        try Data("API_KEY=initial\n".utf8).write(to: dotEnvSource)
+        defer { try? FileManager.default.removeItem(at: dotEnvSource) }
+        let editedDotEnvURL = try AttachmentFileActions.stageOpenableCopy(
+            cachedURL: dotEnvSource,
+            filename: ".env",
+            mimeType: "text/plain",
+            contentKey: "mxc://alkem.io/dotenv-edited",
+            scopeId: badgeStore.stagingScopeId
+        )
+        try FileManager.default.setAttributes([.posixPermissions: NSNumber(value: Int16(0o644))], ofItemAtPath: editedDotEnvURL.path)
+        try Data("API_KEY=user-edited\n".utf8).write(to: editedDotEnvURL)
+
+        let unmodifiedDotEnvSource = FileManager.default.temporaryDirectory
+            .appendingPathComponent("alkemio-r43-env-clean-\(UUID().uuidString)")
+        try Data("API_KEY=clean-unmodified\n".utf8).write(to: unmodifiedDotEnvSource)
+        defer { try? FileManager.default.removeItem(at: unmodifiedDotEnvSource) }
+        let unmodifiedDotEnvURL = try AttachmentFileActions.stageOpenableCopy(
+            cachedURL: unmodifiedDotEnvSource,
+            filename: ".env",
+            mimeType: "text/plain",
+            contentKey: "mxc://alkem.io/dotenv-clean",
+            scopeId: badgeStore.stagingScopeId
+        )
+
         let quitUnmodifiedURL = try AttachmentFileActions.stageOpenableCopy(
             cachedURL: sampleSource,
             filename: "QuitCleanup.pdf",
@@ -13908,9 +13964,20 @@ final class MessengerStoreTests: XCTestCase {
         )
         try FileManager.default.setAttributes([.posixPermissions: NSNumber(value: Int16(0o644))], ofItemAtPath: quitEditedURL.path)
         try Data("USER-EXTERNAL-EDIT".utf8).write(to: quitEditedURL)
-        XCTAssertTrue(FileManager.default.fileExists(atPath: quitUnmodifiedURL.path))
-        XCTAssertTrue(FileManager.default.fileExists(atPath: quitEditedURL.path))
         try await badgeStore.shutdown()
+        XCTAssertFalse(
+            FileManager.default.fileExists(atPath: sidecarNamedURL.path),
+            "Unmodified .alkemio-sha256 attachment must be cleaned up on shutdown"
+        )
+        XCTAssertFalse(
+            FileManager.default.fileExists(atPath: unmodifiedDotEnvURL.path),
+            "Unmodified .env dotfile must be cleaned up on shutdown"
+        )
+        XCTAssertTrue(
+            FileManager.default.fileExists(atPath: editedDotEnvURL.path),
+            "Externally edited .env dotfile must be preserved across shutdown"
+        )
+        XCTAssertEqual(try Data(contentsOf: editedDotEnvURL), Data("API_KEY=user-edited\n".utf8))
         XCTAssertFalse(
             FileManager.default.fileExists(atPath: quitUnmodifiedURL.path),
             "Graceful shutdown() must sweep unmodified staged open files"
