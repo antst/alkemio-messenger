@@ -201,6 +201,84 @@ final class ClaritySlice3Tests: XCTestCase {
         XCTAssertNil(store.inspectorDirectPeerProfileRoomId)
     }
 
+    func testTimelineMemoryCacheServesWarmRoomInstantlyAndInvalidatesOnTimelineUpdated() {
+        let store = MessengerStore(
+            dataDir: NSTemporaryDirectory() + "alkemio-slice3-lru-\(UUID().uuidString)",
+            secureStore: Slice3SecureStore(),
+            oauthAuthorizer: Slice3OAuthAuthorizer()
+        )
+        let roomA = FfiRoomSummary(
+            id: "00000000-0000-0000-0000-000000000201",
+            matrixRoomId: "!la:alkem.io", kind: .direct, title: "Room A",
+            topic: nil, avatarMxc: nil, avatarMonogram: "RA", avatarColorIndex: 0,
+            unreadCount: 0, highlightCount: 0, lastMessageId: nil, lastMessagePreview: "Hi",
+            lastMessageTsMs: 1_000, typingActorIds: [], typingNames: [],
+            isPinned: false, isMuted: false, isArchived: false, isMarkedUnread: false,
+            draftText: nil, peerPresence: .online, fullyReadEventId: nil,
+            fullyReadUpToTsMs: nil, peerReadEventId: nil, peerReadUpToTsMs: nil,
+            directPeerId: "actor-a", isVirtualContributor: false, canEditInfo: false,
+            canInvite: false, canKickBan: false, canManageRoles: false,
+            canResetConversation: false, activeCallId: nil, activeCallParticipants: [],
+            activeCallMemberships: [], folderIds: []
+        )
+        let roomB = FfiRoomSummary(
+            id: "00000000-0000-0000-0000-000000000202",
+            matrixRoomId: "!lb:alkem.io", kind: .direct, title: "Room B",
+            topic: nil, avatarMxc: nil, avatarMonogram: "RB", avatarColorIndex: 1,
+            unreadCount: 0, highlightCount: 0, lastMessageId: nil, lastMessagePreview: "Yo",
+            lastMessageTsMs: 900, typingActorIds: [], typingNames: [],
+            isPinned: false, isMuted: false, isArchived: false, isMarkedUnread: false,
+            draftText: nil, peerPresence: .online, fullyReadEventId: nil,
+            fullyReadUpToTsMs: nil, peerReadEventId: nil, peerReadUpToTsMs: nil,
+            directPeerId: "actor-b", isVirtualContributor: false, canEditInfo: false,
+            canInvite: false, canKickBan: false, canManageRoles: false,
+            canResetConversation: false, activeCallId: nil, activeCallParticipants: [],
+            activeCallMemberships: [], folderIds: []
+        )
+        store.rooms = [roomA, roomB]
+        store.allNonArchivedRooms = [roomA, roomB]
+
+        let msgA = FfiTimelineItem(
+            id: "evt-a1",
+            matrixEventId: "$evt-a1",
+            roomId: roomA.id,
+            senderId: "actor-a",
+            senderName: "Alice",
+            senderAvatarMxc: nil,
+            senderAvatarMonogram: "A",
+            senderAvatarColorIndex: 0,
+            timestampMs: 1_000,
+            bodyPlain: "Cached instant message",
+            bodyHtml: nil,
+            richBlocks: [],
+            mentionedUserIds: [],
+            mentionsRoom: false,
+            mediaMxcUri: nil,
+            mediaMimeType: nil,
+            mediaFilename: nil,
+            isVoiceNote: false,
+            isRedacted: false,
+            isEdited: false,
+            replyToId: nil,
+            threadRootId: nil,
+            threadReplyCount: 0,
+            reactions: [],
+            sendState: .sent,
+            localEchoId: nil,
+            serverTsObserved: true
+        )
+        store.cacheTimelineSnapshot([msgA], forRoomId: roomA.id)
+
+        // Switching to Room A serves the cached timeline immediately without any FFI client.
+        store.selectRoom(roomA.id)
+        XCTAssertEqual(store.timeline.map(\.id), ["evt-a1"])
+
+        // Switching to Room B then receiving .timelineUpdated(roomA.id) invalidates Room A's cache.
+        store.selectRoom(roomB.id)
+        store.handleCoreEvent(.timelineUpdated(roomId: roomA.id))
+        XCTAssertNil(store.cachedTimelineSnapshot(forRoomId: roomA.id))
+    }
+
     private static func makeProfile(id: String, handle: String, name: String, tagline: String) -> FfiActorProfile {
         FfiActorProfile(
             id: id,

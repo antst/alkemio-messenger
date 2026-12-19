@@ -797,13 +797,68 @@ struct NativeTimelineListView<RowContent: View>: NSViewRepresentable {
             )
         }
 
+        private struct RoomHeightCacheBucket {
+            var width: CGFloat
+            var heights: [String: CGFloat]
+            var entries: [String: TimelineListEntry]
+        }
+
+        private let maxCachedHeightRooms: Int = 24
         private var lastMeasuredWidth: CGFloat = 0
         private var lastTableLayoutWidth: CGFloat = 0
         private var heightCache: [String: CGFloat] = [:]
         private var heightMeasurementEntryById: [String: TimelineListEntry] = [:]
+        private var heightCacheByRoom: [String: RoomHeightCacheBucket] = [:]
+        private var heightCacheRoomOrder: [String] = []
+        private var heightCacheSessionEpoch: UInt64 = 0
         private var sizingController: NSHostingController<AnyView>?
         private var pendingHeightNoteEntryIds: Set<String> = []
         private var isHeightNoteScheduled: Bool = false
+
+        private func saveCurrentRoomHeightCache(forRoomId roomId: String) {
+            guard !roomId.isEmpty, !heightCache.isEmpty, lastMeasuredWidth > 1 else { return }
+            heightCacheByRoom[roomId] = RoomHeightCacheBucket(
+                width: lastMeasuredWidth,
+                heights: heightCache,
+                entries: heightMeasurementEntryById
+            )
+            heightCacheRoomOrder.removeAll(where: { $0 == roomId })
+            heightCacheRoomOrder.append(roomId)
+            while heightCacheRoomOrder.count > maxCachedHeightRooms {
+                let evicted = heightCacheRoomOrder.removeFirst()
+                heightCacheByRoom.removeValue(forKey: evicted)
+            }
+        }
+
+        private func restoreOrClearHeightCache(
+            forRoomId roomId: String,
+            sessionEpoch: UInt64,
+            expectedWidth: CGFloat
+        ) {
+            if sessionEpoch != heightCacheSessionEpoch {
+                heightCacheSessionEpoch = sessionEpoch
+                heightCacheByRoom.removeAll()
+                heightCacheRoomOrder.removeAll()
+                heightCache.removeAll()
+                heightMeasurementEntryById.removeAll()
+                lastMeasuredWidth = 0
+                return
+            }
+            if let bucket = heightCacheByRoom[roomId],
+               expectedWidth > 1,
+               abs(bucket.width - expectedWidth) <= 0.5
+            {
+                heightCache = bucket.heights
+                heightMeasurementEntryById = bucket.entries
+                lastMeasuredWidth = bucket.width
+                heightCacheRoomOrder.removeAll(where: { $0 == roomId })
+                heightCacheRoomOrder.append(roomId)
+            } else {
+                heightCache.removeAll()
+                heightMeasurementEntryById.removeAll()
+                lastMeasuredWidth = 0
+            }
+        }
 
         init(parent: NativeTimelineListView<RowContent>) {
             self.parent = parent
@@ -1390,13 +1445,19 @@ struct NativeTimelineListView<RowContent: View>: NSViewRepresentable {
                 paginationAssistedJumpNonce = nil
                 handledScrollToMessageNonce = 0
                 lastScrollToBottomTrigger = newParent.scrollToBottomTrigger
-                heightCache.removeAll()
-                heightMeasurementEntryById.removeAll()
+                if oldParent.sessionEpoch == newParent.sessionEpoch {
+                    saveCurrentRoomHeightCache(forRoomId: oldParent.roomId)
+                }
+                let preReloadWidth = currentWidth()
+                restoreOrClearHeightCache(
+                    forRoomId: newParent.roomId,
+                    sessionEpoch: newParent.sessionEpoch,
+                    expectedWidth: preReloadWidth
+                )
                 pendingHeightNoteEntryIds.removeAll()
                 lastTableLayoutWidth = 0
                 entries = newEntries
                 withProgrammaticScroll {
-                    let preReloadWidth = currentWidth()
                     tv.reloadData()
                     tv.layoutSubtreeIfNeeded()
                     let postLayoutWidth = currentWidth()
