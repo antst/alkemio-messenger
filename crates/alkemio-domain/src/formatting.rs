@@ -1211,17 +1211,21 @@ fn parse_inline_markdown_with_mentions(
     let mut out: Vec<InlineSpan> = Vec::new();
     let mut has_explicit = false;
     let mut mention_cursor = 0usize;
-    let mut in_single_quote = false;
+    let mut quote_state = QuoteState::default();
 
     for (seg_idx, seg) in primary_split.iter().enumerate() {
         let next_is_opaque = seg_idx + 1 < primary_split.len();
         match seg {
             PrimarySegment::Code(c) => {
                 has_explicit = true;
+                quote_state.prev_char_alnum =
+                    c.chars().next_back().is_some_and(|ch| ch.is_alphanumeric());
                 out.push(InlineSpan::Code(c.clone()));
             }
             PrimarySegment::Spoiler(s) => {
                 has_explicit = true;
+                quote_state.prev_char_alnum =
+                    s.chars().next_back().is_some_and(|ch| ch.is_alphanumeric());
                 out.push(InlineSpan::Spoiler(s.clone()));
             }
             PrimarySegment::Text { start, text: raw } => {
@@ -1230,7 +1234,7 @@ fn parse_inline_markdown_with_mentions(
                     *start,
                     mentions,
                     &mut mention_cursor,
-                    &mut in_single_quote,
+                    &mut quote_state,
                     next_is_opaque,
                     prose_out.as_deref_mut(),
                 );
@@ -1687,7 +1691,7 @@ fn parse_non_code_inline(
     base_offset: usize,
     mentions: &[(usize, usize, &str)],
     mention_cursor: &mut usize,
-    in_single_quote: &mut bool,
+    quote_state: &mut QuoteState,
     followed_by_inline: bool,
     mut prose_out: Option<&mut ProseCollector>,
 ) -> (Vec<InlineSpan>, bool) {
@@ -1717,7 +1721,7 @@ fn parse_non_code_inline(
                             mentions,
                             mention_cursor,
                             &mut has_explicit,
-                            in_single_quote,
+                            quote_state,
                             true,
                             prose_out.as_deref_mut(),
                         );
@@ -1732,7 +1736,7 @@ fn parse_non_code_inline(
                         &mut index,
                         mentions,
                         mention_cursor,
-                        in_single_quote,
+                        quote_state,
                         prose_out.as_deref_mut(),
                     );
                     has_explicit = true;
@@ -1763,7 +1767,7 @@ fn parse_non_code_inline(
                             mentions,
                             mention_cursor,
                             &mut has_explicit,
-                            in_single_quote,
+                            quote_state,
                             true,
                             prose_out.as_deref_mut(),
                         );
@@ -1778,7 +1782,7 @@ fn parse_non_code_inline(
                         &mut index,
                         mentions,
                         mention_cursor,
-                        in_single_quote,
+                        quote_state,
                         prose_out.as_deref_mut(),
                     );
                     has_explicit = true;
@@ -1807,7 +1811,7 @@ fn parse_non_code_inline(
                             mentions,
                             mention_cursor,
                             &mut has_explicit,
-                            in_single_quote,
+                            quote_state,
                             true,
                             prose_out.as_deref_mut(),
                         );
@@ -1822,7 +1826,7 @@ fn parse_non_code_inline(
                         &mut index,
                         mentions,
                         mention_cursor,
-                        in_single_quote,
+                        quote_state,
                         prose_out.as_deref_mut(),
                     );
                     has_explicit = true;
@@ -1860,7 +1864,7 @@ fn parse_non_code_inline(
                             mentions,
                             mention_cursor,
                             &mut has_explicit,
-                            in_single_quote,
+                            quote_state,
                             true,
                             prose_out.as_deref_mut(),
                         );
@@ -1875,7 +1879,7 @@ fn parse_non_code_inline(
                         &mut index,
                         mentions,
                         mention_cursor,
-                        in_single_quote,
+                        quote_state,
                         prose_out.as_deref_mut(),
                     );
                     has_explicit = true;
@@ -1890,7 +1894,7 @@ fn parse_non_code_inline(
 
         // 6. Markdown link: `[label](https://...)` (amortized O(1) range checks via DelimiterIndex)
         if bytes[i] == b'[' {
-            if let Some((label, url, link_end)) =
+            if let Some((label, raw_url, link_end)) =
                 try_parse_markdown_link_at(text, &mut index, i, bytes.len())
             {
                 if i > plain_start {
@@ -1901,7 +1905,7 @@ fn parse_non_code_inline(
                         mentions,
                         mention_cursor,
                         &mut has_explicit,
-                        in_single_quote,
+                        quote_state,
                         true,
                         prose_out.as_deref_mut(),
                     );
@@ -1910,6 +1914,11 @@ fn parse_non_code_inline(
                     out.markdown_link_spans
                         .push((base_offset + i, base_offset + link_end));
                 }
+                let url = unescape_commonmark_ascii_punctuation(raw_url);
+                quote_state.prev_char_alnum = label
+                    .chars()
+                    .next_back()
+                    .is_some_and(|ch| ch.is_alphanumeric());
                 spans.push(InlineSpan::Link {
                     label: format_anti_spoof_label(label, &url),
                     url,
@@ -1935,7 +1944,7 @@ fn parse_non_code_inline(
             mentions,
             mention_cursor,
             &mut has_explicit,
-            in_single_quote,
+            quote_state,
             followed_by_inline,
             prose_out,
         );
@@ -1963,12 +1972,43 @@ fn unescape_commonmark_ascii_punctuation(s: &str) -> String {
     out
 }
 
+/// O(1) scheme check inspecting at most 16 leading bytes of `raw_url` (with CommonMark §2.4
+/// ASCII-punctuation unescaping) so rejected Markdown link candidates never scan the full slice.
+fn has_safe_unescaped_markdown_scheme(raw_url: &str) -> bool {
+    let bytes = raw_url.as_bytes();
+    let mut prefix = [0u8; 8];
+    let mut len = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() && len < 8 {
+        if bytes[i] == b'\\' && i + 1 < bytes.len() && bytes[i + 1].is_ascii_punctuation() {
+            prefix[len] = bytes[i + 1];
+            len += 1;
+            i += 2;
+        } else {
+            prefix[len] = bytes[i];
+            len += 1;
+            i += 1;
+        }
+    }
+    if len == 8 && prefix[..8].eq_ignore_ascii_case(b"https://") && i < bytes.len() {
+        return true;
+    }
+    if len >= 7
+        && (prefix[..7].eq_ignore_ascii_case(b"http://")
+            || prefix[..7].eq_ignore_ascii_case(b"mailto:"))
+        && (len > 7 || i < bytes.len())
+    {
+        return true;
+    }
+    false
+}
+
 fn try_parse_markdown_link_at<'a>(
     text: &'a str,
     index: &mut DelimiterIndex,
     open_bracket: usize,
     limit: usize,
-) -> Option<(&'a str, String, usize)> {
+) -> Option<(&'a str, &'a str, usize)> {
     if is_backslash_escaped(text.as_bytes(), open_bracket) {
         return None;
     }
@@ -2003,15 +2043,10 @@ fn try_parse_markdown_link_at<'a>(
         return None;
     }
     let raw_url = &text[url_start..paren_pos];
-    let url = unescape_commonmark_ascii_punctuation(raw_url);
-    let url_bytes = url.as_bytes();
-    let has_safe_scheme = (url_bytes.len() > 8 && url_bytes[..8].eq_ignore_ascii_case(b"https://"))
-        || (url_bytes.len() > 7 && url_bytes[..7].eq_ignore_ascii_case(b"http://"))
-        || (url_bytes.len() > 7 && url_bytes[..7].eq_ignore_ascii_case(b"mailto:"));
-    if !has_safe_scheme {
+    if !has_safe_unescaped_markdown_scheme(raw_url) {
         return None;
     }
-    Some((label, url, paren_pos + 1))
+    Some((label, raw_url, paren_pos + 1))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2025,7 +2060,7 @@ fn push_styled_text_with_mentions(
     index: &mut DelimiterIndex,
     mentions: &[(usize, usize, &str)],
     mention_cursor: &mut usize,
-    in_single_quote: &mut bool,
+    quote_state: &mut QuoteState,
     mut prose_out: Option<&mut ProseCollector>,
 ) {
     let bytes = text.as_bytes();
@@ -2033,7 +2068,8 @@ fn push_styled_text_with_mentions(
     let mut j = content_start;
     while j < close {
         if bytes[j] == b'[' {
-            if let Some((label, url, link_end)) = try_parse_markdown_link_at(text, index, j, close)
+            if let Some((label, raw_url, link_end)) =
+                try_parse_markdown_link_at(text, index, j, close)
             {
                 if j > seg_start {
                     push_styled_plain_segment(
@@ -2043,7 +2079,7 @@ fn push_styled_text_with_mentions(
                         style,
                         mentions,
                         mention_cursor,
-                        in_single_quote,
+                        quote_state,
                         prose_out.as_deref_mut(),
                     );
                 }
@@ -2051,6 +2087,11 @@ fn push_styled_text_with_mentions(
                     out.markdown_link_spans
                         .push((base_offset + j, base_offset + link_end));
                 }
+                let url = unescape_commonmark_ascii_punctuation(raw_url);
+                quote_state.prev_char_alnum = label
+                    .chars()
+                    .next_back()
+                    .is_some_and(|ch| ch.is_alphanumeric());
                 spans.push(style.into_styled_link(format_anti_spoof_label(label, &url), url));
                 j = link_end;
                 seg_start = j;
@@ -2070,7 +2111,7 @@ fn push_styled_text_with_mentions(
             style,
             mentions,
             mention_cursor,
-            in_single_quote,
+            quote_state,
             prose_out,
         );
     }
@@ -2084,12 +2125,12 @@ fn push_styled_plain_segment(
     style: HtmlStyle,
     mentions: &[(usize, usize, &str)],
     mention_cursor: &mut usize,
-    in_single_quote: &mut bool,
+    quote_state: &mut QuoteState,
     prose_out: Option<&mut ProseCollector>,
 ) {
     // Always scan URL tokens inside styled text so quote-state propagation matches 100% between
     // rendering (`prose_out.is_none()`) and edit validation (`prose_out.is_some()`).
-    let url_tokens = scan_url_tokens_with_quote(inner, in_single_quote, false);
+    let url_tokens = scan_url_tokens_with_quote(inner, quote_state, false);
     if let Some(out) = prose_out {
         out.intervals.push((inner_start, inner_start + inner.len()));
         for &(u_s, u_t, _) in &url_tokens {
@@ -2158,7 +2199,7 @@ fn push_styled_plain_segment(
 fn push_autolinked_text(spans: &mut Vec<InlineSpan>, text: &str) {
     let mut cursor = 0usize;
     let mut unused = false;
-    let mut in_single_quote = false;
+    let mut quote_state = QuoteState::default();
     push_autolinked_text_with_mentions(
         spans,
         text,
@@ -2166,7 +2207,7 @@ fn push_autolinked_text(spans: &mut Vec<InlineSpan>, text: &str) {
         &[],
         &mut cursor,
         &mut unused,
-        &mut in_single_quote,
+        &mut quote_state,
         false,
         None,
     );
@@ -2189,7 +2230,7 @@ fn push_autolinked_text_with_mentions(
     mentions: &[(usize, usize, &str)],
     mention_cursor: &mut usize,
     has_explicit: &mut bool,
-    in_single_quote: &mut bool,
+    quote_state: &mut QuoteState,
     followed_by_inline: bool,
     mut prose_out: Option<&mut ProseCollector>,
 ) {
@@ -2201,7 +2242,7 @@ fn push_autolinked_text_with_mentions(
     }
 
     // Pass 1: find all sorted, disjoint `http://`, `https://`, and `mailto:` URL tokens in O(N).
-    let url_tokens = scan_url_tokens_with_quote(text, in_single_quote, followed_by_inline);
+    let url_tokens = scan_url_tokens_with_quote(text, quote_state, followed_by_inline);
     let mut bare_http_urls: Vec<(usize, usize)> = Vec::new();
     for &(u_s, u_t, is_autolink_http) in &url_tokens {
         if let Some(out) = prose_out.as_deref_mut() {
@@ -2310,8 +2351,35 @@ fn next_pos_at_or_after(positions: &[usize], offset: usize) -> Option<usize> {
     positions.get(idx).copied()
 }
 
+#[derive(Default)]
+struct QuoteState {
+    in_single_quote: bool,
+    /// Set when an open single quote may have been closed by an interior plural possessive
+    /// (`parents' files`) so a subsequent `',https://...` URL list separator still splits cleanly
+    /// while unambiguous closures (`'ok'`) do not affect later unquoted URLs.
+    ambiguous_possessive_close: bool,
+    /// Whether the last rendered character immediately preceding the current position (including
+    /// across style boundaries such as `**O**'Connor`) was alphanumeric.
+    prev_char_alnum: bool,
+}
+
 fn is_url_hard_delim(ch: char) -> bool {
     ch.is_whitespace() || ch.is_control() || matches!(ch, '<' | '>' | '"' | ')' | ']')
+}
+
+fn is_sep_before_url(rest: &str) -> bool {
+    let Some('.' | ',' | ';' | ':' | '!' | '?') = rest.chars().next() else {
+        return false;
+    };
+    let tail = &rest[1..];
+    let sep_target = tail
+        .strip_prefix('\'')
+        .unwrap_or(tail)
+        .trim_start_matches(['(', '[']);
+    (sep_target.len() > 8 && sep_target.as_bytes()[..8].eq_ignore_ascii_case(b"https://"))
+        || (sep_target.len() > 7
+            && (sep_target.as_bytes()[..7].eq_ignore_ascii_case(b"http://")
+                || sep_target.as_bytes()[..7].eq_ignore_ascii_case(b"mailto:")))
 }
 
 fn is_closing_punct_or_delim(rest: &str) -> bool {
@@ -2320,17 +2388,7 @@ fn is_closing_punct_or_delim(rest: &str) -> bool {
         Some(n) if is_url_hard_delim(n) => true,
         Some('.' | ',' | ';' | ':' | '!' | '?') => {
             let tail = &rest[1..];
-            let followed_by_hard_delim = tail.chars().next().is_none_or(is_url_hard_delim);
-            let sep_target = tail
-                .strip_prefix('\'')
-                .unwrap_or(tail)
-                .trim_start_matches(['(', '[']);
-            let sep_before_url = (sep_target.len() > 8
-                && sep_target.as_bytes()[..8].eq_ignore_ascii_case(b"https://"))
-                || (sep_target.len() > 7
-                    && (sep_target.as_bytes()[..7].eq_ignore_ascii_case(b"http://")
-                        || sep_target.as_bytes()[..7].eq_ignore_ascii_case(b"mailto:")));
-            followed_by_hard_delim || sep_before_url
+            tail.chars().next().is_none_or(is_url_hard_delim) || is_sep_before_url(rest)
         }
         Some(_) => false,
     }
@@ -2341,23 +2399,22 @@ fn is_closing_wrapper_boundary(after_close: &str) -> bool {
         || (after_close.starts_with('\'') && is_closing_punct_or_delim(&after_close[1..]))
 }
 
-fn advance_single_quote_state(in_single_quote: &mut bool, slice: &str, followed_by_inline: bool) {
+fn advance_single_quote_state(state: &mut QuoteState, slice: &str, followed_by_inline: bool) {
     let bytes = slice.as_bytes();
-    for (k, &b) in bytes.iter().enumerate() {
-        if b == b'\n' || b == b'\r' {
-            *in_single_quote = false;
-        } else if b == b'\'' {
+    for (k, ch) in slice.char_indices() {
+        if ch == '\n' || ch == '\r' {
+            state.in_single_quote = false;
+            state.ambiguous_possessive_close = false;
+            state.prev_char_alnum = false;
+            continue;
+        }
+        if ch == '\'' {
             let next_ch = slice[k + 1..].chars().next();
-            if !*in_single_quote {
-                let prev_is_alnum = k > 0
-                    && slice[..k]
-                        .chars()
-                        .next_back()
-                        .is_some_and(|c| c.is_alphanumeric());
-                // Ignore contractions/possessives (`don't`, `parents'`) and 2-digit decade
-                // abbreviations (`'90s`, `'00s`) so they never falsely open a single-quoted URL
-                // context, while still allowing quoted phrases starting with numbers
-                // (`'2026 docs: https://...'`).
+            if !state.in_single_quote {
+                // Ignore contractions/possessives (`don't`, `parents'`, `**O**'Connor`) and
+                // 2-digit decade abbreviations (`'90s`, `'00s`) so they never falsely open a
+                // single-quoted URL context, while still allowing quoted phrases starting with
+                // numbers (`'2026 docs: https://...'`).
                 let is_decade_abbrev = {
                     let ab = &bytes[k + 1..];
                     ab.len() >= 3
@@ -2373,14 +2430,23 @@ fn advance_single_quote_state(in_single_quote: &mut bool, slice: &str, followed_
                     None => followed_by_inline,
                     Some(c) => !c.is_whitespace() && !c.is_control() && !is_decade_abbrev,
                 };
-                if !prev_is_alnum && valid_open_next {
-                    *in_single_quote = true;
+                if !state.prev_char_alnum && valid_open_next {
+                    state.in_single_quote = true;
+                    state.ambiguous_possessive_close = false;
                 }
             } else if !(next_ch.is_none() && followed_by_inline)
                 && is_closing_punct_or_delim(&slice[k + 1..])
             {
-                *in_single_quote = false;
+                let looks_like_plural_possessive = k >= 2
+                    && bytes[k - 1].eq_ignore_ascii_case(&b's')
+                    && bytes[k - 2].is_ascii_alphabetic()
+                    && next_ch.is_some_and(|c| c.is_whitespace());
+                state.in_single_quote = false;
+                state.ambiguous_possessive_close = looks_like_plural_possessive;
             }
+            state.prev_char_alnum = false;
+        } else {
+            state.prev_char_alnum = ch.is_alphanumeric();
         }
     }
 }
@@ -2388,10 +2454,10 @@ fn advance_single_quote_state(in_single_quote: &mut bool, slice: &str, followed_
 /// Scans `text` in strict O(N) for sorted, disjoint `(start, trimmed_end, is_autolink_http)` URL
 /// tokens matching `http://`, `https://`, or `mailto:` (case-insensitive for boundary protection;
 /// `is_autolink_http` is true only for lowercase `http://` / `https://` to preserve bare-URL
-/// auto-linking semantics), while updating `in_single_quote` across inline prose segments.
+/// auto-linking semantics), while updating `quote_state` across inline prose segments.
 fn scan_url_tokens_with_quote(
     text: &str,
-    in_single_quote: &mut bool,
+    quote_state: &mut QuoteState,
     followed_by_inline: bool,
 ) -> Vec<(usize, usize, bool)> {
     let bytes = text.as_bytes();
@@ -2443,7 +2509,7 @@ fn scan_url_tokens_with_quote(
         }
 
         if q_cursor < pos {
-            advance_single_quote_state(in_single_quote, &text[q_cursor..pos], true);
+            advance_single_quote_state(quote_state, &text[q_cursor..pos], true);
         }
 
         let after = &text[pos..];
@@ -2456,7 +2522,8 @@ fn scan_url_tokens_with_quote(
             }
             k > 0 && bytes[k - 1] == b'\''
         };
-        let in_quote = *in_single_quote || starts_after_single_quote;
+        let in_quote = quote_state.in_single_quote || starts_after_single_quote;
+        let allow_possessive_sep_close = quote_state.ambiguous_possessive_close;
         // Allow internal apostrophes and parens inside URLs & `mailto:` addresses (e.g.
         // `https://example.com/o'connor/next`, `https://example.com/?q=o';https://other.example/path`,
         // `https://example.com/files/parents'`, `See (https://example.com/a)b/next)`).
@@ -2465,8 +2532,9 @@ fn scan_url_tokens_with_quote(
         //   wrapper boundary (never mid-path like `)b/next)`), or
         // - a closing `'` when inside an opened single-quoted context (including across inline
         //   styles like `'See **chapter** (https://example.com/docs)'` and quoted phrases like
-        //   `'See https://example.com/docs',https://other.example/path`), followed by a closing
-        //   delimiter/punctuation boundary.
+        //   `'See https://example.com/docs',https://other.example/path` or
+        //   `'See parents' files at https://example.com/docs',https://other.example/path`),
+        //   followed by a closing delimiter/punctuation boundary.
         let mut raw_end = after.len();
         let mut paren_depth = 0usize;
         let mut bracket_depth = 0usize;
@@ -2503,9 +2571,14 @@ fn scan_url_tokens_with_quote(
                     }
                 }
             }
-            if in_quote && c == '\'' && is_closing_punct_or_delim(&after[idx + 1..]) {
-                raw_end = idx;
-                break;
+            if c == '\'' {
+                let after_quote = &after[idx + 1..];
+                if (in_quote && is_closing_punct_or_delim(after_quote))
+                    || (allow_possessive_sep_close && is_sep_before_url(after_quote))
+                {
+                    raw_end = idx;
+                    break;
+                }
             }
         }
         let raw_url = &after[..raw_end];
@@ -2513,15 +2586,23 @@ fn scan_url_tokens_with_quote(
         if trimmed_url.len() > scheme_len && is_safe_link_url(trimmed_url) {
             let trimmed_end = pos + trimmed_url.len();
             out.push((pos, trimmed_end, is_autolink_http));
+            quote_state.prev_char_alnum = trimmed_url
+                .chars()
+                .next_back()
+                .is_some_and(|ch| ch.is_alphanumeric());
             scan = trimmed_end;
             q_cursor = trimmed_end;
         } else {
+            quote_state.prev_char_alnum = raw_url
+                .chars()
+                .next_back()
+                .is_some_and(|ch| ch.is_alphanumeric());
             scan = pos + raw_end;
             q_cursor = scan;
         }
     }
     if q_cursor < bytes.len() {
-        advance_single_quote_state(in_single_quote, &text[q_cursor..], followed_by_inline);
+        advance_single_quote_state(quote_state, &text[q_cursor..], followed_by_inline);
     }
     out
 }
@@ -5488,6 +5569,89 @@ mod tests {
                     },
                 ],
             }]
+        );
+        // Inline formatting inside a name (`**O**'Connor`) MUST preserve `prev_char_alnum` across
+        // the style boundary so the apostrophe does not open a single-quote context.
+        let bold_oconnor = "**O**'Connor reports https://example.com/files/parents'";
+        let bo_s = bold_oconnor.find("https://").unwrap();
+        let bo_stale_e = bo_s + "https://example.com/files/parents".len();
+        assert_eq!(
+            check_markdown_prose_ranges(
+                bold_oconnor,
+                &[(bo_s, bo_stale_e), (bo_s, bold_oconnor.len())]
+            ),
+            vec![false, true]
+        );
+        assert_eq!(
+            format_message_markdown_with_mention_ranges(bold_oconnor, &[]),
+            Some(
+                "<p><strong>O</strong>'Connor reports <a href=\"https://example.com/files/parents'\">https://example.com/files/parents'</a></p>"
+                    .into()
+            )
+        );
+        // Plural possessive (`parents' files`) inside quoted prose MUST still allow a subsequent
+        // `',https://...` list separator to split into two links, while an unambiguous closed
+        // quote (`'ok'`) MUST NOT split a later unquoted URL containing `';https://...`.
+        let possessive_quoted_pair =
+            "'See parents' files at https://example.com/docs',https://other.example/path";
+        let pqp_1_s = possessive_quoted_pair
+            .find("https://example.com/docs")
+            .unwrap();
+        let pqp_1_e = pqp_1_s + "https://example.com/docs".len();
+        let pqp_2_s = possessive_quoted_pair
+            .find("https://other.example/path")
+            .unwrap();
+        let pqp_2_e = pqp_2_s + "https://other.example/path".len();
+        assert_eq!(
+            check_markdown_prose_ranges(
+                possessive_quoted_pair,
+                &[(pqp_1_s, pqp_1_e), (pqp_2_s, pqp_2_e)]
+            ),
+            vec![true, true]
+        );
+        assert_eq!(
+            parse_message_blocks_for_edit(possessive_quoted_pair, None),
+            vec![RichBlock::Paragraph {
+                spans: vec![
+                    InlineSpan::Text("'See parents' files at ".into()),
+                    InlineSpan::Link {
+                        label: "https://example.com/docs".into(),
+                        url: "https://example.com/docs".into(),
+                    },
+                    InlineSpan::Text("',".into()),
+                    InlineSpan::Link {
+                        label: "https://other.example/path".into(),
+                        url: "https://other.example/path".into(),
+                    },
+                ],
+            }]
+        );
+        let closed_ok_then_semi =
+            "He said 'ok' and https://example.com/?q=o';https://other.example/path";
+        let cots_s = closed_ok_then_semi.find("https://example.com").unwrap();
+        let cots_stale_e = cots_s + "https://example.com/?q=o'".len();
+        assert_eq!(
+            check_markdown_prose_ranges(
+                closed_ok_then_semi,
+                &[(cots_s, cots_stale_e), (cots_s, closed_ok_then_semi.len())]
+            ),
+            vec![false, true]
+        );
+        // Nested rejected Markdown link candidates MUST stay strictly O(N) (no full-slice
+        // destination unescape on rejected candidates).
+        let mut nested_rejected = String::with_capacity(16_000 * 6);
+        for _ in 0..16_000 {
+            nested_rejected.push_str("[a](x");
+        }
+        for _ in 0..16_000 {
+            nested_rejected.push(')');
+        }
+        let t_rej = std::time::Instant::now();
+        let _ = check_markdown_link_ranges(&nested_rejected, &[(0, 6)]);
+        assert!(
+            t_rej.elapsed() < std::time::Duration::from_secs(1),
+            "nested rejected Markdown links must parse in strict O(N), took {:?}",
+            t_rej.elapsed()
         );
         assert_eq!(
             parse_message_blocks_for_edit(
