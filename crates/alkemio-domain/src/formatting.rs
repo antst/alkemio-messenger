@@ -145,9 +145,9 @@ pub fn format_message_markdown_with_mention_ranges(
 /// Checks each UTF-8 byte range `[start_byte..end_byte)` in `plain` against the authoritative
 /// Markdown parser and returns `true` iff the range lies strictly inside visible prose (outside
 /// fenced code blocks, inline backtick code spans, `||spoiler||` spans, Markdown `[label](url)`
-/// links, and substrings of bare `http://`/`https://` URLs; explicit ranges starting exactly at
-/// a bare URL scheme inside plain text are allowed so preserved HTTP(S) links with trailing
-/// punctuation survive edits).
+/// links, and partial substrings of bare `http://`/`https://` URLs; ranges that start at or before
+/// a bare URL and end at or after its trimmed end — such as preserved HTTP(S) links with trailing
+/// punctuation or multi-word labels starting with a URL — are allowed).
 ///
 /// Bold/italic/underline/strikethrough inner text counts as visible prose; invalid, empty,
 /// out-of-bounds, non-char-boundary, or multiline ranges return `false`.
@@ -173,19 +173,25 @@ pub fn check_markdown_prose_ranges(plain: &str, ranges: &[(usize, usize)]) -> Ve
             let ns = orig_to_norm[start_byte];
             let ne = orig_to_norm[end_byte];
             let idx = prose_collector.intervals.partition_point(|&(s, _)| s <= ns);
-            if idx > 0
+            let in_interval = idx > 0
                 && prose_collector.intervals[idx - 1].0 <= ns
-                && ne <= prose_collector.intervals[idx - 1].1
-            {
-                return true;
+                && ne <= prose_collector.intervals[idx - 1].1;
+            if !in_interval {
+                return false;
             }
-            let url_idx = prose_collector
-                .bare_url_segments
-                .partition_point(|&(s, _, _)| s < ns);
-            prose_collector
-                .bare_url_segments
-                .get(url_idx)
-                .is_some_and(|&(s, min_e, max_e)| s == ns && ne >= min_e && ne <= max_e)
+            let starts_inside_url = {
+                let u_idx = prose_collector
+                    .bare_url_spans
+                    .partition_point(|&(s, _)| s < ns);
+                u_idx > 0 && ns < prose_collector.bare_url_spans[u_idx - 1].1
+            };
+            let ends_inside_url = {
+                let u_idx = prose_collector
+                    .bare_url_spans
+                    .partition_point(|&(s, _)| s < ne);
+                u_idx > 0 && ne < prose_collector.bare_url_spans[u_idx - 1].1
+            };
+            !starts_inside_url && !ends_inside_url
         })
         .collect()
 }
@@ -480,14 +486,15 @@ impl HtmlStyle {
 #[derive(Default)]
 struct ProseCollector {
     /// Sorted, disjoint normalized byte intervals of visible prose (outside code, spoilers,
-    /// Markdown links, and bare URLs).
+    /// and Markdown links; includes contiguous plain-text runs and styled inner text).
     intervals: Vec<(usize, usize)>,
-    /// Sorted normalized `(url_start, trimmed_url_end, raw_url_end)` triples for bare
-    /// `http://`/`https://` URLs inside plain text, allowing exact preserved HTTP(S) links
-    /// starting at `url_start` and covering at least `trimmed_url_end` up to `raw_url_end`
-    /// (e.g. `https://example.com/story!`), while rejecting stale prefixes when a URL is
-    /// extended (e.g. `https://example.com/docs/next`) and rejecting mentions inside URLs.
-    bare_url_segments: Vec<(usize, usize, usize)>,
+    /// Sorted, disjoint normalized `[url_start..trimmed_url_end)` spans for bare
+    /// `http://`/`https://` URLs inside plain text. Ranges whose start OR end falls strictly
+    /// inside `(url_start, trimmed_url_end)` are rejected (blocking mentions inside URLs and
+    /// stale prefixes when a URL is extended, e.g. `https://example.com/docs/next`), while
+    /// ranges covering a bare URL cleanly (e.g. `https://example.com/story!`,
+    /// `https://example.com/docs:`, or `https://example.com/docs guide`) are allowed.
+    bare_url_spans: Vec<(usize, usize)>,
     /// Sorted, disjoint normalized `[start..end)` spans of live Markdown `[label](url)` links
     /// strictly outside code/spoilers, allowing exact whole-link checks (`s == ns && e == ne`)
     /// while still rejecting substrings inside a link (e.g. `@room` inside `[@room](url)`).
@@ -579,39 +586,6 @@ fn normalize_with_mention_ranges<'a>(
         })
         .collect();
     (normalized, norm_mentions)
-}
-
-/// Maps sorted single-line bare-URL `(url_start, trimmed_end, raw_end)` triples in a `\n`-joined
-/// buffer back to normalized-document coordinates in strict O(lines + urls) time.
-fn append_joined_bare_url_segments(
-    lines: &[(usize, &str)],
-    joined_segments: &[(usize, usize, usize)],
-    out: &mut Vec<(usize, usize, usize)>,
-) {
-    if lines.is_empty() || joined_segments.is_empty() {
-        return;
-    }
-    let mut line_idx = 0usize;
-    let mut joined_line_start = 0usize;
-    for &(js, jmin, jmax) in joined_segments {
-        while line_idx < lines.len() {
-            let joined_line_end = joined_line_start + lines[line_idx].1.len();
-            if joined_line_end <= js {
-                joined_line_start = joined_line_end + 1;
-                line_idx += 1;
-            } else {
-                break;
-            }
-        }
-        if line_idx < lines.len() {
-            let (norm_line_start, line_text) = lines[line_idx];
-            let joined_line_end = joined_line_start + line_text.len();
-            if js >= joined_line_start && jmax <= joined_line_end {
-                let delta = norm_line_start - joined_line_start;
-                out.push((js + delta, jmin + delta, jmax + delta));
-            }
-        }
-    }
 }
 
 /// Maps sorted disjoint prose intervals in a `\n`-joined line buffer back to sorted disjoint
@@ -842,10 +816,10 @@ fn parse_markdown_document_normalized(
                 parse_inline_markdown_with_mentions(&joined, &quote_mentions, quote_prose.as_mut());
             if let (Some(out), Some(qp)) = (prose_out.as_deref_mut(), quote_prose.as_ref()) {
                 append_joined_prose_intervals(&quote_lines, &qp.intervals, &mut out.intervals);
-                append_joined_bare_url_segments(
+                append_joined_prose_intervals(
                     &quote_lines,
-                    &qp.bare_url_segments,
-                    &mut out.bare_url_segments,
+                    &qp.bare_url_spans,
+                    &mut out.bare_url_spans,
                 );
                 append_joined_prose_intervals(
                     &quote_lines,
@@ -891,12 +865,9 @@ fn parse_markdown_document_normalized(
                             out.intervals
                                 .push((norm_item_start + s, norm_item_start + e));
                         }
-                        for (s, min_e, max_e) in ip.bare_url_segments {
-                            out.bare_url_segments.push((
-                                norm_item_start + s,
-                                norm_item_start + min_e,
-                                norm_item_start + max_e,
-                            ));
+                        for (s, e) in ip.bare_url_spans {
+                            out.bare_url_spans
+                                .push((norm_item_start + s, norm_item_start + e));
                         }
                         for (s, e) in ip.markdown_link_spans {
                             out.markdown_link_spans
@@ -949,12 +920,9 @@ fn parse_markdown_document_normalized(
                             out.intervals
                                 .push((norm_item_start + s, norm_item_start + e));
                         }
-                        for (s, min_e, max_e) in ip.bare_url_segments {
-                            out.bare_url_segments.push((
-                                norm_item_start + s,
-                                norm_item_start + min_e,
-                                norm_item_start + max_e,
-                            ));
+                        for (s, e) in ip.bare_url_spans {
+                            out.bare_url_spans
+                                .push((norm_item_start + s, norm_item_start + e));
                         }
                         for (s, e) in ip.markdown_link_spans {
                             out.markdown_link_spans
@@ -1129,11 +1097,7 @@ fn flush_prose_lines(
         parse_inline_markdown_with_mentions(&joined, &prose_mentions, joined_prose.as_mut());
     if let (Some(out), Some(jp)) = (prose_out, joined_prose.as_ref()) {
         append_joined_prose_intervals(active_lines, &jp.intervals, &mut out.intervals);
-        append_joined_bare_url_segments(
-            active_lines,
-            &jp.bare_url_segments,
-            &mut out.bare_url_segments,
-        );
+        append_joined_prose_intervals(active_lines, &jp.bare_url_spans, &mut out.bare_url_spans);
         append_joined_prose_intervals(
             active_lines,
             &jp.markdown_link_spans,
@@ -1911,8 +1875,15 @@ fn push_autolinked_text(spans: &mut Vec<InlineSpan>, text: &str) {
     push_autolinked_text_with_mentions(spans, text, 0, &[], &mut cursor, &mut unused, None);
 }
 
-/// Auto-links bare `https://...` and `http://...` URLs and emits exact composer-bound mention
-/// pills strictly inside surviving plain-text spans in strict O(N).
+/// Auto-links bare `https://...` and `http://...` URLs and emits exact composer-bound mention /
+/// preserved-link ranges strictly inside surviving plain-text runs in strict O(N + M).
+///
+/// A range `[ms..me)` inside `[base_offset..base_offset + text.len()]` is accepted iff neither
+/// `ms` nor `me` falls strictly inside any bare URL's `(url_start, trimmed_url_end)` — matching
+/// `check_markdown_prose_ranges` algebraically so preserved HTTP(S) links with trailing
+/// punctuation or multi-word labels starting with a URL (`https://example.com/docs guide`)
+/// keep their original `href`, while substrings inside URLs and stale truncated prefixes on
+/// extended URLs are rejected.
 fn push_autolinked_text_with_mentions(
     spans: &mut Vec<InlineSpan>,
     text: &str,
@@ -1922,8 +1893,16 @@ fn push_autolinked_text_with_mentions(
     has_explicit: &mut bool,
     mut prose_out: Option<&mut ProseCollector>,
 ) {
+    if text.is_empty() {
+        return;
+    }
+    if let Some(out) = prose_out.as_deref_mut() {
+        out.intervals.push((base_offset, base_offset + text.len()));
+    }
+
+    // Pass 1: find all sorted, disjoint bare HTTP(S) URLs `(rel_start, rel_trimmed_end)` in O(N).
+    let mut bare_urls: Vec<(usize, usize)> = Vec::new();
     let mut scan = 0usize;
-    let mut plain_start = 0usize;
     while scan < text.len() {
         let Some(rel_sep) = text[scan..].find("://") else {
             break;
@@ -1963,129 +1942,98 @@ fn push_autolinked_text_with_mentions(
         let trimmed_url = trim_trailing_url_punctuation(raw_url);
         let scheme_len = sep_pos - pos + 3;
         if trimmed_url.len() > scheme_len && is_safe_link_url(trimmed_url) {
-            let abs_pos = base_offset + pos;
-            let min_explicit_end = abs_pos + trimmed_url.len();
-            let max_explicit_end = abs_pos + raw_end;
-            if !mentions.is_empty() {
-                let mut peek_idx = *mention_cursor;
-                while peek_idx < mentions.len() && mentions[peek_idx].1 <= abs_pos {
-                    peek_idx += 1;
-                }
-                if let Some(&(ms, me, explicit_url)) = mentions.get(peek_idx)
-                    && ms == abs_pos
-                    && me >= min_explicit_end
-                    && me <= max_explicit_end
-                {
-                    if pos > plain_start {
-                        push_plain_text_with_mentions(
-                            spans,
-                            &text[plain_start..pos],
-                            base_offset + plain_start,
-                            mentions,
-                            mention_cursor,
-                            has_explicit,
-                            prose_out.as_deref_mut(),
-                        );
-                    }
-                    let rel_end = me - base_offset;
-                    spans.push(InlineSpan::Link {
-                        label: text[pos..rel_end].to_string(),
-                        url: explicit_url.to_string(),
-                    });
-                    *has_explicit = true;
-                    *mention_cursor = peek_idx + 1;
-                    scan = rel_end;
-                    plain_start = rel_end;
-                    continue;
-                }
-            }
-            if pos > plain_start {
-                push_plain_text_with_mentions(
-                    spans,
-                    &text[plain_start..pos],
-                    base_offset + plain_start,
-                    mentions,
-                    mention_cursor,
-                    has_explicit,
-                    prose_out.as_deref_mut(),
-                );
-            }
+            let rel_trimmed_end = pos + trimmed_url.len();
             if let Some(out) = prose_out.as_deref_mut() {
-                out.bare_url_segments
-                    .push((abs_pos, min_explicit_end, max_explicit_end));
+                out.bare_url_spans
+                    .push((base_offset + pos, base_offset + rel_trimmed_end));
             }
-            spans.push(InlineSpan::Link {
-                label: trimmed_url.to_string(),
-                url: trimmed_url.to_string(),
-            });
-            scan = pos + trimmed_url.len();
-            plain_start = scan;
+            bare_urls.push((pos, rel_trimmed_end));
+            scan = rel_trimmed_end;
         } else {
             scan = pos + raw_end;
         }
     }
 
-    if plain_start < text.len() {
-        push_plain_text_with_mentions(
-            spans,
-            &text[plain_start..],
-            base_offset + plain_start,
-            mentions,
-            mention_cursor,
-            has_explicit,
-            prose_out,
-        );
-    }
-}
+    // Pass 2: merge surviving mentions/preserved-links and uncovered bare URLs in strict O(N + M).
+    let mut cursor = 0usize;
+    let mut bu_idx = 0usize;
 
-fn push_plain_text_with_mentions(
-    spans: &mut Vec<InlineSpan>,
-    piece: &str,
-    piece_start: usize,
-    mentions: &[(usize, usize, &str)],
-    mention_cursor: &mut usize,
-    has_explicit: &mut bool,
-    prose_out: Option<&mut ProseCollector>,
-) {
-    if !piece.is_empty()
-        && let Some(out) = prose_out
-    {
-        out.intervals.push((piece_start, piece_start + piece.len()));
-    }
-    if mentions.is_empty() {
-        push_text_span(spans, piece.to_string());
-        return;
-    }
-    let piece_end = piece_start + piece.len();
-    while *mention_cursor < mentions.len() && mentions[*mention_cursor].1 <= piece_start {
-        *mention_cursor += 1;
-    }
-    let mut local_cursor = 0usize;
-    while *mention_cursor < mentions.len() && mentions[*mention_cursor].0 < piece_end {
-        let (ms, me, url) = mentions[*mention_cursor];
-        if ms >= piece_start && me <= piece_end {
-            let rel_s = ms - piece_start;
-            let rel_e = me - piece_start;
-            if rel_s > local_cursor {
-                push_text_span(spans, piece[local_cursor..rel_s].to_string());
+    if !mentions.is_empty() {
+        let run_end = base_offset + text.len();
+        while *mention_cursor < mentions.len() && mentions[*mention_cursor].1 <= base_offset {
+            *mention_cursor += 1;
+        }
+        let mut bu_start_idx = 0usize;
+        let mut bu_end_idx = 0usize;
+        while *mention_cursor < mentions.len() && mentions[*mention_cursor].0 < run_end {
+            let (ms, me, url) = mentions[*mention_cursor];
+            if ms >= base_offset && me <= run_end {
+                let rel_s = ms - base_offset;
+                let rel_e = me - base_offset;
+                while bu_start_idx < bare_urls.len() && bare_urls[bu_start_idx].1 <= rel_s {
+                    bu_start_idx += 1;
+                }
+                let starts_inside_url = bare_urls
+                    .get(bu_start_idx)
+                    .is_some_and(|&(u_s, u_t)| u_s < rel_s && rel_s < u_t);
+                while bu_end_idx < bare_urls.len() && bare_urls[bu_end_idx].1 <= rel_e {
+                    bu_end_idx += 1;
+                }
+                let ends_inside_url = bare_urls
+                    .get(bu_end_idx)
+                    .is_some_and(|&(u_s, u_t)| u_s < rel_e && rel_e < u_t);
+                if !starts_inside_url && !ends_inside_url {
+                    while bu_idx < bare_urls.len() && bare_urls[bu_idx].1 <= rel_s {
+                        let (u_s, u_t) = bare_urls[bu_idx];
+                        if u_s > cursor {
+                            push_text_span(spans, text[cursor..u_s].to_string());
+                        }
+                        spans.push(InlineSpan::Link {
+                            label: text[u_s..u_t].to_string(),
+                            url: text[u_s..u_t].to_string(),
+                        });
+                        cursor = u_t;
+                        bu_idx += 1;
+                    }
+                    if rel_s > cursor {
+                        push_text_span(spans, text[cursor..rel_s].to_string());
+                    }
+                    spans.push(InlineSpan::Link {
+                        label: text[rel_s..rel_e].to_string(),
+                        url: url.to_string(),
+                    });
+                    *has_explicit = true;
+                    cursor = rel_e;
+                    // Any bare URL starting before `rel_e` is completely covered because
+                    // `ends_inside_url` is false (`u_t <= rel_e`).
+                    while bu_idx < bare_urls.len() && bare_urls[bu_idx].0 < rel_e {
+                        bu_idx += 1;
+                    }
+                }
+                *mention_cursor += 1;
+            } else if me <= run_end {
+                // Mention began before this plain-text run (e.g. overlapped a protected span): skip.
+                *mention_cursor += 1;
+            } else {
+                // Mention extends past this plain-text run into a protected/formatted span: stop here.
+                break;
             }
-            spans.push(InlineSpan::Link {
-                label: piece[rel_s..rel_e].to_string(),
-                url: url.to_string(),
-            });
-            *has_explicit = true;
-            local_cursor = rel_e;
-            *mention_cursor += 1;
-        } else if me <= piece_end {
-            // Mention began before this plain-text piece (e.g. overlapped a protected span): skip.
-            *mention_cursor += 1;
-        } else {
-            // Mention extends past this plain-text piece into a protected/formatted span: stop here.
-            break;
         }
     }
-    if local_cursor < piece.len() {
-        push_text_span(spans, piece[local_cursor..].to_string());
+
+    for &(u_s, u_t) in &bare_urls[bu_idx..] {
+        if u_s > cursor {
+            push_text_span(spans, text[cursor..u_s].to_string());
+        }
+        spans.push(InlineSpan::Link {
+            label: text[u_s..u_t].to_string(),
+            url: text[u_s..u_t].to_string(),
+        });
+        cursor = u_t;
+    }
+
+    if cursor < text.len() {
+        push_text_span(spans, text[cursor..].to_string());
     }
 }
 
@@ -4288,5 +4236,77 @@ mod tests {
             t_nested.elapsed()
         );
         assert_eq!(nested_blocks.len(), 1);
+    }
+
+    #[test]
+    fn preserved_multiword_url_prefixed_link_and_trailing_colon_preserve_href() {
+        // Multi-word anchor label starting with a URL (`https://example.com/docs guide`) keeps
+        // its original `href` on an unrelated edit, while stale truncated prefixes on extended
+        // bare URLs are still rejected.
+        let plain = "See https://example.com/docs guide and https://example.com/docs: today";
+        let multi_start = plain.find("https://example.com/docs guide").unwrap();
+        let multi_end = multi_start + "https://example.com/docs guide".len();
+        let colon_start = plain.find("https://example.com/docs:").unwrap();
+        let colon_end = colon_start + "https://example.com/docs".len();
+        assert_eq!(
+            check_markdown_prose_ranges(
+                plain,
+                &[(multi_start, multi_end), (colon_start, colon_end)]
+            ),
+            vec![true, true]
+        );
+        let html = format_message_markdown_with_mention_ranges(
+            plain,
+            &[
+                MentionRangeTarget {
+                    start_byte: multi_start,
+                    end_byte: multi_end,
+                    matrix_to_url: "https://target.example/real".into(),
+                },
+                MentionRangeTarget {
+                    start_byte: colon_start,
+                    end_byte: colon_end,
+                    matrix_to_url: "https://target.example/colon".into(),
+                },
+            ],
+        )
+        .expect("html expected");
+        assert_eq!(
+            html,
+            "<p>See <a href=\"https://target.example/real\">https://example.com/docs guide</a> and <a href=\"https://target.example/colon\">https://example.com/docs</a>: today</p>"
+        );
+
+        // Anti-spoof expanded label `https://example.com/docs (https://target.example/real)`
+        // spanning two bare URLs also preserves its original destination cleanly.
+        let spoof_plain = "Check https://example.com/docs (https://target.example/real) now";
+        let spoof_start = spoof_plain.find("https://example.com/docs").unwrap();
+        let spoof_end =
+            spoof_start + "https://example.com/docs (https://target.example/real)".len();
+        assert_eq!(
+            check_markdown_prose_ranges(spoof_plain, &[(spoof_start, spoof_end)]),
+            vec![true]
+        );
+        let spoof_html = format_message_markdown_with_mention_ranges(
+            spoof_plain,
+            &[MentionRangeTarget {
+                start_byte: spoof_start,
+                end_byte: spoof_end,
+                matrix_to_url: "https://target.example/real".into(),
+            }],
+        )
+        .expect("html expected");
+        assert_eq!(
+            spoof_html,
+            "<p>Check <a href=\"https://target.example/real\">https://example.com/docs (https://target.example/real)</a> now</p>"
+        );
+
+        // Extending the URL in a multi-word prefix still rejects the stale truncated range.
+        let extended = "See https://example.com/docs/next today";
+        let ext_start = extended.find("See ").unwrap();
+        let ext_stale_end = "See https://example.com/docs".len();
+        assert_eq!(
+            check_markdown_prose_ranges(extended, &[(ext_start, ext_stale_end)]),
+            vec![false]
+        );
     }
 }
