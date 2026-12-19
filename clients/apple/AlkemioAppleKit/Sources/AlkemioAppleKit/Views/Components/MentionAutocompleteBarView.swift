@@ -238,6 +238,7 @@ public enum MentionParser {
         let oldEditEnd = edit.replacedRange.upperBound
         let delta = edit.replacementLength - (oldEditEnd - oldEditStart)
 
+        let openStyleMask = Self.computeOpenStyleMask(in: newChars)
         var reconciled: [SelectedMention] = []
         reconciled.reserveCapacity(selections.count)
         for sel in selections {
@@ -250,7 +251,7 @@ public enum MentionParser {
                 // Edit touched or deleted this mention occurrence -> invalidate.
                 continue
             }
-            if isValidSelectionOccurrence(sel, at: newLocation, in: newChars) {
+            if isValidSelectionOccurrence(sel, at: newLocation, in: newChars, openStyleMask: openStyleMask) {
                 reconciled.append(
                     SelectedMention(target: sel.target, token: sel.token, location: newLocation)
                 )
@@ -280,13 +281,14 @@ public enum MentionParser {
         guard !selections.isEmpty else {
             return (trimmedText, [])
         }
+        let openStyleMask = Self.computeOpenStyleMask(in: trimmedChars)
         var translated: [SelectedMention] = []
         translated.reserveCapacity(selections.count)
         for sel in selections {
             let newLoc = sel.location - leadingTrim
             if newLoc >= 0,
                newLoc + sel.length <= trimmedChars.count,
-               isValidSelectionOccurrence(sel, at: newLoc, in: trimmedChars)
+               isValidSelectionOccurrence(sel, at: newLoc, in: trimmedChars, openStyleMask: openStyleMask)
             {
                 translated.append(
                     SelectedMention(target: sel.target, token: sel.token, location: newLoc)
@@ -324,10 +326,45 @@ public enum MentionParser {
         return true
     }
 
+    /// Single O(N) pass recording which inline Markdown style delimiters are currently open
+    /// (odd parity) before each character index: bit 0 = `**`, bit 1 = `~~`, bit 2 = single `*`
+    /// on the current line (reset at newlines).
+    private static func computeOpenStyleMask(in chars: [Character]) -> [UInt8] {
+        var masks = Array(repeating: UInt8(0), count: chars.count)
+        var boldOpen = false
+        var strikeOpen = false
+        var italicOpen = false
+        var i = 0
+        while i < chars.count {
+            let mask: UInt8 = (boldOpen ? 1 : 0) | (strikeOpen ? 2 : 0) | (italicOpen ? 4 : 0)
+            masks[i] = mask
+            let c = chars[i]
+            if c == "\n" || c == "\r" || c == "\r\n" {
+                italicOpen = false
+                i += 1
+            } else if c == "*", i + 1 < chars.count, chars[i + 1] == "*" {
+                masks[i + 1] = mask
+                boldOpen.toggle()
+                i += 2
+            } else if c == "~", i + 1 < chars.count, chars[i + 1] == "~" {
+                masks[i + 1] = mask
+                strikeOpen.toggle()
+                i += 2
+            } else if c == "*" {
+                italicOpen.toggle()
+                i += 1
+            } else {
+                i += 1
+            }
+        }
+        return masks
+    }
+
     private static func isValidSelectionOccurrence(
         _ sel: SelectedMention,
         at location: Int,
-        in chars: [Character]
+        in chars: [Character],
+        openStyleMask: [UInt8]
     ) -> Bool {
         let isMarkdownLiteral: Bool = {
             if case .preservedActor(_, _, _, _, isMarkdownSyntax: true) = sel.target {
@@ -364,19 +401,36 @@ public enum MentionParser {
         }
         // For single-token URL-shaped `.preservedLink` tokens (`http://`, `https://`, `mailto:`
         // with no whitespace), mirror Rust's `trim_trailing_url_punctuation` identically:
-        // scan `rawEnd` until whitespace or `<`, `>`, `"`, `'`, trim trailing `. , ! ? ; :` and
-        // unbalanced `)` / `]` to get `trimmedEnd`, and require `end >= trimmedEnd && end <= rawEnd`.
+        // scan `rawEnd` until whitespace, `<`, `>`, `"`, `'`, OR a matching closing Markdown
+        // style delimiter (`**`, `~~`, `*`) when open at `location`, trim trailing `. , ! ? ; :`
+        // and unbalanced `)` / `]` to get `trimmedEnd`, and require `end >= trimmedEnd && end <= rawEnd`.
         if case .preservedLink = sel.target,
            isSafeLinkURL(sel.token),
            !sel.token.contains(where: \.isWhitespace)
         {
             let end = location + sel.token.count
+            let styleBits = location < openStyleMask.count ? openStyleMask[location] : 0
             let urlDelimiters: Set<Character> = ["<", ">", "\"", "'"]
             var rawEnd = location
             while rawEnd < chars.count {
                 let c = chars[rawEnd]
                 if c.isWhitespace || urlDelimiters.contains(c) {
                     break
+                }
+                if rawEnd >= end {
+                    if (styleBits & 1) != 0,
+                       c == "*", rawEnd + 1 < chars.count, chars[rawEnd + 1] == "*"
+                    {
+                        break
+                    }
+                    if (styleBits & 2) != 0,
+                       c == "~", rawEnd + 1 < chars.count, chars[rawEnd + 1] == "~"
+                    {
+                        break
+                    }
+                    if (styleBits & 4) != 0, c == "*" {
+                        break
+                    }
                 }
                 rawEnd += 1
             }
@@ -424,11 +478,27 @@ public enum MentionParser {
         return true
     }
 
+    /// O(1) check whether `chars[start...]` begins with `http://`, `https://`, or `mailto:`
+    /// (ASCII case-insensitive).
+    private static func startsWithSafeLinkScheme(at start: Int, in chars: [Character]) -> Bool {
+        func matches(_ prefix: [Character]) -> Bool {
+            guard start + prefix.count <= chars.count else { return false }
+            for i in 0..<prefix.count {
+                let c = chars[start + i]
+                guard let ascii = c.asciiValue else { return false }
+                let lower = (ascii >= 65 && ascii <= 90) ? Character(UnicodeScalar(ascii + 32)) : c
+                if lower != prefix[i] { return false }
+            }
+            return true
+        }
+        return matches(["h", "t", "t", "p", "s", ":", "/", "/"])
+            || matches(["h", "t", "t", "p", ":", "/", "/"])
+            || matches(["m", "a", "i", "l", "t", "o", ":"])
+    }
+
     /// Strict O(N) scan for Markdown `[label](url)` syntax ranges (non-empty `label` with no
     /// newline or nested `[`, followed by `](` + safe `http://`/`https://`/`mailto:` destination
-    /// with balanced parentheses and no whitespace/control characters + `)`). Used to prevent
-    /// hand-typed `@Name` fallback from firing inside literal `[label](url)` syntax (e.g.
-    /// `**[@Alex](https://example.com/wiki/Name_(topic))**`).
+    /// supporting bracketed IPv6 literals and balanced parentheses, no whitespace/control chars + `)`).
     private static func markdownLinkRanges(in chars: [Character]) -> [Range<Int>] {
         var ranges: [Range<Int>] = []
         let n = chars.count
@@ -463,6 +533,11 @@ public enum MentionParser {
                 continue
             }
             let urlStart = closeBracket + 2
+            guard startsWithSafeLinkScheme(at: urlStart, in: chars) else {
+                // Non-URL `(bad[@Bob](https://b.com)` must not skip over `[@Bob]`.
+                i = urlStart
+                continue
+            }
             var k = urlStart
             var parenDepth = 0
             var firstCloseParen: Int?
@@ -489,7 +564,7 @@ public enum MentionParser {
                         break
                     }
                 }
-                if c.isWhitespace || c == "[" {
+                if c.isWhitespace {
                     break
                 }
                 if c.unicodeScalars.contains(where: { $0.value < 0x20 || $0.value == 0x7F }) {
@@ -498,20 +573,14 @@ public enum MentionParser {
                 k += 1
             }
             if let closeParen = urlClosedAt {
-                let destination = String(chars[urlStart..<closeParen])
-                if isSafeLinkURL(destination) {
-                    ranges.append(i..<(closeParen + 1))
-                }
+                ranges.append(i..<(closeParen + 1))
                 i = closeParen + 1
             } else {
                 if let fallbackClose = firstCloseParen {
-                    let destination = String(chars[urlStart..<fallbackClose])
-                    if isSafeLinkURL(destination) {
-                        ranges.append(i..<(fallbackClose + 1))
-                    }
+                    ranges.append(i..<(fallbackClose + 1))
                 }
                 // Never move `i` backward so total scan stays strictly O(N).
-                i = (k < n && chars[k] == "[") ? k : (k + 1)
+                i = k + 1
             }
         }
         return ranges
@@ -587,21 +656,30 @@ public enum MentionParser {
         var mentionSpans: [FfiMentionSpan] = []
         var preservedLinks: [FfiLinkSpan] = []
         var mentionRoom = false
-        var claimedRanges: [Range<Int>] = []
+        var claimed = Array(repeating: false, count: chars.count)
 
         func isClaimed(_ range: Range<Int>) -> Bool {
-            claimedRanges.contains { $0.overlaps(range) }
+            for pos in range where claimed[pos] {
+                return true
+            }
+            return false
+        }
+        func claim(_ range: Range<Int>) {
+            for pos in range {
+                claimed[pos] = true
+            }
         }
 
         // 1. Collect valid occurrence-bound selections and validate eligibility via Rust:
         //    - Normal prose selections -> `checkMarkdownProseRanges`
         //    - Exact Markdown `[label](url)` syntax selections -> `checkMarkdownLinkRanges`
+        let openStyleMask = Self.computeOpenStyleMask(in: chars)
         let sortedSelections = selections.sorted {
             if $0.length != $1.length { return $0.length > $1.length }
             return $0.location < $1.location
         }
         let validSelections = sortedSelections.filter {
-            isValidSelectionOccurrence($0, at: $0.location, in: chars)
+            isValidSelectionOccurrence($0, at: $0.location, in: chars, openStyleMask: openStyleMask)
         }
         var selectionEligibilityFlags = Array(repeating: false, count: validSelections.count)
         var proseIndices: [Int] = []
@@ -646,7 +724,7 @@ public enum MentionParser {
                 switch sel.target {
                 case .preservedActor(_, _, _, _, isMarkdownSyntax: true), .literal:
                     if !isClaimed(span) {
-                        claimedRanges.append(span)
+                        claim(span)
                     }
                 default:
                     break
@@ -656,7 +734,7 @@ public enum MentionParser {
             guard !isClaimed(span) else { continue }
             switch sel.target {
             case .actor(let actorId):
-                claimedRanges.append(span)
+                claim(span)
                 mentionSpans.append(
                     FfiMentionSpan(
                         startUtf8: utf8Offsets[span.lowerBound],
@@ -668,7 +746,7 @@ public enum MentionParser {
                     userIds.append(actorId)
                 }
             case .preservedActor(let actorId, let url, let groupId, let requiredCount, let isMarkdownSyntax):
-                claimedRanges.append(span)
+                claim(span)
                 if preservedActorGroups[groupId] == nil {
                     preservedActorGroupOrder.append(groupId)
                     preservedActorGroups[groupId] = (
@@ -681,17 +759,17 @@ public enum MentionParser {
                 }
             case .room:
                 if allowRoomMention {
-                    claimedRanges.append(span)
+                    claim(span)
                     mentionRoom = true
                 }
             case .preservedRoom(let groupId, let requiredCount):
                 if allowRoomMention {
-                    claimedRanges.append(span)
+                    claim(span)
                     let prev = preservedRoomGroups[groupId] ?? (count: 0, required: requiredCount)
                     preservedRoomGroups[groupId] = (count: prev.count + 1, required: requiredCount)
                 }
             case .preservedLink(let url):
-                claimedRanges.append(span)
+                claim(span)
                 preservedLinks.append(
                     FfiLinkSpan(
                         startUtf8: utf8Offsets[span.lowerBound],
@@ -700,7 +778,7 @@ public enum MentionParser {
                     )
                 )
             case .literal:
-                claimedRanges.append(span)
+                claim(span)
             }
         }
         for groupId in preservedActorGroupOrder {
@@ -768,10 +846,15 @@ public enum MentionParser {
             }
             var spans: [Range<Int>] = []
             var idx = 0
+            var mdCursor = 0
             while idx + tokenLen <= chars.count {
+                while mdCursor < mdSyntaxRanges.count && mdSyntaxRanges[mdCursor].upperBound <= idx {
+                    mdCursor += 1
+                }
                 if isValidOccurrence(token: token, at: idx, in: chars) {
                     let span = idx..<(idx + tokenLen)
-                    if !isClaimed(span), !mdSyntaxRanges.contains(where: { $0.overlaps(span) }) {
+                    let overlapsMd = mdCursor < mdSyntaxRanges.count && mdSyntaxRanges[mdCursor].lowerBound < span.upperBound
+                    if !overlapsMd, !isClaimed(span) {
                         spans.append(span)
                         if uniqueCandidateSet.insert(span).inserted {
                             uniqueCandidateSpans.append(span)
@@ -804,7 +887,7 @@ public enum MentionParser {
             guard let candidates = candidateSpansByLabel[key], !candidates.isEmpty else { continue }
             var matchedSpans: [Range<Int>] = []
             for span in candidates where proseCandidateSpans.contains(span) && !isClaimed(span) {
-                claimedRanges.append(span)
+                claim(span)
                 matchedSpans.append(span)
             }
             // Always claim matched prose spans longest-first even for ambiguous duplicate display
@@ -840,11 +923,23 @@ public enum MentionParser {
 
         let originalMentionedSet = Set(item.mentionedUserIds.map { $0.lowercased() })
         var selections: [SelectedMention] = []
-        var claimedRanges: [Range<Int>] = []
+        var claimed = Array(repeating: false, count: chars.count)
         var excludedRanges: [Range<Int>] = []
         var searchCursor = 0
         var mentionedActorLinksByKey: [String: [(actorId: String, url: String, token: String, location: Int, isMarkdownSyntax: Bool)]] = [:]
         var mentionedActorKeyOrder: [String] = []
+
+        func isClaimed(_ range: Range<Int>) -> Bool {
+            for pos in range where claimed[pos] {
+                return true
+            }
+            return false
+        }
+        func claim(_ range: Range<Int>) {
+            for pos in range {
+                claimed[pos] = true
+            }
+        }
 
         func isInlineCodeWhitespace(_ ch: Character) -> Bool {
             ch == " " || ch == "\n" || ch == "\r" || ch == "\r\n"
@@ -982,7 +1077,7 @@ public enum MentionParser {
             var idx = startIdx
             while idx + tokenLen <= chars.count {
                 let candidate = idx..<(idx + tokenLen)
-                if !claimedRanges.contains(where: { $0.overlaps(candidate) }) {
+                if !isClaimed(candidate) {
                     let valid = token.hasPrefix("@")
                         ? isValidOccurrence(token: token, at: idx, in: chars)
                         : isValidWordBoundedOccurrence(
@@ -1040,7 +1135,16 @@ public enum MentionParser {
 
         func walk(spans: [FfiInlineSpan]) {
             var spanIdx = 0
+            // Cache the maximal consecutive same-URL alternating-style run `[cachedRunStart..<cachedRunEnd)`
+            // ONCE per run so subsequent spans in the same run slice directly into `cachedRunChars`
+            // with zero Θ(K²) suffix re-copying!
+            var cachedRunStart = 0
+            var cachedRunEnd = 0
+            var cachedRunChars: [Character] = []
+            var cachedRunSpanStarts: [Int] = [] // length = (cachedRunEnd - cachedRunStart) + 1
+
             while spanIdx < spans.count {
+                let currentSpanIdx = spanIdx
                 let span = spans[spanIdx]
                 spanIdx += 1
                 switch span {
@@ -1077,39 +1181,42 @@ public enum MentionParser {
                         markdownLinkRange(wrapping: $0, url: urlString)
                     } != nil
                     if !firstIsMarkdownLink {
-                        // Accumulate ONE `candidateChars: [Character]` (`O(L)` memory, O(1)
-                        // `.count` per iteration) + integer end offsets (`O(K)` ints, zero O(K²)
-                        // prefix copies). Test the full run first (1 check for any real multi-style
-                        // single link); only if the full run misses (e.g. `"download again"`),
-                        // binary-search `prefixCharEnds` for the longest matching prefix and walk
-                        // down with zero per-iteration `String` allocations until a full
-                        // word-bounded match succeeds.
-                        var candidateChars = Array(firstInfo.label)
-                        var candidateEndIdx = spanIdx
-                        var lastStyle = firstInfo.style
-                        var prefixCharEnds: [(charEnd: Int, endIdx: Int)] = []
-                        while candidateEndIdx < spans.count,
-                              let nextInfo = linkSpanInfo(spans[candidateEndIdx]),
-                              nextInfo.url == urlString,
-                              nextInfo.style != lastStyle
-                        {
-                            candidateChars.append(contentsOf: nextInfo.label)
-                            lastStyle = nextInfo.style
-                            candidateEndIdx += 1
-                            prefixCharEnds.append((candidateChars.count, candidateEndIdx))
+                        if currentSpanIdx >= cachedRunEnd {
+                            // Entering a new maximal same-URL alternating-style run: build ONCE.
+                            cachedRunStart = currentSpanIdx
+                            cachedRunChars = Array(firstInfo.label)
+                            cachedRunSpanStarts = [0, cachedRunChars.count]
+                            var runEnd = spanIdx
+                            var lastStyle = firstInfo.style
+                            while runEnd < spans.count,
+                                  let nextInfo = linkSpanInfo(spans[runEnd]),
+                                  nextInfo.url == urlString,
+                                  nextInfo.style != lastStyle
+                            {
+                                cachedRunChars.append(contentsOf: nextInfo.label)
+                                cachedRunSpanStarts.append(cachedRunChars.count)
+                                lastStyle = nextInfo.style
+                                runEnd += 1
+                            }
+                            cachedRunEnd = runEnd
                         }
-                        if let fullEntry = prefixCharEnds.last {
+
+                        let remainingSpansInRun = cachedRunEnd - currentSpanIdx
+                        if remainingSpansInRun >= 2 {
+                            let localStartOffset = currentSpanIdx - cachedRunStart
+                            let runCharStart = cachedRunSpanStarts[localStartOffset]
                             let maxStart = firstStandaloneRange?.lowerBound ?? chars.count
+
                             func trimmedSliceBounds(charEnd: Int) -> Range<Int> {
-                                var sliceStart = 0
+                                var sliceStart = runCharStart
                                 while sliceStart < charEnd,
-                                      candidateChars[sliceStart].isWhitespace || candidateChars[sliceStart].isNewline
+                                      cachedRunChars[sliceStart].isWhitespace || cachedRunChars[sliceStart].isNewline
                                 {
                                     sliceStart += 1
                                 }
                                 var sliceEnd = charEnd
                                 while sliceEnd > sliceStart,
-                                      candidateChars[sliceEnd - 1].isWhitespace || candidateChars[sliceEnd - 1].isNewline
+                                      cachedRunChars[sliceEnd - 1].isWhitespace || cachedRunChars[sliceEnd - 1].isNewline
                                 {
                                     sliceEnd -= 1
                                 }
@@ -1121,7 +1228,7 @@ public enum MentionParser {
                                 guard len > 0, searchCursor + len <= chars.count else { return nil }
                                 let upperStart = min(maxStart, chars.count - len)
                                 guard searchCursor <= upperStart else { return nil }
-                                let firstCharIsAt = candidateChars[slice.lowerBound] == "@"
+                                let firstCharIsAt = cachedRunChars[slice.lowerBound] == "@"
                                 var pos = searchCursor
                                 while pos <= upperStart {
                                     let candidateRange = pos..<(pos + len)
@@ -1143,12 +1250,12 @@ public enum MentionParser {
                                             rightOk = !next.isLetter && !next.isNumber
                                         }
                                         if rightOk,
-                                           (!requireRightBoundary || !claimedRanges.contains(where: { $0.overlaps(candidateRange) }))
+                                           (!requireRightBoundary || !isClaimed(candidateRange))
                                         {
                                             var matched = true
                                             for offset in 0..<len {
                                                 let a = chars[pos + offset]
-                                                let b = candidateChars[slice.lowerBound + offset]
+                                                let b = cachedRunChars[slice.lowerBound + offset]
                                                 if isMatrixUserForCoalesce {
                                                     if String(a).lowercased() != String(b).lowercased() {
                                                         matched = false
@@ -1167,33 +1274,39 @@ public enum MentionParser {
                                 return nil
                             }
 
-                            if findSliceMatch(charEnd: fullEntry.charEnd, requireRightBoundary: true) != nil {
-                                label = String(candidateChars)
-                                spanIdx = fullEntry.endIdx
-                            } else if prefixCharEnds.count > 1 {
-                                // Binary search `0..<(prefixCharEnds.count - 1)` for the largest
-                                // prefix whose left-bounded text appears in `bodyPlain`.
-                                var lo = 0
-                                var hi = prefixCharEnds.count - 2
-                                var bestPrefixIdx = -1
-                                while lo <= hi {
-                                    let mid = lo + (hi - lo) / 2
-                                    if findSliceMatch(charEnd: prefixCharEnds[mid].charEnd, requireRightBoundary: false) != nil {
-                                        bestPrefixIdx = mid
-                                        lo = mid + 1
-                                    } else {
-                                        hi = mid - 1
+                            let fullCharEnd = cachedRunSpanStarts[cachedRunEnd - cachedRunStart]
+                            if findSliceMatch(charEnd: fullCharEnd, requireRightBoundary: true) != nil {
+                                label = String(cachedRunChars[runCharStart..<fullCharEnd])
+                                spanIdx = cachedRunEnd
+                            } else if remainingSpansInRun > 2 {
+                                // Quick O(1)-prefix gate: if even the first 2 spans (`currentSpanIdx..<(currentSpanIdx+2)`)
+                                // do not match left-bounded in `bodyPlain`, skip binary search immediately!
+                                let pairCharEnd = cachedRunSpanStarts[localStartOffset + 2]
+                                if findSliceMatch(charEnd: pairCharEnd, requireRightBoundary: false) != nil {
+                                    // Binary search `spanCount` in `2...(remainingSpansInRun - 1)`.
+                                    var lo = 2
+                                    var hi = remainingSpansInRun - 1
+                                    var bestSpanCount = 2
+                                    while lo <= hi {
+                                        let mid = lo + (hi - lo) / 2
+                                        let midCharEnd = cachedRunSpanStarts[localStartOffset + mid]
+                                        if findSliceMatch(charEnd: midCharEnd, requireRightBoundary: false) != nil {
+                                            bestSpanCount = mid
+                                            lo = mid + 1
+                                        } else {
+                                            hi = mid - 1
+                                        }
                                     }
-                                }
-                                var walkIdx = bestPrefixIdx
-                                while walkIdx >= 0 {
-                                    let entry = prefixCharEnds[walkIdx]
-                                    if findSliceMatch(charEnd: entry.charEnd, requireRightBoundary: true) != nil {
-                                        label = String(candidateChars[0..<entry.charEnd])
-                                        spanIdx = entry.endIdx
-                                        break
+                                    var walkCount = bestSpanCount
+                                    while walkCount >= 2 {
+                                        let endChar = cachedRunSpanStarts[localStartOffset + walkCount]
+                                        if findSliceMatch(charEnd: endChar, requireRightBoundary: true) != nil {
+                                            label = String(cachedRunChars[runCharStart..<endChar])
+                                            spanIdx = currentSpanIdx + walkCount
+                                            break
+                                        }
+                                        walkCount -= 1
                                     }
-                                    walkIdx -= 1
                                 }
                             }
                         }
@@ -1228,7 +1341,7 @@ public enum MentionParser {
                             {
                                 let extended = (range.lowerBound - 1)..<range.upperBound
                                 let atToken = "@\(trimmed)"
-                                if !claimedRanges.contains(where: { $0.overlaps(extended) }),
+                                if !isClaimed(extended),
                                    isValidOccurrence(token: atToken, at: extended.lowerBound, in: chars)
                                 {
                                     matchedRange = extended
@@ -1322,7 +1435,7 @@ public enum MentionParser {
                             )
                         }
                         excludedRanges.append(mdRange)
-                        claimedRanges.append(mdRange)
+                        claim(mdRange)
                         searchCursor = mdRange.upperBound
                         continue
                     }
@@ -1331,7 +1444,7 @@ public enum MentionParser {
                     searchCursor = range.upperBound
 
                     if let actorId = mentionedActorId {
-                        claimedRanges.append(range)
+                        claim(range)
                         let key = actorId.lowercased()
                         if mentionedActorLinksByKey[key] == nil {
                             mentionedActorKeyOrder.append(key)
@@ -1360,7 +1473,7 @@ public enum MentionParser {
                             && !hasTrimmedTail
                             && !hasForbiddenBareChar
                         if !isBareAutoLinkedHttpUrl {
-                            claimedRanges.append(range)
+                            claim(range)
                             let target: SelectedMention.Target = isSafeLinkURL(trimmedUrl)
                                 ? .preservedLink(url: trimmedUrl)
                                 : .literal
@@ -1436,7 +1549,7 @@ public enum MentionParser {
             var idx = 0
             while idx + tokenLen <= chars.count {
                 let candidateSpan = idx..<(idx + tokenLen)
-                if !claimedRanges.contains(where: { $0.overlaps(candidateSpan) }),
+                if !isClaimed(candidateSpan),
                    !excludedRanges.contains(where: { $0.overlaps(candidateSpan) }),
                    isValidOccurrence(token: roomToken, at: idx, in: chars)
                 {
@@ -1453,7 +1566,7 @@ public enum MentionParser {
             //   while deleting ANY occurrence drops `mentionRoom` to `false`.
             if eligibleRoomLocations.count == 1 {
                 let loc = eligibleRoomLocations[0]
-                claimedRanges.append(loc..<(loc + tokenLen))
+                claim(loc..<(loc + tokenLen))
                 selections.append(
                     SelectedMention(target: .room, token: roomToken, location: loc)
                 )
@@ -1461,7 +1574,7 @@ public enum MentionParser {
                 let groupId = UUID()
                 let requiredCount = eligibleRoomLocations.count
                 for loc in eligibleRoomLocations {
-                    claimedRanges.append(loc..<(loc + tokenLen))
+                    claim(loc..<(loc + tokenLen))
                     selections.append(
                         SelectedMention(
                             target: .preservedRoom(groupId: groupId, requiredCount: requiredCount),

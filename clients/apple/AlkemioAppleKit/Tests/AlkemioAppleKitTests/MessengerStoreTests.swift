@@ -12098,6 +12098,147 @@ final class MessengerStoreTests: XCTestCase {
             "Multi-word link label starting with a URL must be preserved across edits via Rust 77fc9b6"
         )
 
+        // Round 16 #1: Bracketed IPv6 URL inside bold Markdown link (`**[@Alex](https://[2001:db8::1]/docs)**`)
+        // must protect `@Alex` from hand-typed fallback, while a broken non-URL `(bad[@Alex](https://b.com)`
+        // still protects `[@Alex](https://b.com)`.
+        let ipv6BoldMd = MentionParser.extractMentions(
+            in: "See **[@Alex](https://[2001:db8::1]/docs)**",
+            members: [alex2],
+            selections: [],
+            allowRoomMention: false
+        )
+        XCTAssertTrue(
+            ipv6BoldMd.userIds.isEmpty && ipv6BoldMd.mentionSpans.isEmpty,
+            "Bracketed IPv6 URL in **[@Alex](https://[2001:db8::1]/docs)** must block hand-typed fallback"
+        )
+        let brokenThenValidMd = MentionParser.extractMentions(
+            in: "[x](bad[@Alex](https://example.com/b))",
+            members: [alex2],
+            selections: [],
+            allowRoomMention: false
+        )
+        XCTAssertTrue(
+            brokenThenValidMd.userIds.isEmpty && brokenThenValidMd.mentionSpans.isEmpty,
+            "Non-URL prefix [x](bad must not skip protecting subsequent [@Alex](https://example.com/b)"
+        )
+
+        // Round 16 #2: Styled URLs (`**https://example.com/docs**`, `*https://example.com/docs*`,
+        // `~~https://example.com/docs~~`) must preserve their destination on unrelated edits, while
+        // extending inside bold (`**https://example.com/docs/next**`) must invalidate it.
+        let boldUrlItem = FfiTimelineItem(
+            id: "evt-edit-bold-url",
+            matrixEventId: "$evt-edit-bold-url",
+            roomId: roomId,
+            senderId: "user-self",
+            senderName: "Self",
+            timestampMs: 1_706,
+            bodyPlain: "See **https://example.com/docs**",
+            bodyHtml: "See <strong><a href=\"\(antiSpoofUrl)\">https://example.com/docs</a></strong>",
+            richBlocks: [
+                .paragraph(spans: [
+                    .text(text: "See "),
+                    .styledLink(
+                        label: "https://example.com/docs (\(antiSpoofUrl))",
+                        url: antiSpoofUrl,
+                        bold: true,
+                        italic: false,
+                        underline: false,
+                        strikethrough: false
+                    ),
+                ])
+            ],
+            mentionedUserIds: [],
+            mediaMxcUri: nil,
+            mediaMimeType: nil,
+            mediaFilename: nil,
+            isVoiceNote: false,
+            isRedacted: false,
+            isEdited: false,
+            replyToId: nil,
+            threadRootId: nil,
+            threadReplyCount: 0,
+            reactions: [],
+            sendState: .sent
+        )
+        let boldUrlSels = MentionParser.reconstructSelections(from: boldUrlItem)
+        let boldUrlUnrelatedReconciled = MentionParser.reconcileSelections(
+            boldUrlSels,
+            from: "See **https://example.com/docs**",
+            to: "See **https://example.com/docs**!",
+            edit: TextEditRange(replacedRange: 32..<32, replacementLength: 1)
+        )
+        let boldUrlUnrelatedExtract = MentionParser.extractMentions(
+            in: "See **https://example.com/docs**!",
+            members: [],
+            selections: boldUrlUnrelatedReconciled,
+            allowRoomMention: false
+        )
+        XCTAssertEqual(
+            boldUrlUnrelatedExtract.preservedLinks,
+            [FfiLinkSpan(startUtf8: 6, endUtf8: 30, url: antiSpoofUrl)],
+            "Unrelated edit of bold **https://example.com/docs** must preserve its destination"
+        )
+        let boldUrlExtendedReconciled = MentionParser.reconcileSelections(
+            boldUrlSels,
+            from: "See **https://example.com/docs**",
+            to: "See **https://example.com/docs/next**",
+            edit: TextEditRange(replacedRange: 30..<30, replacementLength: 5)
+        )
+        XCTAssertTrue(
+            boldUrlExtendedReconciled.isEmpty,
+            "Extending bold **https://example.com/docs/next** must invalidate the stale binding"
+        )
+
+        // Round 16 #3 & #4: Large run of adjacent alternating-style same-URL anchors (200 spans)
+        // and many Markdown links + mentions must complete cleanly without quadratic blowup.
+        var altSpans: [FfiInlineSpan] = []
+        var altWords: [String] = []
+        for idx in 0..<200 {
+            let word = "w\(idx)"
+            altWords.append(word)
+            if idx % 2 == 0 {
+                altSpans.append(.link(label: word, url: "https://example.com"))
+            } else {
+                altSpans.append(.styledLink(label: word, url: "https://example.com", bold: true, italic: false, underline: false, strikethrough: false))
+            }
+        }
+        let altPlain = altWords.joined(separator: " ")
+        let altRunItem = FfiTimelineItem(
+            id: "evt-edit-large-alt-run",
+            matrixEventId: "$evt-edit-large-alt-run",
+            roomId: roomId,
+            senderId: "user-self",
+            senderName: "Self",
+            timestampMs: 1_707,
+            bodyPlain: altPlain,
+            bodyHtml: nil,
+            richBlocks: [.paragraph(spans: altSpans)],
+            mentionedUserIds: [],
+            mediaMxcUri: nil,
+            mediaMimeType: nil,
+            mediaFilename: nil,
+            isVoiceNote: false,
+            isRedacted: false,
+            isEdited: false,
+            replyToId: nil,
+            threadRootId: nil,
+            threadReplyCount: 0,
+            reactions: [],
+            sendState: .sent
+        )
+        let altRunSels = MentionParser.reconstructSelections(from: altRunItem)
+        XCTAssertEqual(altRunSels.count, 200, "All 200 adjacent alternating-style anchors must reconstruct cleanly")
+
+        let manyMdAndMentions = (0..<100).map { "[\($0)](https://example.com/\($0)) @Anna" }.joined(separator: " ")
+        let manyMdResult = MentionParser.extractMentions(
+            in: manyMdAndMentions,
+            members: [annaUnique],
+            selections: [],
+            allowRoomMention: false
+        )
+        XCTAssertEqual(manyMdResult.userIds, [annaUnique.actorId])
+        XCTAssertEqual(manyMdResult.mentionSpans.count, 100)
+
         // Round 8 #1b: Same actor `alex2` with TWO `"@Alex"` links (`mentionedUserIds = [alex2Id]`):
         // - Unrelated edit keeps `userIds = [alex2Id]` and both `mentionSpans`.
         // - Deleting one `"@Alex"` drops `userIds = []` / `mentionSpans = []` and keeps the
