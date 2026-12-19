@@ -802,7 +802,7 @@ public struct MediaLightboxView: View {
             videoItemStatusObserver = item.observe(\.status, options: [.new]) { observedItem, _ in
                 if observedItem.status == .failed {
                     Task { @MainActor in
-                        if currentItem.mxcUri == targetMxc {
+                        if videoPlayer?.currentItem === observedItem {
                             teardownVideoPlayer()
                             loadFailed = true
                         }

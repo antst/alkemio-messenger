@@ -18,27 +18,39 @@ public struct FolderStripView: View {
     private var displayedFolders: [FfiChatFolderSummary] {
         let visible = store.visibleChatFolders
         if !visible.isEmpty {
-            return visible
+            // Order built-ins per Clarity §6.2: All, Unread, People, Groups, then custom folders.
+            let builtInOrder: [FfiChatFolderKind: Int] = [
+                .all: 0,
+                .unread: 1,
+                .people: 2,
+                .groups: 3,
+                .custom: 4,
+            ]
+            return visible.sorted { lhs, rhs in
+                let lo = builtInOrder[lhs.folder.kind] ?? 4
+                let ro = builtInOrder[rhs.folder.kind] ?? 4
+                if lo != ro { return lo < ro }
+                return lhs.folder.position < rhs.folder.position
+            }
         }
-        // Fallback when store has no live client (e.g. cold preview before first sync)
         return [
             FfiChatFolderSummary(
-                folder: FfiChatFolder(id: "all", kind: .all, title: ClarityStrings.foldersAll, iconEmoji: nil, position: 0, isHidden: false, showsUnreadCount: true),
+                folder: FfiChatFolder(id: "all", kind: .all, title: ClarityStrings.foldersAll, iconEmoji: nil, position: 0, isHidden: false, showsUnreadCount: false),
                 chatCount: UInt32(store.rooms.count),
                 unreadChatCount: store.badgeSummary.unreadChats,
                 mutedUnreadChatCount: 0,
                 mentionCount: store.badgeSummary.mentions
             ),
             FfiChatFolderSummary(
-                folder: FfiChatFolder(id: "people", kind: .people, title: ClarityStrings.foldersPeople, iconEmoji: nil, position: 1, isHidden: false, showsUnreadCount: true),
+                folder: FfiChatFolder(id: "unread", kind: .unread, title: ClarityStrings.foldersUnread, iconEmoji: nil, position: 1, isHidden: false, showsUnreadCount: true),
                 chatCount: 0, unreadChatCount: 0, mutedUnreadChatCount: 0, mentionCount: 0
             ),
             FfiChatFolderSummary(
-                folder: FfiChatFolder(id: "groups", kind: .groups, title: ClarityStrings.foldersGroups, iconEmoji: nil, position: 2, isHidden: false, showsUnreadCount: true),
+                folder: FfiChatFolder(id: "people", kind: .people, title: ClarityStrings.foldersPeople, iconEmoji: nil, position: 2, isHidden: false, showsUnreadCount: true),
                 chatCount: 0, unreadChatCount: 0, mutedUnreadChatCount: 0, mentionCount: 0
             ),
             FfiChatFolderSummary(
-                folder: FfiChatFolder(id: "unread", kind: .unread, title: ClarityStrings.foldersUnread, iconEmoji: nil, position: 3, isHidden: false, showsUnreadCount: true),
+                folder: FfiChatFolder(id: "groups", kind: .groups, title: ClarityStrings.foldersGroups, iconEmoji: nil, position: 3, isHidden: false, showsUnreadCount: true),
                 chatCount: 0, unreadChatCount: 0, mutedUnreadChatCount: 0, mentionCount: 0
             ),
         ]
@@ -60,15 +72,26 @@ public struct FolderStripView: View {
     public var body: some View {
         HStack(spacing: 4) {
             ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 6) {
+                HStack(spacing: 5) {
                     ForEach(displayedFolders, id: \.folder.id) { summary in
                         folderChip(summary)
                     }
                 }
                 .padding(.leading, 12)
-                .padding(.trailing, 4)
+                .padding(.trailing, 18)
                 .padding(.vertical, 2)
             }
+            .mask(
+                HStack(spacing: 0) {
+                    Rectangle().fill(Color.black)
+                    LinearGradient(
+                        colors: [.black, .clear],
+                        startPoint: .leading,
+                        endPoint: .trailing
+                    )
+                    .frame(width: 16)
+                }
+            )
 
             HStack(spacing: 2) {
                 if displayedFolders.count > 4 {
@@ -91,14 +114,16 @@ public struct FolderStripView: View {
         }
         .padding(.bottom, 8)
         .background(
-            // Hidden ⌘1–⌘9 folder switch shortcuts
+            // Hidden ⌘1–⌘9 folder switch shortcuts (disabled while Lightbox is open to avoid ⌘1 collision)
             Group {
-                ForEach(0..<9, id: \.self) { idx in
-                    if let key = Character("\(idx + 1)").unicodeScalars.first.map({ KeyEquivalent(Character($0)) }) {
-                        Button("") {
-                            store.selectVisibleFolder(at: idx)
+                if store.lightboxMedia == nil {
+                    ForEach(0..<9, id: \.self) { idx in
+                        if let key = Character("\(idx + 1)").unicodeScalars.first.map({ KeyEquivalent(Character($0)) }) {
+                            Button("") {
+                                store.selectVisibleFolder(at: idx)
+                            }
+                            .keyboardShortcut(key, modifiers: .command)
                         }
-                        .keyboardShortcut(key, modifiers: .command)
                     }
                 }
             }
@@ -132,7 +157,9 @@ public struct FolderStripView: View {
         let isSelected = store.isFolderSelected(summary)
         let isDropTargeted = dropTargetedFolderId == summary.folder.id
         let title = Self.displayTitle(for: summary.folder)
-        let showUnread = summary.folder.showsUnreadCount && (summary.unreadChatCount > 0 || summary.mutedUnreadChatCount > 0)
+        let showUnread = summary.folder.kind != .all
+            && summary.folder.showsUnreadCount
+            && (summary.unreadChatCount > 0 || summary.mutedUnreadChatCount > 0)
         let badgeCount = summary.unreadChatCount > 0 ? summary.unreadChatCount : summary.mutedUnreadChatCount
         let isMutedBadge = summary.unreadChatCount == 0 && summary.mutedUnreadChatCount > 0
 
@@ -186,7 +213,10 @@ public struct FolderStripView: View {
         }
         .buttonStyle(.plain)
         .dropDestination(for: String.self) { roomIds, _ in
-            guard summary.folder.kind == .custom, let roomId = roomIds.first else { return false }
+            guard summary.folder.kind == .custom,
+                  let roomId = roomIds.first,
+                  UUID(uuidString: roomId) != nil
+            else { return false }
             Task {
                 await store.setChatFolderMembership(
                     folderId: summary.folder.id,

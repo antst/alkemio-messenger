@@ -13,8 +13,8 @@ import AppKit
 public struct MessengerShellView: View {
     @Bindable var store: MessengerStore
 
-    @State private var sidebarWidth: CGFloat = 288
-    @State private var inspectorWidth: CGFloat = 320
+    @State private var sidebarWidth: CGFloat = ClarityTokens.Layout.sidebarDefaultWidth
+    @State private var inspectorWidth: CGFloat = ClarityTokens.Layout.inspectorDefaultWidth
 
     public init(store: MessengerStore) {
         self.store = store
@@ -227,6 +227,7 @@ private struct ClarityPaneResizeHandle: View {
 
     @State private var dragStartWidth: CGFloat?
     @State private var isHovered: Bool = false
+    @State private var didPushCursor: Bool = false
 
     var body: some View {
         ZStack {
@@ -239,10 +240,20 @@ private struct ClarityPaneResizeHandle: View {
         .onHover { hovering in
             isHovered = hovering
             #if os(macOS)
-            if hovering {
+            if hovering && !didPushCursor {
                 NSCursor.resizeLeftRight.push()
-            } else {
+                didPushCursor = true
+            } else if !hovering && didPushCursor {
                 NSCursor.pop()
+                didPushCursor = false
+            }
+            #endif
+        }
+        .onDisappear {
+            #if os(macOS)
+            if didPushCursor {
+                NSCursor.pop()
+                didPushCursor = false
             }
             #endif
         }

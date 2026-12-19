@@ -205,6 +205,7 @@ public enum FolderEditorTarget: Identifiable, Equatable, Sendable {
     }
 }
 
+/// Main `@Observable` state store for the Alkemio Apple client,
 /// exposing instant reactive properties and user intents to SwiftUI views across macOS and iOS.
 @MainActor
 @Observable
@@ -416,7 +417,13 @@ public final class MessengerStore {
     public private(set) var userSearchError: String? = nil
     /// Unfiltered non-archived rooms snapshot used for Dock badge count & notification diffing
     /// so switching sidebar filter pills (e.g. `Groups` or `Unread`) never skews badge totals.
-    private var allNonArchivedRooms: [FfiRoomSummary] = []
+    public var allNonArchivedRooms: [FfiRoomSummary] = []
+
+    /// All non-archived rooms available for Custom Folder membership selection regardless of
+    /// whichever sidebar filter (`Unread`, `People`, custom folder) is currently active.
+    public var folderCandidateRooms: [FfiRoomSummary] {
+        allNonArchivedRooms.isEmpty ? rooms : allNonArchivedRooms
+    }
     /// Unfiltered joined-room cache (all filters, including archived) used for authoritative
     /// incoming-call ring validation independent of the active sidebar filter.
     private var allJoinedRoomsById: [String: FfiRoomSummary] = [:]

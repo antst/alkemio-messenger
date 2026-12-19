@@ -55,6 +55,51 @@ final class ClaritySlice3Tests: XCTestCase {
         let results = store.quickSwitcherSearch(query: "des")
         XCTAssertTrue(results.contains(where: { $0.kind == .folder && $0.id == "f-design" }))
     }
+
+    func testFolderCandidateRoomsReturnsAllNonArchivedRoomsUnderFilteredSidebar() {
+        let store = MessengerStore(
+            dataDir: NSTemporaryDirectory() + "alkemio-slice3-filter-\(UUID().uuidString)",
+            secureStore: Slice3SecureStore(),
+            oauthAuthorizer: Slice3OAuthAuthorizer()
+        )
+        let unreadRoom = FfiRoomSummary(
+            id: "00000000-0000-0000-0000-000000000001",
+            matrixRoomId: "!r1:alkem.io", kind: .direct, title: "Unread Peer",
+            topic: nil, avatarMxc: nil, avatarMonogram: "UP", avatarColorIndex: 0,
+            unreadCount: 2, highlightCount: 0, lastMessageId: nil, lastMessagePreview: "Hi",
+            lastMessageTsMs: 1_000, typingActorIds: [], typingNames: [],
+            isPinned: false, isMuted: false, isArchived: false, isMarkedUnread: false,
+            draftText: nil, peerPresence: .online, fullyReadEventId: nil,
+            fullyReadUpToTsMs: nil, peerReadEventId: nil, peerReadUpToTsMs: nil,
+            directPeerId: nil, isVirtualContributor: false, canEditInfo: true,
+            canInvite: true, canKickBan: false, canManageRoles: false,
+            canResetConversation: false, activeCallId: nil, activeCallParticipants: [],
+            activeCallMemberships: [], folderIds: ["f-custom"]
+        )
+        let readRoom = FfiRoomSummary(
+            id: "00000000-0000-0000-0000-000000000002",
+            matrixRoomId: "!r2:alkem.io", kind: .group, title: "Read Group",
+            topic: nil, avatarMxc: nil, avatarMonogram: "RG", avatarColorIndex: 1,
+            unreadCount: 0, highlightCount: 0, lastMessageId: nil, lastMessagePreview: "Done",
+            lastMessageTsMs: 900, typingActorIds: [], typingNames: [],
+            isPinned: false, isMuted: false, isArchived: false, isMarkedUnread: false,
+            draftText: nil, peerPresence: nil, fullyReadEventId: nil,
+            fullyReadUpToTsMs: nil, peerReadEventId: nil, peerReadUpToTsMs: nil,
+            directPeerId: nil, isVirtualContributor: false, canEditInfo: true,
+            canInvite: true, canKickBan: false, canManageRoles: false,
+            canResetConversation: false, activeCallId: nil, activeCallParticipants: [],
+            activeCallMemberships: [], folderIds: []
+        )
+
+        // Simulate Unread or Custom Folder filter active: store.rooms has only 1 room,
+        // while store.allNonArchivedRooms has all 2 non-archived rooms.
+        store.selectedFilter = .unread
+        store.rooms = [unreadRoom]
+        store.allNonArchivedRooms = [unreadRoom, readRoom]
+
+        XCTAssertEqual(store.rooms.count, 1)
+        XCTAssertEqual(store.folderCandidateRooms.map(\.id), [unreadRoom.id, readRoom.id])
+    }
 }
 
 private final class Slice3SecureStore: FfiSecureStore, @unchecked Sendable {

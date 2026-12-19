@@ -33,64 +33,85 @@ public struct ChatListView: View {
 
     public var body: some View {
         VStack(spacing: 0) {
-            // Search bar & New Chat trigger
+            // Sidebar header ("Chats" + New Chat)
             HStack(spacing: 8) {
-                HStack(spacing: 7) {
-                    ClarityIconView(.actionSearch, size: 13.5, lineWidth: 1.75)
-                        .foregroundStyle(ClarityTokens.Colors.textTertiary)
-                    TextField(ClarityStrings.chatlistSearchPlaceholder, text: $localFilterQuery)
-                        .textFieldStyle(.plain)
-                        .font(ClarityTokens.Typography.bodySmall.font)
-                        .foregroundStyle(ClarityTokens.Colors.textPrimary)
-                        .focused($isSearchFocused)
-                        .autocorrectionDisabled(true)
-                        .disableWritingToolsIfAvailable()
-                        #if os(iOS)
-                        .textContentType(.none)
-                        #endif
-                    if !localFilterQuery.isEmpty {
-                        Button {
-                            localFilterQuery = ""
-                        } label: {
-                            ClarityIconView(.actionClose, size: 11, lineWidth: 2)
-                                .foregroundStyle(ClarityTokens.Colors.textSecondary)
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel(ClarityStrings.inspectorClose)
-                    }
-                }
-                .padding(.horizontal, 10)
-                .frame(height: 32)
-                .background(
-                    ClarityTokens.Colors.surfaceRaised,
-                    in: RoundedRectangle(cornerRadius: ClarityTokens.Radius.r10, style: .continuous)
-                )
-                .overlay(
-                    RoundedRectangle(cornerRadius: ClarityTokens.Radius.r10, style: .continuous)
-                        .strokeBorder(ClarityTokens.Colors.separator, lineWidth: 0.5)
-                )
-
+                Text(ClarityStrings.navChats)
+                    .font(ClarityTokens.Typography.title.font)
+                    .foregroundStyle(ClarityTokens.Colors.textPrimary)
+                Spacer()
                 Button {
                     store.showNewChatSheet = true
                 } label: {
                     ClarityIconView(.actionNewChat, size: 15, lineWidth: 1.75)
                         .foregroundStyle(ClarityTokens.Colors.textSecondary)
-                        .frame(width: 30, height: 30)
-                        .background(
-                            ClarityTokens.Colors.surfaceRaised,
-                            in: RoundedRectangle(cornerRadius: ClarityTokens.Radius.r10, style: .continuous)
-                        )
-                        .overlay(
-                            RoundedRectangle(cornerRadius: ClarityTokens.Radius.r10, style: .continuous)
-                                .strokeBorder(ClarityTokens.Colors.separator, lineWidth: 0.5)
-                        )
+                        .frame(width: 28, height: 28)
+                        .contentShape(RoundedRectangle(cornerRadius: ClarityTokens.Radius.r6, style: .continuous))
                 }
                 .buttonStyle(.plain)
-                .help(ClarityStrings.chatlistNewChat)
+                .help("\(ClarityStrings.chatlistNewChat) (⌘N)")
                 .accessibilityLabel(ClarityStrings.chatlistNewChat)
             }
-            .padding(.horizontal, 12)
+            .padding(.horizontal, 14)
             .padding(.top, 12)
+            .padding(.bottom, 6)
+
+            // Search bar with ⌘K Quick Switcher hint
+            HStack(spacing: 7) {
+                ClarityIconView(.actionSearch, size: 13.5, lineWidth: 1.75)
+                    .foregroundStyle(ClarityTokens.Colors.textTertiary)
+                TextField(ClarityStrings.chatlistSearchPlaceholder, text: $localFilterQuery)
+                    .textFieldStyle(.plain)
+                    .font(ClarityTokens.Typography.bodySmall.font)
+                    .foregroundStyle(ClarityTokens.Colors.textPrimary)
+                    .focused($isSearchFocused)
+                    .autocorrectionDisabled(true)
+                    .disableWritingToolsIfAvailable()
+                    #if os(iOS)
+                    .textContentType(.none)
+                    #endif
+                if !localFilterQuery.isEmpty {
+                    Button {
+                        localFilterQuery = ""
+                    } label: {
+                        ClarityIconView(.actionClose, size: 11, lineWidth: 2)
+                            .foregroundStyle(ClarityTokens.Colors.textSecondary)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(ClarityStrings.inspectorClose)
+                } else {
+                    Button {
+                        store.showQuickSwitcher = true
+                    } label: {
+                        Text("⌘K")
+                            .font(ClarityTokens.Typography.badge.font)
+                            .foregroundStyle(ClarityTokens.Colors.textTertiary)
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 2)
+                            .background(
+                                ClarityTokens.Colors.surfaceCanvas,
+                                in: RoundedRectangle(cornerRadius: ClarityTokens.Radius.r4, style: .continuous)
+                            )
+                            .overlay(
+                                RoundedRectangle(cornerRadius: ClarityTokens.Radius.r4, style: .continuous)
+                                    .strokeBorder(ClarityTokens.Colors.separator, lineWidth: 0.5)
+                            )
+                    }
+                    .buttonStyle(.plain)
+                    .help("Quick Switcher (⌘K)")
+                    .accessibilityLabel("Quick Switcher")
+                }
+            }
+            .padding(.horizontal, 10)
+            .frame(height: 32)
+            .background(
+                ClarityTokens.Colors.surfaceRaised,
+                in: RoundedRectangle(cornerRadius: ClarityTokens.Radius.r10, style: .continuous)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: ClarityTokens.Radius.r10, style: .continuous)
+                    .strokeBorder(ClarityTokens.Colors.separator, lineWidth: 0.5)
+            )
+            .padding(.horizontal, 12)
             .padding(.bottom, 8)
             .onAppear {
                 isSearchFocused = false
@@ -268,7 +289,7 @@ public struct ChatListRowView: View {
                     monogram: room.avatarMonogram,
                     colorIndex: room.avatarColorIndex,
                     avatarMxc: store.roomAvatarMxc(for: room),
-                    size: 38,
+                    size: ClarityTokens.Avatar.list,
                     store: store
                 )
                 if let dotColor = presenceColor {
@@ -293,8 +314,8 @@ public struct ChatListRowView: View {
                             .foregroundStyle(ClarityTokens.Colors.textTertiary)
                     }
                     Text(room.title)
-                        .font(.system(size: 14, weight: room.unreadCount > 0 || isSelected ? .semibold : .medium))
-                        .foregroundStyle(isSelected ? ClarityTokens.Colors.accent : ClarityTokens.Colors.textPrimary)
+                        .font(ClarityTokens.Typography.rowTitle.font)
+                        .foregroundStyle(ClarityTokens.Colors.textPrimary)
                         .lineLimit(1)
 
                     if room.isVirtualContributor {
@@ -377,18 +398,26 @@ public struct ChatListRowView: View {
         .onHover { isHovered = $0 }
     }
 
+    private var remoteTypingText: String? {
+        // Guard against self-typing if typingActorIds only contains myActorId
+        if let myId = store.myActorId,
+           !room.typingActorIds.isEmpty,
+           room.typingActorIds.allSatisfy({ $0 == myId })
+        {
+            return nil
+        }
+        if !room.typingNames.isEmpty {
+            let names = room.typingNames.prefix(2).joined(separator: ", ")
+            return room.typingNames.count == 1
+                ? "\(names) is \(ClarityStrings.chatlistTyping)"
+                : "\(names) are \(ClarityStrings.chatlistTyping)"
+        }
+        return store.typingIndicatorText(for: room)
+    }
+
     @ViewBuilder
     private var previewText: some View {
-        if hasActiveCall {
-            Text(ClarityStrings.chatlistInCall)
-                .fontWeight(.medium)
-                .foregroundStyle(ClarityTokens.Colors.success)
-        } else if !room.typingNames.isEmpty {
-            let names = room.typingNames.prefix(2).joined(separator: ", ")
-            Text(room.typingNames.count == 1 ? "\(names) is \(ClarityStrings.chatlistTyping)" : "\(names) \(ClarityStrings.chatlistTyping)")
-                .fontWeight(.medium)
-                .foregroundStyle(ClarityTokens.Colors.accent)
-        } else if let typing = store.typingIndicatorText(for: room) {
+        if let typing = remoteTypingText {
             Text(typing)
                 .fontWeight(.medium)
                 .foregroundStyle(ClarityTokens.Colors.accent)
@@ -403,6 +432,10 @@ public struct ChatListRowView: View {
         } else if let preview = room.lastMessagePreview, !preview.isEmpty {
             Text(preview)
                 .foregroundStyle(ClarityTokens.Colors.textSecondary)
+        } else if hasActiveCall {
+            Text(ClarityStrings.chatlistInCall)
+                .fontWeight(.medium)
+                .foregroundStyle(ClarityTokens.Colors.success)
         } else {
             Text(ClarityStrings.timelineSayHello)
                 .foregroundStyle(ClarityTokens.Colors.textTertiary)

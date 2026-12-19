@@ -33,7 +33,7 @@ public struct FolderEditorSheet: View {
     }
 
     private var candidateRooms: [FfiRoomSummary] {
-        let base = store.rooms
+        let base = store.folderCandidateRooms
         let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !q.isEmpty else { return base }
         return base.filter { $0.title.lowercased().contains(q) }
@@ -276,7 +276,7 @@ public struct FolderEditorSheet: View {
             .padding(.horizontal, 20)
             .padding(.vertical, 12)
         }
-        .frame(width: 420)
+        .frame(width: 440)
         .background(ClarityTokens.Colors.surfaceOverlay)
         .onAppear {
             if case .edit(let summary) = target {
@@ -284,7 +284,7 @@ public struct FolderEditorSheet: View {
                 selectedEmoji = summary.folder.iconEmoji
                 showsUnreadCount = summary.folder.showsUnreadCount
                 selectedRoomIds = Set(
-                    store.rooms
+                    store.folderCandidateRooms
                         .filter { $0.folderIds.contains(summary.folder.id) }
                         .map(\.id)
                 )
@@ -329,7 +329,7 @@ public struct FolderEditorSheet: View {
                 )
                 guard updated != nil else { return }
                 let previousMembers = Set(
-                    store.rooms
+                    store.folderCandidateRooms
                         .filter { $0.folderIds.contains(folderId) }
                         .map(\.id)
                 )

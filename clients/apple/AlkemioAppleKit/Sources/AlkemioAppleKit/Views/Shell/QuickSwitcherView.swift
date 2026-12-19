@@ -11,6 +11,7 @@ public struct QuickSwitcherView: View {
 
     @State private var query: String = ""
     @State private var selectedIndex: Int = 0
+    @State private var results: [FfiQuickSwitcherItem] = []
     @FocusState private var isInputFocused: Bool
 
     public init(store: MessengerStore, onDismiss: @escaping () -> Void = {}) {
@@ -18,20 +19,20 @@ public struct QuickSwitcherView: View {
         self.onDismiss = onDismiss
     }
 
-    private var allItems: [FfiQuickSwitcherItem] {
-        store.quickSwitcherSearch(query: query, limit: 16)
-    }
-
     private var chatItems: [FfiQuickSwitcherItem] {
-        allItems.filter { $0.kind == .chat }
+        results.filter { $0.kind == .chat }
     }
 
     private var folderItems: [FfiQuickSwitcherItem] {
-        allItems.filter { $0.kind == .folder }
+        results.filter { $0.kind == .folder }
     }
 
     private var orderedItems: [FfiQuickSwitcherItem] {
         chatItems + folderItems
+    }
+
+    private func refreshResults() {
+        results = store.quickSwitcherSearch(query: query, limit: 16)
     }
 
     public var body: some View {
@@ -128,7 +129,7 @@ public struct QuickSwitcherView: View {
             .padding(.vertical, 9)
             .background(ClarityTokens.Colors.surfaceSidebar.opacity(0.6))
         }
-        .frame(width: 520)
+        .frame(width: 640)
         .background(
             ClarityTokens.Colors.surfaceOverlay,
             in: RoundedRectangle(cornerRadius: ClarityTokens.Radius.r14, style: .continuous)
@@ -143,26 +144,31 @@ public struct QuickSwitcherView: View {
             x: ClarityTokens.Elevation.e2.x,
             y: ClarityTokens.Elevation.e2.y
         )
-        .background(
-            Group {
-                Button("") { onDismiss() }.keyboardShortcut(.escape, modifiers: [])
-                Button("") { moveSelection(delta: -1) }.keyboardShortcut(.upArrow, modifiers: [])
-                Button("") { moveSelection(delta: 1) }.keyboardShortcut(.downArrow, modifiers: [])
-            }
-            .opacity(0)
-            .frame(width: 0, height: 0)
-        )
+        .onKeyPress(.upArrow) {
+            moveSelection(delta: -1)
+            return .handled
+        }
+        .onKeyPress(.downArrow) {
+            moveSelection(delta: 1)
+            return .handled
+        }
+        .onKeyPress(.escape) {
+            onDismiss()
+            return .handled
+        }
         .onAppear {
+            refreshResults()
             isInputFocused = true
         }
         .onChange(of: query) { _, _ in
             selectedIndex = 0
+            refreshResults()
         }
     }
 
     private func sectionHeader(_ title: String) -> some View {
-        Text(title.uppercased())
-            .font(ClarityTokens.Typography.badge.font)
+        Text(title)
+            .font(ClarityTokens.Typography.caption.font)
             .foregroundStyle(ClarityTokens.Colors.textTertiary)
             .padding(.horizontal, 12)
             .padding(.top, 4)

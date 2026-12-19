@@ -37,27 +37,6 @@ public struct NavigationRailView: View {
                 }
             }
 
-            Rectangle()
-                .fill(ClarityTokens.Colors.separator)
-                .frame(width: 24, height: 1)
-                .padding(.vertical, 4)
-
-            // Quick Switcher (⌘K)
-            railUtilityButton(
-                icon: .actionSearch,
-                help: "\(ClarityStrings.chatlistSearchPlaceholder) (⌘K)"
-            ) {
-                store.showQuickSwitcher = true
-            }
-
-            // New Chat / Group (⌘N)
-            railUtilityButton(
-                icon: .actionNewChat,
-                help: "\(ClarityStrings.chatlistNewChat) (⌘N)"
-            ) {
-                store.showNewChatSheet = true
-            }
-
             Spacer()
 
             // Live connection status dot
@@ -73,7 +52,7 @@ public struct NavigationRailView: View {
                         monogram: String((me.displayName ?? "?").prefix(2)).uppercased(),
                         colorIndex: 0,
                         avatarMxc: me.avatarMxcUri,
-                        size: 30,
+                        size: 32,
                         store: store
                     )
                     .overlay(
@@ -81,9 +60,9 @@ public struct NavigationRailView: View {
                             .strokeBorder(ClarityTokens.Colors.separator, lineWidth: 1)
                     )
                 } else {
-                    ClarityIconView(.navSettings, size: 17, lineWidth: 1.75)
+                    ClarityIconView(.navSettings, size: 18, lineWidth: 1.75)
                         .foregroundStyle(ClarityTokens.Colors.textSecondary)
-                        .frame(width: 36, height: 36)
+                        .frame(width: 38, height: 38)
                 }
             }
             .buttonStyle(.plain)
@@ -91,7 +70,7 @@ public struct NavigationRailView: View {
             .accessibilityLabel(ClarityStrings.navSettings)
         }
         .padding(.vertical, 14)
-        .frame(width: 56)
+        .frame(width: ClarityTokens.Layout.railWidth)
         .frame(maxHeight: .infinity)
         .background(ClarityTokens.Colors.surfaceRail)
     }
@@ -147,21 +126,5 @@ public struct NavigationRailView: View {
         .buttonStyle(.plain)
         .help(section.title)
         .accessibilityLabel(section.title)
-    }
-
-    private func railUtilityButton(
-        icon: ClarityIcon,
-        help: String,
-        action: @escaping () -> Void
-    ) -> some View {
-        Button(action: action) {
-            ClarityIconView(icon, size: 17, lineWidth: 1.75)
-                .foregroundStyle(ClarityTokens.Colors.textSecondary)
-                .frame(width: 38, height: 34)
-                .contentShape(RoundedRectangle(cornerRadius: ClarityTokens.Radius.r10, style: .continuous))
-        }
-        .buttonStyle(.plain)
-        .help(help)
-        .accessibilityLabel(help)
     }
 }

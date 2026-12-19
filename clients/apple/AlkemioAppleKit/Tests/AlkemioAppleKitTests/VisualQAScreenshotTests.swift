@@ -124,32 +124,50 @@ final class VisualQAScreenshotTests: XCTestCase {
             to: outputDir
         )
 
-        // 7. Full 3-Column Alkemio Clarity Shell (Light & Dark) — Rail + FolderStrip + 60pt Rows + Flat 680pt Timeline + Unified Composer
-        let shellStore = makeFullShellSyntheticStore()
+        // 7. REAL Product 3-Column MessengerShellView (Light & Dark) — Rail + FolderStrip + 60pt Rows + REAL TimelineView + REAL ComposerBar
+        let shellStore = makeFullShellSyntheticStore(cachedVideoURL: videoFileURL)
         try capture(
-            fullClarityShellFixture(store: shellStore, videoPoster: videoPoster),
+            MessengerShellView(store: shellStore)
+                .frame(width: Self.canvasSize.width, height: Self.canvasSize.height),
             name: "07-clarity-shell-full-light.png",
             appearance: .aqua,
-            to: outputDir
+            to: outputDir,
+            settleSeconds: 0.25
         )
         try capture(
-            fullClarityShellFixture(store: shellStore, videoPoster: videoPoster),
+            MessengerShellView(store: shellStore)
+                .frame(width: Self.canvasSize.width, height: Self.canvasSize.height),
             name: "07-clarity-shell-full-dark.png",
             appearance: .darkAqua,
-            to: outputDir
+            to: outputDir,
+            settleSeconds: 0.25
         )
 
-        // 8. Elevated ⌘K Quick Switcher (Chats + Folders) & Custom Folder Editor Sheet (Light & Dark)
+        // 8. Elevated in-window ⌘K Quick Switcher over real MessengerShellView scrim (Light & Dark)
+        shellStore.showQuickSwitcher = true
         try capture(
-            quickSwitcherAndFolderEditorFixture(store: shellStore),
+            MessengerShellView(store: shellStore)
+                .frame(width: Self.canvasSize.width, height: Self.canvasSize.height),
             name: "08-folder-editor-and-quick-switcher-light.png",
             appearance: .aqua,
-            to: outputDir
+            to: outputDir,
+            settleSeconds: 0.15
         )
         try capture(
-            quickSwitcherAndFolderEditorFixture(store: shellStore),
+            MessengerShellView(store: shellStore)
+                .frame(width: Self.canvasSize.width, height: Self.canvasSize.height),
             name: "08-folder-editor-and-quick-switcher-dark.png",
             appearance: .darkAqua,
+            to: outputDir,
+            settleSeconds: 0.15
+        )
+        shellStore.showQuickSwitcher = false
+
+        // 9. Custom Folder Editor Sheet (440 pt)
+        try capture(
+            folderEditorSheetFixture(store: shellStore),
+            name: "09-folder-editor-sheet-light.png",
+            appearance: .aqua,
             to: outputDir
         )
     }
@@ -317,9 +335,9 @@ final class VisualQAScreenshotTests: XCTestCase {
         .frame(width: Self.canvasSize.width, height: Self.canvasSize.height)
     }
 
-    // MARK: - Slice 3 & 3b Full-Shell Fixtures
+    // MARK: - Slice 3 & 3b Full-Shell Fixtures (Real Product MessengerShellView)
 
-    private func makeFullShellSyntheticStore() -> MessengerStore {
+    private func makeFullShellSyntheticStore(cachedVideoURL: URL) -> MessengerStore {
         let store = MessengerStore(
             dataDir: NSTemporaryDirectory() + "alkemio-shell-qa-\(UUID().uuidString)",
             secureStore: VisualQAInMemorySecureStore(),
@@ -327,32 +345,37 @@ final class VisualQAScreenshotTests: XCTestCase {
         )
         store.sessionState = .signedIn
         store.syncStatus = .syncing
-        store.badgeSummary = FfiBadgeSummary(unreadChats: 3, unreadMessages: 7, mentions: 1)
+        // Unmuted unread sum: Sofia (2) + Release Sync (4) = 6 (matches rail badge 1:1!)
+        store.badgeSummary = FfiBadgeSummary(unreadChats: 2, unreadMessages: 6, mentions: 1)
         store.chatFolders = [
             FfiChatFolderSummary(
-                folder: FfiChatFolder(id: "all", kind: .all, title: "All", iconEmoji: nil, position: 0, isHidden: false, showsUnreadCount: true),
-                chatCount: 7, unreadChatCount: 3, mutedUnreadChatCount: 1, mentionCount: 1
+                folder: FfiChatFolder(id: "all", kind: .all, title: "All", iconEmoji: nil, position: 0, isHidden: false, showsUnreadCount: false),
+                chatCount: 6, unreadChatCount: 2, mutedUnreadChatCount: 1, mentionCount: 1
             ),
             FfiChatFolderSummary(
-                folder: FfiChatFolder(id: "people", kind: .people, title: "People", iconEmoji: nil, position: 1, isHidden: false, showsUnreadCount: true),
-                chatCount: 4, unreadChatCount: 1, mutedUnreadChatCount: 0, mentionCount: 0
+                folder: FfiChatFolder(id: "unread", kind: .unread, title: "Unread", iconEmoji: nil, position: 1, isHidden: false, showsUnreadCount: true),
+                chatCount: 2, unreadChatCount: 2, mutedUnreadChatCount: 0, mentionCount: 1
             ),
             FfiChatFolderSummary(
-                folder: FfiChatFolder(id: "groups", kind: .groups, title: "Groups", iconEmoji: nil, position: 2, isHidden: false, showsUnreadCount: true),
-                chatCount: 3, unreadChatCount: 2, mutedUnreadChatCount: 1, mentionCount: 1
+                folder: FfiChatFolder(id: "f-launch", kind: .custom, title: "Launch", iconEmoji: "🚀", position: 2, isHidden: false, showsUnreadCount: true),
+                chatCount: 3, unreadChatCount: 1, mutedUnreadChatCount: 0, mentionCount: 1
             ),
             FfiChatFolderSummary(
-                folder: FfiChatFolder(id: "f-launch", kind: .custom, title: "Launch", iconEmoji: "🚀", position: 3, isHidden: false, showsUnreadCount: true),
-                chatCount: 3, unreadChatCount: 2, mutedUnreadChatCount: 0, mentionCount: 1
+                folder: FfiChatFolder(id: "people", kind: .people, title: "People", iconEmoji: nil, position: 3, isHidden: false, showsUnreadCount: true),
+                chatCount: 3, unreadChatCount: 1, mutedUnreadChatCount: 0, mentionCount: 0
             ),
             FfiChatFolderSummary(
-                folder: FfiChatFolder(id: "f-design", kind: .custom, title: "Design", iconEmoji: "🎨", position: 4, isHidden: false, showsUnreadCount: true),
+                folder: FfiChatFolder(id: "groups", kind: .groups, title: "Groups", iconEmoji: nil, position: 4, isHidden: false, showsUnreadCount: true),
+                chatCount: 3, unreadChatCount: 1, mutedUnreadChatCount: 1, mentionCount: 1
+            ),
+            FfiChatFolderSummary(
+                folder: FfiChatFolder(id: "f-design", kind: .custom, title: "Design", iconEmoji: "🎨", position: 5, isHidden: false, showsUnreadCount: true),
                 chatCount: 2, unreadChatCount: 0, mutedUnreadChatCount: 0, mentionCount: 0
             ),
         ]
 
         let nowMs: Int64 = 1_766_145_600_000
-        store.rooms = [
+        let rooms = [
             makeSyntheticRoom(
                 id: "room-selected", kind: .group, title: "Product Design",
                 topic: "Clarity design system & 2026 shell", monogram: "PD", colorIndex: 0,
@@ -393,8 +416,142 @@ final class VisualQAScreenshotTests: XCTestCase {
                 lastMessageTsMs: nowMs - 7_200_000, isVirtualContributor: true
             ),
         ]
+        store.rooms = rooms
+        store.allNonArchivedRooms = rooms
         store.selectedRoomId = "room-selected"
+
+        // Populate REAL timeline items so real MessengerShellView + real TimelineView + real ComposerBar render!
+        let reactions: [FfiReactionGroup] = [
+            FfiReactionGroup(key: "👍", count: 4, reactedByMe: true, myReactionEventId: "r1", previewSenders: ["Elena Vance", "Marcus Chen"]),
+            FfiReactionGroup(key: "🚀", count: 3, reactedByMe: false, myReactionEventId: nil, previewSenders: ["Sofia Lind"]),
+        ]
+        store.timeline = [
+            FfiTimelineItem(
+                id: "shell-m1",
+                matrixEventId: "$shell-m1",
+                roomId: "room-selected",
+                senderId: "actor-priya",
+                senderName: "Priya Patel",
+                senderAvatarMxc: nil,
+                senderAvatarMonogram: "PP",
+                senderAvatarColorIndex: 2,
+                timestampMs: nowMs - 480_000,
+                bodyPlain: "Morning team! Here's the quick walkthrough clip of the new Lightbox & Folder Strip.",
+                bodyHtml: nil,
+                richBlocks: [.paragraph(spans: [.text(text: "Morning team! Here's the quick walkthrough clip of the new Lightbox & Folder Strip.")])],
+                mentionedUserIds: [],
+                mentionsRoom: false,
+                mediaMxcUri: "mxc://example.org/walkthrough",
+                mediaMimeType: "video/mp4",
+                mediaFilename: "clarity-walkthrough.mp4",
+                mediaKind: .video,
+                mediaWidth: 1280,
+                mediaHeight: 720,
+                mediaSizeBytes: 2_400_000,
+                mediaDurationMs: 42_000,
+                isVoiceNote: false,
+                isRedacted: false,
+                isEdited: false,
+                replyToId: nil,
+                threadRootId: nil,
+                threadReplyCount: 0,
+                reactions: [],
+                sendState: .sent,
+                localEchoId: nil,
+                serverTsObserved: true,
+                isGroupedWithPrevious: false,
+                startsNewDayUtc: true
+            ),
+            FfiTimelineItem(
+                id: "shell-m2",
+                matrixEventId: "$shell-m2",
+                roomId: "room-selected",
+                senderId: "actor-marcus",
+                senderName: "Marcus Chen",
+                senderAvatarMxc: nil,
+                senderAvatarMonogram: "MC",
+                senderAvatarColorIndex: 1,
+                timestampMs: nowMs - 120_000,
+                bodyPlain: "Updated the 60 pt chat rows, subtle surfaceSelected highlight, and custom folders strip — zero 2000s boxed chrome!",
+                bodyHtml: nil,
+                richBlocks: [.paragraph(spans: [.text(text: "Updated the 60 pt chat rows, subtle surfaceSelected highlight, and custom folders strip — zero 2000s boxed chrome!")])],
+                mentionedUserIds: [],
+                mentionsRoom: false,
+                mediaMxcUri: nil,
+                mediaMimeType: nil,
+                mediaFilename: nil,
+                isVoiceNote: false,
+                isRedacted: false,
+                isEdited: false,
+                replyToId: nil,
+                threadRootId: nil,
+                threadReplyCount: 2,
+                reactions: reactions,
+                sendState: .sent,
+                localEchoId: nil,
+                serverTsObserved: true,
+                isGroupedWithPrevious: false,
+                startsNewDayUtc: false
+            ),
+            FfiTimelineItem(
+                id: "shell-m3",
+                matrixEventId: "$shell-m3",
+                roomId: "room-selected",
+                senderId: "actor-marcus",
+                senderName: "Marcus Chen",
+                senderAvatarMxc: nil,
+                senderAvatarMonogram: "MC",
+                senderAvatarColorIndex: 1,
+                timestampMs: nowMs - 60_000,
+                bodyPlain: "Also wired ⌘K Quick Switcher to rank both Chats and Custom Folders.",
+                bodyHtml: nil,
+                richBlocks: [.paragraph(spans: [.text(text: "Also wired ⌘K Quick Switcher to rank both Chats and Custom Folders.")])],
+                mentionedUserIds: [],
+                mentionsRoom: false,
+                mediaMxcUri: nil,
+                mediaMimeType: nil,
+                mediaFilename: nil,
+                isVoiceNote: false,
+                isRedacted: false,
+                isEdited: false,
+                replyToId: nil,
+                threadRootId: nil,
+                threadReplyCount: 0,
+                reactions: [],
+                sendState: .sent,
+                localEchoId: nil,
+                serverTsObserved: true,
+                isGroupedWithPrevious: true,
+                startsNewDayUtc: false
+            ),
+        ]
+        _ = cachedVideoURL
         return store
+    }
+
+    private func folderEditorSheetFixture(store: MessengerStore) -> some View {
+        let editSummary = store.chatFolders.first(where: { $0.folder.id == "f-launch" })
+            ?? FfiChatFolderSummary(
+                folder: FfiChatFolder(id: "f-launch", kind: .custom, title: "Launch", iconEmoji: "🚀", position: 2, isHidden: false, showsUnreadCount: true),
+                chatCount: 3, unreadChatCount: 1, mutedUnreadChatCount: 0, mentionCount: 1
+            )
+
+        return ZStack {
+            ClarityTokens.Colors.surfaceSidebar
+            FolderEditorSheet(target: .edit(editSummary), store: store) {}
+                .clipShape(RoundedRectangle(cornerRadius: ClarityTokens.Radius.r14, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: ClarityTokens.Radius.r14, style: .continuous)
+                        .strokeBorder(ClarityTokens.Colors.separator, lineWidth: 1)
+                )
+                .shadow(
+                    color: ClarityTokens.Elevation.e2.color,
+                    radius: ClarityTokens.Elevation.e2.radius,
+                    x: ClarityTokens.Elevation.e2.x,
+                    y: ClarityTokens.Elevation.e2.y
+                )
+        }
+        .frame(width: Self.canvasSize.width, height: Self.canvasSize.height)
     }
 
     private func makeSyntheticRoom(

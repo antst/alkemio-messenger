@@ -513,6 +513,8 @@ public struct TimelineView: View {
                         }
                     )
                 }
+                .frame(maxWidth: ClarityTokens.Layout.textMeasure, alignment: .leading)
+                .frame(maxWidth: .infinity)
             }
         )
         .onChange(of: store.selectedRoomId) { _, _ in
@@ -710,169 +712,114 @@ public struct TimelineView: View {
                 }
             }
 
-            HStack(alignment: .bottom, spacing: 8) {
-                Button {
+            ComposerBar(
+                placeholder: staged.isEmpty
+                    ? ClarityStrings.format(ClarityStrings.composerPlaceholderChat, ["name": store.selectedRoom?.title ?? ClarityStrings.appName])
+                    : ClarityStrings.composerPlaceholderCaption,
+                text: Binding(
+                    get: { store.composerText },
+                    set: { store.onComposerTextChanged($0) }
+                ),
+                contextID: "\(store.sessionEpoch)|\(store.selectedRoomId ?? "")",
+                sendKeyBehavior: store.sendKeyBehavior,
+                canSubmit: store.canSubmitComposer,
+                maxLines: 10,
+                insertionRequest: composerInsertion,
+                showEmojiPicker: $showComposerEmojiPicker,
+                onAttach: {
                     if let roomId = store.selectedRoomId {
                         pendingPickerTarget = (roomId: roomId, sessionEpoch: store.sessionEpoch)
                         showFileImporter = true
                     }
-                } label: {
-                    ClarityIconView(.composerAttach, size: 16, lineWidth: 1.75)
-                        .foregroundStyle(ClarityTokens.Colors.textSecondary)
-                        .frame(width: 30, height: 30)
-                        .contentShape(Circle())
-                }
-                .buttonStyle(.plain)
-                .help("Attach file or image")
-                .accessibilityLabel("Attach file or image")
-
-                ComposerTextInput(
-                    placeholder: staged.isEmpty
-                        ? ClarityStrings.format(ClarityStrings.composerPlaceholderChat, ["name": store.selectedRoom?.title ?? ClarityStrings.appName])
-                        : ClarityStrings.composerPlaceholderCaption,
-                    text: Binding(
-                        get: { store.composerText },
-                        set: { store.onComposerTextChanged($0) }
-                    ),
-                    contextID: "\(store.sessionEpoch)|\(store.selectedRoomId ?? "")",
-                    sendKeyBehavior: store.sendKeyBehavior,
-                    maxLines: 10,
-                    fontSize: 14,
-                    insertionRequest: composerInsertion,
-                    onConsumeInsertion: { id in
-                        if composerInsertion?.id == id {
-                            composerInsertion = nil
-                        }
-                    },
-                    isInsertionStillValid: { req, nativeText in
-                        guard composerInsertion?.id == req.id,
-                              let roomId = store.selectedRoomId,
-                              req.contextID == "\(store.sessionEpoch)|\(roomId)",
-                              store.currentDraftRevision(roomId: roomId) == req.draftRevision,
-                              nativeText == store.composerText
-                        else { return false }
+                },
+                onConsumeInsertion: { id in
+                    if composerInsertion?.id == id {
+                        composerInsertion = nil
+                    }
+                },
+                isInsertionStillValid: { req, nativeText in
+                    guard composerInsertion?.id == req.id,
+                          let roomId = store.selectedRoomId,
+                          req.contextID == "\(store.sessionEpoch)|\(roomId)",
+                          store.currentDraftRevision(roomId: roomId) == req.draftRevision,
+                          nativeText == store.composerText
+                    else { return false }
+                    return true
+                },
+                onTextEdited: { newValue, edit in
+                    store.onComposerTextChanged(newValue, edit: edit)
+                },
+                onPasteAttachments: { pasted in
+                    store.stagePastedAttachments(pasted)
+                },
+                onAutocompleteKey: { acAction in
+                    guard let mentionQuery = store.activeMentionQuery(in: store.composerText),
+                          dismissedMentionQuery != mentionQuery.query
+                    else { return false }
+                    let suggestions = MentionParser.candidates(
+                        for: mentionQuery.query,
+                        members: store.roomMembers,
+                        myActorId: store.myActorId,
+                        allowRoomMention: store.selectedRoom?.kind != .direct
+                    )
+                    guard !suggestions.isEmpty else { return false }
+                    switch acAction {
+                    case .moveUp:
+                        selectedMentionIndex = (selectedMentionIndex - 1 + suggestions.count) % suggestions.count
                         return true
-                    },
-                    onTextEdited: { newValue, edit in
-                        store.onComposerTextChanged(newValue, edit: edit)
-                    },
-                    onPasteAttachments: { pasted in
-                        store.stagePastedAttachments(pasted)
-                    },
-                    onAutocompleteKey: { acAction in
-                        guard let mentionQuery = store.activeMentionQuery(in: store.composerText),
-                              dismissedMentionQuery != mentionQuery.query
-                        else { return false }
-                        let suggestions = MentionParser.candidates(
-                            for: mentionQuery.query,
-                            members: store.roomMembers,
-                            myActorId: store.myActorId,
-                            allowRoomMention: store.selectedRoom?.kind != .direct
-                        )
-                        guard !suggestions.isEmpty else { return false }
-                        switch acAction {
-                        case .moveUp:
-                            selectedMentionIndex = (selectedMentionIndex - 1 + suggestions.count) % suggestions.count
-                            return true
-                        case .moveDown:
-                            selectedMentionIndex = (selectedMentionIndex + 1) % suggestions.count
-                            return true
-                        case .accept:
-                            let idx = min(max(selectedMentionIndex, 0), suggestions.count - 1)
-                            selectedMentionIndex = 0
-                            dismissedMentionQuery = nil
-                            store.applyMention(suggestions[idx], query: mentionQuery)
-                            return true
-                        case .dismiss:
-                            dismissedMentionQuery = mentionQuery.query
-                            selectedMentionIndex = 0
-                            return true
-                        case .none:
-                            return false
-                        }
-                    },
-                    onUpArrowInEmptyComposer: {
-                        store.beginEditLastOwnMessage()
-                    },
-                    onEscape: {
-                        store.handleEscapeKey()
-                    }
-                ) {
-                    Task { await store.submitComposerMessage() }
-                }
-                .onChange(of: store.composerText) { _, newText in
-                    let currentQuery = store.activeMentionQuery(in: newText)?.query
-                    if currentQuery != dismissedMentionQuery {
+                    case .moveDown:
+                        selectedMentionIndex = (selectedMentionIndex + 1) % suggestions.count
+                        return true
+                    case .accept:
+                        let idx = min(max(selectedMentionIndex, 0), suggestions.count - 1)
+                        selectedMentionIndex = 0
                         dismissedMentionQuery = nil
+                        store.applyMention(suggestions[idx], query: mentionQuery)
+                        return true
+                    case .dismiss:
+                        dismissedMentionQuery = mentionQuery.query
+                        selectedMentionIndex = 0
+                        return true
+                    case .none:
+                        return false
                     }
-                    selectedMentionIndex = 0
-                }
-
-                Button {
-                    showComposerEmojiPicker.toggle()
-                } label: {
-                    ClarityIconView(.composerEmoji, size: 17, lineWidth: 1.75)
-                        .foregroundStyle(ClarityTokens.Colors.textSecondary)
-                        .frame(width: 30, height: 30)
-                        .contentShape(Circle())
-                }
-                .buttonStyle(.plain)
-                .help("Insert emoji")
-                .accessibilityLabel("Insert emoji")
-                .popover(isPresented: $showComposerEmojiPicker, arrowEdge: .top) {
-                    EmojiPickerView { emoji in
-                        if let roomId = store.selectedRoomId {
-                            composerInsertion = ComposerInsertionRequest(
-                                text: emoji,
-                                contextID: "\(store.sessionEpoch)|\(roomId)",
-                                draftRevision: store.currentDraftRevision(roomId: roomId)
-                            )
-                        }
-                        showComposerEmojiPicker = false
-                    }
-                }
-                .onDisappear {
-                    showComposerEmojiPicker = false
-                    composerInsertion = nil
-                }
-                .onChange(of: store.selectedRoomId) { _, _ in
-                    showComposerEmojiPicker = false
-                    composerInsertion = nil
-                }
-
-                Button {
+                },
+                onUpArrowInEmptyComposer: {
+                    store.beginEditLastOwnMessage()
+                },
+                onEscape: {
+                    store.handleEscapeKey()
+                },
+                onSubmit: {
                     Task { await store.submitComposerMessage() }
-                } label: {
-                    ZStack {
-                        Circle()
-                            .fill(store.canSubmitComposer ? ClarityTokens.Colors.accent : ClarityTokens.Colors.separator)
-                            .frame(width: 30, height: 30)
-                        ClarityIconView(.composerSend, size: 15, lineWidth: 2)
-                            .foregroundStyle(
-                                store.canSubmitComposer
-                                    ? ClarityTokens.Colors.textOnAccent
-                                    : ClarityTokens.Colors.textTertiary
-                            )
-                    }
                 }
-                .buttonStyle(.plain)
-                .disabled(!store.canSubmitComposer)
-                .help(store.sendKeyBehavior.sendButtonTooltip)
-                .accessibilityLabel("Send message")
+            ) {
+                EmojiPickerView { emoji in
+                    if let roomId = store.selectedRoomId {
+                        composerInsertion = ComposerInsertionRequest(
+                            text: emoji,
+                            contextID: "\(store.sessionEpoch)|\(roomId)",
+                            draftRevision: store.currentDraftRevision(roomId: roomId)
+                        )
+                    }
+                    showComposerEmojiPicker = false
+                }
             }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 7)
-            .background(
-                ClarityTokens.Colors.surfaceRaised,
-                in: RoundedRectangle(cornerRadius: ClarityTokens.Radius.r14, style: .continuous)
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: ClarityTokens.Radius.r14, style: .continuous)
-                    .strokeBorder(ClarityTokens.Colors.separator, lineWidth: 1)
-            )
-            .frame(maxWidth: ClarityTokens.Layout.textMeasure + 80)
-            .padding(.horizontal, 16)
-            .padding(.vertical, 12)
+            .onChange(of: store.composerText) { _, newText in
+                let currentQuery = store.activeMentionQuery(in: newText)?.query
+                if currentQuery != dismissedMentionQuery {
+                    dismissedMentionQuery = nil
+                }
+                selectedMentionIndex = 0
+            }
+            .onDisappear {
+                showComposerEmojiPicker = false
+                composerInsertion = nil
+            }
+            .onChange(of: store.selectedRoomId) { _, _ in
+                showComposerEmojiPicker = false
+                composerInsertion = nil
+            }
         }
         .frame(maxWidth: .infinity)
         .background(ClarityTokens.Colors.surfaceCanvas)
@@ -1411,12 +1358,16 @@ struct MessageRowView: View {
                 }
                 .buttonStyle(.plain)
             } else {
-                Text(formatMessageTime(item.timestampMs))
-                    .font(ClarityTokens.Typography.badge.font)
-                    .foregroundStyle(ClarityTokens.Colors.textTertiary)
-                    .frame(width: 32, alignment: .trailing)
-                    .padding(.top, 3)
-                    .opacity(isHovered ? 1 : 0)
+                Color.clear
+                    .frame(width: 32, height: 18)
+                    .overlay(alignment: .trailing) {
+                        Text(formatMessageTime(item.timestampMs))
+                            .font(ClarityTokens.Typography.badge.font)
+                            .foregroundStyle(ClarityTokens.Colors.textTertiary)
+                            .fixedSize()
+                            .opacity(isHovered ? 1 : 0)
+                    }
+                    .padding(.top, 2)
             }
 
             VStack(alignment: .leading, spacing: 4) {
