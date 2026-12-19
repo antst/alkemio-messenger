@@ -18,6 +18,16 @@ pub struct MentionSpan {
     pub actor_id: ActorId,
 }
 
+/// Exact UTF-8 byte range `[start_byte..end_byte)` in a message's plain text bound to a preserved
+/// non-mention hyperlink URL (e.g. a `matrix.to` profile link not in `m.mentions.user_ids`, or an
+/// existing HTML `<a href>` preserved across an edit without promoting it into a mention).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreservedLinkSpan {
+    pub start_byte: usize,
+    pub end_byte: usize,
+    pub url: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MessageBody {
     pub plain: String,

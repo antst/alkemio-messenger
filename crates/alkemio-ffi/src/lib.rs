@@ -8,10 +8,11 @@ use alkemio_domain::{
     ActorCapabilities, ActorId, ActorKind, ActorLink, ActorProfile, AgentKind, BreadcrumbItem,
     ChatFilter, ContainerKind, DomainError, DomainResult, Draft, HierarchyNode, HierarchyScope,
     InlineSpan, LiveKitJoinCredentials, MediaVariant, MentionSpan, Mentions, MessageBody,
-    MessageContent, MessageId, OutboxItem, PresenceState, PushTransport, ReactionGroup,
-    ReactionSender, RichBlock, RoomId, RoomKind, RoomMember, RoomMemberRole, RoomSummary,
-    SearchHit, SendState, SyncStatus, TimelineItem, UpdateActorProfileInput, UrlPreview,
-    UserDirectoryEntry, parse_message_blocks,
+    MessageContent, MessageId, OutboxItem, PresenceState, PreservedLinkSpan, PushTransport,
+    ReactionGroup, ReactionSender, RichBlock, RoomId, RoomKind, RoomMember, RoomMemberRole,
+    RoomSummary, SearchHit, SendState, SyncStatus, TimelineItem, UpdateActorProfileInput,
+    UrlPreview, UserDirectoryEntry, check_markdown_prose_ranges as domain_check_prose_ranges,
+    parse_message_blocks,
 };
 use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::watch;
@@ -1156,12 +1157,40 @@ impl From<UserDirectoryEntry> for FfiUserDirectoryEntry {
     }
 }
 
+/// Exact UTF-8 byte range `[start_utf8..end_utf8)` in `plain`.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiByteRange {
+    pub start_utf8: u32,
+    pub end_utf8: u32,
+}
+
 /// Exact UTF-8 byte range `[start_utf8..end_utf8)` in `plain` bound to a mentioned actor.
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct FfiMentionSpan {
     pub start_utf8: u32,
     pub end_utf8: u32,
     pub actor_uuid: String,
+}
+
+/// Exact UTF-8 byte range `[start_utf8..end_utf8)` in `plain` bound to a preserved non-mention
+/// hyperlink URL (e.g. a `matrix.to` profile link not in `m.mentions`).
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiLinkSpan {
+    pub start_utf8: u32,
+    pub end_utf8: u32,
+    pub url: String,
+}
+
+/// Checks each UTF-8 byte range in `plain` against the authoritative Rust Markdown parser and
+/// returns `true` iff that range lies strictly inside visible prose (outside fenced code blocks,
+/// inline backtick code spans, spoilers, Markdown links, and bare URLs).
+#[uniffi::export]
+pub fn check_markdown_prose_ranges(plain: String, ranges: Vec<FfiByteRange>) -> Vec<bool> {
+    let byte_ranges: Vec<(usize, usize)> = ranges
+        .iter()
+        .map(|r| (r.start_utf8 as usize, r.end_utf8 as usize))
+        .collect();
+    domain_check_prose_ranges(&plain, &byte_ranges)
 }
 
 #[derive(Debug, Clone, uniffi::Record)]
@@ -1622,15 +1651,17 @@ impl AlkemioClient {
         html: Option<String>,
         mention_user_ids: Vec<String>,
         mention_spans: Vec<FfiMentionSpan>,
+        preserved_links: Vec<FfiLinkSpan>,
         mention_room: bool,
     ) -> Result<String, FfiError> {
         let room_id = RoomId(parse_uuid(&room_uuid, "room_uuid")?);
         let target = MessageId(parse_uuid(&target_uuid, "target_uuid")?);
         let mentions = parse_mentions(&mention_user_ids, mention_room)?;
         let parsed_spans = parse_mention_spans(&mention_spans)?;
+        let parsed_links = parse_preserved_link_spans(&preserved_links);
         let id = self
             .engine
-            .edit_message_with_mention_spans(
+            .edit_message_with_rich_spans(
                 room_id,
                 target,
                 MessageBody {
@@ -1639,6 +1670,7 @@ impl AlkemioClient {
                     mentions,
                 },
                 &parsed_spans,
+                &parsed_links,
             )
             .await?;
         Ok(id.0.to_string())
@@ -2273,6 +2305,17 @@ fn parse_mention_spans(spans: &[FfiMentionSpan]) -> Result<Vec<MentionSpan>, Ffi
                 end_byte: span.end_utf8 as usize,
                 actor_id: ActorId(parse_uuid(&span.actor_uuid, "mention_span.actor_uuid")?),
             })
+        })
+        .collect()
+}
+
+fn parse_preserved_link_spans(spans: &[FfiLinkSpan]) -> Vec<PreservedLinkSpan> {
+    spans
+        .iter()
+        .map(|span| PreservedLinkSpan {
+            start_byte: span.start_utf8 as usize,
+            end_byte: span.end_utf8 as usize,
+            url: span.url.clone(),
         })
         .collect()
 }

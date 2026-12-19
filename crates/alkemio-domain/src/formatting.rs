@@ -130,6 +130,40 @@ pub fn format_message_markdown_with_mention_ranges(
     Some(html)
 }
 
+/// Checks each UTF-8 byte range `[start_byte..end_byte)` in `plain` against the authoritative
+/// Markdown parser and returns `true` iff the range lies strictly inside visible prose (outside
+/// fenced code blocks, inline backtick code spans, `||spoiler||` spans, Markdown `[label](url)`
+/// links, and bare `http://`/`https://` URLs).
+///
+/// Bold/italic/underline/strikethrough inner text counts as visible prose; invalid, empty,
+/// out-of-bounds, non-char-boundary, or multiline ranges return `false`.
+pub fn check_markdown_prose_ranges(plain: &str, ranges: &[(usize, usize)]) -> Vec<bool> {
+    if ranges.is_empty() {
+        return Vec::new();
+    }
+    let (normalized, orig_to_norm) = normalize_newlines_with_offset_map(plain);
+    let mut prose_intervals: Vec<(usize, usize)> = Vec::new();
+    let _ = parse_markdown_document_normalized(&normalized, &[], Some(&mut prose_intervals));
+
+    ranges
+        .iter()
+        .map(|&(start_byte, end_byte)| {
+            if start_byte >= end_byte
+                || end_byte > plain.len()
+                || !plain.is_char_boundary(start_byte)
+                || !plain.is_char_boundary(end_byte)
+                || plain[start_byte..end_byte].contains(['\r', '\n'])
+            {
+                return false;
+            }
+            let ns = orig_to_norm[start_byte];
+            let ne = orig_to_norm[end_byte];
+            let idx = prose_intervals.partition_point(|&(s, _)| s <= ns);
+            idx > 0 && prose_intervals[idx - 1].0 <= ns && ne <= prose_intervals[idx - 1].1
+        })
+        .collect()
+}
+
 fn render_spans_html(out: &mut String, spans: &[InlineSpan]) {
     for span in spans {
         match span {
@@ -316,6 +350,35 @@ fn parse_markdown_document(input: &str) -> ParsedMarkdown {
     parse_markdown_document_with_mentions(input, &[])
 }
 
+fn normalize_newlines_with_offset_map(input: &str) -> (String, Vec<usize>) {
+    let bytes = input.as_bytes();
+    let mut normalized = String::with_capacity(input.len());
+    let mut orig_to_norm = vec![0usize; bytes.len() + 1];
+    let mut i = 0usize;
+    while i < bytes.len() {
+        orig_to_norm[i] = normalized.len();
+        if bytes[i] == b'\r' {
+            normalized.push('\n');
+            if i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
+                orig_to_norm[i + 1] = normalized.len();
+                i += 2;
+            } else {
+                i += 1;
+            }
+        } else {
+            let ch = input[i..].chars().next().unwrap();
+            let len = ch.len_utf8();
+            normalized.push(ch);
+            for k in 1..len {
+                orig_to_norm[i + k] = normalized.len();
+            }
+            i += len;
+        }
+    }
+    orig_to_norm[bytes.len()] = normalized.len();
+    (normalized, orig_to_norm)
+}
+
 fn normalize_with_mention_ranges<'a>(
     input: &str,
     ranges: &'a [MentionRangeTarget],
@@ -350,31 +413,7 @@ fn normalize_with_mention_ranges<'a>(
         last_end = r.end_byte;
     }
 
-    let bytes = input.as_bytes();
-    let mut normalized = String::with_capacity(input.len());
-    let mut orig_to_norm = vec![0usize; bytes.len() + 1];
-    let mut i = 0usize;
-    while i < bytes.len() {
-        orig_to_norm[i] = normalized.len();
-        if bytes[i] == b'\r' {
-            normalized.push('\n');
-            if i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
-                orig_to_norm[i + 1] = normalized.len();
-                i += 2;
-            } else {
-                i += 1;
-            }
-        } else {
-            let ch = input[i..].chars().next().unwrap();
-            let len = ch.len_utf8();
-            normalized.push(ch);
-            for k in 1..len {
-                orig_to_norm[i + k] = normalized.len();
-            }
-            i += len;
-        }
-    }
-    orig_to_norm[bytes.len()] = normalized.len();
+    let (normalized, orig_to_norm) = normalize_newlines_with_offset_map(input);
 
     let norm_mentions = non_overlapping
         .into_iter()
@@ -387,6 +426,53 @@ fn normalize_with_mention_ranges<'a>(
         })
         .collect();
     (normalized, norm_mentions)
+}
+
+/// Maps sorted disjoint prose intervals in a `\n`-joined line buffer back to sorted disjoint
+/// normalized-document byte intervals in strict O(lines + intervals) time.
+fn append_joined_prose_intervals(
+    lines: &[(usize, &str)],
+    joined_intervals: &[(usize, usize)],
+    out: &mut Vec<(usize, usize)>,
+) {
+    if lines.is_empty() || joined_intervals.is_empty() {
+        return;
+    }
+    let mut line_idx = 0usize;
+    let mut joined_line_start = 0usize;
+    for &(js, je) in joined_intervals {
+        if js >= je {
+            continue;
+        }
+        while line_idx < lines.len() {
+            let line_len = lines[line_idx].1.len();
+            let joined_line_end = joined_line_start + line_len;
+            if joined_line_end <= js {
+                joined_line_start = joined_line_end + 1;
+                line_idx += 1;
+            } else {
+                break;
+            }
+        }
+        while line_idx < lines.len() && joined_line_start < je {
+            let (norm_line_start, line_text) = lines[line_idx];
+            let joined_line_end = joined_line_start + line_text.len();
+            let ov_s = js.max(joined_line_start);
+            let ov_e = je.min(joined_line_end);
+            if ov_s < ov_e {
+                out.push((
+                    norm_line_start + (ov_s - joined_line_start),
+                    norm_line_start + (ov_e - joined_line_start),
+                ));
+            }
+            if joined_line_end <= je {
+                joined_line_start = joined_line_end + 1;
+                line_idx += 1;
+            } else {
+                break;
+            }
+        }
+    }
 }
 
 fn split_lines_with_offsets(normalized: &str) -> Vec<(usize, &str)> {
@@ -465,7 +551,15 @@ fn parse_markdown_document_with_mentions(
     ranges: &[MentionRangeTarget],
 ) -> ParsedMarkdown {
     let (normalized, norm_mentions) = normalize_with_mention_ranges(input, ranges);
-    let lines = split_lines_with_offsets(&normalized);
+    parse_markdown_document_normalized(&normalized, &norm_mentions, None)
+}
+
+fn parse_markdown_document_normalized(
+    normalized: &str,
+    norm_mentions: &[(usize, usize, &str)],
+    mut prose_out: Option<&mut Vec<(usize, usize)>>,
+) -> ParsedMarkdown {
+    let lines = split_lines_with_offsets(normalized);
 
     // Precompute suffix maximum closing-fence lengths in O(N) so unmatched opening fences
     // fail in O(1), while matched fences jump `i = end + 1`, guaranteeing strict O(N) time.
@@ -515,9 +609,10 @@ fn parse_markdown_document_with_mentions(
                     flush_prose_lines(
                         &mut blocks,
                         &mut prose_lines,
-                        &norm_mentions,
+                        norm_mentions,
                         &mut norm_mention_cursor,
                         &mut has_explicit_markup,
+                        prose_out.as_deref_mut(),
                     );
                     let code = lines[i + 1..end]
                         .iter()
@@ -540,9 +635,10 @@ fn parse_markdown_document_with_mentions(
             flush_prose_lines(
                 &mut blocks,
                 &mut prose_lines,
-                &norm_mentions,
+                norm_mentions,
                 &mut norm_mention_cursor,
                 &mut has_explicit_markup,
+                prose_out.as_deref_mut(),
             );
             let mut quote_lines: Vec<(usize, &str)> = Vec::new();
             while i < lines.len() {
@@ -554,8 +650,13 @@ fn parse_markdown_document_with_mentions(
                 }
             }
             let (joined, quote_mentions) =
-                project_lines_mentions(&quote_lines, &norm_mentions, &mut norm_mention_cursor);
-            let (spans, _) = parse_inline_markdown_with_mentions(&joined, &quote_mentions);
+                project_lines_mentions(&quote_lines, norm_mentions, &mut norm_mention_cursor);
+            let mut quote_prose = prose_out.as_ref().map(|_| Vec::new());
+            let (spans, _) =
+                parse_inline_markdown_with_mentions(&joined, &quote_mentions, quote_prose.as_mut());
+            if let (Some(out), Some(qp)) = (prose_out.as_deref_mut(), quote_prose.as_deref()) {
+                append_joined_prose_intervals(&quote_lines, qp, out);
+            }
             if !spans.is_empty() {
                 blocks.push(RichBlock::Quote { spans });
                 has_explicit_markup = true;
@@ -568,20 +669,32 @@ fn parse_markdown_document_with_mentions(
             flush_prose_lines(
                 &mut blocks,
                 &mut prose_lines,
-                &norm_mentions,
+                norm_mentions,
                 &mut norm_mention_cursor,
                 &mut has_explicit_markup,
+                prose_out.as_deref_mut(),
             );
             let mut items = Vec::new();
             while i < lines.len() {
                 if let Some((delta, item_text)) = strip_bullet_prefix_with_offset(lines[i].1) {
+                    let norm_item_start = lines[i].0 + delta;
                     let item_mentions = project_single_line_mentions(
-                        lines[i].0 + delta,
+                        norm_item_start,
                         item_text.len(),
-                        &norm_mentions,
+                        norm_mentions,
                         &mut norm_mention_cursor,
                     );
-                    let (spans, _) = parse_inline_markdown_with_mentions(item_text, &item_mentions);
+                    let mut item_prose = prose_out.as_ref().map(|_| Vec::new());
+                    let (spans, _) = parse_inline_markdown_with_mentions(
+                        item_text,
+                        &item_mentions,
+                        item_prose.as_mut(),
+                    );
+                    if let (Some(out), Some(ip)) = (prose_out.as_deref_mut(), item_prose) {
+                        for (s, e) in ip {
+                            out.push((norm_item_start + s, norm_item_start + e));
+                        }
+                    }
                     if !spans.is_empty() {
                         items.push(spans);
                     }
@@ -602,20 +715,32 @@ fn parse_markdown_document_with_mentions(
             flush_prose_lines(
                 &mut blocks,
                 &mut prose_lines,
-                &norm_mentions,
+                norm_mentions,
                 &mut norm_mention_cursor,
                 &mut has_explicit_markup,
+                prose_out.as_deref_mut(),
             );
             let mut items = Vec::new();
             while i < lines.len() {
                 if let Some((_, delta, item_text)) = strip_ordered_prefix_with_offset(lines[i].1) {
+                    let norm_item_start = lines[i].0 + delta;
                     let item_mentions = project_single_line_mentions(
-                        lines[i].0 + delta,
+                        norm_item_start,
                         item_text.len(),
-                        &norm_mentions,
+                        norm_mentions,
                         &mut norm_mention_cursor,
                     );
-                    let (spans, _) = parse_inline_markdown_with_mentions(item_text, &item_mentions);
+                    let mut item_prose = prose_out.as_ref().map(|_| Vec::new());
+                    let (spans, _) = parse_inline_markdown_with_mentions(
+                        item_text,
+                        &item_mentions,
+                        item_prose.as_mut(),
+                    );
+                    if let (Some(out), Some(ip)) = (prose_out.as_deref_mut(), item_prose) {
+                        for (s, e) in ip {
+                            out.push((norm_item_start + s, norm_item_start + e));
+                        }
+                    }
                     if !spans.is_empty() {
                         items.push(spans);
                     }
@@ -641,9 +766,10 @@ fn parse_markdown_document_with_mentions(
     flush_prose_lines(
         &mut blocks,
         &mut prose_lines,
-        &norm_mentions,
+        norm_mentions,
         &mut norm_mention_cursor,
         &mut has_explicit_markup,
+        prose_out,
     );
     ParsedMarkdown {
         blocks,
@@ -761,6 +887,7 @@ fn flush_prose_lines(
     norm_mentions: &[(usize, usize, &str)],
     norm_mention_cursor: &mut usize,
     has_explicit_markup: &mut bool,
+    prose_out: Option<&mut Vec<(usize, usize)>>,
 ) {
     if prose_lines.is_empty() {
         return;
@@ -774,13 +901,16 @@ fn flush_prose_lines(
         .iter()
         .rposition(|&(_, l)| !l.is_empty())
         .unwrap_or(first);
-    let (joined, prose_mentions) = project_lines_mentions(
-        &prose_lines[first..=last],
-        norm_mentions,
-        norm_mention_cursor,
-    );
+    let active_lines = &prose_lines[first..=last];
+    let (joined, prose_mentions) =
+        project_lines_mentions(active_lines, norm_mentions, norm_mention_cursor);
+    let mut joined_prose = prose_out.as_ref().map(|_| Vec::new());
+    let (spans, explicit) =
+        parse_inline_markdown_with_mentions(&joined, &prose_mentions, joined_prose.as_mut());
+    if let (Some(out), Some(jp)) = (prose_out, joined_prose.as_deref()) {
+        append_joined_prose_intervals(active_lines, jp, out);
+    }
     prose_lines.clear();
-    let (spans, explicit) = parse_inline_markdown_with_mentions(&joined, &prose_mentions);
     if explicit {
         *has_explicit_markup = true;
     }
@@ -801,6 +931,7 @@ fn flush_prose_lines(
 fn parse_inline_markdown_with_mentions(
     text: &str,
     mentions: &[(usize, usize, &str)],
+    mut prose_out: Option<&mut Vec<(usize, usize)>>,
 ) -> (Vec<InlineSpan>, bool) {
     let tokens = split_inline_code(text);
     let primary_split = pair_spoilers_across_tokens(&tokens);
@@ -819,8 +950,13 @@ fn parse_inline_markdown_with_mentions(
                 out.push(InlineSpan::Spoiler(s));
             }
             PrimarySegment::Text { start, text: raw } => {
-                let (parsed, explicit) =
-                    parse_non_code_inline(raw, start, mentions, &mut mention_cursor);
+                let (parsed, explicit) = parse_non_code_inline(
+                    raw,
+                    start,
+                    mentions,
+                    &mut mention_cursor,
+                    prose_out.as_deref_mut(),
+                );
                 if explicit {
                     has_explicit = true;
                 }
@@ -1218,6 +1354,7 @@ fn parse_non_code_inline(
     base_offset: usize,
     mentions: &[(usize, usize, &str)],
     mention_cursor: &mut usize,
+    mut prose_out: Option<&mut Vec<(usize, usize)>>,
 ) -> (Vec<InlineSpan>, bool) {
     let bytes = text.as_bytes();
     let mut index = DelimiterIndex::build(text);
@@ -1245,7 +1382,11 @@ fn parse_non_code_inline(
                             mentions,
                             mention_cursor,
                             &mut has_explicit,
+                            prose_out.as_deref_mut(),
                         );
+                    }
+                    if let Some(out) = prose_out.as_deref_mut() {
+                        out.push((base_offset + content_start, base_offset + close));
                     }
                     spans.push(InlineSpan::Bold(inner.to_string()));
                     has_explicit = true;
@@ -1276,7 +1417,11 @@ fn parse_non_code_inline(
                             mentions,
                             mention_cursor,
                             &mut has_explicit,
+                            prose_out.as_deref_mut(),
                         );
+                    }
+                    if let Some(out) = prose_out.as_deref_mut() {
+                        out.push((base_offset + content_start, base_offset + close));
                     }
                     spans.push(InlineSpan::Strikethrough(inner.to_string()));
                     has_explicit = true;
@@ -1305,7 +1450,11 @@ fn parse_non_code_inline(
                             mentions,
                             mention_cursor,
                             &mut has_explicit,
+                            prose_out.as_deref_mut(),
                         );
+                    }
+                    if let Some(out) = prose_out.as_deref_mut() {
+                        out.push((base_offset + content_start, base_offset + close));
                     }
                     spans.push(InlineSpan::Underline(inner.to_string()));
                     has_explicit = true;
@@ -1343,7 +1492,11 @@ fn parse_non_code_inline(
                             mentions,
                             mention_cursor,
                             &mut has_explicit,
+                            prose_out.as_deref_mut(),
                         );
+                    }
+                    if let Some(out) = prose_out.as_deref_mut() {
+                        out.push((base_offset + content_start, base_offset + close));
                     }
                     spans.push(InlineSpan::Italic(inner.to_string()));
                     has_explicit = true;
@@ -1408,6 +1561,7 @@ fn parse_non_code_inline(
                                         mentions,
                                         mention_cursor,
                                         &mut has_explicit,
+                                        prose_out.as_deref_mut(),
                                     );
                                 }
                                 spans.push(InlineSpan::Link {
@@ -1439,6 +1593,7 @@ fn parse_non_code_inline(
             mentions,
             mention_cursor,
             &mut has_explicit,
+            prose_out,
         );
     }
     (spans, has_explicit)
@@ -1447,7 +1602,7 @@ fn parse_non_code_inline(
 fn push_autolinked_text(spans: &mut Vec<InlineSpan>, text: &str) {
     let mut cursor = 0usize;
     let mut unused = false;
-    push_autolinked_text_with_mentions(spans, text, 0, &[], &mut cursor, &mut unused);
+    push_autolinked_text_with_mentions(spans, text, 0, &[], &mut cursor, &mut unused, None);
 }
 
 /// Auto-links bare `https://...` and `http://...` URLs and emits exact composer-bound mention
@@ -1459,6 +1614,7 @@ fn push_autolinked_text_with_mentions(
     mentions: &[(usize, usize, &str)],
     mention_cursor: &mut usize,
     has_explicit: &mut bool,
+    mut prose_out: Option<&mut Vec<(usize, usize)>>,
 ) {
     let mut scan = 0usize;
     let mut plain_start = 0usize;
@@ -1509,6 +1665,7 @@ fn push_autolinked_text_with_mentions(
                     mentions,
                     mention_cursor,
                     has_explicit,
+                    prose_out.as_deref_mut(),
                 );
             }
             spans.push(InlineSpan::Link {
@@ -1530,6 +1687,7 @@ fn push_autolinked_text_with_mentions(
             mentions,
             mention_cursor,
             has_explicit,
+            prose_out,
         );
     }
 }
@@ -1541,7 +1699,13 @@ fn push_plain_text_with_mentions(
     mentions: &[(usize, usize, &str)],
     mention_cursor: &mut usize,
     has_explicit: &mut bool,
+    prose_out: Option<&mut Vec<(usize, usize)>>,
 ) {
+    if !piece.is_empty()
+        && let Some(out) = prose_out
+    {
+        out.push((piece_start, piece_start + piece.len()));
+    }
     if mentions.is_empty() {
         push_text_span(spans, piece.to_string());
         return;
@@ -3270,5 +3434,67 @@ mod tests {
             t_list.elapsed()
         );
         assert_eq!(big_html.matches(anna_url).count(), 5_000);
+    }
+
+    #[test]
+    fn check_markdown_prose_ranges_excludes_code_spoilers_and_links() {
+        let doc = concat!(
+            "Plain @room and **@room** and *@room* and <u>@room</u> and ~~@room~~\r\n",
+            "`@room` and `` @room `` and ||@room|| and [@room](https://example.com) and https://example.com/@room\r\n",
+            "```\r\n",
+            "@room inside fence\r\n",
+            "```\r\n",
+            "> Quoted @room\r\n",
+            "- Bullet @room\r\n",
+            "1. Ordered @room",
+        );
+
+        let mut ranges = Vec::new();
+        let mut cursor = 0usize;
+        while let Some(rel) = doc[cursor..].find("@room") {
+            let start = cursor + rel;
+            ranges.push((start, start + "@room".len()));
+            cursor = start + "@room".len();
+        }
+        assert_eq!(ranges.len(), 14);
+        assert_eq!(
+            check_markdown_prose_ranges(doc, &ranges),
+            vec![
+                true,  // Plain @room
+                true,  // **@room**
+                true,  // *@room*
+                true,  // <u>@room</u>
+                true,  // ~~@room~~
+                false, // `@room`
+                false, // `` @room ``
+                false, // ||@room||
+                false, // [@room](https://example.com)
+                false, // https://example.com/@room
+                false, // fenced code block @room
+                true,  // > Quoted @room
+                true,  // - Bullet @room
+                true,  // 1. Ordered @room
+            ]
+        );
+
+        // Unsorted, duplicate, overlapping, out-of-bounds, non-boundary, and multiline checks.
+        let utf8_doc = "Hi 👋 @room\nnext";
+        let room_start = utf8_doc.find("@room").unwrap();
+        let emoji_start = utf8_doc.find('👋').unwrap();
+        assert_eq!(
+            check_markdown_prose_ranges(
+                utf8_doc,
+                &[
+                    (room_start, room_start + 5),       // valid
+                    (0, utf8_doc.len()),                // multiline -> false
+                    (room_start, room_start + 5),       // duplicate valid
+                    (emoji_start + 1, emoji_start + 4), // non-char-boundary -> false
+                    (room_start, room_start),           // empty -> false
+                    (0, utf8_doc.len() + 10),           // out-of-bounds -> false
+                    (0, 2),                             // unsorted earlier range -> true
+                ]
+            ),
+            vec![true, false, true, false, false, false, true]
+        );
     }
 }

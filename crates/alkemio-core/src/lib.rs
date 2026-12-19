@@ -16,11 +16,11 @@ use alkemio_domain::{
     DomainResult, Draft, HierarchyNode, HierarchyScope, IncomingCall, LiveKitJoinCredentials,
     MatrixIdCodec, MediaAttachment, MediaVariant, MentionRangeTarget, MentionSpan, Mentions,
     MessageBody, MessageContent, MessageId, ObservedActorProfile, OutboxItem, OutboxPayload,
-    OutboxState, PresenceState, PushSubscriptionInfo, PushTransport, ReactionSender, RoomId,
-    RoomKind, RoomMember, RoomMemberRole, RoomSummary, SearchResults, SendState, SyncStatus,
-    TimelineItem, TimelinePage, UpdateActorProfileInput, UrlPreview, UserDirectoryEntry,
-    ViewerProfile, compute_avatar_color_index, compute_avatar_monogram, format_message_markdown,
-    format_message_markdown_with_mention_ranges,
+    OutboxState, PresenceState, PreservedLinkSpan, PushSubscriptionInfo, PushTransport,
+    ReactionSender, RoomId, RoomKind, RoomMember, RoomMemberRole, RoomSummary, SearchResults,
+    SendState, SyncStatus, TimelineItem, TimelinePage, UpdateActorProfileInput, UrlPreview,
+    UserDirectoryEntry, ViewerProfile, compute_avatar_color_index, compute_avatar_monogram,
+    format_message_markdown, format_message_markdown_with_mention_ranges,
 };
 
 mod url_preview;
@@ -3901,7 +3901,7 @@ impl MessengerEngine {
         require_target_membership_gen: Option<i64>,
     ) -> DomainResult<OutboxItem> {
         if body.html.is_none() {
-            body.html = format_outgoing_body_html(rt, &body, mention_spans);
+            body.html = format_outgoing_body_html(rt, &body, mention_spans, &[]);
         }
         let now = now_ms();
         let txn_id = Uuid::new_v4();
@@ -4413,15 +4413,28 @@ impl MessengerEngine {
         &self,
         room_id: RoomId,
         target: MessageId,
+        new_body: MessageBody,
+        mention_spans: &[MentionSpan],
+    ) -> DomainResult<MessageId> {
+        self.edit_message_with_rich_spans(room_id, target, new_body, mention_spans, &[])
+            .await
+    }
+
+    pub async fn edit_message_with_rich_spans(
+        &self,
+        room_id: RoomId,
+        target: MessageId,
         mut new_body: MessageBody,
         mention_spans: &[MentionSpan],
+        preserved_links: &[PreservedLinkSpan],
     ) -> DomainResult<MessageId> {
         let rt = self.require_runtime().await?;
         let mutation_lock = self.reaction_toggle_lock(room_id, target);
         let _mutation_guard = mutation_lock.lock().await;
         self.ensure_same_runtime(&rt).await?;
         if new_body.html.is_none() {
-            new_body.html = format_outgoing_body_html(&rt, &new_body, mention_spans);
+            new_body.html =
+                format_outgoing_body_html(&rt, &new_body, mention_spans, preserved_links);
         }
         let baseline_fence = rt.store.snapshot_local_edit_fence(room_id)?;
         let edit_id = rt
@@ -9673,13 +9686,14 @@ fn format_outgoing_body_html(
     rt: &ActiveRuntime,
     body: &MessageBody,
     mention_spans: &[MentionSpan],
+    preserved_links: &[PreservedLinkSpan],
 ) -> Option<String> {
-    if mention_spans.is_empty() || body.mentions.user_ids.is_empty() {
+    if mention_spans.is_empty() && preserved_links.is_empty() {
         return format_message_markdown(&body.plain);
     }
     let mentioned: HashSet<ActorId> = body.mentions.user_ids.iter().copied().collect();
     let codec = rt.matrix.codec();
-    let targets: Vec<MentionRangeTarget> = mention_spans
+    let mut targets: Vec<MentionRangeTarget> = mention_spans
         .iter()
         .filter(|span| mentioned.contains(&span.actor_id))
         .map(|span| MentionRangeTarget {
@@ -9688,6 +9702,19 @@ fn format_outgoing_body_html(
             matrix_to_url: format!("https://matrix.to/#/{}", codec.format_user(span.actor_id)),
         })
         .collect();
+    for link in preserved_links {
+        let trimmed = link.url.trim();
+        if !trimmed.is_empty() {
+            targets.push(MentionRangeTarget {
+                start_byte: link.start_byte,
+                end_byte: link.end_byte,
+                matrix_to_url: trimmed.to_string(),
+            });
+        }
+    }
+    if targets.is_empty() {
+        return format_message_markdown(&body.plain);
+    }
     format_message_markdown_with_mention_ranges(&body.plain, &targets)
 }
 
@@ -13183,8 +13210,37 @@ mod tests {
             .await
             .unwrap();
 
+        let profile_edit_plain = "See Anna and skip bad";
+        let profile_start = profile_edit_plain.find("Anna").unwrap();
+        let bad_start = profile_edit_plain.find("bad").unwrap();
+        engine
+            .edit_message_with_rich_spans(
+                room_id,
+                target_id,
+                MessageBody {
+                    plain: profile_edit_plain.into(),
+                    html: None,
+                    mentions: Mentions::default(),
+                },
+                &[],
+                &[
+                    PreservedLinkSpan {
+                        start_byte: profile_start,
+                        end_byte: profile_start + "Anna".len(),
+                        url: anna_matrix_to.clone(),
+                    },
+                    PreservedLinkSpan {
+                        start_byte: bad_start,
+                        end_byte: bad_start + "bad".len(),
+                        url: "javascript:alert(1)".into(),
+                    },
+                ],
+            )
+            .await
+            .unwrap();
+
         let payloads = sent_payloads.lock().unwrap().clone();
-        assert_eq!(payloads.len(), 2);
+        assert_eq!(payloads.len(), 3);
         assert_eq!(payloads[0]["format"], "org.matrix.custom.html");
         assert_eq!(payloads[0]["formatted_body"], expected_send_html);
         assert_eq!(
@@ -13199,6 +13255,15 @@ mod tests {
             payloads[1]["m.new_content"]["formatted_body"],
             format!("<p>Updated for <a href=\"{alice_matrix_to}\">@Alice Smith</a></p>")
         );
+        assert_eq!(
+            payloads[2]["m.new_content"]["format"],
+            "org.matrix.custom.html"
+        );
+        assert_eq!(
+            payloads[2]["m.new_content"]["formatted_body"],
+            format!("<p>See <a href=\"{anna_matrix_to}\">Anna</a> and skip bad</p>")
+        );
+        assert!(payloads[2].get("m.mentions").is_none());
 
         engine.force_shutdown().await;
         srv.abort();
