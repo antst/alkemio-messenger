@@ -391,11 +391,20 @@ public enum MentionParser {
         let n = chars.count
         guard n >= 4 else { return ranges }
 
-        // Pass 1 (forward O(N)): match balanced `(` / `)` pairs within each non-breaker run.
+        // Pass 1 (forward O(N)): track backslash-escaped chars and match balanced `(` / `)` pairs
+        // within each non-breaker run.
+        var isEscaped = Array(repeating: false, count: n)
+        var consecutiveBackslashes = 0
         var matchingCloseParen = Array(repeating: -1, count: n)
         var parenStack: [Int] = []
         for idx in 0..<n {
             let c = chars[idx]
+            isEscaped[idx] = (consecutiveBackslashes & 1) == 1
+            if c == "\\" {
+                consecutiveBackslashes += 1
+            } else {
+                consecutiveBackslashes = 0
+            }
             if c.isWhitespace || c.unicodeScalars.contains(where: { $0.value < 0x20 || $0.value == 0x7F }) {
                 parenStack.removeAll(keepingCapacity: true)
             } else if c == "(" {
@@ -416,8 +425,12 @@ public enum MentionParser {
             let c = chars[idx]
             let isBreaker = c.isWhitespace
                 || c.unicodeScalars.contains(where: { $0.value < 0x20 || $0.value == 0x7F })
-            nextOpenBracket[idx] = (c == "[") ? idx : nextOpenBracket[idx + 1]
-            let isCloseBracketOpenParen = (c == "]" && idx + 1 < n && chars[idx + 1] == "(")
+            nextOpenBracket[idx] = (!isEscaped[idx] && c == "[") ? idx : nextOpenBracket[idx + 1]
+            let isCloseBracketOpenParen = (!isEscaped[idx]
+                && c == "]"
+                && idx + 1 < n
+                && chars[idx + 1] == "("
+                && safeLinkSchemeLength(at: idx + 2, in: chars) != nil)
             nextCloseBracketOpenParen[idx] = isCloseBracketOpenParen ? idx : nextCloseBracketOpenParen[idx + 1]
             let isNewline = (c == "\n" || c == "\r" || c == "\r\n")
             nextNewline[idx] = isNewline ? idx : nextNewline[idx + 1]
@@ -430,8 +443,8 @@ public enum MentionParser {
             }
         }
 
-        // Pass 3 (forward O(N), O(1) per `[`): check every `[` without skipping inner links.
-        for i in 0..<n where chars[i] == "[" {
+        // Pass 3 (forward O(N), O(1) per `[`): check every unescaped `[` without skipping inner links.
+        for i in 0..<n where chars[i] == "[" && !isEscaped[i] {
             let labelStart = i + 1
             guard labelStart < n else { break }
             let closeBracket = nextCloseBracketOpenParen[labelStart]
@@ -1254,22 +1267,36 @@ public enum MentionParser {
                             let firstTrimmedChars = Array(firstTrimmed)
                             let isUrlPrefixWithContinuation: Bool
                             if !firstTrimmedChars.isEmpty, standalone.upperBound < chars.count {
+                                func isASCIIAlnum(_ ch: Character) -> Bool {
+                                    guard let ascii = ch.asciiValue else { return false }
+                                    return (ascii >= 48 && ascii <= 57)
+                                        || (ascii >= 65 && ascii <= 90)
+                                        || (ascii >= 97 && ascii <= 122)
+                                }
                                 var lastTokenStart = firstTrimmedChars.count
                                 while lastTokenStart > 0 && !firstTrimmedChars[lastTokenStart - 1].isWhitespace {
                                     lastTokenStart -= 1
                                 }
-                                while lastTokenStart < firstTrimmedChars.count,
-                                      !firstTrimmedChars[lastTokenStart].isLetter && !firstTrimmedChars[lastTokenStart].isNumber
-                                {
-                                    lastTokenStart += 1
+                                var hasUrlSchemeInLastToken = false
+                                var k = lastTokenStart
+                                while k < firstTrimmedChars.count {
+                                    if k == lastTokenStart || !isASCIIAlnum(firstTrimmedChars[k - 1]) {
+                                        if safeLinkSchemeLength(at: k, in: firstTrimmedChars) != nil {
+                                            hasUrlSchemeInLastToken = true
+                                            break
+                                        }
+                                    }
+                                    k += 1
                                 }
-                                if safeLinkSchemeLength(at: lastTokenStart, in: firstTrimmedChars) != nil {
+                                if hasUrlSchemeInLastToken {
                                     let next = chars[standalone.upperBound]
+                                    let afterNext = standalone.upperBound + 1
+                                    let isInternalApostrophe = (next == "'" && afterNext < chars.count && isASCIIAlnum(chars[afterNext]))
                                     let isHardStop = next.isWhitespace
-                                        || next == "<" || next == ">" || next == "\"" || next == "'"
+                                        || next == "<" || next == ">" || next == "\""
+                                        || (next == "'" && !isInternalApostrophe)
                                     let isTrailingSentencePunct: Bool
                                     if [".", ",", "!", "?", ";", ":", ")", "]"].contains(next) {
-                                        let afterNext = standalone.upperBound + 1
                                         isTrailingSentencePunct = afterNext >= chars.count || chars[afterNext].isWhitespace
                                     } else {
                                         isTrailingSentencePunct = false

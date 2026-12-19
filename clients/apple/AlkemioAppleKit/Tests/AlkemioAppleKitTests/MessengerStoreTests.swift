@@ -12726,6 +12726,115 @@ final class MessengerStoreTests: XCTestCase {
             "Extending mailto:o'connor@example.com with ?subject=Review must reject stale preservedLink on submit"
         )
 
+        // Round 22 #3: Punctuation-prefixed styled URL (`URL=https://example.com/` + bold `docs`)
+        // must coalesce into `"URL=https://example.com/docs"` preserving its original `href`.
+        let eqPrefixUrlDest = "https://dest.example/eq"
+        let eqPrefixUrlItem = FfiTimelineItem(
+            id: "evt-edit-eq-prefix-styled-url",
+            matrixEventId: "$evt-edit-eq-prefix-styled-url",
+            roomId: roomId,
+            senderId: "user-self",
+            senderName: "Self",
+            timestampMs: 1_714,
+            bodyPlain: "Set URL=https://example.com/docs now",
+            bodyHtml: "Set <a href=\"\(eqPrefixUrlDest)\">URL=https://example.com/<strong>docs</strong></a> now",
+            richBlocks: [
+                .paragraph(spans: [
+                    .text(text: "Set "),
+                    .link(label: "URL=https://example.com/", url: eqPrefixUrlDest),
+                    .styledLink(label: "docs", url: eqPrefixUrlDest, bold: true, italic: false, underline: false, strikethrough: false),
+                    .text(text: " now")
+                ])
+            ],
+            mentionedUserIds: [],
+            mediaMxcUri: nil,
+            mediaMimeType: nil,
+            mediaFilename: nil,
+            isVoiceNote: false,
+            isRedacted: false,
+            isEdited: false,
+            replyToId: nil,
+            threadRootId: nil,
+            threadReplyCount: 0,
+            reactions: [],
+            sendState: .sent
+        )
+        let eqPrefixUrlSels = MentionParser.reconstructSelections(from: eqPrefixUrlItem)
+        XCTAssertEqual(
+            eqPrefixUrlSels,
+            [SelectedMention(target: .preservedLink(url: eqPrefixUrlDest), token: "URL=https://example.com/docs", location: 4)],
+            "Punctuation-prefixed `URL=https://example.com/` + bold `docs` must coalesce into full link"
+        )
+        let eqPrefixUrlExtract = MentionParser.extractMentions(
+            in: "Set URL=https://example.com/docs now",
+            members: [],
+            selections: eqPrefixUrlSels,
+            allowRoomMention: false
+        )
+        XCTAssertEqual(
+            eqPrefixUrlExtract.preservedLinks,
+            [FfiLinkSpan(startUtf8: 4, endUtf8: 32, url: eqPrefixUrlDest)],
+            "Coalesced `URL=https://example.com/docs` must preserve its original href on submit"
+        )
+
+        // Round 22 #4: Escaped `\](note)` and `\[1\]` inside a Markdown link label must not break
+        // `markdownLinkRanges(in:)` protection of `@Alex`.
+        let escapedParenLinkMention = MentionParser.extractMentions(
+            in: "**[Team \\](note) @Alex](https://b.example)**",
+            members: [alex2],
+            selections: [],
+            allowRoomMention: false
+        )
+        XCTAssertEqual(
+            escapedParenLinkMention.userIds,
+            [],
+            "@Alex inside **[Team \\](note) @Alex](https://b.example)** must NOT trigger hand-typed mention"
+        )
+        let escapedInnerBracketsMention = MentionParser.extractMentions(
+            in: "**[Team \\[1\\] @Alex](https://b.example)**",
+            members: [alex2],
+            selections: [],
+            allowRoomMention: false
+        )
+        XCTAssertEqual(
+            escapedInnerBracketsMention.userIds,
+            [],
+            "@Alex inside **[Team \\[1\\] @Alex](https://b.example)** must NOT trigger hand-typed mention"
+        )
+
+        // Round 22 #1 & #2: Internal apostrophe in HTTP URL (`https://example.com/o'connor` ->
+        // `https://example.com/o'connor/next`) rejects stale preserved link, while closing quote
+        // `'mailto:o'connor@example.com',https://example.com/docs` validates the quoted email cleanly.
+        let apostropheHttpUrl = "https://example.com/o'connor"
+        let apostropheHttpExtendedSels = MentionParser.reconcileSelections(
+            [SelectedMention(target: .preservedLink(url: apostropheHttpUrl), token: apostropheHttpUrl, location: 0)],
+            from: apostropheHttpUrl,
+            to: "https://example.com/o'connor/next",
+            edit: TextEditRange(replacedRange: 28..<28, replacementLength: 5)
+        )
+        let apostropheHttpExtendedExtract = MentionParser.extractMentions(
+            in: "https://example.com/o'connor/next",
+            members: [],
+            selections: apostropheHttpExtendedSels,
+            allowRoomMention: false
+        )
+        XCTAssertTrue(
+            apostropheHttpExtendedExtract.preservedLinks.isEmpty,
+            "Extending https://example.com/o'connor with /next must reject stale preservedLink on submit"
+        )
+        let quotedMailtoThenHttp = "'mailto:o'connor@example.com',https://example.com/docs"
+        let quotedMailtoExtract = MentionParser.extractMentions(
+            in: quotedMailtoThenHttp,
+            members: [],
+            selections: [SelectedMention(target: .preservedLink(url: apostropheMailtoUrl), token: apostropheMailtoUrl, location: 1)],
+            allowRoomMention: false
+        )
+        XCTAssertEqual(
+            quotedMailtoExtract.preservedLinks,
+            [FfiLinkSpan(startUtf8: 1, endUtf8: 28, url: apostropheMailtoUrl)],
+            "Quoted 'mailto:o'connor@example.com',https://example.com/docs must keep quoted mailto preservedLink intact"
+        )
+
         // Round 8 #1b: Same actor `alex2` with TWO `"@Alex"` links (`mentionedUserIds = [alex2Id]`):
         // - Unrelated edit keeps `userIds = [alex2Id]` and both `mentionSpans`.
         // - Deleting one `"@Alex"` drops `userIds = []` / `mentionSpans = []` and keeps the
