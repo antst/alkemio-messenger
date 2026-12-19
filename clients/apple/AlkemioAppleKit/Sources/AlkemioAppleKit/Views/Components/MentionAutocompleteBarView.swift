@@ -27,6 +27,12 @@ public struct SelectedMention: Equatable, Sendable {
     public enum Target: Equatable, Sendable {
         case actor(String)
         case room
+        /// Unanchored multi-`@room` group reconstructed on edit: preserves `mentionRoom = true`
+        /// only while all `requiredCount` reconstructed occurrences remain intact.
+        case preservedRoom(groupId: UUID, requiredCount: Int)
+        /// Non-mention span (e.g. a plain `matrix.to` profile link not in `mentionedUserIds`)
+        /// reconstructed on edit so hand-typed fallback cannot promote it into a mention.
+        case literal
     }
 
     public let target: Target
@@ -306,6 +312,7 @@ public enum MentionParser {
             if $0.length != $1.length { return $0.length > $1.length }
             return $0.location < $1.location
         }
+        var preservedRoomGroups: [UUID: (count: Int, required: Int)] = [:]
         for sel in sortedSelections {
             guard isValidOccurrence(token: sel.token, at: sel.location, in: chars) else {
                 continue
@@ -330,7 +337,20 @@ public enum MentionParser {
                     claimedRanges.append(span)
                     mentionRoom = true
                 }
+            case .preservedRoom(let groupId, let requiredCount):
+                if allowRoomMention {
+                    claimedRanges.append(span)
+                    let prev = preservedRoomGroups[groupId] ?? (count: 0, required: requiredCount)
+                    preservedRoomGroups[groupId] = (count: prev.count + 1, required: requiredCount)
+                }
+            case .literal:
+                claimedRanges.append(span)
             }
+        }
+        if allowRoomMention,
+           preservedRoomGroups.values.contains(where: { $0.count >= $0.required })
+        {
+            mentionRoom = true
         }
 
         // 2. Fallback for hand-typed `@DisplayName` tokens on unclaimed spans, longest-first.
@@ -425,9 +445,9 @@ public enum MentionParser {
         }
 
         @discardableResult
-        func advanceCursor(past literal: String, excludeFromRoomMention: Bool = false) -> Bool {
+        func advanceCursor(past literal: String, excludeFromRoomMention: Bool = false) -> Range<Int>? {
             let needle = Array(literal)
-            guard !needle.isEmpty, searchCursor + needle.count <= chars.count else { return false }
+            guard !needle.isEmpty, searchCursor + needle.count <= chars.count else { return nil }
             var idx = searchCursor
             while idx + needle.count <= chars.count {
                 var matched = true
@@ -436,22 +456,24 @@ public enum MentionParser {
                     break
                 }
                 if matched {
-                    let end = idx + needle.count
+                    let range = idx..<(idx + needle.count)
                     if excludeFromRoomMention {
-                        excludedRanges.append(idx..<end)
+                        excludedRanges.append(range)
                     }
-                    searchCursor = end
-                    return true
+                    searchCursor = range.upperBound
+                    return range
                 }
                 idx += 1
             }
-            return false
+            return nil
         }
 
         func advanceCursorPastInlineCode(_ codeText: String) {
-            // 1. Prefer matching a Markdown backtick-delimited inline code span in `bodyPlain`
-            //    (Markdown normalizes `\n` inside inline code to `' '`, so a verbatim match fails
-            //    on multiline inline code like `` `foo\n@Alex` ``).
+            // Find BOTH the earliest balanced backtick-delimited span AND the earliest
+            // whitespace-flexible literal match from `searchCursor`, then pick whichever starts
+            // EARLIER in `bodyPlain` so an earlier HTML `<code>foo</code>` cannot jump over a
+            // middle mention to a later backtick `` `foo` ``.
+            var backtickMatch: Range<Int>?
             var idx = searchCursor
             while idx < chars.count {
                 if chars[idx] == "`" {
@@ -471,9 +493,7 @@ public enum MentionParser {
                                 let contentEnd = scan
                                 let spanEnd = scan + closeCount
                                 if normalizeInlineCodeSpan(chars[contentStart..<contentEnd]) == codeText {
-                                    excludedRanges.append(idx..<spanEnd)
-                                    searchCursor = spanEnd
-                                    return
+                                    backtickMatch = idx..<spanEnd
                                 }
                                 break
                             }
@@ -482,39 +502,54 @@ public enum MentionParser {
                             scan += 1
                         }
                     }
+                    if backtickMatch != nil { break }
                     idx = contentStart
                 } else {
                     idx += 1
                 }
             }
 
-            // 2. Fallback for HTML-originated `<code>` spans without backticks in `bodyPlain`:
-            //    allow spaces in `codeText` to match any inline whitespace (` `, `\n`, `\r`, `\r\n`).
+            var wsMatch: Range<Int>?
             let needle = Array(codeText)
-            guard !needle.isEmpty, searchCursor + needle.count <= chars.count else { return }
-            var start = searchCursor
-            while start + needle.count <= chars.count {
-                var matched = true
-                for i in 0..<needle.count {
-                    let expected = needle[i]
-                    let actual = chars[start + i]
-                    if expected == " " {
-                        if !isInlineCodeWhitespace(actual) {
+            if !needle.isEmpty, searchCursor + needle.count <= chars.count {
+                var start = searchCursor
+                while start + needle.count <= chars.count {
+                    var matched = true
+                    for i in 0..<needle.count {
+                        let expected = needle[i]
+                        let actual = chars[start + i]
+                        if expected == " " {
+                            if !isInlineCodeWhitespace(actual) {
+                                matched = false
+                                break
+                            }
+                        } else if actual != expected {
                             matched = false
                             break
                         }
-                    } else if actual != expected {
-                        matched = false
+                    }
+                    if matched {
+                        wsMatch = start..<(start + needle.count)
                         break
                     }
+                    start += 1
                 }
-                if matched {
-                    let end = start + needle.count
-                    excludedRanges.append(start..<end)
-                    searchCursor = end
-                    return
-                }
-                start += 1
+            }
+
+            let chosen: Range<Int>?
+            switch (backtickMatch, wsMatch) {
+            case let (bt?, ws?):
+                chosen = bt.lowerBound <= ws.lowerBound ? bt : ws
+            case let (bt?, nil):
+                chosen = bt
+            case let (nil, ws?):
+                chosen = ws
+            case (nil, nil):
+                chosen = nil
+            }
+            if let chosen {
+                excludedRanges.append(chosen)
+                searchCursor = chosen.upperBound
             }
         }
 
@@ -558,7 +593,35 @@ public enum MentionParser {
                             idx += 1
                         }
                     } else {
-                        advanceCursor(past: label, excludeFromRoomMention: true)
+                        // Advance past non-mention links (including plain `matrix.to` profile
+                        // links not in `item.mentionedUserIds`) and emit a `.literal` selection so
+                        // `extractMentions`'s hand-typed fallback cannot promote them into mentions
+                        // during an unrelated edit.
+                        let trimmed = label.trimmingCharacters(in: .whitespacesAndNewlines)
+                        let matchedRange: Range<Int>?
+                        if !trimmed.isEmpty,
+                           let url = URL(string: urlString),
+                           case .user = MessengerStore.parseMatrixLink(url)
+                        {
+                            let atToken = trimmed.hasPrefix("@") ? trimmed : "@\(trimmed)"
+                            matchedRange = advanceCursor(past: atToken, excludeFromRoomMention: true)
+                                ?? advanceCursor(past: label, excludeFromRoomMention: true)
+                        } else {
+                            matchedRange = advanceCursor(past: label, excludeFromRoomMention: true)
+                        }
+                        if let range = matchedRange, !claimedRanges.contains(where: { $0.overlaps(range) }) {
+                            let literalToken = String(chars[range])
+                            if isValidOccurrence(token: literalToken, at: range.lowerBound, in: chars) {
+                                claimedRanges.append(range)
+                                selections.append(
+                                    SelectedMention(
+                                        target: .literal,
+                                        token: literalToken,
+                                        location: range.lowerBound
+                                    )
+                                )
+                            }
+                        }
                     }
                 }
             }
@@ -595,15 +658,29 @@ public enum MentionParser {
                 idx += 1
             }
             // Matrix's `m.mentions.room` is a single boolean with no per-occurrence wire anchor.
-            // Only bind `@room` when there is a single unambiguous prose occurrence; if multiple
-            // `@room` occurrences exist, skip reconstructing so deleting the selected one cannot
-            // silently keep `m.mentions.room = true` via a remaining literal `@room`.
+            // - Single prose `@room`: bind directly as `.room`.
+            // - Multiple prose `@room`s: bind as a `.preservedRoom` group requiring ALL
+            //   occurrences to remain intact — so unrelated edits preserve `mentionRoom = true`,
+            //   while deleting ANY occurrence drops `mentionRoom` to `false`.
             if eligibleRoomLocations.count == 1 {
                 let loc = eligibleRoomLocations[0]
                 claimedRanges.append(loc..<(loc + tokenLen))
                 selections.append(
                     SelectedMention(target: .room, token: roomToken, location: loc)
                 )
+            } else if eligibleRoomLocations.count > 1 {
+                let groupId = UUID()
+                let requiredCount = eligibleRoomLocations.count
+                for loc in eligibleRoomLocations {
+                    claimedRanges.append(loc..<(loc + tokenLen))
+                    selections.append(
+                        SelectedMention(
+                            target: .preservedRoom(groupId: groupId, requiredCount: requiredCount),
+                            token: roomToken,
+                            location: loc
+                        )
+                    )
+                }
             }
         }
 

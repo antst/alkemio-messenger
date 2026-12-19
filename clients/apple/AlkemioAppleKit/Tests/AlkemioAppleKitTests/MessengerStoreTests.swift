@@ -10708,8 +10708,9 @@ final class MessengerStoreTests: XCTestCase {
             "reconstructSelections must advance past multiline inline code (`foo\\n@Alex`) to bind the real @Alex at offset 21"
         )
 
-        // Round 4 Finding #2: A plain `matrix.to` profile link whose actor is NOT in
-        // `item.mentionedUserIds` must NOT be promoted into a `SelectedMention` on edit.
+        // Round 4 #2 + Round 5 #1: A plain `matrix.to` profile link whose actor is NOT in
+        // `item.mentionedUserIds` must reconstruct as `.literal` so `extractMentions` hand-typed
+        // fallback cannot promote it into a mention during an unrelated edit.
         let profileLinkNotMentioned = FfiTimelineItem(
             id: "evt-edit-profile-link",
             matrixEventId: "$evt-edit-profile-link",
@@ -10739,13 +10740,67 @@ final class MessengerStoreTests: XCTestCase {
             reactions: [],
             sendState: .sent
         )
+        let profileSelections = MentionParser.reconstructSelections(from: profileLinkNotMentioned)
+        XCTAssertEqual(
+            profileSelections,
+            [SelectedMention(target: .literal, token: "@Alex", location: 4)],
+            "Plain matrix.to profile link must reconstruct as .literal to claim its span without mentioning"
+        )
+        let profileExtract = MentionParser.extractMentions(
+            in: "See @Alex profile!",
+            members: [alex2],
+            selections: profileSelections,
+            allowRoomMention: false
+        )
         XCTAssertTrue(
-            MentionParser.reconstructSelections(from: profileLinkNotMentioned).isEmpty,
-            "Plain matrix.to profile link not in mentionedUserIds must not become a SelectedMention"
+            profileExtract.userIds.isEmpty && profileExtract.mentionSpans.isEmpty,
+            "Hand-typed fallback must NOT promote a plain matrix.to profile link into a mention on edit"
         )
 
-        // Round 4 Finding #3: `mentionsRoom == true` reconstructs `.room` ONLY when there is
-        // exactly 1 eligible prose `@room` occurrence (excluding inline code / links / spoilers).
+        // Round 5 #2: Earlier HTML `<code>foo</code>` (no backticks in `bodyPlain`) + middle
+        // `@Alex` mention pill + later backtick `` `foo` `` — `advanceCursorPastInlineCode` must
+        // pick the earlier HTML match rather than jumping over `@Alex` to the later backtick span.
+        let htmlCodeBeforeBacktickCode = FfiTimelineItem(
+            id: "evt-edit-html-then-backtick",
+            matrixEventId: "$evt-edit-html-then-backtick",
+            roomId: roomId,
+            senderId: "user-self",
+            senderName: "Self",
+            timestampMs: 1_665,
+            bodyPlain: "Use foo with @Alex and `foo`",
+            bodyHtml: "Use <code>foo</code> with <a href=\"https://matrix.to/#/@\(alex2Id):alkem.io\">@Alex</a> and <code>foo</code>",
+            richBlocks: [
+                .paragraph(spans: [
+                    .text(text: "Use "),
+                    .code(code: "foo"),
+                    .text(text: " with "),
+                    .link(label: "@Alex", url: "https://matrix.to/#/@\(alex2Id):alkem.io"),
+                    .text(text: " and "),
+                    .code(code: "foo"),
+                ])
+            ],
+            mentionedUserIds: [alex2Id],
+            mediaMxcUri: nil,
+            mediaMimeType: nil,
+            mediaFilename: nil,
+            isVoiceNote: false,
+            isRedacted: false,
+            isEdited: false,
+            replyToId: nil,
+            threadRootId: nil,
+            threadReplyCount: 0,
+            reactions: [],
+            sendState: .sent
+        )
+        XCTAssertEqual(
+            MentionParser.reconstructSelections(from: htmlCodeBeforeBacktickCode),
+            [SelectedMention(target: .actor(alex2Id), token: "@Alex", location: 13)],
+            "Earlier HTML <code>foo</code> must not jump past middle @Alex pill to later backtick `foo`"
+        )
+
+        // Round 4 #3 + Round 5 #3: `mentionsRoom == true` with 1 prose `@room` binds `.room`;
+        // with multiple prose `@room`s, binds a `.preservedRoom` group that preserves
+        // `mentionRoom == true` on unrelated edits and drops it if ANY occurrence is deleted.
         let singleProseRoomMention = FfiTimelineItem(
             id: "evt-edit-room-single",
             matrixEventId: "$evt-edit-room-single",
@@ -10808,9 +10863,39 @@ final class MessengerStoreTests: XCTestCase {
             reactions: [],
             sendState: .sent
         )
+        let multiRoomSelections = MentionParser.reconstructSelections(from: ambiguousMultiRoomMention)
+        XCTAssertEqual(multiRoomSelections.count, 2)
+        // Unrelated edit keeping both `@room`s -> `mentionRoom == true`.
+        let multiRoomAfterUnrelatedEdit = MentionParser.reconcileSelections(
+            multiRoomSelections,
+            from: "@room please read @room rules",
+            to: "@room please read @room rules!",
+            edit: TextEditRange(replacedRange: 29..<29, replacementLength: 1)
+        )
         XCTAssertTrue(
-            MentionParser.reconstructSelections(from: ambiguousMultiRoomMention).isEmpty,
-            "Multiple prose @room occurrences are unanchored and must not all be reconstructed as selected"
+            MentionParser.extractMentions(
+                in: "@room please read @room rules!",
+                members: [],
+                selections: multiRoomAfterUnrelatedEdit,
+                allowRoomMention: true
+            ).mentionRoom,
+            "Unrelated edit leaving all reconstructed @room occurrences intact must preserve mentionRoom"
+        )
+        // Deleting the first `@room ` -> `mentionRoom == false`.
+        let multiRoomAfterDeletingFirst = MentionParser.reconcileSelections(
+            multiRoomSelections,
+            from: "@room please read @room rules",
+            to: "please read @room rules",
+            edit: TextEditRange(replacedRange: 0..<6, replacementLength: 0)
+        )
+        XCTAssertFalse(
+            MentionParser.extractMentions(
+                in: "please read @room rules",
+                members: [],
+                selections: multiRoomAfterDeletingFirst,
+                allowRoomMention: true
+            ).mentionRoom,
+            "Deleting either @room occurrence from an unanchored multi-@room message must drop mentionRoom"
         )
 
         #if os(macOS)
