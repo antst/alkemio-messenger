@@ -93,20 +93,16 @@ public struct SignInView: View {
                         Button("Cancel") {
                             signInTask?.cancel()
                             signInTask = nil
-                            if store.sessionState == .signingIn {
-                                store.sessionState = .signedOut
-                            }
+                            store.cancelSignIn()
                         }
                         .buttonStyle(.bordered)
                         .controlSize(.regular)
                     }
                 } else {
                     Button {
-                        let config = AppConnectionConfig(
-                            homeserverURL: activeServerURL,
-                            serverName: nil,
-                            oauthClientID: store.connectionConfig.oauthClientID,
-                            oauthRedirectURI: store.connectionConfig.oauthRedirectURI
+                        let config = Self.resolveConnectionConfig(
+                            selectedServerURL: activeServerURL,
+                            existingConfig: store.connectionConfig
                         )
                         signInTask = Task {
                             await store.signIn(with: config)
@@ -231,6 +227,32 @@ public struct SignInView: View {
     private var nonDefaultServerHost: String? {
         let host = Self.normalizedHost(for: activeServerURL)
         return host.isEmpty || host == "alkem.io" ? nil : host
+    }
+
+    /// Returns `existingConfig` unchanged (preserving custom `serverName` and `graphqlURL`)
+    /// when `selectedServerURL` normalizes to the same server; derives a fresh config only
+    /// when the user explicitly switched to a different server.
+    public static func resolveConnectionConfig(
+        selectedServerURL: String,
+        existingConfig: AppConnectionConfig
+    ) -> AppConnectionConfig {
+        let normalizedSelected = normalizeServerURL(selectedServerURL)
+        let normalizedExisting = normalizeServerURL(existingConfig.homeserverURL)
+        if normalizedSelected == normalizedExisting {
+            return existingConfig
+        }
+        return AppConnectionConfig(
+            homeserverURL: normalizedSelected,
+            graphqlURL: nil,
+            serverName: nil,
+            oauthClientID: existingConfig.oauthClientID,
+            oauthRedirectURI: existingConfig.oauthRedirectURI
+        )
+    }
+
+    private static func normalizeServerURL(_ rawURL: String) -> String {
+        let trimmed = rawURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.hasSuffix("/") ? String(trimmed.dropLast()) : trimmed
     }
 
     private static func normalizedHost(for rawURL: String) -> String {

@@ -248,9 +248,13 @@ private final class MockAlkemioClient: AlkemioClientProtocol, @unchecked Sendabl
     var createdGroups: [(name: String?, topic: String?, inviteeUuids: [String])] = []
     var openedOrCreatedDirects: [String] = []
     var openOrCreateDirectError: Error?
+    var openOrCreateDirectHook: ((String) async throws -> String)?
     func createDirect(peerActorUuid: String) async throws -> String { "dm-\(peerActorUuid)" }
     func openOrCreateDirect(peerActorUuid: String) async throws -> String {
         openedOrCreatedDirects.append(peerActorUuid)
+        if let openOrCreateDirectHook {
+            return try await openOrCreateDirectHook(peerActorUuid)
+        }
         if let openOrCreateDirectError {
             throw openOrCreateDirectError
         }
@@ -14837,6 +14841,208 @@ final class MessengerStoreTests: XCTestCase {
         store.errorBanner = "Stale error from previous session"
         await store.signOut()
         XCTAssertNil(store.errorBanner, "performLocalSessionTeardown must clear errorBanner")
+    }
+
+    func testClaritySlice1Round2CancelSignInDirectFenceRichCaptionAndPreservedConfig() async {
+        // #1: Real sign-in cancel tears down active OAuth session, ignores late callbacks,
+        // and allows an immediate retry to succeed.
+        @MainActor
+        final class ControlledOAuthAuthorizer: OAuthAuthorizer {
+            var authorizeCalls = 0
+            var cancelCalls = 0
+            var pendingContinuation: CheckedContinuation<OAuthCallbackPayload, Error>?
+            var immediatePayload: OAuthCallbackPayload?
+
+            func authorize(
+                authorizeURL: URL,
+                expectedRedirectURI: URL,
+                expectedState: String
+            ) async throws -> OAuthCallbackPayload {
+                authorizeCalls += 1
+                if let immediatePayload {
+                    return OAuthCallbackPayload(code: immediatePayload.code, state: expectedState)
+                }
+                return try await withCheckedThrowingContinuation { cont in
+                    pendingContinuation = cont
+                }
+            }
+
+            func cancelActiveSession() {
+                cancelCalls += 1
+                // Intentionally simulate a late callback arriving even after cancel was called
+                // so we prove MessengerStore's authTransitionEpoch ignores it.
+            }
+        }
+
+        let authMock = MockAlkemioClient()
+        authMock.restoreResult = false
+        let authorizer = ControlledOAuthAuthorizer()
+        let authStore = MessengerStore(
+            dataDir: "/tmp/alkemio-slice1-r2-auth",
+            oauthAuthorizer: authorizer,
+            clientFactory: { _, _ in authMock }
+        )
+        await authStore.bootstrap()
+        XCTAssertEqual(authStore.sessionState, .signedOut)
+
+        let firstSignIn = Task { await authStore.signIn() }
+        // Wait until signIn reaches authorizer.authorize(...)
+        for _ in 0..<50 where authorizer.pendingContinuation == nil {
+            await Task.yield()
+        }
+        XCTAssertEqual(authStore.sessionState, .signingIn)
+        XCTAssertEqual(authorizer.authorizeCalls, 1)
+
+        // Cancel sign-in cleanly.
+        authStore.cancelSignIn()
+        XCTAssertEqual(authorizer.cancelCalls, 1, "cancelSignIn must cancel the active OAuth session")
+        XCTAssertEqual(authStore.sessionState, .signedOut)
+
+        // Even if the cancelled browser session later delivers a callback, completeLogin must NOT run.
+        authorizer.pendingContinuation?.resume(returning: OAuthCallbackPayload(code: "late-code", state: "s1"))
+        authorizer.pendingContinuation = nil
+        await firstSignIn.value
+        XCTAssertEqual(authMock.completeLoginCalls, 0, "Late callback after cancelSignIn must never reach completeLogin")
+        XCTAssertEqual(authStore.sessionState, .signedOut)
+
+        // Immediate retry must NOT be blocked by stale isAuthenticating.
+        authorizer.immediatePayload = OAuthCallbackPayload(code: "fresh-code", state: "s2")
+        await authStore.signIn()
+        XCTAssertEqual(authorizer.authorizeCalls, 2)
+        XCTAssertEqual(authMock.completeLoginCalls, 1)
+        XCTAssertEqual(authStore.sessionState, .signedIn)
+        await authStore.signOut()
+
+        // #2: startDirectMessage is fenced by sessionEpoch on BOTH success and failure paths.
+        let dmMock = MockAlkemioClient()
+        var dmSuccessContinuation: CheckedContinuation<String, Error>?
+        dmMock.openOrCreateDirectHook = { _ in
+            try await withCheckedThrowingContinuation { cont in
+                dmSuccessContinuation = cont
+            }
+        }
+        let dmStore = MessengerStore(
+            dataDir: "/tmp/alkemio-slice1-r2-dm",
+            clientFactory: { _, _ in dmMock }
+        )
+        await dmStore.bootstrap()
+        dmStore.showNewChatSheet = true
+
+        let staleSuccessTask = Task { await dmStore.startDirectMessage(with: "peer-late-ok") }
+        for _ in 0..<50 where dmSuccessContinuation == nil {
+            await Task.yield()
+        }
+        await dmStore.signOut()
+        dmSuccessContinuation?.resume(returning: "dm-peer-late-ok")
+        dmSuccessContinuation = nil
+        let staleSuccessResult = await staleSuccessTask.value
+        XCTAssertFalse(staleSuccessResult, "Late openOrCreateDirect success after signOut must return false")
+        XCTAssertNil(dmStore.selectedRoomId, "Late openOrCreateDirect success after signOut must not select room")
+        XCTAssertNil(dmStore.errorBanner)
+
+        // Re-bootstrap and test late failure after signOut.
+        var dmFailureContinuation: CheckedContinuation<String, Error>?
+        dmMock.openOrCreateDirectHook = { _ in
+            try await withCheckedThrowingContinuation { cont in
+                dmFailureContinuation = cont
+            }
+        }
+        await dmStore.bootstrap()
+        let staleFailTask = Task { await dmStore.startDirectMessage(with: "peer-late-err") }
+        for _ in 0..<50 where dmFailureContinuation == nil {
+            await Task.yield()
+        }
+        await dmStore.signOut()
+        dmFailureContinuation?.resume(throwing: FfiError.Unavailable(message: "late 503"))
+        dmFailureContinuation = nil
+        let staleFailResult = await staleFailTask.value
+        XCTAssertFalse(staleFailResult, "Late openOrCreateDirect failure after signOut must return false")
+        XCTAssertNil(dmStore.errorBanner, "Late openOrCreateDirect failure after signOut must not set errorBanner")
+
+        // #5: isRedundantAttachmentFilename matches Rust optional_caption (never hides HTML or mentions).
+        func makeMediaItem(
+            bodyPlain: String,
+            bodyHtml: String? = nil,
+            mentionedUserIds: [String] = [],
+            mentionsRoom: Bool = false,
+            filename: String? = "slides.pdf"
+        ) -> FfiTimelineItem {
+            FfiTimelineItem(
+                id: "ev-1",
+                matrixEventId: "$ev-1",
+                roomId: "room-1",
+                senderId: "actor-1",
+                senderName: "Alex",
+                senderAvatarMxc: nil,
+                senderAvatarMonogram: "A",
+                senderAvatarColorIndex: 0,
+                timestampMs: 1_700_000_000_000,
+                bodyPlain: bodyPlain,
+                bodyHtml: bodyHtml,
+                richBlocks: [],
+                mentionedUserIds: mentionedUserIds,
+                mentionsRoom: mentionsRoom,
+                mediaMxcUri: "mxc://alkem.io/media1",
+                mediaMimeType: "application/pdf",
+                mediaFilename: filename,
+                isVoiceNote: false,
+                isRedacted: false,
+                isEdited: false,
+                replyToId: nil,
+                threadRootId: nil,
+                threadReplyCount: 0,
+                reactions: [],
+                sendState: .sent
+            )
+        }
+        XCTAssertTrue(
+            TimelineView.isRedundantAttachmentFilename(for: makeMediaItem(bodyPlain: "slides.pdf")),
+            "Plain filename fallback with no HTML or mentions should be suppressed"
+        )
+        XCTAssertFalse(
+            TimelineView.isRedundantAttachmentFilename(
+                for: makeMediaItem(bodyPlain: "slides.pdf", bodyHtml: "<a href=\"https://alkem.io\">slides.pdf</a>")
+            ),
+            "HTML-formatted caption whose plain text equals filename must NOT be hidden"
+        )
+        XCTAssertFalse(
+            TimelineView.isRedundantAttachmentFilename(
+                for: makeMediaItem(bodyPlain: "slides.pdf", mentionedUserIds: ["actor-2"])
+            ),
+            "Caption with user mention must NOT be hidden"
+        )
+        XCTAssertFalse(
+            TimelineView.isRedundantAttachmentFilename(
+                for: makeMediaItem(bodyPlain: "slides.pdf", mentionsRoom: true)
+            ),
+            "Caption with room mention must NOT be hidden"
+        )
+        XCTAssertFalse(
+            TimelineView.isRedundantAttachmentFilename(for: makeMediaItem(bodyPlain: "Check these slides")),
+            "Real caption distinct from filename must NOT be hidden"
+        )
+
+        // #6: SignInView.resolveConnectionConfig preserves custom serverName & graphqlURL when unchanged.
+        let customExisting = AppConnectionConfig(
+            homeserverURL: "https://chat.custom.org",
+            graphqlURL: "https://api.custom.org/graphql",
+            serverName: "custom.org",
+            oauthClientID: "alkemio-messenger",
+            oauthRedirectURI: "io.alkem.messenger:/callback"
+        )
+        let unchanged = SignInView.resolveConnectionConfig(
+            selectedServerURL: "https://chat.custom.org/",
+            existingConfig: customExisting
+        )
+        XCTAssertEqual(unchanged, customExisting, "Unchanged server URL must preserve saved serverName and graphqlURL")
+
+        let switched = SignInView.resolveConnectionConfig(
+            selectedServerURL: "https://dev.alkem.io",
+            existingConfig: customExisting
+        )
+        XCTAssertEqual(switched.homeserverURL, "https://dev.alkem.io")
+        XCTAssertEqual(switched.serverName, "dev.alkem.io")
+        XCTAssertEqual(switched.graphqlURL, "https://dev.alkem.io/graphql")
     }
 }
 

@@ -50,6 +50,14 @@ public protocol OAuthAuthorizer: AnyObject {
         expectedRedirectURI: URL,
         expectedState: String
     ) async throws -> OAuthCallbackPayload
+
+    /// Terminates any in-flight browser authentication session and resumes its caller
+    /// with `OAuthAuthorizerError.cancelled`.
+    func cancelActiveSession()
+}
+
+extension OAuthAuthorizer {
+    public func cancelActiveSession() {}
 }
 
 /// Parses and validates an OAuth 2.0 callback URL (`io.alkem.messenger:/callback?code=...&state=...`
@@ -122,10 +130,22 @@ public final class SystemBrowserOAuthAuthorizer: NSObject, OAuthAuthorizer {
     public let callbackScheme: String
     #if canImport(AuthenticationServices)
     private var activeSession: ASWebAuthenticationSession?
+    private var activeContinuation: CheckedContinuation<OAuthCallbackPayload, Error>?
     #endif
 
     public init(callbackScheme: String = "io.alkem.messenger") {
         self.callbackScheme = callbackScheme
+    }
+
+    public func cancelActiveSession() {
+        #if canImport(AuthenticationServices)
+        let session = activeSession
+        activeSession = nil
+        let continuation = activeContinuation
+        activeContinuation = nil
+        session?.cancel()
+        continuation?.resume(throwing: OAuthAuthorizerError.cancelled)
+        #endif
     }
 
     public func authorize(
@@ -134,54 +154,62 @@ public final class SystemBrowserOAuthAuthorizer: NSObject, OAuthAuthorizer {
         expectedState: String
     ) async throws -> OAuthCallbackPayload {
         #if canImport(AuthenticationServices)
+        // Ensure any stale prior session is cleanly cancelled before starting a new one.
+        cancelActiveSession()
         return try await withCheckedThrowingContinuation { continuation in
             let session = ASWebAuthenticationSession(
                 url: authorizeURL,
                 callbackURLScheme: callbackScheme
             ) { [weak self] callbackURL, error in
-                Task { @MainActor in
-                    self?.activeSession = nil
-                }
-                if let error = error as? ASWebAuthenticationSessionError,
-                   error.code == .canceledLogin
-                {
-                    continuation.resume(throwing: OAuthAuthorizerError.cancelled)
-                    return
-                }
-                if let error {
-                    continuation.resume(
-                        throwing: OAuthAuthorizerError.malformedCallback(error.localizedDescription)
-                    )
-                    return
-                }
-                guard let callbackURL else {
-                    continuation.resume(
-                        throwing: OAuthAuthorizerError.malformedCallback("empty callback URL")
-                    )
-                    return
-                }
-                do {
-                    let payload = try parseOAuthCallbackURL(
-                        callbackURL,
-                        expectedRedirectURI: expectedRedirectURI,
-                        expectedState: expectedState
-                    )
-                    continuation.resume(returning: payload)
-                } catch {
-                    continuation.resume(throwing: error)
+                Task { @MainActor [weak self] in
+                    guard let self, let pending = self.activeContinuation else { return }
+                    self.activeContinuation = nil
+                    self.activeSession = nil
+                    if let error = error as? ASWebAuthenticationSessionError,
+                       error.code == .canceledLogin
+                    {
+                        pending.resume(throwing: OAuthAuthorizerError.cancelled)
+                        return
+                    }
+                    if let error {
+                        pending.resume(
+                            throwing: OAuthAuthorizerError.malformedCallback(error.localizedDescription)
+                        )
+                        return
+                    }
+                    guard let callbackURL else {
+                        pending.resume(
+                            throwing: OAuthAuthorizerError.malformedCallback("empty callback URL")
+                        )
+                        return
+                    }
+                    do {
+                        let payload = try parseOAuthCallbackURL(
+                            callbackURL,
+                            expectedRedirectURI: expectedRedirectURI,
+                            expectedState: expectedState
+                        )
+                        pending.resume(returning: payload)
+                    } catch {
+                        pending.resume(throwing: error)
+                    }
                 }
             }
             session.presentationContextProvider = self
             session.prefersEphemeralWebBrowserSession = false
             self.activeSession = session
+            self.activeContinuation = continuation
 
             if !session.start() {
                 self.activeSession = nil
-                continuation.resume(
-                    throwing: OAuthAuthorizerError.malformedCallback(
-                        "ASWebAuthenticationSession failed to start"
+                if let pending = self.activeContinuation {
+                    self.activeContinuation = nil
+                    pending.resume(
+                        throwing: OAuthAuthorizerError.malformedCallback(
+                            "ASWebAuthenticationSession failed to start"
+                        )
                     )
-                )
+                }
             }
         }
         #else

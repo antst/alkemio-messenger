@@ -23,6 +23,21 @@ public struct TimelineView: View {
     @State private var selectedMentionIndex: Int = 0
     @State private var dismissedMentionQuery: String?
 
+    /// Returns `true` only when a media item's body is a plain-text Matrix filename fallback
+    /// with no HTML formatting and no user/room mentions (matching Rust `optional_caption` 1:1).
+    public static func isRedundantAttachmentFilename(for item: FfiTimelineItem) -> Bool {
+        guard item.mediaMxcUri != nil,
+              item.bodyHtml == nil,
+              item.mentionedUserIds.isEmpty,
+              !item.mentionsRoom,
+              let filename = item.mediaFilename?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !filename.isEmpty
+        else {
+            return false
+        }
+        return item.bodyPlain.trimmingCharacters(in: .whitespacesAndNewlines) == filename
+    }
+
     public init(store: MessengerStore) {
         self.store = store
     }
@@ -1022,15 +1037,7 @@ struct MessageRowView: View {
                         .foregroundStyle(.secondary)
                 } else {
                     mediaAttachmentView
-                    let isRedundantAttachmentFilename: Bool = {
-                        guard item.mediaMxcUri != nil,
-                              let filename = item.mediaFilename?.trimmingCharacters(in: .whitespacesAndNewlines),
-                              !filename.isEmpty
-                        else {
-                            return false
-                        }
-                        return item.bodyPlain.trimmingCharacters(in: .whitespacesAndNewlines) == filename
-                    }()
+                    let isRedundantAttachmentFilename = TimelineView.isRedundantAttachmentFilename(for: item)
                     if (!item.bodyPlain.isEmpty || !item.richBlocks.isEmpty) && !isRedundantAttachmentFilename {
                         HStack(alignment: .bottom, spacing: 6) {
                             RichMessageView(

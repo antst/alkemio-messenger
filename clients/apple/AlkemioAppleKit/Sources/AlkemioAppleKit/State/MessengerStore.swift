@@ -845,6 +845,20 @@ public final class MessengerStore {
         }
     }
 
+    /// Cancels an active in-flight sign-in attempt, terminating any active browser OAuth session
+    /// and advancing `authTransitionEpoch` so any late callback is ignored and immediate retry
+    /// is never blocked by `isAuthenticating`.
+    public func cancelSignIn() {
+        guard sessionState == .signingIn || isAuthenticating else { return }
+        authTransitionEpoch &+= 1
+        isAuthenticating = false
+        oauthAuthorizer.cancelActiveSession()
+        if sessionState == .signingIn {
+            sessionState = .signedOut
+        }
+        errorBanner = nil
+    }
+
     /// Completes an OAuth callback received via external `onOpenURL` (`io.alkem.messenger:/callback`).
     public func handleIncomingOAuthURL(_ url: URL, expectedState: String) async {
         guard sessionState == .signedOut, !isAuthenticating else { return }
@@ -5024,13 +5038,16 @@ public final class MessengerStore {
     @discardableResult
     public func startDirectMessage(with peerActorId: String) async -> Bool {
         guard let client else { return false }
+        let capturedEpoch = sessionEpoch
         do {
             let roomId = try await client.openOrCreateDirect(peerActorUuid: peerActorId)
+            guard sessionEpoch == capturedEpoch else { return false }
             showNewChatSheet = false
             refreshCachedRooms()
             selectRoom(roomId)
             return true
         } catch {
+            guard sessionEpoch == capturedEpoch else { return false }
             errorBanner = describeError(error)
             return false
         }
@@ -5039,6 +5056,7 @@ public final class MessengerStore {
     @discardableResult
     public func createGroup(name: String, topic: String?, memberActorIds: [String]) async -> Bool {
         guard let client else { return false }
+        let capturedEpoch = sessionEpoch
         let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
         let trimmedTopic = topic?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
         do {
@@ -5048,11 +5066,13 @@ public final class MessengerStore {
                 inviteeUuids: memberActorIds,
                 avatarMxc: nil
             )
+            guard sessionEpoch == capturedEpoch else { return false }
             showNewChatSheet = false
             refreshCachedRooms()
             selectRoom(roomId)
             return true
         } catch {
+            guard sessionEpoch == capturedEpoch else { return false }
             errorBanner = describeError(error)
             return false
         }
