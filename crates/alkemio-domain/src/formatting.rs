@@ -40,12 +40,14 @@ pub enum InlineSpan {
 }
 
 /// Descriptor for injecting a standard Matrix HTML mention pill
-/// (`<a href="https://matrix.to/#/@<uuid>:<server>">@Name</a>`) into formatted HTML.
+/// (`<a href="https://matrix.to/#/@<uuid>:<server>">@Name</a>`) at an exact UTF-8 byte range
+/// `[start_byte..end_byte)` of a message's plain text.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct MentionPillTarget {
-    /// Mention token as written in plain text, including leading `@`
-    /// (e.g. `"@Alice Smith"` or `"@<uuid>:alkem.io"`).
-    pub token: String,
+pub struct MentionRangeTarget {
+    /// Inclusive UTF-8 byte start offset in `plain`.
+    pub start_byte: usize,
+    /// Exclusive UTF-8 byte end offset in `plain`.
+    pub end_byte: usize,
     /// Validated `https://matrix.to/#/@<uuid>:<server>` URL.
     pub matrix_to_url: String,
 }
@@ -57,27 +59,71 @@ pub struct MentionPillTarget {
 /// Returns `None` when the input contains only plain text (including bare URLs with no explicit
 /// Markdown markup) so simple messages stay compact on the wire without redundant HTML fields.
 pub fn format_message_markdown(plain: &str) -> Option<String> {
-    format_message_markdown_with_mentions(plain, &[])
+    format_message_markdown_with_mention_ranges(plain, &[])
 }
 
-/// Same as [`format_message_markdown`], additionally rewriting unambiguous `@DisplayName` /
-/// `@user:server` mention tokens inside plain text spans (`InlineSpan::Text`) into standard Matrix
-/// `<a href="https://matrix.to/#/@...">@DisplayName</a>` mention links so Element X, `client-web`,
-/// and Alkemio shells render real mention pills.
+/// Same as [`format_message_markdown`], additionally turning exact composer-bound UTF-8 byte
+/// ranges `[start_byte..end_byte)` inside plain prose (`InlineSpan::Text`) into standard Matrix
+/// `<a href="https://matrix.to/#/@..."><slice></a>` mention links.
 ///
-/// Rewriting runs strictly over parsed `InlineSpan::Text` spans (never inside inline code,
-/// fenced code blocks, spoilers, or existing links), skips ambiguous display names shared by
-/// multiple distinct target URLs, and matches longest tokens first on safe token boundaries.
-pub fn format_message_markdown_with_mentions(
+/// Ranges that land inside inline code, fenced code blocks, spoilers, formatting spans, or
+/// existing Markdown links are restored verbatim without emitting a link, and invalid, multiline,
+/// or overlapping ranges are ignored safely.
+pub fn format_message_markdown_with_mention_ranges(
     plain: &str,
-    mentions: &[MentionPillTarget],
+    ranges: &[MentionRangeTarget],
 ) -> Option<String> {
-    let mut parsed = parse_markdown_document(plain);
-    let injected_mentions = if mentions.is_empty() {
-        false
+    // 1. Validate, sort, and deduplicate non-overlapping mention ranges against `plain`.
+    let mut valid: Vec<&MentionRangeTarget> = ranges
+        .iter()
+        .filter(|r| {
+            r.start_byte < r.end_byte
+                && r.end_byte <= plain.len()
+                && plain.is_char_boundary(r.start_byte)
+                && plain.is_char_boundary(r.end_byte)
+                && !plain[r.start_byte..r.end_byte].contains(['\r', '\n'])
+                && is_safe_link_url(r.matrix_to_url.trim())
+        })
+        .collect();
+    valid.sort_by(|a, b| {
+        a.start_byte
+            .cmp(&b.start_byte)
+            .then_with(|| b.end_byte.cmp(&a.end_byte))
+    });
+    let mut accepted: Vec<(&str, &str)> = Vec::new();
+    let mut last_end = 0usize;
+    let mut accepted_bounds: Vec<(usize, usize)> = Vec::new();
+    for r in valid {
+        if r.start_byte < last_end {
+            continue;
+        }
+        accepted.push((&plain[r.start_byte..r.end_byte], r.matrix_to_url.trim()));
+        accepted_bounds.push((r.start_byte, r.end_byte));
+        last_end = r.end_byte;
+    }
+
+    let (parsed, injected_mentions) = if accepted.is_empty() {
+        (parse_markdown_document(plain), false)
+    } else if let Some((open_ch, close_ch)) = pick_unused_pua_delimiters(plain) {
+        let mut substituted = String::with_capacity(plain.len() + accepted.len() * 8);
+        let mut cursor = 0usize;
+        for (idx, &(start, end)) in accepted_bounds.iter().enumerate() {
+            substituted.push_str(&plain[cursor..start]);
+            substituted.push(open_ch);
+            substituted.push_str(&idx.to_string());
+            substituted.push(close_ch);
+            cursor = end;
+        }
+        substituted.push_str(&plain[cursor..]);
+
+        let mut parsed = parse_markdown_document(&substituted);
+        let injected =
+            resolve_mention_sentinels_in_blocks(&mut parsed.blocks, open_ch, close_ch, &accepted);
+        (parsed, injected)
     } else {
-        inject_mentions_in_blocks(&mut parsed.blocks, mentions)
+        (parse_markdown_document(plain), false)
     };
+
     if !parsed.has_explicit_markup && !injected_mentions {
         return None;
     }
@@ -133,133 +179,192 @@ pub fn format_message_markdown_with_mentions(
     Some(html)
 }
 
-fn inject_mentions_in_blocks(blocks: &mut [RichBlock], mentions: &[MentionPillTarget]) -> bool {
-    // Deduplicate identical `(token, url)` pairs and exclude ambiguous tokens that map to
-    // multiple distinct user URLs so we never mis-link a mention to the wrong user.
-    let mut by_token: HashMap<&str, Option<&str>> = HashMap::new();
-    for m in mentions {
-        let token = m.token.as_str();
-        let url = m.matrix_to_url.trim();
-        if token.len() <= 1 || !token.starts_with('@') || !is_safe_link_url(url) {
+fn pick_unused_pua_delimiters(text: &str) -> Option<(char, char)> {
+    let mut first: Option<char> = None;
+    for code in 0xE000u32..=0xF8FFu32 {
+        let Some(ch) = char::from_u32(code) else {
             continue;
-        }
-        match by_token.get(token) {
-            None => {
-                by_token.insert(token, Some(url));
+        };
+        if !text.contains(ch) {
+            if let Some(open_ch) = first {
+                return Some((open_ch, ch));
             }
-            Some(Some(existing)) if *existing == url => {}
-            Some(_) => {
-                by_token.insert(token, None);
-            }
+            first = Some(ch);
         }
     }
-    let mut targets: Vec<(&str, &str)> = by_token
-        .into_iter()
-        .filter_map(|(token, url)| url.map(|u| (token, u)))
-        .collect();
-    if targets.is_empty() {
-        return false;
-    }
-    // Longest token first so `"@Alice Smith"` wins over `"@Alice"`.
-    targets.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.0.cmp(b.0)));
+    None
+}
 
+fn resolve_mention_sentinels_in_blocks(
+    blocks: &mut [RichBlock],
+    open_ch: char,
+    close_ch: char,
+    accepted: &[(&str, &str)],
+) -> bool {
     let mut any_injected = false;
     for block in blocks {
         match block {
             RichBlock::Paragraph { spans } | RichBlock::Quote { spans } => {
-                if inject_mentions_in_spans(spans, &targets) {
+                if resolve_mention_sentinels_in_spans(spans, open_ch, close_ch, accepted) {
                     any_injected = true;
                 }
             }
             RichBlock::BulletList { items } | RichBlock::OrderedList { items, .. } => {
                 for item in items {
-                    if inject_mentions_in_spans(item, &targets) {
+                    if resolve_mention_sentinels_in_spans(item, open_ch, close_ch, accepted) {
                         any_injected = true;
                     }
                 }
             }
-            RichBlock::CodeBlock { .. } => {}
+            RichBlock::CodeBlock { code, .. } => {
+                *code = restore_sentinels_plain(code, open_ch, close_ch, accepted);
+            }
         }
     }
     any_injected
 }
 
-fn inject_mentions_in_spans(spans: &mut Vec<InlineSpan>, targets: &[(&str, &str)]) -> bool {
+fn resolve_mention_sentinels_in_spans(
+    spans: &mut Vec<InlineSpan>,
+    open_ch: char,
+    close_ch: char,
+    accepted: &[(&str, &str)],
+) -> bool {
     let mut injected = false;
     let original = std::mem::take(spans);
     for span in original {
         match span {
             InlineSpan::Text(text) => {
-                let (rewritten, changed) = inject_mentions_in_text(&text, targets);
-                if changed {
+                let (expanded, did_inject) =
+                    expand_sentinels_in_text(&text, open_ch, close_ch, accepted);
+                if did_inject {
                     injected = true;
                 }
-                spans.extend(rewritten);
+                spans.extend(expanded);
             }
-            other => spans.push(other),
+            InlineSpan::Bold(t) => {
+                spans.push(InlineSpan::Bold(restore_sentinels_plain(
+                    &t, open_ch, close_ch, accepted,
+                )));
+            }
+            InlineSpan::Italic(t) => {
+                spans.push(InlineSpan::Italic(restore_sentinels_plain(
+                    &t, open_ch, close_ch, accepted,
+                )));
+            }
+            InlineSpan::Underline(t) => {
+                spans.push(InlineSpan::Underline(restore_sentinels_plain(
+                    &t, open_ch, close_ch, accepted,
+                )));
+            }
+            InlineSpan::Strikethrough(t) => {
+                spans.push(InlineSpan::Strikethrough(restore_sentinels_plain(
+                    &t, open_ch, close_ch, accepted,
+                )));
+            }
+            InlineSpan::Code(t) => {
+                spans.push(InlineSpan::Code(restore_sentinels_plain(
+                    &t, open_ch, close_ch, accepted,
+                )));
+            }
+            InlineSpan::Spoiler(t) => {
+                spans.push(InlineSpan::Spoiler(restore_sentinels_plain(
+                    &t, open_ch, close_ch, accepted,
+                )));
+            }
+            InlineSpan::Link { label, url } => {
+                spans.push(InlineSpan::Link {
+                    label: restore_sentinels_plain(&label, open_ch, close_ch, accepted),
+                    url: restore_sentinels_plain(&url, open_ch, close_ch, accepted),
+                });
+            }
         }
     }
     injected
 }
 
-fn is_mention_preceding_boundary(prev: Option<char>) -> bool {
-    match prev {
-        None => true,
-        Some(ch) => !ch.is_alphanumeric() && !matches!(ch, '_' | '.' | '+' | '-'),
-    }
-}
-
-fn is_mention_following_boundary(next: Option<char>) -> bool {
-    match next {
-        None => true,
-        Some(ch) => !ch.is_alphanumeric() && ch != '_',
-    }
-}
-
-fn inject_mentions_in_text(text: &str, targets: &[(&str, &str)]) -> (Vec<InlineSpan>, bool) {
-    if !text.contains('@') {
+fn expand_sentinels_in_text(
+    text: &str,
+    open_ch: char,
+    close_ch: char,
+    accepted: &[(&str, &str)],
+) -> (Vec<InlineSpan>, bool) {
+    if !text.contains(open_ch) {
         return (vec![InlineSpan::Text(text.to_string())], false);
     }
+    let open_len = open_ch.len_utf8();
+    let close_len = close_ch.len_utf8();
     let mut out = Vec::new();
     let mut cursor = 0usize;
-    let mut segment_start = 0usize;
     let mut injected = false;
 
-    while cursor < text.len() {
-        let Some(rel_at) = text[cursor..].find('@') else {
+    while let Some(rel_open) = text[cursor..].find(open_ch) {
+        let open_idx = cursor + rel_open;
+        let after_open = open_idx + open_len;
+        let Some(rel_close) = text[after_open..].find(close_ch) else {
             break;
         };
-        let at_idx = cursor + rel_at;
-        let prev_char = text[..at_idx].chars().next_back();
-        if is_mention_preceding_boundary(prev_char) {
-            let rest = &text[at_idx..];
-            if let Some(&(token, url)) = targets.iter().find(|&&(token, _)| {
-                rest.starts_with(token)
-                    && is_mention_following_boundary(rest[token.len()..].chars().next())
-            }) {
-                if at_idx > segment_start {
-                    out.push(InlineSpan::Text(text[segment_start..at_idx].to_string()));
-                }
-                out.push(InlineSpan::Link {
-                    label: token.to_string(),
-                    url: url.to_string(),
-                });
-                injected = true;
-                cursor = at_idx + token.len();
-                segment_start = cursor;
-                continue;
+        let close_idx = after_open + rel_close;
+        if let Ok(idx) = text[after_open..close_idx].parse::<usize>()
+            && let Some(&(label, url)) = accepted.get(idx)
+        {
+            if open_idx > cursor {
+                out.push(InlineSpan::Text(text[cursor..open_idx].to_string()));
             }
+            out.push(InlineSpan::Link {
+                label: label.to_string(),
+                url: url.to_string(),
+            });
+            injected = true;
+            cursor = close_idx + close_len;
+            continue;
         }
-        cursor = at_idx + 1;
+        cursor = after_open;
     }
 
     if !injected {
         return (vec![InlineSpan::Text(text.to_string())], false);
     }
-    if segment_start < text.len() {
-        out.push(InlineSpan::Text(text[segment_start..].to_string()));
+    if cursor < text.len() {
+        out.push(InlineSpan::Text(text[cursor..].to_string()));
     }
     (out, true)
+}
+
+fn restore_sentinels_plain(
+    text: &str,
+    open_ch: char,
+    close_ch: char,
+    accepted: &[(&str, &str)],
+) -> String {
+    if !text.contains(open_ch) {
+        return text.to_string();
+    }
+    let open_len = open_ch.len_utf8();
+    let close_len = close_ch.len_utf8();
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = 0usize;
+
+    while let Some(rel_open) = text[cursor..].find(open_ch) {
+        let open_idx = cursor + rel_open;
+        let after_open = open_idx + open_len;
+        let Some(rel_close) = text[after_open..].find(close_ch) else {
+            break;
+        };
+        let close_idx = after_open + rel_close;
+        if let Ok(idx) = text[after_open..close_idx].parse::<usize>()
+            && let Some(&(label, _)) = accepted.get(idx)
+        {
+            out.push_str(&text[cursor..open_idx]);
+            out.push_str(label);
+            cursor = close_idx + close_len;
+            continue;
+        }
+        out.push_str(&text[cursor..after_open]);
+        cursor = after_open;
+    }
+    out.push_str(&text[cursor..]);
+    out
 }
 
 fn render_spans_html(out: &mut String, spans: &[InlineSpan]) {
@@ -2808,36 +2913,41 @@ mod tests {
     }
 
     #[test]
-    fn format_message_markdown_with_mentions_emits_matrix_to_pills_safely() {
-        let alice_url = "https://matrix.to/#/@11111111-1111-1111-1111-111111111111:alkem.io";
-        let alice_smith_url = "https://matrix.to/#/@22222222-2222-2222-2222-222222222222:alkem.io";
-        let targets = vec![
-            MentionPillTarget {
-                token: "@Alice".into(),
-                matrix_to_url: alice_url.into(),
-            },
-            MentionPillTarget {
-                token: "@Alice Smith".into(),
-                matrix_to_url: alice_smith_url.into(),
-            },
-        ];
+    fn format_message_markdown_with_mention_ranges_preserves_exact_occurrence_bindings() {
+        let anna_url = "https://matrix.to/#/@11111111-1111-1111-1111-111111111111:alkem.io";
+        let anna_smith_url = "https://matrix.to/#/@22222222-2222-2222-2222-222222222222:alkem.io";
 
-        // Plain text with mentions produces Matrix HTML pills, longest match first.
-        let html = format_message_markdown_with_mentions(
-            "Hey @Alice Smith and (@Alice), check https://alkem.io!",
-            &targets,
+        // Exact Finding #2 scenario: user selected `@Anna`, typed ` Smith` after it, AND separately
+        // mentioned `@Anna Smith` later in the same message. Range-exact binding MUST link `@Anna`
+        // to `anna_url` (leaving ` Smith` plain) and `@Anna Smith` to `anna_smith_url`.
+        let plain = "@Anna Smith and @Anna Smith check https://alkem.io!";
+        let second_start = plain.rfind("@Anna Smith").unwrap();
+        let html = format_message_markdown_with_mention_ranges(
+            plain,
+            &[
+                MentionRangeTarget {
+                    start_byte: 0,
+                    end_byte: "@Anna".len(),
+                    matrix_to_url: anna_url.into(),
+                },
+                MentionRangeTarget {
+                    start_byte: second_start,
+                    end_byte: second_start + "@Anna Smith".len(),
+                    matrix_to_url: anna_smith_url.into(),
+                },
+            ],
         )
-        .expect("mentions should emit formatted_body");
+        .expect("mention ranges should emit formatted_body");
         assert_eq!(
             html,
             format!(
-                "<p>Hey <a href=\"{alice_smith_url}\">@Alice Smith</a> and (<a href=\"{alice_url}\">@Alice</a>), check <a href=\"https://alkem.io\">https://alkem.io</a>!</p>"
+                "<p><a href=\"{anna_url}\">@Anna</a> Smith and <a href=\"{anna_smith_url}\">@Anna Smith</a> check <a href=\"https://alkem.io\">https://alkem.io</a>!</p>"
             )
         );
 
         // Round-trips cleanly into InlineSpan::Link pills via parse_message_blocks.
         let blocks = parse_message_blocks(&MessageBody {
-            plain: "Hey @Alice Smith and (@Alice), check https://alkem.io!".into(),
+            plain: plain.into(),
             html: Some(html),
             mentions: Mentions::default(),
         });
@@ -2845,17 +2955,16 @@ mod tests {
             blocks,
             vec![RichBlock::Paragraph {
                 spans: vec![
-                    InlineSpan::Text("Hey ".into()),
                     InlineSpan::Link {
-                        label: "@Alice Smith".into(),
-                        url: alice_smith_url.into(),
+                        label: "@Anna".into(),
+                        url: anna_url.into(),
                     },
-                    InlineSpan::Text(" and (".into()),
+                    InlineSpan::Text(" Smith and ".into()),
                     InlineSpan::Link {
-                        label: "@Alice".into(),
-                        url: alice_url.into(),
+                        label: "@Anna Smith".into(),
+                        url: anna_smith_url.into(),
                     },
-                    InlineSpan::Text("), check ".into()),
+                    InlineSpan::Text(" check ".into()),
                     InlineSpan::Link {
                         label: "https://alkem.io".into(),
                         url: "https://alkem.io".into(),
@@ -2865,35 +2974,64 @@ mod tests {
             }]
         );
 
-        // Must NOT rewrite emails, partial words, inline code, fenced code, or spoilers.
+        // Duplicate display names bound to two distinct users link each occurrence to its own actor!
+        let dup_plain = "Hi @Alex and @Alex";
+        let dup_second = dup_plain.rfind("@Alex").unwrap();
+        let dup_html = format_message_markdown_with_mention_ranges(
+            dup_plain,
+            &[
+                MentionRangeTarget {
+                    start_byte: 3,
+                    end_byte: 8,
+                    matrix_to_url: anna_url.into(),
+                },
+                MentionRangeTarget {
+                    start_byte: dup_second,
+                    end_byte: dup_second + 5,
+                    matrix_to_url: anna_smith_url.into(),
+                },
+            ],
+        )
+        .unwrap();
         assert_eq!(
-            format_message_markdown_with_mentions("Contact foo@Alice or @Aliceson today", &targets),
-            None
+            dup_html,
+            format!(
+                "<p>Hi <a href=\"{anna_url}\">@Alex</a> and <a href=\"{anna_smith_url}\">@Alex</a></p>"
+            )
         );
-        let protected = format_message_markdown_with_mentions(
-            "Code `@Alice` and ||@Alice|| with **bold**\n```\n@Alice\n```",
-            &targets,
+
+        // Mentions inside inline code, spoilers, or fenced code blocks are restored verbatim (no link).
+        let code_plain = "Code `@Anna` and ||@Anna|| with **bold**\n```\n@Anna\n```";
+        let first_at = code_plain.find("@Anna").unwrap();
+        let second_at = code_plain[first_at + 1..].find("@Anna").unwrap() + first_at + 1;
+        let third_at = code_plain.rfind("@Anna").unwrap();
+        let protected = format_message_markdown_with_mention_ranges(
+            code_plain,
+            &[
+                MentionRangeTarget {
+                    start_byte: first_at,
+                    end_byte: first_at + 5,
+                    matrix_to_url: anna_url.into(),
+                },
+                MentionRangeTarget {
+                    start_byte: second_at,
+                    end_byte: second_at + 5,
+                    matrix_to_url: anna_url.into(),
+                },
+                MentionRangeTarget {
+                    start_byte: third_at,
+                    end_byte: third_at + 5,
+                    matrix_to_url: anna_url.into(),
+                },
+            ],
         )
         .unwrap();
         assert!(
             !protected.contains("matrix.to"),
             "code spans, code blocks, and spoilers must never be rewritten into mention links: {protected}"
         );
-
-        // Ambiguous display name shared by two distinct users is skipped safely.
-        let ambiguous = vec![
-            MentionPillTarget {
-                token: "@Alex".into(),
-                matrix_to_url: alice_url.into(),
-            },
-            MentionPillTarget {
-                token: "@Alex".into(),
-                matrix_to_url: alice_smith_url.into(),
-            },
-        ];
-        assert_eq!(
-            format_message_markdown_with_mentions("Hi @Alex!", &ambiguous),
-            None
-        );
+        assert!(protected.contains("<code>@Anna</code>"));
+        assert!(protected.contains("<span data-mx-spoiler>@Anna</span>"));
+        assert!(protected.contains("<pre><code>@Anna</code></pre>"));
     }
 }

@@ -7,10 +7,11 @@ use alkemio_core::{CoreEvent, EngineConfig, EnqueueMediaRequest, MessengerEngine
 use alkemio_domain::{
     ActorCapabilities, ActorId, ActorKind, ActorLink, ActorProfile, AgentKind, BreadcrumbItem,
     ChatFilter, ContainerKind, DomainError, DomainResult, Draft, HierarchyNode, HierarchyScope,
-    InlineSpan, LiveKitJoinCredentials, MediaVariant, Mentions, MessageBody, MessageContent,
-    MessageId, OutboxItem, PresenceState, PushTransport, ReactionGroup, ReactionSender, RichBlock,
-    RoomId, RoomKind, RoomMember, RoomMemberRole, RoomSummary, SearchHit, SendState, SyncStatus,
-    TimelineItem, UpdateActorProfileInput, UrlPreview, UserDirectoryEntry, parse_message_blocks,
+    InlineSpan, LiveKitJoinCredentials, MediaVariant, MentionSpan, Mentions, MessageBody,
+    MessageContent, MessageId, OutboxItem, PresenceState, PushTransport, ReactionGroup,
+    ReactionSender, RichBlock, RoomId, RoomKind, RoomMember, RoomMemberRole, RoomSummary,
+    SearchHit, SendState, SyncStatus, TimelineItem, UpdateActorProfileInput, UrlPreview,
+    UserDirectoryEntry, parse_message_blocks,
 };
 use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::watch;
@@ -1155,6 +1156,14 @@ impl From<UserDirectoryEntry> for FfiUserDirectoryEntry {
     }
 }
 
+/// Exact UTF-8 byte range `[start_utf8..end_utf8)` in `plain` bound to a mentioned actor.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiMentionSpan {
+    pub start_utf8: u32,
+    pub end_utf8: u32,
+    pub actor_uuid: String,
+}
+
 #[derive(Debug, Clone, uniffi::Record)]
 pub struct FfiSendMediaRequest {
     pub room_uuid: String,
@@ -1503,6 +1512,7 @@ impl AlkemioClient {
         reply_to_uuid: Option<String>,
         thread_root_uuid: Option<String>,
         mention_user_ids: Vec<String>,
+        mention_spans: Vec<FfiMentionSpan>,
         mention_room: bool,
     ) -> Result<FfiOutboxReceipt, FfiError> {
         let room_id = RoomId(parse_uuid(&room_uuid, "room_uuid")?);
@@ -1515,6 +1525,7 @@ impl AlkemioClient {
             .map(|s| parse_uuid(s, "thread_root_uuid").map(MessageId))
             .transpose()?;
         let mentions = parse_mentions(&mention_user_ids, mention_room)?;
+        let parsed_spans = parse_mention_spans(&mention_spans)?;
 
         let body = MessageBody {
             plain,
@@ -1523,7 +1534,13 @@ impl AlkemioClient {
         };
         let item = self
             .engine
-            .enqueue_text_message(room_id, body, reply_to, thread_root)
+            .enqueue_text_message_with_mention_spans(
+                room_id,
+                body,
+                &parsed_spans,
+                reply_to,
+                thread_root,
+            )
             .await?;
         Ok(item.into())
     }
@@ -1596,6 +1613,7 @@ impl AlkemioClient {
         Ok(item.into())
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn edit_message(
         &self,
         room_uuid: String,
@@ -1603,14 +1621,16 @@ impl AlkemioClient {
         plain: String,
         html: Option<String>,
         mention_user_ids: Vec<String>,
+        mention_spans: Vec<FfiMentionSpan>,
         mention_room: bool,
     ) -> Result<String, FfiError> {
         let room_id = RoomId(parse_uuid(&room_uuid, "room_uuid")?);
         let target = MessageId(parse_uuid(&target_uuid, "target_uuid")?);
         let mentions = parse_mentions(&mention_user_ids, mention_room)?;
+        let parsed_spans = parse_mention_spans(&mention_spans)?;
         let id = self
             .engine
-            .edit_message(
+            .edit_message_with_mention_spans(
                 room_id,
                 target,
                 MessageBody {
@@ -1618,6 +1638,7 @@ impl AlkemioClient {
                     html,
                     mentions,
                 },
+                &parsed_spans,
             )
             .await?;
         Ok(id.0.to_string())
@@ -2241,6 +2262,19 @@ fn parse_mentions(user_ids: &[String], room: bool) -> Result<Mentions, FfiError>
         user_ids: parsed_users,
         room,
     })
+}
+
+fn parse_mention_spans(spans: &[FfiMentionSpan]) -> Result<Vec<MentionSpan>, FfiError> {
+    spans
+        .iter()
+        .map(|span| {
+            Ok(MentionSpan {
+                start_byte: span.start_utf8 as usize,
+                end_byte: span.end_utf8 as usize,
+                actor_id: ActorId(parse_uuid(&span.actor_uuid, "mention_span.actor_uuid")?),
+            })
+        })
+        .collect()
 }
 
 fn parse_uuid(raw: &str, field: &str) -> Result<Uuid, FfiError> {

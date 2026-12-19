@@ -16,17 +16,17 @@ pub use avatar::{
 };
 pub use error::{DomainError, DomainResult};
 pub use formatting::{
-    InlineSpan, MentionPillTarget, RichBlock, format_message_markdown,
-    format_message_markdown_with_mentions, format_preview_text, parse_message_blocks,
+    InlineSpan, MentionRangeTarget, RichBlock, format_message_markdown,
+    format_message_markdown_with_mention_ranges, format_preview_text, parse_message_blocks,
 };
 pub use hierarchy::{
     BreadcrumbItem, ChatFilter, ContainerKind, HierarchyNode, NavSection, RoomContext,
 };
 pub use ids::{ActorId, DeviceId, MatrixIdCodec, MediaId, MessageId, RoomId};
 pub use message::{
-    CallSummary, MediaAttachment, Mentions, MessageBody, MessageContent, ReactionGroup,
-    ReactionSender, ReplyPreview, SearchHit, SearchResults, SendState, ThreadSummary, TimelineItem,
-    TimelinePage,
+    CallSummary, MediaAttachment, MentionSpan, Mentions, MessageBody, MessageContent,
+    ReactionGroup, ReactionSender, ReplyPreview, SearchHit, SearchResults, SendState,
+    ThreadSummary, TimelineItem, TimelinePage,
 };
 pub use ops::{
     CallParticipant, Draft, HierarchyScope, IncomingCall, LiveKitJoinCredentials, MediaVariant,

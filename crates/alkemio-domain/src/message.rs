@@ -9,6 +9,15 @@ pub struct Mentions {
     pub room: bool,
 }
 
+/// Exact UTF-8 byte range `[start_byte..end_byte)` in a message's plain text bound to a specific
+/// mentioned actor (captured from the composer's occurrence bindings).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MentionSpan {
+    pub start_byte: usize,
+    pub end_byte: usize,
+    pub actor_id: ActorId,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MessageBody {
     pub plain: String,

@@ -14,13 +14,13 @@ use alkemio_auth::{
 use alkemio_domain::{
     ActorId, ActorKind, ActorProfile, AgentKind, AuthSession, ChatFilter, DeviceId, DomainError,
     DomainResult, Draft, HierarchyNode, HierarchyScope, IncomingCall, LiveKitJoinCredentials,
-    MatrixIdCodec, MediaAttachment, MediaVariant, MentionPillTarget, Mentions, MessageBody,
-    MessageContent, MessageId, ObservedActorProfile, OutboxItem, OutboxPayload, OutboxState,
-    PresenceState, PushSubscriptionInfo, PushTransport, ReactionSender, RoomId, RoomKind,
-    RoomMember, RoomMemberRole, RoomSummary, SearchResults, SendState, SyncStatus, TimelineItem,
-    TimelinePage, UpdateActorProfileInput, UrlPreview, UserDirectoryEntry, ViewerProfile,
-    compute_avatar_color_index, compute_avatar_monogram, format_message_markdown,
-    format_message_markdown_with_mentions,
+    MatrixIdCodec, MediaAttachment, MediaVariant, MentionRangeTarget, MentionSpan, Mentions,
+    MessageBody, MessageContent, MessageId, ObservedActorProfile, OutboxItem, OutboxPayload,
+    OutboxState, PresenceState, PushSubscriptionInfo, PushTransport, ReactionSender, RoomId,
+    RoomKind, RoomMember, RoomMemberRole, RoomSummary, SearchResults, SendState, SyncStatus,
+    TimelineItem, TimelinePage, UpdateActorProfileInput, UrlPreview, UserDirectoryEntry,
+    ViewerProfile, compute_avatar_color_index, compute_avatar_monogram, format_message_markdown,
+    format_message_markdown_with_mention_ranges,
 };
 
 mod url_preview;
@@ -3861,11 +3861,24 @@ impl MessengerEngine {
         reply_to: Option<MessageId>,
         thread_root: Option<MessageId>,
     ) -> DomainResult<OutboxItem> {
+        self.enqueue_text_message_with_mention_spans(room_id, body, &[], reply_to, thread_root)
+            .await
+    }
+
+    pub async fn enqueue_text_message_with_mention_spans(
+        &self,
+        room_id: RoomId,
+        body: MessageBody,
+        mention_spans: &[MentionSpan],
+        reply_to: Option<MessageId>,
+        thread_root: Option<MessageId>,
+    ) -> DomainResult<OutboxItem> {
         let rt = self.require_runtime().await?;
         self.enqueue_text_message_on(
             &rt,
             room_id,
             body,
+            mention_spans,
             reply_to,
             thread_root,
             OutboxDraftClear::Scope,
@@ -3880,6 +3893,7 @@ impl MessengerEngine {
         rt: &ActiveRuntime,
         room_id: RoomId,
         mut body: MessageBody,
+        mention_spans: &[MentionSpan],
         reply_to: Option<MessageId>,
         thread_root: Option<MessageId>,
         draft_clear: OutboxDraftClear,
@@ -3887,7 +3901,7 @@ impl MessengerEngine {
         require_target_membership_gen: Option<i64>,
     ) -> DomainResult<OutboxItem> {
         if body.html.is_none() {
-            body.html = format_outgoing_body_html(rt, &body);
+            body.html = format_outgoing_body_html(rt, &body, mention_spans);
         }
         let now = now_ms();
         let txn_id = Uuid::new_v4();
@@ -4185,6 +4199,7 @@ impl MessengerEngine {
                     &rt,
                     target_room_id,
                     body,
+                    &[],
                     None,
                     None,
                     OutboxDraftClear::None,
@@ -4388,14 +4403,25 @@ impl MessengerEngine {
         &self,
         room_id: RoomId,
         target: MessageId,
+        new_body: MessageBody,
+    ) -> DomainResult<MessageId> {
+        self.edit_message_with_mention_spans(room_id, target, new_body, &[])
+            .await
+    }
+
+    pub async fn edit_message_with_mention_spans(
+        &self,
+        room_id: RoomId,
+        target: MessageId,
         mut new_body: MessageBody,
+        mention_spans: &[MentionSpan],
     ) -> DomainResult<MessageId> {
         let rt = self.require_runtime().await?;
         let mutation_lock = self.reaction_toggle_lock(room_id, target);
         let _mutation_guard = mutation_lock.lock().await;
         self.ensure_same_runtime(&rt).await?;
         if new_body.html.is_none() {
-            new_body.html = format_outgoing_body_html(&rt, &new_body);
+            new_body.html = format_outgoing_body_html(&rt, &new_body, mention_spans);
         }
         let baseline_fence = rt.store.snapshot_local_edit_fence(room_id)?;
         let edit_id = rt
@@ -9643,41 +9669,26 @@ fn now_secs() -> i64 {
         .unwrap_or(0)
 }
 
-fn format_outgoing_body_html(rt: &ActiveRuntime, body: &MessageBody) -> Option<String> {
-    if body.mentions.user_ids.is_empty() {
+fn format_outgoing_body_html(
+    rt: &ActiveRuntime,
+    body: &MessageBody,
+    mention_spans: &[MentionSpan],
+) -> Option<String> {
+    if mention_spans.is_empty() || body.mentions.user_ids.is_empty() {
         return format_message_markdown(&body.plain);
     }
-    let profiles = rt
-        .store
-        .get_actor_profiles(&body.mentions.user_ids)
-        .unwrap_or_default();
+    let mentioned: HashSet<ActorId> = body.mentions.user_ids.iter().copied().collect();
     let codec = rt.matrix.codec();
-    let mut targets = Vec::with_capacity(body.mentions.user_ids.len() * 2);
-    for &actor_id in &body.mentions.user_ids {
-        let matrix_user_id = codec.format_user(actor_id);
-        let matrix_to_url = format!("https://matrix.to/#/{matrix_user_id}");
-        if let Some(display_name) = profiles
-            .get(&actor_id)
-            .and_then(|p| p.display_name.as_deref())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            let token = if display_name.starts_with('@') {
-                display_name.to_string()
-            } else {
-                format!("@{display_name}")
-            };
-            targets.push(MentionPillTarget {
-                token,
-                matrix_to_url: matrix_to_url.clone(),
-            });
-        }
-        targets.push(MentionPillTarget {
-            token: matrix_user_id,
-            matrix_to_url,
-        });
-    }
-    format_message_markdown_with_mentions(&body.plain, &targets)
+    let targets: Vec<MentionRangeTarget> = mention_spans
+        .iter()
+        .filter(|span| mentioned.contains(&span.actor_id))
+        .map(|span| MentionRangeTarget {
+            start_byte: span.start_byte,
+            end_byte: span.end_byte,
+            matrix_to_url: format!("https://matrix.to/#/{}", codec.format_user(span.actor_id)),
+        })
+        .collect();
+    format_message_markdown_with_mention_ranges(&body.plain, &targets)
 }
 
 #[cfg(test)]
@@ -13095,24 +13106,43 @@ mod tests {
             }])
             .unwrap();
 
+        let anna_id = ActorId(Uuid::new_v4());
+        let anna_mxid = codec.format_user(anna_id);
+        let anna_matrix_to = format!("https://matrix.to/#/{anna_mxid}");
+
+        let send_plain = "@Anna Smith and @Alice Smith, please review!";
+        let second_start = send_plain.find("@Alice Smith").unwrap();
         let item = engine
-            .enqueue_text_message(
+            .enqueue_text_message_with_mention_spans(
                 room_id,
                 MessageBody {
-                    plain: "Hey @Alice Smith, please review!".into(),
+                    plain: send_plain.into(),
                     html: None,
                     mentions: Mentions {
-                        user_ids: vec![alice_id],
+                        user_ids: vec![anna_id, alice_id],
                         room: false,
                     },
                 },
+                &[
+                    MentionSpan {
+                        start_byte: 0,
+                        end_byte: "@Anna".len(),
+                        actor_id: anna_id,
+                    },
+                    MentionSpan {
+                        start_byte: second_start,
+                        end_byte: second_start + "@Alice Smith".len(),
+                        actor_id: alice_id,
+                    },
+                ],
                 None,
                 None,
             )
             .await
             .unwrap();
-        let expected_send_html =
-            format!("<p>Hey <a href=\"{alice_matrix_to}\">@Alice Smith</a>, please review!</p>");
+        let expected_send_html = format!(
+            "<p><a href=\"{anna_matrix_to}\">@Anna</a> Smith and <a href=\"{alice_matrix_to}\">@Alice Smith</a>, please review!</p>"
+        );
         match &item.payload {
             OutboxPayload::Text { body, .. } => {
                 assert_eq!(body.html.as_deref(), Some(expected_send_html.as_str()));
@@ -13120,7 +13150,7 @@ mod tests {
             other => panic!("expected Text payload, got {other:?}"),
         }
 
-        // Wait for outbox worker to send initial message, then edit it with a mention too.
+        // Wait for outbox worker to send initial message, then edit it with a mention span too.
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
         loop {
             if !sent_payloads.lock().unwrap().is_empty() {
@@ -13130,18 +13160,25 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(15)).await;
         }
         let target_id = MessageId(Uuid::new_v4());
+        let edit_plain = "Updated for @Alice Smith";
+        let edit_start = edit_plain.find("@Alice Smith").unwrap();
         engine
-            .edit_message(
+            .edit_message_with_mention_spans(
                 room_id,
                 target_id,
                 MessageBody {
-                    plain: "Updated for @Alice Smith".into(),
+                    plain: edit_plain.into(),
                     html: None,
                     mentions: Mentions {
                         user_ids: vec![alice_id],
                         room: false,
                     },
                 },
+                &[MentionSpan {
+                    start_byte: edit_start,
+                    end_byte: edit_start + "@Alice Smith".len(),
+                    actor_id: alice_id,
+                }],
             )
             .await
             .unwrap();
@@ -13152,7 +13189,7 @@ mod tests {
         assert_eq!(payloads[0]["formatted_body"], expected_send_html);
         assert_eq!(
             payloads[0]["m.mentions"]["user_ids"],
-            serde_json::json!([alice_mxid])
+            serde_json::json!([anna_mxid, alice_mxid])
         );
         assert_eq!(
             payloads[1]["m.new_content"]["format"],
