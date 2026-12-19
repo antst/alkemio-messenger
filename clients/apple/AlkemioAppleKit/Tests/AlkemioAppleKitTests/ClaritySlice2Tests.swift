@@ -153,4 +153,54 @@ final class ClaritySlice2Tests: XCTestCase {
 
         coordinator.deactivate(id: idB)
     }
+
+    func testReactionsSignatureReflectsRemoteChanges() {
+        let initial = [
+            FfiReactionGroup(key: "👍", count: 2, reactedByMe: false, myReactionEventId: nil, previewSenders: ["Alice", "Bob"])
+        ]
+        let added = [
+            FfiReactionGroup(key: "👍", count: 3, reactedByMe: false, myReactionEventId: nil, previewSenders: ["Alice", "Bob", "Carol"])
+        ]
+        let swappedSender = [
+            FfiReactionGroup(key: "👍", count: 2, reactedByMe: false, myReactionEventId: nil, previewSenders: ["Alice", "Dave"])
+        ]
+        XCTAssertNotEqual(
+            MessengerStore.reactionsSignature(for: initial),
+            MessengerStore.reactionsSignature(for: added)
+        )
+        XCTAssertNotEqual(
+            MessengerStore.reactionsSignature(for: initial),
+            MessengerStore.reactionsSignature(for: swappedSender)
+        )
+    }
+
+    func testPopoverOriginRecalculatesWithinViewportWhenGrowingFromSingleTabToAllTab() {
+        let container = CGSize(width: 900, height: 700)
+        let bottomPill = CGRect(x: 64, y: 650, width: 48, height: 26)
+
+        let smallSize = CGSize(
+            width: ClarityTokens.Layout.reactionPopoverWidth,
+            height: ClarityAnchoredPlacement.reactionPopoverHeight(rowCount: 1)
+        )
+        let expandedSize = CGSize(
+            width: ClarityTokens.Layout.reactionPopoverWidth,
+            height: ClarityAnchoredPlacement.reactionPopoverHeight(rowCount: 9)
+        )
+
+        let smallOrigin = ClarityAnchoredPlacement.popoverOrigin(
+            anchor: bottomPill,
+            contentSize: smallSize,
+            containerSize: container
+        )
+        let expandedOrigin = ClarityAnchoredPlacement.popoverOrigin(
+            anchor: bottomPill,
+            contentSize: expandedSize,
+            containerSize: container
+        )
+
+        XCTAssertGreaterThan(expandedSize.height, smallSize.height)
+        XCTAssertLessThan(expandedOrigin.y, smallOrigin.y)
+        XCTAssertGreaterThanOrEqual(expandedOrigin.y, 8)
+        XCTAssertLessThanOrEqual(expandedOrigin.y + expandedSize.height, bottomPill.minY - 6 + 0.5)
+    }
 }

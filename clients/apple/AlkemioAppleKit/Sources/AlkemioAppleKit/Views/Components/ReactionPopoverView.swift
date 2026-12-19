@@ -17,6 +17,7 @@ public struct ReactionPopoverView: View {
     public let initialFilterEmoji: String?
     public let onRetry: () -> Void
     public let onSelectActor: (String) -> Void
+    public let onSelectedEmojiChanged: ((String?) -> Void)?
 
     @State private var selectedEmoji: String?
 
@@ -29,7 +30,8 @@ public struct ReactionPopoverView: View {
         store: MessengerStore,
         initialFilterEmoji: String? = nil,
         onRetry: @escaping () -> Void,
-        onSelectActor: @escaping (String) -> Void = { _ in }
+        onSelectActor: @escaping (String) -> Void = { _ in },
+        onSelectedEmojiChanged: ((String?) -> Void)? = nil
     ) {
         self.reactions = reactions
         self.senders = senders
@@ -40,6 +42,7 @@ public struct ReactionPopoverView: View {
         self.initialFilterEmoji = initialFilterEmoji
         self.onRetry = onRetry
         self.onSelectActor = onSelectActor
+        self.onSelectedEmojiChanged = onSelectedEmojiChanged
         self._selectedEmoji = State(initialValue: initialFilterEmoji)
     }
 
@@ -94,6 +97,9 @@ public struct ReactionPopoverView: View {
             x: ClarityTokens.Elevation.e2.x,
             y: ClarityTokens.Elevation.e2.y
         )
+        .onChange(of: selectedEmoji) { _, newValue in
+            onSelectedEmojiChanged?(newValue)
+        }
     }
 
     private var tabBar: some View {
@@ -237,6 +243,7 @@ public struct ReactionPopoverView: View {
                 }
                 .padding(.vertical, 6)
             }
+            .scrollIndicators(filteredSenders.count > Int(ClarityTokens.Layout.reactionPopoverMaxRows) ? .visible : .hidden)
         }
     }
 }
@@ -405,10 +412,10 @@ private struct ReactionPillButton: View {
             reaction.reactedByMe
                 ? ClarityTokens.Colors.surfaceSelected
                 : (isHovered ? ClarityTokens.Colors.surfaceHover : ClarityTokens.Colors.surfaceRaised),
-            in: Capsule()
+            in: Capsule(style: .circular)
         )
         .overlay(
-            Capsule()
+            Capsule(style: .circular)
                 .strokeBorder(
                     reaction.reactedByMe ? ClarityTokens.Colors.accent : ClarityTokens.Colors.separator,
                     lineWidth: reaction.reactedByMe ? 1 : 0.5
@@ -479,10 +486,10 @@ private struct AddReactionPillButton: View {
                 .frame(height: ClarityTokens.Layout.reactionPillHeight)
                 .background(
                     isHovered ? ClarityTokens.Colors.surfaceHover : ClarityTokens.Colors.surfaceRaised,
-                    in: Capsule()
+                    in: Capsule(style: .circular)
                 )
                 .overlay(
-                    Capsule().strokeBorder(ClarityTokens.Colors.separator, lineWidth: 0.5)
+                    Capsule(style: .circular).strokeBorder(ClarityTokens.Colors.separator, lineWidth: 0.5)
                 )
         }
         .buttonStyle(.plain)

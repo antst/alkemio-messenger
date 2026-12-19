@@ -107,6 +107,23 @@ public final class MediaPlaybackCoordinator {
         activeId = nil
         pauseActive = nil
     }
+
+    /// Observes `AVPlayer.timeControlStatus` so even native `AVPlayerView` / `VideoPlayer`
+    /// Play controls automatically claim exclusive playback and pause any other active player.
+    public func observe(
+        player: AVPlayer,
+        id: UUID,
+        onPause: @escaping @MainActor () -> Void
+    ) -> NSKeyValueObservation {
+        player.observe(\.timeControlStatus, options: [.new]) { _, change in
+            guard let status = change.newValue else { return }
+            if status == .playing || status == .waitingToPlayAtSpecifiedRate {
+                Task { @MainActor in
+                    MediaPlaybackCoordinator.shared.activate(id: id, onPause: onPause)
+                }
+            }
+        }
+    }
 }
 
 /// Inline `AVKit` video player card for `video/*` message attachments.
@@ -119,6 +136,7 @@ public struct InlineVideoPlayerView: View {
 
     @State private var playbackId = UUID()
     @State private var player: AVPlayer?
+    @State private var playbackStatusObserver: NSKeyValueObservation?
     @State private var loadTask: Task<Void, Never>?
     @State private var loadGeneration: UInt64 = 0
     @State private var isViewActive: Bool = true
@@ -189,22 +207,30 @@ public struct InlineVideoPlayerView: View {
                                     ZStack {
                                         Circle()
                                             .fill(loadFailed ? ClarityTokens.Colors.warning.opacity(0.18) : ClarityTokens.Colors.accent)
-                                            .frame(width: 48, height: 48)
+                                            .frame(width: 52, height: 52)
                                         if loadFailed {
                                             Image(systemName: "exclamationmark.triangle.fill")
                                                 .font(.system(size: 20, weight: .semibold))
                                                 .foregroundStyle(ClarityTokens.Colors.warning)
                                         } else {
-                                            ClarityIconView(.mediaPlay, size: 20, lineWidth: 2)
+                                            ClarityIconView(.mediaPlay, size: 22, lineWidth: 2)
                                                 .foregroundStyle(ClarityTokens.Colors.textOnAccent)
                                                 .offset(x: 1.5)
                                         }
                                     }
-                                    Text(loadFailed ? "Failed to load — Click to retry" : (filename ?? "Play Video"))
-                                        .font(ClarityTokens.Typography.rowTitle.font)
-                                        .foregroundStyle(ClarityTokens.Colors.textPrimary)
-                                        .lineLimit(1)
-                                        .padding(.horizontal, 14)
+                                    if loadFailed {
+                                        Text("Failed to load — Click to retry")
+                                            .font(ClarityTokens.Typography.caption.font)
+                                            .foregroundStyle(ClarityTokens.Colors.textSecondary)
+                                            .lineLimit(1)
+                                            .padding(.horizontal, 14)
+                                    } else if let filename, !filename.isEmpty {
+                                        Text(filename)
+                                            .font(ClarityTokens.Typography.caption.font)
+                                            .foregroundStyle(ClarityTokens.Colors.textSecondary)
+                                            .lineLimit(1)
+                                            .padding(.horizontal, 14)
+                                    }
                                 }
                             }
                         }
@@ -226,18 +252,6 @@ public struct InlineVideoPlayerView: View {
                     .buttonStyle(.plain)
                     .padding(8)
                     .help("Open in lightbox")
-                }
-            }
-
-            if let filename, !filename.isEmpty, player != nil {
-                HStack(spacing: 6) {
-                    Image(systemName: "film")
-                        .font(.caption2)
-                        .foregroundStyle(ClarityTokens.Colors.textSecondary)
-                    Text(filename)
-                        .font(ClarityTokens.Typography.caption.font)
-                        .foregroundStyle(ClarityTokens.Colors.textSecondary)
-                        .lineLimit(1)
                 }
             }
         }
@@ -299,6 +313,12 @@ public struct InlineVideoPlayerView: View {
             )
             let newPlayer = AVPlayer(url: playable)
             player = newPlayer
+            playbackStatusObserver = MediaPlaybackCoordinator.shared.observe(
+                player: newPlayer,
+                id: playbackId
+            ) {
+                newPlayer.pause()
+            }
             MediaPlaybackCoordinator.shared.activate(id: playbackId) {
                 newPlayer.pause()
             }
@@ -318,6 +338,8 @@ public struct InlineVideoPlayerView: View {
     }
 
     private func teardownPlayer() {
+        playbackStatusObserver?.invalidate()
+        playbackStatusObserver = nil
         MediaPlaybackCoordinator.shared.deactivate(id: playbackId)
         loadGeneration &+= 1
         loadTask?.cancel()
@@ -357,13 +379,17 @@ public struct InlineAudioPlayerView: View {
         filename: String?,
         mimeType: String?,
         isVoiceNote: Bool,
-        store: MessengerStore
+        store: MessengerStore,
+        initialCurrentTime: Double = 0,
+        initialDuration: Double = 0
     ) {
         self.mxcUri = mxcUri
         self.filename = filename
         self.mimeType = mimeType
         self.isVoiceNote = isVoiceNote
         self.store = store
+        _currentTime = State(initialValue: initialCurrentTime)
+        _duration = State(initialValue: initialDuration)
     }
 
     private var speedLabel: String {
@@ -423,11 +449,11 @@ public struct InlineAudioPlayerView: View {
             .buttonStyle(.plain)
             .help(isLoading ? "Cancel download" : (isPlaying ? "Pause" : "Play"))
 
-            VStack(alignment: .leading, spacing: 3) {
+            VStack(alignment: .leading, spacing: 6) {
                 HStack(spacing: 6) {
                     ClarityIconView(.composerAudio, size: 12, lineWidth: 1.75)
                         .foregroundStyle(ClarityTokens.Colors.accent)
-                    Text(loadFailed ? "Failed to load audio" : (filename ?? (isVoiceNote ? ClarityStrings.mediaVoiceMessage : ClarityStrings.mediaAudioMessage)))
+                    Text(loadFailed ? "Failed to load audio" : (isVoiceNote ? ClarityStrings.mediaVoiceMessage : (filename ?? ClarityStrings.mediaAudioMessage)))
                         .font(ClarityTokens.Typography.rowTitle.font)
                         .foregroundStyle(loadFailed ? ClarityTokens.Colors.danger : ClarityTokens.Colors.textPrimary)
                         .lineLimit(1)
@@ -438,39 +464,51 @@ public struct InlineAudioPlayerView: View {
                         Text(speedLabel)
                             .font(ClarityTokens.Typography.badge.font)
                             .foregroundStyle(playbackRate > 1.0 ? ClarityTokens.Colors.accent : ClarityTokens.Colors.textSecondary)
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 2)
+                            .frame(minWidth: 32, minHeight: 22)
+                            .padding(.horizontal, 4)
                             .background(
-                                Capsule(style: .continuous)
+                                Capsule(style: .circular)
                                     .fill(playbackRate > 1.0 ? ClarityTokens.Colors.surfaceSelected : ClarityTokens.Colors.surfaceCanvas)
                             )
                             .overlay(
-                                Capsule(style: .continuous)
-                                    .stroke(playbackRate > 1.0 ? ClarityTokens.Colors.accent.opacity(0.35) : ClarityTokens.Colors.separator, lineWidth: 1)
+                                Capsule(style: .circular)
+                                    .strokeBorder(playbackRate > 1.0 ? ClarityTokens.Colors.accent.opacity(0.45) : ClarityTokens.Colors.separator, lineWidth: 1)
                             )
                     }
                     .buttonStyle(.plain)
                     .help("Playback speed (\(speedLabel))")
                 }
 
-                Slider(
-                    value: Binding(
-                        get: { duration > 0 ? min(currentTime, duration) : 0 },
-                        set: { newVal in
-                            currentTime = newVal
-                            if let player {
-                                let cmTime = CMTime(seconds: newVal, preferredTimescale: 600)
-                                player.seek(to: cmTime, toleranceBefore: .zero, toleranceAfter: .zero)
-                            }
-                        }
-                    ),
-                    in: 0...max(duration, 1),
-                    onEditingChanged: { editing in
-                        isScrubbing = editing
+                // Sleek custom Clarity progress track (replaces dated macOS white-knob Slider)
+                GeometryReader { barGeo in
+                    let fraction = duration > 0 ? min(max(currentTime / duration, 0), 1) : 0
+                    ZStack(alignment: .leading) {
+                        Capsule(style: .circular)
+                            .fill(ClarityTokens.Colors.separator)
+                            .frame(height: 4)
+                        Capsule(style: .circular)
+                            .fill(ClarityTokens.Colors.accent)
+                            .frame(width: max(fraction > 0 ? 6 : 0, barGeo.size.width * fraction), height: 4)
                     }
-                )
-                .controlSize(.mini)
-                .disabled(player == nil || duration <= 0)
+                    .frame(height: 12)
+                    .contentShape(Rectangle())
+                    .gesture(
+                        DragGesture(minimumDistance: 0)
+                            .onChanged { value in
+                                guard player != nil, duration > 0, barGeo.size.width > 0 else { return }
+                                isScrubbing = true
+                                let ratio = min(max(value.location.x / barGeo.size.width, 0), 1)
+                                let target = Double(ratio) * duration
+                                currentTime = target
+                                let cmTime = CMTime(seconds: target, preferredTimescale: 600)
+                                player?.seek(to: cmTime, toleranceBefore: .zero, toleranceAfter: .zero)
+                            }
+                            .onEnded { _ in
+                                isScrubbing = false
+                            }
+                    )
+                }
+                .frame(height: 12)
 
                 HStack {
                     Text(AVPlayableFileResolver.formatDuration(currentTime))
@@ -488,7 +526,7 @@ public struct InlineAudioPlayerView: View {
                     }
                 }
             }
-            .frame(width: 240)
+            .frame(width: 244)
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 10)

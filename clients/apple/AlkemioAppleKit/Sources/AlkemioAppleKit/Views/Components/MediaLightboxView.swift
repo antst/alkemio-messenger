@@ -77,6 +77,7 @@ public struct MediaLightboxView: View {
     public let galleryOverride: [LightboxMediaItem]?
     public let previewImageOverride: Image?
     public let previewImageSizeOverride: CGSize?
+    public let previewLocalURLOverride: URL?
     public let onDismiss: () -> Void
 
     @State private var currentItem: LightboxMediaItem
@@ -85,6 +86,7 @@ public struct MediaLightboxView: View {
     @State private var loadedImageSize: CGSize = .zero
     @State private var videoPlayer: AVPlayer?
     @State private var videoPlaybackId = UUID()
+    @State private var videoPlaybackObserver: NSKeyValueObservation?
 
     /// `nil` means Fit-to-Window; non-nil is an explicit zoom scale (`1.0` = 100%, up to `8.0` = 800%).
     @State private var explicitZoomScale: CGFloat? = nil
@@ -106,6 +108,7 @@ public struct MediaLightboxView: View {
         galleryOverride: [LightboxMediaItem]? = nil,
         previewImageOverride: Image? = nil,
         previewImageSizeOverride: CGSize? = nil,
+        previewLocalURLOverride: URL? = nil,
         onDismiss: @escaping () -> Void
     ) {
         self.initialMedia = media
@@ -113,10 +116,15 @@ public struct MediaLightboxView: View {
         self.galleryOverride = galleryOverride
         self.previewImageOverride = previewImageOverride
         self.previewImageSizeOverride = previewImageSizeOverride
+        self.previewLocalURLOverride = previewLocalURLOverride
         self.onDismiss = onDismiss
         _currentItem = State(initialValue: media)
+        _localURL = State(initialValue: previewLocalURLOverride)
         _loadedImage = State(initialValue: previewImageOverride)
         _loadedImageSize = State(initialValue: previewImageSizeOverride ?? .zero)
+        if media.isVideo, let previewLocalURLOverride {
+            _videoPlayer = State(initialValue: AVPlayer(url: previewLocalURLOverride))
+        }
     }
 
     private var galleryItems: [LightboxMediaItem] {
@@ -267,10 +275,10 @@ public struct MediaLightboxView: View {
                         .foregroundStyle(.white.opacity(0.9))
                         .padding(.horizontal, 14)
                         .padding(.vertical, 6)
-                        .background(ClarityTokens.Colors.surfaceHud, in: Capsule(style: .continuous))
+                        .background(ClarityTokens.Colors.surfaceHud, in: Capsule(style: .circular))
                         .overlay(
-                            Capsule(style: .continuous)
-                                .stroke(Color.white.opacity(0.14), lineWidth: 1)
+                            Capsule(style: .circular)
+                                .strokeBorder(Color.white.opacity(0.14), lineWidth: 1)
                         )
                         .padding(.bottom, 18)
                         .opacity(hudVisible ? 1 : 0)
@@ -471,12 +479,13 @@ public struct MediaLightboxView: View {
                     .foregroundStyle(.white.opacity(0.68))
                 }
             }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 7)
-            .background(ClarityTokens.Colors.surfaceHud, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .padding(.leading, 8)
+            .padding(.trailing, 14)
+            .frame(height: 40)
+            .background(ClarityTokens.Colors.surfaceHud, in: Capsule(style: .circular))
             .overlay(
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .stroke(Color.white.opacity(0.12), lineWidth: 1)
+                Capsule(style: .circular)
+                    .strokeBorder(Color.white.opacity(0.14), lineWidth: 1)
             )
 
             Spacer(minLength: 16)
@@ -545,12 +554,12 @@ public struct MediaLightboxView: View {
                     onDismiss()
                 }
             }
-            .padding(.horizontal, 8)
-            .padding(.vertical, 6)
-            .background(ClarityTokens.Colors.surfaceHud, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .padding(.horizontal, 10)
+            .frame(height: 40)
+            .background(ClarityTokens.Colors.surfaceHud, in: Capsule(style: .circular))
             .overlay(
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .stroke(Color.white.opacity(0.12), lineWidth: 1)
+                Capsule(style: .circular)
+                    .strokeBorder(Color.white.opacity(0.14), lineWidth: 1)
             )
         }
     }
@@ -641,10 +650,20 @@ public struct MediaLightboxView: View {
     }
 
     private func loadCurrentMedia() async {
-        if previewImageOverride != nil && currentItem.id == initialMedia.id {
-            loadedImage = previewImageOverride
-            loadedImageSize = previewImageSizeOverride ?? .zero
-            return
+        if currentItem.id == initialMedia.id {
+            if previewImageOverride != nil {
+                localURL = previewLocalURLOverride
+                loadedImage = previewImageOverride
+                loadedImageSize = previewImageSizeOverride ?? .zero
+                return
+            }
+            if currentItem.isVideo, let previewLocalURLOverride {
+                localURL = previewLocalURLOverride
+                if videoPlayer == nil {
+                    videoPlayer = AVPlayer(url: previewLocalURLOverride)
+                }
+                return
+            }
         }
         localURL = nil
         loadedImage = nil
@@ -656,7 +675,12 @@ public struct MediaLightboxView: View {
         if let cached = store.cachedMediaURL(mxcUri: targetMxc, thumbWidth: nil, thumbHeight: nil) {
             resolved = cached
         } else {
-            resolved = await store.resolveMediaURL(mxcUri: targetMxc, thumbWidth: nil, thumbHeight: nil)
+            resolved = await store.resolveMediaURL(
+                mxcUri: targetMxc,
+                thumbWidth: nil,
+                thumbHeight: nil,
+                cancelOnTaskCancellation: true
+            )
         }
         guard !Task.isCancelled, currentItem.mxcUri == targetMxc, let resolved else { return }
         localURL = resolved
@@ -669,6 +693,12 @@ public struct MediaLightboxView: View {
             )
             let player = AVPlayer(url: playable)
             videoPlayer = player
+            videoPlaybackObserver = MediaPlaybackCoordinator.shared.observe(
+                player: player,
+                id: videoPlaybackId
+            ) {
+                player.pause()
+            }
             MediaPlaybackCoordinator.shared.activate(id: videoPlaybackId) {
                 player.pause()
             }
@@ -696,6 +726,8 @@ public struct MediaLightboxView: View {
     }
 
     private func teardownVideoPlayer() {
+        videoPlaybackObserver?.invalidate()
+        videoPlaybackObserver = nil
         MediaPlaybackCoordinator.shared.deactivate(id: videoPlaybackId)
         videoPlayer?.pause()
         videoPlayer?.replaceCurrentItem(with: nil)

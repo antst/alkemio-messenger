@@ -26,11 +26,12 @@ public struct TimelineView: View {
     // Timeline-level overlay state (§3.5 Floating Hover Toolbar, §3.6 Pill-Anchored Reaction Popover)
     @State private var overlayBridge = TimelineOverlayCoordinateBridge()
     @State private var timelineViewportSize: CGSize = .zero
-    @State private var hoveredRow: (item: FfiTimelineItem, isOutgoing: Bool, rect: CGRect)?
+    @State private var hoveredRow: (messageId: String, isOutgoing: Bool, rect: CGRect)?
     @State private var hoverShowTask: Task<Void, Never>?
     @State private var hoverHideTask: Task<Void, Never>?
     @State private var isPointerInHoverToolbar: Bool = false
     @State private var reactionPopoverTarget: (item: FfiTimelineItem, initialEmoji: String?, anchorRect: CGRect)?
+    @State private var reactionPopoverSelectedEmoji: String?
     @State private var reactionPopoverSenders: [FfiReactionSender] = []
     @State private var reactionPopoverLoading: Bool = false
     @State private var reactionPopoverError: String?
@@ -1000,7 +1001,8 @@ private extension TimelineView {
     var timelineFloatingOverlays: some View {
         // 1. Non-colliding Floating Hover Toolbar above hovered row's top-right edge
         if let hovered = hoveredRow,
-           !hovered.item.isRedacted,
+           let liveHoveredItem = store.timeline.first(where: { $0.id == hovered.messageId }),
+           !liveHoveredItem.isRedacted,
            reactionPopoverTarget == nil,
            emojiPickerTarget == nil,
            timelineViewportSize.width > 0,
@@ -1011,37 +1013,56 @@ private extension TimelineView {
                 containerSize: timelineViewportSize
             )
             FloatingHoverToolbarView(
-                item: hovered.item,
+                item: liveHoveredItem,
                 isOutgoing: hovered.isOutgoing,
                 onQuickReact: { emoji in
+                    guard let current = store.timeline.first(where: { $0.id == hovered.messageId }), !current.isRedacted else { return }
                     RecentEmojiStore.shared.record(emoji)
-                    Task { await store.toggleReaction(on: hovered.item, emoji: emoji) }
+                    Task { await store.toggleReaction(on: current, emoji: emoji) }
                 },
                 onOpenEmojiPicker: {
+                    guard let current = store.timeline.first(where: { $0.id == hovered.messageId }), !current.isRedacted else { return }
                     let anchor = CGRect(
                         x: toolbarOrigin.x + ClarityTokens.Layout.hoverToolbarWidth * 0.5,
                         y: toolbarOrigin.y,
                         width: 28,
                         height: ClarityTokens.Layout.hoverToolbarHeight
                     )
-                    openEmojiPicker(for: hovered.item, anchorRect: anchor)
+                    openEmojiPicker(for: current, anchorRect: anchor)
                 },
-                onReply: { store.beginReply(to: hovered.item) },
-                onOpenThread: { store.openThread(rootMessageId: hovered.item.id) },
-                onForward: { store.forwardMessageTarget = hovered.item },
-                onCopy: { copyPlainText(hovered.item.bodyPlain) },
+                onReply: {
+                    guard let current = store.timeline.first(where: { $0.id == hovered.messageId }), !current.isRedacted else { return }
+                    store.beginReply(to: current)
+                },
+                onOpenThread: {
+                    guard let current = store.timeline.first(where: { $0.id == hovered.messageId }), !current.isRedacted else { return }
+                    store.openThread(rootMessageId: current.id)
+                },
+                onForward: {
+                    guard let current = store.timeline.first(where: { $0.id == hovered.messageId }), !current.isRedacted else { return }
+                    store.forwardMessageTarget = current
+                },
+                onCopy: {
+                    guard let current = store.timeline.first(where: { $0.id == hovered.messageId }), !current.isRedacted else { return }
+                    copyPlainText(current.bodyPlain)
+                },
                 onInspectReactions: {
+                    guard let current = store.timeline.first(where: { $0.id == hovered.messageId }), !current.isRedacted else { return }
                     let anchor = CGRect(
                         x: toolbarOrigin.x,
                         y: toolbarOrigin.y,
                         width: ClarityTokens.Layout.hoverToolbarWidth,
                         height: ClarityTokens.Layout.hoverToolbarHeight
                     )
-                    openReactionPopover(for: hovered.item, initialEmoji: nil, anchorRect: anchor)
+                    openReactionPopover(for: current, initialEmoji: nil, anchorRect: anchor)
                 },
-                onEdit: { store.beginEdit(item: hovered.item) },
+                onEdit: {
+                    guard let current = store.timeline.first(where: { $0.id == hovered.messageId }), !current.isRedacted else { return }
+                    store.beginEdit(item: current)
+                },
                 onDelete: {
-                    pendingDeleteTarget = (item: hovered.item, sessionEpoch: store.sessionEpoch)
+                    guard let current = store.timeline.first(where: { $0.id == hovered.messageId }), !current.isRedacted else { return }
+                    pendingDeleteTarget = (item: current, sessionEpoch: store.sessionEpoch)
                 },
                 onHoverChanged: { hoveringToolbar in
                     isPointerInHoverToolbar = hoveringToolbar
@@ -1067,12 +1088,10 @@ private extension TimelineView {
             let expectedRows: Int = {
                 if reactionPopoverLoading { return Int(ClarityTokens.Layout.reactionPopoverMinRows) }
                 if reactionPopoverError != nil { return Int(ClarityTokens.Layout.reactionPopoverMinRows) }
-                if let initial = target.initialEmoji {
-                    let count = reactionPopoverSenders.filter { $0.emojiKey == initial }.count
-                    return max(count, Int(liveItem.reactions.first(where: { $0.key == initial })?.count ?? 0))
+                if let activeEmoji = reactionPopoverSelectedEmoji {
+                    return reactionPopoverSenders.filter { $0.emojiKey == activeEmoji }.count
                 }
-                let groupSum = liveItem.reactions.reduce(0) { $0 + Int($1.count) }
-                return max(reactionPopoverSenders.count, groupSum)
+                return reactionPopoverSenders.count
             }()
             let popoverSize = CGSize(
                 width: ClarityTokens.Layout.reactionPopoverWidth,
@@ -1106,6 +1125,9 @@ private extension TimelineView {
                 onSelectActor: { actorId in
                     dismissReactionPopover()
                     Task { await store.openActorProfile(actorId: actorId) }
+                },
+                onSelectedEmojiChanged: { newEmoji in
+                    reactionPopoverSelectedEmoji = newEmoji
                 }
             )
             .offset(x: origin.x, y: origin.y)
@@ -1168,22 +1190,23 @@ private extension TimelineView {
         if hovering {
             hoverHideTask?.cancel()
             hoverHideTask = nil
-            if hoveredRow?.item.id == item.id {
-                hoveredRow = (item: item, isOutgoing: isOutgoing, rect: rect)
+            if hoveredRow?.messageId == item.id {
+                hoveredRow = (messageId: item.id, isOutgoing: isOutgoing, rect: rect)
                 return
             }
             hoverShowTask?.cancel()
+            let targetMessageId = item.id
             hoverShowTask = Task { @MainActor in
                 try? await Task.sleep(for: .milliseconds(ClarityTokens.Motion.hoverToolbarShowMs))
                 guard !Task.isCancelled else { return }
                 withAnimation(ClarityTokens.Motion.fast) {
-                    hoveredRow = (item: item, isOutgoing: isOutgoing, rect: rect)
+                    hoveredRow = (messageId: targetMessageId, isOutgoing: isOutgoing, rect: rect)
                 }
             }
         } else {
             hoverShowTask?.cancel()
             hoverShowTask = nil
-            if hoveredRow?.item.id == item.id {
+            if hoveredRow?.messageId == item.id {
                 scheduleHoverToolbarHide()
             }
         }
@@ -1207,6 +1230,7 @@ private extension TimelineView {
             ? CGRect(x: timelineViewportSize.width * 0.5, y: timelineViewportSize.height * 0.5, width: 40, height: 26)
             : anchorRect
         reactionPopoverTarget = (item: item, initialEmoji: initialEmoji, anchorRect: safeAnchor)
+        reactionPopoverSelectedEmoji = initialEmoji
         loadReactionPopoverSenders(for: item, forceRefresh: false)
     }
 
@@ -1216,12 +1240,14 @@ private extension TimelineView {
         reactionPopoverError = nil
         let roomId = item.roomId
         let eventId = item.id
+        let expectedSignature = MessengerStore.reactionsSignature(for: item.reactions)
         let capturedSession = store.sessionEpoch
         reactionPopoverFetchTask = Task { @MainActor in
             do {
                 let loaded = try await store.fetchMessageReactions(
                     roomId: roomId,
                     targetEventId: eventId,
+                    expectedReactionsSignature: expectedSignature,
                     forceRefresh: forceRefresh
                 )
                 guard !Task.isCancelled,
@@ -1246,6 +1272,7 @@ private extension TimelineView {
         reactionPopoverFetchTask?.cancel()
         reactionPopoverFetchTask = nil
         reactionPopoverTarget = nil
+        reactionPopoverSelectedEmoji = nil
         reactionPopoverLoading = false
         reactionPopoverError = nil
     }

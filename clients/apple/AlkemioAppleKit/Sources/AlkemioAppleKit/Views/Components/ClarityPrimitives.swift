@@ -225,13 +225,12 @@ public enum ClarityAnchoredPlacement {
         margin: CGFloat = 8
     ) -> CGPoint {
         let desiredX = rowRect.maxX - toolbarSize.width - 12
-        let aboveY = rowRect.minY - toolbarSize.height + 6
+        let aboveY = rowRect.minY - toolbarSize.height / 2
         let rawY: CGFloat
         if aboveY >= margin {
             rawY = aboveY
         } else {
-            // Near the very top of the viewport: place just below the row's top edge on the right
-            // or below the row if there is room so it stays inside the viewport cleanly.
+            // Near the very top of the viewport: place cleanly below the row if there is room.
             let belowRowY = rowRect.maxY + 4
             if belowRowY + toolbarSize.height + margin <= containerSize.height {
                 rawY = belowRowY

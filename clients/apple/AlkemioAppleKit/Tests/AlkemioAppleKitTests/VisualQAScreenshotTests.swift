@@ -1,3 +1,4 @@
+import AVFoundation
 import AlkemioFFI
 import SwiftUI
 import XCTest
@@ -16,7 +17,7 @@ final class VisualQAScreenshotTests: XCTestCase {
     private static let envKey = "ALKEMIO_CAPTURE_VISUAL_QA"
     private static let canvasSize = CGSize(width: 1280, height: 820)
 
-    func testCaptureSlice2VisualQAScreenshots() throws {
+    func testCaptureSlice2VisualQAScreenshots() async throws {
         guard let outputDirPath = ProcessInfo.processInfo.environment[Self.envKey],
               !outputDirPath.isEmpty
         else {
@@ -26,203 +27,98 @@ final class VisualQAScreenshotTests: XCTestCase {
         let outputDir = URL(fileURLWithPath: outputDirPath, isDirectory: true)
         try FileManager.default.createDirectory(at: outputDir, withIntermediateDirectories: true)
 
+        let tempAssetsDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("alkemio-visual-qa-assets-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempAssetsDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempAssetsDir) }
+
         let store = MessengerStore(
             dataDir: NSTemporaryDirectory() + "alkemio-visual-qa-\(UUID().uuidString)",
             secureStore: VisualQAInMemorySecureStore(),
             oauthAuthorizer: VisualQANoopOAuthAuthorizer()
         )
 
-        // 1. Reaction popover anchored on bottom message (Light & Dark)
+        // 1. Reaction popover anchored directly to the real measured bottom-message pill (Light & Dark)
         try capture(
-            reactionPopoverBottomMessageFixture(store: store),
+            MeasuredReactionPopoverFixture(store: store, canvasSize: Self.canvasSize),
             name: "01-reaction-popover-bottom-msg-light.png",
             appearance: .aqua,
             to: outputDir
         )
         try capture(
-            reactionPopoverBottomMessageFixture(store: store),
+            MeasuredReactionPopoverFixture(store: store, canvasSize: Self.canvasSize),
             name: "01-reaction-popover-bottom-msg-dark.png",
             appearance: .darkAqua,
             to: outputDir
         )
 
-        // 2. Non-colliding Floating Hover Toolbar over short message (Light & Dark)
+        // 2. Non-colliding Floating Hover Toolbar centered on real measured short-message row (Light & Dark)
         try capture(
-            hoverToolbarShortMessageFixture(store: store),
+            MeasuredHoverToolbarFixture(store: store, canvasSize: Self.canvasSize),
             name: "02-hover-toolbar-short-msg-light.png",
             appearance: .aqua,
             to: outputDir
         )
         try capture(
-            hoverToolbarShortMessageFixture(store: store),
+            MeasuredHoverToolbarFixture(store: store, canvasSize: Self.canvasSize),
             name: "02-hover-toolbar-short-msg-dark.png",
             appearance: .darkAqua,
             to: outputDir
         )
 
-        // 3. Full-window Fit-to-Window Image Lightbox on large 2400x1600 synthetic image (Light & Dark)
+        // 3. Full-window Fit-to-Window Image Lightbox with real local file URL (Copy/Save/Share active!)
         let syntheticLargeImage = makeSyntheticLandscapeImage(width: 2400, height: 1600)
+        let imageFileURL = tempAssetsDir.appendingPathComponent("alkemio-clarity-architecture-2400x1600.png")
+        if let tiff = syntheticLargeImage.tiffRepresentation,
+           let rep = NSBitmapImageRep(data: tiff),
+           let png = rep.representation(using: .png, properties: [:])
+        {
+            try png.write(to: imageFileURL)
+        }
         try capture(
-            lightboxImageFixture(store: store, image: syntheticLargeImage),
+            lightboxImageFixture(store: store, image: syntheticLargeImage, localURL: imageFileURL),
             name: "03-lightbox-image-fit-light.png",
             appearance: .aqua,
             to: outputDir
         )
         try capture(
-            lightboxImageFixture(store: store, image: syntheticLargeImage),
+            lightboxImageFixture(store: store, image: syntheticLargeImage, localURL: imageFileURL),
             name: "03-lightbox-image-fit-dark.png",
             appearance: .darkAqua,
             to: outputDir
         )
 
-        // 4. Full-window Video Lightbox stage (Dark)
+        // 4. Full-window Video Lightbox with a real generated 1s MP4 (actual VideoPlayer + controls!)
+        let videoFileURL = tempAssetsDir.appendingPathComponent("clarity-slice2-walkthrough.mp4")
+        try await generateSyntheticMP4(to: videoFileURL, width: 1280, height: 720)
         try capture(
-            lightboxVideoFixture(store: store),
+            lightboxVideoFixture(store: store, localURL: videoFileURL),
             name: "04-lightbox-video-player-dark.png",
             appearance: .darkAqua,
-            to: outputDir
+            to: outputDir,
+            settleSeconds: 0.25
         )
 
-        // 5. Inline Audio (with 1×/1.5×/2× speed pill) + Inline Video (with lightbox expand button) cards (Light)
+        // 5. Inline Audio (sleek Clarity progress bar + 1× speed pill) + Inline Video cards (Light)
         try capture(
             inlineMediaCardsFixture(store: store),
             name: "05-inline-audio-video-cards-light.png",
             appearance: .aqua,
             to: outputDir
         )
+
+        // 6. Multi-line reaction pill wrapping (14 pills cleanly wrapped via ClarityFlowLayout)
+        try capture(
+            multiLineReactionWrappingFixture(store: store),
+            name: "06-reaction-pills-wrapping-light.png",
+            appearance: .aqua,
+            to: outputDir
+        )
     }
 
-    // MARK: - Synthetic Fixtures
+    // MARK: - Lightbox & Inline Fixtures
 
-    private func reactionPopoverBottomMessageFixture(store: MessengerStore) -> some View {
-        let reactions: [FfiReactionGroup] = [
-            FfiReactionGroup(key: "👍", count: 4, reactedByMe: true, myReactionEventId: "r1", previewSenders: ["Elena Vance", "Marcus Chen", "Priya Patel"]),
-            FfiReactionGroup(key: "❤️", count: 2, reactedByMe: false, myReactionEventId: nil, previewSenders: ["Lucas Meyer", "Sofia Lind"]),
-            FfiReactionGroup(key: "🎉", count: 2, reactedByMe: true, myReactionEventId: "r2", previewSenders: ["Elena Vance", "Noah Brooks"]),
-            FfiReactionGroup(key: "🔥", count: 1, reactedByMe: false, myReactionEventId: nil, previewSenders: ["Hannah Kim"]),
-        ]
-        let senders: [FfiReactionSender] = [
-            FfiReactionSender(emojiKey: "👍", actorId: "actor-me", displayName: "Elena Vance", avatarMxc: nil, avatarMonogram: "EV", avatarColorIndex: 0, eventId: "e1", timestampMs: 1_766_145_610_000),
-            FfiReactionSender(emojiKey: "👍", actorId: "actor-2", displayName: "Marcus Chen", avatarMxc: nil, avatarMonogram: "MC", avatarColorIndex: 1, eventId: "e2", timestampMs: 1_766_145_620_000),
-            FfiReactionSender(emojiKey: "👍", actorId: "actor-3", displayName: "Priya Patel", avatarMxc: nil, avatarMonogram: "PP", avatarColorIndex: 2, eventId: "e3", timestampMs: 1_766_145_630_000),
-            FfiReactionSender(emojiKey: "👍", actorId: "actor-4", displayName: "Lucas Meyer", avatarMxc: nil, avatarMonogram: "LM", avatarColorIndex: 3, eventId: "e4", timestampMs: 1_766_145_640_000),
-            FfiReactionSender(emojiKey: "❤️", actorId: "actor-4", displayName: "Lucas Meyer", avatarMxc: nil, avatarMonogram: "LM", avatarColorIndex: 3, eventId: "e5", timestampMs: 1_766_145_650_000),
-            FfiReactionSender(emojiKey: "❤️", actorId: "actor-5", displayName: "Sofia Lind", avatarMxc: nil, avatarMonogram: "SL", avatarColorIndex: 4, eventId: "e6", timestampMs: 1_766_145_660_000),
-            FfiReactionSender(emojiKey: "🎉", actorId: "actor-me", displayName: "Elena Vance", avatarMxc: nil, avatarMonogram: "EV", avatarColorIndex: 0, eventId: "e7", timestampMs: 1_766_145_670_000),
-            FfiReactionSender(emojiKey: "🎉", actorId: "actor-6", displayName: "Noah Brooks", avatarMxc: nil, avatarMonogram: "NB", avatarColorIndex: 5, eventId: "e8", timestampMs: 1_766_145_680_000),
-            FfiReactionSender(emojiKey: "🔥", actorId: "actor-7", displayName: "Hannah Kim", avatarMxc: nil, avatarMonogram: "HK", avatarColorIndex: 6, eventId: "e9", timestampMs: 1_766_145_690_000),
-        ]
-        let bottomMsg = makeSyntheticItem(
-            id: "msg-bottom",
-            senderName: "Marcus Chen",
-            monogram: "MC",
-            colorIndex: 1,
-            body: "Shipped the Clarity design tokens and updated the media lightbox spec — let me know how it feels!",
-            reactions: reactions
-        )
-        let pillAnchor = CGRect(x: 84, y: 740, width: 52, height: 26)
-        let popoverSize = CGSize(
-            width: ClarityTokens.Layout.reactionPopoverWidth,
-            height: ClarityAnchoredPlacement.reactionPopoverHeight(rowCount: senders.count)
-        )
-        let popoverOrigin = ClarityAnchoredPlacement.popoverOrigin(
-            anchor: pillAnchor,
-            contentSize: popoverSize,
-            containerSize: Self.canvasSize
-        )
-
-        return ZStack(alignment: .topLeading) {
-            ClarityTokens.Colors.surfaceCanvas
-            VStack(alignment: .leading, spacing: 0) {
-                mockHeader(title: "Product Design", subtitle: "7 people")
-                Divider()
-                Spacer()
-                VStack(alignment: .leading, spacing: 14) {
-                    mockMessageBlock(name: "Priya Patel", monogram: "PP", colorIndex: 2, time: "14:12", text: "Just reviewed the dark mode contrast tokens — all primary text passes WCAG AA cleanly.")
-                    mockMessageBlock(name: "Lucas Meyer", monogram: "LM", colorIndex: 3, time: "14:15", text: "Awesome! Also verified the reaction pill wrapping at narrow widths.")
-                    VStack(alignment: .leading, spacing: 6) {
-                        mockMessageBlock(name: "Marcus Chen", monogram: "MC", colorIndex: 1, time: "14:18", text: bottomMsg.bodyPlain)
-                        ReactionPillsBarView(
-                            item: bottomMsg,
-                            isRowHovered: true,
-                            coordinateSpaceName: "qa",
-                            store: store,
-                            onToggleReaction: { _ in },
-                            onInspectReactions: { _, _ in },
-                            onOpenEmojiPicker: { _ in }
-                        )
-                        .padding(.leading, 44)
-                    }
-                }
-                .padding(.horizontal, 28)
-                .padding(.bottom, 24)
-            }
-
-            ReactionPopoverView(
-                reactions: reactions,
-                senders: senders,
-                isLoading: false,
-                loadError: nil,
-                currentActorId: "actor-me",
-                store: store,
-                initialFilterEmoji: nil,
-                onRetry: {},
-                onSelectActor: { _ in }
-            )
-            .offset(x: popoverOrigin.x, y: popoverOrigin.y)
-        }
-        .frame(width: Self.canvasSize.width, height: Self.canvasSize.height)
-    }
-
-    private func hoverToolbarShortMessageFixture(store: MessengerStore) -> some View {
-        let shortItem = makeSyntheticItem(
-            id: "msg-short",
-            senderName: "Sofia Lind",
-            monogram: "SL",
-            colorIndex: 4,
-            body: "go )",
-            reactions: []
-        )
-        let rowRect = CGRect(x: 28, y: 244, width: Self.canvasSize.width - 56, height: 54)
-        let toolbarOrigin = ClarityAnchoredPlacement.hoverToolbarOrigin(
-            rowRect: rowRect,
-            containerSize: Self.canvasSize
-        )
-
-        return ZStack(alignment: .topLeading) {
-            ClarityTokens.Colors.surfaceCanvas
-            VStack(alignment: .leading, spacing: 0) {
-                mockHeader(title: "Sofia Lind", subtitle: "Online")
-                Divider()
-                VStack(alignment: .leading, spacing: 14) {
-                    mockMessageBlock(name: "Elena Vance", monogram: "EV", colorIndex: 0, time: "11:54", text: "Can chat in 5 min — does that work for you?")
-                    mockMessageBlock(name: "Sofia Lind", monogram: "SL", colorIndex: 4, time: "11:54", text: "go )", highlightedHover: true)
-                    mockMessageBlock(name: "Elena Vance", monogram: "EV", colorIndex: 0, time: "11:56", text: "Starting a call now!")
-                }
-                .padding(.horizontal, 28)
-                .padding(.top, 120)
-                Spacer()
-            }
-
-            FloatingHoverToolbarView(
-                item: shortItem,
-                isOutgoing: false,
-                onQuickReact: { _ in },
-                onOpenEmojiPicker: {},
-                onReply: {},
-                onOpenThread: {},
-                onForward: {},
-                onCopy: {},
-                onInspectReactions: {},
-                onEdit: {},
-                onDelete: {}
-            )
-            .offset(x: toolbarOrigin.x, y: toolbarOrigin.y)
-        }
-        .frame(width: Self.canvasSize.width, height: Self.canvasSize.height)
-    }
-
-    private func lightboxImageFixture(store: MessengerStore, image: NSImage) -> some View {
+    private func lightboxImageFixture(store: MessengerStore, image: NSImage, localURL: URL) -> some View {
         let item = LightboxMediaItem(
             mxcUri: "mxc://example.org/architecture-diagram",
             filename: "alkemio-clarity-architecture-2400x1600.png",
@@ -247,12 +143,13 @@ final class VisualQAScreenshotTests: XCTestCase {
             galleryOverride: gallery,
             previewImageOverride: Image(nsImage: image),
             previewImageSizeOverride: CGSize(width: 2400, height: 1600),
+            previewLocalURLOverride: localURL,
             onDismiss: {}
         )
         .frame(width: Self.canvasSize.width, height: Self.canvasSize.height)
     }
 
-    private func lightboxVideoFixture(store: MessengerStore) -> some View {
+    private func lightboxVideoFixture(store: MessengerStore, localURL: URL) -> some View {
         let item = LightboxMediaItem(
             mxcUri: "mxc://example.org/release-walkthrough",
             filename: "clarity-slice2-walkthrough.mp4",
@@ -273,6 +170,7 @@ final class VisualQAScreenshotTests: XCTestCase {
             media: item,
             store: store,
             galleryOverride: gallery,
+            previewLocalURLOverride: localURL,
             onDismiss: {}
         )
         .frame(width: Self.canvasSize.width, height: Self.canvasSize.height)
@@ -280,11 +178,11 @@ final class VisualQAScreenshotTests: XCTestCase {
 
     private func inlineMediaCardsFixture(store: MessengerStore) -> some View {
         VStack(alignment: .leading, spacing: 0) {
-            mockHeader(title: "Media & Voice Notes", subtitle: "3 people")
+            VisualQAChrome.header(title: "Media & Voice Notes", subtitle: "3 people")
             Divider()
-            VStack(alignment: .leading, spacing: 20) {
+            VStack(alignment: .leading, spacing: 22) {
                 VStack(alignment: .leading, spacing: 8) {
-                    Text("Voice Note & Audio Player (1× / 1.5× / 2× speed toggle)")
+                    Text("Voice Message (Clarity progress track + 1× / 1.5× / 2× speed toggle)")
                         .font(ClarityTokens.Typography.rowTitle.font)
                         .foregroundStyle(ClarityTokens.Colors.textSecondary)
                     InlineAudioPlayerView(
@@ -292,12 +190,14 @@ final class VisualQAScreenshotTests: XCTestCase {
                         filename: "standup-summary.m4a",
                         mimeType: "audio/mp4",
                         isVoiceNote: true,
-                        store: store
+                        store: store,
+                        initialCurrentTime: 14,
+                        initialDuration: 42
                     )
                 }
 
                 VStack(alignment: .leading, spacing: 8) {
-                    Text("Inline Video Card (with Expand-to-Lightbox button)")
+                    Text("Inline Video Card (centered Play + Expand-to-Lightbox button)")
                         .font(ClarityTokens.Typography.rowTitle.font)
                         .foregroundStyle(ClarityTokens.Colors.textSecondary)
                     InlineVideoPlayerView(
@@ -316,9 +216,376 @@ final class VisualQAScreenshotTests: XCTestCase {
         .frame(width: Self.canvasSize.width, height: Self.canvasSize.height)
     }
 
-    // MARK: - Helpers
+    private func multiLineReactionWrappingFixture(store: MessengerStore) -> some View {
+        let manyReactions: [FfiReactionGroup] = [
+            FfiReactionGroup(key: "👍", count: 12, reactedByMe: true, myReactionEventId: "r1", previewSenders: ["Elena Vance", "Marcus Chen"]),
+            FfiReactionGroup(key: "❤️", count: 8, reactedByMe: false, myReactionEventId: nil, previewSenders: ["Priya Patel"]),
+            FfiReactionGroup(key: "🎉", count: 6, reactedByMe: true, myReactionEventId: "r2", previewSenders: ["Elena Vance"]),
+            FfiReactionGroup(key: "🔥", count: 5, reactedByMe: false, myReactionEventId: nil, previewSenders: ["Lucas Meyer"]),
+            FfiReactionGroup(key: "🚀", count: 4, reactedByMe: false, myReactionEventId: nil, previewSenders: ["Sofia Lind"]),
+            FfiReactionGroup(key: "👏", count: 4, reactedByMe: false, myReactionEventId: nil, previewSenders: ["Noah Brooks"]),
+            FfiReactionGroup(key: "🙌", count: 3, reactedByMe: false, myReactionEventId: nil, previewSenders: ["Hannah Kim"]),
+            FfiReactionGroup(key: "✨", count: 3, reactedByMe: true, myReactionEventId: "r3", previewSenders: ["Elena Vance"]),
+            FfiReactionGroup(key: "💡", count: 2, reactedByMe: false, myReactionEventId: nil, previewSenders: ["Marcus Chen"]),
+            FfiReactionGroup(key: "🎯", count: 2, reactedByMe: false, myReactionEventId: nil, previewSenders: ["Priya Patel"]),
+            FfiReactionGroup(key: "🤝", count: 2, reactedByMe: false, myReactionEventId: nil, previewSenders: ["Lucas Meyer"]),
+            FfiReactionGroup(key: "😍", count: 1, reactedByMe: false, myReactionEventId: nil, previewSenders: ["Sofia Lind"]),
+            FfiReactionGroup(key: "🥳", count: 1, reactedByMe: false, myReactionEventId: nil, previewSenders: ["Noah Brooks"]),
+            FfiReactionGroup(key: "💯", count: 1, reactedByMe: false, myReactionEventId: nil, previewSenders: ["Hannah Kim"]),
+        ]
+        let item = VisualQAChrome.makeItem(
+            id: "msg-wrap",
+            senderName: "Elena Vance",
+            monogram: "EV",
+            colorIndex: 0,
+            body: "Alkemio Clarity Slice 2 is live for internal dogfooding — try the pill-anchored reaction popover, hover toolbar, and full-window lightbox!",
+            reactions: manyReactions
+        )
+        return VStack(alignment: .leading, spacing: 0) {
+            VisualQAChrome.header(title: "Design Announcements", subtitle: "24 people")
+            Divider()
+            VStack(alignment: .leading, spacing: 10) {
+                VisualQAChrome.messageBlock(
+                    name: "Elena Vance",
+                    monogram: "EV",
+                    colorIndex: 0,
+                    time: "15:02",
+                    text: item.bodyPlain
+                )
+                ReactionPillsBarView(
+                    item: item,
+                    isRowHovered: true,
+                    coordinateSpaceName: "qa-wrap",
+                    store: store,
+                    onToggleReaction: { _ in },
+                    onInspectReactions: { _, _ in },
+                    onOpenEmojiPicker: { _ in }
+                )
+                .frame(maxWidth: 460, alignment: .leading)
+                .padding(.leading, 52)
+            }
+            .padding(28)
+            Spacer()
+            VisualQAChrome.composerBar(placeholder: "Message Design Announcements")
+        }
+        .background(ClarityTokens.Colors.surfaceCanvas)
+        .frame(width: Self.canvasSize.width, height: Self.canvasSize.height)
+    }
 
-    private func mockHeader(title: String, subtitle: String) -> some View {
+    // MARK: - Synthetic Asset Generators
+
+    private func makeSyntheticLandscapeImage(width: Int, height: Int) -> NSImage {
+        let size = NSSize(width: width, height: height)
+        let image = NSImage(size: size)
+        image.lockFocus()
+        let rect = NSRect(origin: .zero, size: size)
+        let gradient = NSGradient(
+            starting: NSColor(srgbRed: 0.04, green: 0.28, blue: 0.36, alpha: 1.0),
+            ending: NSColor(srgbRed: 0.12, green: 0.54, blue: 0.62, alpha: 1.0)
+        )
+        gradient?.draw(in: rect, angle: -35)
+
+        NSColor.white.withAlphaComponent(0.25).setStroke()
+        let borderPath = NSBezierPath(roundedRect: rect.insetBy(dx: 40, dy: 40), xRadius: 32, yRadius: 32)
+        borderPath.lineWidth = 8
+        borderPath.stroke()
+
+        let titleAttrs: [NSAttributedString.Key: Any] = [
+            .font: NSFont.systemFont(ofSize: 96, weight: .bold),
+            .foregroundColor: NSColor.white,
+        ]
+        let subtitleAttrs: [NSAttributedString.Key: Any] = [
+            .font: NSFont.monospacedSystemFont(ofSize: 44, weight: .medium),
+            .foregroundColor: NSColor.white.withAlphaComponent(0.85),
+        ]
+        NSAttributedString(string: "Alkemio Clarity", attributes: titleAttrs)
+            .draw(at: NSPoint(x: 820, y: 860))
+        NSAttributedString(string: "2400 × 1600 Fit-to-Window Test Frame", attributes: subtitleAttrs)
+            .draw(at: NSPoint(x: 690, y: 760))
+        image.unlockFocus()
+        return image
+    }
+
+    private func generateSyntheticMP4(to outputURL: URL, width: Int, height: Int) async throws {
+        let writer = try AVAssetWriter(outputURL: outputURL, fileType: .mp4)
+        let settings: [String: Any] = [
+            AVVideoCodecKey: AVVideoCodecType.h264,
+            AVVideoWidthKey: width,
+            AVVideoHeightKey: height,
+        ]
+        let input = AVAssetWriterInput(mediaType: .video, outputSettings: settings)
+        let adaptor = AVAssetWriterInputPixelBufferAdaptor(
+            assetWriterInput: input,
+            sourcePixelBufferAttributes: [
+                kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
+                kCVPixelBufferWidthKey as String: width,
+                kCVPixelBufferHeightKey as String: height,
+            ]
+        )
+        writer.add(input)
+        writer.startWriting()
+        writer.startSession(atSourceTime: .zero)
+
+        var pixelBuffer: CVPixelBuffer?
+        let attrs: [String: Any] = [
+            kCVPixelBufferCGImageCompatibilityKey as String: true,
+            kCVPixelBufferCGBitmapContextCompatibilityKey as String: true,
+        ]
+        CVPixelBufferCreate(kCFAllocatorDefault, width, height, kCVPixelFormatType_32BGRA, attrs as CFDictionary, &pixelBuffer)
+        if let buffer = pixelBuffer {
+            CVPixelBufferLockBaseAddress(buffer, [])
+            if let ctx = CGContext(
+                data: CVPixelBufferGetBaseAddress(buffer),
+                width: width,
+                height: height,
+                bitsPerComponent: 8,
+                bytesPerRow: CVPixelBufferGetBytesPerRow(buffer),
+                space: CGColorSpaceCreateDeviceRGB(),
+                bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
+            ) {
+                let colors = [
+                    CGColor(srgbRed: 0.05, green: 0.20, blue: 0.27, alpha: 1.0),
+                    CGColor(srgbRed: 0.09, green: 0.44, blue: 0.52, alpha: 1.0),
+                ] as CFArray
+                if let gradient = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(), colors: colors, locations: [0, 1]) {
+                    ctx.drawLinearGradient(
+                        gradient,
+                        start: CGPoint(x: 0, y: 0),
+                        end: CGPoint(x: width, y: height),
+                        options: []
+                    )
+                }
+                ctx.setStrokeColor(CGColor(srgbRed: 1, green: 1, blue: 1, alpha: 0.22))
+                ctx.setLineWidth(4)
+                ctx.stroke(CGRect(x: 32, y: 32, width: width - 64, height: height - 64))
+            }
+            CVPixelBufferUnlockBaseAddress(buffer, [])
+
+            for frame in 0..<15 {
+                while !input.isReadyForMoreMediaData {
+                    try await Task.sleep(for: .milliseconds(5))
+                }
+                adaptor.append(buffer, withPresentationTime: CMTime(value: CMTimeValue(frame), timescale: 15))
+            }
+        }
+        input.markAsFinished()
+        await withCheckedContinuation { continuation in
+            writer.finishWriting {
+                continuation.resume()
+            }
+        }
+    }
+
+    private func capture<V: View>(
+        _ view: V,
+        name: String,
+        appearance: NSAppearance.Name,
+        to directory: URL,
+        settleSeconds: TimeInterval = 0.08
+    ) throws {
+        let wrapped = view
+            .tint(ClarityTokens.Colors.accent)
+            .environment(\.colorScheme, appearance == .darkAqua ? .dark : .light)
+
+        let hosting = NSHostingView(rootView: wrapped)
+        hosting.appearance = NSAppearance(named: appearance)
+        hosting.frame = NSRect(origin: .zero, size: Self.canvasSize)
+
+        let window = NSWindow(
+            contentRect: NSRect(origin: .zero, size: Self.canvasSize),
+            styleMask: [.borderless],
+            backing: .buffered,
+            defer: false
+        )
+        window.appearance = NSAppearance(named: appearance)
+        window.contentView = hosting
+        hosting.layoutSubtreeIfNeeded()
+        RunLoop.main.run(until: Date().addingTimeInterval(settleSeconds))
+        hosting.layoutSubtreeIfNeeded()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.04))
+
+        guard let rep = hosting.bitmapImageRepForCachingDisplay(in: hosting.bounds) else {
+            XCTFail("Failed to allocate bitmapImageRep for \(name)")
+            return
+        }
+        hosting.cacheDisplay(in: hosting.bounds, to: rep)
+        guard let pngData = rep.representation(using: .png, properties: [:]) else {
+            XCTFail("Failed to encode PNG for \(name)")
+            return
+        }
+        try pngData.write(to: directory.appendingPathComponent(name))
+    }
+}
+
+// MARK: - Self-Measuring Interactive Fixtures (Zero Hardcoded Coordinates)
+
+private struct MeasuredReactionPopoverFixture: View {
+    let store: MessengerStore
+    let canvasSize: CGSize
+
+    @State private var measuredPillRect: CGRect = .zero
+
+    private let reactions: [FfiReactionGroup] = [
+        FfiReactionGroup(key: "👍", count: 4, reactedByMe: true, myReactionEventId: "r1", previewSenders: ["Elena Vance", "Marcus Chen", "Priya Patel"]),
+        FfiReactionGroup(key: "❤️", count: 2, reactedByMe: false, myReactionEventId: nil, previewSenders: ["Lucas Meyer", "Sofia Lind"]),
+        FfiReactionGroup(key: "🎉", count: 2, reactedByMe: true, myReactionEventId: "r2", previewSenders: ["Elena Vance", "Noah Brooks"]),
+        FfiReactionGroup(key: "🔥", count: 1, reactedByMe: false, myReactionEventId: nil, previewSenders: ["Hannah Kim"]),
+    ]
+
+    private let senders: [FfiReactionSender] = [
+        FfiReactionSender(emojiKey: "👍", actorId: "actor-me", displayName: "Elena Vance", avatarMxc: nil, avatarMonogram: "EV", avatarColorIndex: 0, eventId: "e1", timestampMs: 1_766_145_610_000),
+        FfiReactionSender(emojiKey: "👍", actorId: "actor-2", displayName: "Marcus Chen", avatarMxc: nil, avatarMonogram: "MC", avatarColorIndex: 1, eventId: "e2", timestampMs: 1_766_145_620_000),
+        FfiReactionSender(emojiKey: "👍", actorId: "actor-3", displayName: "Priya Patel", avatarMxc: nil, avatarMonogram: "PP", avatarColorIndex: 2, eventId: "e3", timestampMs: 1_766_145_630_000),
+        FfiReactionSender(emojiKey: "👍", actorId: "actor-4", displayName: "Lucas Meyer", avatarMxc: nil, avatarMonogram: "LM", avatarColorIndex: 3, eventId: "e4", timestampMs: 1_766_145_640_000),
+        FfiReactionSender(emojiKey: "❤️", actorId: "actor-4", displayName: "Lucas Meyer", avatarMxc: nil, avatarMonogram: "LM", avatarColorIndex: 3, eventId: "e5", timestampMs: 1_766_145_650_000),
+        FfiReactionSender(emojiKey: "❤️", actorId: "actor-5", displayName: "Sofia Lind", avatarMxc: nil, avatarMonogram: "SL", avatarColorIndex: 4, eventId: "e6", timestampMs: 1_766_145_660_000),
+        FfiReactionSender(emojiKey: "🎉", actorId: "actor-me", displayName: "Elena Vance", avatarMxc: nil, avatarMonogram: "EV", avatarColorIndex: 0, eventId: "e7", timestampMs: 1_766_145_670_000),
+        FfiReactionSender(emojiKey: "🎉", actorId: "actor-6", displayName: "Noah Brooks", avatarMxc: nil, avatarMonogram: "NB", avatarColorIndex: 5, eventId: "e8", timestampMs: 1_766_145_680_000),
+        FfiReactionSender(emojiKey: "🔥", actorId: "actor-7", displayName: "Hannah Kim", avatarMxc: nil, avatarMonogram: "HK", avatarColorIndex: 6, eventId: "e9", timestampMs: 1_766_145_690_000),
+    ]
+
+    var body: some View {
+        let bottomMsg = VisualQAChrome.makeItem(
+            id: "msg-bottom",
+            senderName: "Marcus Chen",
+            monogram: "MC",
+            colorIndex: 1,
+            body: "Shipped the Clarity design tokens and updated the media lightbox spec — let me know how it feels!",
+            reactions: reactions
+        )
+        let popoverSize = CGSize(
+            width: ClarityTokens.Layout.reactionPopoverWidth,
+            height: ClarityAnchoredPlacement.reactionPopoverHeight(rowCount: senders.count)
+        )
+        let anchor = measuredPillRect.isEmpty ? CGRect(x: 80, y: 710, width: 52, height: 26) : measuredPillRect
+        let popoverOrigin = ClarityAnchoredPlacement.popoverOrigin(
+            anchor: anchor,
+            contentSize: popoverSize,
+            containerSize: canvasSize
+        )
+
+        ZStack(alignment: .topLeading) {
+            ClarityTokens.Colors.surfaceCanvas
+            VStack(alignment: .leading, spacing: 0) {
+                VisualQAChrome.header(title: "Product Design", subtitle: "7 people")
+                Divider()
+                Spacer()
+                VStack(alignment: .leading, spacing: 14) {
+                    VisualQAChrome.messageBlock(name: "Priya Patel", monogram: "PP", colorIndex: 2, time: "14:12", text: "Just reviewed the dark mode contrast tokens — all primary text passes WCAG AA cleanly.")
+                    VisualQAChrome.messageBlock(name: "Lucas Meyer", monogram: "LM", colorIndex: 3, time: "14:15", text: "Awesome! Also verified the reaction pill wrapping at narrow widths.")
+                    VStack(alignment: .leading, spacing: 6) {
+                        VisualQAChrome.messageBlock(name: "Marcus Chen", monogram: "MC", colorIndex: 1, time: "14:18", text: bottomMsg.bodyPlain)
+                        ReactionPillsBarView(
+                            item: bottomMsg,
+                            isRowHovered: true,
+                            coordinateSpaceName: "qa-popover",
+                            store: store,
+                            onToggleReaction: { _ in },
+                            onInspectReactions: { _, _ in },
+                            onOpenEmojiPicker: { _ in }
+                        )
+                        .background(
+                            GeometryReader { geo in
+                                Color.clear
+                                    .onAppear {
+                                        let bar = geo.frame(in: .named("qa-popover"))
+                                        measuredPillRect = CGRect(x: bar.minX, y: bar.minY, width: 52, height: ClarityTokens.Layout.reactionPillHeight)
+                                    }
+                            }
+                        )
+                        .padding(.leading, 52)
+                    }
+                }
+                .padding(.horizontal, 28)
+                .padding(.bottom, 16)
+                VisualQAChrome.composerBar(placeholder: "Message Product Design")
+            }
+
+            ReactionPopoverView(
+                reactions: reactions,
+                senders: senders,
+                isLoading: false,
+                loadError: nil,
+                currentActorId: "actor-me",
+                store: store,
+                initialFilterEmoji: nil,
+                onRetry: {},
+                onSelectActor: { _ in }
+            )
+            .offset(x: popoverOrigin.x, y: popoverOrigin.y)
+        }
+        .coordinateSpace(name: "qa-popover")
+        .frame(width: canvasSize.width, height: canvasSize.height)
+    }
+}
+
+private struct MeasuredHoverToolbarFixture: View {
+    let store: MessengerStore
+    let canvasSize: CGSize
+
+    @State private var measuredRowRect: CGRect = .zero
+
+    var body: some View {
+        let shortItem = VisualQAChrome.makeItem(
+            id: "msg-short",
+            senderName: "Sofia Lind",
+            monogram: "SL",
+            colorIndex: 4,
+            body: "go )",
+            reactions: []
+        )
+        let rowRect = measuredRowRect.isEmpty ? CGRect(x: 28, y: 244, width: canvasSize.width - 56, height: 54) : measuredRowRect
+        let toolbarOrigin = ClarityAnchoredPlacement.hoverToolbarOrigin(
+            rowRect: rowRect,
+            containerSize: canvasSize
+        )
+
+        ZStack(alignment: .topLeading) {
+            ClarityTokens.Colors.surfaceCanvas
+            VStack(alignment: .leading, spacing: 0) {
+                VisualQAChrome.header(title: "Sofia Lind", subtitle: "Online")
+                Divider()
+                VStack(alignment: .leading, spacing: 14) {
+                    VisualQAChrome.messageBlock(name: "Elena Vance", monogram: "EV", colorIndex: 0, time: "11:54", text: "Can chat in 5 min — does that work for you?")
+                    VisualQAChrome.messageBlock(name: "Sofia Lind", monogram: "SL", colorIndex: 4, time: "11:54", text: "go )", highlightedHover: true)
+                        .background(
+                            GeometryReader { geo in
+                                Color.clear.onAppear {
+                                    measuredRowRect = geo.frame(in: .named("qa-hover"))
+                                }
+                            }
+                        )
+                    VisualQAChrome.messageBlock(name: "Elena Vance", monogram: "EV", colorIndex: 0, time: "11:56", text: "Starting a call now!")
+                }
+                .padding(.horizontal, 28)
+                .padding(.top, 120)
+                Spacer()
+                VisualQAChrome.composerBar(placeholder: "Message Sofia Lind")
+            }
+
+            FloatingHoverToolbarView(
+                item: shortItem,
+                isOutgoing: false,
+                onQuickReact: { _ in },
+                onOpenEmojiPicker: {},
+                onReply: {},
+                onOpenThread: {},
+                onForward: {},
+                onCopy: {},
+                onInspectReactions: {},
+                onEdit: {},
+                onDelete: {}
+            )
+            .offset(x: toolbarOrigin.x, y: toolbarOrigin.y)
+        }
+        .coordinateSpace(name: "qa-hover")
+        .frame(width: canvasSize.width, height: canvasSize.height)
+    }
+}
+
+private enum VisualQAChrome {
+    @MainActor
+    static func header(title: String, subtitle: String) -> some View {
         HStack(spacing: 12) {
             AvatarView(monogram: String(title.prefix(2)).uppercased(), colorIndex: 0, avatarMxc: nil, size: 32, store: nil)
             VStack(alignment: .leading, spacing: 1) {
@@ -332,7 +599,35 @@ final class VisualQAScreenshotTests: XCTestCase {
         .background(ClarityTokens.Colors.surfaceCanvas)
     }
 
-    private func mockMessageBlock(name: String, monogram: String, colorIndex: UInt8, time: String, text: String, highlightedHover: Bool = false) -> some View {
+    @MainActor
+    static func composerBar(placeholder: String) -> some View {
+        VStack(spacing: 0) {
+            Divider()
+            HStack(spacing: 10) {
+                ClarityIconView(.composerAttach, size: 16)
+                    .foregroundStyle(ClarityTokens.Colors.textSecondary)
+                Text(placeholder)
+                    .font(ClarityTokens.Typography.body.font)
+                    .foregroundStyle(ClarityTokens.Colors.textTertiary)
+                Spacer()
+                ClarityIconView(.composerEmoji, size: 16)
+                    .foregroundStyle(ClarityTokens.Colors.textSecondary)
+            }
+            .padding(.horizontal, 14)
+            .frame(height: 40)
+            .background(ClarityTokens.Colors.surfaceRaised, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .strokeBorder(ClarityTokens.Colors.separator, lineWidth: 1)
+            )
+            .padding(.horizontal, 20)
+            .padding(.vertical, 12)
+        }
+        .background(ClarityTokens.Colors.surfaceCanvas)
+    }
+
+    @MainActor
+    static func messageBlock(name: String, monogram: String, colorIndex: UInt8, time: String, text: String, highlightedHover: Bool = false) -> some View {
         HStack(alignment: .top, spacing: 12) {
             AvatarView(monogram: monogram, colorIndex: colorIndex, avatarMxc: nil, size: 32, store: nil)
             VStack(alignment: .leading, spacing: 3) {
@@ -352,7 +647,7 @@ final class VisualQAScreenshotTests: XCTestCase {
         )
     }
 
-    private func makeSyntheticItem(
+    static func makeItem(
         id: String,
         senderName: String,
         monogram: String,
@@ -389,77 +684,6 @@ final class VisualQAScreenshotTests: XCTestCase {
             localEchoId: nil,
             serverTsObserved: true
         )
-    }
-
-    private func makeSyntheticLandscapeImage(width: Int, height: Int) -> NSImage {
-        let size = NSSize(width: width, height: height)
-        let image = NSImage(size: size)
-        image.lockFocus()
-        let rect = NSRect(origin: .zero, size: size)
-        let gradient = NSGradient(
-            starting: NSColor(srgbRed: 0.04, green: 0.28, blue: 0.36, alpha: 1.0),
-            ending: NSColor(srgbRed: 0.12, green: 0.54, blue: 0.62, alpha: 1.0)
-        )
-        gradient?.draw(in: rect, angle: -35)
-
-        // Draw crisp frame border & centered synthetic architecture cards so fit-to-window framing is unmistakable
-        NSColor.white.withAlphaComponent(0.25).setStroke()
-        let borderPath = NSBezierPath(roundedRect: rect.insetBy(dx: 40, dy: 40), xRadius: 32, yRadius: 32)
-        borderPath.lineWidth = 8
-        borderPath.stroke()
-
-        let titleAttrs: [NSAttributedString.Key: Any] = [
-            .font: NSFont.systemFont(ofSize: 96, weight: .bold),
-            .foregroundColor: NSColor.white,
-        ]
-        let subtitleAttrs: [NSAttributedString.Key: Any] = [
-            .font: NSFont.monospacedSystemFont(ofSize: 44, weight: .medium),
-            .foregroundColor: NSColor.white.withAlphaComponent(0.85),
-        ]
-        NSAttributedString(string: "Alkemio Clarity", attributes: titleAttrs)
-            .draw(at: NSPoint(x: 820, y: 860))
-        NSAttributedString(string: "2400 × 1600 Fit-to-Window Test Frame", attributes: subtitleAttrs)
-            .draw(at: NSPoint(x: 690, y: 760))
-        image.unlockFocus()
-        return image
-    }
-
-    private func capture<V: View>(
-        _ view: V,
-        name: String,
-        appearance: NSAppearance.Name,
-        to directory: URL
-    ) throws {
-        let wrapped = view
-            .tint(ClarityTokens.Colors.accent)
-            .environment(\.colorScheme, appearance == .darkAqua ? .dark : .light)
-
-        let hosting = NSHostingView(rootView: wrapped)
-        hosting.appearance = NSAppearance(named: appearance)
-        hosting.frame = NSRect(origin: .zero, size: Self.canvasSize)
-
-        let window = NSWindow(
-            contentRect: NSRect(origin: .zero, size: Self.canvasSize),
-            styleMask: [.borderless],
-            backing: .buffered,
-            defer: false
-        )
-        window.appearance = NSAppearance(named: appearance)
-        window.contentView = hosting
-        hosting.layoutSubtreeIfNeeded()
-        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
-        hosting.layoutSubtreeIfNeeded()
-
-        guard let rep = hosting.bitmapImageRepForCachingDisplay(in: hosting.bounds) else {
-            XCTFail("Failed to allocate bitmapImageRep for \(name)")
-            return
-        }
-        hosting.cacheDisplay(in: hosting.bounds, to: rep)
-        guard let pngData = rep.representation(using: .png, properties: [:]) else {
-            XCTFail("Failed to encode PNG for \(name)")
-            return
-        }
-        try pngData.write(to: directory.appendingPathComponent(name))
     }
 }
 

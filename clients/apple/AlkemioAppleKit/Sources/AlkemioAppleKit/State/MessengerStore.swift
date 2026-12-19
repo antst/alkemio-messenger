@@ -1363,6 +1363,7 @@ public final class MessengerStore {
         case .roomsUpdated:
             refreshCachedRooms()
         case .timelineUpdated(let roomId):
+            invalidateReactionSendersCache(forRoom: roomId)
             if roomId == selectedRoomId {
                 refreshCachedTimeline(for: roomId)
                 if case .thread(let rootId) = inspectorMode {
@@ -2219,6 +2220,7 @@ public final class MessengerStore {
     }
 
     public func refreshCachedTimeline(for roomId: String) {
+        invalidateReactionSendersCache(forRoom: roomId)
         guard let client, selectedRoomId == roomId else { return }
         do {
             let loaded = try client.cachedTimeline(
@@ -4118,10 +4120,51 @@ public final class MessengerStore {
     /// Participates in `activeProfileOperations` retirement tracking (clearing `ClientBox` before
     /// signalling `endProfileOperation`) and checks `sessionEpoch` so a stalled lookup cannot hold
     /// the old engine open across sign-out or server switch.
-    private var reactionSendersCacheByEventId: [String: (sessionEpoch: UInt64, senders: [FfiReactionSender])] = [:]
+    private struct CachedReactionSendersEntry {
+        let roomId: String
+        let sessionEpoch: UInt64
+        let reactionsSignature: String
+        let senders: [FfiReactionSender]
+    }
 
-    public func cachedReactionSenders(for eventId: String) -> [FfiReactionSender]? {
+    private var reactionSendersCacheByEventId: [String: CachedReactionSendersEntry] = [:]
+
+    public static func reactionsSignature(for reactions: [FfiReactionGroup]) -> String {
+        reactions.map { group in
+            let previews = group.previewSenders.joined(separator: ",")
+            return "\(group.key)|\(group.count)|\(group.reactedByMe ? 1 : 0)|\(group.myReactionEventId ?? "")|\(previews)"
+        }.joined(separator: ";")
+    }
+
+    public func invalidateReactionSendersCache(forRoom roomId: String? = nil) {
+        guard let roomId else {
+            reactionSendersCacheByEventId.removeAll()
+            return
+        }
+        reactionSendersCacheByEventId = reactionSendersCacheByEventId.filter { $0.value.roomId != roomId }
+    }
+
+    private func currentReactionsSignature(roomId: String, targetEventId: String) -> String? {
+        if let item = timeline.first(where: { $0.roomId == roomId && $0.id == targetEventId })
+            ?? threadItems.first(where: { $0.roomId == roomId && $0.id == targetEventId })
+        {
+            return Self.reactionsSignature(for: item.reactions)
+        }
+        return nil
+    }
+
+    public func cachedReactionSenders(
+        for eventId: String,
+        roomId: String? = nil,
+        reactionsSignature: String? = nil
+    ) -> [FfiReactionSender]? {
         guard let entry = reactionSendersCacheByEventId[eventId], entry.sessionEpoch == sessionEpoch else {
+            return nil
+        }
+        if let roomId, entry.roomId != roomId {
+            return nil
+        }
+        if let reactionsSignature, entry.reactionsSignature != reactionsSignature {
             return nil
         }
         return entry.senders
@@ -4130,9 +4173,14 @@ public final class MessengerStore {
     public func fetchMessageReactions(
         roomId: String,
         targetEventId: String,
+        expectedReactionsSignature: String? = nil,
         forceRefresh: Bool = false
     ) async throws -> [FfiReactionSender] {
-        if !forceRefresh, let cached = cachedReactionSenders(for: targetEventId) {
+        let resolvedSignature = expectedReactionsSignature ?? currentReactionsSignature(roomId: roomId, targetEventId: targetEventId)
+        if !forceRefresh,
+           let sig = resolvedSignature,
+           let cached = cachedReactionSenders(for: targetEventId, roomId: roomId, reactionsSignature: sig)
+        {
             return cached
         }
         guard sessionState == .signedIn, client != nil else { return [] }
@@ -4152,7 +4200,14 @@ public final class MessengerStore {
         guard sessionEpoch == capturedSession else {
             return []
         }
-        reactionSendersCacheByEventId[targetEventId] = (sessionEpoch: capturedSession, senders: senders)
+        if let sig = currentReactionsSignature(roomId: roomId, targetEventId: targetEventId) ?? resolvedSignature {
+            reactionSendersCacheByEventId[targetEventId] = CachedReactionSendersEntry(
+                roomId: roomId,
+                sessionEpoch: capturedSession,
+                reactionsSignature: sig,
+                senders: senders
+            )
+        }
         return senders
     }
 
@@ -5407,10 +5462,13 @@ public final class MessengerStore {
     /// - Revalidates file existence on disk so Rust LRU evictions transparently re-download.
     /// - Coalesces concurrent requests for the same `(mxcUri, size)` so every waiting view
     ///   receives the resolved `URL` rather than getting stuck on a spinner.
+    private var inflightMediaCallerCountByCacheKey: [String: Int] = [:]
+
     public func resolveMediaURL(
         mxcUri: String,
         thumbWidth: UInt32? = nil,
-        thumbHeight: UInt32? = nil
+        thumbHeight: UInt32? = nil,
+        cancelOnTaskCancellation: Bool = false
     ) async -> URL? {
         let cacheKey = "\(mxcUri)|\(thumbWidth ?? 0)x\(thumbHeight ?? 0)"
         if let existing = cachedMediaPaths[cacheKey] {
@@ -5419,30 +5477,76 @@ public final class MessengerStore {
             }
             cachedMediaPaths.removeValue(forKey: cacheKey)
         }
-        if let inflight = inflightMediaTasks[cacheKey] {
-            return await inflight.value
-        }
+
         let capturedEpoch = sessionEpoch
-        let transferId = (thumbWidth == nil && thumbHeight == nil)
-            ? "dl-\(UUID().uuidString)"
-            : nil
-        guard let task = startMediaFetchTask(
-            mxcUri: mxcUri,
-            thumbWidth: thumbWidth,
-            thumbHeight: thumbHeight,
-            transferId: transferId,
-            roomUuid: selectedRoomId
-        ) else {
-            return nil
-        }
-        inflightMediaTasks[cacheKey] = task
-        if let transferId {
-            downloadTransferIdByCacheKey[cacheKey] = transferId
-        }
-        let resolved = await task.value
-        if self.sessionEpoch == capturedEpoch {
-            inflightMediaTasks.removeValue(forKey: cacheKey)
+        let fetchTask: Task<URL?, Never>
+        let startedTransferId: String?
+        let isOwner: Bool
+
+        if let inflight = inflightMediaTasks[cacheKey] {
+            fetchTask = inflight
+            startedTransferId = nil
+            isOwner = false
+        } else {
+            let transferId = (thumbWidth == nil && thumbHeight == nil)
+                ? "dl-\(UUID().uuidString)"
+                : nil
+            guard let task = startMediaFetchTask(
+                mxcUri: mxcUri,
+                thumbWidth: thumbWidth,
+                thumbHeight: thumbHeight,
+                transferId: transferId,
+                roomUuid: selectedRoomId
+            ) else {
+                return nil
+            }
+            inflightMediaTasks[cacheKey] = task
             if let transferId {
+                downloadTransferIdByCacheKey[cacheKey] = transferId
+            }
+            fetchTask = task
+            startedTransferId = transferId
+            isOwner = true
+        }
+
+        inflightMediaCallerCountByCacheKey[cacheKey, default: 0] += 1
+        var releasedCaller = false
+        let releaseCaller: @MainActor (Bool) -> Void = { [weak self] didCancel in
+            guard let self, !releasedCaller else { return }
+            releasedCaller = true
+            let remaining = max(0, (self.inflightMediaCallerCountByCacheKey[cacheKey] ?? 1) - 1)
+            if remaining == 0 {
+                self.inflightMediaCallerCountByCacheKey.removeValue(forKey: cacheKey)
+                if didCancel && cancelOnTaskCancellation {
+                    self.inflightMediaTasks[cacheKey]?.cancel()
+                    Task { @MainActor [weak self] in
+                        _ = await self?.cancelMediaDownload(
+                            mxcUri: mxcUri,
+                            thumbWidth: thumbWidth,
+                            thumbHeight: thumbHeight
+                        )
+                    }
+                }
+            } else {
+                self.inflightMediaCallerCountByCacheKey[cacheKey] = remaining
+            }
+        }
+
+        let resolved: URL? = await withTaskCancellationHandler {
+            let value = await fetchTask.value
+            releaseCaller(Task.isCancelled)
+            return value
+        } onCancel: {
+            Task { @MainActor in
+                releaseCaller(true)
+            }
+        }
+
+        if isOwner && self.sessionEpoch == capturedEpoch {
+            if inflightMediaTasks[cacheKey] == fetchTask {
+                inflightMediaTasks.removeValue(forKey: cacheKey)
+            }
+            if let transferId = startedTransferId {
                 if downloadTransferIdByCacheKey[cacheKey] == transferId {
                     downloadTransferIdByCacheKey.removeValue(forKey: cacheKey)
                 }
