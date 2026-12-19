@@ -131,12 +131,17 @@ public struct InlineVideoPlayerView: View {
     public let mxcUri: String
     public let filename: String?
     public let mimeType: String?
+    public let durationMs: UInt64?
+    public let mediaWidth: UInt32?
+    public let mediaHeight: UInt32?
+    public let previewPosterOverride: Image?
     public let store: MessengerStore
     public let onOpenLightbox: (() -> Void)?
 
     @State private var playbackId = UUID()
     @State private var player: AVPlayer?
     @State private var playbackStatusObserver: NSKeyValueObservation?
+    @State private var posterImage: Image?
     @State private var loadTask: Task<Void, Never>?
     @State private var loadGeneration: UInt64 = 0
     @State private var isViewActive: Bool = true
@@ -148,14 +153,41 @@ public struct InlineVideoPlayerView: View {
         mxcUri: String,
         filename: String?,
         mimeType: String?,
+        durationMs: UInt64? = nil,
+        mediaWidth: UInt32? = nil,
+        mediaHeight: UInt32? = nil,
+        previewPosterOverride: Image? = nil,
         store: MessengerStore,
         onOpenLightbox: (() -> Void)? = nil
     ) {
         self.mxcUri = mxcUri
         self.filename = filename
         self.mimeType = mimeType
+        self.durationMs = durationMs
+        self.mediaWidth = mediaWidth
+        self.mediaHeight = mediaHeight
+        self.previewPosterOverride = previewPosterOverride
         self.store = store
         self.onOpenLightbox = onOpenLightbox
+        _posterImage = State(initialValue: previewPosterOverride)
+    }
+
+    private var cardSize: CGSize {
+        let maxW: CGFloat = 340
+        let maxH: CGFloat = 240
+        if let w = mediaWidth, let h = mediaHeight, w > 0, h > 0 {
+            let ratio = min(maxW / CGFloat(w), maxH / CGFloat(h), 1.0)
+            return CGSize(
+                width: max(180, CGFloat(w) * ratio),
+                height: max(120, CGFloat(h) * ratio)
+            )
+        }
+        return CGSize(width: 340, height: 191)
+    }
+
+    private var formattedDurationLabel: String? {
+        guard let durationMs, durationMs > 0 else { return nil }
+        return AVPlayableFileResolver.formatDuration(Double(durationMs) / 1000.0)
     }
 
     public var body: some View {
@@ -176,11 +208,19 @@ public struct InlineVideoPlayerView: View {
                         ZStack {
                             RoundedRectangle(cornerRadius: ClarityTokens.Radius.r10, style: .continuous)
                                 .fill(ClarityTokens.Colors.surfaceRaised)
-                                .frame(width: 340, height: 191)
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: ClarityTokens.Radius.r10, style: .continuous)
-                                        .strokeBorder(ClarityTokens.Colors.separator, lineWidth: 1)
-                                )
+                                .frame(width: cardSize.width, height: cardSize.height)
+
+                            if let poster = posterImage {
+                                poster
+                                    .resizable()
+                                    .aspectRatio(contentMode: .fill)
+                                    .frame(width: cardSize.width, height: cardSize.height)
+                                    .clipShape(RoundedRectangle(cornerRadius: ClarityTokens.Radius.r10, style: .continuous))
+                            }
+
+                            RoundedRectangle(cornerRadius: ClarityTokens.Radius.r10, style: .continuous)
+                                .strokeBorder(ClarityTokens.Colors.separator, lineWidth: 1)
+                                .frame(width: cardSize.width, height: cardSize.height)
 
                             if isLoading {
                                 VStack(spacing: 10) {
@@ -211,6 +251,7 @@ public struct InlineVideoPlayerView: View {
                                     Circle()
                                         .fill(loadFailed ? ClarityTokens.Colors.warning.opacity(0.18) : ClarityTokens.Colors.accent)
                                         .frame(width: 52, height: 52)
+                                        .shadow(color: .black.opacity(0.22), radius: 8, y: 2)
                                     if loadFailed {
                                         Image(systemName: "exclamationmark.triangle.fill")
                                             .font(.system(size: 20, weight: .semibold))
@@ -222,30 +263,42 @@ public struct InlineVideoPlayerView: View {
                                     }
                                 }
 
-                                // Subtle bottom filename / retry overlay keeping Play dead-center
+                                // Subtle bottom filename & duration chip keeping Play dead-center
                                 VStack {
                                     Spacer()
-                                    if loadFailed {
-                                        Text("Failed to load — Click to retry")
-                                            .font(ClarityTokens.Typography.caption.font)
-                                            .foregroundStyle(ClarityTokens.Colors.textSecondary)
-                                            .lineLimit(1)
-                                            .padding(.horizontal, 12)
-                                            .padding(.bottom, 10)
-                                    } else if let filename, !filename.isEmpty {
-                                        Text(filename)
-                                            .font(ClarityTokens.Typography.caption.font)
-                                            .foregroundStyle(ClarityTokens.Colors.textSecondary)
-                                            .lineLimit(1)
-                                            .padding(.horizontal, 12)
-                                            .padding(.bottom, 10)
+                                    HStack(spacing: 6) {
+                                        if loadFailed {
+                                            Text("Failed to load — Click to retry")
+                                                .font(ClarityTokens.Typography.caption.font)
+                                                .foregroundStyle(posterImage != nil ? Color.white : ClarityTokens.Colors.textSecondary)
+                                                .lineLimit(1)
+                                        } else if let filename, !filename.isEmpty {
+                                            Text(filename)
+                                                .font(ClarityTokens.Typography.caption.font)
+                                                .foregroundStyle(posterImage != nil ? Color.white.opacity(0.92) : ClarityTokens.Colors.textSecondary)
+                                                .lineLimit(1)
+                                        }
+                                        Spacer(minLength: 4)
+                                        if let durationLabel = formattedDurationLabel {
+                                            Text(durationLabel)
+                                                .font(ClarityTokens.Typography.badge.font)
+                                                .foregroundStyle(.white)
+                                                .padding(.horizontal, 6)
+                                                .padding(.vertical, 2)
+                                                .background(ClarityTokens.Colors.surfaceHud, in: Capsule(style: .circular))
+                                        }
                                     }
+                                    .padding(.horizontal, 10)
+                                    .padding(.bottom, 8)
                                 }
-                                .frame(width: 340, height: 191)
+                                .frame(width: cardSize.width, height: cardSize.height)
                             }
                         }
                     }
                     .buttonStyle(.plain)
+                    .task(id: mxcUri) {
+                        await loadPosterIfCached()
+                    }
                 }
 
                 if let onOpenLightbox {
@@ -345,6 +398,22 @@ public struct InlineVideoPlayerView: View {
         Task {
             await store.cancelMediaDownload(mxcUri: uri, thumbWidth: nil, thumbHeight: nil)
         }
+    }
+
+    private func loadPosterIfCached() async {
+        guard previewPosterOverride == nil, posterImage == nil else { return }
+        guard let cached = store.cachedMediaURL(mxcUri: mxcUri, thumbWidth: nil, thumbHeight: nil) else { return }
+        let playable = AVPlayableFileResolver.playableURL(for: cached, filename: filename, mimeType: mimeType)
+        let asset = AVURLAsset(url: playable)
+        let generator = AVAssetImageGenerator(asset: asset)
+        generator.appliesPreferredTrackTransform = true
+        generator.maximumSize = CGSize(width: 720, height: 720)
+        guard let cgImage = try? await generator.image(at: .zero).image, !Task.isCancelled else { return }
+        #if os(macOS)
+        posterImage = Image(nsImage: NSImage(cgImage: cgImage, size: NSSize(width: cgImage.width, height: cgImage.height)))
+        #elseif canImport(UIKit)
+        posterImage = Image(uiImage: UIImage(cgImage: cgImage))
+        #endif
     }
 
     private func teardownPlayer() {

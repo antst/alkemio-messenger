@@ -1,88 +1,107 @@
 import AlkemioFFI
 import SwiftUI
 
-/// `⌘K` Quick Switcher overlay jumping across local DMs/Groups (and Spaces/Forums once enabled)
-/// with instant keyboard navigation and server-side message search fallback.
+/// Elevated in-window `⌘K` Quick Switcher overlay powered by Rust `quickSwitcherSearch`.
+///
+/// Ranks BOTH matching Chats and Custom/Built-in Folders with ↑↓ keyboard navigation, `↵` open,
+/// `Esc` dismiss, and full-message search fallback.
 public struct QuickSwitcherView: View {
     @Bindable var store: MessengerStore
-    @Environment(\.dismiss) private var dismiss
-    @State private var query: String = ""
+    public let onDismiss: () -> Void
 
-    public init(store: MessengerStore) {
+    @State private var query: String = ""
+    @State private var selectedIndex: Int = 0
+    @FocusState private var isInputFocused: Bool
+
+    public init(store: MessengerStore, onDismiss: @escaping () -> Void = {}) {
         self.store = store
+        self.onDismiss = onDismiss
     }
 
-    private var matchingRooms: [FfiRoomSummary] {
-        let q = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard !q.isEmpty else { return Array(store.rooms.prefix(12)) }
-        return store.rooms.filter {
-            $0.title.lowercased().contains(q)
-                || ($0.topic?.lowercased().contains(q) ?? false)
-        }
+    private var allItems: [FfiQuickSwitcherItem] {
+        store.quickSwitcherSearch(query: query, limit: 16)
+    }
+
+    private var chatItems: [FfiQuickSwitcherItem] {
+        allItems.filter { $0.kind == .chat }
+    }
+
+    private var folderItems: [FfiQuickSwitcherItem] {
+        allItems.filter { $0.kind == .folder }
+    }
+
+    private var orderedItems: [FfiQuickSwitcherItem] {
+        chatItems + folderItems
     }
 
     public var body: some View {
         VStack(spacing: 0) {
-            HStack(spacing: 8) {
-                Image(systemName: "magnifyingglass")
-                    .foregroundStyle(.secondary)
-                TextField("Jump to conversation or search…", text: $query)
+            // Search input header
+            HStack(spacing: 10) {
+                ClarityIconView(.actionSearch, size: 17, lineWidth: 1.8)
+                    .foregroundStyle(ClarityTokens.Colors.textSecondary)
+                TextField(ClarityStrings.quickSwitcherPlaceholder, text: $query)
                     .textFieldStyle(.plain)
-                    .font(.title3)
+                    .font(ClarityTokens.Typography.title.font)
+                    .foregroundStyle(ClarityTokens.Colors.textPrimary)
+                    .focused($isInputFocused)
                     .onSubmit {
-                        if let first = matchingRooms.first {
-                            store.selectRoom(first.id)
-                            dismiss()
-                        } else if !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                            store.searchQuery = query
-                            store.inspectorMode = .search
-                            Task { await store.runMessageSearch(term: query, scopedToCurrentRoom: false) }
-                            dismiss()
-                        }
+                        activateSelectedOrSearch()
                     }
-                Button("Esc") { dismiss() }
-                    .keyboardShortcut(.cancelAction)
-                    .buttonStyle(.bordered)
-                    .controlSize(.mini)
+                if !query.isEmpty {
+                    Button {
+                        query = ""
+                        selectedIndex = 0
+                    } label: {
+                        ClarityIconView(.actionClose, size: 13, lineWidth: 2)
+                            .foregroundStyle(ClarityTokens.Colors.textSecondary)
+                            .frame(width: 22, height: 22)
+                    }
+                    .buttonStyle(.plain)
+                }
             }
-            .padding(14)
+            .padding(.horizontal, 16)
+            .padding(.vertical, 14)
 
             Divider()
 
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 2) {
-                    ForEach(matchingRooms, id: \.id) { room in
+                    if !chatItems.isEmpty {
+                        sectionHeader(query.isEmpty ? ClarityStrings.quickSwitcherRecent : ClarityStrings.quickSwitcherChats)
+                        ForEach(Array(chatItems.enumerated()), id: \.element.id) { idx, item in
+                            switcherRow(item: item, isSelected: selectedIndex == idx) {
+                                activate(item)
+                            }
+                        }
+                    }
+
+                    if !folderItems.isEmpty {
+                        sectionHeader(ClarityStrings.quickSwitcherFolders)
+                            .padding(.top, chatItems.isEmpty ? 0 : 8)
+                        ForEach(Array(folderItems.enumerated()), id: \.element.id) { offset, item in
+                            let globalIndex = chatItems.count + offset
+                            switcherRow(item: item, isSelected: selectedIndex == globalIndex) {
+                                activate(item)
+                            }
+                        }
+                    }
+
+                    let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !trimmed.isEmpty {
+                        Divider().padding(.vertical, 6)
                         Button {
-                            store.selectRoom(room.id)
-                            dismiss()
+                            runGlobalMessageSearch(trimmed)
                         } label: {
                             HStack(spacing: 10) {
-                                AvatarView(
-                                    monogram: room.avatarMonogram,
-                                    colorIndex: room.avatarColorIndex,
-                                    avatarMxc: store.roomAvatarMxc(for: room),
-                                    size: 28,
-                                    store: store
-                                )
-                                VStack(alignment: .leading, spacing: 1) {
-                                    Text(room.title)
-                                        .font(.subheadline.weight(.medium))
-                                    if let preview = room.lastMessagePreview {
-                                        Text(preview)
-                                            .font(.caption)
-                                            .foregroundStyle(.secondary)
-                                            .lineLimit(1)
-                                    }
-                                }
+                                ClarityIconView(.actionSearch, size: 15, lineWidth: 1.75)
+                                    .foregroundStyle(ClarityTokens.Colors.accent)
+                                    .frame(width: 28, height: 28)
+                                    .background(ClarityTokens.Colors.surfaceSelected, in: Circle())
+                                Text(ClarityStrings.format(ClarityStrings.quickSwitcherSearchMessages, ["query": trimmed]))
+                                    .font(ClarityTokens.Typography.bodySmall.font.weight(.medium))
+                                    .foregroundStyle(ClarityTokens.Colors.textPrimary)
                                 Spacer()
-                                if room.unreadCount > 0 {
-                                    Text("\(room.unreadCount)")
-                                        .font(.caption2.bold())
-                                        .padding(.horizontal, 6)
-                                        .padding(.vertical, 1)
-                                        .background(Color.accentColor, in: Capsule())
-                                        .foregroundStyle(.white)
-                                }
                             }
                             .padding(.horizontal, 12)
                             .padding(.vertical, 8)
@@ -90,31 +109,159 @@ public struct QuickSwitcherView: View {
                         }
                         .buttonStyle(.plain)
                     }
+                }
+                .padding(.vertical, 8)
+                .padding(.horizontal, 8)
+            }
+            .frame(maxHeight: 460)
 
-                    if !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                        Divider().padding(.vertical, 6)
-                        Button {
-                            store.searchQuery = query
-                            store.inspectorMode = .search
-                            Task { await store.runMessageSearch(term: query, scopedToCurrentRoom: false) }
-                            dismiss()
-                        } label: {
-                            HStack(spacing: 8) {
-                                Image(systemName: "text.magnifyingglass")
-                                    .foregroundStyle(Color.accentColor)
-                                Text("Search all messages for “\(query)”")
-                                    .font(.subheadline)
-                                Spacer()
-                            }
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 8)
+            Divider()
+
+            // Footer keyboard hint
+            HStack {
+                Text(ClarityStrings.quickSwitcherFooterHint)
+                    .font(ClarityTokens.Typography.caption.font)
+                    .foregroundStyle(ClarityTokens.Colors.textTertiary)
+                Spacer()
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 9)
+            .background(ClarityTokens.Colors.surfaceSidebar.opacity(0.6))
+        }
+        .frame(width: 520)
+        .background(
+            ClarityTokens.Colors.surfaceOverlay,
+            in: RoundedRectangle(cornerRadius: ClarityTokens.Radius.r14, style: .continuous)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: ClarityTokens.Radius.r14, style: .continuous)
+                .strokeBorder(ClarityTokens.Colors.separator, lineWidth: 1)
+        )
+        .shadow(
+            color: ClarityTokens.Elevation.e2.color,
+            radius: ClarityTokens.Elevation.e2.radius,
+            x: ClarityTokens.Elevation.e2.x,
+            y: ClarityTokens.Elevation.e2.y
+        )
+        .background(
+            Group {
+                Button("") { onDismiss() }.keyboardShortcut(.escape, modifiers: [])
+                Button("") { moveSelection(delta: -1) }.keyboardShortcut(.upArrow, modifiers: [])
+                Button("") { moveSelection(delta: 1) }.keyboardShortcut(.downArrow, modifiers: [])
+            }
+            .opacity(0)
+            .frame(width: 0, height: 0)
+        )
+        .onAppear {
+            isInputFocused = true
+        }
+        .onChange(of: query) { _, _ in
+            selectedIndex = 0
+        }
+    }
+
+    private func sectionHeader(_ title: String) -> some View {
+        Text(title.uppercased())
+            .font(ClarityTokens.Typography.badge.font)
+            .foregroundStyle(ClarityTokens.Colors.textTertiary)
+            .padding(.horizontal, 12)
+            .padding(.top, 4)
+            .padding(.bottom, 2)
+    }
+
+    private func switcherRow(
+        item: FfiQuickSwitcherItem,
+        isSelected: Bool,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            HStack(spacing: 10) {
+                if item.kind == .folder {
+                    ZStack {
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .fill(isSelected ? ClarityTokens.Colors.surfaceSelected : ClarityTokens.Colors.surfaceRaised)
+                            .frame(width: 28, height: 28)
+                        if let emoji = item.iconEmoji, !emoji.isEmpty {
+                            Text(emoji).font(.system(size: 14))
+                        } else {
+                            ClarityIconView(.actionFolder, size: 14, lineWidth: 1.75)
+                                .foregroundStyle(ClarityTokens.Colors.accent)
                         }
-                        .buttonStyle(.plain)
+                    }
+                } else {
+                    AvatarView(
+                        monogram: item.avatarMonogram,
+                        colorIndex: item.avatarColorIndex,
+                        avatarMxc: item.avatarMxc,
+                        size: 28,
+                        store: store
+                    )
+                }
+
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(item.title)
+                        .font(ClarityTokens.Typography.rowTitle.font)
+                        .foregroundStyle(isSelected ? ClarityTokens.Colors.accent : ClarityTokens.Colors.textPrimary)
+                        .lineLimit(1)
+                    if let subtitle = item.subtitle, !subtitle.isEmpty {
+                        Text(subtitle)
+                            .font(ClarityTokens.Typography.caption.font)
+                            .foregroundStyle(ClarityTokens.Colors.textSecondary)
+                            .lineLimit(1)
                     }
                 }
-                .padding(.vertical, 6)
+
+                Spacer(minLength: 8)
+
+                if item.unreadCount > 0 {
+                    ClarityCountBadge(count: Int(item.unreadCount), isMuted: item.isMuted)
+                }
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 7)
+            .background(
+                isSelected ? ClarityTokens.Colors.surfaceSelected : Color.clear,
+                in: RoundedRectangle(cornerRadius: ClarityTokens.Radius.r10, style: .continuous)
+            )
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func moveSelection(delta: Int) {
+        let count = orderedItems.count
+        guard count > 0 else { return }
+        selectedIndex = (selectedIndex + delta + count) % count
+    }
+
+    private func activateSelectedOrSearch() {
+        let items = orderedItems
+        if items.indices.contains(selectedIndex) {
+            activate(items[selectedIndex])
+        } else {
+            let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                runGlobalMessageSearch(trimmed)
             }
         }
-        .frame(width: 480, height: 340)
+    }
+
+    private func activate(_ item: FfiQuickSwitcherItem) {
+        switch item.kind {
+        case .chat:
+            store.selectRoom(item.id)
+        case .folder:
+            if let summary = store.chatFolders.first(where: { $0.folder.id == item.id }) {
+                store.selectFolder(summary)
+            }
+        }
+        onDismiss()
+    }
+
+    private func runGlobalMessageSearch(_ trimmed: String) {
+        store.searchQuery = trimmed
+        store.inspectorMode = .search
+        Task { await store.runMessageSearch(term: trimmed, scopedToCurrentRoom: false) }
+        onDismiss()
     }
 }

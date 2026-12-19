@@ -93,6 +93,7 @@ public struct MediaLightboxView: View {
     @State private var retryNonce: UInt64 = 0
     @State private var videoPlaybackId = UUID()
     @State private var videoPlaybackObserver: NSKeyValueObservation?
+    @State private var videoItemStatusObserver: NSKeyValueObservation?
 
     /// `nil` means Fit-to-Window; non-nil is an explicit zoom scale (`1.0` = 100%, up to `8.0` = 800%).
     @State private var explicitZoomScale: CGFloat? = nil
@@ -161,6 +162,7 @@ public struct MediaLightboxView: View {
         }
         let generator = AVAssetImageGenerator(asset: asset)
         generator.appliesPreferredTrackTransform = true
+        generator.maximumSize = CGSize(width: 1920, height: 1920)
         let cgImage = try? await generator.image(at: .zero).image
         if resolvedSize == nil, let cgImage {
             resolvedSize = CGSize(width: cgImage.width, height: cgImage.height)
@@ -445,7 +447,7 @@ public struct MediaLightboxView: View {
             let fitScale = ClarityAnchoredPlacement.fitToWindowScale(
                 imageSize: natural,
                 viewportSize: mediaBounds,
-                padding: 0
+                padding: 24
             )
             let targetW = min(mediaBounds.width, natural.width * fitScale)
             let targetH = min(mediaBounds.height, natural.height * fitScale)
@@ -794,8 +796,19 @@ public struct MediaLightboxView: View {
                 videoPosterImage = Image(uiImage: UIImage(cgImage: cgImage))
                 #endif
             }
-            let player = AVPlayer(url: playable)
+            let item = AVPlayerItem(url: playable)
+            let player = AVPlayer(playerItem: item)
             videoPlayer = player
+            videoItemStatusObserver = item.observe(\.status, options: [.new]) { observedItem, _ in
+                if observedItem.status == .failed {
+                    Task { @MainActor in
+                        if currentItem.mxcUri == targetMxc {
+                            teardownVideoPlayer()
+                            loadFailed = true
+                        }
+                    }
+                }
+            }
             videoPlaybackObserver = MediaPlaybackCoordinator.shared.observe(
                 player: player,
                 id: videoPlaybackId
@@ -833,6 +846,8 @@ public struct MediaLightboxView: View {
     }
 
     private func teardownVideoPlayer() {
+        videoItemStatusObserver?.invalidate()
+        videoItemStatusObserver = nil
         videoPlaybackObserver?.invalidate()
         videoPlaybackObserver = nil
         MediaPlaybackCoordinator.shared.deactivate(id: videoPlaybackId)

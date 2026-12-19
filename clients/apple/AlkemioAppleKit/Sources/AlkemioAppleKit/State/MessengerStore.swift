@@ -192,6 +192,19 @@ public struct IncomingMessageNotification: Equatable, Sendable {
 /// Thin `@MainActor @Observable` UI state store wrapping the Rust `alkemio-ffi` engine.
 ///
 /// Keeps all protocol, sync, outbox, SQLite caching, and token refresh logic inside Rust while
+/// Target for presenting the Custom Chat Folder Editor sheet (`create` or `edit`).
+public enum FolderEditorTarget: Identifiable, Equatable, Sendable {
+    case create
+    case edit(FfiChatFolderSummary)
+
+    public var id: String {
+        switch self {
+        case .create: return "create"
+        case .edit(let summary): return "edit:\(summary.folder.id)"
+        }
+    }
+}
+
 /// exposing instant reactive properties and user intents to SwiftUI views across macOS and iOS.
 @MainActor
 @Observable
@@ -211,7 +224,20 @@ public final class MessengerStore {
 
     public var selectedNavSection: NavSection = .chats
     public var selectedFilter: ChatFilterTab = .all
+    public var selectedFolderId: String? = nil
     public var showArchivedRooms: Bool = false
+
+    public var chatFolders: [FfiChatFolderSummary] = []
+    public var badgeSummary: FfiBadgeSummary = FfiBadgeSummary(unreadChats: 0, unreadMessages: 0, mentions: 0)
+    public var folderEditorTarget: FolderEditorTarget? = nil
+
+    /// Authoritative `FfiChatFilter` combining built-in tabs and user-defined custom folders.
+    public var activeFfiFilter: FfiChatFilter {
+        if let folderId = selectedFolderId {
+            return .folder(id: folderId)
+        }
+        return selectedFilter.ffiFilter
+    }
 
     public var rooms: [FfiRoomSummary] = []
     public var selectedRoomId: String?
@@ -523,7 +549,8 @@ public final class MessengerStore {
     }
 
     public var dockBadgeLabel: String? {
-        Self.formatDockBadgeLabel(unreadCount: totalUnmutedUnreadCount)
+        let count = badgeSummary.unreadMessages > 0 ? badgeSummary.unreadMessages : totalUnmutedUnreadCount
+        return Self.formatDockBadgeLabel(unreadCount: count)
     }
 
     public var activeThreadRootItem: FfiTimelineItem? {
@@ -1239,6 +1266,10 @@ public final class MessengerStore {
         inflightMediaTasks.removeAll()
         inflightMediaCallerCountByCacheKey.removeAll()
         reactionSendersCacheByEventId.removeAll()
+        chatFolders = []
+        selectedFolderId = nil
+        badgeSummary = FfiBadgeSummary(unreadChats: 0, unreadMessages: 0, mentions: 0)
+        folderEditorTarget = nil
         for task in inflightUrlPreviewTasks.values {
             task.cancel()
         }
@@ -1366,6 +1397,9 @@ public final class MessengerStore {
             syncStatus = status
         case .roomsUpdated:
             refreshCachedRooms()
+        case .chatFoldersChanged:
+            refreshChatFolders()
+            refreshCachedRooms()
         case .timelineUpdated(let roomId):
             invalidateReactionSendersCache(forRoom: roomId)
             if roomId == selectedRoomId {
@@ -1489,8 +1523,266 @@ public final class MessengerStore {
     // MARK: - Navigation & Instant Local Projections
 
     public func selectFilter(_ filter: ChatFilterTab) {
+        selectedFolderId = nil
         selectedFilter = filter
         refreshCachedRooms()
+    }
+
+    public func selectFolder(_ summary: FfiChatFolderSummary) {
+        switch summary.folder.kind {
+        case .all:
+            selectedFolderId = nil
+            selectedFilter = .all
+        case .unread:
+            selectedFolderId = nil
+            selectedFilter = .unread
+        case .people:
+            selectedFolderId = nil
+            selectedFilter = .direct
+        case .groups:
+            selectedFolderId = nil
+            selectedFilter = .groups
+        case .custom:
+            selectedFolderId = summary.folder.id
+        }
+        refreshCachedRooms()
+    }
+
+    /// Returns true if `summary` is the currently active folder chip in the sidebar `FolderStrip`.
+    public func isFolderSelected(_ summary: FfiChatFolderSummary) -> Bool {
+        switch summary.folder.kind {
+        case .all: return selectedFolderId == nil && selectedFilter == .all
+        case .unread: return selectedFolderId == nil && selectedFilter == .unread
+        case .people: return selectedFolderId == nil && selectedFilter == .direct
+        case .groups: return selectedFolderId == nil && selectedFilter == .groups
+        case .custom: return selectedFolderId == summary.folder.id
+        }
+    }
+
+    public var visibleChatFolders: [FfiChatFolderSummary] {
+        chatFolders.filter { !$0.folder.isHidden }
+    }
+
+    /// Selects the 0-based visible folder chip (used for `⌘1`–`⌘9` keyboard shortcuts).
+    public func selectVisibleFolder(at index: Int) {
+        let visible = visibleChatFolders
+        guard visible.indices.contains(index) else { return }
+        selectFolder(visible[index])
+    }
+
+    /// Cycles to the next/previous visible folder (`⌃Tab` / `⌃⇧Tab`).
+    public func cycleVisibleFolder(forward: Bool = true) {
+        let visible = visibleChatFolders
+        guard !visible.isEmpty else { return }
+        let currentIndex = visible.firstIndex(where: { isFolderSelected($0) }) ?? 0
+        let nextIndex = forward
+            ? (currentIndex + 1) % visible.count
+            : (currentIndex - 1 + visible.count) % visible.count
+        selectFolder(visible[nextIndex])
+    }
+
+    public func refreshChatFolders() {
+        guard let client else { return }
+        if let folders = try? client.listChatFolders() {
+            chatFolders = folders
+            if let activeCustom = selectedFolderId,
+               !folders.contains(where: { $0.folder.id == activeCustom })
+            {
+                selectedFolderId = nil
+                selectedFilter = .all
+            }
+        }
+        if let summary = try? client.badgeSummary() {
+            badgeSummary = summary
+        }
+    }
+
+    @discardableResult
+    public func createChatFolder(
+        title: String,
+        iconEmoji: String?,
+        roomUuids: [String]
+    ) async -> FfiChatFolder? {
+        guard let client else { return nil }
+        let capturedEpoch = sessionEpoch
+        do {
+            let created = try await client.createChatFolder(
+                title: title,
+                iconEmoji: iconEmoji,
+                roomUuids: roomUuids
+            )
+            guard sessionEpoch == capturedEpoch else { return nil }
+            refreshChatFolders()
+            refreshCachedRooms()
+            return created
+        } catch {
+            if sessionEpoch == capturedEpoch {
+                errorBanner = describeError(error)
+            }
+            return nil
+        }
+    }
+
+    @discardableResult
+    public func updateChatFolder(
+        folderId: String,
+        title: String?,
+        iconEmoji: String?,
+        clearIcon: Bool = false,
+        isHidden: Bool? = nil,
+        showsUnreadCount: Bool? = nil
+    ) async -> FfiChatFolder? {
+        guard let client else { return nil }
+        let capturedEpoch = sessionEpoch
+        do {
+            let updated = try await client.updateChatFolder(
+                folderId: folderId,
+                title: title,
+                iconEmoji: iconEmoji,
+                clearIcon: clearIcon,
+                isHidden: isHidden,
+                showsUnreadCount: showsUnreadCount
+            )
+            guard sessionEpoch == capturedEpoch else { return nil }
+            refreshChatFolders()
+            refreshCachedRooms()
+            return updated
+        } catch {
+            if sessionEpoch == capturedEpoch {
+                errorBanner = describeError(error)
+            }
+            return nil
+        }
+    }
+
+    public func deleteChatFolder(folderId: String) async {
+        guard let client else { return }
+        let capturedEpoch = sessionEpoch
+        do {
+            try await client.deleteChatFolder(folderId: folderId)
+            guard sessionEpoch == capturedEpoch else { return }
+            if selectedFolderId == folderId {
+                selectedFolderId = nil
+                selectedFilter = .all
+            }
+            refreshChatFolders()
+            refreshCachedRooms()
+        } catch {
+            if sessionEpoch == capturedEpoch {
+                errorBanner = describeError(error)
+            }
+        }
+    }
+
+    public func reorderChatFolders(orderedFolderIds: [String]) async {
+        guard let client else { return }
+        let capturedEpoch = sessionEpoch
+        do {
+            try await client.reorderChatFolders(orderedFolderIds: orderedFolderIds)
+            guard sessionEpoch == capturedEpoch else { return }
+            refreshChatFolders()
+        } catch {
+            if sessionEpoch == capturedEpoch {
+                errorBanner = describeError(error)
+            }
+        }
+    }
+
+    public func setChatFolderMembership(folderId: String, roomUuid: String, isMember: Bool) async {
+        guard let client else { return }
+        let capturedEpoch = sessionEpoch
+        do {
+            try await client.setChatFolderMembership(
+                folderId: folderId,
+                roomUuid: roomUuid,
+                isMember: isMember
+            )
+            guard sessionEpoch == capturedEpoch else { return }
+            refreshChatFolders()
+            refreshCachedRooms()
+        } catch {
+            if sessionEpoch == capturedEpoch {
+                errorBanner = describeError(error)
+            }
+        }
+    }
+
+    public func markFolderRead(folderId: String) async {
+        guard let client else { return }
+        let capturedEpoch = sessionEpoch
+        do {
+            _ = try await client.markFolderRead(folderId: folderId)
+            guard sessionEpoch == capturedEpoch else { return }
+            refreshChatFolders()
+            refreshCachedRooms()
+        } catch {
+            if sessionEpoch == capturedEpoch {
+                errorBanner = describeError(error)
+            }
+        }
+    }
+
+    public func syncChatFoldersFromServer() async {
+        guard let client else { return }
+        let capturedEpoch = sessionEpoch
+        if (try? await client.syncChatFoldersFromServer()) == true, sessionEpoch == capturedEpoch {
+            refreshChatFolders()
+            refreshCachedRooms()
+        }
+    }
+
+    /// Queries the Rust Quick Switcher (`⌘K`) ranking BOTH matching chats and folders.
+    public func quickSwitcherSearch(query: String, limit: UInt32 = 20) -> [FfiQuickSwitcherItem] {
+        if let client, let items = try? client.quickSwitcherSearch(query: query, limit: limit) {
+            return items
+        }
+        // Fallback for unit-test / preview stores without a live client
+        let q = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let roomItems: [FfiQuickSwitcherItem] = rooms
+            .filter { q.isEmpty || $0.title.lowercased().contains(q) }
+            .prefix(Int(limit))
+            .map { room in
+                FfiQuickSwitcherItem(
+                    kind: .chat,
+                    id: room.id,
+                    title: room.title,
+                    subtitle: room.lastMessagePreview,
+                    avatarMxc: roomAvatarMxc(for: room),
+                    avatarMonogram: room.avatarMonogram,
+                    avatarColorIndex: room.avatarColorIndex,
+                    iconEmoji: nil,
+                    unreadCount: room.unreadCount,
+                    isMuted: room.isMuted,
+                    matchScore: 100
+                )
+            }
+        let folderItems: [FfiQuickSwitcherItem] = chatFolders
+            .filter { summary in
+                let label = summary.folder.title ?? ""
+                return q.isEmpty || label.lowercased().contains(q)
+            }
+            .prefix(6)
+            .map { summary in
+                FfiQuickSwitcherItem(
+                    kind: .folder,
+                    id: summary.folder.id,
+                    title: summary.folder.title ?? "",
+                    subtitle: "\(summary.chatCount) chats",
+                    avatarMxc: nil,
+                    avatarMonogram: "",
+                    avatarColorIndex: 0,
+                    iconEmoji: summary.folder.iconEmoji,
+                    unreadCount: summary.unreadChatCount,
+                    isMuted: false,
+                    matchScore: 80
+                )
+            }
+        return roomItems + folderItems
+    }
+
+    public func setPresence(_ presence: FfiPresenceState, statusMsg: String? = nil) async {
+        guard let client else { return }
+        _ = try? await client.setPresence(presence: presence, statusMsg: statusMsg)
     }
 
     public func refreshCachedRooms() {
@@ -1519,17 +1811,23 @@ public final class MessengerStore {
         guard let client else { return }
         do {
             let loaded = try client.cachedConversations(
-                filter: selectedFilter.ffiFilter,
+                filter: activeFfiFilter,
                 includeArchived: showArchivedRooms
             ).map(sanitizingInFlightMainDraft)
             rooms = loaded
+            if let summary = try? client.badgeSummary() {
+                badgeSummary = summary
+            }
+            if let folders = try? client.listChatFolders() {
+                chatFolders = folders
+            }
             let joinedAll = try? client.cachedConversations(
                 filter: .all,
                 includeArchived: true
             ).map(sanitizingInFlightMainDraft)
 
             let didLoadAllNonArchived: Bool
-            if selectedFilter == .all && !showArchivedRooms {
+            if activeFfiFilter == .all && !showArchivedRooms {
                 allNonArchivedRooms = loaded
                 didLoadAllNonArchived = true
             } else if let unfilteredNonArchived = try? client.cachedConversations(
@@ -5466,7 +5764,12 @@ public final class MessengerStore {
     /// - Revalidates file existence on disk so Rust LRU evictions transparently re-download.
     /// - Coalesces concurrent requests for the same `(mxcUri, size)` so every waiting view
     ///   receives the resolved `URL` rather than getting stuck on a spinner.
-    private var inflightMediaCallerCountByCacheKey: [String: Int] = [:]
+    private struct MediaCallerKey: Hashable {
+        let sessionEpoch: UInt64
+        let cacheKey: String
+    }
+
+    private var inflightMediaCallerCountByCacheKey: [MediaCallerKey: Int] = [:]
 
     public func resolveMediaURL(
         mxcUri: String,
@@ -5483,6 +5786,7 @@ public final class MessengerStore {
         }
 
         let capturedEpoch = sessionEpoch
+        let callerKey = MediaCallerKey(sessionEpoch: capturedEpoch, cacheKey: cacheKey)
         let fetchTask: Task<URL?, Never>
         let startedTransferId: String?
         let isOwner: Bool
@@ -5513,14 +5817,15 @@ public final class MessengerStore {
             isOwner = true
         }
 
-        inflightMediaCallerCountByCacheKey[cacheKey, default: 0] += 1
+        inflightMediaCallerCountByCacheKey[callerKey, default: 0] += 1
         var releasedCaller = false
         let releaseCaller: @MainActor (Bool) -> Void = { [weak self] didCancel in
             guard let self, !releasedCaller else { return }
             releasedCaller = true
-            let remaining = max(0, (self.inflightMediaCallerCountByCacheKey[cacheKey] ?? 1) - 1)
+            guard self.sessionEpoch == capturedEpoch else { return }
+            let remaining = max(0, (self.inflightMediaCallerCountByCacheKey[callerKey] ?? 1) - 1)
             if remaining == 0 {
-                self.inflightMediaCallerCountByCacheKey.removeValue(forKey: cacheKey)
+                self.inflightMediaCallerCountByCacheKey.removeValue(forKey: callerKey)
                 if didCancel && cancelOnTaskCancellation {
                     self.inflightMediaTasks[cacheKey]?.cancel()
                     Task { @MainActor [weak self] in
@@ -5532,7 +5837,7 @@ public final class MessengerStore {
                     }
                 }
             } else {
-                self.inflightMediaCallerCountByCacheKey[cacheKey] = remaining
+                self.inflightMediaCallerCountByCacheKey[callerKey] = remaining
             }
         }
 

@@ -1,11 +1,10 @@
 import AlkemioFFI
 import SwiftUI
 
-/// Calm 56px Left Navigation Rail per `docs/UI-CONCEPT.md`.
+/// Crisp 56 pt Left Navigation Rail per Alkemio Clarity Slice 3.
 ///
-/// Renders only MVP-active sections (`Chats`) + quick actions (Search/Quick Switcher, New Chat,
-/// Settings) while structurally ready to light up `Spaces`, `Activity`, and `Calendar` without
-/// layout changes.
+/// Uses generated Clarity tokens & Lucide vector icons, unified `BadgeSummary` count pill matching
+/// the Dock badge 1:1, subtle connection status dot, and user avatar at bottom.
 public struct NavigationRailView: View {
     @Bindable var store: MessengerStore
 
@@ -13,18 +12,23 @@ public struct NavigationRailView: View {
         self.store = store
     }
 
+    private var railUnreadCount: UInt32 {
+        store.badgeSummary.unreadMessages > 0
+            ? store.badgeSummary.unreadMessages
+            : store.totalUnmutedUnreadCount
+    }
+
     public var body: some View {
         VStack(spacing: 10) {
-            AlkemioAppMarkView(size: 30, cornerRadius: 8)
-                .padding(.bottom, 4)
-                .help("Alkemio")
+            AlkemioAppMarkView(size: 32, cornerRadius: 9)
+                .padding(.bottom, 6)
+                .help(ClarityStrings.appName)
 
             ForEach(store.featureFlags.visibleSections) { section in
-                railButton(
-                    title: section.title,
-                    systemImage: section.systemImage,
+                railSectionButton(
+                    section: section,
                     isSelected: store.selectedNavSection == section,
-                    badgeCount: section == .chats ? totalUnreadCount : 0
+                    badgeCount: section == .chats ? railUnreadCount : 0
                 ) {
                     store.selectedNavSection = section
                     if section == .spaces {
@@ -33,120 +37,131 @@ public struct NavigationRailView: View {
                 }
             }
 
-            Divider()
-                .padding(.horizontal, 10)
+            Rectangle()
+                .fill(ClarityTokens.Colors.separator)
+                .frame(width: 24, height: 1)
                 .padding(.vertical, 4)
 
-            // Quick Switcher (Cmd+K)
-            railIconButton(
-                help: "Quick Switcher (⌘K)",
-                systemImage: "magnifyingglass"
+            // Quick Switcher (⌘K)
+            railUtilityButton(
+                icon: .actionSearch,
+                help: "\(ClarityStrings.chatlistSearchPlaceholder) (⌘K)"
             ) {
                 store.showQuickSwitcher = true
             }
 
-            // New Chat / Group (Cmd+N)
-            railIconButton(
-                help: "New Chat (⌘N)",
-                systemImage: "square.and.pencil"
+            // New Chat / Group (⌘N)
+            railUtilityButton(
+                icon: .actionNewChat,
+                help: "\(ClarityStrings.chatlistNewChat) (⌘N)"
             ) {
                 store.showNewChatSheet = true
             }
 
             Spacer()
 
-            // Live Sliding Sync connection indicator
+            // Live connection status dot
             syncStatusIndicator
                 .padding(.bottom, 4)
 
-            // Settings & Account
-            railIconButton(
-                help: "Settings & Account",
-                systemImage: "gearshape"
-            ) {
+            // Current user avatar / Settings trigger
+            Button {
                 store.showSettingsSheet = true
+            } label: {
+                if let me = store.myProfile {
+                    AvatarView(
+                        monogram: String((me.displayName ?? "?").prefix(2)).uppercased(),
+                        colorIndex: 0,
+                        avatarMxc: me.avatarMxcUri,
+                        size: 30,
+                        store: store
+                    )
+                    .overlay(
+                        Circle()
+                            .strokeBorder(ClarityTokens.Colors.separator, lineWidth: 1)
+                    )
+                } else {
+                    ClarityIconView(.navSettings, size: 17, lineWidth: 1.75)
+                        .foregroundStyle(ClarityTokens.Colors.textSecondary)
+                        .frame(width: 36, height: 36)
+                }
             }
+            .buttonStyle(.plain)
+            .help(ClarityStrings.navSettings)
+            .accessibilityLabel(ClarityStrings.navSettings)
         }
         .padding(.vertical, 14)
-        .frame(width: 60)
+        .frame(width: 56)
         .frame(maxHeight: .infinity)
-        .background(.ultraThinMaterial)
+        .background(ClarityTokens.Colors.surfaceRail)
     }
 
-    private var totalUnreadCount: UInt32 {
-        store.rooms
-            .filter { !$0.isMuted }
-            .reduce(0) { $0 + $1.unreadCount }
+    private func clarityIcon(for section: NavSection) -> ClarityIcon {
+        switch section {
+        case .chats: return .navChats
+        case .spaces: return .navSpaces
+        case .activity: return .navActivity
+        case .calendar: return .navCalendar
+        }
     }
 
     private var syncStatusIndicator: some View {
         let (color, label): (Color, String) = {
             switch store.syncStatus {
-            case .syncing: return (.green, "Connected")
-            case .connecting: return (.yellow, "Connecting…")
-            case .backoff: return (.orange, "Reconnecting…")
-            case .idle: return (.secondary, "Connecting…")
-            case .disconnected: return (.red, "Offline")
+            case .syncing: return (ClarityTokens.Colors.success, ClarityStrings.settingsConnectionConnected)
+            case .connecting, .idle: return (ClarityTokens.Colors.warning, ClarityStrings.settingsConnectionConnecting)
+            case .backoff: return (ClarityTokens.Colors.warning, ClarityStrings.settingsConnectionReconnecting)
+            case .disconnected: return (ClarityTokens.Colors.danger, ClarityStrings.settingsConnectionOffline)
             }
         }()
 
         return Circle()
             .fill(color)
-            .frame(width: 9, height: 9)
+            .frame(width: 8, height: 8)
             .help(label)
+            .accessibilityLabel(label)
     }
 
-    private func railButton(
-        title: String,
-        systemImage: String,
+    private func railSectionButton(
+        section: NavSection,
         isSelected: Bool,
         badgeCount: UInt32,
         action: @escaping () -> Void
     ) -> some View {
         Button(action: action) {
-            VStack(spacing: 3) {
-                ZStack(alignment: .topTrailing) {
-                    Image(systemName: systemImage)
-                        .font(.system(size: 18, weight: .medium))
-                        .frame(width: 36, height: 32)
-                        .background(
-                            isSelected ? Color.accentColor.opacity(0.18) : Color.clear,
-                            in: RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        )
-                        .foregroundStyle(isSelected ? Color.accentColor : Color.secondary)
+            ZStack(alignment: .topTrailing) {
+                ClarityIconView(clarityIcon(for: section), size: 19, lineWidth: isSelected ? 2.0 : 1.75)
+                    .foregroundStyle(isSelected ? ClarityTokens.Colors.accent : ClarityTokens.Colors.textSecondary)
+                    .frame(width: 38, height: 36)
+                    .background(
+                        isSelected ? ClarityTokens.Colors.surfaceSelected : Color.clear,
+                        in: RoundedRectangle(cornerRadius: ClarityTokens.Radius.r10, style: .continuous)
+                    )
 
-                    if badgeCount > 0 {
-                        Text(badgeCount > 99 ? "99+" : "\(badgeCount)")
-                            .font(.system(size: 9, weight: .bold))
-                            .foregroundStyle(.white)
-                            .padding(.horizontal, 4)
-                            .padding(.vertical, 1)
-                            .background(Color.accentColor, in: Capsule())
-                            .offset(x: 4, y: -2)
-                    }
+                if badgeCount > 0 {
+                    ClarityCountBadge(count: Int(badgeCount), isMuted: false)
+                        .offset(x: 4, y: -3)
                 }
-                Text(title)
-                    .font(.system(size: 10, weight: isSelected ? .semibold : .regular))
-                    .foregroundStyle(isSelected ? Color.accentColor : Color.secondary)
             }
         }
         .buttonStyle(.plain)
-        .help(title)
+        .help(section.title)
+        .accessibilityLabel(section.title)
     }
 
-    private func railIconButton(
+    private func railUtilityButton(
+        icon: ClarityIcon,
         help: String,
-        systemImage: String,
         action: @escaping () -> Void
     ) -> some View {
         Button(action: action) {
-            Image(systemName: systemImage)
-                .font(.system(size: 16, weight: .medium))
-                .foregroundStyle(.secondary)
-                .frame(width: 36, height: 34)
-                .contentShape(Rectangle())
+            ClarityIconView(icon, size: 17, lineWidth: 1.75)
+                .foregroundStyle(ClarityTokens.Colors.textSecondary)
+                .frame(width: 38, height: 34)
+                .contentShape(RoundedRectangle(cornerRadius: ClarityTokens.Radius.r10, style: .continuous))
         }
         .buttonStyle(.plain)
         .help(help)
+        .accessibilityLabel(help)
     }
 }

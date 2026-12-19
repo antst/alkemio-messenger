@@ -123,6 +123,35 @@ final class VisualQAScreenshotTests: XCTestCase {
             appearance: .aqua,
             to: outputDir
         )
+
+        // 7. Full 3-Column Alkemio Clarity Shell (Light & Dark) — Rail + FolderStrip + 60pt Rows + Flat 680pt Timeline + Unified Composer
+        let shellStore = makeFullShellSyntheticStore()
+        try capture(
+            fullClarityShellFixture(store: shellStore, videoPoster: videoPoster),
+            name: "07-clarity-shell-full-light.png",
+            appearance: .aqua,
+            to: outputDir
+        )
+        try capture(
+            fullClarityShellFixture(store: shellStore, videoPoster: videoPoster),
+            name: "07-clarity-shell-full-dark.png",
+            appearance: .darkAqua,
+            to: outputDir
+        )
+
+        // 8. Elevated ⌘K Quick Switcher (Chats + Folders) & Custom Folder Editor Sheet (Light & Dark)
+        try capture(
+            quickSwitcherAndFolderEditorFixture(store: shellStore),
+            name: "08-folder-editor-and-quick-switcher-light.png",
+            appearance: .aqua,
+            to: outputDir
+        )
+        try capture(
+            quickSwitcherAndFolderEditorFixture(store: shellStore),
+            name: "08-folder-editor-and-quick-switcher-dark.png",
+            appearance: .darkAqua,
+            to: outputDir
+        )
     }
 
     // MARK: - Lightbox & Inline Fixtures
@@ -285,6 +314,308 @@ final class VisualQAScreenshotTests: XCTestCase {
             VisualQAChrome.composerBar(placeholder: "Message Design Announcements")
         }
         .background(ClarityTokens.Colors.surfaceCanvas)
+        .frame(width: Self.canvasSize.width, height: Self.canvasSize.height)
+    }
+
+    // MARK: - Slice 3 & 3b Full-Shell Fixtures
+
+    private func makeFullShellSyntheticStore() -> MessengerStore {
+        let store = MessengerStore(
+            dataDir: NSTemporaryDirectory() + "alkemio-shell-qa-\(UUID().uuidString)",
+            secureStore: VisualQAInMemorySecureStore(),
+            oauthAuthorizer: VisualQANoopOAuthAuthorizer()
+        )
+        store.sessionState = .signedIn
+        store.syncStatus = .syncing
+        store.badgeSummary = FfiBadgeSummary(unreadChats: 3, unreadMessages: 7, mentions: 1)
+        store.chatFolders = [
+            FfiChatFolderSummary(
+                folder: FfiChatFolder(id: "all", kind: .all, title: "All", iconEmoji: nil, position: 0, isHidden: false, showsUnreadCount: true),
+                chatCount: 7, unreadChatCount: 3, mutedUnreadChatCount: 1, mentionCount: 1
+            ),
+            FfiChatFolderSummary(
+                folder: FfiChatFolder(id: "people", kind: .people, title: "People", iconEmoji: nil, position: 1, isHidden: false, showsUnreadCount: true),
+                chatCount: 4, unreadChatCount: 1, mutedUnreadChatCount: 0, mentionCount: 0
+            ),
+            FfiChatFolderSummary(
+                folder: FfiChatFolder(id: "groups", kind: .groups, title: "Groups", iconEmoji: nil, position: 2, isHidden: false, showsUnreadCount: true),
+                chatCount: 3, unreadChatCount: 2, mutedUnreadChatCount: 1, mentionCount: 1
+            ),
+            FfiChatFolderSummary(
+                folder: FfiChatFolder(id: "f-launch", kind: .custom, title: "Launch", iconEmoji: "🚀", position: 3, isHidden: false, showsUnreadCount: true),
+                chatCount: 3, unreadChatCount: 2, mutedUnreadChatCount: 0, mentionCount: 1
+            ),
+            FfiChatFolderSummary(
+                folder: FfiChatFolder(id: "f-design", kind: .custom, title: "Design", iconEmoji: "🎨", position: 4, isHidden: false, showsUnreadCount: true),
+                chatCount: 2, unreadChatCount: 0, mutedUnreadChatCount: 0, mentionCount: 0
+            ),
+        ]
+
+        let nowMs: Int64 = 1_766_145_600_000
+        store.rooms = [
+            makeSyntheticRoom(
+                id: "room-selected", kind: .group, title: "Product Design",
+                topic: "Clarity design system & 2026 shell", monogram: "PD", colorIndex: 0,
+                isPinned: true, lastMessagePreview: "Shipped the Clarity design tokens and video poster!",
+                lastMessageTsMs: nowMs - 60_000, folderIds: ["f-launch", "f-design"]
+            ),
+            makeSyntheticRoom(
+                id: "room-typing", kind: .direct, title: "Sofia Lind",
+                monogram: "SL", colorIndex: 4, unreadCount: 2, isPinned: true,
+                lastMessagePreview: "Can we review the new folder strip?",
+                lastMessageTsMs: nowMs - 180_000, typingNames: ["Sofia"],
+                peerPresence: .online, folderIds: ["f-design"]
+            ),
+            makeSyntheticRoom(
+                id: "room-call", kind: .group, title: "Release Sync",
+                monogram: "RS", colorIndex: 2, unreadCount: 4, highlightCount: 1,
+                lastMessagePreview: "Started a video call",
+                lastMessageTsMs: nowMs - 420_000, activeCallParticipants: ["actor-1", "actor-2"],
+                folderIds: ["f-launch"]
+            ),
+            makeSyntheticRoom(
+                id: "room-draft", kind: .direct, title: "Marcus Chen",
+                monogram: "MC", colorIndex: 1,
+                lastMessagePreview: "Sounds good, talk tomorrow",
+                lastMessageTsMs: nowMs - 1_800_000, draftText: "Let's finalize the rollout checklist",
+                peerPresence: .unavailable, folderIds: ["f-launch"]
+            ),
+            makeSyntheticRoom(
+                id: "room-muted", kind: .group, title: "CI & Alerts",
+                monogram: "CI", colorIndex: 3, unreadCount: 12, isMuted: true,
+                lastMessagePreview: "Build #412 passed on macOS & Linux",
+                lastMessageTsMs: nowMs - 3_600_000
+            ),
+            makeSyntheticRoom(
+                id: "room-ai", kind: .direct, title: "Alkemio Guidance",
+                monogram: "AG", colorIndex: 6,
+                lastMessagePreview: "Here's a summary of the Clarity spacing tokens.",
+                lastMessageTsMs: nowMs - 7_200_000, isVirtualContributor: true
+            ),
+        ]
+        store.selectedRoomId = "room-selected"
+        return store
+    }
+
+    private func makeSyntheticRoom(
+        id: String,
+        kind: FfiRoomKind,
+        title: String,
+        topic: String? = nil,
+        monogram: String,
+        colorIndex: UInt8,
+        unreadCount: UInt32 = 0,
+        highlightCount: UInt32 = 0,
+        isPinned: Bool = false,
+        isMuted: Bool = false,
+        lastMessagePreview: String? = nil,
+        lastMessageTsMs: Int64? = nil,
+        typingNames: [String] = [],
+        draftText: String? = nil,
+        peerPresence: FfiPresenceState? = nil,
+        isVirtualContributor: Bool = false,
+        activeCallParticipants: [String] = [],
+        folderIds: [String] = []
+    ) -> FfiRoomSummary {
+        FfiRoomSummary(
+            id: id,
+            matrixRoomId: "!\(id):alkem.io",
+            kind: kind,
+            title: title,
+            topic: topic,
+            avatarMxc: nil,
+            avatarMonogram: monogram,
+            avatarColorIndex: colorIndex,
+            unreadCount: unreadCount,
+            highlightCount: highlightCount,
+            lastMessageId: nil,
+            lastMessagePreview: lastMessagePreview,
+            lastMessageTsMs: lastMessageTsMs,
+            typingActorIds: [],
+            typingNames: typingNames,
+            isPinned: isPinned,
+            isMuted: isMuted,
+            isArchived: false,
+            isMarkedUnread: false,
+            draftText: draftText,
+            peerPresence: peerPresence,
+            fullyReadEventId: nil,
+            fullyReadUpToTsMs: nil,
+            peerReadEventId: nil,
+            peerReadUpToTsMs: nil,
+            directPeerId: nil,
+            isVirtualContributor: isVirtualContributor,
+            canEditInfo: true,
+            canInvite: true,
+            canKickBan: false,
+            canManageRoles: false,
+            canResetConversation: isVirtualContributor,
+            activeCallId: activeCallParticipants.isEmpty ? nil : "call-1",
+            activeCallParticipants: activeCallParticipants,
+            activeCallMemberships: [],
+            folderIds: folderIds
+        )
+    }
+
+    private func fullClarityShellFixture(store: MessengerStore, videoPoster: Image?) -> some View {
+        let reactions: [FfiReactionGroup] = [
+            FfiReactionGroup(key: "👍", count: 4, reactedByMe: true, myReactionEventId: "r1", previewSenders: ["Elena Vance", "Marcus Chen"]),
+            FfiReactionGroup(key: "🚀", count: 3, reactedByMe: false, myReactionEventId: nil, previewSenders: ["Sofia Lind"]),
+        ]
+        let reactedMsg = VisualQAChrome.makeItem(
+            id: "shell-m2",
+            senderName: "Marcus Chen",
+            monogram: "MC",
+            colorIndex: 1,
+            body: "Updated the 60 pt chat rows, subtle surfaceSelected highlight, and custom folders strip — zero 2000s boxed chrome!",
+            reactions: reactions
+        )
+
+        return HStack(spacing: 0) {
+            NavigationRailView(store: store)
+            Rectangle().fill(ClarityTokens.Colors.separator).frame(width: 1)
+
+            ChatListView(store: store)
+                .frame(width: 288)
+            Rectangle().fill(ClarityTokens.Colors.separator).frame(width: 1)
+
+            VStack(spacing: 0) {
+                // 56 pt Clarity header
+                HStack(spacing: 12) {
+                    AvatarView(monogram: "PD", colorIndex: 0, avatarMxc: nil, size: 34, store: nil)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Product Design")
+                            .font(ClarityTokens.Typography.title.font)
+                            .foregroundStyle(ClarityTokens.Colors.textPrimary)
+                        Text("Clarity design system & 2026 shell")
+                            .font(ClarityTokens.Typography.caption.font)
+                            .foregroundStyle(ClarityTokens.Colors.textSecondary)
+                    }
+                    Spacer()
+                    HStack(spacing: 4) {
+                        ClarityIconButton(icon: .callPhone, size: 16, buttonSize: 32, helpText: ClarityStrings.headerVoiceCall) {}
+                        ClarityIconButton(icon: .callVideo, size: 16, buttonSize: 32, helpText: ClarityStrings.headerVideoCall) {}
+                        ClarityIconButton(icon: .actionSearch, size: 16, buttonSize: 32, helpText: ClarityStrings.headerSearchInChat) {}
+                        ClarityIconButton(icon: .messageInfo, size: 16, buttonSize: 32, helpText: ClarityStrings.headerChatInfo) {}
+                    }
+                }
+                .padding(.horizontal, 20)
+                .frame(height: 56)
+                .background(ClarityTokens.Colors.surfaceCanvas)
+
+                Rectangle().fill(ClarityTokens.Colors.separator).frame(height: 1)
+
+                // Flat 680 pt centered timeline stream
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 14) {
+                        HStack {
+                            Spacer()
+                            Text("Today")
+                                .font(ClarityTokens.Typography.caption.font)
+                                .foregroundStyle(ClarityTokens.Colors.textSecondary)
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 4)
+                                .background(ClarityTokens.Colors.surfaceRaised, in: Capsule(style: .circular))
+                            Spacer()
+                        }
+                        .padding(.top, 10)
+
+                        VisualQAChrome.messageBlock(
+                            name: "Priya Patel",
+                            monogram: "PP",
+                            colorIndex: 2,
+                            time: "14:10",
+                            text: "Morning team! Here's the quick walkthrough clip of the new Lightbox & Folder Strip."
+                        )
+
+                        InlineVideoPlayerView(
+                            mxcUri: "mxc://example.org/walkthrough",
+                            filename: "clarity-walkthrough.mp4",
+                            mimeType: "video/mp4",
+                            durationMs: 42_000,
+                            mediaWidth: 1280,
+                            mediaHeight: 720,
+                            previewPosterOverride: videoPoster,
+                            store: store,
+                            onOpenLightbox: {}
+                        )
+                        .padding(.leading, 52)
+
+                        VStack(alignment: .leading, spacing: 6) {
+                            VisualQAChrome.messageBlock(
+                                name: "Marcus Chen",
+                                monogram: "MC",
+                                colorIndex: 1,
+                                time: "14:16",
+                                text: reactedMsg.bodyPlain
+                            )
+                            Text("Also wired ⌘K Quick Switcher to rank both Chats and Custom Folders.")
+                                .font(ClarityTokens.Typography.body.font)
+                                .foregroundStyle(ClarityTokens.Colors.textPrimary)
+                                .padding(.leading, 52)
+                            ReactionPillsBarView(
+                                item: reactedMsg,
+                                isRowHovered: false,
+                                coordinateSpaceName: "qa-shell",
+                                store: store,
+                                onToggleReaction: { _ in },
+                                onInspectReactions: { _, _ in },
+                                onOpenEmojiPicker: { _ in }
+                            )
+                            .padding(.leading, 52)
+                        }
+                    }
+                    .frame(maxWidth: ClarityTokens.Layout.textMeasure, alignment: .leading)
+                    .padding(.horizontal, 28)
+                    .padding(.bottom, 20)
+                    .frame(maxWidth: .infinity)
+                }
+
+                // Unified single-pill Clarity ComposerBar
+                VisualQAChrome.composerBar(placeholder: "Message Product Design")
+            }
+            .background(ClarityTokens.Colors.surfaceCanvas)
+        }
+        .frame(width: Self.canvasSize.width, height: Self.canvasSize.height)
+    }
+
+    private func quickSwitcherAndFolderEditorFixture(store: MessengerStore) -> some View {
+        let editSummary = store.chatFolders.first(where: { $0.folder.id == "f-launch" })
+            ?? FfiChatFolderSummary(
+                folder: FfiChatFolder(id: "f-launch", kind: .custom, title: "Launch", iconEmoji: "🚀", position: 3, isHidden: false, showsUnreadCount: true),
+                chatCount: 3, unreadChatCount: 2, mutedUnreadChatCount: 0, mentionCount: 1
+            )
+
+        return ZStack {
+            ClarityTokens.Colors.surfaceSidebar
+            HStack(alignment: .top, spacing: 28) {
+                VStack(alignment: .leading, spacing: 10) {
+                    Text("⌘K Quick Switcher (Chats + Folders)")
+                        .font(ClarityTokens.Typography.rowTitle.font)
+                        .foregroundStyle(ClarityTokens.Colors.textSecondary)
+                    QuickSwitcherView(store: store) {}
+                }
+
+                VStack(alignment: .leading, spacing: 10) {
+                    Text("Custom Folder Editor")
+                        .font(ClarityTokens.Typography.rowTitle.font)
+                        .foregroundStyle(ClarityTokens.Colors.textSecondary)
+                    FolderEditorSheet(target: .edit(editSummary), store: store) {}
+                        .clipShape(RoundedRectangle(cornerRadius: ClarityTokens.Radius.r14, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: ClarityTokens.Radius.r14, style: .continuous)
+                                .strokeBorder(ClarityTokens.Colors.separator, lineWidth: 1)
+                        )
+                        .shadow(
+                            color: ClarityTokens.Elevation.e2.color,
+                            radius: ClarityTokens.Elevation.e2.radius,
+                            x: ClarityTokens.Elevation.e2.x,
+                            y: ClarityTokens.Elevation.e2.y
+                        )
+                }
+            }
+            .padding(32)
+        }
         .frame(width: Self.canvasSize.width, height: Self.canvasSize.height)
     }
 

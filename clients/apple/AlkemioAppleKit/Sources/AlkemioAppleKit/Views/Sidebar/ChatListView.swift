@@ -4,9 +4,11 @@ import SwiftUI
 import AppKit
 #endif
 
-/// Telegram-pure flat Conversations sidebar (280–320px): Search trigger, filter pills
-/// (`All | Unread | DM | Groups`), pinned rooms, inline red `Draft:` indicator, and muted vs.
-/// accented unread badges.
+/// Modern Alkemio Clarity Conversations Sidebar (Slice 3 & 3b):
+/// - Clean search bar & New Chat trigger
+/// - Data-driven `FolderStripView` (built-in + user-defined custom folders)
+/// - Crisp `60 pt` chat rows with `38 pt` avatar + live presence dot, structured preview precedence,
+///   subtle `surfaceSelected` highlight (no harsh blue fill), drag-to-folder, and folder context menu.
 public struct ChatListView: View {
     @Bindable var store: MessengerStore
     @State private var localFilterQuery: String = ""
@@ -25,17 +27,21 @@ public struct ChatListView: View {
         }
     }
 
+    private var customFolders: [FfiChatFolderSummary] {
+        store.chatFolders.filter { $0.folder.kind == .custom }
+    }
+
     public var body: some View {
         VStack(spacing: 0) {
-            // Search bar & Quick Switcher trigger
+            // Search bar & New Chat trigger
             HStack(spacing: 8) {
-                HStack(spacing: 6) {
-                    Image(systemName: "magnifyingglass")
-                        .font(.system(size: 13))
-                        .foregroundStyle(.secondary)
-                    TextField("Search chats (⌘K)", text: $localFilterQuery)
+                HStack(spacing: 7) {
+                    ClarityIconView(.actionSearch, size: 13.5, lineWidth: 1.75)
+                        .foregroundStyle(ClarityTokens.Colors.textTertiary)
+                    TextField(ClarityStrings.chatlistSearchPlaceholder, text: $localFilterQuery)
                         .textFieldStyle(.plain)
-                        .font(.system(size: 13))
+                        .font(ClarityTokens.Typography.bodySmall.font)
+                        .foregroundStyle(ClarityTokens.Colors.textPrimary)
                         .focused($isSearchFocused)
                         .autocorrectionDisabled(true)
                         .disableWritingToolsIfAvailable()
@@ -46,32 +52,47 @@ public struct ChatListView: View {
                         Button {
                             localFilterQuery = ""
                         } label: {
-                            Image(systemName: "xmark.circle.fill")
-                                .foregroundStyle(.secondary)
+                            ClarityIconView(.actionClose, size: 11, lineWidth: 2)
+                                .foregroundStyle(ClarityTokens.Colors.textSecondary)
                         }
                         .buttonStyle(.plain)
+                        .accessibilityLabel(ClarityStrings.inspectorClose)
                     }
                 }
-                .padding(.horizontal, 9)
-                .padding(.vertical, 6)
-                .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 8))
+                .padding(.horizontal, 10)
+                .frame(height: 32)
+                .background(
+                    ClarityTokens.Colors.surfaceRaised,
+                    in: RoundedRectangle(cornerRadius: ClarityTokens.Radius.r10, style: .continuous)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: ClarityTokens.Radius.r10, style: .continuous)
+                        .strokeBorder(ClarityTokens.Colors.separator, lineWidth: 0.5)
+                )
 
                 Button {
                     store.showNewChatSheet = true
                 } label: {
-                    Image(systemName: "square.and.pencil")
-                        .font(.system(size: 14, weight: .medium))
-                        .frame(width: 28, height: 28)
+                    ClarityIconView(.actionNewChat, size: 15, lineWidth: 1.75)
+                        .foregroundStyle(ClarityTokens.Colors.textSecondary)
+                        .frame(width: 30, height: 30)
+                        .background(
+                            ClarityTokens.Colors.surfaceRaised,
+                            in: RoundedRectangle(cornerRadius: ClarityTokens.Radius.r10, style: .continuous)
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: ClarityTokens.Radius.r10, style: .continuous)
+                                .strokeBorder(ClarityTokens.Colors.separator, lineWidth: 0.5)
+                        )
                 }
                 .buttonStyle(.plain)
-                .help("New Chat or Group")
+                .help(ClarityStrings.chatlistNewChat)
+                .accessibilityLabel(ClarityStrings.chatlistNewChat)
             }
             .padding(.horizontal, 12)
             .padding(.top, 12)
             .padding(.bottom, 8)
             .onAppear {
-                // Prevent macOS from auto-focusing the sidebar search field at launch, which
-                // spawns macOS 27's floating AutoFill/Suggestions `SPRoundedWindow` overlay.
                 isSearchFocused = false
                 #if os(macOS)
                 DispatchQueue.main.async {
@@ -85,52 +106,15 @@ public struct ChatListView: View {
                 #endif
             }
 
-            // Telegram-style folder/filter pills
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 6) {
-                    ForEach(ChatFilterTab.allCases) { tab in
-                        let selected = store.selectedFilter == tab
-                        Button {
-                            store.selectFilter(tab)
-                        } label: {
-                            Text(tab.title)
-                                .font(.system(size: 12, weight: selected ? .semibold : .medium))
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 4)
-                                .background(
-                                    selected ? Color.accentColor : Color.primary.opacity(0.06),
-                                    in: Capsule()
-                                )
-                                .foregroundStyle(selected ? .white : .primary)
-                        }
-                        .buttonStyle(.plain)
-                    }
-                }
-                .padding(.horizontal, 12)
-            }
-            .padding(.bottom, 8)
+            // Data-driven Folder Strip (built-in + custom folders)
+            FolderStripView(store: store)
 
-            Divider()
+            Rectangle()
+                .fill(ClarityTokens.Colors.separator)
+                .frame(height: 1)
 
             if filteredRooms.isEmpty {
-                VStack(spacing: 10) {
-                    Spacer()
-                    Image(systemName: "bubble.left.and.bubble.right")
-                        .font(.system(size: 28))
-                        .foregroundStyle(.tertiary)
-                    Text(localFilterQuery.isEmpty ? "No conversations yet" : "No matching chats")
-                        .font(.subheadline.weight(.medium))
-                        .foregroundStyle(.secondary)
-                    if localFilterQuery.isEmpty {
-                        Button("Start a Conversation") {
-                            store.showNewChatSheet = true
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-                    }
-                    Spacer()
-                }
-                .frame(maxWidth: .infinity)
+                emptyFolderState
             } else {
                 ScrollView {
                     LazyVStack(spacing: 2) {
@@ -146,35 +130,9 @@ public struct ChatListView: View {
                             .onTapGesture {
                                 store.selectRoom(room.id)
                             }
+                            .draggable(room.id)
                             .contextMenu {
-                                let hasUnread = room.unreadCount > 0 || room.isMarkedUnread
-                                Button(hasUnread ? "Mark as Read" : "Mark as Unread") {
-                                    Task {
-                                        await store.setMarkedUnread(
-                                            roomId: room.id,
-                                            markedUnread: !hasUnread
-                                        )
-                                    }
-                                }
-                                Divider()
-                                Button(room.isMuted ? "Unmute Notifications" : "Mute Notifications") {
-                                    Task {
-                                        await store.setMuted(roomId: room.id, muted: !room.isMuted)
-                                    }
-                                }
-                                Button(room.isPinned ? "Unpin" : "Pin to Top") {
-                                    Task {
-                                        await store.setPinned(roomId: room.id, pinned: !room.isPinned)
-                                    }
-                                }
-                                Button(room.isArchived ? "Unarchive" : "Archive") {
-                                    Task {
-                                        await store.setArchived(
-                                            roomId: room.id,
-                                            archived: !room.isArchived
-                                        )
-                                    }
-                                }
+                                roomContextMenu(for: room)
                             }
                         }
                     }
@@ -183,154 +141,271 @@ public struct ChatListView: View {
                 }
             }
         }
-        .frame(minWidth: 260, idealWidth: 296, maxWidth: 340)
-        .background(Color.primary.opacity(0.02))
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(ClarityTokens.Colors.surfaceSidebar)
+    }
+
+    @ViewBuilder
+    private var emptyFolderState: some View {
+        VStack(spacing: 10) {
+            Spacer()
+            ClarityIconView(store.selectedFolderId != nil ? .actionFolder : .navChats, size: 26, lineWidth: 1.5)
+                .foregroundStyle(ClarityTokens.Colors.textTertiary)
+            if store.selectedFolderId != nil && localFilterQuery.isEmpty {
+                Text(ClarityStrings.foldersEmptyTitle)
+                    .font(ClarityTokens.Typography.rowTitle.font)
+                    .foregroundStyle(ClarityTokens.Colors.textSecondary)
+                Text(ClarityStrings.foldersEmptyBody)
+                    .font(ClarityTokens.Typography.caption.font)
+                    .foregroundStyle(ClarityTokens.Colors.textTertiary)
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal, 20)
+            } else {
+                Text(localFilterQuery.isEmpty ? ClarityStrings.chatlistEmptyAll : ClarityStrings.composerNoOneFound)
+                    .font(ClarityTokens.Typography.rowTitle.font)
+                    .foregroundStyle(ClarityTokens.Colors.textSecondary)
+                if localFilterQuery.isEmpty {
+                    Button(ClarityStrings.chatlistEmptyAllCta) {
+                        store.showNewChatSheet = true
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                }
+            }
+            Spacer()
+        }
+        .frame(maxWidth: .infinity)
+    }
+
+    @ViewBuilder
+    private func roomContextMenu(for room: FfiRoomSummary) -> some View {
+        let hasUnread = room.unreadCount > 0 || room.isMarkedUnread
+        Button(hasUnread ? "Mark as Read" : "Mark as Unread") {
+            Task {
+                await store.setMarkedUnread(roomId: room.id, markedUnread: !hasUnread)
+            }
+        }
+
+        // Custom Folder assignment submenu
+        Menu(ClarityStrings.foldersAddToFolder) {
+            ForEach(customFolders, id: \.folder.id) { summary in
+                let isMember = room.folderIds.contains(summary.folder.id)
+                let label = FolderStripView.displayTitle(for: summary.folder)
+                let prefix = summary.folder.iconEmoji.map { "\($0) " } ?? ""
+                Button {
+                    Task {
+                        await store.setChatFolderMembership(
+                            folderId: summary.folder.id,
+                            roomUuid: room.id,
+                            isMember: !isMember
+                        )
+                    }
+                } label: {
+                    if isMember {
+                        Label("\(prefix)\(label)", systemImage: "checkmark")
+                    } else {
+                        Text("\(prefix)\(label)")
+                    }
+                }
+            }
+            if !customFolders.isEmpty {
+                Divider()
+            }
+            Button(ClarityStrings.foldersNewFolder) {
+                store.folderEditorTarget = .create
+            }
+        }
+
+        Divider()
+
+        Button(room.isMuted ? "Unmute Notifications" : "Mute Notifications") {
+            Task { await store.setMuted(roomId: room.id, muted: !room.isMuted) }
+        }
+        Button(room.isPinned ? "Unpin" : "Pin to Top") {
+            Task { await store.setPinned(roomId: room.id, pinned: !room.isPinned) }
+        }
+        Button(room.isArchived ? "Unarchive" : "Archive") {
+            Task { await store.setArchived(roomId: room.id, archived: !room.isArchived) }
+        }
     }
 }
 
-private struct ChatListRowView: View {
-    let room: FfiRoomSummary
-    let isSelected: Bool
-    let hasActiveCall: Bool
-    let store: MessengerStore
+/// Modern `60 pt` Clarity Chat List Row with `38 pt` avatar + live presence dot, subtle
+/// `surfaceSelected` highlight, structured preview precedence, and muted vs. accent badges.
+public struct ChatListRowView: View {
+    public let room: FfiRoomSummary
+    public let isSelected: Bool
+    public let hasActiveCall: Bool
+    public let store: MessengerStore
 
-    var body: some View {
-        HStack(spacing: 10) {
-            AvatarView(
-                monogram: room.avatarMonogram,
-                colorIndex: room.avatarColorIndex,
-                avatarMxc: store.roomAvatarMxc(for: room),
-                size: 42,
-                store: store
-            )
+    @State private var isHovered: Bool = false
+
+    public init(
+        room: FfiRoomSummary,
+        isSelected: Bool,
+        hasActiveCall: Bool,
+        store: MessengerStore
+    ) {
+        self.room = room
+        self.isSelected = isSelected
+        self.hasActiveCall = hasActiveCall
+        self.store = store
+    }
+
+    private var presenceColor: Color? {
+        guard room.kind == .direct, !room.isVirtualContributor else { return nil }
+        switch room.peerPresence {
+        case .online: return ClarityTokens.Colors.success
+        case .unavailable: return ClarityTokens.Colors.warning
+        case .offline, nil: return nil
+        }
+    }
+
+    public var body: some View {
+        HStack(spacing: 11) {
+            ZStack(alignment: .bottomTrailing) {
+                AvatarView(
+                    monogram: room.avatarMonogram,
+                    colorIndex: room.avatarColorIndex,
+                    avatarMxc: store.roomAvatarMxc(for: room),
+                    size: 38,
+                    store: store
+                )
+                if let dotColor = presenceColor {
+                    Circle()
+                        .fill(dotColor)
+                        .frame(width: 10, height: 10)
+                        .overlay(
+                            Circle()
+                                .strokeBorder(
+                                    isSelected ? ClarityTokens.Colors.surfaceSelected : ClarityTokens.Colors.surfaceSidebar,
+                                    lineWidth: 2
+                                )
+                        )
+                        .offset(x: 1, y: 1)
+                }
+            }
 
             VStack(alignment: .leading, spacing: 3) {
-                HStack(spacing: 4) {
+                HStack(spacing: 5) {
                     if room.kind == .group {
-                        Image(systemName: "person.2.fill")
-                            .font(.system(size: 10))
-                            .foregroundStyle(isSelected ? .white.opacity(0.8) : .secondary)
+                        ClarityIconView(.peopleUsers, size: 11, lineWidth: 1.75)
+                            .foregroundStyle(ClarityTokens.Colors.textTertiary)
                     }
                     Text(room.title)
-                        .font(.system(size: 13.5, weight: .semibold))
+                        .font(.system(size: 14, weight: room.unreadCount > 0 || isSelected ? .semibold : .medium))
+                        .foregroundStyle(isSelected ? ClarityTokens.Colors.accent : ClarityTokens.Colors.textPrimary)
                         .lineLimit(1)
-                        .foregroundStyle(isSelected ? .white : .primary)
 
                     if room.isVirtualContributor {
                         HStack(spacing: 2) {
-                            Image(systemName: "sparkles")
-                                .font(.system(size: 8.5, weight: .semibold))
+                            ClarityIconView(.statusSparkles, size: 9, lineWidth: 1.75)
                             Text("AI")
-                                .font(.system(size: 9.5, weight: .semibold))
+                                .font(ClarityTokens.Typography.badge.font)
                         }
-                        .foregroundStyle(isSelected ? .white : Color.purple)
+                        .foregroundStyle(ClarityTokens.Colors.ai)
                         .padding(.horizontal, 5)
-                        .padding(.vertical, 1.5)
-                        .background(
-                            isSelected ? Color.white.opacity(0.22) : Color.purple.opacity(0.14),
-                            in: Capsule()
-                        )
+                        .padding(.vertical, 1)
+                        .background(ClarityTokens.Colors.ai.opacity(0.14), in: Capsule(style: .circular))
                     }
 
                     if room.isMuted {
-                        Image(systemName: "bell.slash.fill")
-                            .font(.system(size: 10))
-                            .foregroundStyle(isSelected ? .white.opacity(0.75) : .secondary)
+                        ClarityIconView(.actionMute, size: 10.5, lineWidth: 1.75)
+                            .foregroundStyle(ClarityTokens.Colors.textTertiary)
                     }
 
                     Spacer(minLength: 4)
 
                     if let ts = room.lastMessageTsMs {
                         Text(formatCompactTimestamp(ts))
-                            .font(.system(size: 11))
-                            .foregroundStyle(isSelected ? .white.opacity(0.8) : .secondary)
+                            .font(ClarityTokens.Typography.caption.font)
+                            .foregroundStyle(ClarityTokens.Colors.textTertiary)
                     }
                 }
 
                 HStack(spacing: 6) {
                     previewText
-                        .font(.system(size: 12.5))
+                        .font(ClarityTokens.Typography.secondary.font)
                         .lineLimit(1)
 
                     Spacer(minLength: 4)
 
                     if hasActiveCall {
-                        Image(systemName: "phone.fill")
-                            .font(.system(size: 10, weight: .semibold))
-                            .foregroundStyle(.white)
-                            .padding(.horizontal, 5)
-                            .padding(.vertical, 2)
-                            .background(Color.green, in: Capsule())
+                        HStack(spacing: 3) {
+                            ClarityIconView(.callPhone, size: 9.5, lineWidth: 2)
+                            Text("Live")
+                                .font(ClarityTokens.Typography.badge.font)
+                        }
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 6)
+                        .frame(height: 18)
+                        .background(ClarityTokens.Colors.success, in: Capsule(style: .circular))
                     }
 
                     if room.highlightCount > 0 {
                         Text("@")
-                            .font(.system(size: 10, weight: .bold))
-                            .foregroundStyle(.white)
+                            .font(ClarityTokens.Typography.badge.font)
+                            .foregroundStyle(ClarityTokens.Colors.textOnAccent)
                             .padding(.horizontal, 5)
-                            .padding(.vertical, 1.5)
-                            .background(Color.accentColor, in: Capsule())
+                            .frame(height: 18)
+                            .background(ClarityTokens.Colors.accent, in: Capsule(style: .circular))
                     }
 
                     if room.unreadCount > 0 {
-                        Text(room.unreadCount > 99 ? "99+" : "\(room.unreadCount)")
-                            .font(.system(size: 10.5, weight: .semibold))
-                            .foregroundStyle(isSelected ? Color.accentColor : .white)
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 1.5)
-                            .background(
-                                isSelected
-                                    ? Color.white
-                                    : (room.isMuted ? Color.secondary.opacity(0.55) : Color.accentColor),
-                                in: Capsule()
-                            )
+                        ClarityCountBadge(count: Int(room.unreadCount), isMuted: room.isMuted)
                     } else if room.isMarkedUnread {
                         Circle()
-                            .fill(
-                                isSelected
-                                    ? Color.white
-                                    : (room.isMuted ? Color.secondary.opacity(0.55) : Color.accentColor)
-                            )
-                            .frame(width: 9, height: 9)
+                            .fill(room.isMuted ? ClarityTokens.Colors.textTertiary : ClarityTokens.Colors.accent)
+                            .frame(width: 8, height: 8)
                             .help("Marked as unread")
                     } else if room.isPinned {
-                        Image(systemName: "pin.fill")
-                            .font(.system(size: 10))
-                            .foregroundStyle(isSelected ? .white.opacity(0.8) : .secondary)
+                        ClarityIconView(.actionPin, size: 10.5, lineWidth: 1.75)
+                            .foregroundStyle(ClarityTokens.Colors.textTertiary)
                     }
                 }
             }
         }
-        .padding(.horizontal, 8)
-        .padding(.vertical, 7)
+        .padding(.horizontal, 10)
+        .frame(height: 60)
         .background(
-            isSelected ? Color.accentColor : Color.clear,
-            in: RoundedRectangle(cornerRadius: 9, style: .continuous)
+            isSelected
+                ? ClarityTokens.Colors.surfaceSelected
+                : (isHovered ? ClarityTokens.Colors.surfaceHover : Color.clear),
+            in: RoundedRectangle(cornerRadius: ClarityTokens.Radius.r10, style: .continuous)
         )
         .contentShape(Rectangle())
+        .onHover { isHovered = $0 }
     }
 
     @ViewBuilder
     private var previewText: some View {
-        if let typing = store.typingIndicatorText(for: room) {
+        if hasActiveCall {
+            Text(ClarityStrings.chatlistInCall)
+                .fontWeight(.medium)
+                .foregroundStyle(ClarityTokens.Colors.success)
+        } else if !room.typingNames.isEmpty {
+            let names = room.typingNames.prefix(2).joined(separator: ", ")
+            Text(room.typingNames.count == 1 ? "\(names) is \(ClarityStrings.chatlistTyping)" : "\(names) \(ClarityStrings.chatlistTyping)")
+                .fontWeight(.medium)
+                .foregroundStyle(ClarityTokens.Colors.accent)
+        } else if let typing = store.typingIndicatorText(for: room) {
             Text(typing)
                 .fontWeight(.medium)
-                .foregroundStyle(isSelected ? Color.white.opacity(0.95) : Color.accentColor)
+                .foregroundStyle(ClarityTokens.Colors.accent)
         } else if let draft = room.draftText, !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             HStack(spacing: 3) {
-                Text("Draft:")
-                    .fontWeight(.medium)
-                    .foregroundStyle(isSelected ? .white : .red)
+                Text(ClarityStrings.chatlistDraftPrefix)
+                    .fontWeight(.semibold)
+                    .foregroundStyle(ClarityTokens.Colors.danger)
                 Text(draft)
-                    .foregroundStyle(isSelected ? .white.opacity(0.85) : .secondary)
+                    .foregroundStyle(ClarityTokens.Colors.textSecondary)
             }
         } else if let preview = room.lastMessagePreview, !preview.isEmpty {
             Text(preview)
-                .foregroundStyle(isSelected ? .white.opacity(0.85) : .secondary)
+                .foregroundStyle(ClarityTokens.Colors.textSecondary)
         } else {
-            Text("No messages yet")
-                .italic()
-                .foregroundStyle(isSelected ? Color.white.opacity(0.7) : Color.secondary.opacity(0.65))
+            Text(ClarityStrings.timelineSayHello)
+                .foregroundStyle(ClarityTokens.Colors.textTertiary)
         }
     }
 }

@@ -181,80 +181,113 @@ public struct TimelineView: View {
     }
 
     private func roomHeader(_ room: FfiRoomSummary) -> some View {
-        HStack(spacing: 12) {
-            AvatarView(
-                monogram: room.avatarMonogram,
-                colorIndex: room.avatarColorIndex,
-                avatarMxc: store.roomAvatarMxc(for: room),
-                size: 34,
-                store: store
-            )
+        let presenceColor: Color? = {
+            guard room.kind == .direct, !room.isVirtualContributor else { return nil }
+            switch room.peerPresence {
+            case .online: return ClarityTokens.Colors.success
+            case .unavailable: return ClarityTokens.Colors.warning
+            case .offline, nil: return nil
+            }
+        }()
+
+        return HStack(spacing: 12) {
+            ZStack(alignment: .bottomTrailing) {
+                AvatarView(
+                    monogram: room.avatarMonogram,
+                    colorIndex: room.avatarColorIndex,
+                    avatarMxc: store.roomAvatarMxc(for: room),
+                    size: 34,
+                    store: store
+                )
+                if let dotColor = presenceColor {
+                    Circle()
+                        .fill(dotColor)
+                        .frame(width: 9, height: 9)
+                        .overlay(
+                            Circle()
+                                .strokeBorder(ClarityTokens.Colors.surfaceCanvas, lineWidth: 2)
+                        )
+                        .offset(x: 1, y: 1)
+                }
+            }
 
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 6) {
                     Text(room.title)
-                        .font(.system(size: 14.5, weight: .semibold))
+                        .font(ClarityTokens.Typography.title.font)
+                        .foregroundStyle(ClarityTokens.Colors.textPrimary)
                         .lineLimit(1)
                     if room.isVirtualContributor {
                         HStack(spacing: 3) {
-                            Image(systemName: "sparkles")
-                                .font(.system(size: 9.5, weight: .semibold))
+                            ClarityIconView(.statusSparkles, size: 9.5, lineWidth: 1.75)
                             Text("AI")
-                                .font(.system(size: 10, weight: .semibold))
+                                .font(ClarityTokens.Typography.badge.font)
                         }
-                        .foregroundStyle(.purple)
+                        .foregroundStyle(ClarityTokens.Colors.ai)
                         .padding(.horizontal, 6)
                         .padding(.vertical, 2)
-                        .background(Color.purple.opacity(0.14), in: Capsule())
+                        .background(ClarityTokens.Colors.ai.opacity(0.14), in: Capsule(style: .circular))
                     }
                 }
                 if let typing = store.typingIndicatorText(for: room) {
                     Text(typing)
-                        .font(.caption.weight(.medium))
-                        .foregroundStyle(Color.accentColor)
+                        .font(ClarityTokens.Typography.caption.font)
+                        .foregroundStyle(ClarityTokens.Colors.accent)
+                        .lineLimit(1)
+                } else if room.kind == .direct, !room.isVirtualContributor, let presence = room.peerPresence {
+                    let presenceText: String = {
+                        switch presence {
+                        case .online: return ClarityStrings.headerOnline
+                        case .unavailable: return ClarityStrings.headerAway
+                        case .offline: return ClarityStrings.headerOffline
+                        }
+                    }()
+                    Text(presenceText)
+                        .font(ClarityTokens.Typography.caption.font)
+                        .foregroundStyle(presence == .online ? ClarityTokens.Colors.success : ClarityTokens.Colors.textSecondary)
                         .lineLimit(1)
                 } else if let topic = room.topic, !topic.isEmpty {
                     Text(topic)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                        .font(ClarityTokens.Typography.caption.font)
+                        .foregroundStyle(ClarityTokens.Colors.textSecondary)
                         .lineLimit(1)
                 } else {
-                    Text(room.isVirtualContributor ? "AI assistant" : (room.kind == .direct ? "Direct chat" : "Group chat"))
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                    Text(room.isVirtualContributor ? ClarityStrings.profileAiAssistant : (room.kind == .direct ? "Direct chat" : "Group chat"))
+                        .font(ClarityTokens.Typography.caption.font)
+                        .foregroundStyle(ClarityTokens.Colors.textSecondary)
                 }
             }
 
             Spacer()
 
-            HStack(spacing: 6) {
+            HStack(spacing: 4) {
                 if !room.isVirtualContributor {
-                    Button {
+                    ClarityIconButton(
+                        icon: .callPhone,
+                        size: 16,
+                        buttonSize: 32,
+                        helpText: ClarityStrings.headerVoiceCall
+                    ) {
                         Task { await store.startOrJoinCall(roomId: room.id, isVideo: false) }
-                    } label: {
-                        Image(systemName: "phone")
-                            .frame(width: 28, height: 28)
                     }
-                    .buttonStyle(.plain)
-                    .help("Start Audio Call")
 
-                    Button {
+                    ClarityIconButton(
+                        icon: .callVideo,
+                        size: 16,
+                        buttonSize: 32,
+                        helpText: ClarityStrings.headerVideoCall
+                    ) {
                         Task { await store.startOrJoinCall(roomId: room.id, isVideo: true) }
-                    } label: {
-                        Image(systemName: "video")
-                            .frame(width: 28, height: 28)
                     }
-                    .buttonStyle(.plain)
-                    .help("Start Video Call")
                 } else if room.canResetConversation {
-                    Button {
+                    ClarityIconButton(
+                        icon: .statusRefresh,
+                        size: 15,
+                        buttonSize: 32,
+                        helpText: "Reset AI Conversation"
+                    ) {
                         pendingResetTarget = (roomId: room.id, sessionEpoch: store.sessionEpoch)
-                    } label: {
-                        Image(systemName: "arrow.counterclockwise")
-                            .frame(width: 28, height: 28)
                     }
-                    .buttonStyle(.plain)
-                    .help("Reset AI Conversation")
                     .onChange(of: store.selectedRoomId) { _, _ in
                         pendingResetTarget = nil
                     }
@@ -280,7 +313,7 @@ public struct TimelineView: View {
                                 }
                             }
                         }
-                        Button("Cancel", role: .cancel) {
+                        Button(ClarityStrings.signinCancel, role: .cancel) {
                             pendingResetTarget = nil
                         }
                     } message: {
@@ -288,38 +321,37 @@ public struct TimelineView: View {
                     }
                 }
 
-                Button {
+                ClarityIconButton(
+                    icon: .actionSearch,
+                    size: 16,
+                    buttonSize: 32,
+                    helpText: "\(ClarityStrings.headerSearchInChat) (⌘F)"
+                ) {
                     store.toggleInspector(.search)
-                } label: {
-                    Image(systemName: "magnifyingglass")
-                        .frame(width: 28, height: 28)
                 }
-                .buttonStyle(.plain)
-                .help("Search in conversation (⌘F)")
 
-                Button {
+                ClarityIconButton(
+                    icon: .composerImage,
+                    size: 16,
+                    buttonSize: 32,
+                    helpText: ClarityStrings.inspectorSharedMedia
+                ) {
                     store.toggleInspector(.sharedMedia)
-                } label: {
-                    Image(systemName: "photo.on.rectangle")
-                        .frame(width: 28, height: 28)
                 }
-                .buttonStyle(.plain)
-                .help("Shared Media")
 
-                Button {
+                ClarityIconButton(
+                    icon: .messageInfo,
+                    size: 16,
+                    buttonSize: 32,
+                    helpText: "\(ClarityStrings.headerChatInfo) (⌘⇧I)"
+                ) {
                     store.toggleInspector(.roomInfo)
-                } label: {
-                    Image(systemName: "info.circle")
-                        .frame(width: 28, height: 28)
                 }
-                .buttonStyle(.plain)
-                .help("Chat Info (⌘⇧I)")
             }
-            .foregroundStyle(.secondary)
         }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 10)
-        .background(.bar)
+        .padding(.horizontal, 20)
+        .frame(height: 56)
+        .background(ClarityTokens.Colors.surfaceCanvas)
     }
 
     private func buildTimelineRows(
@@ -678,158 +710,172 @@ public struct TimelineView: View {
                 }
             }
 
-            HStack(alignment: .bottom, spacing: 10) {
+            HStack(alignment: .bottom, spacing: 8) {
                 Button {
                     if let roomId = store.selectedRoomId {
                         pendingPickerTarget = (roomId: roomId, sessionEpoch: store.sessionEpoch)
                         showFileImporter = true
                     }
                 } label: {
-                    Image(systemName: "paperclip")
-                        .font(.system(size: 16, weight: .medium))
-                        .foregroundStyle(.secondary)
-                        .frame(width: 28, height: 28)
+                    ClarityIconView(.composerAttach, size: 16, lineWidth: 1.75)
+                        .foregroundStyle(ClarityTokens.Colors.textSecondary)
+                        .frame(width: 30, height: 30)
+                        .contentShape(Circle())
                 }
                 .buttonStyle(.plain)
                 .help("Attach file or image")
+                .accessibilityLabel("Attach file or image")
 
-                HStack(alignment: .bottom, spacing: 6) {
-                    ComposerTextInput(
-                        placeholder: staged.isEmpty ? "Write a message…" : "Add a caption…",
-                        text: Binding(
-                            get: { store.composerText },
-                            set: { store.onComposerTextChanged($0) }
-                        ),
-                        contextID: "\(store.sessionEpoch)|\(store.selectedRoomId ?? "")",
-                        sendKeyBehavior: store.sendKeyBehavior,
-                        maxLines: 10,
-                        fontSize: 14,
-                        insertionRequest: composerInsertion,
-                        onConsumeInsertion: { id in
-                            if composerInsertion?.id == id {
-                                composerInsertion = nil
-                            }
-                        },
-                        isInsertionStillValid: { req, nativeText in
-                            guard composerInsertion?.id == req.id,
-                                  let roomId = store.selectedRoomId,
-                                  req.contextID == "\(store.sessionEpoch)|\(roomId)",
-                                  store.currentDraftRevision(roomId: roomId) == req.draftRevision,
-                                  nativeText == store.composerText
-                            else { return false }
+                ComposerTextInput(
+                    placeholder: staged.isEmpty
+                        ? ClarityStrings.format(ClarityStrings.composerPlaceholderChat, ["name": store.selectedRoom?.title ?? ClarityStrings.appName])
+                        : ClarityStrings.composerPlaceholderCaption,
+                    text: Binding(
+                        get: { store.composerText },
+                        set: { store.onComposerTextChanged($0) }
+                    ),
+                    contextID: "\(store.sessionEpoch)|\(store.selectedRoomId ?? "")",
+                    sendKeyBehavior: store.sendKeyBehavior,
+                    maxLines: 10,
+                    fontSize: 14,
+                    insertionRequest: composerInsertion,
+                    onConsumeInsertion: { id in
+                        if composerInsertion?.id == id {
+                            composerInsertion = nil
+                        }
+                    },
+                    isInsertionStillValid: { req, nativeText in
+                        guard composerInsertion?.id == req.id,
+                              let roomId = store.selectedRoomId,
+                              req.contextID == "\(store.sessionEpoch)|\(roomId)",
+                              store.currentDraftRevision(roomId: roomId) == req.draftRevision,
+                              nativeText == store.composerText
+                        else { return false }
+                        return true
+                    },
+                    onTextEdited: { newValue, edit in
+                        store.onComposerTextChanged(newValue, edit: edit)
+                    },
+                    onPasteAttachments: { pasted in
+                        store.stagePastedAttachments(pasted)
+                    },
+                    onAutocompleteKey: { acAction in
+                        guard let mentionQuery = store.activeMentionQuery(in: store.composerText),
+                              dismissedMentionQuery != mentionQuery.query
+                        else { return false }
+                        let suggestions = MentionParser.candidates(
+                            for: mentionQuery.query,
+                            members: store.roomMembers,
+                            myActorId: store.myActorId,
+                            allowRoomMention: store.selectedRoom?.kind != .direct
+                        )
+                        guard !suggestions.isEmpty else { return false }
+                        switch acAction {
+                        case .moveUp:
+                            selectedMentionIndex = (selectedMentionIndex - 1 + suggestions.count) % suggestions.count
                             return true
-                        },
-                        onTextEdited: { newValue, edit in
-                            store.onComposerTextChanged(newValue, edit: edit)
-                        },
-                        onPasteAttachments: { pasted in
-                            store.stagePastedAttachments(pasted)
-                        },
-                        onAutocompleteKey: { acAction in
-                            guard let mentionQuery = store.activeMentionQuery(in: store.composerText),
-                                  dismissedMentionQuery != mentionQuery.query
-                            else { return false }
-                            let suggestions = MentionParser.candidates(
-                                for: mentionQuery.query,
-                                members: store.roomMembers,
-                                myActorId: store.myActorId,
-                                allowRoomMention: store.selectedRoom?.kind != .direct
-                            )
-                            guard !suggestions.isEmpty else { return false }
-                            switch acAction {
-                            case .moveUp:
-                                selectedMentionIndex = (selectedMentionIndex - 1 + suggestions.count) % suggestions.count
-                                return true
-                            case .moveDown:
-                                selectedMentionIndex = (selectedMentionIndex + 1) % suggestions.count
-                                return true
-                            case .accept:
-                                let idx = min(max(selectedMentionIndex, 0), suggestions.count - 1)
-                                selectedMentionIndex = 0
-                                dismissedMentionQuery = nil
-                                store.applyMention(suggestions[idx], query: mentionQuery)
-                                return true
-                            case .dismiss:
-                                dismissedMentionQuery = mentionQuery.query
-                                selectedMentionIndex = 0
-                                return true
-                            case .none:
-                                return false
-                            }
-                        },
-                        onUpArrowInEmptyComposer: {
-                            store.beginEditLastOwnMessage()
-                        },
-                        onEscape: {
-                            store.handleEscapeKey()
-                        }
-                    ) {
-                        Task { await store.submitComposerMessage() }
-                    }
-                    .onChange(of: store.composerText) { _, newText in
-                        let currentQuery = store.activeMentionQuery(in: newText)?.query
-                        if currentQuery != dismissedMentionQuery {
+                        case .moveDown:
+                            selectedMentionIndex = (selectedMentionIndex + 1) % suggestions.count
+                            return true
+                        case .accept:
+                            let idx = min(max(selectedMentionIndex, 0), suggestions.count - 1)
+                            selectedMentionIndex = 0
                             dismissedMentionQuery = nil
+                            store.applyMention(suggestions[idx], query: mentionQuery)
+                            return true
+                        case .dismiss:
+                            dismissedMentionQuery = mentionQuery.query
+                            selectedMentionIndex = 0
+                            return true
+                        case .none:
+                            return false
                         }
-                        selectedMentionIndex = 0
+                    },
+                    onUpArrowInEmptyComposer: {
+                        store.beginEditLastOwnMessage()
+                    },
+                    onEscape: {
+                        store.handleEscapeKey()
                     }
+                ) {
+                    Task { await store.submitComposerMessage() }
+                }
+                .onChange(of: store.composerText) { _, newText in
+                    let currentQuery = store.activeMentionQuery(in: newText)?.query
+                    if currentQuery != dismissedMentionQuery {
+                        dismissedMentionQuery = nil
+                    }
+                    selectedMentionIndex = 0
+                }
 
-                    Button {
-                        showComposerEmojiPicker.toggle()
-                    } label: {
-                        Image(systemName: "face.smiling")
-                            .font(.system(size: 17))
-                            .foregroundStyle(.secondary)
-                            .frame(width: 24, height: 22)
-                    }
-                    .buttonStyle(.plain)
-                    .help("Insert emoji")
-                    .popover(isPresented: $showComposerEmojiPicker, arrowEdge: .top) {
-                        EmojiPickerView { emoji in
-                            if let roomId = store.selectedRoomId {
-                                composerInsertion = ComposerInsertionRequest(
-                                    text: emoji,
-                                    contextID: "\(store.sessionEpoch)|\(roomId)",
-                                    draftRevision: store.currentDraftRevision(roomId: roomId)
-                                )
-                            }
-                            showComposerEmojiPicker = false
+                Button {
+                    showComposerEmojiPicker.toggle()
+                } label: {
+                    ClarityIconView(.composerEmoji, size: 17, lineWidth: 1.75)
+                        .foregroundStyle(ClarityTokens.Colors.textSecondary)
+                        .frame(width: 30, height: 30)
+                        .contentShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .help("Insert emoji")
+                .accessibilityLabel("Insert emoji")
+                .popover(isPresented: $showComposerEmojiPicker, arrowEdge: .top) {
+                    EmojiPickerView { emoji in
+                        if let roomId = store.selectedRoomId {
+                            composerInsertion = ComposerInsertionRequest(
+                                text: emoji,
+                                contextID: "\(store.sessionEpoch)|\(roomId)",
+                                draftRevision: store.currentDraftRevision(roomId: roomId)
+                            )
                         }
-                    }
-                    .onDisappear {
                         showComposerEmojiPicker = false
-                        composerInsertion = nil
-                    }
-                    .onChange(of: store.selectedRoomId) { _, _ in
-                        showComposerEmojiPicker = false
-                        composerInsertion = nil
                     }
                 }
-                .padding(.leading, 22)
-                .padding(.trailing, 10)
-                .padding(.vertical, 8)
-                .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 16))
-                .padding(.leading, 8)
+                .onDisappear {
+                    showComposerEmojiPicker = false
+                    composerInsertion = nil
+                }
+                .onChange(of: store.selectedRoomId) { _, _ in
+                    showComposerEmojiPicker = false
+                    composerInsertion = nil
+                }
 
                 Button {
                     Task { await store.submitComposerMessage() }
                 } label: {
-                    Image(systemName: "arrow.up.circle.fill")
-                        .font(.system(size: 26))
-                        .foregroundStyle(
-                            store.canSubmitComposer
-                                ? Color.accentColor
-                                : Color.secondary.opacity(0.4)
-                        )
+                    ZStack {
+                        Circle()
+                            .fill(store.canSubmitComposer ? ClarityTokens.Colors.accent : ClarityTokens.Colors.separator)
+                            .frame(width: 30, height: 30)
+                        ClarityIconView(.composerSend, size: 15, lineWidth: 2)
+                            .foregroundStyle(
+                                store.canSubmitComposer
+                                    ? ClarityTokens.Colors.textOnAccent
+                                    : ClarityTokens.Colors.textTertiary
+                            )
+                    }
                 }
                 .buttonStyle(.plain)
                 .disabled(!store.canSubmitComposer)
                 .help(store.sendKeyBehavior.sendButtonTooltip)
+                .accessibilityLabel("Send message")
             }
-            .padding(.horizontal, 14)
-            .padding(.vertical, 10)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 7)
+            .background(
+                ClarityTokens.Colors.surfaceRaised,
+                in: RoundedRectangle(cornerRadius: ClarityTokens.Radius.r14, style: .continuous)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: ClarityTokens.Radius.r14, style: .continuous)
+                    .strokeBorder(ClarityTokens.Colors.separator, lineWidth: 1)
+            )
+            .frame(maxWidth: ClarityTokens.Layout.textMeasure + 80)
+            .padding(.horizontal, 16)
+            .padding(.vertical, 12)
         }
-        .background(.bar)
+        .frame(maxWidth: .infinity)
+        .background(ClarityTokens.Colors.surfaceCanvas)
     }
 
     private func composerContextStrip(icon: String, title: String, snippet: String) -> some View {
@@ -1365,7 +1411,12 @@ struct MessageRowView: View {
                 }
                 .buttonStyle(.plain)
             } else {
-                Spacer().frame(width: 32)
+                Text(formatMessageTime(item.timestampMs))
+                    .font(ClarityTokens.Typography.badge.font)
+                    .foregroundStyle(ClarityTokens.Colors.textTertiary)
+                    .frame(width: 32, alignment: .trailing)
+                    .padding(.top, 3)
+                    .opacity(isHovered ? 1 : 0)
             }
 
             VStack(alignment: .leading, spacing: 4) {
@@ -1375,16 +1426,17 @@ struct MessageRowView: View {
                             Task { await store.openActorProfile(actorId: item.senderId) }
                         } label: {
                             Text(senderDisplayName)
-                                .font(.system(size: 13, weight: .semibold))
+                                .font(ClarityTokens.Typography.rowTitle.font)
+                                .foregroundStyle(ClarityTokens.Colors.textPrimary)
                         }
                         .buttonStyle(.plain)
                         Text(formatMessageTime(item.timestampMs))
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
+                            .font(ClarityTokens.Typography.caption.font)
+                            .foregroundStyle(ClarityTokens.Colors.textTertiary)
                         if item.isEdited {
-                            Text("(edited)")
-                                .font(.caption2)
-                                .foregroundStyle(.tertiary)
+                            Text(ClarityStrings.timelineEdited)
+                                .font(ClarityTokens.Typography.caption.font)
+                                .foregroundStyle(ClarityTokens.Colors.textTertiary)
                         }
                         sendStateIcon
                     }
@@ -1734,6 +1786,9 @@ struct MessageRowView: View {
                     mxcUri: mxcUri,
                     filename: item.mediaFilename,
                     mimeType: item.mediaMimeType,
+                    durationMs: item.mediaDurationMs,
+                    mediaWidth: item.mediaWidth,
+                    mediaHeight: item.mediaHeight,
                     store: store,
                     onOpenLightbox: {
                         store.lightboxMedia = LightboxMediaItem.from(item: item) ?? LightboxMediaItem(

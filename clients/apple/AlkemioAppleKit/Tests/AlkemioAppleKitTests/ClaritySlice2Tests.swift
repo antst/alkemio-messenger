@@ -278,10 +278,20 @@ final class ClaritySlice2Tests: XCTestCase {
         let cgImage = try XCTUnwrap(extracted.image)
         XCTAssertEqual(cgImage.width, 1280)
         XCTAssertEqual(cgImage.height, 720)
-        // Sample center pixel to verify non-black decoded frame
+        // Sample RGB channels (ignoring alpha byte) to verify non-black decoded frame
         let dataProvider = try XCTUnwrap(cgImage.dataProvider)
         let pixelData = try XCTUnwrap(dataProvider.data as Data?)
-        XCTAssertTrue(pixelData.contains(where: { $0 > 20 }), "Decoded video poster frame must be non-black")
+        let bytesPerPixel = max(3, cgImage.bitsPerPixel / 8)
+        var foundNonBlackRGB = false
+        var idx = 0
+        while idx + 2 < pixelData.count {
+            if pixelData[idx] > 20 || pixelData[idx + 1] > 20 || pixelData[idx + 2] > 20 {
+                foundNonBlackRGB = true
+                break
+            }
+            idx += bytesPerPixel
+        }
+        XCTAssertTrue(foundNonBlackRGB, "Decoded video poster frame must have non-black RGB pixels")
 
         // 2. Attach to AVPlayerItem / AVPlayer and await status == .readyToPlay
         let item = AVPlayerItem(url: tempURL)

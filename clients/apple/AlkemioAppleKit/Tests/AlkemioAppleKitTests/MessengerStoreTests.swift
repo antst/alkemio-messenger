@@ -196,9 +196,96 @@ private final class MockAlkemioClient: AlkemioClientProtocol, @unchecked Sendabl
             case .unread: return room.unreadCount > 0 || room.isMarkedUnread
             case .direct: return room.kind == .direct
             case .groups: return room.kind == .group
-            case .customFolder: return true
+            case .folder(let folderId): return room.folderIds.contains(folderId)
             }
         }
+    }
+    var customFolders: [FfiChatFolderSummary] = []
+    func badgeSummary() throws -> FfiBadgeSummary {
+        let unmuted = rooms.filter { !$0.isArchived && !$0.isMuted }
+        let unreadChats = UInt32(unmuted.filter { $0.unreadCount > 0 || $0.isMarkedUnread }.count)
+        let unreadMessages = unmuted.reduce(0) { $0 + $1.unreadCount }
+        let mentions = unmuted.reduce(0) { $0 + $1.highlightCount }
+        return FfiBadgeSummary(unreadChats: unreadChats, unreadMessages: unreadMessages, mentions: mentions)
+    }
+    func listChatFolders() throws -> [FfiChatFolderSummary] {
+        customFolders
+    }
+    func createChatFolder(title: String, iconEmoji: String?, roomUuids: [String]) async throws -> FfiChatFolder {
+        let folder = FfiChatFolder(
+            id: "folder-\(UUID().uuidString)",
+            kind: .custom,
+            title: title,
+            iconEmoji: iconEmoji,
+            position: UInt32(customFolders.count),
+            isHidden: false,
+            showsUnreadCount: true
+        )
+        customFolders.append(
+            FfiChatFolderSummary(folder: folder, chatCount: UInt32(roomUuids.count), unreadChatCount: 0, mutedUnreadChatCount: 0, mentionCount: 0)
+        )
+        return folder
+    }
+    func updateChatFolder(folderId: String, title: String?, iconEmoji: String?, clearIcon: Bool, isHidden: Bool?, showsUnreadCount: Bool?) async throws -> FfiChatFolder {
+        if let idx = customFolders.firstIndex(where: { $0.folder.id == folderId }) {
+            if let title { customFolders[idx].folder.title = title }
+            if clearIcon { customFolders[idx].folder.iconEmoji = nil } else if let iconEmoji { customFolders[idx].folder.iconEmoji = iconEmoji }
+            if let isHidden { customFolders[idx].folder.isHidden = isHidden }
+            if let showsUnreadCount { customFolders[idx].folder.showsUnreadCount = showsUnreadCount }
+            return customFolders[idx].folder
+        }
+        return FfiChatFolder(id: folderId, kind: .custom, title: title, iconEmoji: iconEmoji, position: 0, isHidden: isHidden ?? false, showsUnreadCount: showsUnreadCount ?? true)
+    }
+    func deleteChatFolder(folderId: String) async throws {
+        customFolders.removeAll { $0.folder.id == folderId }
+    }
+    func reorderChatFolders(orderedFolderIds: [String]) async throws {}
+    func setChatFolderMembership(folderId: String, roomUuid: String, isMember: Bool) async throws {
+        if let idx = rooms.firstIndex(where: { $0.id == roomUuid }) {
+            if isMember {
+                if !rooms[idx].folderIds.contains(folderId) {
+                    rooms[idx].folderIds.append(folderId)
+                }
+            } else {
+                rooms[idx].folderIds.removeAll { $0 == folderId }
+            }
+        }
+    }
+    func markFolderRead(folderId: String) async throws -> UInt32 { 0 }
+    func syncChatFoldersFromServer() async throws -> Bool { false }
+    func quickSwitcherSearch(query: String, limit: UInt32) throws -> [FfiQuickSwitcherItem] {
+        let q = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let matchedRooms = rooms.filter { !$0.isArchived && (q.isEmpty || $0.title.lowercased().contains(q)) }.prefix(Int(limit)).map { room in
+            FfiQuickSwitcherItem(
+                kind: .chat,
+                id: room.id,
+                title: room.title,
+                subtitle: room.lastMessagePreview,
+                avatarMxc: room.avatarMxc,
+                avatarMonogram: room.avatarMonogram,
+                avatarColorIndex: room.avatarColorIndex,
+                iconEmoji: nil,
+                unreadCount: room.unreadCount,
+                isMuted: room.isMuted,
+                matchScore: 100
+            )
+        }
+        let matchedFolders = customFolders.filter { q.isEmpty || ($0.folder.title ?? "").lowercased().contains(q) }.map { summary in
+            FfiQuickSwitcherItem(
+                kind: .folder,
+                id: summary.folder.id,
+                title: summary.folder.title ?? "",
+                subtitle: "\(summary.chatCount) chats",
+                avatarMxc: nil,
+                avatarMonogram: "",
+                avatarColorIndex: 0,
+                iconEmoji: summary.folder.iconEmoji,
+                unreadCount: summary.unreadChatCount,
+                isMuted: false,
+                matchScore: 80
+            )
+        }
+        return Array(matchedRooms) + matchedFolders
     }
     func cachedMessage(roomUuid: String, eventUuid: String) throws -> FfiTimelineItem? {
         if let found = (timelines[roomUuid] ?? []).first(where: { $0.id == eventUuid }) {
