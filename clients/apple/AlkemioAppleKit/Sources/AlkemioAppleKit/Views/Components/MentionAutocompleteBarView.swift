@@ -370,9 +370,11 @@ public enum MentionParser {
             labelCounts[entry.label.lowercased(), default: 0] += 1
         }
         for entry in sortedMembers {
-            guard labelCounts[entry.label.lowercased()] == 1 else { continue }
+            // Always claim matched spans longest-first even for ambiguous duplicate display names
+            // so a shorter prefix (e.g. `@Anna`) can never steal the prefix of an ambiguous
+            // longer name (e.g. two `@Anna Smith` members).
             let matchedSpans = claimMemberTokens(entry.label)
-            guard !matchedSpans.isEmpty else { continue }
+            guard !matchedSpans.isEmpty, labelCounts[entry.label.lowercased()] == 1 else { continue }
             if seen.insert(entry.actorId).inserted {
                 userIds.append(entry.actorId)
             }
@@ -392,68 +394,86 @@ public enum MentionParser {
     }
 
     /// Reconstructs occurrence-bound `SelectedMention`s from an existing message's `richBlocks`
-    /// and `bodyPlain` when entering edit mode, preserving exact bound actor UUIDs even when
-    /// multiple room members share the same display name.
+    /// and `bodyPlain` when entering edit mode, walking ALL blocks and spans in document order
+    /// so preceding code/spoiler/text spans advance the cursor past literal `@Name` text before
+    /// binding each real mention pill to its exact character offset.
     public static func reconstructSelections(from item: FfiTimelineItem) -> [SelectedMention] {
         let chars = Array(item.bodyPlain)
         guard !chars.isEmpty else { return [] }
-
-        var rawMentions: [(token: String, actorId: String)] = []
-        func collect(from spans: [FfiInlineSpan]) {
-            for span in spans {
-                if case .link(let label, let urlString) = span,
-                   let url = URL(string: urlString),
-                   case .user(let actorId) = MessengerStore.parseMatrixLink(url)
-                {
-                    let trimmed = label.trimmingCharacters(in: .whitespacesAndNewlines)
-                    guard !trimmed.isEmpty else { continue }
-                    let token = trimmed.hasPrefix("@") ? trimmed : "@\(trimmed)"
-                    rawMentions.append((token: token, actorId: actorId))
-                }
-            }
-        }
-        for block in item.richBlocks {
-            switch block {
-            case .paragraph(let spans), .quote(let spans):
-                collect(from: spans)
-            case .bulletList(let items), .orderedList(_, let items):
-                for itemSpans in items {
-                    collect(from: itemSpans)
-                }
-            case .codeBlock:
-                break
-            }
-        }
 
         var selections: [SelectedMention] = []
         var claimedRanges: [Range<Int>] = []
         var searchCursor = 0
 
-        for mention in rawMentions {
-            let tokenLen = mention.token.count
-            guard tokenLen > 0, tokenLen <= chars.count else { continue }
-            var foundAt: Int?
+        func advanceCursor(past literal: String) {
+            let needle = Array(literal)
+            guard !needle.isEmpty, searchCursor + needle.count <= chars.count else { return }
             var idx = searchCursor
-            while idx + tokenLen <= chars.count {
-                let candidateSpan = idx..<(idx + tokenLen)
-                if !claimedRanges.contains(where: { $0.overlaps(candidateSpan) }),
-                   isValidOccurrence(token: mention.token, at: idx, in: chars)
-                {
-                    foundAt = idx
+            while idx + needle.count <= chars.count {
+                var matched = true
+                for i in 0..<needle.count where chars[idx + i] != needle[i] {
+                    matched = false
                     break
+                }
+                if matched {
+                    searchCursor = idx + needle.count
+                    return
                 }
                 idx += 1
             }
-            if let loc = foundAt {
-                claimedRanges.append(loc..<(loc + tokenLen))
-                selections.append(
-                    SelectedMention(
-                        target: .actor(mention.actorId),
-                        token: mention.token,
-                        location: loc
-                    )
-                )
-                searchCursor = loc + tokenLen
+        }
+
+        func walk(spans: [FfiInlineSpan]) {
+            for span in spans {
+                switch span {
+                case .text(let s), .bold(let s), .italic(let s), .underline(let s),
+                     .strikethrough(let s), .code(let s), .spoiler(let s):
+                    advanceCursor(past: s)
+                case .link(let label, let urlString):
+                    if let url = URL(string: urlString),
+                       case .user(let actorId) = MessengerStore.parseMatrixLink(url)
+                    {
+                        let trimmed = label.trimmingCharacters(in: .whitespacesAndNewlines)
+                        guard !trimmed.isEmpty else { continue }
+                        let token = trimmed.hasPrefix("@") ? trimmed : "@\(trimmed)"
+                        let tokenLen = token.count
+                        guard tokenLen > 0, tokenLen <= chars.count else { continue }
+                        var idx = searchCursor
+                        while idx + tokenLen <= chars.count {
+                            let candidateSpan = idx..<(idx + tokenLen)
+                            if !claimedRanges.contains(where: { $0.overlaps(candidateSpan) }),
+                               isValidOccurrence(token: token, at: idx, in: chars)
+                            {
+                                claimedRanges.append(candidateSpan)
+                                selections.append(
+                                    SelectedMention(
+                                        target: .actor(actorId),
+                                        token: token,
+                                        location: idx
+                                    )
+                                )
+                                searchCursor = idx + tokenLen
+                                break
+                            }
+                            idx += 1
+                        }
+                    } else {
+                        advanceCursor(past: label)
+                    }
+                }
+            }
+        }
+
+        for block in item.richBlocks {
+            switch block {
+            case .paragraph(let spans), .quote(let spans):
+                walk(spans: spans)
+            case .bulletList(let items), .orderedList(_, let items):
+                for itemSpans in items {
+                    walk(spans: itemSpans)
+                }
+            case .codeBlock(_, let code):
+                advanceCursor(past: code)
             }
         }
 

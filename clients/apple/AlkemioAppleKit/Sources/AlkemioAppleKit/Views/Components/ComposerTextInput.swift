@@ -1165,9 +1165,21 @@ private struct MacComposerTextView: NSViewRepresentable {
 @MainActor
 private final class AlkemioComposerUITextView: UITextView {
     var onAutocompleteKey: ((ComposerAutocompleteKeyAction) -> Bool)?
+    var isPasting: Bool = false
+
+    override func paste(_ sender: Any?) {
+        isPasting = true
+        defer { isPasting = false }
+        super.paste(sender)
+    }
 
     override func pressesBegan(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
-        if markedTextRange == nil, let onAutocompleteKey {
+        let endLocation = ((text ?? "") as NSString).length
+        if markedTextRange == nil,
+           selectedRange.length == 0,
+           selectedRange.location == endLocation,
+           let onAutocompleteKey
+        {
             var handled = false
             for press in presses {
                 guard let key = press.key else { continue }
@@ -1360,7 +1372,9 @@ private struct IOSComposerTextView: UIViewRepresentable {
         ) -> Bool {
             guard !isProgrammaticChange else { return true }
             let current = textView.text ?? ""
-            if textView.markedTextRange == nil,
+            let isPasting = (textView as? AlkemioComposerUITextView)?.isPasting ?? false
+            if !isPasting,
+               textView.markedTextRange == nil,
                range.length == 0,
                range.location == (current as NSString).length,
                (text == "\n" || text == "\t"),

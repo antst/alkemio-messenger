@@ -10585,6 +10585,88 @@ final class MessengerStoreTests: XCTestCase {
             "Editing a message with a duplicate-display-name mention must preserve the original actor UUID and span"
         )
 
+        // Round 3 Finding #1: Two ambiguous "Anna Smith" members + one unique "Anna" member.
+        // Hand-typing "Hi @Anna Smith" must reserve the longer ambiguous token so "@Anna"
+        // cannot steal the prefix and mention the wrong person.
+        let annaUnique = FfiRoomMember(
+            actorId: "712a4d1b-0000-4000-8000-000000000001",
+            matrixUserId: "@712a4d1b-0000-4000-8000-000000000001:alkem.io",
+            displayName: "Anna",
+            avatarMxc: nil,
+            role: .member,
+            presence: .online
+        )
+        let annaSmith1 = FfiRoomMember(
+            actorId: "712a4d1b-0000-4000-8000-000000000002",
+            matrixUserId: "@712a4d1b-0000-4000-8000-000000000002:alkem.io",
+            displayName: "Anna Smith",
+            avatarMxc: nil,
+            role: .member,
+            presence: .online
+        )
+        let annaSmith2 = FfiRoomMember(
+            actorId: "712a4d1b-0000-4000-8000-000000000003",
+            matrixUserId: "@712a4d1b-0000-4000-8000-000000000003:alkem.io",
+            displayName: "Anna Smith",
+            avatarMxc: nil,
+            role: .member,
+            presence: .online
+        )
+        let ambiguousPrefixResult = MentionParser.extractMentions(
+            in: "Hi @Anna Smith please check",
+            members: [annaUnique, annaSmith1, annaSmith2],
+            selections: [],
+            allowRoomMention: false
+        )
+        XCTAssertTrue(
+            ambiguousPrefixResult.userIds.isEmpty,
+            "Unique shorter @Anna must NOT steal the prefix of an ambiguous @Anna Smith"
+        )
+        XCTAssertTrue(
+            ambiguousPrefixResult.mentionSpans.isEmpty,
+            "No mention span should be emitted for an ambiguous longer display name"
+        )
+
+        // Round 3 Finding #2: When a message contains literal `@Alex` inside a code span BEFORE
+        // a real `@Alex` pill, `reconstructSelections` must skip past the code span and bind the
+        // real pill's offset so editing preserves the real mention instead of attaching to code.
+        let codeThenRealPill = FfiTimelineItem(
+            id: "evt-edit-code-then-pill",
+            matrixEventId: "$evt-edit-code-then-pill",
+            roomId: roomId,
+            senderId: "user-self",
+            senderName: "Self",
+            timestampMs: 1_600,
+            bodyPlain: "Use `@Alex` like @Alex does",
+            bodyHtml: "Use <code>@Alex</code> like <a href=\"https://matrix.to/#/@\(alex2Id):alkem.io\">@Alex</a> does",
+            richBlocks: [
+                .paragraph(spans: [
+                    .text(text: "Use "),
+                    .code(code: "@Alex"),
+                    .text(text: " like "),
+                    .link(label: "@Alex", url: "https://matrix.to/#/@\(alex2Id):alkem.io"),
+                    .text(text: " does"),
+                ])
+            ],
+            mediaMxcUri: nil,
+            mediaMimeType: nil,
+            mediaFilename: nil,
+            isVoiceNote: false,
+            isRedacted: false,
+            isEdited: false,
+            replyToId: nil,
+            threadRootId: nil,
+            threadReplyCount: 0,
+            reactions: [],
+            sendState: .sent
+        )
+        let reconstructed = MentionParser.reconstructSelections(from: codeThenRealPill)
+        XCTAssertEqual(
+            reconstructed,
+            [SelectedMention(target: .actor(alex2Id), token: "@Alex", location: 17)],
+            "reconstructSelections must bind to the real @Alex pill (UTF-16 offset 17), not the earlier `@Alex` code span (offset 5)"
+        )
+
         #if os(macOS)
         // Round 2 Finding #3: Download failure during Save As must throw AttachmentSaveError.downloadFailed
         // instead of silently returning false like a user-canceled NSSavePanel.

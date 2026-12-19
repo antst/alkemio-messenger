@@ -697,8 +697,7 @@ public enum AttachmentFileActions {
         let stagedDir = fileURL.deletingLastPathComponent()
         guard let scene = UIApplication.shared.connectedScenes
             .compactMap({ $0 as? UIWindowScene })
-            .first(where: { $0.activationState == .foregroundActive })
-                ?? UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).first,
+            .first(where: { $0.activationState == .foregroundActive }),
               let rootVC = scene.windows.first(where: \.isKeyWindow)?.rootViewController
                 ?? scene.windows.first?.rootViewController
         else {
@@ -708,6 +707,13 @@ public enum AttachmentFileActions {
         var topVC = rootVC
         while let presented = topVC.presentedViewController {
             topVC = presented
+        }
+        guard topVC.viewIfLoaded?.window != nil,
+              !topVC.isBeingDismissed,
+              topVC.presentedViewController == nil
+        else {
+            try? FileManager.default.removeItem(at: stagedDir)
+            return false
         }
         let activityVC = UIActivityViewController(activityItems: [fileURL], applicationActivities: nil)
         activityVC.completionWithItemsHandler = { _, _, _, _ in
