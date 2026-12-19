@@ -6,11 +6,15 @@ use std::time::Duration;
 use alkemio_auth::{LoopbackCallbackServer, OidcConfig, SecureStore};
 use alkemio_core::{CoreEvent, CoreEventReceiver, EngineConfig, MessengerEngine};
 use alkemio_domain::{
-    ActorId, BadgeSummary, ChatFilter, ChatFolder, ChatFolderId, ChatFolderKind, ChatFolderSummary,
-    DomainError, DomainResult, Draft, MediaVariant, MessageBody, MessageContent, MessageId,
-    PresenceState, QuickSwitcherItem, QuickSwitcherKind, ReactionGroup, ReactionSender, RoomId,
-    RoomKind, RoomMember, RoomMemberRole, RoomSummary, SendState, SyncStatus, TimelineItem,
-    UserDirectoryEntry, compute_timeline_presentation,
+    ActorId, ActorKind, ActorLink, ActorProfile, AlkemioNotificationItem, AlkemioNotificationsPage,
+    AppBadgeMode, AppPreferences, AppearancePreference, BadgeSummary, ChatFilter, ChatFolder,
+    ChatFolderId, ChatFolderKind, ChatFolderSummary, DomainError, DomainResult, Draft,
+    MediaVariant, MessageBody, MessageContent, MessageId, NotificationDecision,
+    NotificationPolicyInput, NotificationScope, NotificationSound, PresenceState, PushRouteTarget,
+    QuickSwitcherItem, QuickSwitcherKind, ReactionGroup, ReactionSender, RoomId, RoomKind,
+    RoomMember, RoomMemberRole, RoomSummary, SendKeyBehavior, SendState, SyncStatus, TimelineItem,
+    UserDirectoryEntry, classify_push_url, compute_effective_badge_count,
+    compute_timeline_presentation, evaluate_message_notification,
 };
 use cxx::UniquePtr;
 use tokio::sync::broadcast::error::{RecvError, TryRecvError};
@@ -34,6 +38,7 @@ fn init_tracing() {
     });
 }
 
+#[allow(clippy::too_many_arguments)]
 #[cxx::bridge(namespace = "alkemio::cpp_bridge")]
 pub mod ffi {
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -313,11 +318,155 @@ pub mod ffi {
     }
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum CppSendKeyBehavior {
+        Enter,
+        ModifierEnter,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum CppAppearancePreference {
+        System,
+        Light,
+        Dark,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum CppNotificationScope {
+        AllMessages,
+        MentionsAndPeople,
+        Nothing,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum CppNotificationSound {
+        Default,
+        Pop,
+        Bell,
+        Soft,
+        None,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum CppAppBadgeMode {
+        UnreadMessages,
+        UnreadChats,
+        Off,
+    }
+
+    #[derive(Debug, Clone)]
+    pub struct CppAppPreferences {
+        pub send_key: CppSendKeyBehavior,
+        pub show_link_previews: bool,
+        pub show_archived_chats: bool,
+        pub appearance: CppAppearancePreference,
+        pub close_to_tray: bool,
+        pub launch_at_login: bool,
+        pub send_read_receipts: bool,
+        pub send_typing_indicators: bool,
+        pub notifications_enabled: bool,
+        pub notification_scope: CppNotificationScope,
+        pub show_message_preview: bool,
+        pub play_sound: bool,
+        pub sound: CppNotificationSound,
+        pub play_sound_in_open_chat: bool,
+        pub mute_sounds_in_call: bool,
+        pub badge_mode: CppAppBadgeMode,
+    }
+
+    #[derive(Debug, Clone)]
+    pub struct CppNotificationDecision {
+        pub show_banner: bool,
+        pub play_sound: bool,
+        pub sound: CppNotificationSound,
+        pub banner_title: String,
+        pub banner_body: String,
+    }
+
+    #[derive(Debug, Clone)]
+    pub struct CppAlkemioNotificationItem {
+        pub id: String,
+        pub category: String,
+        pub kind: String,
+        pub title: String,
+        pub body: String,
+        pub actor_name: String,
+        pub actor_avatar_mxc: String,
+        pub actor_avatar_monogram: String,
+        pub actor_avatar_color_index: u8,
+        pub is_read: bool,
+        pub created_at_ms: i64,
+        pub browser_url: String,
+    }
+
+    #[derive(Debug, Clone)]
+    pub struct CppAlkemioNotificationsPage {
+        pub items: Vec<CppAlkemioNotificationItem>,
+        pub unread_count: u32,
+        pub end_cursor: String,
+        pub has_next_page: bool,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum CppPushRouteKind {
+        None,
+        OpenChat,
+        OpenExternalUrl,
+    }
+
+    #[derive(Debug, Clone)]
+    pub struct CppPushRouteTarget {
+        pub kind: CppPushRouteKind,
+        pub room_uuid: String,
+        pub url: String,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum CppActorKind {
+        User,
+        Agent,
+        Organization,
+        Generic,
+    }
+
+    #[derive(Debug, Clone)]
+    pub struct CppActorLink {
+        pub id: String,
+        pub role: String,
+        pub uri: String,
+        pub title: String,
+        pub description: String,
+        pub sort_order: i32,
+    }
+
+    #[derive(Debug, Clone)]
+    pub struct CppActorProfile {
+        pub id: String,
+        pub is_self: bool,
+        pub actor_type: String,
+        pub kind: CppActorKind,
+        pub handle: String,
+        pub display_name: String,
+        pub tagline: String,
+        pub description: String,
+        pub avatar_mxc_uri: String,
+        pub avatar_monogram: String,
+        pub avatar_color_index: u8,
+        pub location_display: String,
+        pub email: String,
+        pub phone: String,
+        pub website: String,
+        pub skills: Vec<String>,
+        pub keywords: Vec<String>,
+        pub links: Vec<CppActorLink>,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub enum CppCoreEventKind {
         SessionChanged,
         SyncStatusChanged,
         RoomsUpdated,
         ChatFoldersChanged,
+        AppPreferencesChanged,
         TimelineUpdated,
         OutboxUpdated,
         CallStateChanged,
@@ -333,6 +482,7 @@ pub mod ffi {
         pub room_id: String,
         pub call_active: bool,
         pub message: String,
+        pub preferences: CppAppPreferences,
     }
 
     #[derive(Debug, Clone)]
@@ -435,6 +585,24 @@ pub mod ffi {
     #[derive(Debug, Clone)]
     pub struct CppU32Result {
         pub value: u32,
+        pub error: CppError,
+    }
+
+    #[derive(Debug, Clone)]
+    pub struct CppAppPreferencesResult {
+        pub preferences: CppAppPreferences,
+        pub error: CppError,
+    }
+
+    #[derive(Debug, Clone)]
+    pub struct CppAlkemioNotificationsPageResult {
+        pub page: CppAlkemioNotificationsPage,
+        pub error: CppError,
+    }
+
+    #[derive(Debug, Clone)]
+    pub struct CppActorProfileResult {
+        pub profile: CppActorProfile,
         pub error: CppError,
     }
 
@@ -588,6 +756,38 @@ pub mod ffi {
         ) -> CppUnitResult;
         fn clear_draft(self: &CppAlkemioClient, room_id: &str) -> CppUnitResult;
         fn set_typing(self: &CppAlkemioClient, room_id: &str, typing: bool) -> CppUnitResult;
+
+        fn app_preferences(self: &CppAlkemioClient) -> CppAppPreferencesResult;
+        fn update_app_preferences(
+            self: &CppAlkemioClient,
+            preferences: &CppAppPreferences,
+        ) -> CppAppPreferencesResult;
+        fn effective_badge_count(self: &CppAlkemioClient) -> CppU32Result;
+        fn list_alkemio_notifications(
+            self: &CppAlkemioClient,
+            first: u32,
+            after: &str,
+        ) -> CppAlkemioNotificationsPageResult;
+        fn mark_alkemio_notifications_read(self: &CppAlkemioClient, ids: &[String])
+        -> CppU32Result;
+        fn get_actor_profile(self: &CppAlkemioClient, actor_id: &str) -> CppActorProfileResult;
+        fn get_my_profile(self: &CppAlkemioClient) -> CppActorProfileResult;
+
+        fn evaluate_desktop_notification(
+            prefs: &CppAppPreferences,
+            room_kind: CppRoomKind,
+            room_title: &str,
+            room_is_muted: bool,
+            room_is_archived: bool,
+            sender_name: &str,
+            message_preview: &str,
+            mentions_me: bool,
+            is_self: bool,
+            is_open_focused_room: bool,
+            is_in_active_call: bool,
+        ) -> CppNotificationDecision;
+        fn compute_badge_count_for_mode(summary: &CppBadgeSummary, mode: CppAppBadgeMode) -> u32;
+        fn route_alkemio_push_url(raw_url: &str, homeserver_url: &str) -> CppPushRouteTarget;
     }
 }
 
@@ -1274,6 +1474,285 @@ fn map_user_entry(u: UserDirectoryEntry) -> ffi::CppUserDirectoryEntry {
     }
 }
 
+fn map_app_preferences(p: AppPreferences) -> ffi::CppAppPreferences {
+    ffi::CppAppPreferences {
+        send_key: match p.send_key {
+            SendKeyBehavior::Enter => ffi::CppSendKeyBehavior::Enter,
+            SendKeyBehavior::ModifierEnter => ffi::CppSendKeyBehavior::ModifierEnter,
+        },
+        show_link_previews: p.show_link_previews,
+        show_archived_chats: p.show_archived_chats,
+        appearance: match p.appearance {
+            AppearancePreference::System => ffi::CppAppearancePreference::System,
+            AppearancePreference::Light => ffi::CppAppearancePreference::Light,
+            AppearancePreference::Dark => ffi::CppAppearancePreference::Dark,
+        },
+        close_to_tray: p.close_to_tray,
+        launch_at_login: p.launch_at_login,
+        send_read_receipts: p.send_read_receipts,
+        send_typing_indicators: p.send_typing_indicators,
+        notifications_enabled: p.notifications_enabled,
+        notification_scope: match p.notification_scope {
+            NotificationScope::AllMessages => ffi::CppNotificationScope::AllMessages,
+            NotificationScope::MentionsAndPeople => ffi::CppNotificationScope::MentionsAndPeople,
+            NotificationScope::Nothing => ffi::CppNotificationScope::Nothing,
+        },
+        show_message_preview: p.show_message_preview,
+        play_sound: p.play_sound,
+        sound: map_notification_sound(p.sound),
+        play_sound_in_open_chat: p.play_sound_in_open_chat,
+        mute_sounds_in_call: p.mute_sounds_in_call,
+        badge_mode: match p.badge_mode {
+            AppBadgeMode::UnreadMessages => ffi::CppAppBadgeMode::UnreadMessages,
+            AppBadgeMode::UnreadChats => ffi::CppAppBadgeMode::UnreadChats,
+            AppBadgeMode::Off => ffi::CppAppBadgeMode::Off,
+        },
+    }
+}
+
+fn unmap_app_preferences(p: &ffi::CppAppPreferences) -> AppPreferences {
+    AppPreferences {
+        send_key: match p.send_key {
+            ffi::CppSendKeyBehavior::ModifierEnter => SendKeyBehavior::ModifierEnter,
+            _ => SendKeyBehavior::Enter,
+        },
+        show_link_previews: p.show_link_previews,
+        show_archived_chats: p.show_archived_chats,
+        appearance: match p.appearance {
+            ffi::CppAppearancePreference::Light => AppearancePreference::Light,
+            ffi::CppAppearancePreference::Dark => AppearancePreference::Dark,
+            _ => AppearancePreference::System,
+        },
+        close_to_tray: p.close_to_tray,
+        launch_at_login: p.launch_at_login,
+        send_read_receipts: p.send_read_receipts,
+        send_typing_indicators: p.send_typing_indicators,
+        notifications_enabled: p.notifications_enabled,
+        notification_scope: match p.notification_scope {
+            ffi::CppNotificationScope::MentionsAndPeople => NotificationScope::MentionsAndPeople,
+            ffi::CppNotificationScope::Nothing => NotificationScope::Nothing,
+            _ => NotificationScope::AllMessages,
+        },
+        show_message_preview: p.show_message_preview,
+        play_sound: p.play_sound,
+        sound: match p.sound {
+            ffi::CppNotificationSound::Pop => NotificationSound::Pop,
+            ffi::CppNotificationSound::Bell => NotificationSound::Bell,
+            ffi::CppNotificationSound::Soft => NotificationSound::Soft,
+            ffi::CppNotificationSound::None => NotificationSound::None,
+            _ => NotificationSound::Default,
+        },
+        play_sound_in_open_chat: p.play_sound_in_open_chat,
+        mute_sounds_in_call: p.mute_sounds_in_call,
+        badge_mode: unmap_badge_mode(p.badge_mode),
+    }
+}
+
+fn map_notification_sound(s: NotificationSound) -> ffi::CppNotificationSound {
+    match s {
+        NotificationSound::Default => ffi::CppNotificationSound::Default,
+        NotificationSound::Pop => ffi::CppNotificationSound::Pop,
+        NotificationSound::Bell => ffi::CppNotificationSound::Bell,
+        NotificationSound::Soft => ffi::CppNotificationSound::Soft,
+        NotificationSound::None => ffi::CppNotificationSound::None,
+    }
+}
+
+fn unmap_badge_mode(m: ffi::CppAppBadgeMode) -> AppBadgeMode {
+    match m {
+        ffi::CppAppBadgeMode::UnreadMessages => AppBadgeMode::UnreadMessages,
+        ffi::CppAppBadgeMode::Off => AppBadgeMode::Off,
+        _ => AppBadgeMode::UnreadChats,
+    }
+}
+
+fn map_notification_decision(d: NotificationDecision) -> ffi::CppNotificationDecision {
+    ffi::CppNotificationDecision {
+        show_banner: d.show_banner,
+        play_sound: d.play_sound,
+        sound: map_notification_sound(d.sound),
+        banner_title: d.banner_title,
+        banner_body: d.banner_body,
+    }
+}
+
+fn map_alkemio_notification_item(n: AlkemioNotificationItem) -> ffi::CppAlkemioNotificationItem {
+    ffi::CppAlkemioNotificationItem {
+        id: n.id.to_string(),
+        category: n.category,
+        kind: n.kind,
+        title: n.title,
+        body: n.body,
+        actor_name: n.actor_name.unwrap_or_default(),
+        actor_avatar_mxc: n.actor_avatar_mxc.unwrap_or_default(),
+        actor_avatar_monogram: n.actor_avatar_monogram,
+        actor_avatar_color_index: n.actor_avatar_color_index,
+        is_read: n.is_read,
+        created_at_ms: n.created_at_ms,
+        browser_url: n.browser_url.unwrap_or_default(),
+    }
+}
+
+fn map_alkemio_notifications_page(p: AlkemioNotificationsPage) -> ffi::CppAlkemioNotificationsPage {
+    ffi::CppAlkemioNotificationsPage {
+        items: p
+            .items
+            .into_iter()
+            .map(map_alkemio_notification_item)
+            .collect(),
+        unread_count: p.unread_count,
+        end_cursor: p.end_cursor.unwrap_or_default(),
+        has_next_page: p.has_next_page,
+    }
+}
+
+fn empty_notifications_page() -> ffi::CppAlkemioNotificationsPage {
+    ffi::CppAlkemioNotificationsPage {
+        items: Vec::new(),
+        unread_count: 0,
+        end_cursor: String::new(),
+        has_next_page: false,
+    }
+}
+
+fn map_actor_link(l: ActorLink) -> ffi::CppActorLink {
+    ffi::CppActorLink {
+        id: l.id.to_string(),
+        role: l.role,
+        uri: l.uri,
+        title: l.title.unwrap_or_default(),
+        description: l.description.unwrap_or_default(),
+        sort_order: l.sort_order,
+    }
+}
+
+fn map_actor_profile(p: ActorProfile) -> ffi::CppActorProfile {
+    let location_display = p
+        .location
+        .as_ref()
+        .and_then(|l| l.display_string())
+        .unwrap_or_default();
+    ffi::CppActorProfile {
+        id: p.id.0.to_string(),
+        is_self: p.is_self,
+        actor_type: p.actor_type,
+        kind: match p.kind {
+            ActorKind::User => ffi::CppActorKind::User,
+            ActorKind::Agent => ffi::CppActorKind::Agent,
+            ActorKind::Organization => ffi::CppActorKind::Organization,
+            ActorKind::Generic(_) => ffi::CppActorKind::Generic,
+        },
+        handle: p.handle.unwrap_or_default(),
+        display_name: p.display_name.unwrap_or_default(),
+        tagline: p.tagline.unwrap_or_default(),
+        description: p.description.unwrap_or_default(),
+        avatar_mxc_uri: p.avatar_mxc_uri.unwrap_or_default(),
+        avatar_monogram: p.avatar_monogram,
+        avatar_color_index: p.avatar_color_index,
+        location_display,
+        email: p.email.unwrap_or_default(),
+        phone: p.phone.unwrap_or_default(),
+        website: p.website.unwrap_or_default(),
+        skills: p.skills,
+        keywords: p.keywords,
+        links: p.links.into_iter().map(map_actor_link).collect(),
+    }
+}
+
+fn empty_actor_profile() -> ffi::CppActorProfile {
+    ffi::CppActorProfile {
+        id: String::new(),
+        is_self: false,
+        actor_type: String::new(),
+        kind: ffi::CppActorKind::Generic,
+        handle: String::new(),
+        display_name: String::new(),
+        tagline: String::new(),
+        description: String::new(),
+        avatar_mxc_uri: String::new(),
+        avatar_monogram: String::new(),
+        avatar_color_index: 0,
+        location_display: String::new(),
+        email: String::new(),
+        phone: String::new(),
+        website: String::new(),
+        skills: Vec::new(),
+        keywords: Vec::new(),
+        links: Vec::new(),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_desktop_notification(
+    prefs: &ffi::CppAppPreferences,
+    room_kind: ffi::CppRoomKind,
+    room_title: &str,
+    room_is_muted: bool,
+    room_is_archived: bool,
+    sender_name: &str,
+    message_preview: &str,
+    mentions_me: bool,
+    is_self: bool,
+    is_open_focused_room: bool,
+    is_in_active_call: bool,
+) -> ffi::CppNotificationDecision {
+    let domain_prefs = unmap_app_preferences(prefs);
+    let domain_kind = match room_kind {
+        ffi::CppRoomKind::Direct => RoomKind::Direct,
+        ffi::CppRoomKind::Group => RoomKind::Group,
+        ffi::CppRoomKind::Updates => RoomKind::Updates,
+        ffi::CppRoomKind::Comments => RoomKind::Comments,
+        _ => RoomKind::Discussion,
+    };
+    map_notification_decision(evaluate_message_notification(&NotificationPolicyInput {
+        prefs: &domain_prefs,
+        room_kind: domain_kind,
+        room_title,
+        room_is_muted,
+        room_is_archived,
+        sender_name,
+        message_preview,
+        mentions_me,
+        is_self,
+        is_open_focused_room,
+        is_in_active_call,
+    }))
+}
+
+pub fn compute_badge_count_for_mode(
+    summary: &ffi::CppBadgeSummary,
+    mode: ffi::CppAppBadgeMode,
+) -> u32 {
+    compute_effective_badge_count(
+        BadgeSummary {
+            unread_chats: summary.unread_chats,
+            unread_messages: summary.unread_messages,
+            mentions: summary.mentions,
+        },
+        unmap_badge_mode(mode),
+    )
+}
+
+pub fn route_alkemio_push_url(raw_url: &str, homeserver_url: &str) -> ffi::CppPushRouteTarget {
+    match classify_push_url(raw_url, homeserver_url) {
+        PushRouteTarget::OpenChat { room_id } => ffi::CppPushRouteTarget {
+            kind: ffi::CppPushRouteKind::OpenChat,
+            room_uuid: room_id.0.to_string(),
+            url: String::new(),
+        },
+        PushRouteTarget::OpenExternalUrl { url } => ffi::CppPushRouteTarget {
+            kind: ffi::CppPushRouteKind::OpenExternalUrl,
+            room_uuid: String::new(),
+            url,
+        },
+        PushRouteTarget::None => ffi::CppPushRouteTarget {
+            kind: ffi::CppPushRouteKind::None,
+            room_uuid: String::new(),
+            url: String::new(),
+        },
+    }
+}
+
 fn map_core_event(ev: CoreEvent) -> Option<ffi::CppCoreEvent> {
     let base = ffi::CppCoreEvent {
         kind: ffi::CppCoreEventKind::Error,
@@ -1286,6 +1765,7 @@ fn map_core_event(ev: CoreEvent) -> Option<ffi::CppCoreEvent> {
         room_id: String::new(),
         call_active: false,
         message: String::new(),
+        preferences: map_app_preferences(AppPreferences::default()),
     };
     match ev {
         CoreEvent::SessionChanged { authenticated } => Some(ffi::CppCoreEvent {
@@ -1305,6 +1785,11 @@ fn map_core_event(ev: CoreEvent) -> Option<ffi::CppCoreEvent> {
         }),
         CoreEvent::ChatFoldersChanged => Some(ffi::CppCoreEvent {
             kind: ffi::CppCoreEventKind::ChatFoldersChanged,
+            ..base
+        }),
+        CoreEvent::AppPreferencesChanged(prefs) => Some(ffi::CppCoreEvent {
+            kind: ffi::CppCoreEventKind::AppPreferencesChanged,
+            preferences: map_app_preferences(prefs),
             ..base
         }),
         CoreEvent::TimelineUpdated { room_id } => Some(ffi::CppCoreEvent {
@@ -2428,6 +2913,140 @@ impl CppAlkemioClient {
         match self.rt.block_on(self.engine.set_typing(room_uuid, typing)) {
             Ok(()) => ffi::CppUnitResult { error: no_error() },
             Err(err) => ffi::CppUnitResult {
+                error: map_error(err),
+            },
+        }
+    }
+
+    pub fn app_preferences(&self) -> ffi::CppAppPreferencesResult {
+        match self.engine.app_preferences() {
+            Ok(prefs) => ffi::CppAppPreferencesResult {
+                preferences: map_app_preferences(prefs),
+                error: no_error(),
+            },
+            Err(err) => ffi::CppAppPreferencesResult {
+                preferences: map_app_preferences(AppPreferences::default()),
+                error: map_error(err),
+            },
+        }
+    }
+
+    pub fn update_app_preferences(
+        &self,
+        preferences: &ffi::CppAppPreferences,
+    ) -> ffi::CppAppPreferencesResult {
+        let domain_prefs = unmap_app_preferences(preferences);
+        match self
+            .rt
+            .block_on(self.engine.update_app_preferences(domain_prefs))
+        {
+            Ok(saved) => ffi::CppAppPreferencesResult {
+                preferences: map_app_preferences(saved),
+                error: no_error(),
+            },
+            Err(err) => ffi::CppAppPreferencesResult {
+                preferences: map_app_preferences(AppPreferences::default()),
+                error: map_error(err),
+            },
+        }
+    }
+
+    pub fn effective_badge_count(&self) -> ffi::CppU32Result {
+        match self.engine.effective_badge_count() {
+            Ok(count) => ffi::CppU32Result {
+                value: count,
+                error: no_error(),
+            },
+            Err(err) => ffi::CppU32Result {
+                value: 0,
+                error: map_error(err),
+            },
+        }
+    }
+
+    pub fn list_alkemio_notifications(
+        &self,
+        first: u32,
+        after: &str,
+    ) -> ffi::CppAlkemioNotificationsPageResult {
+        let after_opt = if after.trim().is_empty() {
+            None
+        } else {
+            Some(after.trim())
+        };
+        match self
+            .rt
+            .block_on(self.engine.list_alkemio_notifications(first, after_opt))
+        {
+            Ok(page) => ffi::CppAlkemioNotificationsPageResult {
+                page: map_alkemio_notifications_page(page),
+                error: no_error(),
+            },
+            Err(err) => ffi::CppAlkemioNotificationsPageResult {
+                page: empty_notifications_page(),
+                error: map_error(err),
+            },
+        }
+    }
+
+    pub fn mark_alkemio_notifications_read(&self, ids: &[String]) -> ffi::CppU32Result {
+        let mut parsed = Vec::with_capacity(ids.len());
+        for raw in ids {
+            match parse_uuid(raw, "notification_id") {
+                Ok(u) => parsed.push(u),
+                Err(err) => {
+                    return ffi::CppU32Result {
+                        value: 0,
+                        error: map_error(err),
+                    };
+                }
+            }
+        }
+        match self
+            .rt
+            .block_on(self.engine.mark_alkemio_notifications_read(&parsed))
+        {
+            Ok(unread_remaining) => ffi::CppU32Result {
+                value: unread_remaining,
+                error: no_error(),
+            },
+            Err(err) => ffi::CppU32Result {
+                value: 0,
+                error: map_error(err),
+            },
+        }
+    }
+
+    pub fn get_actor_profile(&self, actor_id: &str) -> ffi::CppActorProfileResult {
+        let actor_uuid = match parse_uuid(actor_id, "actor_id") {
+            Ok(u) => ActorId(u),
+            Err(err) => {
+                return ffi::CppActorProfileResult {
+                    profile: empty_actor_profile(),
+                    error: map_error(err),
+                };
+            }
+        };
+        match self.rt.block_on(self.engine.actor_profile(actor_uuid)) {
+            Ok(profile) => ffi::CppActorProfileResult {
+                profile: map_actor_profile(profile),
+                error: no_error(),
+            },
+            Err(err) => ffi::CppActorProfileResult {
+                profile: empty_actor_profile(),
+                error: map_error(err),
+            },
+        }
+    }
+
+    pub fn get_my_profile(&self) -> ffi::CppActorProfileResult {
+        match self.rt.block_on(self.engine.my_profile()) {
+            Ok(profile) => ffi::CppActorProfileResult {
+                profile: map_actor_profile(profile),
+                error: no_error(),
+            },
+            Err(err) => ffi::CppActorProfileResult {
+                profile: empty_actor_profile(),
                 error: map_error(err),
             },
         }

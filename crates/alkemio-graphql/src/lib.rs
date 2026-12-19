@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use alkemio_auth::TokenProvider;
@@ -10,6 +11,34 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use url::Url;
 use uuid::Uuid;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RawNotificationNode {
+    pub id: Uuid,
+    pub kind: String,
+    pub category: String,
+    pub payload: serde_json::Value,
+    pub state: String,
+    pub created_at: String,
+    pub read_at: Option<String>,
+    pub message_text: Option<String>,
+    pub message_media_kind: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RawNotificationsPage {
+    pub items: Vec<RawNotificationNode>,
+    pub end_cursor: Option<String>,
+    pub has_next_page: bool,
+    pub total_count: u32,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ResolvedNotificationRef {
+    pub display_name: Option<String>,
+    pub url: Option<String>,
+    pub type_name: Option<String>,
+}
 
 /// Typed Alkemio GraphQL client sharing the same Bearer `TokenProvider` as `alkemio-matrix`.
 /// Covers viewer state, native APNs/FCM push subscriptions, room capabilities,
@@ -542,6 +571,250 @@ impl AlkemioGraphqlClient {
             .await?;
 
         data.update_actor.into_domain(actor_id)
+    }
+
+    /// Lists Alkemio in-app notifications (`notifications(categories, first, after)` per
+    /// `server-go` `internal/adapter/graphql/schema/notifications.graphql`).
+    pub async fn list_notifications(
+        &self,
+        first: u32,
+        after: Option<&str>,
+    ) -> DomainResult<RawNotificationsPage> {
+        const QUERY: &str = r#"
+            query AlkemioNotifications($first: Int, $after: String) {
+                notifications(first: $first, after: $after) {
+                    totalCount
+                    pageInfo {
+                        hasNextPage
+                        endCursor
+                    }
+                    edges {
+                        cursor
+                        node {
+                            id
+                            type
+                            category
+                            payload
+                            state
+                            createdAt
+                            readAt
+                            messageText
+                            messageMediaKind
+                        }
+                    }
+                }
+            }
+        "#;
+
+        #[derive(Deserialize)]
+        struct Data {
+            notifications: Connection,
+        }
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Connection {
+            #[serde(default)]
+            total_count: u32,
+            page_info: PageInfo,
+            #[serde(default)]
+            edges: Vec<Edge>,
+        }
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct PageInfo {
+            #[serde(default)]
+            has_next_page: bool,
+            end_cursor: Option<String>,
+        }
+        #[derive(Deserialize)]
+        struct Edge {
+            node: WireNotification,
+        }
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct WireNotification {
+            id: Uuid,
+            #[serde(rename = "type")]
+            kind: String,
+            category: String,
+            #[serde(default)]
+            payload: serde_json::Value,
+            state: String,
+            #[serde(default)]
+            created_at: String,
+            read_at: Option<String>,
+            message_text: Option<String>,
+            message_media_kind: Option<String>,
+        }
+
+        let data: Data = self
+            .execute(
+                QUERY,
+                json!({
+                    "first": first.clamp(1, 50),
+                    "after": after,
+                }),
+            )
+            .await?;
+
+        Ok(RawNotificationsPage {
+            items: data
+                .notifications
+                .edges
+                .into_iter()
+                .map(|e| RawNotificationNode {
+                    id: e.node.id,
+                    kind: e.node.kind,
+                    category: e.node.category,
+                    payload: e.node.payload,
+                    state: e.node.state,
+                    created_at: e.node.created_at,
+                    read_at: e.node.read_at,
+                    message_text: e.node.message_text,
+                    message_media_kind: e.node.message_media_kind,
+                })
+                .collect(),
+            end_cursor: data.notifications.page_info.end_cursor,
+            has_next_page: data.notifications.page_info.has_next_page,
+            total_count: data.notifications.total_count,
+        })
+    }
+
+    /// Marks specific Alkemio notifications as `READ` via `markNotifications(ids, state: READ)`
+    /// and returns the server's updated `viewer.unread.notifications` count.
+    pub async fn mark_notifications_read(&self, ids: &[Uuid]) -> DomainResult<u32> {
+        if ids.is_empty() {
+            return Ok(0);
+        }
+        const MUTATION: &str = r#"
+            mutation AlkemioMarkNotificationsRead($ids: [UUID!]) {
+                markNotifications(ids: $ids, state: READ) {
+                    unread {
+                        notifications
+                    }
+                }
+            }
+        "#;
+
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Data {
+            mark_notifications: ViewerUnreadWrap,
+        }
+        #[derive(Deserialize)]
+        struct ViewerUnreadWrap {
+            unread: Option<UnreadCount>,
+        }
+        #[derive(Deserialize)]
+        struct UnreadCount {
+            notifications: u32,
+        }
+
+        let id_strings: Vec<String> = ids.iter().map(Uuid::to_string).collect();
+        let data: Data = self.execute(MUTATION, json!({ "ids": id_strings })).await?;
+        Ok(data
+            .mark_notifications
+            .unread
+            .map(|u| u.notifications)
+            .unwrap_or(0))
+    }
+
+    /// Batch-resolves display names (`readMeta(ids:)`) and server-owned web `url`s (aliased
+    /// `node(id:)`) for UUIDs referenced in `Notification.payload.refs` in ONE GraphQL call.
+    pub async fn resolve_notification_refs(
+        &self,
+        ids: &[Uuid],
+    ) -> DomainResult<HashMap<Uuid, ResolvedNotificationRef>> {
+        if ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        // Cap per-batch alias count safely to 40 unique UUIDs.
+        let mut unique: Vec<Uuid> = Vec::new();
+        for &id in ids {
+            if !unique.contains(&id) {
+                unique.push(id);
+                if unique.len() >= 40 {
+                    break;
+                }
+            }
+        }
+
+        let mut query = String::from("query AlkemioResolveRefs($ids: [UUID!]!");
+        for idx in 0..unique.len() {
+            query.push_str(&format!(", $n{idx}: UUID!"));
+        }
+        query.push_str(") { readMeta(ids: $ids) { id meta { displayName } }");
+        for idx in 0..unique.len() {
+            query.push_str(&format!(
+                " n{idx}: node(id: $n{idx}) {{ __typename ... on Actor {{ url }} ... on Space {{ url about {{ displayName }} }} ... on Post {{ url }} }}"
+            ));
+        }
+        query.push_str(" }");
+
+        let mut vars = serde_json::Map::new();
+        vars.insert(
+            "ids".to_string(),
+            json!(unique.iter().map(Uuid::to_string).collect::<Vec<_>>()),
+        );
+        for (idx, id) in unique.iter().enumerate() {
+            vars.insert(format!("n{idx}"), json!(id.to_string()));
+        }
+
+        let data: serde_json::Value = self
+            .execute(&query, serde_json::Value::Object(vars))
+            .await?;
+        let mut out: HashMap<Uuid, ResolvedNotificationRef> = HashMap::new();
+
+        if let Some(meta_arr) = data.get("readMeta").and_then(|v| v.as_array()) {
+            for entry in meta_arr {
+                let Some(id) = entry
+                    .get("id")
+                    .and_then(|v| v.as_str())
+                    .and_then(|s| Uuid::parse_str(s).ok())
+                else {
+                    continue;
+                };
+                let display_name = entry
+                    .get("meta")
+                    .and_then(|m| m.get("displayName"))
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                out.entry(id).or_default().display_name = display_name;
+            }
+        }
+
+        for (idx, id) in unique.iter().enumerate() {
+            let alias = format!("n{idx}");
+            let Some(node) = data.get(&alias).and_then(|v| v.as_object()) else {
+                continue;
+            };
+            let entry = out.entry(*id).or_default();
+            if let Some(tn) = node.get("__typename").and_then(|v| v.as_str()) {
+                entry.type_name = Some(tn.to_string());
+            }
+            if let Some(url) = node
+                .get("url")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                entry.url = Some(url.to_string());
+            }
+            if entry.display_name.is_none()
+                && let Some(name) = node
+                    .get("about")
+                    .and_then(|a| a.get("displayName"))
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            {
+                entry.display_name = Some(name.to_string());
+            }
+        }
+
+        Ok(out)
     }
 
     async fn execute<T: for<'de> Deserialize<'de>>(

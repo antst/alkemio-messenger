@@ -466,3 +466,115 @@ async fn graphql_actor_profile_reads_user_agent_not_found_and_updates_actor() {
             .all(|r| r.auth.as_deref() == Some("Bearer gql-jwt-profile"))
     );
 }
+
+#[tokio::test]
+async fn notifications_list_resolve_refs_and_mark_read_contracts() {
+    let notif_id = Uuid::new_v4();
+    let actor_id = Uuid::new_v4();
+    let space_id = Uuid::new_v4();
+
+    let (base, recorded) = mock_gql(move |req| {
+        let v: serde_json::Value = serde_json::from_str(&req.body).unwrap();
+        let q = v["query"].as_str().unwrap_or("");
+        if q.contains("AlkemioNotifications") {
+            (
+                200,
+                json!({
+                    "data": {
+                        "notifications": {
+                            "totalCount": 1,
+                            "pageInfo": { "hasNextPage": false, "endCursor": "cur-1" },
+                            "edges": [{
+                                "cursor": "cur-1",
+                                "node": {
+                                    "id": notif_id.to_string(),
+                                    "type": "space_post_created",
+                                    "category": "SPACES",
+                                    "payload": {
+                                        "refs": {
+                                            "actors": [actor_id.to_string()],
+                                            "spaces": [space_id.to_string()]
+                                        }
+                                    },
+                                    "state": "UNREAD",
+                                    "createdAt": "2026-12-19T12:00:00Z",
+                                    "readAt": null,
+                                    "messageText": "Published Q1 roadmap",
+                                    "messageMediaKind": null
+                                }
+                            }]
+                        }
+                    }
+                }),
+            )
+        } else if q.contains("AlkemioResolveRefs") {
+            (
+                200,
+                json!({
+                    "data": {
+                        "readMeta": [
+                            { "id": actor_id.to_string(), "meta": { "displayName": "Maya Lin" } },
+                            { "id": space_id.to_string(), "meta": { "displayName": "Climate Lab" } }
+                        ],
+                        "n0": { "__typename": "User", "url": "/user/maya-lin" },
+                        "n1": { "__typename": "Space", "url": "/hub/climate-lab", "about": { "displayName": "Climate Lab" } }
+                    }
+                }),
+            )
+        } else if q.contains("AlkemioMarkNotificationsRead") {
+            (
+                200,
+                json!({
+                    "data": {
+                        "markNotifications": {
+                            "unread": { "notifications": 0 }
+                        }
+                    }
+                }),
+            )
+        } else {
+            (400, json!({"errors":[{"message":"unexpected query"}]}))
+        }
+    })
+    .await;
+
+    let client = AlkemioGraphqlClient::new(
+        reqwest::Client::new(),
+        base,
+        Arc::new(StaticToken("gql-jwt-notifs".into())),
+    );
+
+    let page = client.list_notifications(20, None).await.unwrap();
+    assert_eq!(page.total_count, 1);
+    assert!(!page.has_next_page);
+    assert_eq!(page.items.len(), 1);
+    assert_eq!(page.items[0].id, notif_id);
+    assert_eq!(page.items[0].kind, "space_post_created");
+    assert_eq!(
+        page.items[0].message_text.as_deref(),
+        Some("Published Q1 roadmap")
+    );
+
+    let refs = client
+        .resolve_notification_refs(&[actor_id, space_id])
+        .await
+        .unwrap();
+    assert_eq!(
+        refs.get(&actor_id).and_then(|r| r.display_name.as_deref()),
+        Some("Maya Lin")
+    );
+    assert_eq!(
+        refs.get(&space_id).and_then(|r| r.url.as_deref()),
+        Some("/hub/climate-lab")
+    );
+
+    let remaining = client.mark_notifications_read(&[notif_id]).await.unwrap();
+    assert_eq!(remaining, 0);
+
+    let reqs = recorded.lock().unwrap();
+    assert_eq!(reqs.len(), 3);
+    assert!(
+        reqs.iter()
+            .all(|r| r.auth.as_deref() == Some("Bearer gql-jwt-notifs"))
+    );
+}

@@ -12,17 +12,19 @@ use alkemio_auth::{
     TokenProvider,
 };
 use alkemio_domain::{
-    ActorId, ActorKind, ActorProfile, AgentKind, AuthSession, BadgeSummary, ChatFilter, ChatFolder,
-    ChatFolderId, ChatFolderSummary, DeviceId, DomainError, DomainResult, Draft, HierarchyNode,
-    HierarchyScope, IncomingCall, LiveKitJoinCredentials, MATRIX_CHAT_FOLDERS_ACCOUNT_DATA_TYPE,
-    MatrixIdCodec, MediaAttachment, MediaVariant, MentionRangeTarget, MentionSpan, Mentions,
-    MessageBody, MessageContent, MessageId, ObservedActorProfile, ObservedReactionSender,
-    OutboxItem, OutboxPayload, OutboxState, PresenceState, PreservedLinkSpan, PushSubscriptionInfo,
+    ActorId, ActorKind, ActorProfile, AgentKind, AlkemioNotificationItem, AlkemioNotificationsPage,
+    AppPreferences, AuthSession, BadgeSummary, ChatFilter, ChatFolder, ChatFolderId,
+    ChatFolderSummary, DeviceId, DomainError, DomainResult, Draft, HierarchyNode, HierarchyScope,
+    IncomingCall, LiveKitJoinCredentials, MATRIX_CHAT_FOLDERS_ACCOUNT_DATA_TYPE, MatrixIdCodec,
+    MediaAttachment, MediaVariant, MentionRangeTarget, MentionSpan, Mentions, MessageBody,
+    MessageContent, MessageId, ObservedActorProfile, ObservedReactionSender, OutboxItem,
+    OutboxPayload, OutboxState, PresenceState, PreservedLinkSpan, PushSubscriptionInfo,
     PushTransport, QuickSwitcherItem, ReactionSender, RoomId, RoomKind, RoomMember, RoomMemberRole,
     RoomSummary, SearchResults, SendState, SyncStatus, TimelineItem, TimelinePage,
     UpdateActorProfileInput, UrlPreview, UserDirectoryEntry, ViewerProfile,
-    compute_avatar_color_index, compute_avatar_monogram, format_message_markdown,
-    format_message_markdown_with_mention_ranges, rank_quick_switcher_items,
+    compute_avatar_color_index, compute_avatar_monogram, compute_effective_badge_count,
+    format_message_markdown, format_message_markdown_with_mention_ranges,
+    rank_quick_switcher_items,
 };
 
 mod url_preview;
@@ -62,6 +64,7 @@ pub enum CoreEvent {
     SyncStatusChanged(SyncStatus),
     RoomsUpdated(Vec<RoomSummary>),
     ChatFoldersChanged,
+    AppPreferencesChanged(AppPreferences),
     TimelineUpdated {
         room_id: RoomId,
     },
@@ -3830,6 +3833,153 @@ impl MessengerEngine {
         self.require_store()?.badge_summary()
     }
 
+    pub fn app_preferences(&self) -> DomainResult<AppPreferences> {
+        self.require_store()?.get_app_preferences()
+    }
+
+    pub async fn update_app_preferences(
+        &self,
+        prefs: AppPreferences,
+    ) -> DomainResult<AppPreferences> {
+        let rt = self.require_runtime().await?;
+        let saved = rt.store.set_app_preferences(&prefs)?;
+        if self.ensure_same_runtime(&rt).await.is_ok() {
+            let _ = self.events.send_for_session(
+                rt.session_epoch,
+                CoreEvent::AppPreferencesChanged(saved.clone()),
+            );
+        }
+        Ok(saved)
+    }
+
+    pub fn effective_badge_count(&self) -> DomainResult<u32> {
+        let store = self.require_store()?;
+        let summary = store.badge_summary()?;
+        let prefs = store.get_app_preferences()?;
+        Ok(compute_effective_badge_count(summary, prefs.badge_mode))
+    }
+
+    /// Fetches Alkemio's non-chat In-App Notifications Feed, resolving `payload.refs` display
+    /// names and server-owned web `url`s, and deduplicating out any notification referencing a
+    /// Matrix room already synced in local Chats.
+    pub async fn list_alkemio_notifications(
+        &self,
+        first: u32,
+        after: Option<&str>,
+    ) -> DomainResult<AlkemioNotificationsPage> {
+        let rt = self.require_runtime().await?;
+        let raw_page = rt.graphql.list_notifications(first, after).await?;
+        let synced_rooms = rt.store.synced_room_ids()?;
+
+        // First pass: extract referenced room/actor/target UUIDs and filter out notifications
+        // belonging to locally synced Matrix rooms (preventing double-reporting with Chats).
+        struct ParsedRaw {
+            node: alkemio_graphql::RawNotificationNode,
+            referenced_rooms: Vec<RoomId>,
+            actor_ids: Vec<Uuid>,
+            target_ids: Vec<Uuid>,
+        }
+        let mut kept = Vec::new();
+        let mut all_ref_ids = Vec::new();
+        for node in raw_page.items {
+            let (rooms, actors, targets) = extract_notification_payload_refs(&node.payload);
+            if rooms.iter().any(|r| synced_rooms.contains(r)) {
+                continue;
+            }
+            for &id in actors.iter().chain(targets.iter()) {
+                all_ref_ids.push(id);
+            }
+            kept.push(ParsedRaw {
+                node,
+                referenced_rooms: rooms,
+                actor_ids: actors,
+                target_ids: targets,
+            });
+        }
+
+        let resolved = rt
+            .graphql
+            .resolve_notification_refs(&all_ref_ids)
+            .await
+            .unwrap_or_default();
+
+        let mut items = Vec::with_capacity(kept.len());
+        let mut unread_count = 0u32;
+        for entry in kept {
+            let is_read = entry.node.state != "UNREAD";
+            if !is_read {
+                unread_count = unread_count.saturating_add(1);
+            }
+            let actor_id = entry.actor_ids.first().copied();
+            let actor_name = actor_id
+                .and_then(|id| resolved.get(&id))
+                .and_then(|r| r.display_name.clone());
+            let target_meta = entry
+                .target_ids
+                .iter()
+                .find_map(|id| resolved.get(id))
+                .or_else(|| actor_id.and_then(|id| resolved.get(&id)));
+            let target_name = target_meta.and_then(|r| r.display_name.clone());
+
+            let browser_url = entry
+                .target_ids
+                .iter()
+                .chain(entry.actor_ids.iter())
+                .find_map(|id| resolved.get(id).and_then(|r| r.url.as_deref()))
+                .and_then(|raw_url| {
+                    resolve_notification_browser_url(raw_url, &self.config.homeserver_url)
+                });
+
+            let title = build_notification_title(
+                &entry.node.kind,
+                actor_name.as_deref(),
+                target_name.as_deref(),
+            );
+            let body = build_notification_body(
+                entry.node.message_text.as_deref(),
+                entry.node.message_media_kind.as_deref(),
+                target_name.as_deref(),
+            );
+            let monogram_seed = actor_name
+                .as_deref()
+                .or(target_name.as_deref())
+                .unwrap_or(&title);
+            let actor_avatar_monogram = compute_avatar_monogram(monogram_seed);
+            let color_seed = actor_id
+                .or_else(|| entry.target_ids.first().copied())
+                .unwrap_or(entry.node.id);
+            let created_at_ms = parse_rfc3339_ms(&entry.node.created_at).unwrap_or(0);
+
+            items.push(AlkemioNotificationItem {
+                id: entry.node.id,
+                category: entry.node.category,
+                kind: entry.node.kind,
+                title,
+                body,
+                actor_name,
+                actor_avatar_mxc: None,
+                actor_avatar_monogram,
+                actor_avatar_color_index: compute_avatar_color_index(&color_seed.to_string()),
+                is_read,
+                created_at_ms,
+                browser_url,
+                referenced_room_ids: entry.referenced_rooms,
+            });
+        }
+
+        Ok(AlkemioNotificationsPage {
+            items,
+            unread_count,
+            end_cursor: raw_page.end_cursor,
+            has_next_page: raw_page.has_next_page,
+        })
+    }
+
+    pub async fn mark_alkemio_notifications_read(&self, ids: &[Uuid]) -> DomainResult<u32> {
+        let rt = self.require_runtime().await?;
+        rt.graphql.mark_notifications_read(ids).await
+    }
+
     pub fn list_chat_folders(&self) -> DomainResult<Vec<ChatFolderSummary>> {
         self.require_store()?.list_chat_folders()
     }
@@ -5293,6 +5443,15 @@ impl MessengerEngine {
 
     pub async fn set_typing(&self, room_id: RoomId, typing: bool) -> DomainResult<()> {
         let rt = self.require_runtime().await?;
+        if typing
+            && !rt
+                .store
+                .get_app_preferences()
+                .map(|p| p.send_typing_indicators)
+                .unwrap_or(true)
+        {
+            return Ok(());
+        }
         rt.matrix.set_typing(room_id, typing).await
     }
 
@@ -5304,6 +5463,12 @@ impl MessengerEngine {
         thread_root: Option<MessageId>,
     ) -> DomainResult<()> {
         let rt = self.require_runtime().await?;
+        let private = private
+            || !rt
+                .store
+                .get_app_preferences()
+                .map(|p| p.send_read_receipts)
+                .unwrap_or(true);
         let mut rt_cancel = rt.cancel_tx.subscribe();
         let mut engine_cancel = self.shutdown_tx.subscribe();
         if *rt_cancel.borrow() || *engine_cancel.borrow() || rt.store.is_retired() {
@@ -10351,9 +10516,169 @@ fn is_duplicate_direct_room_error(message: &str) -> bool {
         .contains("direct conversation already exists")
 }
 
+fn extract_notification_payload_refs(
+    payload: &serde_json::Value,
+) -> (Vec<RoomId>, Vec<Uuid>, Vec<Uuid>) {
+    let mut rooms = Vec::new();
+    let mut actors = Vec::new();
+    let mut targets = Vec::new();
+    let Some(refs) = payload.get("refs").and_then(|v| v.as_object()) else {
+        return (rooms, actors, targets);
+    };
+    for (role, val) in refs {
+        let mut parsed_ids = Vec::new();
+        if let Some(arr) = val.as_array() {
+            for item in arr {
+                if let Some(id) = item.as_str().and_then(|s| Uuid::parse_str(s.trim()).ok()) {
+                    parsed_ids.push(id);
+                }
+            }
+        } else if let Some(id) = val.as_str().and_then(|s| Uuid::parse_str(s.trim()).ok()) {
+            parsed_ids.push(id);
+        }
+        let role_lower = role.to_ascii_lowercase();
+        if matches!(
+            role_lower.as_str(),
+            "rooms" | "room" | "conversations" | "conversation"
+        ) {
+            for id in parsed_ids {
+                rooms.push(RoomId(id));
+            }
+        } else if matches!(
+            role_lower.as_str(),
+            "actors" | "actor" | "senders" | "sender" | "authors" | "author" | "users" | "user"
+        ) {
+            actors.extend(parsed_ids);
+        } else {
+            targets.extend(parsed_ids);
+        }
+    }
+    (rooms, actors, targets)
+}
+
+fn resolve_notification_browser_url(raw_url: &str, homeserver_url: &Url) -> Option<String> {
+    let trimmed = raw_url.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let parsed = if trimmed.starts_with('/') {
+        homeserver_url.join(trimmed).ok()?
+    } else {
+        Url::parse(trimmed).ok()?
+    };
+    if matches!(parsed.scheme(), "https" | "http") {
+        Some(parsed.to_string())
+    } else {
+        None
+    }
+}
+
+fn build_notification_title(
+    kind: &str,
+    actor_name: Option<&str>,
+    target_name: Option<&str>,
+) -> String {
+    let human_kind = kind.replace(['_', '.'], " ").trim().to_string();
+    match (actor_name, target_name) {
+        (Some(actor), Some(target)) if actor != target => format!("{actor} · {target}"),
+        (Some(actor), _) => actor.to_string(),
+        (None, Some(target)) => target.to_string(),
+        (None, None) => {
+            if human_kind.is_empty() {
+                "Alkemio notification".to_string()
+            } else {
+                let mut chars = human_kind.chars();
+                match chars.next() {
+                    Some(first) => format!("{}{}", first.to_uppercase(), chars.as_str()),
+                    None => "Alkemio notification".to_string(),
+                }
+            }
+        }
+    }
+}
+
+fn build_notification_body(
+    message_text: Option<&str>,
+    message_media_kind: Option<&str>,
+    target_name: Option<&str>,
+) -> String {
+    if let Some(text) = message_text.map(str::trim).filter(|s| !s.is_empty()) {
+        return text.to_string();
+    }
+    match message_media_kind {
+        Some("IMAGE") => "Shared an image".to_string(),
+        Some("FILE") => "Shared a file".to_string(),
+        _ => target_name
+            .map(|t| format!("New activity in {t}"))
+            .unwrap_or_else(|| "New activity on Alkemio".to_string()),
+    }
+}
+
+/// Minimal zero-dependency RFC 3339 UTC timestamp parser (`YYYY-MM-DDTHH:MM:SS(.frac)?Z`) -> epoch ms.
+fn parse_rfc3339_ms(raw: &str) -> Option<i64> {
+    let s = raw.trim();
+    if s.len() < 20 {
+        return None;
+    }
+    let year: i64 = s.get(0..4)?.parse().ok()?;
+    let month: u32 = s.get(5..7)?.parse().ok()?;
+    let day: u32 = s.get(8..10)?.parse().ok()?;
+    let hour: i64 = s.get(11..13)?.parse().ok()?;
+    let min: i64 = s.get(14..16)?.parse().ok()?;
+    let sec: i64 = s.get(17..19)?.parse().ok()?;
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) || hour > 23 || min > 59 || sec > 60 {
+        return None;
+    }
+    // Howard Hinnant's civil-from-days inverse algorithm (exact for all Gregorian dates).
+    let y = year - i64::from(month <= 2);
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let m = i64::from(month);
+    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + i64::from(day) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    let secs = days * 86_400 + hour * 3_600 + min * 60 + sec;
+    Some(secs * 1_000)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn notification_payload_refs_browser_url_and_rfc3339_parse_cleanly() {
+        let room_uuid = Uuid::new_v4();
+        let actor_uuid = Uuid::new_v4();
+        let space_uuid = Uuid::new_v4();
+        let payload = serde_json::json!({
+            "refs": {
+                "rooms": [room_uuid.to_string()],
+                "actors": [actor_uuid.to_string()],
+                "spaces": [space_uuid.to_string()]
+            }
+        });
+        let (rooms, actors, targets) = extract_notification_payload_refs(&payload);
+        assert_eq!(rooms, vec![RoomId(room_uuid)]);
+        assert_eq!(actors, vec![actor_uuid]);
+        assert_eq!(targets, vec![space_uuid]);
+
+        let base = Url::parse("https://alkem.io").unwrap();
+        assert_eq!(
+            resolve_notification_browser_url("/hub/climate-lab", &base).as_deref(),
+            Some("https://alkem.io/hub/climate-lab")
+        );
+        assert_eq!(
+            resolve_notification_browser_url("https://alkem.io/post/1", &base).as_deref(),
+            Some("https://alkem.io/post/1")
+        );
+        assert!(resolve_notification_browser_url("javascript:alert(1)", &base).is_none());
+
+        assert_eq!(parse_rfc3339_ms("1970-01-01T00:00:00Z"), Some(0));
+        assert_eq!(
+            parse_rfc3339_ms("2026-12-19T12:00:00Z"),
+            Some(1_797_681_600_000)
+        );
+    }
 
     #[tokio::test]
     async fn inflight_slot_replays_terminal_error_and_resets_on_retryable_or_drop() {

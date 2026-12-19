@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use alkemio_domain::{
-    ActorId, BUILTIN_FOLDER_ALL, BUILTIN_FOLDER_GROUPS, BUILTIN_FOLDER_PEOPLE,
+    ActorId, AppPreferences, BUILTIN_FOLDER_ALL, BUILTIN_FOLDER_GROUPS, BUILTIN_FOLDER_PEOPLE,
     BUILTIN_FOLDER_UNREAD, BadgeSummary, BreadcrumbItem, ChatFilter, ChatFolder, ChatFolderId,
     ChatFolderKind, ChatFolderSummary, ContainerKind, DomainError, DomainResult, Draft,
     HierarchyNode, HierarchyScope, MediaVariant, MessageBody, MessageContent, MessageId,
@@ -24,6 +24,10 @@ const SCHEMA_SQL: &str = r#"
 PRAGMA journal_mode = WAL;
 PRAGMA synchronous = NORMAL;
 PRAGMA foreign_keys = ON;
+PRAGMA busy_timeout = 5000;
+PRAGMA temp_store = MEMORY;
+PRAGMA cache_size = -16384;
+PRAGMA mmap_size = 67108864;
 
 CREATE TABLE IF NOT EXISTS rooms (
     id TEXT PRIMARY KEY,
@@ -63,6 +67,10 @@ CREATE TABLE IF NOT EXISTS messages (
 
 CREATE INDEX IF NOT EXISTS idx_messages_room_ts
     ON messages (room_id, timestamp_ms DESC);
+
+CREATE INDEX IF NOT EXISTS idx_messages_room_main_ts
+    ON messages (room_id, timestamp_ms DESC)
+    WHERE thread_root_id IS NULL;
 
 CREATE INDEX IF NOT EXISTS idx_messages_thread_ts
     ON messages (room_id, thread_root_id, timestamp_ms ASC)
@@ -217,6 +225,12 @@ CREATE INDEX IF NOT EXISTS idx_chat_folder_members_room
 CREATE TABLE IF NOT EXISTS actor_presence (
     actor_id TEXT PRIMARY KEY,
     presence TEXT NOT NULL,
+    updated_at_ms INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS app_preferences (
+    key TEXT PRIMARY KEY,
+    value_json TEXT NOT NULL,
     updated_at_ms INTEGER NOT NULL DEFAULT 0
 );
 
@@ -485,10 +499,12 @@ fn default_folder_revision() -> u64 {
 /// multi-level Space/Forum scopes, and crash-safe optimistic send queues.
 pub struct LocalStore {
     conn: Mutex<Connection>,
+    read_conn: Mutex<Connection>,
     retired: Arc<AtomicBool>,
     external_retired: Arc<AtomicBool>,
     room_reset_epoch: Arc<AtomicU64>,
     interrupt_handle: rusqlite::InterruptHandle,
+    read_interrupt_handle: rusqlite::InterruptHandle,
     account_dir: PathBuf,
     media_dir: PathBuf,
     media_max_bytes: u64,
@@ -618,6 +634,11 @@ impl LocalStore {
         ensure_column(&conn, "outbox", "retry_count", "INTEGER NOT NULL DEFAULT 0")?;
         ensure_column(&conn, "outbox", "next_retry_at_ms", "INTEGER")?;
         ensure_column(&conn, "actor_profiles", "actor_kind", "TEXT")?;
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_actor_profiles_kind ON actor_profiles (actor_kind) WHERE actor_kind IS NOT NULL",
+            [],
+        )
+        .map_err(sql_err)?;
         ensure_column(&conn, "rooms", "reset_cutoff_ts_ms", "INTEGER")?;
         ensure_column(
             &conn,
@@ -810,13 +831,32 @@ impl LocalStore {
                 "local store retired by sign-out or shutdown".into(),
             ));
         }
+        // Dedicated read-only WAL connection so UI hot-path reads (`list_timeline`,
+        // `list_conversations`, `badge_summary`, `list_chat_folders`, etc.) never block
+        // behind background Sliding Sync or history hydration write transactions.
+        let read_conn =
+            Connection::open_with_flags(&db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+                .map_err(|e| DomainError::Storage(format!("open readonly sqlite: {e}")))?;
+        read_conn
+            .execute_batch(
+                "PRAGMA query_only = ON;\
+                 PRAGMA busy_timeout = 5000;\
+                 PRAGMA temp_store = MEMORY;\
+                 PRAGMA cache_size = -16384;\
+                 PRAGMA mmap_size = 67108864;",
+            )
+            .map_err(sql_err)?;
+
         let interrupt_handle = conn.get_interrupt_handle();
+        let read_interrupt_handle = read_conn.get_interrupt_handle();
         Ok(Self {
             conn: Mutex::new(conn),
+            read_conn: Mutex::new(read_conn),
             retired,
             external_retired,
             room_reset_epoch: Arc::new(AtomicU64::new(0)),
             interrupt_handle,
+            read_interrupt_handle,
             account_dir: account_dir.to_path_buf(),
             media_dir,
             media_max_bytes,
@@ -833,6 +873,7 @@ impl LocalStore {
     pub fn retire_lock_free(&self) {
         self.retired.store(true, Ordering::SeqCst);
         self.interrupt_handle.interrupt();
+        self.read_interrupt_handle.interrupt();
     }
 
     pub fn is_retired(&self) -> bool {
@@ -4323,13 +4364,13 @@ impl LocalStore {
     }
 
     /// Lists cached conversations ordered Telegram-style: pinned first, then newest activity,
-    /// attaching any persisted local draft text.
+    /// attaching any persisted local draft text. Uses the lock-free WAL read connection.
     pub fn list_conversations(
         &self,
         filter: &ChatFilter,
         include_archived: bool,
     ) -> DomainResult<Vec<RoomSummary>> {
-        let conn = self.lock()?;
+        let conn = self.lock_read()?;
         list_conversations_on(&conn, filter, include_archived)
     }
 
@@ -4374,13 +4415,64 @@ impl LocalStore {
     }
 
     pub fn badge_summary(&self) -> DomainResult<BadgeSummary> {
-        let conn = self.lock()?;
+        let conn = self.lock_read()?;
         let rooms = list_conversations_on(&conn, &ChatFilter::All, false)?;
         Ok(compute_badge_summary(&rooms))
     }
 
-    pub fn list_chat_folders(&self) -> DomainResult<Vec<ChatFolderSummary>> {
+    pub fn synced_room_ids(&self) -> DomainResult<HashSet<RoomId>> {
+        let conn = self.lock_read()?;
+        let mut stmt = conn
+            .prepare_cached("SELECT id FROM rooms")
+            .map_err(sql_err)?;
+        let rows = stmt
+            .query_map([], |r| r.get::<_, String>(0))
+            .map_err(sql_err)?;
+        let mut out = HashSet::new();
+        for raw in rows {
+            let s = raw.map_err(sql_err)?;
+            if let Ok(uuid) = Uuid::parse_str(&s) {
+                out.insert(RoomId(uuid));
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn get_app_preferences(&self) -> DomainResult<AppPreferences> {
+        let conn = self.lock_read()?;
+        let mut stmt = conn
+            .prepare_cached("SELECT value_json FROM app_preferences WHERE key = 'preferences'")
+            .map_err(sql_err)?;
+        let raw: Option<String> = stmt
+            .query_row([], |r| r.get(0))
+            .optional()
+            .map_err(sql_err)?;
+        match raw {
+            Some(json) => serde_json::from_str(&json).map_err(ser_err),
+            None => Ok(AppPreferences::default()),
+        }
+    }
+
+    pub fn set_app_preferences(&self, prefs: &AppPreferences) -> DomainResult<AppPreferences> {
         let conn = self.lock()?;
+        let json = serde_json::to_string(prefs).map_err(ser_err)?;
+        let now = now_ms();
+        conn.execute(
+            r#"
+            INSERT INTO app_preferences (key, value_json, updated_at_ms)
+            VALUES ('preferences', ?1, ?2)
+            ON CONFLICT(key) DO UPDATE SET
+                value_json = excluded.value_json,
+                updated_at_ms = excluded.updated_at_ms
+            "#,
+            params![json, now],
+        )
+        .map_err(sql_err)?;
+        Ok(prefs.clone())
+    }
+
+    pub fn list_chat_folders(&self) -> DomainResult<Vec<ChatFolderSummary>> {
+        let conn = self.lock_read()?;
         let folders = load_active_chat_folders_on(&conn)?;
         let all_non_archived = list_conversations_on(&conn, &ChatFilter::All, false)?;
         // Also fetch non-conversation rooms that belong to any custom folder (Space-ready).
@@ -5865,15 +5957,16 @@ impl LocalStore {
     }
 
     /// Returns newest-window main timeline messages in ascending chronological order.
+    /// Uses the lock-free WAL read connection + partial main-timeline index.
     pub fn list_timeline(
         &self,
         room_id: RoomId,
         before_ts_ms: Option<i64>,
         limit: usize,
     ) -> DomainResult<Vec<TimelineItem>> {
-        let conn = self.lock()?;
+        let conn = self.lock_read()?;
         let mut stmt = conn
-            .prepare(
+            .prepare_cached(
                 r#"
                 SELECT item_json, server_ts_observed FROM messages
                 WHERE room_id = ?1
@@ -5906,7 +5999,7 @@ impl LocalStore {
 
     /// Direct O(1) lookup of a cached message (top-level or thread reply) by `(room_id, message_id)`.
     pub fn is_event_redacted(&self, room_id: RoomId, event_id: MessageId) -> DomainResult<bool> {
-        let conn = self.lock()?;
+        let conn = self.lock_read()?;
         is_event_redacted_on(&conn, &room_id.0.to_string(), &event_id.0.to_string())
     }
 
@@ -5915,10 +6008,14 @@ impl LocalStore {
         room_id: RoomId,
         message_id: MessageId,
     ) -> DomainResult<Option<TimelineItem>> {
-        let conn = self.lock()?;
-        let raw: Option<(String, i64)> = conn
-            .query_row(
+        let conn = self.lock_read()?;
+        let mut stmt = conn
+            .prepare_cached(
                 "SELECT item_json, server_ts_observed FROM messages WHERE room_id = ?1 AND id = ?2",
+            )
+            .map_err(sql_err)?;
+        let raw: Option<(String, i64)> = stmt
+            .query_row(
                 params![room_id.0.to_string(), message_id.0.to_string()],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
@@ -5944,9 +6041,9 @@ impl LocalStore {
         thread_root_id: MessageId,
         limit: usize,
     ) -> DomainResult<Vec<TimelineItem>> {
-        let conn = self.lock()?;
+        let conn = self.lock_read()?;
         let mut stmt = conn
-            .prepare(
+            .prepare_cached(
                 r#"
                 SELECT item_json, server_ts_observed FROM messages
                 WHERE room_id = ?1 AND thread_root_id = ?2
@@ -6052,13 +6149,12 @@ impl LocalStore {
     }
 
     pub fn get_draft(&self, room_id: RoomId) -> DomainResult<Option<Draft>> {
-        let conn = self.lock()?;
-        let row: Option<String> = conn
-            .query_row(
-                "SELECT draft_json FROM drafts WHERE room_id = ?1",
-                params![room_id.0.to_string()],
-                |r| r.get(0),
-            )
+        let conn = self.lock_read()?;
+        let mut stmt = conn
+            .prepare_cached("SELECT draft_json FROM drafts WHERE room_id = ?1")
+            .map_err(sql_err)?;
+        let row: Option<String> = stmt
+            .query_row(params![room_id.0.to_string()], |r| r.get(0))
             .optional()
             .map_err(sql_err)?;
         row.map(|s| serde_json::from_str(&s).map_err(ser_err))
@@ -7333,6 +7429,17 @@ impl LocalStore {
             .lock()
             .map_err(|_| DomainError::Storage("sqlite mutex poisoned".into()))
     }
+
+    fn lock_read(&self) -> DomainResult<std::sync::MutexGuard<'_, Connection>> {
+        if self.is_retired() {
+            return Err(DomainError::Unavailable(
+                "local store retired by sign-out or shutdown".into(),
+            ));
+        }
+        self.read_conn
+            .lock()
+            .map_err(|_| DomainError::Storage("sqlite readonly mutex poisoned".into()))
+    }
 }
 
 fn is_disk_full_or_readonly_sql_err(err: &rusqlite::Error) -> bool {
@@ -7603,7 +7710,7 @@ fn load_room_folder_memberships_map_on(
     conn: &Connection,
 ) -> DomainResult<HashMap<String, Vec<ChatFolderId>>> {
     let mut stmt = conn
-        .prepare(
+        .prepare_cached(
             r#"
             SELECT m.room_id, m.folder_id
             FROM chat_folder_members m
@@ -7629,7 +7736,7 @@ fn load_room_folder_memberships_map_on(
 
 fn load_actor_presence_map_on(conn: &Connection) -> DomainResult<HashMap<String, PresenceState>> {
     let mut stmt = conn
-        .prepare("SELECT actor_id, presence FROM actor_presence")
+        .prepare_cached("SELECT actor_id, presence FROM actor_presence")
         .map_err(sql_err)?;
     let rows = stmt
         .query_map([], |r| {
@@ -7642,22 +7749,54 @@ fn load_actor_presence_map_on(conn: &Connection) -> DomainResult<HashMap<String,
     rows.collect::<Result<HashMap<_, _>, _>>().map_err(sql_err)
 }
 
-fn load_actor_display_names_map_on(conn: &Connection) -> DomainResult<HashMap<String, String>> {
+fn load_virtual_contributor_ids_on(conn: &Connection) -> DomainResult<HashSet<String>> {
     let mut stmt = conn
-        .prepare("SELECT actor_id, display_name FROM actor_profiles WHERE display_name IS NOT NULL AND TRIM(display_name) != ''")
+        .prepare_cached(
+            "SELECT actor_id FROM actor_profiles WHERE actor_kind = 'virtual_contributor'",
+        )
         .map_err(sql_err)?;
     let rows = stmt
-        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+        .query_map([], |r| r.get::<_, String>(0))
         .map_err(sql_err)?;
-    rows.collect::<Result<HashMap<_, _>, _>>().map_err(sql_err)
+    rows.collect::<Result<HashSet<_>, _>>().map_err(sql_err)
+}
+
+fn load_actor_display_names_for_ids_on(
+    conn: &Connection,
+    actor_ids: &HashSet<String>,
+) -> DomainResult<HashMap<String, String>> {
+    let mut map = HashMap::new();
+    if actor_ids.is_empty() {
+        return Ok(map);
+    }
+    let ids: Vec<&str> = actor_ids.iter().map(String::as_str).collect();
+    for chunk in ids.chunks(200) {
+        let placeholders = vec!["?"; chunk.len()].join(", ");
+        let sql = format!(
+            "SELECT actor_id, display_name FROM actor_profiles \
+             WHERE actor_id IN ({placeholders}) \
+               AND display_name IS NOT NULL AND TRIM(display_name) != ''"
+        );
+        let mut stmt = conn.prepare(&sql).map_err(sql_err)?;
+        let rows = stmt
+            .query_map(rusqlite::params_from_iter(chunk.iter()), |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })
+            .map_err(sql_err)?;
+        for row in rows {
+            let (id, name) = row.map_err(sql_err)?;
+            map.insert(id, name);
+        }
+    }
+    Ok(map)
 }
 
 fn hydrate_room_row_on(
-    conn: &Connection,
     room: &mut RoomSummary,
     draft_json: Option<String>,
     folder_map: &HashMap<String, Vec<ChatFolderId>>,
     presence_map: &HashMap<String, PresenceState>,
+    vc_actor_ids: &HashSet<String>,
     actor_names: &HashMap<String, String>,
 ) -> DomainResult<()> {
     if room.avatar_monogram.is_empty() {
@@ -7671,7 +7810,16 @@ fn hydrate_room_row_on(
         let draft: Draft = serde_json::from_str(&dj).map_err(ser_err)?;
         room.draft_text = Some(draft.text);
     }
-    apply_direct_peer_kind_on(conn, room)?;
+    if room.kind == RoomKind::Direct {
+        if let Some(peer_id) = room.direct_peer_id {
+            let is_vc = vc_actor_ids.contains(&peer_id.0.to_string());
+            room.is_virtual_contributor = is_vc;
+            room.capabilities.can_reset_conversation = is_vc;
+        }
+    } else {
+        room.is_virtual_contributor = false;
+        room.capabilities.can_reset_conversation = false;
+    }
     let room_key = room.id.0.to_string();
     room.folder_ids = folder_map.get(&room_key).cloned().unwrap_or_default();
     if room.kind == RoomKind::Direct
@@ -7693,9 +7841,9 @@ fn hydrate_room_row_on(
 fn load_non_conversation_folder_rooms_on(conn: &Connection) -> DomainResult<Vec<RoomSummary>> {
     let folder_map = load_room_folder_memberships_map_on(conn)?;
     let presence_map = load_actor_presence_map_on(conn)?;
-    let actor_names = load_actor_display_names_map_on(conn)?;
+    let vc_actor_ids = load_virtual_contributor_ids_on(conn)?;
     let mut stmt = conn
-        .prepare(
+        .prepare_cached(
             r#"
             SELECT DISTINCT r.summary_json, d.draft_json
             FROM rooms r
@@ -7714,16 +7862,25 @@ fn load_non_conversation_folder_rooms_on(conn: &Connection) -> DomainResult<Vec<
             Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
         })
         .map_err(sql_err)?;
-    let mut out = Vec::new();
+    let mut parsed: Vec<(RoomSummary, Option<String>)> = Vec::new();
+    let mut typing_actor_ids: HashSet<String> = HashSet::new();
     for item in rows {
         let (summary_json, draft_json) = item.map_err(sql_err)?;
-        let mut room: RoomSummary = serde_json::from_str(&summary_json).map_err(ser_err)?;
+        let room: RoomSummary = serde_json::from_str(&summary_json).map_err(ser_err)?;
+        for actor_id in &room.typing_actors {
+            typing_actor_ids.insert(actor_id.0.to_string());
+        }
+        parsed.push((room, draft_json));
+    }
+    let actor_names = load_actor_display_names_for_ids_on(conn, &typing_actor_ids)?;
+    let mut out = Vec::with_capacity(parsed.len());
+    for (mut room, draft_json) in parsed {
         hydrate_room_row_on(
-            conn,
             &mut room,
             draft_json,
             &folder_map,
             &presence_map,
+            &vc_actor_ids,
             &actor_names,
         )?;
         out.push(room);
@@ -7743,7 +7900,7 @@ fn list_conversations_on(
 
     let folder_map = load_room_folder_memberships_map_on(conn)?;
     let presence_map = load_actor_presence_map_on(conn)?;
-    let actor_names = load_actor_display_names_map_on(conn)?;
+    let vc_actor_ids = load_virtual_contributor_ids_on(conn)?;
 
     let sql = if custom_folder_id.is_some() {
         // Custom folders lift the `direct`/`group` restriction so Space rooms can be pinned into
@@ -7771,8 +7928,7 @@ fn list_conversations_on(
         "#
     };
 
-    let mut stmt = conn.prepare(sql).map_err(sql_err)?;
-    let mut rooms = Vec::new();
+    let mut stmt = conn.prepare_cached(sql).map_err(sql_err)?;
     let collect_row = |row: &rusqlite::Row<'_>| {
         let summary_json: String = row.get(0)?;
         let draft_json: Option<String> = row.get(1)?;
@@ -7791,14 +7947,25 @@ fn list_conversations_on(
             .map_err(sql_err)?
     };
 
+    let mut parsed: Vec<(RoomSummary, Option<String>)> = Vec::with_capacity(raw_rows.len());
+    let mut typing_actor_ids: HashSet<String> = HashSet::new();
     for (summary_json, draft_json) in raw_rows {
-        let mut room: RoomSummary = serde_json::from_str(&summary_json).map_err(ser_err)?;
+        let room: RoomSummary = serde_json::from_str(&summary_json).map_err(ser_err)?;
+        for actor_id in &room.typing_actors {
+            typing_actor_ids.insert(actor_id.0.to_string());
+        }
+        parsed.push((room, draft_json));
+    }
+    let actor_names = load_actor_display_names_for_ids_on(conn, &typing_actor_ids)?;
+
+    let mut rooms = Vec::with_capacity(parsed.len());
+    for (mut room, draft_json) in parsed {
         hydrate_room_row_on(
-            conn,
             &mut room,
             draft_json,
             &folder_map,
             &presence_map,
+            &vc_actor_ids,
             &actor_names,
         )?;
         let keep = match filter {
@@ -9813,29 +9980,45 @@ fn load_actor_profiles_on(
     if actor_ids.is_empty() {
         return Ok(map);
     }
-    let mut stmt = conn
-        .prepare("SELECT display_name, avatar_mxc FROM actor_profiles WHERE actor_id = ?1")
-        .map_err(sql_err)?;
+    let mut unique_ids: Vec<(ActorId, String)> = Vec::with_capacity(actor_ids.len());
     let mut seen = HashSet::with_capacity(actor_ids.len());
     for &actor_id in actor_ids {
-        if !seen.insert(actor_id) {
-            continue;
+        if seen.insert(actor_id) {
+            unique_ids.push((actor_id, actor_id.0.to_string()));
         }
-        let row: Option<(Option<String>, Option<String>)> = stmt
-            .query_row(params![actor_id.0.to_string()], |r| {
-                Ok((r.get(0)?, r.get(1)?))
-            })
-            .optional()
-            .map_err(sql_err)?;
-        if let Some((display_name, avatar_mxc)) = row {
-            map.insert(
-                actor_id,
-                ObservedActorProfile {
-                    actor_id,
-                    display_name,
-                    avatar_mxc,
+    }
+    for chunk in unique_ids.chunks(200) {
+        let placeholders = vec!["?"; chunk.len()].join(", ");
+        let sql = format!(
+            "SELECT actor_id, display_name, avatar_mxc FROM actor_profiles \
+             WHERE actor_id IN ({placeholders})"
+        );
+        let mut stmt = conn.prepare(&sql).map_err(sql_err)?;
+        let rows = stmt
+            .query_map(
+                rusqlite::params_from_iter(chunk.iter().map(|(_, s)| s.as_str())),
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, Option<String>>(1)?,
+                        r.get::<_, Option<String>>(2)?,
+                    ))
                 },
-            );
+            )
+            .map_err(sql_err)?;
+        for row in rows {
+            let (id_str, display_name, avatar_mxc) = row.map_err(sql_err)?;
+            if let Ok(uuid) = Uuid::parse_str(&id_str) {
+                let actor_id = ActorId(uuid);
+                map.insert(
+                    actor_id,
+                    ObservedActorProfile {
+                        actor_id,
+                        display_name,
+                        avatar_mxc,
+                    },
+                );
+            }
         }
     }
     Ok(map)
@@ -9846,7 +10029,7 @@ fn hydrate_timeline_items_on(conn: &Connection, items: &mut [TimelineItem]) -> D
         return Ok(());
     }
     // Resolve quoted reply authors strictly from `reply.target_message_id` (first within the
-    // current slice, then via `messages` in SQLite). Never attribute `reply.sender_id`'s
+    // current slice, then batched via `messages` in SQLite). Never attribute `reply.sender_id`'s
     // decoder placeholder (which holds the replier's ID) as the quoted message author.
     let mut slice_senders: HashMap<(RoomId, MessageId), ActorId> =
         HashMap::with_capacity(items.len());
@@ -9855,9 +10038,8 @@ fn hydrate_timeline_items_on(conn: &Connection, items: &mut [TimelineItem]) -> D
     }
 
     let mut resolved_reply_authors: HashMap<(RoomId, MessageId), ActorId> = HashMap::new();
-    let mut target_stmt = conn
-        .prepare("SELECT item_json FROM messages WHERE room_id = ?1 AND id = ?2")
-        .map_err(sql_err)?;
+    let mut missing_replies_by_room: HashMap<RoomId, Vec<MessageId>> = HashMap::new();
+    let mut queued_missing: HashSet<(RoomId, MessageId)> = HashSet::new();
     for item in items.iter() {
         if let Some(ref reply) = item.reply_to {
             let key = (item.room_id, reply.target_message_id);
@@ -9868,20 +10050,41 @@ fn hydrate_timeline_items_on(conn: &Connection, items: &mut [TimelineItem]) -> D
                 resolved_reply_authors.insert(key, author);
                 continue;
             }
-            let raw: Option<String> = target_stmt
-                .query_row(
-                    params![
-                        item.room_id.0.to_string(),
-                        reply.target_message_id.0.to_string()
-                    ],
-                    |r| r.get(0),
-                )
-                .optional()
+            if queued_missing.insert(key) {
+                missing_replies_by_room
+                    .entry(item.room_id)
+                    .or_default()
+                    .push(reply.target_message_id);
+            }
+        }
+    }
+    for (room_id, target_ids) in missing_replies_by_room {
+        let room_key = room_id.0.to_string();
+        for chunk in target_ids.chunks(200) {
+            let placeholders = vec!["?"; chunk.len()].join(", ");
+            let sql = format!(
+                "SELECT id, item_json FROM messages WHERE room_id = ?1 AND id IN ({placeholders})"
+            );
+            let mut stmt = conn.prepare(&sql).map_err(sql_err)?;
+            let mut bind_values: Vec<String> = Vec::with_capacity(chunk.len() + 1);
+            bind_values.push(room_key.clone());
+            for mid in chunk {
+                bind_values.push(mid.0.to_string());
+            }
+            let rows = stmt
+                .query_map(rusqlite::params_from_iter(bind_values.iter()), |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                })
                 .map_err(sql_err)?;
-            if let Some(json) = raw
-                && let Ok(target_item) = serde_json::from_str::<TimelineItem>(&json)
-            {
-                resolved_reply_authors.insert(key, target_item.sender_id);
+            for row in rows {
+                let (id_str, json) = row.map_err(sql_err)?;
+                if let (Ok(uuid), Ok(target_item)) = (
+                    Uuid::parse_str(&id_str),
+                    serde_json::from_str::<TimelineItem>(&json),
+                ) {
+                    resolved_reply_authors
+                        .insert((room_id, MessageId(uuid)), target_item.sender_id);
+                }
             }
         }
     }
@@ -9890,73 +10093,84 @@ fn hydrate_timeline_items_on(conn: &Connection, items: &mut [TimelineItem]) -> D
     let mut rxn_senders_by_target: HashMap<(RoomId, MessageId), Vec<CachedReactionRow>> =
         HashMap::new();
     let mut my_rxn_event_ids: HashSet<MessageId> = HashSet::new();
-    if items.iter().any(|it| !it.reactions.is_empty()) {
-        let mut rxn_stmt = conn
-            .prepare(
-                r#"
-                SELECT s.emoji_key, s.reaction_event_id, s.sender_id
-                FROM room_reaction_senders s
-                LEFT JOIN room_redacted_events r
-                    ON r.room_id = s.room_id AND r.event_id = s.reaction_event_id
-                WHERE s.room_id = ?1 AND s.target_event_id = ?2 AND r.event_id IS NULL
-                ORDER BY s.timestamp_ms ASC, s.reaction_event_id ASC
-                "#,
-            )
-            .map_err(sql_err)?;
-        let mut my_rxn_stmt = conn
-            .prepare(
-                r#"
-                SELECT m.reaction_event_id
-                FROM room_my_reactions m
-                LEFT JOIN room_redacted_events r
-                    ON r.room_id = m.room_id AND r.event_id = m.reaction_event_id
-                WHERE m.room_id = ?1 AND m.target_event_id = ?2 AND r.event_id IS NULL
-                "#,
-            )
-            .map_err(sql_err)?;
-        for item in items.iter() {
-            if item.reactions.is_empty() {
-                continue;
+    let mut reacted_targets_by_room: HashMap<RoomId, Vec<MessageId>> = HashMap::new();
+    let mut seen_reacted: HashSet<(RoomId, MessageId)> = HashSet::new();
+    for item in items.iter() {
+        if item.reactions.is_empty() {
+            continue;
+        }
+        for rxn in &item.reactions {
+            if let Some(my_id) = rxn.my_reaction_event_id {
+                my_rxn_event_ids.insert(my_id);
             }
-            let key = (item.room_id, item.id);
-            if rxn_senders_by_target.contains_key(&key) {
-                continue;
+        }
+        if seen_reacted.insert((item.room_id, item.id)) {
+            reacted_targets_by_room
+                .entry(item.room_id)
+                .or_default()
+                .push(item.id);
+        }
+    }
+    for (room_id, target_ids) in reacted_targets_by_room {
+        let room_key = room_id.0.to_string();
+        for chunk in target_ids.chunks(200) {
+            let placeholders = vec!["?"; chunk.len()].join(", ");
+            let mut bind_values: Vec<String> = Vec::with_capacity(chunk.len() + 1);
+            bind_values.push(room_key.clone());
+            for mid in chunk {
+                bind_values.push(mid.0.to_string());
             }
-            let room_key = item.room_id.0.to_string();
-            let target_key = item.id.0.to_string();
-            for rxn in &item.reactions {
-                if let Some(my_id) = rxn.my_reaction_event_id {
-                    my_rxn_event_ids.insert(my_id);
-                }
-            }
-            let my_rows = my_rxn_stmt
-                .query_map(params![room_key, target_key], |r| r.get::<_, String>(0))
+
+            let my_sql = format!(
+                "SELECT m.reaction_event_id \
+                 FROM room_my_reactions m \
+                 LEFT JOIN room_redacted_events r \
+                     ON r.room_id = m.room_id AND r.event_id = m.reaction_event_id \
+                 WHERE m.room_id = ?1 AND m.target_event_id IN ({placeholders}) AND r.event_id IS NULL"
+            );
+            let mut my_stmt = conn.prepare(&my_sql).map_err(sql_err)?;
+            let my_rows = my_stmt
+                .query_map(rusqlite::params_from_iter(bind_values.iter()), |r| {
+                    r.get::<_, String>(0)
+                })
                 .map_err(sql_err)?;
             for id_str in my_rows.filter_map(Result::ok) {
                 if let Ok(u) = Uuid::parse_str(&id_str) {
                     my_rxn_event_ids.insert(MessageId(u));
                 }
             }
+
+            let rxn_sql = format!(
+                "SELECT s.target_event_id, s.emoji_key, s.reaction_event_id, s.sender_id \
+                 FROM room_reaction_senders s \
+                 LEFT JOIN room_redacted_events r \
+                     ON r.room_id = s.room_id AND r.event_id = s.reaction_event_id \
+                 WHERE s.room_id = ?1 AND s.target_event_id IN ({placeholders}) AND r.event_id IS NULL \
+                 ORDER BY s.timestamp_ms ASC, s.reaction_event_id ASC"
+            );
+            let mut rxn_stmt = conn.prepare(&rxn_sql).map_err(sql_err)?;
             let rows = rxn_stmt
-                .query_map(params![room_key, target_key], |r| {
+                .query_map(rusqlite::params_from_iter(bind_values.iter()), |r| {
                     Ok((
                         r.get::<_, String>(0)?,
                         r.get::<_, String>(1)?,
                         r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
                     ))
                 })
                 .map_err(sql_err)?;
-            let parsed: Vec<(String, MessageId, ActorId)> = rows
-                .filter_map(Result::ok)
-                .filter_map(|(emoji, rxn_str, sender_str)| {
-                    Some((
-                        emoji,
-                        MessageId(Uuid::parse_str(&rxn_str).ok()?),
-                        ActorId(Uuid::parse_str(&sender_str).ok()?),
-                    ))
-                })
-                .collect();
-            rxn_senders_by_target.insert(key, parsed);
+            for (target_str, emoji, rxn_str, sender_str) in rows.filter_map(Result::ok) {
+                if let (Ok(target_u), Ok(rxn_u), Ok(sender_u)) = (
+                    Uuid::parse_str(&target_str),
+                    Uuid::parse_str(&rxn_str),
+                    Uuid::parse_str(&sender_str),
+                ) {
+                    rxn_senders_by_target
+                        .entry((room_id, MessageId(target_u)))
+                        .or_default()
+                        .push((emoji, MessageId(rxn_u), ActorId(sender_u)));
+                }
+            }
         }
     }
 
@@ -15854,6 +16068,78 @@ mod tests {
         assert!(
             fence_after.1 > fence_before.1,
             "clear_room_sync_state must monotonically bump sender_rev instead of resetting to 0"
+        );
+    }
+
+    #[test]
+    fn app_preferences_roundtrip_and_synced_room_ids() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = LocalStore::open(dir.path(), 1024 * 1024).unwrap();
+
+        let defaults = store.get_app_preferences().unwrap();
+        assert_eq!(defaults, AppPreferences::default());
+
+        let mut custom = defaults;
+        custom.show_message_preview = false;
+        custom.show_archived_chats = true;
+        custom.badge_mode = alkemio_domain::AppBadgeMode::UnreadChats;
+        custom.sound = alkemio_domain::NotificationSound::Bell;
+        custom.send_read_receipts = false;
+        let saved = store.set_app_preferences(&custom).unwrap();
+        assert_eq!(saved, custom);
+        assert_eq!(store.get_app_preferences().unwrap(), custom);
+
+        let room_a = Uuid::new_v4();
+        store
+            .upsert_room(&sample_room(room_a, RoomKind::Direct, false, 1_000, 0))
+            .unwrap();
+        let synced = store.synced_room_ids().unwrap();
+        assert!(synced.contains(&RoomId(room_a)));
+        assert_eq!(synced.len(), 1);
+    }
+
+    #[test]
+    fn wal_read_connection_does_not_block_behind_active_write_transaction() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(LocalStore::open(dir.path(), 1024 * 1024).unwrap());
+        let room_id = RoomId(Uuid::new_v4());
+        store
+            .upsert_room(&sample_room(room_id.0, RoomKind::Direct, false, 1_000, 1))
+            .unwrap();
+        let msg = sample_sent(room_id, MessageId(Uuid::new_v4()), "hello wal");
+        store.upsert_message(&msg).unwrap();
+
+        let (tx_started_tx, tx_started_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let writer_store = store.clone();
+        let writer = std::thread::spawn(move || {
+            let mut conn = writer_store.lock().unwrap();
+            let tx = conn.transaction().unwrap();
+            tx.execute(
+                "INSERT OR REPLACE INTO kv_meta (key, value) VALUES ('wal_test_lock', '1')",
+                [],
+            )
+            .unwrap();
+            tx_started_tx.send(()).unwrap();
+            // Hold the write mutex + SQLite write transaction open until the reader finishes.
+            release_rx.recv().unwrap();
+            tx.commit().unwrap();
+        });
+
+        tx_started_rx.recv().unwrap();
+        let start = std::time::Instant::now();
+        let rooms = store.list_conversations(&ChatFilter::All, false).unwrap();
+        let timeline = store.list_timeline(room_id, None, 50).unwrap();
+        let elapsed = start.elapsed();
+
+        release_tx.send(()).unwrap();
+        writer.join().unwrap();
+
+        assert_eq!(rooms.len(), 1);
+        assert_eq!(timeline.len(), 1);
+        assert!(
+            elapsed < std::time::Duration::from_millis(250),
+            "WAL reader must never block behind active writer mutex/tx (took {elapsed:?})"
         );
     }
 }

@@ -107,12 +107,23 @@ public enum ClarityStrings {
     public static let mediaLoadError = "Couldn't load this image"
     public static let inspectorThread = "Thread"
     public static let inspectorChatInfo = "Chat Info"
+    public static let inspectorContactInfo = "Contact Info"
+    public static let inspectorGroupInfo = "Group Info"
     public static let inspectorSearch = "Search"
     public static let inspectorClose = "Close"
     public static let inspectorNoReplies = "No replies yet"
     public static let inspectorAddPeople = "Add People"
+    public static let inspectorPeopleCount = "People ({count})"
     public static let inspectorBannedPeople = "Banned people"
     public static let inspectorLeaveGroup = "Leave Group"
+    public static let inspectorViewFullProfile = "View Full Profile…"
+    public static let inspectorFolders = "Folders"
+    public static let inspectorPinChat = "Pin Chat"
+    public static let inspectorUnpinChat = "Unpin Chat"
+    public static let inspectorArchiveChat = "Archive Chat"
+    public static let inspectorUnarchiveChat = "Unarchive Chat"
+    public static let inspectorResetConversation = "Reset Conversation"
+    public static let inspectorChangePhoto = "Change Photo"
     public static let inspectorShared = "Shared"
     public static let inspectorSharedMedia = "Media"
     public static let inspectorSharedFiles = "Files"
@@ -163,6 +174,51 @@ public enum ClarityStrings {
     public static let settingsConnectionOffline = "Offline"
     public static let settingsSignOutTitle = "Sign out of Alkemio?"
     public static let settingsSignOutMessage = "You'll need to sign in again to see your chats on this device."
+    public static let settingsSendKey = "Send message with"
+    public static let settingsSendKeyEnter = "Enter"
+    public static let settingsSendKeyModifier = "⌘/Ctrl + Enter"
+    public static let settingsAppearance = "Appearance"
+    public static let settingsAppearanceSystem = "System"
+    public static let settingsAppearanceLight = "Light"
+    public static let settingsAppearanceDark = "Dark"
+    public static let settingsShowLinkPreviews = "Show link previews"
+    public static let settingsShowArchivedChats = "Show archived chats"
+    public static let settingsCloseToTray = "Keep running in menu bar / tray"
+    public static let settingsLaunchAtLogin = "Launch Alkemio at login"
+    public static let settingsNotificationsEnabled = "Enable desktop notifications"
+    public static let settingsNotificationsLocalNote = "These notification and sound settings apply only to this app and are separate from your Alkemio web notifications."
+    public static let settingsNotificationsScope = "Notify me for"
+    public static let settingsNotificationsScopeAll = "All messages"
+    public static let settingsNotificationsScopeMentions = "People & mentions"
+    public static let settingsNotificationsScopeOff = "Nothing"
+    public static let settingsNotificationsShowPreview = "Show message preview in alerts"
+    public static let settingsNotificationsPlaySound = "Play sound for incoming messages"
+    public static let settingsNotificationsSound = "Notification sound"
+    public static let settingsNotificationsSoundDefault = "Chime (Default)"
+    public static let settingsNotificationsSoundPop = "Pop"
+    public static let settingsNotificationsSoundBell = "Bell"
+    public static let settingsNotificationsSoundSoft = "Soft"
+    public static let settingsNotificationsSoundNone = "None"
+    public static let settingsNotificationsPreviewSound = "Preview"
+    public static let settingsNotificationsSoundOpenChat = "Play sound in active chat"
+    public static let settingsNotificationsMuteInCall = "Mute sounds during calls"
+    public static let settingsNotificationsOsDisabled = "Notifications are turned off in system settings."
+    public static let settingsNotificationsOpenSystemSettings = "Open System Settings"
+    public static let settingsBadgeMode = "App icon badge"
+    public static let settingsBadgeModeMessages = "Unread messages"
+    public static let settingsBadgeModeChats = "Unread chats"
+    public static let settingsBadgeModeOff = "Off"
+    public static let settingsPrivacyReadReceipts = "Send read receipts"
+    public static let settingsPrivacyTypingIndicators = "Show when I'm typing"
+    public static let feedTitle = "Notifications"
+    public static let feedTabAll = "All"
+    public static let feedTabUnread = "Unread"
+    public static let feedMarkAllRead = "Mark all read"
+    public static let feedOpenInBrowser = "Open in Alkemio"
+    public static let feedEmptyTitle = "You're all caught up"
+    public static let feedEmptyBody = "Updates from Alkemio spaces, challenges, and posts appear here."
+    public static let feedLoadMore = "Load more"
+    public static let feedErrorLoading = "Couldn't load notifications"
     public static let callsLocalYou = "You"
     public static let callsBackToChat = "Back to chat"
     public static let callsLeave = "Leave"
@@ -285,12 +341,23 @@ public enum ClarityStrings {
         "media.load_error": "Couldn't load this image",
         "inspector.thread": "Thread",
         "inspector.chat_info": "Chat Info",
+        "inspector.contact_info": "Contact Info",
+        "inspector.group_info": "Group Info",
         "inspector.search": "Search",
         "inspector.close": "Close",
         "inspector.no_replies": "No replies yet",
         "inspector.add_people": "Add People",
+        "inspector.people_count": "People ({count})",
         "inspector.banned_people": "Banned people",
         "inspector.leave_group": "Leave Group",
+        "inspector.view_full_profile": "View Full Profile…",
+        "inspector.folders": "Folders",
+        "inspector.pin_chat": "Pin Chat",
+        "inspector.unpin_chat": "Unpin Chat",
+        "inspector.archive_chat": "Archive Chat",
+        "inspector.unarchive_chat": "Unarchive Chat",
+        "inspector.reset_conversation": "Reset Conversation",
+        "inspector.change_photo": "Change Photo",
         "inspector.shared": "Shared",
         "inspector.shared_media": "Media",
         "inspector.shared_files": "Files",
@@ -341,6 +408,51 @@ public enum ClarityStrings {
         "settings.connection_offline": "Offline",
         "settings.sign_out_title": "Sign out of Alkemio?",
         "settings.sign_out_message": "You'll need to sign in again to see your chats on this device.",
+        "settings.send_key": "Send message with",
+        "settings.send_key_enter": "Enter",
+        "settings.send_key_modifier": "⌘/Ctrl + Enter",
+        "settings.appearance": "Appearance",
+        "settings.appearance_system": "System",
+        "settings.appearance_light": "Light",
+        "settings.appearance_dark": "Dark",
+        "settings.show_link_previews": "Show link previews",
+        "settings.show_archived_chats": "Show archived chats",
+        "settings.close_to_tray": "Keep running in menu bar / tray",
+        "settings.launch_at_login": "Launch Alkemio at login",
+        "settings.notifications_enabled": "Enable desktop notifications",
+        "settings.notifications_local_note": "These notification and sound settings apply only to this app and are separate from your Alkemio web notifications.",
+        "settings.notifications_scope": "Notify me for",
+        "settings.notifications_scope_all": "All messages",
+        "settings.notifications_scope_mentions": "People & mentions",
+        "settings.notifications_scope_off": "Nothing",
+        "settings.notifications_show_preview": "Show message preview in alerts",
+        "settings.notifications_play_sound": "Play sound for incoming messages",
+        "settings.notifications_sound": "Notification sound",
+        "settings.notifications_sound_default": "Chime (Default)",
+        "settings.notifications_sound_pop": "Pop",
+        "settings.notifications_sound_bell": "Bell",
+        "settings.notifications_sound_soft": "Soft",
+        "settings.notifications_sound_none": "None",
+        "settings.notifications_preview_sound": "Preview",
+        "settings.notifications_sound_open_chat": "Play sound in active chat",
+        "settings.notifications_mute_in_call": "Mute sounds during calls",
+        "settings.notifications_os_disabled": "Notifications are turned off in system settings.",
+        "settings.notifications_open_system_settings": "Open System Settings",
+        "settings.badge_mode": "App icon badge",
+        "settings.badge_mode_messages": "Unread messages",
+        "settings.badge_mode_chats": "Unread chats",
+        "settings.badge_mode_off": "Off",
+        "settings.privacy_read_receipts": "Send read receipts",
+        "settings.privacy_typing_indicators": "Show when I'm typing",
+        "feed.title": "Notifications",
+        "feed.tab_all": "All",
+        "feed.tab_unread": "Unread",
+        "feed.mark_all_read": "Mark all read",
+        "feed.open_in_browser": "Open in Alkemio",
+        "feed.empty_title": "You're all caught up",
+        "feed.empty_body": "Updates from Alkemio spaces, challenges, and posts appear here.",
+        "feed.load_more": "Load more",
+        "feed.error_loading": "Couldn't load notifications",
         "calls.local_you": "You",
         "calls.back_to_chat": "Back to chat",
         "calls.leave": "Leave",

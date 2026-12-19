@@ -9,6 +9,7 @@ pub mod ops;
 pub mod profile;
 pub mod room;
 pub mod session;
+pub mod settings;
 pub mod url_preview;
 
 pub use avatar::{
@@ -50,6 +51,12 @@ pub use profile::{
 };
 pub use room::{ActiveCallMembership, PresenceState, RoomCapabilities, RoomKind, RoomSummary};
 pub use session::{AuthSession, PushSubscriptionInfo, PushTransport, ViewerProfile};
+pub use settings::{
+    AlkemioNotificationItem, AlkemioNotificationsPage, AppBadgeMode, AppPreferences,
+    AppearancePreference, NotificationDecision, NotificationPolicyInput, NotificationScope,
+    NotificationSound, PushRouteTarget, SendKeyBehavior, classify_push_url,
+    compute_effective_badge_count, evaluate_message_notification,
+};
 pub use url_preview::{
     extract_html_url_preview, is_public_unicast_ip, sanitize_external_preview_url,
 };

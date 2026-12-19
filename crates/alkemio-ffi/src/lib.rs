@@ -5,16 +5,20 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use alkemio_auth::{OidcConfig, SecureStore};
 use alkemio_core::{CoreEvent, EngineConfig, EnqueueMediaRequest, MessengerEngine};
 use alkemio_domain::{
-    ActorCapabilities, ActorId, ActorKind, ActorLink, ActorProfile, AgentKind, BadgeSummary,
-    BreadcrumbItem, ChatFilter, ChatFolder, ChatFolderId, ChatFolderKind, ChatFolderSummary,
-    ContainerKind, DomainError, DomainResult, Draft, HierarchyNode, HierarchyScope, InlineSpan,
-    LiveKitJoinCredentials, MediaKind, MediaVariant, MentionSpan, Mentions, MessageBody,
-    MessageContent, MessageId, OutboxItem, PresenceState, PreservedLinkSpan, PushTransport,
-    QuickSwitcherItem, QuickSwitcherKind, ReactionGroup, ReactionSender, RichBlock, RoomId,
-    RoomKind, RoomMember, RoomMemberRole, RoomSummary, SearchHit, SendState, SyncStatus,
-    TimelineItem, UpdateActorProfileInput, UrlPreview, UserDirectoryEntry,
+    ActorCapabilities, ActorId, ActorKind, ActorLink, ActorProfile, AgentKind,
+    AlkemioNotificationItem, AlkemioNotificationsPage, AppBadgeMode, AppPreferences,
+    AppearancePreference, BadgeSummary, BreadcrumbItem, ChatFilter, ChatFolder, ChatFolderId,
+    ChatFolderKind, ChatFolderSummary, ContainerKind, DomainError, DomainResult, Draft,
+    HierarchyNode, HierarchyScope, InlineSpan, LiveKitJoinCredentials, MediaKind, MediaVariant,
+    MentionSpan, Mentions, MessageBody, MessageContent, MessageId, NotificationDecision,
+    NotificationPolicyInput, NotificationScope, NotificationSound, OutboxItem, PresenceState,
+    PreservedLinkSpan, PushRouteTarget, PushTransport, QuickSwitcherItem, QuickSwitcherKind,
+    ReactionGroup, ReactionSender, RichBlock, RoomId, RoomKind, RoomMember, RoomMemberRole,
+    RoomSummary, SearchHit, SendKeyBehavior, SendState, SyncStatus, TimelineItem,
+    UpdateActorProfileInput, UrlPreview, UserDirectoryEntry,
     check_markdown_link_ranges as domain_check_link_ranges,
-    check_markdown_prose_ranges as domain_check_prose_ranges, compute_timeline_presentation,
+    check_markdown_prose_ranges as domain_check_prose_ranges, classify_push_url,
+    compute_effective_badge_count, compute_timeline_presentation, evaluate_message_notification,
     parse_message_blocks, parse_message_blocks_for_edit as domain_parse_blocks_for_edit,
 };
 use tokio::sync::broadcast::error::RecvError;
@@ -181,6 +185,9 @@ pub enum FfiCoreEvent {
         rooms: Vec<FfiRoomSummary>,
     },
     ChatFoldersChanged,
+    AppPreferencesChanged {
+        preferences: FfiAppPreferences,
+    },
     TimelineUpdated {
         room_id: String,
     },
@@ -327,6 +334,360 @@ impl From<BadgeSummary> for FfiBadgeSummary {
             mentions: b.mentions,
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiSendKeyBehavior {
+    Enter,
+    ModifierEnter,
+}
+
+impl From<SendKeyBehavior> for FfiSendKeyBehavior {
+    fn from(v: SendKeyBehavior) -> Self {
+        match v {
+            SendKeyBehavior::Enter => Self::Enter,
+            SendKeyBehavior::ModifierEnter => Self::ModifierEnter,
+        }
+    }
+}
+
+impl From<FfiSendKeyBehavior> for SendKeyBehavior {
+    fn from(v: FfiSendKeyBehavior) -> Self {
+        match v {
+            FfiSendKeyBehavior::Enter => Self::Enter,
+            FfiSendKeyBehavior::ModifierEnter => Self::ModifierEnter,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiAppearancePreference {
+    System,
+    Light,
+    Dark,
+}
+
+impl From<AppearancePreference> for FfiAppearancePreference {
+    fn from(v: AppearancePreference) -> Self {
+        match v {
+            AppearancePreference::System => Self::System,
+            AppearancePreference::Light => Self::Light,
+            AppearancePreference::Dark => Self::Dark,
+        }
+    }
+}
+
+impl From<FfiAppearancePreference> for AppearancePreference {
+    fn from(v: FfiAppearancePreference) -> Self {
+        match v {
+            FfiAppearancePreference::System => Self::System,
+            FfiAppearancePreference::Light => Self::Light,
+            FfiAppearancePreference::Dark => Self::Dark,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiNotificationScope {
+    AllMessages,
+    MentionsAndPeople,
+    Nothing,
+}
+
+impl From<NotificationScope> for FfiNotificationScope {
+    fn from(v: NotificationScope) -> Self {
+        match v {
+            NotificationScope::AllMessages => Self::AllMessages,
+            NotificationScope::MentionsAndPeople => Self::MentionsAndPeople,
+            NotificationScope::Nothing => Self::Nothing,
+        }
+    }
+}
+
+impl From<FfiNotificationScope> for NotificationScope {
+    fn from(v: FfiNotificationScope) -> Self {
+        match v {
+            FfiNotificationScope::AllMessages => Self::AllMessages,
+            FfiNotificationScope::MentionsAndPeople => Self::MentionsAndPeople,
+            FfiNotificationScope::Nothing => Self::Nothing,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiNotificationSound {
+    Default,
+    Pop,
+    Bell,
+    Soft,
+    None,
+}
+
+impl From<NotificationSound> for FfiNotificationSound {
+    fn from(v: NotificationSound) -> Self {
+        match v {
+            NotificationSound::Default => Self::Default,
+            NotificationSound::Pop => Self::Pop,
+            NotificationSound::Bell => Self::Bell,
+            NotificationSound::Soft => Self::Soft,
+            NotificationSound::None => Self::None,
+        }
+    }
+}
+
+impl From<FfiNotificationSound> for NotificationSound {
+    fn from(v: FfiNotificationSound) -> Self {
+        match v {
+            FfiNotificationSound::Default => Self::Default,
+            FfiNotificationSound::Pop => Self::Pop,
+            FfiNotificationSound::Bell => Self::Bell,
+            FfiNotificationSound::Soft => Self::Soft,
+            FfiNotificationSound::None => Self::None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiAppBadgeMode {
+    UnreadMessages,
+    UnreadChats,
+    Off,
+}
+
+impl From<AppBadgeMode> for FfiAppBadgeMode {
+    fn from(v: AppBadgeMode) -> Self {
+        match v {
+            AppBadgeMode::UnreadMessages => Self::UnreadMessages,
+            AppBadgeMode::UnreadChats => Self::UnreadChats,
+            AppBadgeMode::Off => Self::Off,
+        }
+    }
+}
+
+impl From<FfiAppBadgeMode> for AppBadgeMode {
+    fn from(v: FfiAppBadgeMode) -> Self {
+        match v {
+            FfiAppBadgeMode::UnreadMessages => Self::UnreadMessages,
+            FfiAppBadgeMode::UnreadChats => Self::UnreadChats,
+            FfiAppBadgeMode::Off => Self::Off,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiAppPreferences {
+    pub send_key: FfiSendKeyBehavior,
+    pub show_link_previews: bool,
+    pub show_archived_chats: bool,
+    pub appearance: FfiAppearancePreference,
+    pub close_to_tray: bool,
+    pub launch_at_login: bool,
+    pub send_read_receipts: bool,
+    pub send_typing_indicators: bool,
+    pub notifications_enabled: bool,
+    pub notification_scope: FfiNotificationScope,
+    pub show_message_preview: bool,
+    pub play_sound: bool,
+    pub sound: FfiNotificationSound,
+    pub play_sound_in_open_chat: bool,
+    pub mute_sounds_in_call: bool,
+    pub badge_mode: FfiAppBadgeMode,
+}
+
+impl From<AppPreferences> for FfiAppPreferences {
+    fn from(p: AppPreferences) -> Self {
+        Self {
+            send_key: p.send_key.into(),
+            show_link_previews: p.show_link_previews,
+            show_archived_chats: p.show_archived_chats,
+            appearance: p.appearance.into(),
+            close_to_tray: p.close_to_tray,
+            launch_at_login: p.launch_at_login,
+            send_read_receipts: p.send_read_receipts,
+            send_typing_indicators: p.send_typing_indicators,
+            notifications_enabled: p.notifications_enabled,
+            notification_scope: p.notification_scope.into(),
+            show_message_preview: p.show_message_preview,
+            play_sound: p.play_sound,
+            sound: p.sound.into(),
+            play_sound_in_open_chat: p.play_sound_in_open_chat,
+            mute_sounds_in_call: p.mute_sounds_in_call,
+            badge_mode: p.badge_mode.into(),
+        }
+    }
+}
+
+impl From<FfiAppPreferences> for AppPreferences {
+    fn from(p: FfiAppPreferences) -> Self {
+        Self {
+            send_key: p.send_key.into(),
+            show_link_previews: p.show_link_previews,
+            show_archived_chats: p.show_archived_chats,
+            appearance: p.appearance.into(),
+            close_to_tray: p.close_to_tray,
+            launch_at_login: p.launch_at_login,
+            send_read_receipts: p.send_read_receipts,
+            send_typing_indicators: p.send_typing_indicators,
+            notifications_enabled: p.notifications_enabled,
+            notification_scope: p.notification_scope.into(),
+            show_message_preview: p.show_message_preview,
+            play_sound: p.play_sound,
+            sound: p.sound.into(),
+            play_sound_in_open_chat: p.play_sound_in_open_chat,
+            mute_sounds_in_call: p.mute_sounds_in_call,
+            badge_mode: p.badge_mode.into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiNotificationDecision {
+    pub show_banner: bool,
+    pub play_sound: bool,
+    pub sound: FfiNotificationSound,
+    pub banner_title: String,
+    pub banner_body: String,
+}
+
+impl From<NotificationDecision> for FfiNotificationDecision {
+    fn from(d: NotificationDecision) -> Self {
+        Self {
+            show_banner: d.show_banner,
+            play_sound: d.play_sound,
+            sound: d.sound.into(),
+            banner_title: d.banner_title,
+            banner_body: d.banner_body,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiAlkemioNotificationItem {
+    pub id: String,
+    pub category: String,
+    pub kind: String,
+    pub title: String,
+    pub body: String,
+    pub actor_name: Option<String>,
+    pub actor_avatar_mxc: Option<String>,
+    pub actor_avatar_monogram: String,
+    pub actor_avatar_color_index: u8,
+    pub is_read: bool,
+    pub created_at_ms: i64,
+    pub browser_url: Option<String>,
+}
+
+impl From<AlkemioNotificationItem> for FfiAlkemioNotificationItem {
+    fn from(n: AlkemioNotificationItem) -> Self {
+        Self {
+            id: n.id.to_string(),
+            category: n.category,
+            kind: n.kind,
+            title: n.title,
+            body: n.body,
+            actor_name: n.actor_name,
+            actor_avatar_mxc: n.actor_avatar_mxc,
+            actor_avatar_monogram: n.actor_avatar_monogram,
+            actor_avatar_color_index: n.actor_avatar_color_index,
+            is_read: n.is_read,
+            created_at_ms: n.created_at_ms,
+            browser_url: n.browser_url,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiAlkemioNotificationsPage {
+    pub items: Vec<FfiAlkemioNotificationItem>,
+    pub unread_count: u32,
+    pub end_cursor: Option<String>,
+    pub has_next_page: bool,
+}
+
+impl From<AlkemioNotificationsPage> for FfiAlkemioNotificationsPage {
+    fn from(p: AlkemioNotificationsPage) -> Self {
+        Self {
+            items: p.items.into_iter().map(Into::into).collect(),
+            unread_count: p.unread_count,
+            end_cursor: p.end_cursor,
+            has_next_page: p.has_next_page,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiPushRouteTarget {
+    OpenChat { room_uuid: String },
+    OpenExternalUrl { url: String },
+    None,
+}
+
+impl From<PushRouteTarget> for FfiPushRouteTarget {
+    fn from(r: PushRouteTarget) -> Self {
+        match r {
+            PushRouteTarget::OpenChat { room_id } => Self::OpenChat {
+                room_uuid: room_id.0.to_string(),
+            },
+            PushRouteTarget::OpenExternalUrl { url } => Self::OpenExternalUrl { url },
+            PushRouteTarget::None => Self::None,
+        }
+    }
+}
+
+#[uniffi::export]
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_desktop_notification(
+    prefs: FfiAppPreferences,
+    room_kind: FfiRoomKind,
+    room_title: String,
+    room_is_muted: bool,
+    room_is_archived: bool,
+    sender_name: String,
+    message_preview: String,
+    mentions_me: bool,
+    is_self: bool,
+    is_open_focused_room: bool,
+    is_in_active_call: bool,
+) -> FfiNotificationDecision {
+    let domain_prefs: AppPreferences = prefs.into();
+    let domain_kind = match room_kind {
+        FfiRoomKind::Direct => RoomKind::Direct,
+        FfiRoomKind::Group => RoomKind::Group,
+        FfiRoomKind::Updates => RoomKind::Updates,
+        FfiRoomKind::Comments => RoomKind::Comments,
+        FfiRoomKind::Discussion => RoomKind::Discussion,
+    };
+    evaluate_message_notification(&NotificationPolicyInput {
+        prefs: &domain_prefs,
+        room_kind: domain_kind,
+        room_title: &room_title,
+        room_is_muted,
+        room_is_archived,
+        sender_name: &sender_name,
+        message_preview: &message_preview,
+        mentions_me,
+        is_self,
+        is_open_focused_room,
+        is_in_active_call,
+    })
+    .into()
+}
+
+#[uniffi::export]
+pub fn compute_badge_count_for_mode(summary: FfiBadgeSummary, mode: FfiAppBadgeMode) -> u32 {
+    compute_effective_badge_count(
+        BadgeSummary {
+            unread_chats: summary.unread_chats,
+            unread_messages: summary.unread_messages,
+            mentions: summary.mentions,
+        },
+        mode.into(),
+    )
+}
+
+#[uniffi::export]
+pub fn route_alkemio_push_url(raw_url: String, homeserver_url: String) -> FfiPushRouteTarget {
+    classify_push_url(&raw_url, &homeserver_url).into()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
@@ -1698,6 +2059,48 @@ impl AlkemioClient {
         Ok(self.engine.badge_summary()?.into())
     }
 
+    pub fn app_preferences(&self) -> Result<FfiAppPreferences, FfiError> {
+        Ok(self.engine.app_preferences()?.into())
+    }
+
+    pub async fn update_app_preferences(
+        &self,
+        preferences: FfiAppPreferences,
+    ) -> Result<FfiAppPreferences, FfiError> {
+        Ok(self
+            .engine
+            .update_app_preferences(preferences.into())
+            .await?
+            .into())
+    }
+
+    pub fn effective_badge_count(&self) -> Result<u32, FfiError> {
+        Ok(self.engine.effective_badge_count()?)
+    }
+
+    pub async fn list_alkemio_notifications(
+        &self,
+        first: u32,
+        after: Option<String>,
+    ) -> Result<FfiAlkemioNotificationsPage, FfiError> {
+        Ok(self
+            .engine
+            .list_alkemio_notifications(first, after.as_deref())
+            .await?
+            .into())
+    }
+
+    pub async fn mark_alkemio_notifications_read(
+        &self,
+        notification_uuids: Vec<String>,
+    ) -> Result<u32, FfiError> {
+        let ids = notification_uuids
+            .iter()
+            .map(|raw| parse_uuid(raw, "notification_uuid"))
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(self.engine.mark_alkemio_notifications_read(&ids).await?)
+    }
+
     pub fn list_chat_folders(&self) -> Result<Vec<FfiChatFolderSummary>, FfiError> {
         Ok(self
             .engine
@@ -2635,6 +3038,9 @@ fn map_core_event(ev: CoreEvent) -> Option<FfiCoreEvent> {
             rooms: rooms.into_iter().map(Into::into).collect(),
         }),
         CoreEvent::ChatFoldersChanged => Some(FfiCoreEvent::ChatFoldersChanged),
+        CoreEvent::AppPreferencesChanged(prefs) => Some(FfiCoreEvent::AppPreferencesChanged {
+            preferences: prefs.into(),
+        }),
         CoreEvent::TimelineUpdated { room_id } => Some(FfiCoreEvent::TimelineUpdated {
             room_id: room_id.0.to_string(),
         }),
