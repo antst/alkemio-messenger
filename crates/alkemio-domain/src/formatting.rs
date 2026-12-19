@@ -2093,10 +2093,6 @@ fn scan_url_tokens(text: &str) -> Vec<(usize, usize, bool)> {
             continue;
         };
 
-        let is_mailto = !is_autolink_http
-            && colon_pos >= 6
-            && bytes[colon_pos - 6..colon_pos].eq_ignore_ascii_case(b"mailto");
-
         // Ensure URL is not glued to an ASCII alphanumeric prefix (e.g. `foohttps://...`),
         // while still allowing non-ASCII prefixes such as CJK text (`参照https://...`).
         let valid_boundary = pos == 0
@@ -2109,19 +2105,37 @@ fn scan_url_tokens(text: &str) -> Vec<(usize, usize, bool)> {
             continue;
         }
 
+        let opened_by_single_quote = pos > 0 && bytes[pos - 1] == b'\'';
         let after = &text[pos..];
-        // For `mailto:` allow internal apostrophes (e.g. `mailto:o'connor@example.com`),
-        // trimming only trailing closing `'` via `trim_trailing_url_punctuation_inner`.
-        let raw_end = after
-            .find(|c: char| {
-                c.is_whitespace()
-                    || c.is_control()
-                    || matches!(c, '<' | '>' | '"')
-                    || (!is_mailto && c == '\'')
-            })
-            .unwrap_or(after.len());
+        // Allow internal apostrophes inside URLs & `mailto:` addresses (e.g.
+        // `https://example.com/o'connor/next`, `mailto:o'connor@example.com?subject=Review`),
+        // while still terminating cleanly at a closing single quote (e.g.
+        // `'mailto:o'connor@example.com',https://example.com/docs`, `'https://example.com/docs'`).
+        let mut raw_end = after.len();
+        for (idx, c) in after.char_indices() {
+            if c.is_whitespace() || c.is_control() || matches!(c, '<' | '>' | '"') {
+                raw_end = idx;
+                break;
+            }
+            if c == '\'' {
+                let next_ch = after[idx + 1..].chars().next();
+                let is_closing_quote = if opened_by_single_quote {
+                    next_ch.is_none_or(|n| !n.is_ascii_alphanumeric())
+                } else {
+                    next_ch.is_none_or(|n| {
+                        n.is_whitespace()
+                            || n.is_control()
+                            || matches!(n, '<' | '>' | '"' | ',' | ';' | ')' | ']')
+                    })
+                };
+                if is_closing_quote {
+                    raw_end = idx;
+                    break;
+                }
+            }
+        }
         let raw_url = &after[..raw_end];
-        let trimmed_url = trim_trailing_url_punctuation_inner(raw_url, is_mailto);
+        let trimmed_url = trim_trailing_url_punctuation(raw_url);
         if trimmed_url.len() > scheme_len && is_safe_link_url(trimmed_url) {
             let trimmed_end = pos + trimmed_url.len();
             out.push((pos, trimmed_end, is_autolink_http));
@@ -2134,7 +2148,7 @@ fn scan_url_tokens(text: &str) -> Vec<(usize, usize, bool)> {
 }
 
 /// Trims trailing sentence punctuation and unbalanced closing parens/brackets in strict O(L).
-fn trim_trailing_url_punctuation_inner(raw: &str, strip_trailing_single_quote: bool) -> &str {
+fn trim_trailing_url_punctuation(raw: &str) -> &str {
     let mut open_paren = 0usize;
     let mut close_paren = 0usize;
     let mut open_bracket = 0usize;
@@ -2154,7 +2168,6 @@ fn trim_trailing_url_punctuation_inner(raw: &str, strip_trailing_single_quote: b
         let ch = raw[..end].chars().next_back().unwrap();
         let strip = match ch {
             '.' | ',' | '!' | '?' | ';' | ':' => true,
-            '\'' if strip_trailing_single_quote => true,
             ')' if close_paren > open_paren => {
                 close_paren -= 1;
                 true
@@ -4511,8 +4524,9 @@ mod tests {
             "<p><strong>Guide https://example.com/docs/next</strong></p>"
         );
 
-        // Apostrophes inside `mailto:` addresses (e.g. `mailto:o'connor@example.com?subject=Review`)
-        // MUST reject the stale unextended prefix while keeping single-quoted `'mailto:o'connor@example.com'` valid.
+        // Apostrophes inside `mailto:` AND HTTP(S) paths MUST allow internal `'`, reject stale
+        // truncated prefixes when extended, and STILL terminate cleanly at a closing quote before
+        // a following URL (`'mailto:o'connor@example.com',https://example.com/docs`).
         let apo_ext = "Email mailto:o'connor@example.com?subject=Review";
         let ae_s = apo_ext.find("mailto:").unwrap();
         let ae_stale_e = ae_s + "mailto:o'connor@example.com".len();
@@ -4520,6 +4534,34 @@ mod tests {
         assert_eq!(
             check_markdown_prose_ranges(apo_ext, &[(ae_s, ae_stale_e), (ae_s, ae_full_e)]),
             vec![false, true]
+        );
+        let http_apo_ext = "See https://example.com/o'connor/next";
+        let hae_s = http_apo_ext.find("https://").unwrap();
+        let hae_stale_e = hae_s + "https://example.com/o'connor".len();
+        let hae_full_e = http_apo_ext.len();
+        assert_eq!(
+            check_markdown_prose_ranges(http_apo_ext, &[(hae_s, hae_stale_e), (hae_s, hae_full_e)]),
+            vec![false, true]
+        );
+        let quoted_pair = "'mailto:o'connor@example.com',https://example.com/docs";
+        let qp_mail_s = quoted_pair.find("mailto:").unwrap();
+        let qp_mail_e = qp_mail_s + "mailto:o'connor@example.com".len();
+        assert_eq!(
+            check_markdown_prose_ranges(quoted_pair, &[(qp_mail_s, qp_mail_e)]),
+            vec![true]
+        );
+        let qp_html = format_message_markdown_with_mention_ranges(
+            quoted_pair,
+            &[MentionRangeTarget {
+                start_byte: qp_mail_s,
+                end_byte: qp_mail_e,
+                matrix_to_url: "mailto:o'connor@example.com".into(),
+            }],
+        )
+        .expect("html expected");
+        assert_eq!(
+            qp_html,
+            "<p>'<a href=\"mailto:o'connor@example.com\">mailto:o'connor@example.com</a>',<a href=\"https://example.com/docs\">https://example.com/docs</a></p>"
         );
         let apo_quoted = "Email 'mailto:o'connor@example.com'.";
         let aq_s = apo_quoted.find("mailto:").unwrap();
