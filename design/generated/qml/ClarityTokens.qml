@@ -100,6 +100,7 @@ QtObject {
     readonly property real layout_inspectorDefaultWidth: 340
     readonly property real layout_inspectorMaxWidth: 420
     readonly property real layout_headerHeight: 52
+    readonly property real layout_timelineHorizontalPadding: 20
     readonly property real layout_textMeasure: 680
     readonly property real layout_mediaMaxWidth: 420
     readonly property real layout_mediaMaxHeight: 320

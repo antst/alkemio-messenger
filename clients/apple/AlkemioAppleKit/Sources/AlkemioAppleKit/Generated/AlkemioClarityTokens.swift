@@ -298,6 +298,7 @@ public enum ClarityTokens {
         public static let inspectorDefaultWidth: CGFloat = 340
         public static let inspectorMaxWidth: CGFloat = 420
         public static let headerHeight: CGFloat = 52
+        public static let timelineHorizontalPadding: CGFloat = 20
         public static let textMeasure: CGFloat = 680
         public static let mediaMaxWidth: CGFloat = 420
         public static let mediaMaxHeight: CGFloat = 320
