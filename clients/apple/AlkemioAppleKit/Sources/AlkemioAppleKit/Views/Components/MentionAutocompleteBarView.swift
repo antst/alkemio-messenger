@@ -387,6 +387,22 @@ public enum MentionParser {
     private static func markdownLinkRanges(in chars: [Character]) -> [Range<Int>] {
         var ranges: [Range<Int>] = []
         let n = chars.count
+        guard n >= 4 else { return ranges }
+
+        // Precompute `nextBreaker[p]` (first whitespace/control char at `>= p`, or `n`) and
+        // `nextCloseParen[p]` (first `)` at `>= p`, or `n`) in ONE backward O(N) pass so an
+        // unclosed `[x](https://...` prefix is rejected in O(1) without skipping over inner
+        // valid `[label](url)` links (e.g. `**[x](https://a.example/[@Alex profile](https://b.example)**`).
+        var nextBreaker = Array(repeating: n, count: n + 1)
+        var nextCloseParen = Array(repeating: n, count: n + 1)
+        for idx in stride(from: n - 1, through: 0, by: -1) {
+            let c = chars[idx]
+            let isBreaker = c.isWhitespace
+                || c.unicodeScalars.contains(where: { $0.value < 0x20 || $0.value == 0x7F })
+            nextBreaker[idx] = isBreaker ? idx : nextBreaker[idx + 1]
+            nextCloseParen[idx] = (c == ")") ? idx : nextCloseParen[idx + 1]
+        }
+
         var i = 0
         while i < n {
             guard chars[i] == "[" else {
@@ -423,11 +439,19 @@ public enum MentionParser {
                 i = urlStart
                 continue
             }
+            let breaker = nextBreaker[urlStart]
+            // O(1) gate: if no `)` appears before the next whitespace/control/EOF, this `[x](url`
+            // can never close. Jump only to `urlStart` so inner `[label](url)` links inside the
+            // unclosed URL still get scanned in strict O(N).
+            guard nextCloseParen[urlStart] < breaker else {
+                i = urlStart
+                continue
+            }
             var k = urlStart
             var parenDepth = 0
             var lastCloseParen: Int?
             var urlClosedAt: Int?
-            while k < n {
+            while k < breaker {
                 let c = chars[k]
                 if c == "(" {
                     parenDepth += 1
@@ -449,25 +473,24 @@ public enum MentionParser {
                         break
                     }
                 }
-                if c.isWhitespace {
-                    break
-                }
-                if c.unicodeScalars.contains(where: { $0.value < 0x20 || $0.value == 0x7F }) {
-                    break
-                }
                 k += 1
             }
             if let closeParen = urlClosedAt {
                 ranges.append(i..<(closeParen + 1))
                 i = closeParen + 1
-            } else {
-                if let fallbackClose = lastCloseParen {
-                    let destination = String(chars[urlStart..<fallbackClose])
-                    if isSafeLinkURL(destination) {
-                        ranges.append(i..<(fallbackClose + 1))
-                    }
+            } else if let fallbackClose = lastCloseParen {
+                let destination = String(chars[urlStart..<fallbackClose])
+                if isSafeLinkURL(destination) {
+                    ranges.append(i..<(fallbackClose + 1))
                 }
-                i = k + 1
+                // Advance to `fallbackClose + 1` (NOT `k + 1`): because `fallbackClose` was the
+                // LAST `)` before `breaker`, every index `x` in `(fallbackClose + 1)..<breaker`
+                // has `nextCloseParen[x] >= breaker == nextBreaker[x]`, so the O(1) gate prevents
+                // re-entering the `k` loop before `breaker` (strict O(N)) while still finding
+                // inner links like `**[x](https://a.example/(v)foo[@Alex profile](https://b.example)**`.
+                i = fallbackClose + 1
+            } else {
+                i = urlStart
             }
         }
         return ranges
@@ -483,12 +506,14 @@ public enum MentionParser {
         guard location >= 0, !tokenChars.isEmpty, location + tokenChars.count <= chars.count else {
             return false
         }
-        if location > 0 {
+        let firstIsWord = tokenChars[0].isLetter || tokenChars[0].isNumber
+        if firstIsWord, location > 0 {
             let prev = chars[location - 1]
             guard !prev.isLetter && !prev.isNumber else { return false }
         }
         let end = location + tokenChars.count
-        if end < chars.count {
+        let lastIsWord = tokenChars[tokenChars.count - 1].isLetter || tokenChars[tokenChars.count - 1].isNumber
+        if lastIsWord, end < chars.count {
             let next = chars[end]
             guard !next.isLetter && !next.isNumber else { return false }
         }
@@ -879,84 +904,221 @@ public enum MentionParser {
             return nil
         }
 
-        let hasAnyBacktick = chars.contains("`")
-        var unmatchedTickLengths = Set<Int>()
+        // Pre-index all `.code` spans in strict O(N + S) total:
+        // 1. Pre-parse all CommonMark §6.1 backtick spans in `chars` ONCE in O(N) into
+        //    `backtickSpansByText` + amortized O(1) per-key cursors.
+        // 2. Precompute `lastMatchStartByCodeText` ONCE in O(N + S) via an Aho-Corasick trie
+        //    over `wsNormalizedChars` so omitted HTML `<code>` spans bail in O(1) without
+        //    scanning to EOF, and matched spans advance `searchCursor` past every KMP-inspected
+        //    character.
+        var uniqueInlineCodeTexts = Set<String>()
+        func collectInlineCode(_ spans: [FfiInlineSpan]) {
+            for span in spans {
+                if case .code(let codeText) = span, !codeText.isEmpty {
+                    uniqueInlineCodeTexts.insert(codeText)
+                }
+            }
+        }
+        for block in item.richBlocks {
+            switch block {
+            case .paragraph(let spans), .quote(let spans):
+                collectInlineCode(spans)
+            case .bulletList(let items), .orderedList(_, let items):
+                for itemSpans in items {
+                    collectInlineCode(itemSpans)
+                }
+            case .codeBlock:
+                break
+            }
+        }
 
-        func advanceCursorPastInlineCode(_ codeText: String) {
-            // 1. Find the earliest whitespace-flexible literal match from `searchCursor` FIRST.
-            var wsMatch: Range<Int>?
-            let needle = Array(codeText)
-            if !needle.isEmpty, searchCursor + needle.count <= chars.count {
-                var start = searchCursor
-                while start + needle.count <= chars.count {
-                    var matched = true
-                    for i in 0..<needle.count {
-                        let expected = needle[i]
-                        let actual = chars[start + i]
-                        if expected == " " {
-                            if !isInlineCodeWhitespace(actual) {
-                                matched = false
-                                break
-                            }
-                        } else if actual != expected {
-                            matched = false
-                            break
+        var backtickSpansByText: [String: [Range<Int>]] = [:]
+        var backtickCursorByText: [String: Int] = [:]
+        var wsNormalizedChars: [Character] = []
+        var lastMatchStartByCodeText: [String: Int] = [:]
+        var kmpTableByCodeText: [String: ([Character], [Int])] = [:]
+
+        if !uniqueInlineCodeTexts.isEmpty {
+            // A. Strict-O(N) CommonMark §6.1 backtick-span index.
+            var runs: [(start: Int, length: Int)] = []
+            var runIndicesByLength: [Int: [Int]] = [:]
+            var idx = 0
+            while idx < chars.count {
+                if chars[idx] == "`" {
+                    let start = idx
+                    while idx < chars.count && chars[idx] == "`" {
+                        idx += 1
+                    }
+                    let len = idx - start
+                    runIndicesByLength[len, default: []].append(runs.count)
+                    runs.append((start: start, length: len))
+                } else {
+                    idx += 1
+                }
+            }
+            if !runs.isEmpty {
+                var nextPtrByLength: [Int: Int] = [:]
+                var runPos = 0
+                while runPos < runs.count {
+                    let run = runs[runPos]
+                    let indices = runIndicesByLength[run.length] ?? []
+                    var ptr = nextPtrByLength[run.length, default: 0]
+                    while ptr < indices.count && indices[ptr] <= runPos {
+                        ptr += 1
+                    }
+                    nextPtrByLength[run.length] = ptr
+                    if ptr < indices.count {
+                        let closeRunIdx = indices[ptr]
+                        let contentStart = run.start + run.length
+                        let contentEnd = runs[closeRunIdx].start
+                        let spanEnd = contentEnd + run.length
+                        let normalized = normalizeInlineCodeSpan(chars[contentStart..<contentEnd])
+                        if uniqueInlineCodeTexts.contains(normalized) {
+                            backtickSpansByText[normalized, default: []].append(run.start..<spanEnd)
                         }
+                        runPos = closeRunIdx + 1
+                    } else {
+                        runPos += 1
                     }
-                    if matched {
-                        wsMatch = start..<(start + needle.count)
-                        break
-                    }
-                    start += 1
                 }
             }
 
-            // 2. Only scan for a backtick-delimited span strictly BEFORE `wsMatch?.lowerBound`
-            //    (and skip completely when `bodyPlain` contains no backticks at all, or for
-            //    backtick lengths already known to have no closing run before EOF).
-            var backtickMatch: Range<Int>?
-            let backtickSearchLimit = wsMatch?.lowerBound ?? chars.count
-            if hasAnyBacktick, searchCursor < backtickSearchLimit {
-                var idx = searchCursor
-                while idx < backtickSearchLimit {
-                    if chars[idx] == "`" {
-                        var tickCount = 0
-                        while idx + tickCount < chars.count && chars[idx + tickCount] == "`" {
-                            tickCount += 1
-                        }
-                        let contentStart = idx + tickCount
-                        if !unmatchedTickLengths.contains(tickCount) {
-                            var scan = contentStart
-                            var foundClosing = false
-                            while scan < chars.count {
-                                if chars[scan] == "`" {
-                                    var closeCount = 0
-                                    while scan + closeCount < chars.count && chars[scan + closeCount] == "`" {
-                                        closeCount += 1
-                                    }
-                                    if closeCount == tickCount {
-                                        foundClosing = true
-                                        let contentEnd = scan
-                                        let spanEnd = scan + closeCount
-                                        if normalizeInlineCodeSpan(chars[contentStart..<contentEnd]) == codeText {
-                                            backtickMatch = idx..<spanEnd
-                                        }
-                                        break
-                                    }
-                                    scan += closeCount
-                                } else {
-                                    scan += 1
-                                }
-                            }
-                            if !foundClosing {
-                                unmatchedTickLengths.insert(tickCount)
-                            }
-                        }
-                        if backtickMatch != nil { break }
-                        idx = contentStart
+            // B. Strict-O(N + S) Aho-Corasick precomputation of `lastMatchStartByCodeText`.
+            wsNormalizedChars = chars.map { isInlineCodeWhitespace($0) ? Character(" ") : $0 }
+            var acChildren: [[Character: Int]] = [[:]]
+            var acFail: [Int] = [0]
+            var acMaxEnd: [Int] = [-1]
+            var patternTerminalState: [String: Int] = [:]
+            var patternLength: [String: Int] = [:]
+            for codeText in uniqueInlineCodeTexts {
+                let pat = codeText.map { isInlineCodeWhitespace($0) ? Character(" ") : $0 }
+                guard !pat.isEmpty else { continue }
+                var state = 0
+                for ch in pat {
+                    if let next = acChildren[state][ch] {
+                        state = next
                     } else {
-                        idx += 1
+                        let next = acChildren.count
+                        acChildren[state][ch] = next
+                        acChildren.append([:])
+                        acFail.append(0)
+                        acMaxEnd.append(-1)
+                        state = next
                     }
+                }
+                patternTerminalState[codeText] = state
+                patternLength[codeText] = pat.count
+            }
+            var bfsOrder: [Int] = []
+            bfsOrder.reserveCapacity(acChildren.count)
+            for (_, child) in acChildren[0] {
+                acFail[child] = 0
+                bfsOrder.append(child)
+            }
+            var qHead = 0
+            while qHead < bfsOrder.count {
+                let u = bfsOrder[qHead]
+                qHead += 1
+                for (ch, v) in acChildren[u] {
+                    var f = acFail[u]
+                    while f != 0 && acChildren[f][ch] == nil {
+                        f = acFail[f]
+                    }
+                    acFail[v] = acChildren[f][ch] ?? 0
+                    bfsOrder.append(v)
+                }
+            }
+            var acState = 0
+            for pos in 0..<wsNormalizedChars.count {
+                let ch = wsNormalizedChars[pos]
+                while acState != 0 && acChildren[acState][ch] == nil {
+                    acState = acFail[acState]
+                }
+                acState = acChildren[acState][ch] ?? 0
+                if acState != 0 {
+                    acMaxEnd[acState] = pos
+                }
+            }
+            for u in bfsOrder.reversed() {
+                let endPos = acMaxEnd[u]
+                if endPos >= 0 {
+                    let f = acFail[u]
+                    if endPos > acMaxEnd[f] {
+                        acMaxEnd[f] = endPos
+                    }
+                }
+            }
+            lastMatchStartByCodeText.reserveCapacity(patternTerminalState.count)
+            for (codeText, termState) in patternTerminalState {
+                let endPos = acMaxEnd[termState]
+                let len = patternLength[codeText] ?? 0
+                lastMatchStartByCodeText[codeText] = (endPos >= 0 && len > 0) ? (endPos - len + 1) : -1
+            }
+        }
+
+        func advanceCursorPastInlineCode(_ codeText: String) {
+            guard !codeText.isEmpty else { return }
+
+            // 1. Amortized O(1) lookup for the earliest pre-parsed backtick span at `>= searchCursor`.
+            var backtickMatch: Range<Int>?
+            if let spans = backtickSpansByText[codeText] {
+                var ptr = backtickCursorByText[codeText, default: 0]
+                while ptr < spans.count && spans[ptr].lowerBound < searchCursor {
+                    ptr += 1
+                }
+                backtickCursorByText[codeText] = ptr
+                if ptr < spans.count {
+                    backtickMatch = spans[ptr]
+                }
+            }
+
+            // 2. O(1) gate for whitespace-flexible literal match; only run KMP when a match is
+            //    guaranteed to exist at `>= searchCursor` and strictly before `backtickMatch`.
+            var wsMatch: Range<Int>?
+            let limit = backtickMatch?.lowerBound ?? chars.count
+            if searchCursor < limit, lastMatchStartByCodeText[codeText, default: -1] >= searchCursor {
+                let (needle, lps): ([Character], [Int])
+                if let cached = kmpTableByCodeText[codeText] {
+                    (needle, lps) = cached
+                } else {
+                    let pat = codeText.map { isInlineCodeWhitespace($0) ? Character(" ") : $0 }
+                    var table = Array(repeating: 0, count: pat.count)
+                    var len = 0
+                    var i = 1
+                    while i < pat.count {
+                        if pat[i] == pat[len] {
+                            len += 1
+                            table[i] = len
+                            i += 1
+                        } else if len > 0 {
+                            len = table[len - 1]
+                        } else {
+                            table[i] = 0
+                            i += 1
+                        }
+                    }
+                    kmpTableByCodeText[codeText] = (pat, table)
+                    (needle, lps) = (pat, table)
+                }
+                let m = needle.count
+                let scanEnd = min(wsNormalizedChars.count, limit + m - 1)
+                var matched = 0
+                var pos = searchCursor
+                while pos < scanEnd {
+                    while matched > 0 && wsNormalizedChars[pos] != needle[matched] {
+                        matched = lps[matched - 1]
+                    }
+                    if wsNormalizedChars[pos] == needle[matched] {
+                        matched += 1
+                        if matched == m {
+                            let matchStart = pos - m + 1
+                            if matchStart < limit {
+                                wsMatch = matchStart..<(matchStart + m)
+                            }
+                            break
+                        }
+                    }
+                    pos += 1
                 }
             }
 
@@ -1112,10 +1274,27 @@ public enum MentionParser {
                         }
 
                         let remainingSpansInRun = cachedRunEnd - currentSpanIdx
-                        if remainingSpansInRun >= 2 {
+                        // Coalesce ONLY when a combined span starts STRICTLY EARLIER than
+                        // `firstStandaloneRange` (so independently word-bounded adjacent anchors
+                        // like `Report` + bold `.pdf` stay separate bindings, while split-word
+                        // styled links like `down` + bold `load` on `"download"` still coalesce).
+                        let shouldTryCoalesce: Bool
+                        let maxStart: Int
+                        if let standalone = firstStandaloneRange {
+                            if standalone.lowerBound <= searchCursor {
+                                shouldTryCoalesce = false
+                                maxStart = searchCursor
+                            } else {
+                                shouldTryCoalesce = true
+                                maxStart = standalone.lowerBound - 1
+                            }
+                        } else {
+                            shouldTryCoalesce = true
+                            maxStart = chars.count
+                        }
+                        if remainingSpansInRun >= 2, shouldTryCoalesce {
                             let localStartOffset = currentSpanIdx - cachedRunStart
                             let runCharStart = cachedRunSpanStarts[localStartOffset]
-                            let maxStart = firstStandaloneRange?.lowerBound ?? chars.count
 
                             func trimmedSliceBounds(charEnd: Int) -> Range<Int> {
                                 var sliceStart = runCharStart
@@ -1138,22 +1317,29 @@ public enum MentionParser {
                                 guard len > 0, searchCursor + len <= chars.count else { return nil }
                                 let upperStart = min(maxStart, chars.count - len)
                                 guard searchCursor <= upperStart else { return nil }
-                                let firstCharIsAt = cachedRunChars[slice.lowerBound] == "@"
+                                let firstChar = cachedRunChars[slice.lowerBound]
+                                let lastChar = cachedRunChars[slice.upperBound - 1]
+                                let firstCharIsAt = firstChar == "@"
+                                let firstCharIsWord = firstChar.isLetter || firstChar.isNumber
+                                let lastCharIsWord = lastChar.isLetter || lastChar.isNumber
                                 var pos = searchCursor
                                 while pos <= upperStart {
                                     let candidateRange = pos..<(pos + len)
                                     let leftOk: Bool
                                     if pos == 0 {
                                         leftOk = true
-                                    } else {
+                                    } else if firstCharIsAt {
                                         let prev = chars[pos - 1]
-                                        leftOk = firstCharIsAt
-                                            ? (prev.isWhitespace || prev == "(" || prev == "[" || prev == "*" || prev == "~" || prev == ">")
-                                            : (!prev.isLetter && !prev.isNumber)
+                                        leftOk = prev.isWhitespace || prev == "(" || prev == "[" || prev == "*" || prev == "~" || prev == ">"
+                                    } else if firstCharIsWord {
+                                        let prev = chars[pos - 1]
+                                        leftOk = !prev.isLetter && !prev.isNumber
+                                    } else {
+                                        leftOk = true
                                     }
                                     if leftOk {
                                         let rightOk: Bool
-                                        if !requireRightBoundary || pos + len == chars.count {
+                                        if !requireRightBoundary || !lastCharIsWord || pos + len == chars.count {
                                             rightOk = true
                                         } else {
                                             let next = chars[pos + len]

@@ -12428,6 +12428,126 @@ final class MessengerStoreTests: XCTestCase {
             "200 HTML <code> spans with no backticks must advance cleanly and bind the trailing @Alex pill"
         )
 
+        // Round 19 #1: Unclosed `[x](https://a.example/` prefix before an inner `[label](url)` with
+        // spaces in its label (with and without an earlier `(v)` in the outer URL) must still scan
+        // and protect the inner `[@Alex profile](https://b.example)` in strict O(N).
+        let unclosedOuterSpaceInner1 = MentionParser.extractMentions(
+            in: "**[x](https://a.example/[@Alex profile](https://b.example)**",
+            members: [alex2],
+            selections: [],
+            allowRoomMention: false
+        )
+        XCTAssertEqual(
+            unclosedOuterSpaceInner1.userIds,
+            [],
+            "@Alex inside inner [@Alex profile](https://b.example) after unclosed outer URL must NOT trigger hand-typed mention"
+        )
+        let unclosedOuterSpaceInner2 = MentionParser.extractMentions(
+            in: "**[x](https://a.example/(v)foo[@Alex profile](https://b.example)**",
+            members: [alex2],
+            selections: [],
+            allowRoomMention: false
+        )
+        XCTAssertEqual(
+            unclosedOuterSpaceInner2.userIds,
+            [],
+            "@Alex inside inner [@Alex profile](https://b.example) after fallback-closed outer (v) URL must NOT trigger hand-typed mention"
+        )
+
+        // Round 19 #2: 200 omitted HTML `<code>` spans against a large plain body followed by a
+        // real `@Alex` pill must bail in O(1) via Aho-Corasick precomputation and bind `@Alex`.
+        var omittedHtmlCodeSpans: [FfiInlineSpan] = (0..<200).map { .code(code: "omitted_token_\($0)") }
+        omittedHtmlCodeSpans.append(.link(label: "@Alex", url: profileURL))
+        let largePlainBody = String(repeating: "plain filler text ", count: 500) + "@Alex"
+        let omittedHtmlCodeItem = FfiTimelineItem(
+            id: "evt-edit-omitted-html-code",
+            matrixEventId: "$evt-edit-omitted-html-code",
+            roomId: roomId,
+            senderId: "user-self",
+            senderName: "Self",
+            timestampMs: 1_710,
+            bodyPlain: largePlainBody,
+            bodyHtml: nil,
+            richBlocks: [.paragraph(spans: omittedHtmlCodeSpans)],
+            mentionedUserIds: [alex2Id],
+            mediaMxcUri: nil,
+            mediaMimeType: nil,
+            mediaFilename: nil,
+            isVoiceNote: false,
+            isRedacted: false,
+            isEdited: false,
+            replyToId: nil,
+            threadRootId: nil,
+            threadReplyCount: 0,
+            reactions: [],
+            sendState: .sent
+        )
+        let omittedHtmlCodeSels = MentionParser.reconstructSelections(from: omittedHtmlCodeItem)
+        XCTAssertEqual(
+            omittedHtmlCodeSels,
+            [SelectedMention(target: .actor(alex2Id), token: "@Alex", location: largePlainBody.count - 5)],
+            "200 omitted HTML <code> spans over a large body must complete in O(N + S) and bind @Alex"
+        )
+
+        // Round 19 #3: Adjacent same-URL anchors where the first anchor is already independently
+        // word-bounded (`Report` + bold `.pdf` on `"Report.pdf"`) must remain two separate bindings
+        // so deleting `.pdf` preserves `Report`'s link.
+        let reportPdfUrl = "https://example.com/report.pdf"
+        let reportPdfItem = FfiTimelineItem(
+            id: "evt-edit-report-pdf-separate",
+            matrixEventId: "$evt-edit-report-pdf-separate",
+            roomId: roomId,
+            senderId: "user-self",
+            senderName: "Self",
+            timestampMs: 1_711,
+            bodyPlain: "Report.pdf",
+            bodyHtml: "<a href=\"\(reportPdfUrl)\">Report</a><a href=\"\(reportPdfUrl)\"><b>.pdf</b></a>",
+            richBlocks: [
+                .paragraph(spans: [
+                    .link(label: "Report", url: reportPdfUrl),
+                    .styledLink(label: ".pdf", url: reportPdfUrl, bold: true, italic: false, underline: false, strikethrough: false)
+                ])
+            ],
+            mentionedUserIds: [],
+            mediaMxcUri: nil,
+            mediaMimeType: nil,
+            mediaFilename: nil,
+            isVoiceNote: false,
+            isRedacted: false,
+            isEdited: false,
+            replyToId: nil,
+            threadRootId: nil,
+            threadReplyCount: 0,
+            reactions: [],
+            sendState: .sent
+        )
+        let reportPdfSels = MentionParser.reconstructSelections(from: reportPdfItem)
+        XCTAssertEqual(
+            reportPdfSels,
+            [
+                SelectedMention(target: .preservedLink(url: reportPdfUrl), token: "Report", location: 0),
+                SelectedMention(target: .preservedLink(url: reportPdfUrl), token: ".pdf", location: 6)
+            ],
+            "Independently word-bounded adjacent same-URL anchors (`Report` + bold `.pdf`) must stay two separate bindings"
+        )
+        let afterDeletePdfSels = MentionParser.reconcileSelections(
+            reportPdfSels,
+            from: "Report.pdf",
+            to: "Report",
+            edit: TextEditRange(replacedRange: 6..<10, replacementLength: 0)
+        )
+        let afterDeletePdfExtract = MentionParser.extractMentions(
+            in: "Report",
+            members: [],
+            selections: afterDeletePdfSels,
+            allowRoomMention: false
+        )
+        XCTAssertEqual(
+            afterDeletePdfExtract.preservedLinks,
+            [FfiLinkSpan(startUtf8: 0, endUtf8: 6, url: reportPdfUrl)],
+            "Deleting `.pdf` from `Report.pdf` must keep `Report` linked in preservedLinks"
+        )
+
         // Round 8 #1b: Same actor `alex2` with TWO `"@Alex"` links (`mentionedUserIds = [alex2Id]`):
         // - Unrelated edit keeps `userIds = [alex2Id]` and both `mentionSpans`.
         // - Deleting one `"@Alex"` drops `userIds = []` / `mentionSpans = []` and keeps the
