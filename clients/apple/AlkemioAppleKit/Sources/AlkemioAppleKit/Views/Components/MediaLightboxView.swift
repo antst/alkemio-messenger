@@ -181,29 +181,78 @@ public struct MediaLightboxView: View {
         }
     }
 
+    /// Captures the exact filesystem target approved by the user in `NSSavePanel` at validation
+    /// time so an unrelated file created or swapped in afterward is never silently overwritten.
+    public enum ApprovedSaveTarget: Sendable, Equatable {
+        case overwriteAny
+        case mustNotExist
+        case replaceExisting(dev: dev_t, ino: ino_t)
+
+        public static func capture(at url: URL) -> ApprovedSaveTarget {
+            var st = stat()
+            if lstat(url.path, &st) == 0 {
+                return .replaceExisting(dev: st.st_dev, ino: st.st_ino)
+            }
+            return .mustNotExist
+        }
+    }
+
+    #if os(macOS)
+    /// `NSOpenSavePanelDelegate` that captures `lstat(url.path)` at the exact moment `NSSavePanel`
+    /// validates the user's chosen destination URL.
+    public final class SavePanelTargetDelegate: NSObject, NSOpenSavePanelDelegate {
+        public private(set) var approvedTarget: ApprovedSaveTarget?
+
+        public override init() {
+            super.init()
+        }
+
+        public func panel(_ sender: Any, validate url: URL) throws {
+            approvedTarget = ApprovedSaveTarget.capture(at: url)
+        }
+    }
+    #endif
+
     /// Atomically saves `sourceURL` to `destinationURL` by copying to a sibling temp file first
-    /// and swapping via `replaceItemAt` (when `allowOverwrite == true`) or exclusive
-    /// `renamex_np(..., RENAME_EXCL)` (when `allowOverwrite == false`, refusing to overwrite an
-    /// unapproved file created after `NSSavePanel` closed).
+    /// and committing according to `target`:
+    /// - `.overwriteAny`: atomic `replaceItemAt` (or `moveItem` if absent).
+    /// - `.mustNotExist`: exclusive `renamex_np(..., RENAME_EXCL)` (throws `EEXIST` if a file appeared).
+    /// - `.replaceExisting(dev, ino)`: re-`lstat`s `destinationURL` and refuses with `EEXIST` if an
+    ///   unrelated file with a different `(dev, ino)` was swapped in before commit.
     public nonisolated static func saveImageAtomically(
         from sourceURL: URL,
         to destinationURL: URL,
-        allowOverwrite: Bool = true
+        target: ApprovedSaveTarget = .overwriteAny
     ) throws {
         let fm = FileManager()
         let parentDir = destinationURL.deletingLastPathComponent()
         let tempURL = parentDir.appendingPathComponent(".alkemio-save-\(UUID().uuidString).tmp")
         do {
             try fm.copyItem(at: sourceURL, to: tempURL)
-            if allowOverwrite {
+            switch target {
+            case .overwriteAny:
                 if fm.fileExists(atPath: destinationURL.path) {
                     _ = try fm.replaceItemAt(destinationURL, withItemAt: tempURL)
                 } else {
                     try fm.moveItem(at: tempURL, to: destinationURL)
                 }
-            } else {
+            case .mustNotExist:
                 if Darwin.renamex_np(tempURL.path, destinationURL.path, UInt32(RENAME_EXCL)) != 0 {
                     throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EEXIST)
+                }
+            case .replaceExisting(let expectedDev, let expectedIno):
+                var st = stat()
+                if lstat(destinationURL.path, &st) == 0 {
+                    guard st.st_dev == expectedDev && st.st_ino == expectedIno else {
+                        throw POSIXError(.EEXIST)
+                    }
+                    _ = try fm.replaceItemAt(destinationURL, withItemAt: tempURL)
+                } else if errno == ENOENT {
+                    if Darwin.renamex_np(tempURL.path, destinationURL.path, UInt32(RENAME_EXCL)) != 0 {
+                        throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EEXIST)
+                    }
+                } else {
+                    throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
                 }
             }
         } catch {
@@ -212,23 +261,17 @@ public struct MediaLightboxView: View {
         }
     }
 
-    /// Per-destination FIFO export queue so overlapping Save As operations targeting the same
-    /// file path (including via symlinked parent directories) always complete in strict approval
-    /// order (newer export always wins).
+    /// Global serial FIFO export queue so overlapping Save As operations always complete in strict
+    /// approval order regardless of case-insensitive APFS aliases, Unicode normalization, symlinks,
+    /// or hardlinks.
     private actor DestinationExportQueue {
         static let shared = DestinationExportQueue()
-        private var tailByPath: [String: Task<Void, Never>] = [:]
+        private var tail: Task<Void, Never>?
 
         func run(
-            destinationURL: URL,
             operation: @escaping @Sendable () async throws -> Void
         ) async throws {
-            let key = destinationURL
-                .deletingLastPathComponent()
-                .resolvingSymlinksInPath()
-                .appendingPathComponent(destinationURL.lastPathComponent)
-                .standardizedFileURL.path
-            let previous = tailByPath[key]
+            let previous = tail
             let work = Task.detached(priority: .utility) { () -> Result<Void, Error> in
                 _ = await previous?.value
                 do {
@@ -241,29 +284,29 @@ public struct MediaLightboxView: View {
             let completion = Task.detached(priority: .utility) {
                 _ = await work.value
             }
-            tailByPath[key] = completion
+            tail = completion
             let result = await work.value
-            if tailByPath[key] == completion {
-                tailByPath.removeValue(forKey: key)
+            if tail == completion {
+                tail = nil
             }
             try result.get()
         }
     }
 
-    /// Off-main-actor FIFO-serialized async wrapper around `saveImageAtomically(from:to:allowOverwrite:)`
-    /// so large exports never block `@MainActor` and overlapping exports to the same destination
-    /// always finish in strict approval order.
+    /// Off-main-actor globally FIFO-serialized async wrapper around `saveImageAtomically(from:to:target:)`
+    /// so large exports never block `@MainActor` and overlapping exports always finish in strict
+    /// approval order.
     public nonisolated static func saveImageAtomicallyAsync(
         from sourceURL: URL,
         to destinationURL: URL,
-        allowOverwrite: Bool = true,
+        target: ApprovedSaveTarget = .overwriteAny,
         beforeCopy: (@Sendable () async -> Void)? = nil
     ) async throws {
-        try await DestinationExportQueue.shared.run(destinationURL: destinationURL) {
+        try await DestinationExportQueue.shared.run {
             if let beforeCopy {
                 await beforeCopy()
             }
-            try saveImageAtomically(from: sourceURL, to: destinationURL, allowOverwrite: allowOverwrite)
+            try saveImageAtomically(from: sourceURL, to: destinationURL, target: target)
         }
     }
 
@@ -283,16 +326,18 @@ public struct MediaLightboxView: View {
     private func saveImageAs() {
         guard let localURL else { return }
         let panel = NSSavePanel()
+        let targetDelegate = SavePanelTargetDelegate()
+        panel.delegate = targetDelegate
         panel.nameFieldStringValue = media.filename
         panel.canCreateDirectories = true
         guard panel.runModal() == .OK, let dest = panel.url else { return }
-        let allowOverwrite = FileManager.default.fileExists(atPath: dest.path)
+        let approvedTarget = targetDelegate.approvedTarget ?? ApprovedSaveTarget.capture(at: dest)
         Task { @MainActor in
             do {
                 try await Self.saveImageAtomicallyAsync(
                     from: localURL,
                     to: dest,
-                    allowOverwrite: allowOverwrite
+                    target: approvedTarget
                 )
                 saveError = nil
             } catch {

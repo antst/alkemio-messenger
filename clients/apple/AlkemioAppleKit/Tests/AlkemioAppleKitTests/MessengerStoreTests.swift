@@ -13878,15 +13878,15 @@ final class MessengerStoreTests: XCTestCase {
             "Per-destination FIFO export queue must guarantee Export 2 wins over slower Export 1"
         )
 
-        // Round 47 #1: `allowOverwrite: false` must refuse to overwrite an unapproved file created
-        // after NSSavePanel closed (atomic RENAME_EXCL -> EEXIST) and preserve its bytes.
+        // Round 48 #1a: `.mustNotExist` must refuse to overwrite an unapproved file created
+        // after NSSavePanel validation (atomic RENAME_EXCL -> EEXIST) and preserve its bytes.
         do {
             try await MediaLightboxView.saveImageAtomicallyAsync(
                 from: exportSrc1,
                 to: exportDest,
-                allowOverwrite: false
+                target: .mustNotExist
             )
-            XCTFail("allowOverwrite: false must throw EEXIST instead of overwriting an existing file")
+            XCTFail(".mustNotExist must throw EEXIST instead of overwriting an existing file")
         } catch let posix as POSIXError {
             XCTAssertEqual(posix.code, .EEXIST)
         }
@@ -13896,8 +13896,31 @@ final class MessengerStoreTests: XCTestCase {
             "Rejected exclusive save must preserve the existing file's bytes untouched"
         )
 
-        // Round 47 #2: Exports targeting a real parent dir and a symlink to that parent dir must
-        // serialize in the same FIFO queue so Export 2 always wins.
+        // Round 48 #1b: `.replaceExisting(dev, ino)` captured at validation time must refuse to
+        // overwrite if an unrelated file (different inode) was swapped in externally before commit.
+        let approvedOriginal = MediaLightboxView.ApprovedSaveTarget.capture(at: exportDest)
+        let swappedTemp = FileManager.default.temporaryDirectory
+            .appendingPathComponent("alkemio-r48-swapped-\(UUID().uuidString).txt")
+        try Data("EXTERNALLY-SWAPPED-FILE".utf8).write(to: swappedTemp)
+        _ = try FileManager.default.replaceItemAt(exportDest, withItemAt: swappedTemp)
+        do {
+            try await MediaLightboxView.saveImageAtomicallyAsync(
+                from: exportSrc1,
+                to: exportDest,
+                target: approvedOriginal
+            )
+            XCTFail(".replaceExisting(dev, ino) must throw EEXIST when a different inode was swapped in")
+        } catch let posix as POSIXError {
+            XCTAssertEqual(posix.code, .EEXIST)
+        }
+        XCTAssertEqual(
+            try Data(contentsOf: exportDest),
+            Data("EXTERNALLY-SWAPPED-FILE".utf8),
+            "Swapped-in file with different inode must be preserved untouched"
+        )
+
+        // Round 48 #2: Global FIFO queue serializes overlapping exports even across case-insensitive
+        // APFS aliases (`Report.pdf` vs `report.pdf`) and symlinked parent directories.
         let realExportDir = FileManager.default.temporaryDirectory
             .appendingPathComponent("alkemio-r47-real-\(UUID().uuidString)", isDirectory: true)
         let linkExportDir = FileManager.default.temporaryDirectory
@@ -13908,13 +13931,13 @@ final class MessengerStoreTests: XCTestCase {
             try? FileManager.default.removeItem(at: linkExportDir)
             try? FileManager.default.removeItem(at: realExportDir)
         }
-        let realDest = realExportDir.appendingPathComponent("shared.txt")
-        let linkDest = linkExportDir.appendingPathComponent("shared.txt")
+        let upperDest = realExportDir.appendingPathComponent("Report.pdf")
+        let lowerLinkDest = linkExportDir.appendingPathComponent("report.pdf")
         let symGate = AsyncGate()
         let symExp1 = Task {
             try await MediaLightboxView.saveImageAtomicallyAsync(
                 from: exportSrc1,
-                to: realDest,
+                to: upperDest,
                 beforeCopy: { await symGate.enterAndWait() }
             )
         }
@@ -13922,7 +13945,7 @@ final class MessengerStoreTests: XCTestCase {
         let symExp2 = Task {
             try await MediaLightboxView.saveImageAtomicallyAsync(
                 from: exportSrc2,
-                to: linkDest
+                to: lowerLinkDest
             )
         }
         try? await Task.sleep(nanoseconds: 25_000_000)
@@ -13930,9 +13953,9 @@ final class MessengerStoreTests: XCTestCase {
         try await symExp1.value
         try await symExp2.value
         XCTAssertEqual(
-            try Data(contentsOf: realDest),
+            try Data(contentsOf: lowerLinkDest),
             Data("NEWER-EXPORT-2".utf8),
-            "Symlink-normalized destination queue key must serialize real-path and symlink-path exports FIFO"
+            "Global FIFO export queue must serialize Report.pdf and symlinked report.pdf in approval order"
         )
 
         // Round 45 #2, #3, #5: Verify-after-rename zero-TOCTOU sweep, exact `545ace7` writable
@@ -14009,6 +14032,32 @@ final class MessengerStoreTests: XCTestCase {
         try FileManager.default.createDirectory(at: deadPartialStageDir, withIntermediateDirectories: true)
         try Data("partial".utf8).write(to: deadPartialStageDir.appendingPathComponent("partial.tmp"))
 
+        // Round 48 #4: Simulated crash leaving a two-phase `.delete-<UUID>` dir (already `0o700`)
+        // MUST be cleanly deleted on the next sweep without re-verifying or restoring it.
+        let deadInterruptedDeleteDir = deadResumeDir.appendingPathComponent(".delete-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: deadInterruptedDeleteDir, withIntermediateDirectories: true)
+        try Data("half-deleted".utf8).write(to: deadInterruptedDeleteDir.appendingPathComponent("gone.pdf"))
+        _ = Darwin.chmod(deadInterruptedDeleteDir.path, 0o700)
+
+        // Round 48 #3: Symlinks (`alkemio-open-pid999999-link` and `.stage-link`) pointing to an
+        // external read-only `0o555` directory MUST NOT alter the target's permissions or contents.
+        let externalRODir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("alkemio-r48-ext-ro-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: externalRODir, withIntermediateDirectories: true)
+        defer { forceRemoveTree(externalRODir) }
+        let externalROFile = externalRODir.appendingPathComponent("keep.txt")
+        try Data("external-secret".utf8).write(to: externalROFile)
+        _ = Darwin.chmod(externalROFile.path, 0o444)
+        _ = Darwin.chmod(externalRODir.path, 0o555)
+        try FileManager.default.createSymbolicLink(
+            at: pidSweepBase.appendingPathComponent("alkemio-open-pid999999-link"),
+            withDestinationURL: externalRODir
+        )
+        try FileManager.default.createSymbolicLink(
+            at: deadResumeDir.appendingPathComponent(".stage-link"),
+            withDestinationURL: externalRODir
+        )
+
         // 4. Dead-PID directory with invalid (non-64-hex, no sidecar) subdir -> MUST be preserved fail-closed.
         let deadUnverifiedDir = pidSweepBase.appendingPathComponent("alkemio-open-pid999992-unverified", isDirectory: true)
         let invalidLeaf = deadUnverifiedDir.appendingPathComponent("not-a-sha256", isDirectory: true)
@@ -14052,6 +14101,10 @@ final class MessengerStoreTests: XCTestCase {
             )
         }
         XCTAssertFalse(FileManager.default.fileExists(atPath: deadPartialStageDir.path), "Dead-process leftover .stage-* partial staging dir must be swept")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: deadInterruptedDeleteDir.path), "Interrupted two-phase .delete-* dir must be cleaned up on next sweep")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: externalROFile.path), "External target of symlinked dead-PID / .stage-* entry must NEVER be deleted")
+        let extAttrs = try FileManager.default.attributesOfItem(atPath: externalRODir.path)
+        XCTAssertEqual((extAttrs[.posixPermissions] as? NSNumber)?.int16Value, Int16(0o555), "External symlink target permissions must NEVER be chmodded")
         XCTAssertTrue(FileManager.default.fileExists(atPath: unverifiedFile.path), "Subdir without valid 64-hex digest or sidecar must be preserved fail-closed")
         XCTAssertTrue(FileManager.default.fileExists(atPath: liveDir.path), "Live-PID staging dir must be untouched")
         XCTAssertTrue(FileManager.default.fileExists(atPath: nonPidUuidDir.path), "Non-PID staging dir must NEVER be deleted by orphan sweep")
@@ -14304,13 +14357,13 @@ final class MessengerStoreTests: XCTestCase {
             "Local session teardown must rotate stagingScopeId for the next session"
         )
 
-        // Round 47 #4: Sign-out completing AFTER `stageOpenableCopyAsync` has ALREADY published
-        // into `capturedScopeId` must automatically sweep the retired scope inside
-        // `resolveAndStageCopy` WITHOUT any manual test cleanup!
+        // Round 48 #5: Sign-out teardown sweep completes STRICTLY BEFORE `stageOpenableCopyAsync`
+        // writes into `retiredScopeId`, proving `resolveAndStageCopy`'s own post-staging cleanup
+        // empties `retiredScopeId` (not signOut's earlier sweep!).
         let lateStageMock = MockAlkemioClient()
         lateStageMock.restoreResult = true
         let lateSrc = FileManager.default.temporaryDirectory
-            .appendingPathComponent("alkemio-r47-late-\(UUID().uuidString).pdf")
+            .appendingPathComponent("alkemio-r48-late-\(UUID().uuidString).pdf")
         try Data("LATE-STAGE-PAYLOAD".utf8).write(to: lateSrc)
         defer { try? FileManager.default.removeItem(at: lateSrc) }
         lateStageMock.mediaFilePathToReturn = lateSrc.path
@@ -14322,23 +14375,28 @@ final class MessengerStoreTests: XCTestCase {
         await lateStore.bootstrap()
         let retiredScopeId = lateStore.stagingScopeId
         let retiredRoot = AttachmentFileActions.stagedOpenRootDirectory(scopeId: retiredScopeId)
-        var stagedExistedBeforeSignOut = false
+        var stagedPublishedAfterTeardown = false
         let lateStagedResult = try await AttachmentFileActions.resolveAndStageCopy(
             mxcUri: "mxc://alkem.io/late-stage",
             filename: "Late.pdf",
             mimeType: "application/pdf",
             store: lateStore,
             reuseByContentKey: true,
-            afterStageHook: {
-                stagedExistedBeforeSignOut = FileManager.default.fileExists(atPath: retiredRoot.path)
+            beforeStageHook: {
+                // Sign out AND wait for teardown's sweep of `retiredScopeId` to finish FIRST!
                 await lateStore.signOut()
+                await AttachmentFileActions.cleanupStagedOpenFilesAsync(scopeId: retiredScopeId)
+            },
+            afterStageHook: {
+                // Now verify `stageOpenableCopyAsync` actually published AFTER teardown finished.
+                stagedPublishedAfterTeardown = FileManager.default.fileExists(atPath: retiredRoot.path)
             }
         )
-        XCTAssertTrue(stagedExistedBeforeSignOut, "Staging must have already published into retiredScopeId before signOut()")
+        XCTAssertTrue(stagedPublishedAfterTeardown, "Staging must have published into retiredScopeId strictly after signOut teardown finished")
         XCTAssertNil(lateStagedResult, "Post-sign-out resolveAndStageCopy must return nil")
         XCTAssertFalse(
             FileManager.default.fileExists(atPath: retiredRoot.path),
-            "resolveAndStageCopy must automatically sweep retiredScopeId on post-staging sessionEpoch mismatch without manual cleanup"
+            "resolveAndStageCopy's post-staging cleanup must empty retiredScopeId even when staging published after teardown's sweep"
         )
 
         // Cross-homeserver isolation: if startup restore fails on Server A and the user signs in

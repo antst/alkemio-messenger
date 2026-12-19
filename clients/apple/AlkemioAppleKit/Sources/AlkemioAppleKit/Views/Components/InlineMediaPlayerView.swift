@@ -703,6 +703,17 @@ public enum AttachmentFileActions {
 
     private static let reclaimPrefix = ".reclaim-"
     private static let reclaimSeparator = "__"
+    private static let deletePrefix = ".delete-"
+
+    private static func commitDeleteIsolatedDir(_ isolatedURL: URL, in root: URL, fm: FileManager) {
+        // Two-phase commit: atomically rename verified directory to `.delete-<UUID>` BEFORE
+        // unlocking `0o700` so a crash mid-deletion is resumed directly as `.delete-*` without
+        // ever re-verifying or restoring a half-deleted writable directory.
+        let deleteURL = root.appendingPathComponent("\(deletePrefix)\(UUID().uuidString)", isDirectory: true)
+        guard Darwin.rename(isolatedURL.path, deleteURL.path) == 0 else { return }
+        _ = Darwin.chmod(deleteURL.path, 0o700)
+        try? fm.removeItem(at: deleteURL)
+    }
 
     private static func parseReclaimOriginalName(_ name: String) -> String? {
         guard name.hasPrefix(reclaimPrefix) else { return nil }
@@ -795,6 +806,16 @@ public enum AttachmentFileActions {
         ) else { return }
         for subdir in subdirs {
             let name = subdir.lastPathComponent
+            // Strict `lstat` `S_ISDIR` guard BEFORE any `chmod`, recursion, or deletion so a
+            // symlink (e.g. `.stage-link` or `.delete-link`) can never affect an external target.
+            var st = stat()
+            guard lstat(subdir.path, &st) == 0, (st.st_mode & S_IFMT) == S_IFDIR else { continue }
+
+            if name.hasPrefix(deletePrefix) {
+                _ = Darwin.chmod(subdir.path, 0o700)
+                try? fm.removeItem(at: subdir)
+                continue
+            }
             if name.hasPrefix(".stage-") {
                 if isDeadProcessSweep {
                     _ = Darwin.chmod(subdir.path, 0o700)
@@ -802,14 +823,11 @@ public enum AttachmentFileActions {
                 }
                 continue
             }
-            var st = stat()
-            guard lstat(subdir.path, &st) == 0, (st.st_mode & S_IFMT) == S_IFDIR else { continue }
 
             // Resume any interrupted `.reclaim-<UUID>__<origName>` directory from a prior crash.
             if let origName = parseReclaimOriginalName(name) {
                 if verifyIsolatedSubdir(at: subdir, originalName: origName, fm: fm) {
-                    _ = Darwin.chmod(subdir.path, 0o700)
-                    try? fm.removeItem(at: subdir)
+                    commitDeleteIsolatedDir(subdir, in: root, fm: fm)
                 } else {
                     restoreIsolatedSubdir(subdir, to: origName, in: root)
                 }
@@ -832,10 +850,10 @@ public enum AttachmentFileActions {
             )
             guard Darwin.rename(subdir.path, reclaimURL.path) == 0 else { continue }
 
-            // Step 2: Verify every entry inside the isolated `.reclaim-*` directory.
+            // Step 2: Verify every entry inside the isolated `.reclaim-*` directory, then
+            // two-phase commit `.reclaim-*` -> `.delete-*` before `chmod 0o700` + delete.
             if verifyIsolatedSubdir(at: reclaimURL, originalName: name, fm: fm) {
-                _ = Darwin.chmod(reclaimURL.path, 0o700)
-                try? fm.removeItem(at: reclaimURL)
+                commitDeleteIsolatedDir(reclaimURL, in: root, fm: fm)
             } else {
                 restoreIsolatedSubdir(reclaimURL, to: name, in: root)
             }
@@ -891,6 +909,12 @@ public enum AttachmentFileActions {
                   let pid = pid_t(remainder[..<dashIdx]),
                   pid > 0,
                   !isProcessAlive(pid)
+            else { continue }
+            // Strict `lstat` `S_ISDIR` guard so a symlink named `alkemio-open-pid<dead>-*`
+            // never causes us to sweep or chmod an external directory.
+            var entryStat = stat()
+            guard lstat(entry.path, &entryStat) == 0,
+                  (entryStat.st_mode & S_IFMT) == S_IFDIR
             else { continue }
             sweepStagedRootPreservingEdits(entry, fm: fm, isDeadProcessSweep: true)
         }
@@ -1077,6 +1101,7 @@ public enum AttachmentFileActions {
         mimeType: String?,
         store: MessengerStore,
         reuseByContentKey: Bool = true,
+        beforeStageHook: (@MainActor () async -> Void)? = nil,
         afterStageHook: (@MainActor () async -> Void)? = nil
     ) async throws -> URL? {
         let capturedEpoch = store.sessionEpoch
@@ -1094,6 +1119,9 @@ public enum AttachmentFileActions {
             guard store.sessionEpoch == capturedEpoch else { return nil }
             guard let localURL else { return nil }
             do {
+                if let beforeStageHook {
+                    await beforeStageHook()
+                }
                 let stagedURL = try await stageOpenableCopyAsync(
                     cachedURL: localURL,
                     filename: filename,
@@ -1148,16 +1176,18 @@ public enum AttachmentFileActions {
         }
         guard store.sessionEpoch == capturedEpoch else { return false }
         let panel = NSSavePanel()
+        let targetDelegate = MediaLightboxView.SavePanelTargetDelegate()
+        panel.delegate = targetDelegate
         panel.nameFieldStringValue = sanitizedFilename(filename, fallbackMimeType: mimeType)
         panel.canCreateDirectories = true
         guard panel.runModal() == .OK, let dest = panel.url else {
             return false
         }
-        let allowOverwrite = FileManager.default.fileExists(atPath: dest.path)
+        let approvedTarget = targetDelegate.approvedTarget ?? MediaLightboxView.ApprovedSaveTarget.capture(at: dest)
         try await MediaLightboxView.saveImageAtomicallyAsync(
             from: stagedURL,
             to: dest,
-            allowOverwrite: allowOverwrite
+            target: approvedTarget
         )
         return true
     }
