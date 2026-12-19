@@ -56,6 +56,8 @@ add_library(alkemio_desktop_core STATIC
     src/bridge/AlkemioBackend.h
     src/bridge/MockAlkemioBackend.h
     src/bridge/MockAlkemioBackend.cpp
+    src/bridge/LiveAlkemioBackend.h
+    src/bridge/LiveAlkemioBackend.cpp
     src/bridge/RoomListModel.h
     src/bridge/RoomListModel.cpp
     src/bridge/TimelineModel.h
@@ -95,6 +97,32 @@ elseif(WIN32)
         advapi32
         shell32
     )
+endif()
+
+# Link the shared Rust core (`crates/alkemio-cpp-bridge` via `make bindings-cpp`) when present.
+set(ALKEMIO_WORKSPACE_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../..")
+set(ALKEMIO_CPP_BRIDGE_INCLUDE_DIR "${ALKEMIO_WORKSPACE_ROOT}/target/cpp-bridge/include"
+    CACHE PATH "Path to generated alkemio-cpp-bridge C++ headers")
+if(CMAKE_BUILD_TYPE STREQUAL "Release" AND EXISTS "${ALKEMIO_WORKSPACE_ROOT}/target/release/libalkemio_cpp_bridge.a")
+    set(_default_bridge_lib "${ALKEMIO_WORKSPACE_ROOT}/target/release/libalkemio_cpp_bridge.a")
+else()
+    set(_default_bridge_lib "${ALKEMIO_WORKSPACE_ROOT}/target/debug/libalkemio_cpp_bridge.a")
+endif()
+set(ALKEMIO_CPP_BRIDGE_LIB "${_default_bridge_lib}"
+    CACHE FILEPATH "Path to compiled libalkemio_cpp_bridge static library")
+
+if(EXISTS "${ALKEMIO_CPP_BRIDGE_INCLUDE_DIR}/alkemio_cpp_bridge.h" AND EXISTS "${ALKEMIO_CPP_BRIDGE_LIB}")
+    message(STATUS "Linking Alkemio Rust C++ bridge: ${ALKEMIO_CPP_BRIDGE_LIB}")
+    target_compile_definitions(alkemio_desktop_core PUBLIC ALKEMIO_HAS_CPP_BRIDGE=1)
+    target_include_directories(alkemio_desktop_core PUBLIC "${ALKEMIO_CPP_BRIDGE_INCLUDE_DIR}")
+    target_link_libraries(alkemio_desktop_core PUBLIC "${ALKEMIO_CPP_BRIDGE_LIB}")
+    if(UNIX AND NOT APPLE)
+        target_link_libraries(alkemio_desktop_core PUBLIC pthread dl m)
+    elseif(WIN32)
+        target_link_libraries(alkemio_desktop_core PUBLIC ws2_32 userenv bcrypt ntdll)
+    endif()
+else()
+    message(STATUS "Rust C++ bridge not found (run `make bindings-cpp` at repo root to enable live core); building mock-only shell.")
 endif()
 
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")

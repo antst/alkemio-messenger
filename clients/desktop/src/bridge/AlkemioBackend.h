@@ -44,6 +44,7 @@ public:
     virtual QVector<RoomSummaryDto> cachedConversations() const = 0;
     virtual QVector<TimelineItemDto> cachedTimeline(const QString &roomId) const = 0;
     virtual QVector<RoomMemberDto> cachedMembers(const QString &roomId) const = 0;
+    virtual void refreshMembers(const QString & /*roomId*/) {}
 
     virtual void sendTextMessage(const QString &roomId,
                                  const QString &plainText,
@@ -72,7 +73,9 @@ signals:
     void syncStatusChanged(SyncStatusDto status);
     void roomsUpdated(const QVector<RoomSummaryDto> &rooms);
     void timelineUpdated(const QString &roomId);
+    void membersUpdated(const QString &roomId);
     void sessionChanged(bool authenticated);
+    void loginFailed(BackendError error);
 };
 
 } // namespace alkemio::bridge

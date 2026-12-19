@@ -40,6 +40,13 @@ AlkemioController::AlkemioController(std::unique_ptr<AlkemioBackend> backend,
                         m_timeline.setItems(m_backend->cachedTimeline(roomId));
                     }
                 });
+        connect(m_backend.get(), &AlkemioBackend::membersUpdated, this,
+                [this](const QString &roomId) {
+                    if (roomId == m_selectedRoomId) {
+                        m_members.setMembers(m_backend->cachedMembers(roomId));
+                        emit selectedRoomChanged();
+                    }
+                });
         connect(m_backend.get(), &AlkemioBackend::syncStatusChanged, this,
                 [this](SyncStatusDto status) {
                     m_syncStatus = status;
@@ -62,7 +69,12 @@ AlkemioController::AlkemioController(std::unique_ptr<AlkemioBackend> backend,
                 });
         connect(m_backend.get(), &AlkemioBackend::sessionChanged, this,
                 [this](bool authenticated) {
-                    if (!authenticated) {
+                    if (authenticated) {
+                        m_pendingAuthorizeUrl.clear();
+                        m_pendingLoginState.clear();
+                        setAuthState(QStringLiteral("ready"));
+                        refreshRoomsAndSelection();
+                    } else {
                         dismissToast();
                         m_selectedRoomId.clear();
                         m_inspectorMode.clear();
@@ -73,6 +85,13 @@ AlkemioController::AlkemioController(std::unique_ptr<AlkemioBackend> backend,
                         emit selectedRoomChanged();
                         emit inspectorModeChanged();
                     }
+                });
+        connect(m_backend.get(), &AlkemioBackend::loginFailed, this,
+                [this](BackendError err) {
+                    m_pendingAuthorizeUrl.clear();
+                    m_pendingLoginState.clear();
+                    setAuthState(QStringLiteral("signed_out"));
+                    showErrorToast(err);
                 });
     }
 }
@@ -342,6 +361,7 @@ void AlkemioController::selectRoom(const QString &roomId) {
     if (m_backend) {
         m_timeline.setItems(m_backend->cachedTimeline(roomId));
         m_members.setMembers(m_backend->cachedMembers(roomId));
+        m_backend->refreshMembers(roomId);
     }
     if (m_platform && m_platform->notifier) {
         m_platform->notifier->clearChatNotifications(roomId);

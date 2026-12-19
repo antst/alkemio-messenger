@@ -1,4 +1,5 @@
 #include "bridge/AlkemioController.h"
+#include "bridge/LiveAlkemioBackend.h"
 #include "bridge/LucideIconProvider.h"
 #include "bridge/MediaImageProvider.h"
 #include "bridge/MockAlkemioBackend.h"
@@ -6,11 +7,14 @@
 
 #include <QApplication>
 #include <QCommandLineParser>
+#include <QDir>
+#include <QFileInfo>
 #include <QImage>
 #include <QQmlApplicationEngine>
 #include <QQmlContext>
 #include <QQuickStyle>
 #include <QQuickWindow>
+#include <QStandardPaths>
 #include <QTimer>
 #include <iostream>
 
@@ -41,15 +45,39 @@ int main(int argc, char *argv[]) {
     parser.process(app);
 
     const QString scene = parser.value(sceneOpt);
-    const bool startAuth = parser.isSet(demoOpt) &&
+    const bool useDemo = parser.isSet(demoOpt);
+    const bool startAuth = useDemo &&
                            (scene == QLatin1String("shell") ||
                             scene == QLatin1String("lightbox") ||
                             scene == QLatin1String("media") ||
                             scene == QLatin1String("reactor"));
-    auto backend = std::make_unique<alkemio::bridge::MockAlkemioBackend>(startAuth);
+
     auto platform = alkemio::platform::createPlatformShim();
+    std::unique_ptr<alkemio::bridge::AlkemioBackend> backend;
+    alkemio::bridge::LiveAlkemioBackend *liveBackendRaw = nullptr;
+
+#ifdef ALKEMIO_HAS_CPP_BRIDGE
+    if (!useDemo) {
+        const QString dataRoot = QStandardPaths::writableLocation(QStandardPaths::AppDataLocation);
+        auto live = std::make_unique<alkemio::bridge::LiveAlkemioBackend>(
+            dataRoot,
+            []() {
+                auto p = alkemio::platform::createPlatformShim();
+                return std::move(p->secureStore);
+            });
+        liveBackendRaw = live.get();
+        backend = std::move(live);
+    }
+#endif
+    if (!backend) {
+        backend = std::make_unique<alkemio::bridge::MockAlkemioBackend>(startAuth);
+    }
 
     alkemio::bridge::AlkemioController controller(std::move(backend), std::move(platform));
+    if (liveBackendRaw) {
+        QObject::connect(&app, &QCoreApplication::aboutToQuit, liveBackendRaw,
+                         &alkemio::bridge::LiveAlkemioBackend::shutdownSync);
+    }
     controller.setThemePreference(parser.value(themeOpt));
     controller.bootstrap();
     if (scene == QLatin1String("media")) {
@@ -81,6 +109,7 @@ int main(int argc, char *argv[]) {
             return 2;
         }
         QTimer::singleShot(250, &app, [window, capturePath]() {
+            QDir().mkpath(QFileInfo(capturePath).path());
             const QImage frame = window->grabWindow();
             if (frame.isNull() || !frame.save(capturePath)) {
                 std::cerr << "Failed to capture scene to " << capturePath.toStdString() << "\n";

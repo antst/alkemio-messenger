@@ -1,4 +1,5 @@
 #include "bridge/AlkemioController.h"
+#include "bridge/LiveAlkemioBackend.h"
 #include "bridge/MockAlkemioBackend.h"
 #include "bridge/RoomListModel.h"
 #include "bridge/TimelineModel.h"
@@ -338,6 +339,44 @@ private slots:
         QCOMPARE(autostart.isEnabled(), true);
         QVERIFY(autostart.setEnabled(false));
         QCOMPARE(autostart.isEnabled(), false);
+    }
+#endif
+
+#ifdef ALKEMIO_HAS_CPP_BRIDGE
+    void liveRustCppBridgeLifecycleAndControllerIntegration() {
+        QTemporaryDir tempDir;
+        QVERIFY(tempDir.isValid());
+
+        auto live = std::make_unique<LiveAlkemioBackend>(
+            tempDir.path(),
+            [root = tempDir.path()]() -> std::unique_ptr<SecureStoreShim> {
+#ifdef Q_OS_LINUX
+                return std::make_unique<LinuxSecureStore>(
+                    QStringLiteral("live-bridge-test"), root, /*forceFileFallback=*/true);
+#else
+                return std::make_unique<StubSecureStoreShim>();
+#endif
+            });
+        auto *liveRaw = live.get();
+        auto platform = std::make_unique<StubPlatformShim>();
+        AlkemioController ctrl(std::move(live), std::move(platform));
+
+        // Fresh profile restores cleanly as signed_out via real Rust MessengerEngine + SQLite + SecureStore.
+        QSignalSpy authSpy(&ctrl, &AlkemioController::authStateChanged);
+        ctrl.bootstrap();
+        QTRY_COMPARE_WITH_TIMEOUT(ctrl.authState(), QStringLiteral("signed_out"), 5000);
+        QVERIFY(!ctrl.hasToast());
+
+        // Unauthenticated reads return empty safely without crashing or leaking errors.
+        QVERIFY(liveRaw->cachedConversations().isEmpty());
+        QVERIFY(liveRaw->cachedTimeline(QStringLiteral("invalid-uuid")).isEmpty());
+
+        // cancelLogin + shutdownSync must complete cleanly with zero hangs.
+        liveRaw->cancelLogin();
+        QElapsedTimer timer;
+        timer.start();
+        liveRaw->shutdownSync();
+        QVERIFY2(timer.elapsed() < 2000, "LiveAlkemioBackend::shutdownSync exceeded 2s");
     }
 #endif
 };

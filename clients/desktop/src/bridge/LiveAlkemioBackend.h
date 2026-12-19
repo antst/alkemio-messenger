@@ -1,0 +1,106 @@
+#pragma once
+
+#include "bridge/AlkemioBackend.h"
+#include "platform/PlatformShim.h"
+
+#include <QHash>
+#include <QMutex>
+#include <QString>
+#include <QThread>
+#include <QThreadPool>
+#include <atomic>
+#include <functional>
+#include <memory>
+
+#ifdef ALKEMIO_HAS_CPP_BRIDGE
+#include "alkemio_cpp_bridge.h"
+#endif
+
+namespace alkemio::bridge {
+
+/// Production `AlkemioBackend` backed by the shared Rust core (`crates/alkemio-cpp-bridge`
+/// over `cxx`, zero Matrix/Ruma/GQL leakage).
+///
+/// Runs all blocking Rust/Tokio operations on a private `QThreadPool` and pumps `CoreEvent`
+/// batches on a dedicated `QThread`, posting every result and signal onto the Qt GUI thread.
+class LiveAlkemioBackend final : public AlkemioBackend {
+    Q_OBJECT
+public:
+    using SecureStoreFactory = std::function<std::unique_ptr<alkemio::platform::SecureStoreShim>()>;
+
+    explicit LiveAlkemioBackend(QString dataRootDir,
+                                SecureStoreFactory secureStoreFactory,
+                                QString initialServerUrl = QStringLiteral("https://alkem.io"),
+                                QObject *parent = nullptr);
+    ~LiveAlkemioBackend() override;
+
+    void restoreSession(std::function<void(BackendResult<bool>)> cb) override;
+    void beginLogin(const QString &serverUrl,
+                    std::function<void(BackendResult<LoginRequestDto>)> cb) override;
+    void cancelLogin() override;
+    void completeLogin(const QString &code,
+                       const QString &state,
+                       std::function<void(BackendResult<Unit>)> cb) override;
+    void logout(std::function<void(BackendResult<Unit>)> cb) override;
+
+    QVector<RoomSummaryDto> cachedConversations() const override;
+    QVector<TimelineItemDto> cachedTimeline(const QString &roomId) const override;
+    QVector<RoomMemberDto> cachedMembers(const QString &roomId) const override;
+    void refreshMembers(const QString &roomId) override;
+
+    void sendTextMessage(const QString &roomId,
+                         const QString &plainText,
+                         const QString &replyToId,
+                         std::function<void(BackendResult<TimelineItemDto>)> cb) override;
+    void toggleReaction(const QString &roomId,
+                        const QString &messageId,
+                        const QString &emojiKey,
+                        std::function<void(BackendResult<Unit>)> cb) override;
+    void fetchOlderHistory(const QString &roomId,
+                           std::function<void(BackendResult<QVector<TimelineItemDto>>)> cb) override;
+    void markRoomRead(const QString &roomId,
+                      std::function<void(BackendResult<Unit>)> cb) override;
+    void setRoomMuted(const QString &roomId,
+                      bool muted,
+                      std::function<void(BackendResult<Unit>)> cb) override;
+    void setRoomPinned(const QString &roomId,
+                       bool pinned,
+                       std::function<void(BackendResult<Unit>)> cb) override;
+    void openOrCreateDirect(const QString &peerActorId,
+                            std::function<void(BackendResult<QString>)> cb) override;
+    void fetchMediaPath(const QString &mxcUri,
+                        std::function<void(BackendResult<QString>)> cb) override;
+
+    /// Cleanly drains worker tasks, signals Rust shutdown, and joins the event pump thread.
+    void shutdownSync();
+
+private:
+#ifdef ALKEMIO_HAS_CPP_BRIDGE
+    struct ClientInstance {
+        rust::Box<alkemio::cpp_bridge::CppAlkemioClient> client;
+    };
+
+    std::shared_ptr<ClientInstance> ensureClientForServer(const QString &serverUrl,
+                                                          BackendError *outError = nullptr);
+    void stopActiveClient();
+    void startEventPump(std::shared_ptr<ClientInstance> instance);
+    void dispatchCoreEvent(const alkemio::cpp_bridge::CppCoreEvent &ev);
+
+    QString m_dataRootDir;
+    SecureStoreFactory m_secureStoreFactory;
+    QString m_activeServerUrl;
+
+    mutable QMutex m_clientMutex;
+    std::shared_ptr<ClientInstance> m_client;
+    std::atomic<bool> m_stopEventPump{false};
+    std::unique_ptr<QThread> m_eventThread;
+    QThreadPool m_workerPool;
+
+    mutable QMutex m_cacheMutex;
+    QHash<QString, QString> m_nextBatchByRoom;
+    QHash<QString, QVector<RoomMemberDto>> m_cachedMembersByRoom;
+    std::atomic<std::uint64_t> m_loginGeneration{0};
+#endif
+};
+
+} // namespace alkemio::bridge
