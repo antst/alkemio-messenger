@@ -3844,8 +3844,7 @@ final class MessengerStoreTests: XCTestCase {
             canResetConversation: false,
             activeCallId: nil,
             activeCallParticipants: [],
-            activeCallMemberships: [],
-            isPlaceholder: false
+            activeCallMemberships: []
         )
         let msg1 = FfiTimelineItem(
             id: "evt-1", matrixEventId: "$1", roomId: "room-race",
@@ -5132,8 +5131,7 @@ final class MessengerStoreTests: XCTestCase {
                 canResetConversation: false,
                 activeCallId: nil,
                 activeCallParticipants: [],
-            activeCallMemberships: [],
-            isPlaceholder: false
+            activeCallMemberships: []
             )
         ]
         mockClient.bannedMembersResult = [
@@ -5248,8 +5246,7 @@ final class MessengerStoreTests: XCTestCase {
                 canResetConversation: true,
                 activeCallId: nil,
                 activeCallParticipants: [],
-            activeCallMemberships: [],
-            isPlaceholder: false
+            activeCallMemberships: []
             )
         ]
 
@@ -15157,31 +15154,9 @@ final class MessengerStoreTests: XCTestCase {
         XCTAssertEqual(switched.graphqlURL, "https://dev.alkem.io/graphql")
     }
 
-    func testClaritySlice1Round4PlaceholderRoomDefersMarkReadAndShowsUnreadDividerOnRealSummary() async {
+    func testClaritySlice1Round4UncachedRoomDefersMarkReadAndShowsUnreadDividerOnRealSummary() async {
         let mock = MockAlkemioClient()
-        let roomId = "room-placeholder-unread"
-        let placeholderRoom = FfiRoomSummary(
-            id: roomId,
-            matrixRoomId: "!\(roomId):alkem.io",
-            kind: .direct,
-            title: "Alex Mercer",
-            topic: nil,
-            avatarMxc: nil,
-            unreadCount: 0,
-            highlightCount: 0,
-            lastMessagePreview: nil,
-            lastMessageTsMs: nil,
-            typingActorIds: [],
-            isPinned: false,
-            isMuted: false,
-            isArchived: false,
-            draftText: nil,
-            fullyReadEventId: nil,
-            fullyReadUpToTsMs: nil,
-            peerReadEventId: nil,
-            peerReadUpToTsMs: nil,
-            isPlaceholder: true
-        )
+        let roomId = "room-uncached-unread"
         let msg1 = FfiTimelineItem(
             id: "m1",
             matrixEventId: "$m1",
@@ -15263,26 +15238,28 @@ final class MessengerStoreTests: XCTestCase {
             reactions: [],
             sendState: .sent
         )
-        mock.rooms = [placeholderRoom]
+        // Room is not yet in `rooms` when selected (e.g. newly created/uncached DM awaiting sync).
+        mock.rooms = []
         mock.timelines[roomId] = [msg1, msg2, msg3]
 
         let store = MessengerStore(
-            dataDir: "/tmp/alkemio-slice1-r4-placeholder",
+            dataDir: "/tmp/alkemio-slice1-r4-uncached",
             clientFactory: { _, _ in mock }
         )
         await store.bootstrap()
         store.selectRoom(roomId)
 
-        // While the room is still a locally seeded placeholder, markRead MUST be deferred
-        // so we never prematurely clear server unread counts before sync delivers the real summary.
+        // While selectedRoom is nil (awaiting Sliding Sync), markRead MUST be deferred
+        // and TimelineView shows "Opening chat…" without mounting NativeTimelineListView.
+        XCTAssertNil(store.selectedRoom)
         XCTAssertNil(store.unreadDividerBeforeEventId)
         await store.markCurrentRoomReadIfNeeded()
         XCTAssertTrue(
             mock.markedReadCalls.isEmpty,
-            "markCurrentRoomReadIfNeeded must not send markRead while active room is still a placeholder"
+            "markCurrentRoomReadIfNeeded must not send markRead before real room summary arrives"
         )
 
-        // Real summary arrives from Sliding Sync with isPlaceholder = false and 2 unread messages.
+        // Real summary arrives from Sliding Sync with 2 unread messages.
         let realRoom = FfiRoomSummary(
             id: roomId,
             matrixRoomId: "!\(roomId):alkem.io",
@@ -15302,19 +15279,19 @@ final class MessengerStoreTests: XCTestCase {
             fullyReadEventId: "m1",
             fullyReadUpToTsMs: 1_000,
             peerReadEventId: nil,
-            peerReadUpToTsMs: nil,
-            isPlaceholder: false
+            peerReadUpToTsMs: nil
         )
         mock.rooms = [realRoom]
         store.handleCoreEvent(.roomsUpdated(rooms: [realRoom]))
 
+        XCTAssertEqual(store.selectedRoom?.id, roomId)
         XCTAssertEqual(
             store.unreadDividerBeforeEventId,
             "m2",
-            "Arriving real summary after opening a placeholder room must restore the unread divider before the first unread message"
+            "Arriving real summary after selecting an uncached room must restore the unread divider before the first unread message"
         )
 
-        // Once the real summary has arrived, explicit markRead works normally.
+        // Once the real summary has arrived, markRead works normally.
         await store.markCurrentRoomReadIfNeeded()
         XCTAssertEqual(mock.markedReadCalls.last?.roomId, roomId)
         XCTAssertEqual(mock.markedReadCalls.last?.eventId, "m3")
@@ -15507,8 +15484,7 @@ private extension FfiRoomSummary {
             canResetConversation: false,
             activeCallId: nil,
             activeCallParticipants: [],
-            activeCallMemberships: [],
-            isPlaceholder: false
+            activeCallMemberships: []
         )
     }
 
@@ -15531,8 +15507,7 @@ private extension FfiRoomSummary {
         fullyReadEventId: String?,
         fullyReadUpToTsMs: Int64?,
         peerReadEventId: String?,
-        peerReadUpToTsMs: Int64?,
-        isPlaceholder: Bool = false
+        peerReadUpToTsMs: Int64?
     ) {
         self.init(
             id: id,
@@ -15567,8 +15542,7 @@ private extension FfiRoomSummary {
             canResetConversation: false,
             activeCallId: nil,
             activeCallParticipants: [],
-            activeCallMemberships: [],
-            isPlaceholder: isPlaceholder
+            activeCallMemberships: []
         )
     }
 }

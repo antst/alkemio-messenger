@@ -128,6 +128,15 @@ public struct TimelineView: View {
                     }
                 }
             }
+        } else if store.selectedRoomId != nil {
+            VStack(spacing: 12) {
+                ProgressView()
+                    .controlSize(.regular)
+                Text("Opening chat…")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else {
             emptyState
         }

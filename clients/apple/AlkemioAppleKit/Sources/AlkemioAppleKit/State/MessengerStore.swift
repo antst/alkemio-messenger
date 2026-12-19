@@ -711,8 +711,6 @@ public final class MessengerStore {
                 admitted.subscription.cancel()
                 if (client as AnyObject) !== (self.client as AnyObject?) {
                     try? await client.shutdown(timeoutMs: retireTimeoutMs)
-                } else if sessionState == .signedOut {
-                    try? await retireCurrentClient()
                 }
                 return
             }
@@ -827,8 +825,6 @@ public final class MessengerStore {
                 admitted.subscription.cancel()
                 if (client as AnyObject) !== (self.client as AnyObject?) {
                     try? await client.shutdown(timeoutMs: retireTimeoutMs)
-                } else if sessionState == .signedOut {
-                    try? await retireCurrentClient()
                 }
                 return
             }
@@ -938,8 +934,6 @@ public final class MessengerStore {
                 admitted.subscription.cancel()
                 if (client as AnyObject) !== (self.client as AnyObject?) {
                     try? await client.shutdown(timeoutMs: retireTimeoutMs)
-                } else if sessionState == .signedOut {
-                    try? await retireCurrentClient()
                 }
                 return
             }
@@ -1625,7 +1619,7 @@ public final class MessengerStore {
         guard let roomId = selectedRoomId,
               let room = selectedRoom
         else { return }
-        let realSummaryArrived = pendingUnreadOpenAwaitingRealSummary && !room.isPlaceholder
+        let realSummaryArrived = pendingUnreadOpenAwaitingRealSummary
         guard realSummaryArrived
                 || unreadDividerBeforeEventId != nil
                 || (pendingUnreadOpenState?.unreadCount ?? 0) > 0
@@ -1798,7 +1792,7 @@ public final class MessengerStore {
         let initialUnreadCount = initialRoom?.unreadCount ?? 0
         let initialFullyReadEventId = initialRoom?.fullyReadEventId
         let initialFullyReadUpToTsMs = initialRoom?.fullyReadUpToTsMs
-        pendingUnreadOpenAwaitingRealSummary = (initialRoom == nil || initialRoom?.isPlaceholder == true)
+        pendingUnreadOpenAwaitingRealSummary = (initialRoom == nil)
         pendingUnreadOpenState = (
             unreadCount: initialUnreadCount,
             fullyReadEventId: initialFullyReadEventId,
@@ -1879,7 +1873,7 @@ public final class MessengerStore {
     public func markCurrentRoomReadIfNeeded(force: Bool = false, target: ReadReceiptTarget = .latestSent) async {
         guard let roomId = selectedRoomId,
               !pendingUnreadOpenAwaitingRealSummary,
-              selectedRoom?.isPlaceholder != true,
+              selectedRoom != nil,
               (roomLifecycleInFlightCountByRoom[roomId] ?? 0) == 0
         else { return }
         let expectedManualEpoch: UInt64?
