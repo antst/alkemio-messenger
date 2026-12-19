@@ -1589,7 +1589,7 @@ struct NativeTimelineListView<RowContent: View>: NSViewRepresentable {
             }
             hasCompletedInitialPositioning = true
             reportViewportStateIfChanged()
-            if isCurrentlyAtBottom() {
+            if isCurrentlyAtBottom() && !isUserLiveScrolling {
                 notifyReachedBottom()
             }
             triggerOlderHistoryIfNeeded()
@@ -2510,7 +2510,7 @@ struct NativeTimelineListView<RowContent: View>: UIViewRepresentable {
                 scrollToBottom(animated: false)
             }
             hasCompletedInitialPositioning = true
-            return isCurrentlyAtBottom()
+            return isCurrentlyAtBottom() && !isUserInteractingWithScrollView()
         }
 
         private func positionInitialViewport() {

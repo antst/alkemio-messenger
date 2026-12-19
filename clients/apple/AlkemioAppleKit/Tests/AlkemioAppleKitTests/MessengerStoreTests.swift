@@ -10083,10 +10083,15 @@ final class MessengerStoreTests: XCTestCase {
             "Highlight timer must clear scrollToMessageId after the linked message hydrates"
         )
 
-        // Part 2: Nonexistent / out-of-window target must remain armed while hydrating, then
-        // clear once hydration completes without that message.
+        // Part 2: Nonexistent / out-of-window target must remain armed while older history pages
+        // remain (`historyNextBatch != nil`), then clear once pagination exhausts history (`nil`).
         let gateB = AsyncGate()
         mockClient.fetchHistoryGate = gateB
+        let otherItemB = makeTestItem(id: otherEventId, roomId: roomB, body: "Different message", ts: 2000)
+        mockClient.historyPages[roomB] = [
+            nil: FfiTimelinePage(items: [otherItemB], nextBatch: "page-2"),
+            "page-2": FfiTimelinePage(items: [], nextBatch: nil),
+        ]
         let linkB = try XCTUnwrap(URL(string: "https://matrix.to/#/!\(roomB):alkem.io/$\(missingEventId)"))
         XCTAssertTrue(store.handleInAppURL(linkB))
         XCTAssertEqual(store.selectedRoomId, roomB)
@@ -10096,16 +10101,24 @@ final class MessengerStoreTests: XCTestCase {
         try? await Task.sleep(for: .milliseconds(120))
         XCTAssertEqual(store.scrollToMessageId, missingEventId)
 
-        mockClient.timelines[roomB] = [
-            makeTestItem(id: otherEventId, roomId: roomB, body: "Different message", ts: 2000)
-        ]
+        mockClient.timelines[roomB] = [otherItemB]
         await gateB.release()
-        for _ in 0..<40 where store.scrollToMessageId != nil {
-            try? await Task.sleep(for: .milliseconds(10))
+        for _ in 0..<40 where store.isLoadingHistory {
+            try? await Task.sleep(for: .milliseconds(5))
         }
+        XCTAssertEqual(store.historyNextBatch, "page-2")
+        XCTAssertEqual(
+            store.scrollToMessageId,
+            missingEventId,
+            "Unresolved linked message must stay preserved while older history pages remain"
+        )
+        // Exhausting older history (`nextBatch == nil`) without finding the target clears it.
+        mockClient.fetchHistoryGate = nil
+        await store.hydrateRoomHistory(roomId: roomB, paginateOlder: true)
+        XCTAssertNil(store.historyNextBatch)
         XCTAssertNil(
             store.scrollToMessageId,
-            "Nonexistent linked message must clear scrollToMessageId once hydration completes without it"
+            "Exhausting history without the linked message must clear scrollToMessageId"
         )
 
         // Part 3: Failed fetchRoomHistory preserves scrollToMessageId so a later sync/refresh
@@ -10147,7 +10160,8 @@ final class MessengerStoreTests: XCTestCase {
         )
 
         // Part 4: Repeated jumpToMessage to the same ID bumps scrollToMessageNonce so a
-        // previously canceled jump re-arms cleanly, and clearHighlightedSearchHit cancels it.
+        // previously canceled jump re-arms cleanly, and selectSearchHit cancels/fences an
+        // earlier jumpToMessage highlight timer for the same message.
         let nonceBefore = store.scrollToMessageNonce
         store.jumpToMessage(id: retryEventId)
         let nonceFirst = store.scrollToMessageNonce
@@ -10159,6 +10173,23 @@ final class MessengerStoreTests: XCTestCase {
             "Re-jumping to the same message ID must increment scrollToMessageNonce"
         )
         XCTAssertEqual(store.scrollToMessageId, retryEventId)
+
+        let hitItem = makeTestItem(id: retryEventId, roomId: roomC, body: "Arrived via sync", ts: 3000)
+        let searchHit = FfiSearchHit(
+            roomId: roomC,
+            message: hitItem,
+            rank: 1.0,
+            eventsBefore: [],
+            eventsAfter: []
+        )
+        store.selectSearchHit(searchHit)
+        try? await Task.sleep(for: .milliseconds(120))
+        XCTAssertEqual(
+            store.scrollToMessageId,
+            retryEventId,
+            "selectSearchHit must cancel and fence an earlier jumpToMessage highlight timer for the same message"
+        )
+
         store.clearHighlightedSearchHit()
         XCTAssertNil(store.scrollToMessageId)
 

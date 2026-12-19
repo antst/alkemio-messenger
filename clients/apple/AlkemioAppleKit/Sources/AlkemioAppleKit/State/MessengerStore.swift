@@ -1622,7 +1622,7 @@ public final class MessengerStore {
             }
         }
         Task {
-            let (_, hydratedOK) = await hydrateRoomHistoryDetailed(roomId: roomId, paginateOlder: false)
+            await hydrateRoomHistory(roomId: roomId, paginateOlder: false)
             guard self.sessionEpoch == capturedEpoch,
                   self.roomSelectionEpoch == capturedSelection,
                   self.selectedRoomId == roomId
@@ -1639,18 +1639,6 @@ public final class MessengerStore {
                     fullyReadUpToTsMs: pending.fullyReadUpToTsMs,
                     timeline: self.timeline
                 )
-            }
-
-            if hydratedOK,
-               let pendingId = self.scrollToMessageId,
-               self.highlightClearTask == nil,
-               self.pinnedSearchMessage?.id != pendingId
-            {
-                if self.timeline.contains(where: { $0.id == pendingId }) {
-                    self.scheduleHighlightClear(for: pendingId)
-                } else {
-                    self.scrollToMessageId = nil
-                }
             }
 
             // Viewport-verified automatic read receipts are owned exclusively by
@@ -1815,6 +1803,7 @@ public final class MessengerStore {
         highlightClearTask?.cancel()
         let capturedEpoch = sessionEpoch
         let capturedSelection = roomSelectionEpoch
+        let capturedNonce = scrollToMessageNonce
         let delay = highlightClearDelay
         highlightClearTask = Task { @MainActor [weak self] in
             try? await Task.sleep(for: delay)
@@ -1822,10 +1811,23 @@ public final class MessengerStore {
                   let self,
                   self.sessionEpoch == capturedEpoch,
                   self.roomSelectionEpoch == capturedSelection,
+                  self.scrollToMessageNonce == capturedNonce,
                   self.scrollToMessageId == id
             else { return }
             self.scrollToMessageId = nil
             self.highlightClearTask = nil
+        }
+    }
+
+    private func reconcilePendingJumpAfterHydration() {
+        guard let pendingId = scrollToMessageId,
+              highlightClearTask == nil,
+              pinnedSearchMessage?.id != pendingId
+        else { return }
+        if timeline.contains(where: { $0.id == pendingId }) {
+            scheduleHighlightClear(for: pendingId)
+        } else if historyNextBatch == nil {
+            scrollToMessageId = nil
         }
     }
 
@@ -1846,6 +1848,8 @@ public final class MessengerStore {
         if selectedRoomId != hit.roomId {
             selectRoom(hit.roomId)
         }
+        highlightClearTask?.cancel()
+        highlightClearTask = nil
         pinnedSearchMessage = hit.message
         refreshCachedTimeline(for: hit.roomId)
         scrollToMessageNonce &+= 1
@@ -1970,20 +1974,13 @@ public final class MessengerStore {
 
     @discardableResult
     public func hydrateRoomHistory(roomId: String, paginateOlder: Bool) async -> PaginationRestoreToken? {
-        await hydrateRoomHistoryDetailed(roomId: roomId, paginateOlder: paginateOlder).token
-    }
-
-    private func hydrateRoomHistoryDetailed(
-        roomId: String,
-        paginateOlder: Bool
-    ) async -> (token: PaginationRestoreToken?, succeeded: Bool) {
-        guard let client, !isLoadingHistory else { return (nil, false) }
+        guard let client, !isLoadingHistory else { return nil }
         let capturedEpoch = sessionEpoch
         let capturedSelection = roomSelectionEpoch
-        guard selectedRoomId == roomId else { return (nil, false) }
+        guard selectedRoomId == roomId else { return nil }
 
         let token = paginateOlder ? historyNextBatch : nil
-        if paginateOlder && token == nil { return (nil, false) }
+        if paginateOlder && token == nil { return nil }
         isLoadingHistory = true
         defer {
             if self.sessionEpoch == capturedEpoch
@@ -2005,7 +2002,7 @@ public final class MessengerStore {
             guard self.sessionEpoch == capturedEpoch,
                   self.roomSelectionEpoch == capturedSelection,
                   self.selectedRoomId == roomId
-            else { return (nil, false) }
+            else { return nil }
             let mainPageItems = page.items.filter { $0.threadRootId == nil }
             let persistedMainIds = Set(page.persistedMainItemIds)
             let nextLimit: UInt32 = (paginateOlder && !persistedMainIds.isEmpty)
@@ -2023,27 +2020,25 @@ public final class MessengerStore {
             let merged = mergeTimelineItems(existing: mainPageItems, incoming: cached)
             let updated = applyPinnedSearchMessage(client: client, roomId: roomId, window: merged)
             commitTimelineUpdate(updated)
-            guard paginateOlder, !persistedMainIds.isEmpty else { return (nil, true) }
+            reconcilePendingJumpAfterHydration()
+            guard paginateOlder, !persistedMainIds.isEmpty else { return nil }
             let updatedIds = Set(updated.map(\.id))
             let qualifyingIds = Set(persistedMainIds.filter { id in
                 updatedIds.contains(id) && (prependGenerationByItemId[id] ?? 0) > preFetchGen
             })
-            guard !qualifyingIds.isEmpty else { return (nil, true) }
+            guard !qualifyingIds.isEmpty else { return nil }
             paginationRestoreGeneration &+= 1
-            return (
-                PaginationRestoreToken(
-                    generation: paginationRestoreGeneration,
-                    qualifyingRowIds: qualifyingIds
-                ),
-                true
+            return PaginationRestoreToken(
+                generation: paginationRestoreGeneration,
+                qualifyingRowIds: qualifyingIds
             )
         } catch {
             guard self.sessionEpoch == capturedEpoch,
                   self.roomSelectionEpoch == capturedSelection,
                   self.selectedRoomId == roomId
-            else { return (nil, false) }
+            else { return nil }
             errorBanner = describeError(error)
-            return (nil, false)
+            return nil
         }
     }
 
