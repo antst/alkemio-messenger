@@ -12239,6 +12239,87 @@ final class MessengerStoreTests: XCTestCase {
         XCTAssertEqual(manyMdResult.userIds, [annaUnique.actorId])
         XCTAssertEqual(manyMdResult.mentionSpans.count, 100)
 
+        // Round 17 #1: Inline code containing `**` before bold URL (`` `**` **https://example.com/docs** ``)
+        // is validated directly by Rust `checkMarkdownProseRanges` — preserved on unrelated edit and
+        // invalidated on `/next` extension without any Swift parity drift.
+        let codeThenBoldUrlItem = FfiTimelineItem(
+            id: "evt-edit-code-then-bold-url",
+            matrixEventId: "$evt-edit-code-then-bold-url",
+            roomId: roomId,
+            senderId: "user-self",
+            senderName: "Self",
+            timestampMs: 1_708,
+            bodyPlain: "`**` **https://example.com/docs**",
+            bodyHtml: "<code>**</code> <strong><a href=\"\(antiSpoofUrl)\">https://example.com/docs</a></strong>",
+            richBlocks: [
+                .paragraph(spans: [
+                    .code(code: "**"),
+                    .text(text: " "),
+                    .styledLink(
+                        label: "https://example.com/docs (\(antiSpoofUrl))",
+                        url: antiSpoofUrl,
+                        bold: true,
+                        italic: false,
+                        underline: false,
+                        strikethrough: false
+                    ),
+                ])
+            ],
+            mentionedUserIds: [],
+            mediaMxcUri: nil,
+            mediaMimeType: nil,
+            mediaFilename: nil,
+            isVoiceNote: false,
+            isRedacted: false,
+            isEdited: false,
+            replyToId: nil,
+            threadRootId: nil,
+            threadReplyCount: 0,
+            reactions: [],
+            sendState: .sent
+        )
+        let codeThenBoldSels = MentionParser.reconstructSelections(from: codeThenBoldUrlItem)
+        let codeThenBoldReconciled = MentionParser.reconcileSelections(
+            codeThenBoldSels,
+            from: "`**` **https://example.com/docs**",
+            to: "`**` **https://example.com/docs**!",
+            edit: TextEditRange(replacedRange: 33..<33, replacementLength: 1)
+        )
+        let codeThenBoldExtract = MentionParser.extractMentions(
+            in: "`**` **https://example.com/docs**!",
+            members: [],
+            selections: codeThenBoldReconciled,
+            allowRoomMention: false
+        )
+        XCTAssertEqual(
+            codeThenBoldExtract.preservedLinks,
+            [FfiLinkSpan(startUtf8: 7, endUtf8: 31, url: antiSpoofUrl)],
+            "Inline code `**` before bold URL must not break URL preservation"
+        )
+        let codeThenBoldExtended = MentionParser.reconcileSelections(
+            codeThenBoldSels,
+            from: "`**` **https://example.com/docs**",
+            to: "`**` **https://example.com/docs/next**",
+            edit: TextEditRange(replacedRange: 31..<31, replacementLength: 5)
+        )
+        XCTAssertTrue(
+            codeThenBoldExtended.isEmpty,
+            "Extending bold URL after inline code `**` to /next must invalidate stale preservedLink"
+        )
+
+        // Round 17 #2: Unbalanced `(` in earlier Markdown link (`**[x](https://a.example/(v)[@Alex](https://b.example)**`)
+        // must close at the first `)` so `[@Alex](https://b.example)` is ALSO protected!
+        let unbalancedParenThenMention = MentionParser.extractMentions(
+            in: "**[x](https://a.example/(v)[@Alex](https://b.example)**",
+            members: [alex2],
+            selections: [],
+            allowRoomMention: false
+        )
+        XCTAssertTrue(
+            unbalancedParenThenMention.userIds.isEmpty && unbalancedParenThenMention.mentionSpans.isEmpty,
+            "Unbalanced '(' in [x](https://a.example/(v) must not skip protecting [@Alex](https://b.example)"
+        )
+
         // Round 8 #1b: Same actor `alex2` with TWO `"@Alex"` links (`mentionedUserIds = [alex2Id]`):
         // - Unrelated edit keeps `userIds = [alex2Id]` and both `mentionSpans`.
         // - Deleting one `"@Alex"` drops `userIds = []` / `mentionSpans = []` and keeps the
