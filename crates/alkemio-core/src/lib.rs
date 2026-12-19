@@ -996,10 +996,12 @@ struct ActiveRuntime {
     /// Active cancellable media uploads & downloads keyed by transfer ID.
     active_transfers: ActiveTransfers,
     next_transfer_attempt: Arc<AtomicU64>,
-    /// Per-room lock serializing `set_room_archived` and `open_or_create_direct`'s best-effort
-    /// unarchive so Matrix `PUT`/`DELETE .../tags/m.lowpriority` requests for the same room
-    /// never race on the server.
+    /// Per-room lock serializing `set_room_archived`, `leave_room`, and
+    /// `open_or_create_direct`'s best-effort unarchive so Matrix `PUT`/`DELETE .../tags/m.lowpriority`
+    /// and `POST .../leave` requests for the same room never race on the server.
     archive_op_locks: Arc<StdMutex<HashMap<RoomId, Arc<Mutex<()>>>>>,
+    #[cfg(test)]
+    archive_lock_wait_notify: Arc<StdMutex<Option<Arc<tokio::sync::Notify>>>>,
 }
 
 impl ActiveRuntime {
@@ -2714,6 +2716,8 @@ impl MessengerEngine {
                 active_transfers: Arc::new(StdMutex::new(HashMap::new())),
                 next_transfer_attempt: Arc::new(AtomicU64::new(1)),
                 archive_op_locks: Arc::new(StdMutex::new(HashMap::new())),
+                #[cfg(test)]
+                archive_lock_wait_notify: Arc::new(StdMutex::new(None)),
             });
 
             // Atomically replace `runtime` + `active_store`, drain any previous session's
@@ -5859,6 +5863,15 @@ impl MessengerEngine {
         expected_archive_fence: Option<(i64, i64)>,
     ) {
         let archive_lock = rt.archive_op_lock(room_id);
+        #[cfg(test)]
+        if let Some(notify) = rt
+            .archive_lock_wait_notify
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+        {
+            notify.notify_one();
+        }
         let _archive_guard = archive_lock.lock().await;
         if self.ensure_same_runtime(rt).await.is_err() || rt.store.is_retired() {
             return;
@@ -6008,6 +6021,20 @@ impl MessengerEngine {
         let leave_scope = rt.begin_room_reset(room_id);
         let leave_counters = leave_scope.counters.clone();
         let _ = self.leave_call_locked(room_id, None).await;
+        // Serialize `POST .../leave` + local removal with per-room archive/unarchive mutations
+        // (strict lock order: `call_lock -> archive_op_lock`) so an in-flight unarchive `DELETE`
+        // can never land on the server after `leave_room` or a subsequent rejoin.
+        let archive_lock = rt.archive_op_lock(room_id);
+        #[cfg(test)]
+        if let Some(notify) = rt
+            .archive_lock_wait_notify
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+        {
+            notify.notify_one();
+        }
+        let _archive_guard = archive_lock.lock().await;
         rt.matrix.leave_room(room_id).await?;
         rt.matrix.clear_room_in_memory_cache(room_id).await;
         // If `leave_call_locked` failed transiently before `leave_room` succeeded, drop the
@@ -6170,6 +6197,15 @@ impl MessengerEngine {
         let rt = self.require_runtime().await?;
         let initial_gen = rt.store.room_membership_gen(room_id)?;
         let archive_lock = rt.archive_op_lock(room_id);
+        #[cfg(test)]
+        if let Some(notify) = rt
+            .archive_lock_wait_notify
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+        {
+            notify.notify_one();
+        }
         let _archive_guard = archive_lock.lock().await;
         self.ensure_same_runtime(&rt).await?;
         let locked_fence = rt
@@ -6184,22 +6220,22 @@ impl MessengerEngine {
             ));
         }
         rt.matrix.set_room_archived(room_id, archived).await?;
-        if self.ensure_same_runtime(&rt).await.is_ok() && !rt.store.is_retired() {
-            let updated = match locked_fence {
-                Some(fence) => rt
-                    .store
-                    .set_room_archived_fenced(room_id, archived, fence)?
-                    .is_some(),
-                None => rt.store.set_room_archived(room_id, archived)?.is_some(),
-            };
-            if updated
-                && let Ok((reset_epoch, all)) =
-                    rt.store.list_conversations_fenced(&ChatFilter::All, false)
-            {
-                let _ =
-                    self.events
-                        .send_rooms_snapshot(rt.session_epoch, &rt.store, reset_epoch, all);
-            }
+        // Only update SQLite when we hold an authoritative pre-request `(membership_gen, archive_rev)`
+        // fence; on cache miss (`locked_fence == None`), leave `rooms` to Sliding Sync so a room
+        // appearing during the HTTP request is never mutated without a membership_gen fence.
+        if let Some(fence) = locked_fence
+            && self.ensure_same_runtime(&rt).await.is_ok()
+            && !rt.store.is_retired()
+            && rt
+                .store
+                .set_room_archived_fenced(room_id, archived, fence)?
+                .is_some()
+            && let Ok((reset_epoch, all)) =
+                rt.store.list_conversations_fenced(&ChatFilter::All, false)
+        {
+            let _ = self
+                .events
+                .send_rooms_snapshot(rt.session_epoch, &rt.store, reset_epoch, all);
         }
         Ok(())
     }
@@ -13501,6 +13537,268 @@ mod tests {
             format!("<p>See <a href=\"{anna_matrix_to}\">Anna</a> and skip bad</p>")
         );
         assert!(payloads[2].get("m.mentions").is_none());
+
+        engine.force_shutdown().await;
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn archive_lock_deterministically_serializes_archive_unarchive_leave_and_cache_miss() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let base = Url::parse(&format!("http://127.0.0.1:{port}")).unwrap();
+
+        let me = ActorId(Uuid::new_v4());
+        let peer_uncached = ActorId(Uuid::new_v4());
+        let room_id = RoomId(Uuid::new_v4());
+        let room_uncached = RoomId(Uuid::new_v4());
+        let room_cache_miss = RoomId(Uuid::new_v4());
+        let codec = alkemio_domain::MatrixIdCodec::new("alkem.io").unwrap();
+        let peer_uncached_mxid = codec.format_user(peer_uncached);
+        let room_uncached_mxid = codec.format_room(room_uncached);
+        let room_cache_miss_str = room_cache_miss.0.to_string();
+
+        let ops: Arc<StdMutex<Vec<String>>> = Arc::new(StdMutex::new(Vec::new()));
+        let put_miss_entered = Arc::new(tokio::sync::Notify::new());
+        let release_put_miss = Arc::new(tokio::sync::Notify::new());
+
+        let ops_s = ops.clone();
+        let put_miss_entered_s = put_miss_entered.clone();
+        let release_put_miss_s = release_put_miss.clone();
+        let peer_uncached_mxid_s = peer_uncached_mxid.clone();
+        let room_uncached_mxid_s = room_uncached_mxid.clone();
+        let room_cache_miss_str_s = room_cache_miss_str.clone();
+
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let ops = ops_s.clone();
+                let put_miss_entered = put_miss_entered_s.clone();
+                let release_put_miss = release_put_miss_s.clone();
+                let peer_uncached_mxid = peer_uncached_mxid_s.clone();
+                let room_uncached_mxid = room_uncached_mxid_s.clone();
+                let room_cache_miss_str = room_cache_miss_str_s.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = socket.read(&mut buf).await.unwrap_or(0);
+                    if n == 0 {
+                        return;
+                    }
+                    let raw = String::from_utf8_lossy(&buf[..n]);
+                    let first_line = raw.lines().next().unwrap_or("");
+                    let (status, body) = if first_line.starts_with("POST ")
+                        && first_line.contains("/createRoom")
+                    {
+                        (
+                            "403 Forbidden",
+                            r#"{"errcode":"M_FORBIDDEN","error":"direct conversation already exists"}"#
+                                .to_string(),
+                        )
+                    } else if first_line.starts_with("GET ")
+                        && first_line.contains("/account_data/m.direct")
+                    {
+                        (
+                            "200 OK",
+                            serde_json::json!({ peer_uncached_mxid: [room_uncached_mxid] })
+                                .to_string(),
+                        )
+                    } else if first_line.starts_with("PUT ")
+                        && first_line.contains("/tags/m.lowpriority")
+                    {
+                        if first_line.contains(&room_cache_miss_str) {
+                            put_miss_entered.notify_one();
+                            release_put_miss.notified().await;
+                        }
+                        ops.lock().unwrap().push("PUT".into());
+                        ("200 OK", "{}".into())
+                    } else if first_line.starts_with("DELETE ")
+                        && first_line.contains("/tags/m.lowpriority")
+                    {
+                        ops.lock().unwrap().push("DELETE".into());
+                        ("200 OK", "{}".into())
+                    } else if first_line.starts_with("POST ") && first_line.contains("/leave") {
+                        ops.lock().unwrap().push("LEAVE".into());
+                        ("200 OK", "{}".into())
+                    } else {
+                        ("200 OK", "{}".into())
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let tmp = tempfile::tempdir().unwrap();
+        let config = EngineConfig::new(
+            base.clone(),
+            base.join("/graphql").unwrap(),
+            "alkem.io",
+            tmp.path().to_path_buf(),
+            OidcConfig::default(),
+        );
+        let engine = Arc::new(
+            MessengerEngine::new(
+                config,
+                Arc::new(alkemio_auth::InMemorySecureStore::default()),
+            )
+            .unwrap(),
+        );
+        engine
+            .login_with_session(AuthSession {
+                homeserver_url: base.clone(),
+                graphql_url: base.join("/graphql").unwrap(),
+                server_name: "alkem.io".into(),
+                actor_id: me,
+                matrix_user_id: codec.format_user(me),
+                device_id: DeviceId(Uuid::new_v4().to_string()),
+                access_token: "tok-det-archive".into(),
+                refresh_token: None,
+                expires_at_unix_secs: Some(9_999_999_999),
+            })
+            .await
+            .unwrap();
+
+        let rt = engine.require_runtime().await.unwrap();
+        let make_dm = |id: RoomId, archived: bool| RoomSummary {
+            id,
+            matrix_room_id: codec.format_room(id),
+            kind: RoomKind::Direct,
+            title: "Maya".into(),
+            topic: None,
+            avatar_mxc: None,
+            avatar_monogram: "MA".into(),
+            avatar_color_index: 0,
+            unread_count: 0,
+            highlight_count: 0,
+            last_message_id: None,
+            last_message_preview: None,
+            last_message_ts_ms: Some(1_000),
+            typing_actors: vec![],
+            is_pinned: false,
+            is_muted: false,
+            is_archived: archived,
+            is_marked_unread: false,
+            draft_text: None,
+            peer_presence: None,
+            fully_read_event_id: None,
+            fully_read_up_to_ts_ms: None,
+            peer_read_event_id: None,
+            peer_read_up_to_ts_ms: None,
+            direct_peer_id: None,
+            is_virtual_contributor: false,
+            active_call_id: None,
+            active_call_participants: vec![],
+            active_call_memberships: vec![],
+            context: None,
+            capabilities: alkemio_domain::RoomCapabilities::default(),
+        };
+
+        let wait_notify = Arc::new(tokio::sync::Notify::new());
+        *rt.archive_lock_wait_notify.lock().unwrap() = Some(wait_notify.clone());
+
+        // A. Queued `set_room_archived` captures `initial_gen` BEFORE waiting on `archive_op_lock`;
+        //    if the room leaves & rejoins while waiting, `set_room_archived` aborts with
+        //    `Unavailable`, sends ZERO `PUT`, and leaves the rejoined active room untouched.
+        rt.store.upsert_room(&make_dm(room_id, false)).unwrap();
+        let held = rt.archive_op_lock(room_id).lock_owned().await;
+        let engine_a = engine.clone();
+        let mut arch_task =
+            tokio::spawn(async move { engine_a.set_room_archived(room_id, true).await });
+        tokio::select! {
+            _ = wait_notify.notified() => {}
+            res = &mut arch_task => panic!("arch_task exited before archive_op_lock: {res:?}"),
+        }
+        assert!(
+            ops.lock().unwrap().is_empty(),
+            "PUT must not fire while archive_op_lock is held"
+        );
+        rt.store.remove_room_locally(room_id).unwrap();
+        rt.store.upsert_room(&make_dm(room_id, false)).unwrap();
+        drop(held);
+        assert!(matches!(
+            arch_task.await.unwrap(),
+            Err(DomainError::Unavailable(_))
+        ));
+        assert!(ops.lock().unwrap().is_empty());
+        assert!(!rt.store.get_room(room_id).unwrap().unwrap().is_archived);
+
+        // B. Uncached `m.direct` fallback queued behind `archive_op_lock` skips `DELETE` if the
+        //    room enters cache with a newer explicit Archive (`archive_rev > 0`) before lock grant.
+        let held_u = rt.archive_op_lock(room_uncached).lock_owned().await;
+        let engine_b = engine.clone();
+        let mut open_u =
+            tokio::spawn(async move { engine_b.open_or_create_direct(peer_uncached).await });
+        tokio::select! {
+            _ = wait_notify.notified() => {}
+            res = &mut open_u => panic!("open_u exited before archive_op_lock: {res:?}"),
+        }
+        rt.store
+            .upsert_room(&make_dm(room_uncached, false))
+            .unwrap();
+        rt.store.set_room_archived(room_uncached, true).unwrap();
+        drop(held_u);
+        assert_eq!(open_u.await.unwrap().unwrap(), room_uncached);
+        assert!(
+            ops.lock().unwrap().is_empty(),
+            "uncached m.direct fallback must skip DELETE after room received newer Archive"
+        );
+        assert!(
+            rt.store
+                .get_room(room_uncached)
+                .unwrap()
+                .unwrap()
+                .is_archived
+        );
+
+        // C. `leave_room` waits for `archive_op_lock` so an in-flight archive/unarchive `DELETE`
+        //    can never land on the server after `POST .../leave`.
+        let held_l = rt.archive_op_lock(room_id).lock_owned().await;
+        let engine_c = engine.clone();
+        let mut leave_task = tokio::spawn(async move { engine_c.leave_room(room_id).await });
+        tokio::select! {
+            _ = wait_notify.notified() => {}
+            res = &mut leave_task => panic!("leave_task exited before archive_op_lock: {res:?}"),
+        }
+        assert!(
+            ops.lock().unwrap().is_empty(),
+            "LEAVE must wait on archive_op_lock"
+        );
+        drop(held_l);
+        leave_task.await.unwrap().unwrap();
+        assert_eq!(*ops.lock().unwrap(), vec!["LEAVE"]);
+
+        // D. Cache miss in `set_room_archived` (`locked_fence == None`) never performs an unfenced
+        //    SQLite write if the room enters cache while `PUT` is in flight.
+        *rt.archive_lock_wait_notify.lock().unwrap() = None;
+        ops.lock().unwrap().clear();
+        let engine_d = engine.clone();
+        let mut miss_task =
+            tokio::spawn(async move { engine_d.set_room_archived(room_cache_miss, true).await });
+        tokio::select! {
+            _ = put_miss_entered.notified() => {}
+            res = &mut miss_task => panic!("miss_task exited before PUT: {res:?}"),
+        }
+        rt.store
+            .upsert_room(&make_dm(room_cache_miss, false))
+            .unwrap();
+        release_put_miss.notify_one();
+        miss_task.await.unwrap().unwrap();
+        assert!(
+            !rt.store
+                .get_room(room_cache_miss)
+                .unwrap()
+                .unwrap()
+                .is_archived,
+            "cache-miss set_room_archived must not perform an unfenced SQLite write"
+        );
 
         engine.force_shutdown().await;
         srv.abort();

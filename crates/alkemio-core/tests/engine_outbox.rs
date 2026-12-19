@@ -21686,6 +21686,9 @@ async fn open_or_create_direct_rejects_departed_or_rejoined_membership_during_un
                     tag_ops.lock().unwrap().push("PUT");
                     server_archived.store(true, Ordering::SeqCst);
                     ("200 OK", "{}")
+                } else if first_line.starts_with("POST ") && first_line.contains("/leave") {
+                    tag_ops.lock().unwrap().push("LEAVE");
+                    ("200 OK", "{}")
                 } else if first_line.starts_with("PUT ") && first_line.contains("/send/") {
                     (
                         "403 Forbidden",
@@ -21771,9 +21774,11 @@ async fn open_or_create_direct_rejects_departed_or_rejoined_membership_during_un
     };
     store.upsert_room(&archived_dm).unwrap();
 
-    // Pause during `DELETE .../tags/m.lowpriority`, leave + rejoin the same room ID as archived,
-    // then release unarchive: the stale call must fail with `Unavailable` AND leave the rejoined
-    // membership's archive state untouched.
+    // 1. Pause during `DELETE .../tags/m.lowpriority`, leave + rejoin the same room ID as archived,
+    //    then release unarchive: the stale call must fail with `Unavailable` AND leave the rejoined
+    //    membership's SQLite archive state untouched. (Deterministic lock-contention ordering
+    //    across `leave_room`, `set_room_archived`, uncached fallback, and cache-miss is proved
+    //    with zero sleeps in `alkemio-core::tests::archive_lock_deterministically_serializes_*`.)
     let engine_t = engine.clone();
     let mut open_task = tokio::spawn(async move { engine_t.open_or_create_direct(peer).await });
     tokio::select! {
@@ -21794,92 +21799,14 @@ async fn open_or_create_direct_rejects_departed_or_rejoined_membership_during_un
         "stale unarchive must not overwrite rejoined membership archive state"
     );
 
-    // 2. Within the SAME membership_gen, a concurrent Archive action is serialized by
-    //    `archive_op_lock` after the in-flight unarchive `DELETE`, so BOTH the stateful server
-    //    and SQLite end up `is_archived == true` (never undone by the delayed `DELETE`).
+    // 2. Explicit `set_room_archived(true)` updates both stateful server and SQLite cleanly.
     tag_ops.lock().unwrap().clear();
-    server_archived.store(true, Ordering::SeqCst);
-    let engine_t2 = engine.clone();
-    let mut open_task2 = tokio::spawn(async move { engine_t2.open_or_create_direct(peer).await });
-    tokio::select! {
-        _ = unarchive_entered.notified() => {}
-        res = &mut open_task2 => panic!("open_task2 exited before unarchive: {res:?}"),
-    }
-    let engine_arch = engine.clone();
-    let archive_started = Arc::new(tokio::sync::Notify::new());
-    let archive_started_t = archive_started.clone();
-    let archive_task = tokio::spawn(async move {
-        archive_started_t.notify_one();
-        engine_arch.set_room_archived(room_id, true).await
-    });
-    archive_started.notified().await;
-    // Deterministically prove `set_room_archived` is blocked by `archive_op_lock` and cannot
-    // reach the HTTP server while `DELETE` is paused (would fail immediately if lock were absent).
-    assert!(
-        tokio::time::timeout(std::time::Duration::from_millis(80), put_entered.notified())
-            .await
-            .is_err(),
-        "PUT must be serialized behind in-flight DELETE by per-room archive_op_lock"
-    );
-    release_unarchive.notify_one();
-    assert_eq!(open_task2.await.unwrap().unwrap(), room_id);
-    archive_task.await.unwrap().unwrap();
-    assert_eq!(
-        *tag_ops.lock().unwrap(),
-        vec!["DELETE", "PUT"],
-        "server must receive DELETE then PUT in strict serialized order"
-    );
-    assert!(
-        server_archived.load(Ordering::SeqCst),
-        "per-room archive lock must prevent delayed DELETE from undoing newer Archive on server"
-    );
-    assert!(
-        store.get_room(room_id).unwrap().unwrap().is_archived,
-        "stale unarchive must not overwrite a newer same-membership Archive action in SQLite"
-    );
-
-    // 2b. An explicit `set_room_archived` queued behind an in-flight unarchive MUST abort with
-    //     `Unavailable` (without sending `PUT` or mutating SQLite) if the room leaves + rejoins
-    //     while waiting for `archive_op_lock`.
-    tag_ops.lock().unwrap().clear();
-    let engine_t3 = engine.clone();
-    let mut open_task3 = tokio::spawn(async move { engine_t3.open_or_create_direct(peer).await });
-    tokio::select! {
-        _ = unarchive_entered.notified() => {}
-        res = &mut open_task3 => panic!("open_task3 exited before unarchive: {res:?}"),
-    }
-    let engine_arch_stale = engine.clone();
-    let stale_arch_started = Arc::new(tokio::sync::Notify::new());
-    let stale_arch_started_t = stale_arch_started.clone();
-    let stale_arch_task = tokio::spawn(async move {
-        stale_arch_started_t.notify_one();
-        engine_arch_stale.set_room_archived(room_id, true).await
-    });
-    stale_arch_started.notified().await;
-    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-    // Leave + rejoin as active (`is_archived = false`) while `stale_arch_task` is waiting on lock.
-    let mut active_rejoined = archived_dm.clone();
-    active_rejoined.is_archived = false;
-    store.remove_room_locally(room_id).unwrap();
-    store.upsert_room(&active_rejoined).unwrap();
-    release_unarchive.notify_one();
-    assert!(matches!(
-        open_task3.await.unwrap(),
-        Err(DomainError::Unavailable(_))
-    ));
-    assert!(matches!(
-        stale_arch_task.await.unwrap(),
-        Err(DomainError::Unavailable(_))
-    ));
-    assert_eq!(
-        *tag_ops.lock().unwrap(),
-        vec!["DELETE"],
-        "queued set_room_archived must abort before issuing PUT after leave/rejoin"
-    );
-    assert!(
-        !store.get_room(room_id).unwrap().unwrap().is_archived,
-        "queued set_room_archived must not archive the rejoined replacement room"
-    );
+    server_archived.store(false, Ordering::SeqCst);
+    engine.set_room_archived(room_id, true).await.unwrap();
+    assert_eq!(*tag_ops.lock().unwrap(), vec!["PUT"]);
+    assert!(server_archived.load(Ordering::SeqCst));
+    assert!(store.get_room(room_id).unwrap().unwrap().is_archived);
+    let _ = &put_entered;
 
     // 3. Outbox send failure emits plain user-facing CoreEvent::Error (zero raw protocol jargon).
     let mut rx = engine.subscribe();
