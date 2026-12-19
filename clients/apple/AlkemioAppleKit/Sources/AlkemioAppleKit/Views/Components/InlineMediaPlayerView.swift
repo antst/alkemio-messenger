@@ -699,18 +699,10 @@ public enum AttachmentFileActions {
             .compactMap({ $0 as? UIWindowScene })
             .first(where: { $0.activationState == .foregroundActive }),
               let rootVC = scene.windows.first(where: \.isKeyWindow)?.rootViewController
-                ?? scene.windows.first?.rootViewController
-        else {
-            try? FileManager.default.removeItem(at: stagedDir)
-            return false
-        }
-        var topVC = rootVC
-        while let presented = topVC.presentedViewController {
-            topVC = presented
-        }
-        guard topVC.viewIfLoaded?.window != nil,
-              !topVC.isBeingDismissed,
-              topVC.presentedViewController == nil
+                ?? scene.windows.first?.rootViewController,
+              rootVC.viewIfLoaded?.window != nil,
+              !rootVC.isBeingDismissed,
+              rootVC.presentedViewController == nil
         else {
             try? FileManager.default.removeItem(at: stagedDir)
             return false
@@ -720,16 +712,16 @@ public enum AttachmentFileActions {
             try? FileManager.default.removeItem(at: stagedDir)
         }
         if let popover = activityVC.popoverPresentationController {
-            popover.sourceView = topVC.view
+            popover.sourceView = rootVC.view
             popover.sourceRect = CGRect(
-                x: topVC.view.bounds.midX,
-                y: topVC.view.bounds.midY,
+                x: rootVC.view.bounds.midX,
+                y: rootVC.view.bounds.midY,
                 width: 1,
                 height: 1
             )
             popover.permittedArrowDirections = []
         }
-        topVC.present(activityVC, animated: true)
+        rootVC.present(activityVC, animated: true)
         return true
     }
     #endif

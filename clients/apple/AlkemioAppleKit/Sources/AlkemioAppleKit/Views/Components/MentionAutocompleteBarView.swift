@@ -401,13 +401,33 @@ public enum MentionParser {
         let chars = Array(item.bodyPlain)
         guard !chars.isEmpty else { return [] }
 
+        let originalMentionedSet = Set(item.mentionedUserIds.map { $0.lowercased() })
         var selections: [SelectedMention] = []
         var claimedRanges: [Range<Int>] = []
+        var excludedRanges: [Range<Int>] = []
         var searchCursor = 0
 
-        func advanceCursor(past literal: String) {
+        func isInlineCodeWhitespace(_ ch: Character) -> Bool {
+            ch == " " || ch == "\n" || ch == "\r" || ch == "\r\n"
+        }
+
+        func normalizeInlineCodeSpan(_ slice: ArraySlice<Character>) -> String {
+            var normalized = String(slice.map { isInlineCodeWhitespace($0) ? " " : $0 })
+            if normalized.count >= 2,
+               normalized.first == " ",
+               normalized.last == " ",
+               normalized.contains(where: { $0 != " " })
+            {
+                normalized.removeFirst()
+                normalized.removeLast()
+            }
+            return normalized
+        }
+
+        @discardableResult
+        func advanceCursor(past literal: String, excludeFromRoomMention: Bool = false) -> Bool {
             let needle = Array(literal)
-            guard !needle.isEmpty, searchCursor + needle.count <= chars.count else { return }
+            guard !needle.isEmpty, searchCursor + needle.count <= chars.count else { return false }
             var idx = searchCursor
             while idx + needle.count <= chars.count {
                 var matched = true
@@ -416,10 +436,85 @@ public enum MentionParser {
                     break
                 }
                 if matched {
-                    searchCursor = idx + needle.count
-                    return
+                    let end = idx + needle.count
+                    if excludeFromRoomMention {
+                        excludedRanges.append(idx..<end)
+                    }
+                    searchCursor = end
+                    return true
                 }
                 idx += 1
+            }
+            return false
+        }
+
+        func advanceCursorPastInlineCode(_ codeText: String) {
+            // 1. Prefer matching a Markdown backtick-delimited inline code span in `bodyPlain`
+            //    (Markdown normalizes `\n` inside inline code to `' '`, so a verbatim match fails
+            //    on multiline inline code like `` `foo\n@Alex` ``).
+            var idx = searchCursor
+            while idx < chars.count {
+                if chars[idx] == "`" {
+                    var tickCount = 0
+                    while idx + tickCount < chars.count && chars[idx + tickCount] == "`" {
+                        tickCount += 1
+                    }
+                    let contentStart = idx + tickCount
+                    var scan = contentStart
+                    while scan < chars.count {
+                        if chars[scan] == "`" {
+                            var closeCount = 0
+                            while scan + closeCount < chars.count && chars[scan + closeCount] == "`" {
+                                closeCount += 1
+                            }
+                            if closeCount == tickCount {
+                                let contentEnd = scan
+                                let spanEnd = scan + closeCount
+                                if normalizeInlineCodeSpan(chars[contentStart..<contentEnd]) == codeText {
+                                    excludedRanges.append(idx..<spanEnd)
+                                    searchCursor = spanEnd
+                                    return
+                                }
+                                break
+                            }
+                            scan += closeCount
+                        } else {
+                            scan += 1
+                        }
+                    }
+                    idx = contentStart
+                } else {
+                    idx += 1
+                }
+            }
+
+            // 2. Fallback for HTML-originated `<code>` spans without backticks in `bodyPlain`:
+            //    allow spaces in `codeText` to match any inline whitespace (` `, `\n`, `\r`, `\r\n`).
+            let needle = Array(codeText)
+            guard !needle.isEmpty, searchCursor + needle.count <= chars.count else { return }
+            var start = searchCursor
+            while start + needle.count <= chars.count {
+                var matched = true
+                for i in 0..<needle.count {
+                    let expected = needle[i]
+                    let actual = chars[start + i]
+                    if expected == " " {
+                        if !isInlineCodeWhitespace(actual) {
+                            matched = false
+                            break
+                        }
+                    } else if actual != expected {
+                        matched = false
+                        break
+                    }
+                }
+                if matched {
+                    let end = start + needle.count
+                    excludedRanges.append(start..<end)
+                    searchCursor = end
+                    return
+                }
+                start += 1
             }
         }
 
@@ -427,11 +522,16 @@ public enum MentionParser {
             for span in spans {
                 switch span {
                 case .text(let s), .bold(let s), .italic(let s), .underline(let s),
-                     .strikethrough(let s), .code(let s), .spoiler(let s):
+                     .strikethrough(let s):
                     advanceCursor(past: s)
+                case .code(let s):
+                    advanceCursorPastInlineCode(s)
+                case .spoiler(let s):
+                    advanceCursor(past: s, excludeFromRoomMention: true)
                 case .link(let label, let urlString):
                     if let url = URL(string: urlString),
-                       case .user(let actorId) = MessengerStore.parseMatrixLink(url)
+                       case .user(let actorId) = MessengerStore.parseMatrixLink(url),
+                       originalMentionedSet.contains(actorId.lowercased())
                     {
                         let trimmed = label.trimmingCharacters(in: .whitespacesAndNewlines)
                         guard !trimmed.isEmpty else { continue }
@@ -458,7 +558,7 @@ public enum MentionParser {
                             idx += 1
                         }
                     } else {
-                        advanceCursor(past: label)
+                        advanceCursor(past: label, excludeFromRoomMention: true)
                     }
                 }
             }
@@ -473,27 +573,37 @@ public enum MentionParser {
                     walk(spans: itemSpans)
                 }
             case .codeBlock(_, let code):
-                advanceCursor(past: code)
+                advanceCursor(past: code, excludeFromRoomMention: true)
             }
         }
 
         if item.mentionsRoom {
             let roomToken = "@room"
             let tokenLen = roomToken.count
+            var eligibleRoomLocations: [Int] = []
             var idx = 0
             while idx + tokenLen <= chars.count {
                 let candidateSpan = idx..<(idx + tokenLen)
                 if !claimedRanges.contains(where: { $0.overlaps(candidateSpan) }),
+                   !excludedRanges.contains(where: { $0.overlaps(candidateSpan) }),
                    isValidOccurrence(token: roomToken, at: idx, in: chars)
                 {
-                    claimedRanges.append(candidateSpan)
-                    selections.append(
-                        SelectedMention(target: .room, token: roomToken, location: idx)
-                    )
+                    eligibleRoomLocations.append(idx)
                     idx += tokenLen
                     continue
                 }
                 idx += 1
+            }
+            // Matrix's `m.mentions.room` is a single boolean with no per-occurrence wire anchor.
+            // Only bind `@room` when there is a single unambiguous prose occurrence; if multiple
+            // `@room` occurrences exist, skip reconstructing so deleting the selected one cannot
+            // silently keep `m.mentions.room = true` via a remaining literal `@room`.
+            if eligibleRoomLocations.count == 1 {
+                let loc = eligibleRoomLocations[0]
+                claimedRanges.append(loc..<(loc + tokenLen))
+                selections.append(
+                    SelectedMention(target: .room, token: roomToken, location: loc)
+                )
             }
         }
 

@@ -10559,6 +10559,7 @@ final class MessengerStoreTests: XCTestCase {
                     .text(text: " please review"),
                 ])
             ],
+            mentionedUserIds: [alex2Id],
             mediaMxcUri: nil,
             mediaMimeType: nil,
             mediaFilename: nil,
@@ -10648,6 +10649,7 @@ final class MessengerStoreTests: XCTestCase {
                     .text(text: " does"),
                 ])
             ],
+            mentionedUserIds: [alex2Id],
             mediaMxcUri: nil,
             mediaMimeType: nil,
             mediaFilename: nil,
@@ -10665,6 +10667,150 @@ final class MessengerStoreTests: XCTestCase {
             reconstructed,
             [SelectedMention(target: .actor(alex2Id), token: "@Alex", location: 17)],
             "reconstructSelections must bind to the real @Alex pill (UTF-16 offset 17), not the earlier `@Alex` code span (offset 5)"
+        )
+
+        // Round 4 Finding #1: Multiline inline code (`foo\n@Alex`) normalizes `\n` -> `' '` in
+        // `FfiInlineSpan.code`, so `reconstructSelections` must still advance past the multiline
+        // code span in `bodyPlain` and bind the later real `@Alex` pill.
+        let multilineCodeThenRealPill = FfiTimelineItem(
+            id: "evt-edit-multiline-code",
+            matrixEventId: "$evt-edit-multiline-code",
+            roomId: roomId,
+            senderId: "user-self",
+            senderName: "Self",
+            timestampMs: 1_650,
+            bodyPlain: "Run `foo\n@Alex` then @Alex",
+            bodyHtml: "Run <code>foo @Alex</code> then <a href=\"https://matrix.to/#/@\(alex2Id):alkem.io\">@Alex</a>",
+            richBlocks: [
+                .paragraph(spans: [
+                    .text(text: "Run "),
+                    .code(code: "foo @Alex"),
+                    .text(text: " then "),
+                    .link(label: "@Alex", url: "https://matrix.to/#/@\(alex2Id):alkem.io"),
+                ])
+            ],
+            mentionedUserIds: [alex2Id],
+            mediaMxcUri: nil,
+            mediaMimeType: nil,
+            mediaFilename: nil,
+            isVoiceNote: false,
+            isRedacted: false,
+            isEdited: false,
+            replyToId: nil,
+            threadRootId: nil,
+            threadReplyCount: 0,
+            reactions: [],
+            sendState: .sent
+        )
+        XCTAssertEqual(
+            MentionParser.reconstructSelections(from: multilineCodeThenRealPill),
+            [SelectedMention(target: .actor(alex2Id), token: "@Alex", location: 21)],
+            "reconstructSelections must advance past multiline inline code (`foo\\n@Alex`) to bind the real @Alex at offset 21"
+        )
+
+        // Round 4 Finding #2: A plain `matrix.to` profile link whose actor is NOT in
+        // `item.mentionedUserIds` must NOT be promoted into a `SelectedMention` on edit.
+        let profileLinkNotMentioned = FfiTimelineItem(
+            id: "evt-edit-profile-link",
+            matrixEventId: "$evt-edit-profile-link",
+            roomId: roomId,
+            senderId: "user-self",
+            senderName: "Self",
+            timestampMs: 1_660,
+            bodyPlain: "See @Alex profile",
+            bodyHtml: "See <a href=\"https://matrix.to/#/@\(alex2Id):alkem.io\">@Alex</a> profile",
+            richBlocks: [
+                .paragraph(spans: [
+                    .text(text: "See "),
+                    .link(label: "@Alex", url: "https://matrix.to/#/@\(alex2Id):alkem.io"),
+                    .text(text: " profile"),
+                ])
+            ],
+            mentionedUserIds: [],
+            mediaMxcUri: nil,
+            mediaMimeType: nil,
+            mediaFilename: nil,
+            isVoiceNote: false,
+            isRedacted: false,
+            isEdited: false,
+            replyToId: nil,
+            threadRootId: nil,
+            threadReplyCount: 0,
+            reactions: [],
+            sendState: .sent
+        )
+        XCTAssertTrue(
+            MentionParser.reconstructSelections(from: profileLinkNotMentioned).isEmpty,
+            "Plain matrix.to profile link not in mentionedUserIds must not become a SelectedMention"
+        )
+
+        // Round 4 Finding #3: `mentionsRoom == true` reconstructs `.room` ONLY when there is
+        // exactly 1 eligible prose `@room` occurrence (excluding inline code / links / spoilers).
+        let singleProseRoomMention = FfiTimelineItem(
+            id: "evt-edit-room-single",
+            matrixEventId: "$evt-edit-room-single",
+            roomId: roomId,
+            senderId: "user-self",
+            senderName: "Self",
+            timestampMs: 1_670,
+            bodyPlain: "Use `@room` carefully, @room!",
+            bodyHtml: "Use <code>@room</code> carefully, @room!",
+            richBlocks: [
+                .paragraph(spans: [
+                    .text(text: "Use "),
+                    .code(code: "@room"),
+                    .text(text: " carefully, @room!"),
+                ])
+            ],
+            mentionedUserIds: [],
+            mentionsRoom: true,
+            mediaMxcUri: nil,
+            mediaMimeType: nil,
+            mediaFilename: nil,
+            isVoiceNote: false,
+            isRedacted: false,
+            isEdited: false,
+            replyToId: nil,
+            threadRootId: nil,
+            threadReplyCount: 0,
+            reactions: [],
+            sendState: .sent
+        )
+        XCTAssertEqual(
+            MentionParser.reconstructSelections(from: singleProseRoomMention),
+            [SelectedMention(target: .room, token: "@room", location: 23)],
+            "Exactly one prose @room (with another inside inline code) must bind to the prose occurrence at offset 23"
+        )
+
+        let ambiguousMultiRoomMention = FfiTimelineItem(
+            id: "evt-edit-room-multi",
+            matrixEventId: "$evt-edit-room-multi",
+            roomId: roomId,
+            senderId: "user-self",
+            senderName: "Self",
+            timestampMs: 1_680,
+            bodyPlain: "@room please read @room rules",
+            bodyHtml: nil,
+            richBlocks: [
+                .paragraph(spans: [.text(text: "@room please read @room rules")])
+            ],
+            mentionedUserIds: [],
+            mentionsRoom: true,
+            mediaMxcUri: nil,
+            mediaMimeType: nil,
+            mediaFilename: nil,
+            isVoiceNote: false,
+            isRedacted: false,
+            isEdited: false,
+            replyToId: nil,
+            threadRootId: nil,
+            threadReplyCount: 0,
+            reactions: [],
+            sendState: .sent
+        )
+        XCTAssertTrue(
+            MentionParser.reconstructSelections(from: ambiguousMultiRoomMention).isEmpty,
+            "Multiple prose @room occurrences are unanchored and must not all be reconstructed as selected"
         )
 
         #if os(macOS)
@@ -11074,6 +11220,8 @@ private extension FfiTimelineItem {
         bodyPlain: String,
         bodyHtml: String?,
         richBlocks: [FfiRichBlock],
+        mentionedUserIds: [String] = [],
+        mentionsRoom: Bool = false,
         mediaMxcUri: String?,
         mediaMimeType: String?,
         mediaFilename: String?,
@@ -11099,8 +11247,8 @@ private extension FfiTimelineItem {
             bodyPlain: bodyPlain,
             bodyHtml: bodyHtml,
             richBlocks: richBlocks,
-            mentionedUserIds: [],
-            mentionsRoom: false,
+            mentionedUserIds: mentionedUserIds,
+            mentionsRoom: mentionsRoom,
             mediaMxcUri: mediaMxcUri,
             mediaMimeType: mediaMimeType,
             mediaFilename: mediaFilename,
