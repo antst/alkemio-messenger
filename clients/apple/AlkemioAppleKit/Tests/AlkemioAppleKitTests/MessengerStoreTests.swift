@@ -11067,6 +11067,194 @@ final class MessengerStoreTests: XCTestCase {
             "Hand-typed mentions inside inline backticks or spoilers must be rejected by Rust prose check"
         )
 
+        // Round 8 #1a: Same actor `alex2` with BOTH a non-`@` profile link `"Alex"` AND an
+        // explicit `"@Alex"` mention (`mentionedUserIds = [alex2Id]`):
+        // - Unrelated edit keeps `userIds = [alex2Id]`, `mentionSpans = [@Alex]`, `preservedLinks = [Alex]`.
+        // - Deleting `"@Alex"` drops `userIds = []` / `mentionSpans = []` and keeps `preservedLinks = [Alex]`.
+        let sameActorProfileAndMention = FfiTimelineItem(
+            id: "evt-edit-same-actor-profile-and-mention",
+            matrixEventId: "$evt-edit-same-actor-profile-and-mention",
+            roomId: roomId,
+            senderId: "user-self",
+            senderName: "Self",
+            timestampMs: 1_690,
+            bodyPlain: "See Alex and ask @Alex",
+            bodyHtml: "See <a href=\"\(profileURL)\">Alex</a> and ask <a href=\"\(profileURL)\">@Alex</a>",
+            richBlocks: [
+                .paragraph(spans: [
+                    .text(text: "See "),
+                    .link(label: "Alex", url: profileURL),
+                    .text(text: " and ask "),
+                    .link(label: "@Alex", url: profileURL),
+                ])
+            ],
+            mentionedUserIds: [alex2Id],
+            mediaMxcUri: nil,
+            mediaMimeType: nil,
+            mediaFilename: nil,
+            isVoiceNote: false,
+            isRedacted: false,
+            isEdited: false,
+            replyToId: nil,
+            threadRootId: nil,
+            threadReplyCount: 0,
+            reactions: [],
+            sendState: .sent
+        )
+        let sameActorSels = MentionParser.reconstructSelections(from: sameActorProfileAndMention)
+        let sameActorUnrelated = MentionParser.extractMentions(
+            in: "See Alex and ask @Alex!",
+            members: [alex2],
+            selections: MentionParser.reconcileSelections(
+                sameActorSels,
+                from: "See Alex and ask @Alex",
+                to: "See Alex and ask @Alex!",
+                edit: TextEditRange(replacedRange: 22..<22, replacementLength: 1)
+            ),
+            allowRoomMention: false
+        )
+        XCTAssertEqual(sameActorUnrelated.userIds, [alex2Id])
+        XCTAssertEqual(sameActorUnrelated.mentionSpans, [FfiMentionSpan(startUtf8: 17, endUtf8: 22, actorUuid: alex2Id)])
+        XCTAssertEqual(sameActorUnrelated.preservedLinks, [FfiLinkSpan(startUtf8: 4, endUtf8: 8, url: profileURL)])
+
+        let sameActorDeletedMention = MentionParser.extractMentions(
+            in: "See Alex and ask ",
+            members: [alex2],
+            selections: MentionParser.reconcileSelections(
+                sameActorSels,
+                from: "See Alex and ask @Alex",
+                to: "See Alex and ask ",
+                edit: TextEditRange(replacedRange: 17..<22, replacementLength: 0)
+            ),
+            allowRoomMention: false
+        )
+        XCTAssertTrue(sameActorDeletedMention.userIds.isEmpty)
+        XCTAssertTrue(sameActorDeletedMention.mentionSpans.isEmpty)
+        XCTAssertEqual(sameActorDeletedMention.preservedLinks, [FfiLinkSpan(startUtf8: 4, endUtf8: 8, url: profileURL)])
+
+        // Round 8 #1b: Same actor `alex2` with TWO `"@Alex"` links (`mentionedUserIds = [alex2Id]`):
+        // - Unrelated edit keeps `userIds = [alex2Id]` and both `mentionSpans`.
+        // - Deleting one `"@Alex"` drops `userIds = []` / `mentionSpans = []` and keeps the
+        //   surviving `"@Alex"` in `preservedLinks` (blocking hand-typed fallback).
+        let sameActorTwoAtLinks = FfiTimelineItem(
+            id: "evt-edit-same-actor-two-at",
+            matrixEventId: "$evt-edit-same-actor-two-at",
+            roomId: roomId,
+            senderId: "user-self",
+            senderName: "Self",
+            timestampMs: 1_691,
+            bodyPlain: "See @Alex and ask @Alex",
+            bodyHtml: "See <a href=\"\(profileURL)\">@Alex</a> and ask <a href=\"\(profileURL)\">@Alex</a>",
+            richBlocks: [
+                .paragraph(spans: [
+                    .text(text: "See "),
+                    .link(label: "@Alex", url: profileURL),
+                    .text(text: " and ask "),
+                    .link(label: "@Alex", url: profileURL),
+                ])
+            ],
+            mentionedUserIds: [alex2Id],
+            mediaMxcUri: nil,
+            mediaMimeType: nil,
+            mediaFilename: nil,
+            isVoiceNote: false,
+            isRedacted: false,
+            isEdited: false,
+            replyToId: nil,
+            threadRootId: nil,
+            threadReplyCount: 0,
+            reactions: [],
+            sendState: .sent
+        )
+        let twoAtSels = MentionParser.reconstructSelections(from: sameActorTwoAtLinks)
+        let twoAtUnrelated = MentionParser.extractMentions(
+            in: "See @Alex and ask @Alex!",
+            members: [alex2],
+            selections: MentionParser.reconcileSelections(
+                twoAtSels,
+                from: "See @Alex and ask @Alex",
+                to: "See @Alex and ask @Alex!",
+                edit: TextEditRange(replacedRange: 23..<23, replacementLength: 1)
+            ),
+            allowRoomMention: false
+        )
+        XCTAssertEqual(twoAtUnrelated.userIds, [alex2Id])
+        XCTAssertEqual(
+            twoAtUnrelated.mentionSpans,
+            [
+                FfiMentionSpan(startUtf8: 4, endUtf8: 9, actorUuid: alex2Id),
+                FfiMentionSpan(startUtf8: 18, endUtf8: 23, actorUuid: alex2Id),
+            ]
+        )
+        XCTAssertTrue(twoAtUnrelated.preservedLinks.isEmpty)
+
+        let twoAtDeletedSecond = MentionParser.extractMentions(
+            in: "See @Alex and ask ",
+            members: [alex2],
+            selections: MentionParser.reconcileSelections(
+                twoAtSels,
+                from: "See @Alex and ask @Alex",
+                to: "See @Alex and ask ",
+                edit: TextEditRange(replacedRange: 18..<23, replacementLength: 0)
+            ),
+            allowRoomMention: false
+        )
+        XCTAssertTrue(twoAtDeletedSecond.userIds.isEmpty)
+        XCTAssertTrue(twoAtDeletedSecond.mentionSpans.isEmpty)
+        XCTAssertEqual(
+            twoAtDeletedSecond.preservedLinks,
+            [FfiLinkSpan(startUtf8: 4, endUtf8: 9, url: profileURL)],
+            "Deleting one of two @Alex links must drop the mention and keep the surviving link in preservedLinks"
+        )
+
+        // Round 8 #3: `mailto:` link where label == url must NOT be treated as a bare auto-linked
+        // HTTP URL, so unrelated edits preserve its anchor in `preservedLinks`.
+        let mailtoItem = FfiTimelineItem(
+            id: "evt-edit-mailto",
+            matrixEventId: "$evt-edit-mailto",
+            roomId: roomId,
+            senderId: "user-self",
+            senderName: "Self",
+            timestampMs: 1_692,
+            bodyPlain: "Email mailto:alice@example.com",
+            bodyHtml: "Email <a href=\"mailto:alice@example.com\">mailto:alice@example.com</a>",
+            richBlocks: [
+                .paragraph(spans: [
+                    .text(text: "Email "),
+                    .link(label: "mailto:alice@example.com", url: "mailto:alice@example.com"),
+                ])
+            ],
+            mentionedUserIds: [],
+            mediaMxcUri: nil,
+            mediaMimeType: nil,
+            mediaFilename: nil,
+            isVoiceNote: false,
+            isRedacted: false,
+            isEdited: false,
+            replyToId: nil,
+            threadRootId: nil,
+            threadReplyCount: 0,
+            reactions: [],
+            sendState: .sent
+        )
+        let mailtoSels = MentionParser.reconstructSelections(from: mailtoItem)
+        let mailtoExtract = MentionParser.extractMentions(
+            in: "Email mailto:alice@example.com soon",
+            members: [],
+            selections: MentionParser.reconcileSelections(
+                mailtoSels,
+                from: "Email mailto:alice@example.com",
+                to: "Email mailto:alice@example.com soon",
+                edit: TextEditRange(replacedRange: 30..<30, replacementLength: 5)
+            ),
+            allowRoomMention: false
+        )
+        XCTAssertEqual(
+            mailtoExtract.preservedLinks,
+            [FfiLinkSpan(startUtf8: 6, endUtf8: 30, url: "mailto:alice@example.com")],
+            "mailto: link with label == url must be preserved across unrelated edits"
+        )
+
         #if os(macOS)
         // Round 2 Finding #3: Download failure during Save As must throw AttachmentSaveError.downloadFailed
         // instead of silently returning false like a user-canceled NSSavePanel.

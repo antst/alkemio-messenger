@@ -26,6 +26,12 @@ public struct TextEditRange: Equatable, Sendable {
 public struct SelectedMention: Equatable, Sendable {
     public enum Target: Equatable, Sendable {
         case actor(String)
+        /// Multi-occurrence `matrix.to` user links for the same mentioned actor reconstructed on
+        /// edit: keeps `actorId` in `userIds`/`mentionSpans` ONLY while all `requiredCount`
+        /// occurrences remain intact and in prose; if any occurrence is deleted, surviving
+        /// occurrences fall back to `preservedLinks` so their hyperlink survives without
+        /// re-triggering the deleted mention.
+        case preservedActor(actorId: String, url: String, groupId: UUID, requiredCount: Int)
         case room
         /// Unanchored multi-`@room` group reconstructed on edit: preserves `mentionRoom = true`
         /// only while all `requiredCount` reconstructed occurrences remain intact and in prose.
@@ -384,6 +390,8 @@ public enum MentionParser {
         }
 
         var preservedRoomGroups: [UUID: (count: Int, required: Int)] = [:]
+        var preservedActorGroups: [UUID: (actorId: String, required: Int, items: [(span: Range<Int>, url: String)])] = [:]
+        var preservedActorGroupOrder: [UUID] = []
         for (idx, sel) in validSelections.enumerated() {
             guard idx < selectionProseFlags.count, selectionProseFlags[idx] else { continue }
             let span = sel.location..<sel.endLocation
@@ -400,6 +408,14 @@ public enum MentionParser {
                 )
                 if seen.insert(actorId).inserted {
                     userIds.append(actorId)
+                }
+            case .preservedActor(let actorId, let url, let groupId, let requiredCount):
+                claimedRanges.append(span)
+                if preservedActorGroups[groupId] == nil {
+                    preservedActorGroupOrder.append(groupId)
+                    preservedActorGroups[groupId] = (actorId: actorId, required: requiredCount, items: [(span, url)])
+                } else {
+                    preservedActorGroups[groupId]?.items.append((span, url))
                 }
             case .room:
                 if allowRoomMention {
@@ -423,6 +439,33 @@ public enum MentionParser {
                 )
             case .literal:
                 claimedRanges.append(span)
+            }
+        }
+        for groupId in preservedActorGroupOrder {
+            guard let group = preservedActorGroups[groupId] else { continue }
+            if group.items.count >= group.required {
+                if seen.insert(group.actorId).inserted {
+                    userIds.append(group.actorId)
+                }
+                for item in group.items {
+                    mentionSpans.append(
+                        FfiMentionSpan(
+                            startUtf8: utf8Offsets[item.span.lowerBound],
+                            endUtf8: utf8Offsets[item.span.upperBound],
+                            actorUuid: group.actorId
+                        )
+                    )
+                }
+            } else {
+                for item in group.items where isSafeLinkURL(item.url) {
+                    preservedLinks.append(
+                        FfiLinkSpan(
+                            startUtf8: utf8Offsets[item.span.lowerBound],
+                            endUtf8: utf8Offsets[item.span.upperBound],
+                            url: item.url
+                        )
+                    )
+                }
             }
         }
         if allowRoomMention,
@@ -535,6 +578,8 @@ public enum MentionParser {
         var claimedRanges: [Range<Int>] = []
         var excludedRanges: [Range<Int>] = []
         var searchCursor = 0
+        var mentionedActorLinksByKey: [String: [(actorId: String, url: String, token: String, location: Int)]] = [:]
+        var mentionedActorKeyOrder: [String] = []
 
         func isInlineCodeWhitespace(_ ch: Character) -> Bool {
             ch == " " || ch == "\n" || ch == "\r" || ch == "\r\n"
@@ -812,19 +857,27 @@ public enum MentionParser {
                     excludedRanges.append(range)
                     searchCursor = range.upperBound
 
+                    let trimmedUrl = urlString.trimmingCharacters(in: .whitespacesAndNewlines)
                     if let actorId = mentionedActorId {
                         claimedRanges.append(range)
-                        selections.append(
-                            SelectedMention(
-                                target: .actor(actorId),
+                        let key = actorId.lowercased()
+                        if mentionedActorLinksByKey[key] == nil {
+                            mentionedActorKeyOrder.append(key)
+                        }
+                        mentionedActorLinksByKey[key, default: []].append(
+                            (
+                                actorId: actorId,
+                                url: trimmedUrl,
                                 token: String(chars[range]),
                                 location: range.lowerBound
                             )
                         )
                     } else {
-                        let trimmedUrl = urlString.trimmingCharacters(in: .whitespacesAndNewlines)
-                        let isBareUrl = (trimmed == trimmedUrl)
-                        if !isBareUrl {
+                        // Rust's bare-URL auto-linker only auto-links exact lowercase `http://`
+                        // and `https://` — NOT `mailto:` or uppercase schemes.
+                        let isBareAutoLinkedHttpUrl = (trimmed == trimmedUrl)
+                            && (trimmedUrl.hasPrefix("https://") || trimmedUrl.hasPrefix("http://"))
+                        if !isBareAutoLinkedHttpUrl {
                             claimedRanges.append(range)
                             let target: SelectedMention.Target = isSafeLinkURL(trimmedUrl)
                                 ? .preservedLink(url: trimmedUrl)
@@ -852,6 +905,59 @@ public enum MentionParser {
                 }
             case .codeBlock(_, let code):
                 advanceCursor(past: code, excludeFromRoomMention: true)
+            }
+        }
+
+        // Resolve per-actor `matrix.to` links for actors present in `item.mentionedUserIds`:
+        // - If both `@`-prefixed and non-`@`-prefixed links exist for the same actor, every
+        //   non-`@` link is a profile link (`.preservedLink`), never a mention.
+        // - If >1 mention-candidate links exist for the same actor, bind them as a
+        //   `.preservedActor` group so deleting any occurrence drops the mention while keeping
+        //   surviving links in `preservedLinks`.
+        for key in mentionedActorKeyOrder {
+            guard let links = mentionedActorLinksByKey[key], !links.isEmpty else { continue }
+            let atLinks = links.filter { $0.token.hasPrefix("@") }
+            let nonAtLinks = links.filter { !$0.token.hasPrefix("@") }
+            let mentionCandidates: [(actorId: String, url: String, token: String, location: Int)]
+            if !atLinks.isEmpty && !nonAtLinks.isEmpty {
+                for link in nonAtLinks {
+                    let target: SelectedMention.Target = isSafeLinkURL(link.url)
+                        ? .preservedLink(url: link.url)
+                        : .literal
+                    selections.append(
+                        SelectedMention(target: target, token: link.token, location: link.location)
+                    )
+                }
+                mentionCandidates = atLinks
+            } else {
+                mentionCandidates = links
+            }
+            if mentionCandidates.count == 1 {
+                let single = mentionCandidates[0]
+                selections.append(
+                    SelectedMention(
+                        target: .actor(single.actorId),
+                        token: single.token,
+                        location: single.location
+                    )
+                )
+            } else if mentionCandidates.count > 1 {
+                let groupId = UUID()
+                let requiredCount = mentionCandidates.count
+                for link in mentionCandidates {
+                    selections.append(
+                        SelectedMention(
+                            target: .preservedActor(
+                                actorId: link.actorId,
+                                url: link.url,
+                                groupId: groupId,
+                                requiredCount: requiredCount
+                            ),
+                            token: link.token,
+                            location: link.location
+                        )
+                    )
+                }
             }
         }
 
