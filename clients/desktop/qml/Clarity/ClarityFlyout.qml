@@ -1,20 +1,18 @@
-import QtQuick
+import QtQuick 6.8
 import QtQuick.Controls
 
-// Anchored flyout primitive (Clarity §7.3 & §8.1):
-// Popup hosted in Overlay.overlay, positioned from an anchor rect with explicit size,
-// guaranteed to remain at least `edgeMargin` (8 px) inside the window on all four sides.
+// Anchored flyout primitive (Clarity §7.3 & §8.1): clamped >= 8 px inside the window.
 Popup {
     id: root
 
     property real edgeMargin: 8
-    property int preferredPlacement: 0 // 0=below, 1=above, 2=trailing, 3=leading
+    property int preferredPlacement: 0 // 0=below, 1=above
 
     parent: Overlay.overlay
     modal: false
     focus: true
     closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutside
-    padding: Clarity.s12
+    padding: ClarityTokens.space_s12
 
     function clampPosition(rawX, rawY, popupW, popupH, winW, winH) {
         const maxX = Math.max(edgeMargin, winW - popupW - edgeMargin)
@@ -36,12 +34,11 @@ Popup {
         const popW = width > 0 ? width : implicitWidth
         const popH = height > 0 ? height : implicitHeight
 
-        let targetX = topLeft.x + (anchorItem.width - popW) / 2
-        let targetY = topLeft.y + anchorItem.height + Clarity.s8
+        const targetX = topLeft.x + (anchorItem.width - popW) / 2
+        let targetY = topLeft.y + anchorItem.height + ClarityTokens.space_s8
 
-        // Flip above if placing below would clip the bottom edge.
-        if (preferredPlacement === 1 || (targetY + popH + edgeMargin > winH && topLeft.y - popH - Clarity.s8 >= edgeMargin)) {
-            targetY = topLeft.y - popH - Clarity.s8
+        if (preferredPlacement === 1 || (targetY + popH + edgeMargin > winH && topLeft.y - popH - ClarityTokens.space_s8 >= edgeMargin)) {
+            targetY = topLeft.y - popH - ClarityTokens.space_s8
         }
 
         const clamped = clampPosition(targetX, targetY, popW, popH, winW, winH)
@@ -51,8 +48,8 @@ Popup {
     }
 
     background: ClarityCard {
-        surfaceColor: Clarity.surfaceOverlay
-        cornerRadius: Clarity.r14
+        surfaceColor: ClarityTokens.surfaceOverlay
+        cornerRadius: ClarityTokens.radius_r14
         elevation: 2
     }
 }

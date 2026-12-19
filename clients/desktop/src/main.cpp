@@ -1,4 +1,5 @@
 #include "bridge/AlkemioController.h"
+#include "bridge/LucideIconProvider.h"
 #include "bridge/MediaImageProvider.h"
 #include "bridge/MockAlkemioBackend.h"
 #include "platform/PlatformShim.h"
@@ -39,7 +40,9 @@ int main(int argc, char *argv[]) {
     parser.addOption(captureOpt);
     parser.process(app);
 
-    const bool startAuth = parser.isSet(demoOpt) && parser.value(sceneOpt) == QLatin1String("shell");
+    const QString scene = parser.value(sceneOpt);
+    const bool startAuth = parser.isSet(demoOpt) &&
+                           (scene == QLatin1String("shell") || scene == QLatin1String("lightbox"));
     auto backend = std::make_unique<alkemio::bridge::MockAlkemioBackend>(startAuth);
     auto platform = alkemio::platform::createPlatformShim();
 
@@ -50,7 +53,10 @@ int main(int argc, char *argv[]) {
     QQmlApplicationEngine engine;
     engine.addImageProvider(QStringLiteral("alkemio-media"),
                             new alkemio::bridge::MediaImageProvider(controller.backend()));
+    engine.addImageProvider(QStringLiteral("alkemio-icon"),
+                            new alkemio::bridge::LucideIconProvider());
     engine.rootContext()->setContextProperty(QStringLiteral("AlkemioApp"), &controller);
+    engine.rootContext()->setContextProperty(QStringLiteral("AlkemioInitialScene"), scene);
 
     QObject::connect(&engine, &QQmlApplicationEngine::objectCreationFailed,
                      &app, []() { QCoreApplication::exit(1); },

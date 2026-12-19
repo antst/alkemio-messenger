@@ -1,23 +1,21 @@
-import QtQuick
+import QtQuick 6.8
 import QtQuick.Effects
 
-// Deterministic Alkemio avatar: photo (when loaded via image://alkemio-media/) or crisp monogram
-// over the shared 8-color palette, with optional online presence dot + surface-colored ring.
+// Deterministic Alkemio avatar backed by `ClarityTokens` (photo or monogram + online presence ring).
 Item {
     id: root
 
     property string mxcUri: ""
     property string monogram: "?"
     property int colorIndex: 0
-    property int size: Clarity.avatarList
+    property int size: ClarityTokens.avatar_list
     property bool online: false
-    property color ringColor: Clarity.surfaceSidebar
+    property color ringColor: ClarityTokens.surfaceSidebar
 
     implicitWidth: size
     implicitHeight: size
 
     Rectangle {
-        id: circleBg
         anchors.fill: parent
         radius: width / 2
         color: Clarity.avatarColor(root.colorIndex)
@@ -63,7 +61,6 @@ Item {
         visible: avatarImage.status === Image.Ready
     }
 
-    // Online presence dot (Clarity §3.4: 10 px dot with 2 px ring in the surrounding surface color)
     Rectangle {
         visible: root.online
         width: Math.max(8, Math.round(root.size * 0.27))
@@ -71,7 +68,7 @@ Item {
         radius: width / 2
         anchors.right: parent.right
         anchors.bottom: parent.bottom
-        color: Clarity.success
+        color: ClarityTokens.success
         border.width: 2
         border.color: root.ringColor
     }

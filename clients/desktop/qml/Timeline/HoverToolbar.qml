@@ -1,11 +1,8 @@
-import QtQuick
+import QtQuick 6.8
 import QtQuick.Controls
 import Alkemio.Clarity
 
-// Timeline-level non-colliding Hover Toolbar (Clarity §3.5 & WP-UI2):
-// Hosted above the ListView (never clipped by delegates), trailing inset 16 px,
-// vertically centered on hovered row's top edge (clamped inside top edge for first visible row),
-// with 80 ms show delay and 120 ms exit grace while crossing onto the toolbar.
+// Timeline-level non-colliding Hover Toolbar backed 100% by ClarityTokens/Strings/Icons.
 Item {
     id: root
 
@@ -21,10 +18,9 @@ Item {
     signal moreRequested(string messageId, Item anchorItem)
 
     function computeToolbarPosition(rowY, containerWidth, toolbarWidth, toolbarHeight) {
-        const xPos = Math.max(8, containerWidth - toolbarWidth - Clarity.rowGutter)
-        // Center on row top edge; flip inside the row when hovering near top of timeline.
+        const xPos = Math.max(8, containerWidth - toolbarWidth - ClarityTokens.layout_rowGutter)
         const rawY = rowY - toolbarHeight / 2
-        const yPos = Math.max(Clarity.s4, rawY)
+        const yPos = Math.max(ClarityTokens.space_s4, rawY)
         return Qt.point(xPos, yPos)
     }
 
@@ -67,8 +63,8 @@ Item {
     x: pos.x
     y: pos.y
     z: 50
-    implicitWidth: barRow.implicitWidth + Clarity.s8
-    implicitHeight: 34
+    implicitWidth: barRow.implicitWidth + ClarityTokens.space_s8
+    implicitHeight: ClarityTokens.layout_hoverToolbarHeight + 2
     width: implicitWidth
     height: implicitHeight
     visible: active && targetMessageId.length > 0
@@ -81,7 +77,7 @@ Item {
 
     Timer {
         id: showTimer
-        interval: 80
+        interval: ClarityTokens.motion_hoverToolbarShowMs
         repeat: false
         onTriggered: {
             root.targetMessageId = root.pendingMessageId
@@ -92,7 +88,7 @@ Item {
 
     Timer {
         id: hideTimer
-        interval: 120
+        interval: ClarityTokens.motion_hoverToolbarExitGraceMs
         repeat: false
         onTriggered: {
             if (!toolbarHover.hovered) {
@@ -114,14 +110,14 @@ Item {
 
     ClarityCard {
         anchors.fill: parent
-        surfaceColor: Clarity.surfaceOverlay
-        cornerRadius: Clarity.r14
+        surfaceColor: ClarityTokens.surfaceOverlay
+        cornerRadius: ClarityTokens.radius_r14
         elevation: 1
 
         Row {
             id: barRow
             anchors.centerIn: parent
-            spacing: Clarity.s2
+            spacing: ClarityTokens.space_s2
 
             Repeater {
                 model: root.quickEmojis
@@ -131,9 +127,9 @@ Item {
                     variant: "icon"
                     implicitWidth: 28
                     implicitHeight: 28
-                    cornerRadius: Clarity.r6
+                    cornerRadius: ClarityTokens.radius_r6
                     text: modelData
-                    accessibleLabel: "React with " + modelData
+                    accessibleLabel: ClarityStrings.timelineReactionsAdd + " " + modelData
                     onClicked: root.reactionPicked(root.targetMessageId, modelData)
                 }
             }
@@ -143,9 +139,9 @@ Item {
                 variant: "icon"
                 implicitWidth: 28
                 implicitHeight: 28
-                cornerRadius: Clarity.r6
-                iconName: "smile"
-                accessibleLabel: "Add reaction"
+                cornerRadius: ClarityTokens.radius_r6
+                iconSource: ClarityIcons.messageReact
+                accessibleLabel: ClarityStrings.timelineReactionsAdd
                 onClicked: root.addReactionRequested(root.targetMessageId, addReactBtn)
             }
 
@@ -153,9 +149,9 @@ Item {
                 variant: "icon"
                 implicitWidth: 28
                 implicitHeight: 28
-                cornerRadius: Clarity.r6
-                iconName: "reply"
-                accessibleLabel: "Reply"
+                cornerRadius: ClarityTokens.radius_r6
+                iconSource: ClarityIcons.messageReply
+                accessibleLabel: ClarityStrings.timelineReply
                 onClicked: root.replyRequested(root.targetMessageId)
             }
 
@@ -163,9 +159,9 @@ Item {
                 variant: "icon"
                 implicitWidth: 28
                 implicitHeight: 28
-                cornerRadius: Clarity.r6
-                iconName: "message-square"
-                accessibleLabel: "Reply in thread"
+                cornerRadius: ClarityTokens.radius_r6
+                iconSource: ClarityIcons.messageThread
+                accessibleLabel: ClarityStrings.inspectorThread
                 onClicked: root.threadRequested(root.targetMessageId)
             }
 
@@ -174,9 +170,9 @@ Item {
                 variant: "icon"
                 implicitWidth: 28
                 implicitHeight: 28
-                cornerRadius: Clarity.r6
-                iconName: "more-horizontal"
-                accessibleLabel: "More actions"
+                cornerRadius: ClarityTokens.radius_r6
+                iconSource: ClarityIcons.actionMore
+                accessibleLabel: ClarityStrings.timelineMoreActions
                 onClicked: root.moreRequested(root.targetMessageId, moreBtn)
             }
         }

@@ -1,4 +1,4 @@
-import QtQuick
+import QtQuick 6.8
 import QtQuick.Controls
 import QtTest
 import Alkemio.Clarity
@@ -9,7 +9,6 @@ Item {
     width: 960
     height: 640
 
-    // Lightweight JS mock matching AlkemioController's QML properties for headless QML tests.
     QtObject {
         id: mockApp
         property string authState: "signed_out"
@@ -54,8 +53,14 @@ Item {
     ClarityButton {
         id: a11yBtn
         variant: "icon"
-        iconName: "search"
-        accessibleLabel: Strings.headerSearchInChat
+        iconSource: ClarityIcons.actionSearch
+        accessibleLabel: ClarityStrings.headerSearchInChat
+    }
+
+    ClarityIcon {
+        id: lucideIconProbe
+        iconUrl: ClarityIcons.navChats
+        size: 18
     }
 
     ClarityFlyout {
@@ -80,35 +85,40 @@ Item {
         name: "ClarityComponentsAndSignIn"
         when: windowShown
 
-        function test_clarity_tokens_light_and_dark() {
-            Clarity.darkMode = false
-            compare(Clarity.surfaceCanvas.toString(), "#ffffff")
-            compare(Clarity.accent.toString(), "#0b7285")
-            compare(Clarity.textOnAccent.toString(), "#ffffff")
-            compare(Clarity.textMeasure, 680)
-            compare(Clarity.railWidth, 64)
+        function test_generated_clarity_tokens_light_and_dark() {
+            ClarityTokens.dark = false
+            ClarityTokens.highContrast = false
+            compare(ClarityTokens.surfaceCanvas.toString(), "#ffffff")
+            compare(ClarityTokens.accent.toString(), "#0b7285")
+            compare(ClarityTokens.textOnAccent.toString(), "#ffffff")
+            compare(ClarityTokens.layout_textMeasure, 680)
+            compare(ClarityTokens.layout_railWidth, 64)
 
-            Clarity.darkMode = true
-            compare(Clarity.surfaceCanvas.toString(), "#1c1e22")
-            compare(Clarity.accent.toString(), "#2ec4da")
-            compare(Clarity.textOnAccent.toString(), "#062a31")
-            Clarity.darkMode = false
+            ClarityTokens.dark = true
+            compare(ClarityTokens.surfaceCanvas.toString(), "#1c1e22")
+            compare(ClarityTokens.accent.toString(), "#2ec4da")
+            compare(ClarityTokens.textOnAccent.toString(), "#062a31")
+            ClarityTokens.dark = false
+        }
+
+        function test_lucide_svg_icon_resources_load() {
+            compare(ClarityIcons.navChats, "qrc:/Alkemio/icons/lucide/message-circle.svg")
+            compare(lucideIconProbe.status, Image.Ready)
+            compare(lucideIconProbe.width, 18)
         }
 
         function test_button_has_accessible_name_and_role() {
             compare(a11yBtn.Accessible.role, Accessible.Button)
-            compare(a11yBtn.Accessible.name, Strings.headerSearchInChat)
+            compare(a11yBtn.Accessible.name, ClarityStrings.headerSearchInChat)
         }
 
         function test_flyout_clamps_inside_window_with_8px_margin() {
-            // Attempting to place flyout past right/bottom edge must clamp >= 8 px inside.
             const p1 = flyout.clampPosition(900, 600, 240, 120, 960, 640)
             verify(p1.x <= 960 - 240 - 8)
             verify(p1.y <= 640 - 120 - 8)
             verify(p1.x >= 8)
             verify(p1.y >= 8)
 
-            // Attempting negative coordinates must clamp to >= 8 px.
             const p2 = flyout.clampPosition(-50, -30, 240, 120, 960, 640)
             compare(p2.x, 8)
             compare(p2.y, 8)
@@ -119,12 +129,11 @@ Item {
             mockApp.resetServerToDefault()
 
             const title = findChild(signInView, "signInTitleText")
-            compare(title.text, Strings.signInTitle)
+            compare(title.text, ClarityStrings.signinTitle)
 
             const chip = findChild(signInView, "customServerChip")
             compare(chip.visible, false)
 
-            // Clicking primary button enters browser waiting state; Cancel returns cleanly.
             const primaryBtn = findChild(signInView, "signInPrimaryButton")
             mouseClick(primaryBtn)
             compare(mockApp.authState, "waiting_in_browser")
@@ -135,7 +144,6 @@ Item {
             compare(mockApp.authState, "signed_out")
             compare(mockApp.cancelSignInCalls, 1)
 
-            // Setting a custom server surfaces the removable "Server: <host>" chip.
             compare(mockApp.setCustomServerUrl("https://acc.alkem.io"), "")
             compare(chip.visible, true)
             mockApp.resetServerToDefault()
@@ -143,14 +151,12 @@ Item {
         }
 
         function test_hover_toolbar_non_colliding_position() {
-            // Normal row at y=160: centered on row top edge, trailing inset 16 px.
             const pNormal = hoverBar.computeToolbarPosition(160, 900, 210, 34)
-            compare(pNormal.x, 900 - 210 - Clarity.rowGutter)
+            compare(pNormal.x, 900 - 210 - ClarityTokens.layout_rowGutter)
             compare(pNormal.y, 160 - 17)
 
-            // First visible row at y=4: clamped inside top edge (>= 4 px, never clipped).
             const pTop = hoverBar.computeToolbarPosition(4, 900, 210, 34)
-            verify(pTop.y >= Clarity.s4)
+            verify(pTop.y >= ClarityTokens.space_s4)
         }
 
         function test_reactor_flyout_tabs_and_clamped_height() {
@@ -161,25 +167,22 @@ Item {
             ]
             reactorFlyout.reactors = sample
             reactorFlyout.selectedTab = "all"
-            compare(reactorFlyout.width, 300)
-            // Tabs: All (3), 👍 (2), 🔥 (1)
+            compare(reactorFlyout.width, ClarityTokens.layout_reactionPopoverWidth)
             compare(reactorFlyout.emojiTabs.length, 3)
             compare(reactorFlyout.filteredReactors.length, 3)
-            compare(reactorFlyout.visibleRowCount, 3) // min 3 rows
+            compare(reactorFlyout.visibleRowCount, 3)
 
             reactorFlyout.selectedTab = "🔥"
             compare(reactorFlyout.filteredReactors.length, 1)
-            compare(reactorFlyout.visibleRowCount, 3) // still >= 3 rows height (120 px)
+            compare(reactorFlyout.visibleRowCount, 3)
         }
 
         function test_lightbox_fit_zoom_and_carousel() {
-            // Large 2400x1600 image inside 960x640 must fit without clipping (< 1.0)
             const largeFit = lightbox.computeFitScale(2400, 1600, 960, 640)
             verify(largeFit < 1.0 && largeFit > 0.2)
             verify(2400 * largeFit <= 960)
             verify(1600 * largeFit <= 640)
 
-            // Small 200x150 image must never upscale past 100% (1.0)
             compare(lightbox.computeFitScale(200, 150, 960, 640), 1.0)
 
             lightbox.openAt([

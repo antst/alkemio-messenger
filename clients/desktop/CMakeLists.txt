@@ -64,6 +64,8 @@ add_library(alkemio_desktop_core STATIC
     src/bridge/MemberListModel.cpp
     src/bridge/MediaImageProvider.h
     src/bridge/MediaImageProvider.cpp
+    src/bridge/LucideIconProvider.h
+    src/bridge/LucideIconProvider.cpp
     src/bridge/AlkemioController.h
     src/bridge/AlkemioController.cpp
     ${ALKEMIO_PLATFORM_SOURCES}
@@ -103,11 +105,25 @@ elseif(MSVC)
     target_compile_options(alkemio_desktop_core PRIVATE /W4 /we4062)
 endif()
 
-# Singletons inside Alkemio.Clarity QML module (replaced 1:1 by scripts/gen-design-assets.py).
+# Canonical generated QML singletons from `design/generated/qml/` (single source of truth).
+set(ALKEMIO_DESIGN_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../../design")
+set(ALKEMIO_GEN_QML_SRC "${ALKEMIO_DESIGN_ROOT}/generated/qml")
+set(ALKEMIO_GEN_QML_STAGE "${CMAKE_CURRENT_BINARY_DIR}/generated_qml")
+
+set(ALKEMIO_GENERATED_SINGLETONS "")
+foreach(qml_name ClarityTokens.qml ClarityStrings.qml ClarityCommands.qml ClarityIcons.qml)
+    set(_src "${ALKEMIO_GEN_QML_SRC}/${qml_name}")
+    set(_dst "${ALKEMIO_GEN_QML_STAGE}/${qml_name}")
+    configure_file("${_src}" "${_dst}" COPYONLY)
+    set_source_files_properties("${_dst}" PROPERTIES
+        QT_QML_SINGLETON_TYPE TRUE
+        QT_RESOURCE_ALIAS "qml/Clarity/${qml_name}"
+    )
+    list(APPEND ALKEMIO_GENERATED_SINGLETONS "${_dst}")
+endforeach()
+
 set_source_files_properties(
     qml/Clarity/Clarity.qml
-    qml/Clarity/Strings.qml
-    qml/Clarity/Commands.qml
     PROPERTIES QT_QML_SINGLETON_TYPE TRUE
 )
 
@@ -118,9 +134,8 @@ qt_add_qml_module(alkemio_clarity_qml
     RESOURCE_PREFIX /qt/qml
     OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/qml/Alkemio/Clarity"
     QML_FILES
+        ${ALKEMIO_GENERATED_SINGLETONS}
         qml/Clarity/Clarity.qml
-        qml/Clarity/Strings.qml
-        qml/Clarity/Commands.qml
         qml/Clarity/ClarityIcon.qml
         qml/Clarity/ClarityAvatar.qml
         qml/Clarity/ClarityButton.qml
@@ -131,6 +146,15 @@ qt_add_qml_module(alkemio_clarity_qml
         qml/Clarity/ClarityDialog.qml
     RESOURCES
         resources/branding/alkemio-icon-512.png
+)
+
+# Bundle all canonical Lucide MIT/ISC SVGs at `qrc:/Alkemio/icons/lucide/<name>.svg`
+# matching `ClarityIcons.basePath` directly with zero hand-copied icons.
+file(GLOB ALKEMIO_LUCIDE_SVGS CONFIGURE_DEPENDS "${ALKEMIO_DESIGN_ROOT}/icons/lucide/*.svg")
+qt_add_resources(alkemio_clarity_qml "alkemio_lucide_icons"
+    PREFIX "/Alkemio/icons/lucide"
+    BASE "${ALKEMIO_DESIGN_ROOT}/icons/lucide"
+    FILES ${ALKEMIO_LUCIDE_SVGS}
 )
 
 target_link_libraries(alkemio_clarity_qml PRIVATE
@@ -214,5 +238,23 @@ if(ALKEMIO_DESKTOP_BUILD_TESTS)
     add_test(NAME desktop_qml_tests COMMAND alkemio_desktop_qml_tests -input "${CMAKE_CURRENT_SOURCE_DIR}/tests/qml")
     set_tests_properties(desktop_qml_tests PROPERTIES
         ENVIRONMENT "QT_QPA_PLATFORM=offscreen;LIBGL_ALWAYS_SOFTWARE=1"
+    )
+
+    # Offscreen Visual QA PNG capture target (Light & Dark scenes for visual inspection)
+    set(ALKEMIO_QA_OUT_DIR "${CMAKE_CURRENT_BINARY_DIR}/visual-qa")
+    add_custom_target(visual-qa
+        COMMAND ${CMAKE_COMMAND} -E make_directory "${ALKEMIO_QA_OUT_DIR}"
+        COMMAND ${CMAKE_COMMAND} -E env QT_QPA_PLATFORM=offscreen LIBGL_ALWAYS_SOFTWARE=1
+            $<TARGET_FILE:alkemio-desktop> --demo --scene signin --theme light --capture "${ALKEMIO_QA_OUT_DIR}/signin-light.png"
+        COMMAND ${CMAKE_COMMAND} -E env QT_QPA_PLATFORM=offscreen LIBGL_ALWAYS_SOFTWARE=1
+            $<TARGET_FILE:alkemio-desktop> --demo --scene signin --theme dark --capture "${ALKEMIO_QA_OUT_DIR}/signin-dark.png"
+        COMMAND ${CMAKE_COMMAND} -E env QT_QPA_PLATFORM=offscreen LIBGL_ALWAYS_SOFTWARE=1
+            $<TARGET_FILE:alkemio-desktop> --demo --scene shell --theme light --capture "${ALKEMIO_QA_OUT_DIR}/shell-light.png"
+        COMMAND ${CMAKE_COMMAND} -E env QT_QPA_PLATFORM=offscreen LIBGL_ALWAYS_SOFTWARE=1
+            $<TARGET_FILE:alkemio-desktop> --demo --scene shell --theme dark --capture "${ALKEMIO_QA_OUT_DIR}/shell-dark.png"
+        COMMAND ${CMAKE_COMMAND} -E env QT_QPA_PLATFORM=offscreen LIBGL_ALWAYS_SOFTWARE=1
+            $<TARGET_FILE:alkemio-desktop> --demo --scene lightbox --theme dark --capture "${ALKEMIO_QA_OUT_DIR}/lightbox-dark.png"
+        DEPENDS alkemio-desktop
+        COMMENT "Rendering offscreen Alkemio Clarity Visual QA PNGs into ${ALKEMIO_QA_OUT_DIR}"
     )
 endif()

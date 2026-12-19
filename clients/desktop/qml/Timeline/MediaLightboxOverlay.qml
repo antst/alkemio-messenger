@@ -1,23 +1,16 @@
-import QtQuick
+import QtQuick 6.8
 import QtQuick.Controls
 import QtQuick.Layouts
 import Alkemio.Clarity
 
-// Full-window Alkemio Clarity Media Lightbox Overlay (Clarity §3.7, §7.3 & WP-UI2):
-// - Window overlay (NOT a dialog/sheet) over 92% `surfaceStage`
-// - Opens at Fit scale (never upscaled past 100% for small images)
-// - Double-click toggles Fit <-> 100%, Ctrl+scroll / Ctrl++ / Ctrl+- / Ctrl+0 / Ctrl+1 up to 800%
-// - Drag-pan when zoomed, Left/Right carousel, Esc/Space/backdrop-click close
-// - Auto-hiding `surfaceHud` capsules (2.5s inactivity)
+// Full-window Alkemio Clarity Media Lightbox Overlay backed 100% by ClarityTokens/Strings/Icons.
 Item {
     id: root
 
-    // Array of { source: url/string, width: int, height: int, senderName: string, senderMonogram: string, senderColorIndex: int, dateText: string, caption: string }
     property var items: []
     property int currentIndex: 0
     property bool open: false
 
-    // Zoom & pan state
     property real zoomScale: 1.0
     property real panX: 0
     property real panY: 0
@@ -42,7 +35,6 @@ Item {
         if (imgW <= 0 || imgH <= 0 || viewW <= 0 || viewH <= 0) return 1.0
         const availW = Math.max(100, viewW - 80)
         const availH = Math.max(100, viewH - 140)
-        // Never upscale small images past 100% (Clarity §3.7)
         return Math.min(1.0, Math.min(availW / imgW, availH / imgH))
     }
 
@@ -112,7 +104,7 @@ Item {
 
     Timer {
         id: hudTimer
-        interval: 2500
+        interval: ClarityTokens.motion_lightboxHudAutoHideMs
         repeat: false
         onTriggered: root.hudVisible = false
     }
@@ -151,13 +143,11 @@ Item {
         }
     }
 
-    // 92% dark stage backdrop
     Rectangle {
         anchors.fill: parent
-        color: Qt.rgba(Clarity.surfaceStage.r, Clarity.surfaceStage.g, Clarity.surfaceStage.b, 0.92)
+        color: Qt.rgba(ClarityTokens.surfaceStage.r, ClarityTokens.surfaceStage.g, ClarityTokens.surfaceStage.b, 0.92)
     }
 
-    // Backdrop click-to-close + pointer wake + Ctrl-scroll zoom
     MouseArea {
         anchors.fill: parent
         hoverEnabled: true
@@ -188,7 +178,6 @@ Item {
 
         onClicked: (mouse) => {
             if (dragged) return
-            // Close only when clicking outside the displayed image rect.
             const p = mapToItem(mediaFrame, mouse.x, mouse.y)
             const insideImage = (p.x >= 0 && p.x <= mediaFrame.width && p.y >= 0 && p.y <= mediaFrame.height)
             if (!insideImage) {
@@ -207,7 +196,6 @@ Item {
         }
     }
 
-    // Media canvas
     Item {
         id: mediaFrame
         width: root.intrinsicWidth * root.zoomScale
@@ -229,86 +217,116 @@ Item {
             }
         }
 
-        // Fallback failure state
         Rectangle {
             visible: mediaImage.status === Image.Error
             anchors.centerIn: parent
             width: 280
             height: 120
-            radius: Clarity.r14
-            color: Clarity.surfaceHud
+            radius: ClarityTokens.radius_r14
+            color: ClarityTokens.surfaceHud
 
             Text {
                 anchors.centerIn: parent
-                text: "Couldn't load this image"
+                text: ClarityStrings.mediaLoadError
                 color: "#FFFFFF"
-                font.pixelSize: Clarity.fontBodySmallSize
+                font.pixelSize: ClarityTokens.fontSize_bodySmall
             }
         }
     }
 
-    // Top-left HUD capsule: sender avatar, name, date
+    // Edge carousel chevrons
+    ClarityButton {
+        visible: root.hudVisible && root.currentIndex > 0
+        anchors.left: parent.left
+        anchors.verticalCenter: parent.verticalCenter
+        anchors.leftMargin: ClarityTokens.space_s16
+        variant: "icon"
+        onDarkSurface: true
+        implicitWidth: 40
+        implicitHeight: 40
+        cornerRadius: 20
+        iconSource: ClarityIcons.actionChevronLeft
+        accessibleLabel: ClarityStrings.mediaPrevious
+        onClicked: root.stepCarousel(-1)
+    }
+
+    ClarityButton {
+        visible: root.hudVisible && root.currentIndex + 1 < root.items.length
+        anchors.right: parent.right
+        anchors.verticalCenter: parent.verticalCenter
+        anchors.rightMargin: ClarityTokens.space_s16
+        variant: "icon"
+        onDarkSurface: true
+        implicitWidth: 40
+        implicitHeight: 40
+        cornerRadius: 20
+        iconSource: ClarityIcons.actionChevronRight
+        accessibleLabel: ClarityStrings.mediaNext
+        onClicked: root.stepCarousel(1)
+    }
+
+    // Top-left HUD capsule
     Rectangle {
         visible: root.hudVisible && root.currentItem !== null
         anchors.top: parent.top
         anchors.left: parent.left
-        anchors.margins: Clarity.s16
+        anchors.margins: ClarityTokens.space_s16
         radius: height / 2
-        color: Clarity.surfaceHud
+        color: ClarityTokens.surfaceHud
         implicitHeight: 40
-        implicitWidth: senderHudRow.implicitWidth + Clarity.s20
+        implicitWidth: senderHudRow.implicitWidth + ClarityTokens.space_s20
 
         Row {
             id: senderHudRow
             anchors.centerIn: parent
-            spacing: Clarity.s8
+            spacing: ClarityTokens.space_s8
 
             ClarityAvatar {
                 anchors.verticalCenter: parent.verticalCenter
                 monogram: root.currentItem ? (root.currentItem.senderMonogram || "?") : "?"
                 colorIndex: root.currentItem ? (root.currentItem.senderColorIndex || 0) : 0
-                size: Clarity.avatarCompact
-                ringColor: Clarity.surfaceStage
+                size: ClarityTokens.avatar_compact
+                ringColor: ClarityTokens.surfaceStage
             }
 
             Column {
                 anchors.verticalCenter: parent.verticalCenter
                 Text {
-                    text: root.currentItem ? (root.currentItem.senderName || Strings.headerUnknownPerson) : ""
+                    text: root.currentItem ? (root.currentItem.senderName || ClarityStrings.headerUnknownPerson) : ""
                     color: "#FFFFFF"
-                    font.pixelSize: Clarity.fontBodySmallSize
+                    font.pixelSize: ClarityTokens.fontSize_bodySmall
                     font.weight: Font.DemiBold
                 }
                 Text {
                     text: root.currentItem ? (root.currentItem.dateText || "") : ""
                     color: Qt.rgba(1, 1, 1, 0.72)
-                    font.pixelSize: Clarity.fontCaptionSize
+                    font.pixelSize: ClarityTokens.fontSize_caption
                 }
             }
         }
     }
 
-    // Top-right HUD capsule: -, Fit, 100%, +, pixel scale, Copy, Save As, Open With…, Close
+    // Top-right HUD capsule with real Lucide SVGs
     Rectangle {
         visible: root.hudVisible
         anchors.top: parent.top
         anchors.right: parent.right
-        anchors.margins: Clarity.s16
+        anchors.margins: ClarityTokens.space_s16
         radius: height / 2
-        color: Clarity.surfaceHud
+        color: ClarityTokens.surfaceHud
         implicitHeight: 40
-        implicitWidth: controlsHudRow.implicitWidth + Clarity.s16
+        implicitWidth: controlsHudRow.implicitWidth + ClarityTokens.space_s16
 
         Row {
             id: controlsHudRow
             anchors.centerIn: parent
-            spacing: Clarity.s4
+            spacing: ClarityTokens.space_s4
 
             ClarityButton {
                 variant: "icon"
                 onDarkSurface: true
-                text: "−"
-                accessibleLabel: "Zoom out"
+                iconSource: ClarityIcons.mediaZoomOut
+                accessibleLabel: ClarityStrings.mediaZoomOut
                 onClicked: root.setZoom(root.zoomScale / 1.25)
             }
 
@@ -317,15 +335,15 @@ Item {
                 anchors.verticalCenter: parent.verticalCenter
                 text: Math.round(root.zoomScale * 100) + "%"
                 color: "#FFFFFF"
-                font.pixelSize: Clarity.fontCaptionSize
+                font.pixelSize: ClarityTokens.fontSize_caption
                 font.weight: Font.Medium
             }
 
             ClarityButton {
                 variant: "icon"
                 onDarkSurface: true
-                text: "+"
-                accessibleLabel: "Zoom in"
+                iconSource: ClarityIcons.mediaZoomIn
+                accessibleLabel: ClarityStrings.mediaZoomIn
                 onClicked: root.setZoom(root.zoomScale * 1.25)
             }
 
@@ -333,7 +351,7 @@ Item {
                 variant: "ghost"
                 onDarkSurface: true
                 implicitHeight: 28
-                text: "Fit"
+                text: ClarityStrings.mediaFit
                 onClicked: root.resetToFit()
             }
 
@@ -341,46 +359,57 @@ Item {
                 variant: "ghost"
                 onDarkSurface: true
                 implicitHeight: 28
-                text: "100%"
+                text: ClarityStrings.mediaActualSize
                 onClicked: root.setZoom(1.0)
             }
 
             ClarityButton {
-                variant: "ghost"
+                variant: "icon"
                 onDarkSurface: true
-                implicitHeight: 28
-                text: "Save As…"
+                iconSource: ClarityIcons.messageCopy
+                accessibleLabel: ClarityStrings.mediaCopyImage
+                onClicked: if (root.currentItem) root.copyRequested(root.currentItem)
+            }
+
+            ClarityButton {
+                variant: "icon"
+                onDarkSurface: true
+                iconSource: ClarityIcons.mediaDownload
+                accessibleLabel: ClarityStrings.mediaSaveAs
                 onClicked: if (root.currentItem) root.saveAsRequested(root.currentItem)
             }
 
             ClarityButton {
                 variant: "icon"
                 onDarkSurface: true
-                iconName: "x"
-                accessibleLabel: Strings.inspectorClose
+                iconSource: ClarityIcons.actionClose
+                accessibleLabel: ClarityStrings.inspectorClose
                 onClicked: root.close()
             }
         }
     }
 
-    // Bottom-center HUD capsule: "3 of 27"
+    // Bottom-center HUD counter pill
     Rectangle {
         objectName: "lightboxCounterPill"
         visible: root.hudVisible && root.items.length > 0
         anchors.bottom: parent.bottom
         anchors.horizontalCenter: parent.horizontalCenter
-        anchors.bottomMargin: Clarity.s20
+        anchors.bottomMargin: ClarityTokens.space_s20
         radius: height / 2
-        color: Clarity.surfaceHud
+        color: ClarityTokens.surfaceHud
         implicitHeight: 30
-        implicitWidth: counterTxt.implicitWidth + Clarity.s20
+        implicitWidth: counterTxt.implicitWidth + ClarityTokens.space_s20
 
         Text {
             id: counterTxt
             anchors.centerIn: parent
-            text: (root.currentIndex + 1) + " of " + root.items.length
+            text: ClarityStrings.format(ClarityStrings.mediaPositionCounter, {
+                index: root.currentIndex + 1,
+                total: root.items.length
+            })
             color: "#FFFFFF"
-            font.pixelSize: Clarity.fontSecondarySize
+            font.pixelSize: ClarityTokens.fontSize_secondary
             font.weight: Font.Medium
         }
     }

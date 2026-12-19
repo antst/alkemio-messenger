@@ -1,4 +1,4 @@
-import QtQuick
+import QtQuick 6.8
 import QtQuick.Controls
 import Alkemio.Clarity
 import Alkemio.App
@@ -11,17 +11,17 @@ ApplicationWindow {
     height: 820
     minimumWidth: 1040
     minimumHeight: 620
-    title: AlkemioApp ? AlkemioApp.windowTitle : Strings.appName
-    color: Clarity.surfaceCanvas
+    title: AlkemioApp ? AlkemioApp.windowTitle : ClarityStrings.appName
+    color: ClarityTokens.surfaceCanvas
 
-    // Sync Clarity singleton theme tokens from AlkemioApp (OS portal + user override)
+    // Sync generated `ClarityTokens` & runtime `Clarity` from OS/user theme preferences.
     Binding {
-        target: Clarity
-        property: "darkMode"
+        target: ClarityTokens
+        property: "dark"
         value: AlkemioApp ? AlkemioApp.darkMode : false
     }
     Binding {
-        target: Clarity
+        target: ClarityTokens
         property: "highContrast"
         value: AlkemioApp ? AlkemioApp.highContrast : false
     }
@@ -31,21 +31,21 @@ ApplicationWindow {
         value: AlkemioApp ? AlkemioApp.reducedMotion : false
     }
 
-    // Cross-platform desktop shortcuts bound from generated `Commands`
+    // Cross-platform desktop shortcuts bound directly from generated `ClarityCommands`
     Shortcut {
-        sequence: Commands.nextChat
+        sequence: ClarityCommands.chord_nextChat
         onActivated: if (AlkemioApp && AlkemioApp.authState === "ready") AlkemioApp.selectNextRoom(1)
     }
     Shortcut {
-        sequence: Commands.previousChat
+        sequence: ClarityCommands.chord_previousChat
         onActivated: if (AlkemioApp && AlkemioApp.authState === "ready") AlkemioApp.selectNextRoom(-1)
     }
     Shortcut {
-        sequence: Commands.toggleChatInfo
+        sequence: ClarityCommands.chord_toggleChatInfo
         onActivated: if (AlkemioApp && AlkemioApp.authState === "ready") AlkemioApp.toggleInspector("info")
     }
     Shortcut {
-        sequence: Commands.quitApp
+        sequence: ClarityCommands.chord_quitApp
         onActivated: Qt.quit()
     }
 
@@ -61,38 +61,70 @@ ApplicationWindow {
         appController: AlkemioApp
     }
 
-    // Non-blocking auto-dismissing Clarity toast banner (Clarity §3.9)
+    // Full-window Media Lightbox overlay (opened interactively or via `--scene lightbox` visual QA)
+    MediaLightboxOverlay {
+        id: rootLightbox
+        objectName: "rootLightbox"
+    }
+
+    Component.onCompleted: {
+        if (typeof AlkemioInitialScene !== "undefined" && AlkemioInitialScene === "lightbox") {
+            rootLightbox.openAt([
+                {
+                    source: "qrc:/qt/qml/Alkemio/Clarity/resources/branding/alkemio-icon-512.png",
+                    width: 512,
+                    height: 512,
+                    senderName: "Maya Lin",
+                    senderMonogram: "ML",
+                    senderColorIndex: 1,
+                    dateText: "Today · 16:52",
+                    caption: "Alkemio Clarity desktop mark"
+                },
+                {
+                    source: "qrc:/qt/qml/Alkemio/Clarity/resources/branding/alkemio-icon-512.png",
+                    width: 512,
+                    height: 512,
+                    senderName: "Liam Patel",
+                    senderMonogram: "LP",
+                    senderColorIndex: 2,
+                    dateText: "Yesterday · 14:10",
+                    caption: "Design preview"
+                }
+            ], 0)
+        }
+    }
+
     ClarityCard {
         id: toastCard
         visible: AlkemioApp && AlkemioApp.hasToast
         anchors.horizontalCenter: parent.horizontalCenter
         anchors.bottom: parent.bottom
-        anchors.bottomMargin: Clarity.s20
-        width: Math.min(480, toastRow.implicitWidth + Clarity.s24)
-        height: Math.max(40, toastRow.implicitHeight + Clarity.s16)
-        surfaceColor: Clarity.surfaceOverlay
-        cornerRadius: Clarity.r14
+        anchors.bottomMargin: ClarityTokens.space_s20
+        width: Math.min(480, toastRow.implicitWidth + ClarityTokens.space_s24)
+        height: Math.max(40, toastRow.implicitHeight + ClarityTokens.space_s16)
+        surfaceColor: ClarityTokens.surfaceOverlay
+        cornerRadius: ClarityTokens.radius_r14
         elevation: 2
-        z: 100
+        z: 300
 
         Row {
             id: toastRow
             anchors.centerIn: parent
-            spacing: Clarity.s12
+            spacing: ClarityTokens.space_s12
 
             Text {
                 anchors.verticalCenter: parent.verticalCenter
                 text: AlkemioApp ? AlkemioApp.toastMessage : ""
-                color: Clarity.textPrimary
-                font.pixelSize: Clarity.fontBodySmallSize
+                color: ClarityTokens.textPrimary
+                font.pixelSize: ClarityTokens.fontSize_bodySmall
             }
 
             ClarityButton {
                 variant: "icon"
                 implicitWidth: 24
                 implicitHeight: 24
-                iconName: "x"
-                accessibleLabel: Strings.inspectorClose
+                iconSource: ClarityIcons.actionClose
+                accessibleLabel: ClarityStrings.inspectorClose
                 onClicked: if (AlkemioApp) AlkemioApp.dismissToast()
             }
         }

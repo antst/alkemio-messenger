@@ -1,7 +1,7 @@
-import QtQuick
+import QtQuick 6.8
 import QtQuick.Controls
 
-// Quiet folder chip & wrapping reaction pill (Clarity §3.6 & §6.2).
+// Quiet folder chip & wrapping reaction pill backed by `ClarityTokens`.
 AbstractButton {
     id: root
 
@@ -12,8 +12,8 @@ AbstractButton {
     property bool mutedBadge: false
     property string accessibleLabel: text
 
-    implicitHeight: 26
-    implicitWidth: pillRow.implicitWidth + Clarity.s16
+    implicitHeight: ClarityTokens.layout_reactionPillHeight
+    implicitWidth: pillRow.implicitWidth + ClarityTokens.space_s16
     hoverEnabled: true
     focusPolicy: Qt.StrongFocus
 
@@ -23,13 +23,13 @@ AbstractButton {
     background: Rectangle {
         radius: height / 2
         color: {
-            if (root.selected || root.ownReaction) return Clarity.surfaceSelected
-            if (root.down) return Clarity.surfacePressed
-            if (root.hovered) return Clarity.surfaceHover
-            return root.emoji.length > 0 ? Clarity.surfaceRaised : "transparent"
+            if (root.selected || root.ownReaction) return ClarityTokens.surfaceSelected
+            if (root.down) return ClarityTokens.surfacePressed
+            if (root.hovered) return ClarityTokens.surfaceHover
+            return root.emoji.length > 0 ? ClarityTokens.surfaceRaised : "transparent"
         }
         border.width: root.activeFocus ? 2 : (root.ownReaction ? 1 : 0)
-        border.color: Clarity.accent
+        border.color: ClarityTokens.accent
 
         Behavior on color {
             enabled: Clarity.fastMs > 0
@@ -57,8 +57,8 @@ AbstractButton {
                 visible: root.text.length > 0
                 anchors.verticalCenter: parent.verticalCenter
                 text: root.text
-                color: (root.selected || root.ownReaction) ? Clarity.accent : Clarity.textSecondary
-                font.pixelSize: Clarity.fontSecondarySize
+                color: (root.selected || root.ownReaction) ? ClarityTokens.accent : ClarityTokens.textSecondary
+                font.pixelSize: ClarityTokens.fontSize_secondary
                 font.weight: (root.selected || root.ownReaction) ? Font.DemiBold : Font.Medium
             }
 
@@ -66,9 +66,9 @@ AbstractButton {
                 visible: root.badgeCount > 0
                 anchors.verticalCenter: parent.verticalCenter
                 text: root.badgeCount > 99 ? "99+" : String(root.badgeCount)
-                color: root.mutedBadge ? Clarity.textTertiary : Clarity.accent
-                font.pixelSize: Clarity.fontBadgeSize
-                font.weight: Font.DemiBold
+                color: root.mutedBadge ? ClarityTokens.textTertiary : ClarityTokens.accent
+                font.pixelSize: ClarityTokens.fontSize_badge
+                font.weight: ClarityTokens.fontWeight_badge
             }
         }
     }

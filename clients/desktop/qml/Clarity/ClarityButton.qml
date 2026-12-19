@@ -1,52 +1,50 @@
-import QtQuick
+import QtQuick 6.8
 import QtQuick.Controls
 
-// Bespoke Clarity button (variants: "primary" | "secondary" | "ghost" | "danger" | "icon")
-// Always exposes Accessible.role and Accessible.name (Clarity §8.1 a11y gate).
+// Bespoke Clarity button backed 100% by `ClarityTokens` and `ClarityIcons`.
 AbstractButton {
     id: root
 
-    property string variant: "secondary"
-    property string iconName: ""
+    property string variant: "secondary" // "primary" | "secondary" | "ghost" | "link" | "danger" | "icon"
     property string iconSource: ""
     property string accessibleLabel: text
     property bool active: false
     property bool onDarkSurface: false
-    property int cornerRadius: variant === "icon" ? Clarity.r6 : Clarity.r10
+    property int cornerRadius: variant === "icon" ? ClarityTokens.radius_r6 : ClarityTokens.radius_r10
 
     implicitHeight: variant === "primary" ? 44 : (variant === "icon" ? 32 : 34)
-    implicitWidth: variant === "icon" ? 32 : Math.max(76, contentRow.implicitWidth + Clarity.s24)
+    implicitWidth: variant === "icon" ? 32 : Math.max(76, contentRow.implicitWidth + ClarityTokens.space_s24)
     focusPolicy: Qt.StrongFocus
     hoverEnabled: true
 
     Accessible.role: Accessible.Button
-    Accessible.name: accessibleLabel.length > 0 ? accessibleLabel : iconName
+    Accessible.name: accessibleLabel.length > 0 ? accessibleLabel : text
 
     readonly property color fillColor: !enabled
-        ? Clarity.surfaceRaised
+        ? ClarityTokens.surfaceRaised
         : (variant === "primary"
-            ? (down ? Qt.darker(Clarity.accent, 1.12) : (hovered ? Qt.darker(Clarity.accent, 1.05) : Clarity.accent))
+            ? (down ? Qt.darker(ClarityTokens.accent, 1.12) : (hovered ? Qt.darker(ClarityTokens.accent, 1.05) : ClarityTokens.accent))
             : (variant === "danger"
-                ? (down ? Qt.darker(Clarity.danger, 1.12) : (hovered ? Qt.darker(Clarity.danger, 1.05) : Clarity.danger))
+                ? (down ? Qt.darker(ClarityTokens.danger, 1.12) : (hovered ? Qt.darker(ClarityTokens.danger, 1.05) : ClarityTokens.danger))
                 : (variant === "secondary"
-                    ? (down ? Clarity.surfacePressed : (hovered ? Clarity.surfaceHover : Clarity.surfaceRaised))
-                    : (active ? Clarity.surfaceSelected : (down ? Clarity.surfacePressed : (hovered ? Clarity.surfaceHover : "transparent"))))))
+                    ? (down ? ClarityTokens.surfacePressed : (hovered ? ClarityTokens.surfaceHover : ClarityTokens.surfaceRaised))
+                    : (active ? ClarityTokens.surfaceSelected : (down ? ClarityTokens.surfacePressed : (hovered ? ClarityTokens.surfaceHover : "transparent"))))))
 
     readonly property color labelColor: !enabled
-        ? Clarity.textTertiary
+        ? ClarityTokens.textTertiary
         : (onDarkSurface
             ? "#FFFFFF"
             : ((variant === "primary" || variant === "danger")
-                ? Clarity.textOnAccent
+                ? ClarityTokens.textOnAccent
                 : (variant === "link"
-                    ? Clarity.textSecondary
-                    : (active ? Clarity.accent : Clarity.textPrimary))))
+                    ? ClarityTokens.textSecondary
+                    : (active ? ClarityTokens.accent : ClarityTokens.textPrimary))))
 
     background: Rectangle {
         radius: root.cornerRadius
         color: root.fillColor
         border.width: root.activeFocus ? 2 : (root.variant === "secondary" ? Clarity.hairline(Screen.devicePixelRatio) : 0)
-        border.color: root.activeFocus ? Clarity.accent : Clarity.separator
+        border.color: root.activeFocus ? ClarityTokens.accent : ClarityTokens.separator
 
         Behavior on color {
             enabled: Clarity.fastMs > 0
@@ -61,13 +59,12 @@ AbstractButton {
         Row {
             id: contentRow
             anchors.centerIn: parent
-            spacing: Clarity.s8
+            spacing: ClarityTokens.space_s8
 
             ClarityIcon {
-                visible: root.iconName.length > 0 || root.iconSource.length > 0
+                visible: root.iconSource.length > 0
                 anchors.verticalCenter: parent.verticalCenter
-                name: root.iconName
-                svgSource: root.iconSource
+                iconUrl: root.iconSource
                 color: root.labelColor
                 size: root.variant === "icon" ? 16 : 15
             }
@@ -77,7 +74,7 @@ AbstractButton {
                 anchors.verticalCenter: parent.verticalCenter
                 text: root.text
                 color: root.labelColor
-                font.pixelSize: root.variant === "primary" ? Clarity.fontBodySize : Clarity.fontBodySmallSize
+                font.pixelSize: root.variant === "primary" ? ClarityTokens.fontSize_body : ClarityTokens.fontSize_bodySmall
                 font.weight: root.variant === "primary" ? Font.DemiBold : Font.Medium
             }
         }

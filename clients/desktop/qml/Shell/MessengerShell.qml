@@ -1,10 +1,9 @@
-import QtQuick
+import QtQuick 6.8
 import QtQuick.Controls
 import QtQuick.Layouts
 import Alkemio.Clarity
 
-// Alkemio Clarity 3-column Desktop Shell (Clarity §2.4, §3.4, §3.5, §3.8, §6.2):
-// [64px Rail] | [Resizable 280-360px Sidebar] | [Flexible Canvas (680px text measure)] | [Optional 300-420px Inspector]
+// Alkemio Clarity 3-column Desktop Shell backed 100% by canonical ClarityTokens/Strings/Commands/Icons.
 Item {
     id: root
 
@@ -16,26 +15,26 @@ Item {
         anchors.fill: parent
         spacing: 0
 
-        // 1. Left Mode Rail (64 px, MVP shows Chats + theme toggle + own avatar; ready for Spaces/Activity/Calendar)
+        // 1. Left Mode Rail (64 px)
         Rectangle {
-            Layout.preferredWidth: Clarity.railWidth
+            Layout.preferredWidth: ClarityTokens.layout_railWidth
             Layout.fillHeight: true
-            color: Clarity.surfaceRail
+            color: ClarityTokens.surfaceRail
 
             ColumnLayout {
                 anchors.fill: parent
-                anchors.topMargin: Clarity.s12
-                anchors.bottomMargin: Clarity.s12
-                spacing: Clarity.s12
+                anchors.topMargin: ClarityTokens.space_s12
+                anchors.bottomMargin: ClarityTokens.space_s12
+                spacing: ClarityTokens.space_s12
 
                 Rectangle {
                     Layout.alignment: Qt.AlignHCenter
                     Layout.preferredWidth: 34
                     Layout.preferredHeight: 34
-                    radius: Clarity.r10
+                    radius: ClarityTokens.radius_r10
                     color: "#FFFFFF"
                     border.width: Clarity.hairline(Screen.devicePixelRatio)
-                    border.color: Clarity.separator
+                    border.color: ClarityTokens.separator
 
                     Image {
                         anchors.centerIn: parent
@@ -59,9 +58,9 @@ Item {
                         anchors.fill: parent
                         variant: "icon"
                         active: true
-                        cornerRadius: Clarity.r10
-                        iconName: "message-square"
-                        accessibleLabel: Strings.navChats
+                        cornerRadius: ClarityTokens.radius_r10
+                        iconSource: ClarityIcons.navChats
+                        accessibleLabel: ClarityStrings.navChats
                     }
 
                     ClarityBadge {
@@ -75,15 +74,14 @@ Item {
 
                 Item { Layout.fillHeight: true }
 
-                // Quick theme toggle (P1 per Clarity §7.2 for Linux desktop parity)
                 ClarityButton {
                     Layout.alignment: Qt.AlignHCenter
                     variant: "icon"
-                    iconName: Clarity.darkMode ? "sun" : "moon"
-                    accessibleLabel: Clarity.darkMode ? "Switch to Light Mode" : "Switch to Dark Mode"
+                    iconSource: ClarityIcons.navSettings
+                    accessibleLabel: ClarityStrings.navSettings
                     onClicked: {
                         if (root.appController) {
-                            root.appController.themePreference = Clarity.darkMode ? "light" : "dark"
+                            root.appController.themePreference = ClarityTokens.dark ? "light" : "dark"
                         }
                     }
                 }
@@ -92,9 +90,9 @@ Item {
                     Layout.alignment: Qt.AlignHCenter
                     monogram: "AM"
                     colorIndex: 0
-                    size: Clarity.avatarCompact
+                    size: ClarityTokens.avatar_compact
                     online: true
-                    ringColor: Clarity.surfaceRail
+                    ringColor: ClarityTokens.surfaceRail
                 }
             }
 
@@ -103,7 +101,7 @@ Item {
                 anchors.bottom: parent.bottom
                 anchors.right: parent.right
                 width: Clarity.hairline(Screen.devicePixelRatio)
-                color: Clarity.separator
+                color: ClarityTokens.separator
             }
         }
 
@@ -115,33 +113,32 @@ Item {
 
             handle: Rectangle {
                 implicitWidth: 1
-                color: Clarity.separator
+                color: ClarityTokens.separator
             }
 
             // 2. Contextual Sidebar (280-360 px, default 300 px)
             Rectangle {
-                SplitView.minimumWidth: Clarity.sidebarMinWidth
-                SplitView.preferredWidth: Clarity.sidebarDefaultWidth
-                SplitView.maximumWidth: Clarity.sidebarMaxWidth
+                SplitView.minimumWidth: ClarityTokens.layout_sidebarMinWidth
+                SplitView.preferredWidth: ClarityTokens.layout_sidebarDefaultWidth
+                SplitView.maximumWidth: ClarityTokens.layout_sidebarMaxWidth
                 SplitView.fillHeight: true
-                color: Clarity.surfaceSidebar
+                color: ClarityTokens.surfaceSidebar
 
                 ColumnLayout {
                     anchors.fill: parent
                     spacing: 0
 
-                    // Slim connection strip shown ONLY when not connected (Clarity §3.4)
                     Rectangle {
                         visible: root.appController && root.appController.syncBannerText.length > 0
                         Layout.fillWidth: true
                         Layout.preferredHeight: 28
-                        color: Clarity.warning
+                        color: ClarityTokens.warning
 
                         Text {
                             anchors.centerIn: parent
                             text: root.appController ? root.appController.syncBannerText : ""
                             color: "#FFFFFF"
-                            font.pixelSize: Clarity.fontSecondarySize
+                            font.pixelSize: ClarityTokens.fontSize_secondary
                             font.weight: Font.Medium
                         }
                     }
@@ -149,36 +146,36 @@ Item {
                     // 52 px Sidebar Header
                     Item {
                         Layout.fillWidth: true
-                        Layout.preferredHeight: Clarity.headerHeight
+                        Layout.preferredHeight: ClarityTokens.layout_headerHeight
 
                         RowLayout {
                             anchors.fill: parent
-                            anchors.leftMargin: Clarity.s16
-                            anchors.rightMargin: Clarity.s12
-                            spacing: Clarity.s8
+                            anchors.leftMargin: ClarityTokens.space_s16
+                            anchors.rightMargin: ClarityTokens.space_s12
+                            spacing: ClarityTokens.space_s8
 
                             Text {
                                 Layout.fillWidth: true
-                                text: Strings.navChats
-                                color: Clarity.textPrimary
-                                font.pixelSize: Clarity.fontTitleSize
-                                font.weight: Font.DemiBold
+                                text: ClarityStrings.navChats
+                                color: ClarityTokens.textPrimary
+                                font.pixelSize: ClarityTokens.fontSize_title
+                                font.weight: ClarityTokens.fontWeight_title
                             }
 
                             ClarityButton {
                                 variant: "icon"
-                                iconName: "square-pen"
-                                accessibleLabel: Strings.chatListNewChat
+                                iconSource: ClarityIcons.actionNewChat
+                                accessibleLabel: ClarityStrings.chatlistNewChat
                             }
                         }
                     }
 
-                    // Search field (30 px height, radius 10)
+                    // Search field
                     Item {
                         Layout.fillWidth: true
                         Layout.preferredHeight: 38
-                        Layout.leftMargin: Clarity.s12
-                        Layout.rightMargin: Clarity.s12
+                        Layout.leftMargin: ClarityTokens.space_s12
+                        Layout.rightMargin: ClarityTokens.space_s12
 
                         TextField {
                             id: chatSearchField
@@ -186,54 +183,54 @@ Item {
                             anchors.right: parent.right
                             anchors.verticalCenter: parent.verticalCenter
                             height: 30
-                            placeholderText: Strings.chatListSearchPlaceholder
-                            color: Clarity.textPrimary
-                            placeholderTextColor: Clarity.textTertiary
-                            font.pixelSize: Clarity.fontBodySmallSize
-                            leftPadding: Clarity.s12
+                            placeholderText: ClarityStrings.chatlistSearchPlaceholder
+                            color: ClarityTokens.textPrimary
+                            placeholderTextColor: ClarityTokens.textTertiary
+                            font.pixelSize: ClarityTokens.fontSize_bodySmall
+                            leftPadding: ClarityTokens.space_s12
                             rightPadding: 44
                             onTextChanged: {
                                 if (root.appController) root.appController.rooms.searchQuery = text
                             }
 
                             background: Rectangle {
-                                radius: Clarity.r10
-                                color: Clarity.surfaceRaised
+                                radius: ClarityTokens.radius_r10
+                                color: ClarityTokens.surfaceRaised
                                 border.width: chatSearchField.activeFocus ? 1.5 : 0
-                                border.color: Clarity.accent
+                                border.color: ClarityTokens.accent
                             }
 
                             Text {
                                 anchors.right: parent.right
-                                anchors.rightMargin: Clarity.s8
+                                anchors.rightMargin: ClarityTokens.space_s8
                                 anchors.verticalCenter: parent.verticalCenter
                                 visible: chatSearchField.text.length === 0
-                                text: Commands.quickSwitcher
-                                color: Clarity.textTertiary
-                                font.pixelSize: Clarity.fontCaptionSize
+                                text: ClarityCommands.chord_quickSwitcher
+                                color: ClarityTokens.textTertiary
+                                font.pixelSize: ClarityTokens.fontSize_caption
                             }
                         }
                     }
 
-                    // Unified quiet Folder Strip (34 px height, Clarity §6.2)
+                    // Unified quiet Folder Strip
                     Flickable {
                         Layout.fillWidth: true
                         Layout.preferredHeight: 34
-                        contentWidth: folderRow.implicitWidth + Clarity.s24
+                        contentWidth: folderRow.implicitWidth + ClarityTokens.space_s24
                         clip: true
 
                         Row {
                             id: folderRow
                             anchors.verticalCenter: parent.verticalCenter
-                            x: Clarity.s12
-                            spacing: Clarity.s4
+                            x: ClarityTokens.space_s12
+                            spacing: ClarityTokens.space_s4
 
                             Repeater {
                                 model: [
-                                    { key: "all", label: Strings.filterAll, count: 0 },
-                                    { key: "unread", label: Strings.filterUnread, count: root.appController ? root.appController.rooms.totalUnreadChats : 0 },
-                                    { key: "people", label: Strings.filterPeople, count: 0 },
-                                    { key: "groups", label: Strings.filterGroups, count: 0 }
+                                    { key: "all", label: ClarityStrings.filterAll, count: 0 },
+                                    { key: "unread", label: ClarityStrings.filterUnread, count: root.appController ? root.appController.rooms.totalUnreadChats : 0 },
+                                    { key: "people", label: ClarityStrings.filterPeople, count: 0 },
+                                    { key: "groups", label: ClarityStrings.filterGroups, count: 0 }
                                 ]
 
                                 ClarityPill {
@@ -251,17 +248,17 @@ Item {
                     Rectangle {
                         Layout.fillWidth: true
                         Layout.preferredHeight: Clarity.hairline(Screen.devicePixelRatio)
-                        color: Clarity.separator
+                        color: ClarityTokens.separator
                     }
 
-                    // Chat List (60 px rows, 44 px avatar, surfaceSelected without color inversion)
+                    // Chat List (60 px rows, 44 px avatar)
                     ListView {
                         id: chatListView
                         Layout.fillWidth: true
                         Layout.fillHeight: true
                         clip: true
-                        topMargin: Clarity.s4
-                        bottomMargin: Clarity.s8
+                        topMargin: ClarityTokens.space_s4
+                        bottomMargin: ClarityTokens.space_s8
                         model: root.appController ? root.appController.rooms : null
 
                         delegate: Item {
@@ -290,83 +287,83 @@ Item {
 
                             Rectangle {
                                 anchors.fill: parent
-                                anchors.leftMargin: Clarity.s8
-                                anchors.rightMargin: Clarity.s8
+                                anchors.leftMargin: ClarityTokens.space_s8
+                                anchors.rightMargin: ClarityTokens.space_s8
                                 anchors.topMargin: 1
                                 anchors.bottomMargin: 1
-                                radius: Clarity.r10
+                                radius: ClarityTokens.radius_r10
                                 color: chatRowDelegate.isSelected
-                                       ? Clarity.surfaceSelected
-                                       : (rowMouse.containsMouse ? Clarity.surfaceHover : "transparent")
+                                       ? ClarityTokens.surfaceSelected
+                                       : (rowMouse.containsMouse ? ClarityTokens.surfaceHover : "transparent")
 
                                 RowLayout {
                                     anchors.fill: parent
-                                    anchors.leftMargin: Clarity.s8
-                                    anchors.rightMargin: Clarity.s12
-                                    spacing: Clarity.s12
+                                    anchors.leftMargin: ClarityTokens.space_s8
+                                    anchors.rightMargin: ClarityTokens.space_s12
+                                    spacing: ClarityTokens.space_s12
 
                                     ClarityAvatar {
                                         mxcUri: chatRowDelegate.avatarMxc
                                         monogram: chatRowDelegate.avatarMonogram
                                         colorIndex: chatRowDelegate.avatarColorIndex
-                                        size: Clarity.avatarList
+                                        size: ClarityTokens.avatar_list
                                         online: chatRowDelegate.isOnline
-                                        ringColor: Clarity.surfaceSidebar
+                                        ringColor: ClarityTokens.surfaceSidebar
                                     }
 
                                     ColumnLayout {
                                         Layout.fillWidth: true
-                                        spacing: Clarity.s2
+                                        spacing: ClarityTokens.space_s2
 
                                         RowLayout {
                                             Layout.fillWidth: true
-                                            spacing: Clarity.s4
+                                            spacing: ClarityTokens.space_s4
 
                                             Text {
                                                 Layout.fillWidth: true
                                                 text: chatRowDelegate.title
-                                                color: Clarity.textPrimary
-                                                font.pixelSize: Clarity.fontRowTitleSize
-                                                font.weight: Font.DemiBold
+                                                color: ClarityTokens.textPrimary
+                                                font.pixelSize: ClarityTokens.fontSize_rowTitle
+                                                font.weight: ClarityTokens.fontWeight_rowTitle
                                                 elide: Text.ElideRight
                                             }
 
                                             ClarityIcon {
                                                 visible: chatRowDelegate.isMuted
-                                                name: "bell-off"
-                                                size: 12
-                                                color: Clarity.textTertiary
+                                                iconUrl: ClarityIcons.actionMute
+                                                size: 13
+                                                color: ClarityTokens.textTertiary
                                             }
 
                                             Text {
                                                 text: chatRowDelegate.timestampText
-                                                color: Clarity.textTertiary
-                                                font.pixelSize: Clarity.fontCaptionSize
+                                                color: ClarityTokens.textTertiary
+                                                font.pixelSize: ClarityTokens.fontSize_caption
                                             }
                                         }
 
                                         RowLayout {
                                             Layout.fillWidth: true
-                                            spacing: Clarity.s8
+                                            spacing: ClarityTokens.space_s8
 
                                             Text {
                                                 Layout.fillWidth: true
                                                 text: {
-                                                    if (chatRowDelegate.hasActiveCall) return Strings.chatListInCall
-                                                    if (chatRowDelegate.isTyping) return Strings.chatListTyping
+                                                    if (chatRowDelegate.hasActiveCall) return ClarityStrings.chatlistInCall
+                                                    if (chatRowDelegate.isTyping) return ClarityStrings.chatlistTyping
                                                     if (chatRowDelegate.draftText.length > 0) {
-                                                        return Strings.chatListDraftPrefix + " " + chatRowDelegate.draftText
+                                                        return ClarityStrings.chatlistDraftPrefix + " " + chatRowDelegate.draftText
                                                     }
                                                     return chatRowDelegate.preview
                                                 }
                                                 color: {
-                                                    if (chatRowDelegate.hasActiveCall) return Clarity.success
-                                                    if (chatRowDelegate.isTyping) return Clarity.accent
-                                                    if (chatRowDelegate.draftText.length > 0) return Clarity.danger
-                                                    if (chatRowDelegate.unreadCount > 0 && !chatRowDelegate.isMuted) return Clarity.textPrimary
-                                                    return Clarity.textSecondary
+                                                    if (chatRowDelegate.hasActiveCall) return ClarityTokens.success
+                                                    if (chatRowDelegate.isTyping) return ClarityTokens.accent
+                                                    if (chatRowDelegate.draftText.length > 0) return ClarityTokens.danger
+                                                    if (chatRowDelegate.unreadCount > 0 && !chatRowDelegate.isMuted) return ClarityTokens.textPrimary
+                                                    return ClarityTokens.textSecondary
                                                 }
-                                                font.pixelSize: Clarity.fontSecondarySize
+                                                font.pixelSize: ClarityTokens.fontSize_secondary
                                                 elide: Text.ElideRight
                                             }
 
@@ -383,9 +380,9 @@ Item {
 
                                             ClarityIcon {
                                                 visible: chatRowDelegate.isPinned && chatRowDelegate.unreadCount === 0 && !chatRowDelegate.isMarkedUnread
-                                                name: "pin"
-                                                size: 12
-                                                color: Clarity.textTertiary
+                                                iconUrl: ClarityIcons.actionPin
+                                                size: 13
+                                                color: ClarityTokens.textTertiary
                                             }
                                         }
                                     }
@@ -410,7 +407,7 @@ Item {
                 SplitView.fillWidth: true
                 SplitView.minimumWidth: 420
                 SplitView.fillHeight: true
-                color: Clarity.surfaceCanvas
+                color: ClarityTokens.surfaceCanvas
 
                 ColumnLayout {
                     anchors.fill: parent
@@ -419,20 +416,20 @@ Item {
                     // 52 px Chat Header
                     Item {
                         Layout.fillWidth: true
-                        Layout.preferredHeight: Clarity.headerHeight
+                        Layout.preferredHeight: ClarityTokens.layout_headerHeight
 
                         RowLayout {
                             anchors.fill: parent
-                            anchors.leftMargin: Clarity.s16
-                            anchors.rightMargin: Clarity.s12
-                            spacing: Clarity.s12
+                            anchors.leftMargin: ClarityTokens.space_s16
+                            anchors.rightMargin: ClarityTokens.space_s12
+                            spacing: ClarityTokens.space_s12
 
                             ClarityAvatar {
                                 monogram: root.appController ? root.appController.selectedRoomMonogram : ""
                                 colorIndex: root.appController ? root.appController.selectedRoomColorIndex : 0
-                                size: Clarity.avatarMessage
+                                size: ClarityTokens.avatar_message
                                 online: root.appController ? root.appController.selectedRoomIsOnline : false
-                                ringColor: Clarity.surfaceCanvas
+                                ringColor: ClarityTokens.surfaceCanvas
                             }
 
                             ColumnLayout {
@@ -442,9 +439,9 @@ Item {
                                 Text {
                                     Layout.fillWidth: true
                                     text: root.appController ? root.appController.selectedRoomTitle : ""
-                                    color: Clarity.textPrimary
-                                    font.pixelSize: Clarity.fontTitleSize
-                                    font.weight: Font.DemiBold
+                                    color: ClarityTokens.textPrimary
+                                    font.pixelSize: ClarityTokens.fontSize_title
+                                    font.weight: ClarityTokens.fontWeight_title
                                     elide: Text.ElideRight
                                 }
 
@@ -452,40 +449,39 @@ Item {
                                     visible: text.length > 0
                                     Layout.fillWidth: true
                                     text: root.appController ? root.appController.selectedRoomSubtitle : ""
-                                    color: Clarity.textSecondary
-                                    font.pixelSize: Clarity.fontSecondarySize
+                                    color: ClarityTokens.textSecondary
+                                    font.pixelSize: ClarityTokens.fontSize_secondary
                                     elide: Text.ElideRight
                                 }
                             }
 
-                            // Hide call icons while a live call banner is visible or in AI chats (Clarity §3.5 & §3.10)
                             ClarityButton {
                                 visible: root.appController && !root.appController.selectedRoomIsAi && !root.appController.selectedRoomHasActiveCall
                                 variant: "icon"
-                                iconName: "phone"
-                                accessibleLabel: Strings.headerVoiceCall
+                                iconSource: ClarityIcons.callPhone
+                                accessibleLabel: ClarityStrings.headerVoiceCall
                             }
 
                             ClarityButton {
                                 visible: root.appController && !root.appController.selectedRoomIsAi && !root.appController.selectedRoomHasActiveCall
                                 variant: "icon"
-                                iconName: "video"
-                                accessibleLabel: Strings.headerVideoCall
+                                iconSource: ClarityIcons.callVideo
+                                accessibleLabel: ClarityStrings.headerVideoCall
                             }
 
                             ClarityButton {
                                 variant: "icon"
-                                iconName: "search"
+                                iconSource: ClarityIcons.actionSearch
                                 active: root.appController && root.appController.inspectorMode === "search"
-                                accessibleLabel: Strings.headerSearchInChat
+                                accessibleLabel: ClarityStrings.headerSearchInChat
                                 onClicked: if (root.appController) root.appController.toggleInspector("search")
                             }
 
                             ClarityButton {
                                 variant: "icon"
-                                iconName: "info"
+                                iconSource: ClarityIcons.messageInfo
                                 active: root.appController && root.appController.inspectorMode === "info"
-                                accessibleLabel: Strings.headerChatInfo
+                                accessibleLabel: ClarityStrings.headerChatInfo
                                 onClicked: if (root.appController) root.appController.toggleInspector("info")
                             }
                         }
@@ -495,34 +491,34 @@ Item {
                             anchors.right: parent.right
                             anchors.bottom: parent.bottom
                             height: Clarity.hairline(Screen.devicePixelRatio)
-                            color: Clarity.separator
+                            color: ClarityTokens.separator
                         }
                     }
 
-                    // Calm 36 px Active Call Strip (10% success tint, Clarity §3.5)
+                    // Calm 36 px Active Call Strip (10% success tint)
                     Rectangle {
                         visible: root.appController && root.appController.selectedRoomHasActiveCall
                         Layout.fillWidth: true
                         Layout.preferredHeight: 36
-                        color: Qt.rgba(Clarity.success.r, Clarity.success.g, Clarity.success.b, 0.10)
+                        color: Qt.rgba(ClarityTokens.success.r, ClarityTokens.success.g, ClarityTokens.success.b, 0.10)
 
                         RowLayout {
                             anchors.fill: parent
-                            anchors.leftMargin: Clarity.s16
-                            anchors.rightMargin: Clarity.s16
-                            spacing: Clarity.s12
+                            anchors.leftMargin: ClarityTokens.space_s16
+                            anchors.rightMargin: ClarityTokens.space_s16
+                            spacing: ClarityTokens.space_s12
 
                             ClarityIcon {
-                                name: "phone"
-                                size: 14
-                                color: Clarity.success
+                                iconUrl: ClarityIcons.callPhone
+                                size: 15
+                                color: ClarityTokens.success
                             }
 
                             Text {
                                 Layout.fillWidth: true
                                 text: root.appController ? root.appController.selectedRoomCallSummary : ""
-                                color: Clarity.textPrimary
-                                font.pixelSize: Clarity.fontBodySmallSize
+                                color: ClarityTokens.textPrimary
+                                font.pixelSize: ClarityTokens.fontSize_bodySmall
                                 font.weight: Font.Medium
                                 elide: Text.ElideRight
                             }
@@ -539,11 +535,11 @@ Item {
                             anchors.right: parent.right
                             anchors.bottom: parent.bottom
                             height: Clarity.hairline(Screen.devicePixelRatio)
-                            color: Clarity.separator
+                            color: ClarityTokens.separator
                         }
                     }
 
-                    // Virtualised Flat-Grouped Timeline (680 px reading measure) + timeline-level HoverToolbar
+                    // Virtualised Flat-Grouped Timeline + timeline-level HoverToolbar & ReactorFlyout
                     Item {
                         Layout.fillWidth: true
                         Layout.fillHeight: true
@@ -552,227 +548,221 @@ Item {
                             id: timelineListView
                             anchors.fill: parent
                             clip: true
-                            topMargin: Clarity.s12
-                            bottomMargin: Clarity.s16
+                            topMargin: ClarityTokens.space_s12
+                            bottomMargin: ClarityTokens.space_s16
                             model: root.appController ? root.appController.timeline : null
                             onContentYChanged: timelineHoverToolbar.hideImmediately()
 
-                        delegate: Item {
-                            id: msgDelegate
-                            required property string messageId
-                            required property string senderName
-                            required property string senderAvatarMxc
-                            required property string senderAvatarMonogram
-                            required property int senderAvatarColorIndex
-                            required property string timeText
-                            required property string bodyPlain
-                            required property bool isEdited
-                            required property bool mentionsMe
-                            required property int threadReplyCount
-                            required property var reactions
-                            required property bool isGroupStart
-                            required property bool showDateSeparator
-                            required property string dateLabel
-                            required property bool showUnreadDivider
+                            delegate: Item {
+                                id: msgDelegate
+                                required property string messageId
+                                required property string senderName
+                                required property string senderAvatarMxc
+                                required property string senderAvatarMonogram
+                                required property int senderAvatarColorIndex
+                                required property string timeText
+                                required property string bodyPlain
+                                required property bool isEdited
+                                required property bool mentionsMe
+                                required property int threadReplyCount
+                                required property var reactions
+                                required property bool isGroupStart
+                                required property bool showDateSeparator
+                                required property string dateLabel
+                                required property bool showUnreadDivider
 
-                            width: ListView.view.width
-                            implicitHeight: msgCol.implicitHeight
-                            height: implicitHeight
+                                width: ListView.view.width
+                                implicitHeight: msgCol.implicitHeight
+                                height: implicitHeight
 
-                            Column {
-                                id: msgCol
-                                width: parent.width
-
-                                // Date pill separator
-                                Item {
-                                    visible: msgDelegate.showDateSeparator
+                                Column {
+                                    id: msgCol
                                     width: parent.width
-                                    height: 32
 
-                                    Rectangle {
-                                        anchors.centerIn: parent
-                                        radius: height / 2
-                                        color: Clarity.surfaceRaised
-                                        implicitHeight: 22
-                                        implicitWidth: dateTxt.implicitWidth + Clarity.s16
-
-                                        Text {
-                                            id: dateTxt
-                                            anchors.centerIn: parent
-                                            text: msgDelegate.dateLabel
-                                            color: Clarity.textSecondary
-                                            font.pixelSize: Clarity.fontCaptionSize
-                                            font.weight: Font.Medium
-                                        }
-                                    }
-                                }
-
-                                // Unread divider (hairline + right-aligned "New messages", Clarity §3.5)
-                                Item {
-                                    visible: msgDelegate.showUnreadDivider
-                                    width: parent.width
-                                    height: 24
-
-                                    RowLayout {
-                                        anchors.fill: parent
-                                        anchors.leftMargin: Clarity.rowGutter
-                                        anchors.rightMargin: Clarity.rowGutter
-                                        spacing: Clarity.s8
+                                    Item {
+                                        visible: msgDelegate.showDateSeparator
+                                        width: parent.width
+                                        height: 32
 
                                         Rectangle {
-                                            Layout.fillWidth: true
-                                            Layout.preferredHeight: Clarity.hairline(Screen.devicePixelRatio)
-                                            color: Clarity.accent
-                                        }
+                                            anchors.centerIn: parent
+                                            radius: height / 2
+                                            color: ClarityTokens.surfaceRaised
+                                            implicitHeight: 22
+                                            implicitWidth: dateTxt.implicitWidth + ClarityTokens.space_s16
 
-                                        Text {
-                                            text: Strings.timelineNewMessages
-                                            color: Clarity.accent
-                                            font.pixelSize: Clarity.fontCaptionSize
-                                            font.weight: Font.Medium
-                                        }
-                                    }
-                                }
-
-                                // Full-bleed flat message band
-                                Rectangle {
-                                    width: parent.width
-                                    implicitHeight: rowBody.implicitHeight + (msgDelegate.isGroupStart ? Clarity.s12 : Clarity.s2) + Clarity.s4
-                                    height: implicitHeight
-                                    color: msgDelegate.mentionsMe
-                                           ? Qt.rgba(Clarity.accent.r, Clarity.accent.g, Clarity.accent.b, 0.08)
-                                           : (msgHover.hovered ? Clarity.surfaceHover : "transparent")
-
-                                    HoverHandler {
-                                        id: msgHover
-                                        onHoveredChanged: {
-                                            if (hovered) {
-                                                const pt = parent.mapToItem(timelineListView, 0, 0)
-                                                timelineHoverToolbar.requestShow(msgDelegate.messageId, pt.y)
-                                            } else {
-                                                timelineHoverToolbar.requestHide()
+                                            Text {
+                                                id: dateTxt
+                                                anchors.centerIn: parent
+                                                text: msgDelegate.dateLabel
+                                                color: ClarityTokens.textSecondary
+                                                font.pixelSize: ClarityTokens.fontSize_caption
+                                                font.weight: ClarityTokens.fontWeight_caption
                                             }
                                         }
                                     }
 
-                                    // 2 px leading accent bar for mentions
+                                    Item {
+                                        visible: msgDelegate.showUnreadDivider
+                                        width: parent.width
+                                        height: 24
+
+                                        RowLayout {
+                                            anchors.fill: parent
+                                            anchors.leftMargin: ClarityTokens.layout_rowGutter
+                                            anchors.rightMargin: ClarityTokens.layout_rowGutter
+                                            spacing: ClarityTokens.space_s8
+
+                                            Rectangle {
+                                                Layout.fillWidth: true
+                                                Layout.preferredHeight: Clarity.hairline(Screen.devicePixelRatio)
+                                                color: ClarityTokens.accent
+                                            }
+
+                                            Text {
+                                                text: ClarityStrings.timelineNewMessages
+                                                color: ClarityTokens.accent
+                                                font.pixelSize: ClarityTokens.fontSize_caption
+                                                font.weight: ClarityTokens.fontWeight_caption
+                                            }
+                                        }
+                                    }
+
                                     Rectangle {
-                                        visible: msgDelegate.mentionsMe
-                                        anchors.left: parent.left
-                                        anchors.top: parent.top
-                                        anchors.bottom: parent.bottom
-                                        width: 2
-                                        color: Clarity.accent
-                                    }
+                                        width: parent.width
+                                        implicitHeight: rowBody.implicitHeight + (msgDelegate.isGroupStart ? ClarityTokens.space_s12 : ClarityTokens.space_s2) + ClarityTokens.space_s4
+                                        height: implicitHeight
+                                        color: msgDelegate.mentionsMe
+                                               ? Qt.rgba(ClarityTokens.accent.r, ClarityTokens.accent.g, ClarityTokens.accent.b, 0.08)
+                                               : (msgHover.hovered ? ClarityTokens.surfaceHover : "transparent")
 
-                                    Row {
-                                        id: rowBody
-                                        x: Clarity.rowGutter
-                                        y: msgDelegate.isGroupStart ? Clarity.s12 : Clarity.s2
-                                        width: Math.min(parent.width - Clarity.rowGutter * 2, Clarity.textMeasure + Clarity.avatarMessage + Clarity.s12)
-                                        spacing: Clarity.s12
-
-                                        // 36 px avatar gutter (shows avatar on group start, hover timestamp on continuations)
-                                        Item {
-                                            width: Clarity.avatarMessage
-                                            height: msgDelegate.isGroupStart ? Clarity.avatarMessage : Clarity.fontBodyLineHeight
-
-                                            ClarityAvatar {
-                                                visible: msgDelegate.isGroupStart
-                                                anchors.top: parent.top
-                                                mxcUri: msgDelegate.senderAvatarMxc
-                                                monogram: msgDelegate.senderAvatarMonogram
-                                                colorIndex: msgDelegate.senderAvatarColorIndex
-                                                size: Clarity.avatarMessage
-                                                ringColor: Clarity.surfaceCanvas
-                                            }
-
-                                            Text {
-                                                visible: !msgDelegate.isGroupStart && msgHover.hovered
-                                                anchors.right: parent.right
-                                                anchors.verticalCenter: parent.verticalCenter
-                                                text: msgDelegate.timeText
-                                                color: Clarity.textTertiary
-                                                font.pixelSize: Clarity.fontCaptionSize
+                                        HoverHandler {
+                                            id: msgHover
+                                            onHoveredChanged: {
+                                                if (hovered) {
+                                                    const pt = parent.mapToItem(timelineListView, 0, 0)
+                                                    timelineHoverToolbar.requestShow(msgDelegate.messageId, pt.y)
+                                                } else {
+                                                    timelineHoverToolbar.requestHide()
+                                                }
                                             }
                                         }
 
-                                        // Content column capped at 680 px measure
-                                        Column {
-                                            width: Math.min(parent.width - Clarity.avatarMessage - Clarity.s12, Clarity.textMeasure)
-                                            spacing: Clarity.s4
+                                        Rectangle {
+                                            visible: msgDelegate.mentionsMe
+                                            anchors.left: parent.left
+                                            anchors.top: parent.top
+                                            anchors.bottom: parent.bottom
+                                            width: 2
+                                            color: ClarityTokens.accent
+                                        }
 
-                                            // Sender header on group start
-                                            Row {
-                                                visible: msgDelegate.isGroupStart
-                                                spacing: Clarity.s8
+                                        Row {
+                                            id: rowBody
+                                            x: ClarityTokens.layout_rowGutter
+                                            y: msgDelegate.isGroupStart ? ClarityTokens.space_s12 : ClarityTokens.space_s2
+                                            width: Math.min(parent.width - ClarityTokens.layout_rowGutter * 2,
+                                                            ClarityTokens.layout_textMeasure + ClarityTokens.avatar_message + ClarityTokens.space_s12)
+                                            spacing: ClarityTokens.space_s12
 
-                                                Text {
-                                                    text: msgDelegate.senderName
-                                                    color: Clarity.textPrimary
-                                                    font.pixelSize: Clarity.fontRowTitleSize
-                                                    font.weight: Font.DemiBold
+                                            Item {
+                                                width: ClarityTokens.avatar_message
+                                                height: msgDelegate.isGroupStart ? ClarityTokens.avatar_message : ClarityTokens.lineHeight_body
+
+                                                ClarityAvatar {
+                                                    visible: msgDelegate.isGroupStart
+                                                    anchors.top: parent.top
+                                                    mxcUri: msgDelegate.senderAvatarMxc
+                                                    monogram: msgDelegate.senderAvatarMonogram
+                                                    colorIndex: msgDelegate.senderAvatarColorIndex
+                                                    size: ClarityTokens.avatar_message
+                                                    ringColor: ClarityTokens.surfaceCanvas
                                                 }
 
                                                 Text {
-                                                    anchors.baseline: parent.children[0].baseline
+                                                    visible: !msgDelegate.isGroupStart && msgHover.hovered
+                                                    anchors.right: parent.right
+                                                    anchors.verticalCenter: parent.verticalCenter
                                                     text: msgDelegate.timeText
-                                                    color: Clarity.textSecondary
-                                                    font.pixelSize: Clarity.fontCaptionSize
+                                                    color: ClarityTokens.textTertiary
+                                                    font.pixelSize: ClarityTokens.fontSize_caption
                                                 }
                                             }
 
-                                            // Body text + inline "(edited)"
-                                            Text {
-                                                width: parent.width
-                                                text: msgDelegate.isEdited
-                                                      ? (msgDelegate.bodyPlain + " " + Strings.timelineEdited)
-                                                      : msgDelegate.bodyPlain
-                                                color: Clarity.textPrimary
-                                                font.pixelSize: Clarity.fontBodySize
-                                                lineHeight: Clarity.fontBodyLineHeight
-                                                lineHeightMode: Text.FixedHeight
-                                                wrapMode: Text.Wrap
-                                            }
+                                            Column {
+                                                width: Math.min(parent.width - ClarityTokens.avatar_message - ClarityTokens.space_s12,
+                                                                ClarityTokens.layout_textMeasure)
+                                                spacing: ClarityTokens.space_s4
 
-                                            // Wrapping reaction pills (Clarity §3.6 — Flow never squishes emoji & count)
-                                            Flow {
-                                                visible: msgDelegate.reactions && msgDelegate.reactions.length > 0
-                                                width: parent.width
-                                                spacing: Clarity.s4
+                                                Row {
+                                                    visible: msgDelegate.isGroupStart
+                                                    spacing: ClarityTokens.space_s8
 
-                                                Repeater {
-                                                    model: msgDelegate.reactions
+                                                    Text {
+                                                        text: msgDelegate.senderName
+                                                        color: ClarityTokens.textPrimary
+                                                        font.pixelSize: ClarityTokens.fontSize_rowTitle
+                                                        font.weight: ClarityTokens.fontWeight_rowTitle
+                                                    }
 
-                                                    ClarityPill {
-                                                        id: reactionPillBtn
-                                                        emoji: modelData.key
-                                                        badgeCount: modelData.count
-                                                        ownReaction: modelData.reactedByMe
-                                                        onClicked: {
-                                                            if (root.appController) {
-                                                                root.appController.toggleReaction(msgDelegate.messageId, modelData.key)
-                                                            }
-                                                        }
+                                                    Text {
+                                                        anchors.baseline: parent.children[0].baseline
+                                                        text: msgDelegate.timeText
+                                                        color: ClarityTokens.textSecondary
+                                                        font.pixelSize: ClarityTokens.fontSize_caption
+                                                    }
+                                                }
 
-                                                        TapHandler {
-                                                            acceptedButtons: Qt.RightButton
-                                                            onTapped: {
-                                                                const allItems = []
-                                                                const rxList = msgDelegate.reactions || []
-                                                                for (let i = 0; i < rxList.length; ++i) {
-                                                                    const names = rxList[i].sampleNames || []
-                                                                    for (let j = 0; j < names.length; ++j) {
-                                                                        allItems.push({
-                                                                            emoji: rxList[i].key,
-                                                                            displayName: names[j],
-                                                                            isSelf: names[j] === "You",
-                                                                            monogram: names[j].slice(0, 2).toUpperCase(),
-                                                                            colorIndex: (i + j) % 8
-                                                                        })
-                                                                    }
+                                                Text {
+                                                    width: parent.width
+                                                    text: msgDelegate.isEdited
+                                                          ? (msgDelegate.bodyPlain + " " + ClarityStrings.timelineEdited)
+                                                          : msgDelegate.bodyPlain
+                                                    color: ClarityTokens.textPrimary
+                                                    font.pixelSize: ClarityTokens.fontSize_body
+                                                    lineHeight: ClarityTokens.lineHeight_body
+                                                    lineHeightMode: Text.FixedHeight
+                                                    wrapMode: Text.Wrap
+                                                }
+
+                                                Flow {
+                                                    visible: msgDelegate.reactions && msgDelegate.reactions.length > 0
+                                                    width: parent.width
+                                                    spacing: ClarityTokens.space_s4
+
+                                                    Repeater {
+                                                        model: msgDelegate.reactions
+
+                                                        ClarityPill {
+                                                            id: reactionPillBtn
+                                                            emoji: modelData.key
+                                                            badgeCount: modelData.count
+                                                            ownReaction: modelData.reactedByMe
+                                                            onClicked: {
+                                                                if (root.appController) {
+                                                                    root.appController.toggleReaction(msgDelegate.messageId, modelData.key)
                                                                 }
-                                                                reactorFlyout.openForPill(reactionPillBtn, allItems, modelData.key)
+                                                            }
+
+                                                            TapHandler {
+                                                                acceptedButtons: Qt.RightButton
+                                                                onTapped: {
+                                                                    const allItems = []
+                                                                    const rxList = msgDelegate.reactions || []
+                                                                    for (let i = 0; i < rxList.length; ++i) {
+                                                                        const names = rxList[i].sampleNames || []
+                                                                        for (let j = 0; j < names.length; ++j) {
+                                                                            allItems.push({
+                                                                                emoji: rxList[i].key,
+                                                                                displayName: names[j],
+                                                                                isSelf: names[j] === "You",
+                                                                                monogram: names[j].slice(0, 2).toUpperCase(),
+                                                                                colorIndex: (i + j) % 8
+                                                                            })
+                                                                        }
+                                                                    }
+                                                                    reactorFlyout.openForPill(reactionPillBtn, allItems, modelData.key)
+                                                                }
                                                             }
                                                         }
                                                     }
@@ -782,7 +772,6 @@ Item {
                                     }
                                 }
                             }
-                        }
                         }
 
                         HoverToolbar {
@@ -797,30 +786,30 @@ Item {
                         }
                     }
 
-                    // Unified ComposerBar (Clarity §3.8: hairline top, radius-14 raised field, symmetric 12 px insets)
+                    // Unified ComposerBar
                     Rectangle {
                         Layout.fillWidth: true
-                        Layout.preferredHeight: Math.max(60, composerRow.implicitHeight + Clarity.s24)
-                        color: Clarity.surfaceCanvas
+                        Layout.preferredHeight: Math.max(60, composerRow.implicitHeight + ClarityTokens.space_s24)
+                        color: ClarityTokens.surfaceCanvas
 
                         Rectangle {
                             anchors.top: parent.top
                             anchors.left: parent.left
                             anchors.right: parent.right
                             height: Clarity.hairline(Screen.devicePixelRatio)
-                            color: Clarity.separator
+                            color: ClarityTokens.separator
                         }
 
                         RowLayout {
                             id: composerRow
                             anchors.fill: parent
-                            anchors.margins: Clarity.s12
-                            spacing: Clarity.s8
+                            anchors.margins: ClarityTokens.space_s12
+                            spacing: ClarityTokens.space_s8
 
                             ClarityButton {
                                 variant: "icon"
-                                iconName: "plus"
-                                accessibleLabel: "Attach"
+                                iconSource: ClarityIcons.actionPlus
+                                accessibleLabel: ClarityStrings.composerAttachFile
                             }
 
                             TextField {
@@ -828,19 +817,19 @@ Item {
                                 Layout.fillWidth: true
                                 Layout.minimumHeight: 36
                                 placeholderText: root.appController && root.appController.selectedRoomTitle.length > 0
-                                                 ? Strings.format(Strings.composerPlaceholderChat, { name: root.appController.selectedRoomTitle })
-                                                 : Strings.composerPlaceholderChat
-                                color: Clarity.textPrimary
-                                placeholderTextColor: Clarity.textTertiary
-                                font.pixelSize: Clarity.fontBodySize
-                                leftPadding: Clarity.s12
-                                rightPadding: Clarity.s12
+                                                 ? ClarityStrings.format(ClarityStrings.composerPlaceholderChat, { name: root.appController.selectedRoomTitle })
+                                                 : ClarityStrings.composerPlaceholderChat
+                                color: ClarityTokens.textPrimary
+                                placeholderTextColor: ClarityTokens.textTertiary
+                                font.pixelSize: ClarityTokens.fontSize_body
+                                leftPadding: ClarityTokens.space_s12
+                                rightPadding: ClarityTokens.space_s12
 
                                 background: Rectangle {
-                                    radius: Clarity.r14
-                                    color: Clarity.surfaceRaised
+                                    radius: ClarityTokens.radius_r14
+                                    color: ClarityTokens.surfaceRaised
                                     border.width: composerInput.activeFocus ? 1.5 : Clarity.hairline(Screen.devicePixelRatio)
-                                    border.color: composerInput.activeFocus ? Clarity.accent : Clarity.separator
+                                    border.color: composerInput.activeFocus ? ClarityTokens.accent : ClarityTokens.separator
                                 }
 
                                 onAccepted: sendBtn.clicked()
@@ -853,7 +842,7 @@ Item {
                                 implicitHeight: 32
                                 cornerRadius: 16
                                 enabled: composerInput.text.trim().length > 0
-                                iconName: "send"
+                                iconSource: ClarityIcons.composerSend
                                 accessibleLabel: "Send"
                                 onClicked: {
                                     if (root.appController && composerInput.text.trim().length > 0) {
@@ -867,14 +856,14 @@ Item {
                 }
             }
 
-            // 4. Optional Collapsible Trailing Inspector (300-420 px, default 340 px)
+            // 4. Optional Collapsible Trailing Inspector
             Rectangle {
                 visible: root.inspectorOpen
-                SplitView.minimumWidth: Clarity.inspectorMinWidth
-                SplitView.preferredWidth: Clarity.inspectorDefaultWidth
-                SplitView.maximumWidth: Clarity.inspectorMaxWidth
+                SplitView.minimumWidth: ClarityTokens.layout_inspectorMinWidth
+                SplitView.preferredWidth: ClarityTokens.layout_inspectorDefaultWidth
+                SplitView.maximumWidth: ClarityTokens.layout_inspectorMaxWidth
                 SplitView.fillHeight: true
-                color: Clarity.surfaceSidebar
+                color: ClarityTokens.surfaceSidebar
 
                 ColumnLayout {
                     anchors.fill: parent
@@ -882,27 +871,27 @@ Item {
 
                     Item {
                         Layout.fillWidth: true
-                        Layout.preferredHeight: Clarity.headerHeight
+                        Layout.preferredHeight: ClarityTokens.layout_headerHeight
 
                         RowLayout {
                             anchors.fill: parent
-                            anchors.leftMargin: Clarity.s16
-                            anchors.rightMargin: Clarity.s12
+                            anchors.leftMargin: ClarityTokens.space_s16
+                            anchors.rightMargin: ClarityTokens.space_s12
 
                             Text {
                                 Layout.fillWidth: true
                                 text: root.appController && root.appController.inspectorMode === "search"
-                                      ? Strings.inspectorSearch
-                                      : Strings.inspectorChatInfo
-                                color: Clarity.textPrimary
-                                font.pixelSize: Clarity.fontTitleSize
-                                font.weight: Font.DemiBold
+                                      ? ClarityStrings.inspectorSearch
+                                      : ClarityStrings.inspectorChatInfo
+                                color: ClarityTokens.textPrimary
+                                font.pixelSize: ClarityTokens.fontSize_title
+                                font.weight: ClarityTokens.fontWeight_title
                             }
 
                             ClarityButton {
                                 variant: "icon"
-                                iconName: "x"
-                                accessibleLabel: Strings.inspectorClose
+                                iconSource: ClarityIcons.actionClose
+                                accessibleLabel: ClarityStrings.inspectorClose
                                 onClicked: if (root.appController) root.appController.setInspectorMode("")
                             }
                         }
@@ -912,39 +901,41 @@ Item {
                             anchors.right: parent.right
                             anchors.bottom: parent.bottom
                             height: Clarity.hairline(Screen.devicePixelRatio)
-                            color: Clarity.separator
+                            color: ClarityTokens.separator
                         }
                     }
 
                     ColumnLayout {
                         Layout.fillWidth: true
                         Layout.fillHeight: true
-                        Layout.margins: Clarity.s16
-                        spacing: Clarity.s16
+                        Layout.margins: ClarityTokens.space_s16
+                        spacing: ClarityTokens.space_s16
 
                         ClarityAvatar {
                             Layout.alignment: Qt.AlignHCenter
                             monogram: root.appController ? root.appController.selectedRoomMonogram : ""
                             colorIndex: root.appController ? root.appController.selectedRoomColorIndex : 0
-                            size: Clarity.avatarInfo
-                            ringColor: Clarity.surfaceSidebar
+                            size: ClarityTokens.avatar_info
+                            ringColor: ClarityTokens.surfaceSidebar
                         }
 
                         Text {
                             Layout.fillWidth: true
                             horizontalAlignment: Text.AlignHCenter
                             text: root.appController ? root.appController.selectedRoomTitle : ""
-                            color: Clarity.textPrimary
-                            font.pixelSize: Clarity.fontTitleSize
-                            font.weight: Font.DemiBold
+                            color: ClarityTokens.textPrimary
+                            font.pixelSize: ClarityTokens.fontSize_title
+                            font.weight: ClarityTokens.fontWeight_title
                         }
 
                         Text {
                             visible: root.appController && root.appController.members.count > 0
-                            text: Strings.inspectorPeople + " (" + (root.appController ? root.appController.members.count : 0) + ")"
-                            color: Clarity.textSecondary
-                            font.pixelSize: Clarity.fontCaptionSize
-                            font.weight: Font.Medium
+                            text: ClarityStrings.format(ClarityStrings.headerPeopleCount, {
+                                count: root.appController ? root.appController.members.count : 0
+                            })
+                            color: ClarityTokens.textSecondary
+                            font.pixelSize: ClarityTokens.fontSize_caption
+                            font.weight: ClarityTokens.fontWeight_caption
                         }
 
                         ListView {
@@ -965,29 +956,29 @@ Item {
 
                                 RowLayout {
                                     anchors.fill: parent
-                                    spacing: Clarity.s8
+                                    spacing: ClarityTokens.space_s8
 
                                     ClarityAvatar {
                                         monogram: avatarMonogram
                                         colorIndex: avatarColorIndex
-                                        size: Clarity.avatarCompact
+                                        size: ClarityTokens.avatar_compact
                                         online: isOnline
-                                        ringColor: Clarity.surfaceSidebar
+                                        ringColor: ClarityTokens.surfaceSidebar
                                     }
 
                                     Text {
                                         Layout.fillWidth: true
                                         text: displayName
-                                        color: Clarity.textPrimary
-                                        font.pixelSize: Clarity.fontBodySmallSize
+                                        color: ClarityTokens.textPrimary
+                                        font.pixelSize: ClarityTokens.fontSize_bodySmall
                                         elide: Text.ElideRight
                                     }
 
                                     Text {
                                         visible: roleLabel.length > 0
                                         text: roleLabel
-                                        color: Clarity.textTertiary
-                                        font.pixelSize: Clarity.fontCaptionSize
+                                        color: ClarityTokens.textTertiary
+                                        font.pixelSize: ClarityTokens.fontSize_caption
                                     }
                                 }
                             }

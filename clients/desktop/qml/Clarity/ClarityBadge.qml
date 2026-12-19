@@ -1,6 +1,6 @@
-import QtQuick
+import QtQuick 6.8
 
-// CountBadge & unread dot (Clarity §2.4 & §3.4: accent for unmuted, grey for muted).
+// CountBadge & unread dot backed by `ClarityTokens` (`textOnAccent` for unmuted, grey for muted).
 Rectangle {
     id: root
 
@@ -17,15 +17,15 @@ Rectangle {
     implicitHeight: dotOnly ? 9 : 18
     implicitWidth: dotOnly ? 9 : Math.max(18, label.implicitWidth + 10)
     radius: height / 2
-    color: muted ? Clarity.textTertiary : Clarity.accent
+    color: muted ? ClarityTokens.textTertiary : ClarityTokens.accent
 
     Text {
         id: label
         visible: !root.dotOnly
         anchors.centerIn: parent
         text: root.displayText
-        color: root.muted ? "#FFFFFF" : Clarity.textOnAccent
-        font.pixelSize: Clarity.fontBadgeSize
-        font.weight: Font.DemiBold
+        color: root.muted ? "#FFFFFF" : ClarityTokens.textOnAccent
+        font.pixelSize: ClarityTokens.fontSize_badge
+        font.weight: ClarityTokens.fontWeight_badge
     }
 }

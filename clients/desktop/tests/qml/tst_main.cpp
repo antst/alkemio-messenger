@@ -1,3 +1,5 @@
+#include "bridge/LucideIconProvider.h"
+
 #include <QGuiApplication>
 #include <QQmlEngine>
 #include <QQuickStyle>
@@ -13,6 +15,11 @@ public:
 public slots:
     void applicationAvailable() {
         QQuickStyle::setStyle(QStringLiteral("Basic"));
+    }
+
+    void qmlEngineAvailable(QQmlEngine *engine) {
+        engine->addImageProvider(QStringLiteral("alkemio-icon"),
+                                 new alkemio::bridge::LucideIconProvider());
     }
 };
 
