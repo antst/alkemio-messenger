@@ -180,8 +180,12 @@ private final class MockAlkemioClient: AlkemioClientProtocol, @unchecked Sendabl
     }
     func beginLogin() async throws -> FfiLoginRequest { loginRequest }
     var cachedConversationsIncludeArchivedError: Error?
+    var cachedConversationsUnfilteredNonArchivedError: Error?
     func cachedConversations(filter: FfiChatFilter, includeArchived: Bool) throws -> [FfiRoomSummary] {
         if includeArchived, let err = cachedConversationsIncludeArchivedError {
+            throw err
+        }
+        if !includeArchived, filter == .all, let err = cachedConversationsUnfilteredNonArchivedError {
             throw err
         }
         return rooms.filter { room in
@@ -13587,6 +13591,93 @@ final class MessengerStoreTests: XCTestCase {
         restoreMock.cachedConversationsIncludeArchivedError = nil
         restoreStore.selectRoom("!room-1:alkem.io")
         XCTAssertEqual(persistedSelections.last?.0, "!room-1:alkem.io")
+
+        // Round 39 #1a: Freshly archived room when `includeArchived: true` fails must NOT be
+        // evicted as departed or lose its thread draft.
+        restoreStore.openThread(rootMessageId: "evt-1")
+        restoreStore.threadComposerText = "freshly archived thread draft"
+        restoreMock.rooms[0].isArchived = true
+        restoreMock.cachedConversationsIncludeArchivedError = FfiError.Storage(message: "transient busy")
+        restoreStore.refreshCachedRooms()
+        XCTAssertEqual(
+            restoreStore.selectedRoom?.id,
+            "!room-1:alkem.io",
+            "Freshly archived room must not be evicted when includeArchived:true cache read fails"
+        )
+        XCTAssertEqual(
+            restoreStore.threadComposerText,
+            "freshly archived thread draft",
+            "Freshly archived room must keep its thread draft when includeArchived:true cache read fails"
+        )
+
+        // Round 39 #1b: When BOTH unfiltered reads (`includeArchived: false` and `true`) fail
+        // under a narrowed filter tab, existing joined rooms outside the filter must still survive.
+        restoreMock.cachedConversationsUnfilteredNonArchivedError = FfiError.Storage(message: "transient busy")
+        restoreStore.selectFilter(.direct)
+        XCTAssertEqual(
+            restoreStore.selectedRoom?.id,
+            "!room-1:alkem.io",
+            "Existing joined room must not be evicted when both unfiltered cache reads fail"
+        )
+        XCTAssertEqual(
+            restoreStore.threadComposerText,
+            "freshly archived thread draft",
+            "Thread draft must survive when both unfiltered cache reads fail"
+        )
+        restoreMock.cachedConversationsIncludeArchivedError = nil
+        restoreMock.cachedConversationsUnfilteredNonArchivedError = nil
+        restoreMock.rooms[0].isArchived = false
+        restoreStore.selectFilter(.all)
+
+        // Round 39 #2: Deterministic per-content-key staging reuses the same path on repeated opens
+        // (zero duplicate directories), deletes the staged file on failed open, and sweeps on teardown.
+        #if os(macOS)
+        let sampleSource = FileManager.default.temporaryDirectory
+            .appendingPathComponent("alkemio-r39-src-\(UUID().uuidString).pdf")
+        try Data("PDF-TEST-CONTENT".utf8).write(to: sampleSource)
+        defer { try? FileManager.default.removeItem(at: sampleSource) }
+
+        let openURL1 = try AttachmentFileActions.stageOpenableCopy(
+            cachedURL: sampleSource,
+            filename: "Quarterly Spec.pdf",
+            mimeType: "application/pdf",
+            contentKey: "mxc://alkem.io/r39-spec"
+        )
+        let openURL2 = try AttachmentFileActions.stageOpenableCopy(
+            cachedURL: sampleSource,
+            filename: "Quarterly Spec.pdf",
+            mimeType: "application/pdf",
+            contentKey: "mxc://alkem.io/r39-spec"
+        )
+        XCTAssertEqual(openURL1, openURL2, "Repeated opens for the same attachment must reuse the deterministic staged path")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: openURL1.path))
+
+        XCTAssertFalse(
+            AttachmentFileActions.openStagedFileOnMac(openURL1, opener: { _ in false }),
+            "Failed NSWorkspace open must propagate false"
+        )
+        XCTAssertFalse(
+            FileManager.default.fileExists(atPath: openURL1.path),
+            "Failed macOS open must immediately delete the staged attachment copy"
+        )
+        XCTAssertFalse(
+            FileManager.default.fileExists(atPath: openURL1.deletingLastPathComponent().path),
+            "Failed macOS open must immediately remove its staged directory"
+        )
+
+        let openURL3 = try AttachmentFileActions.stageOpenableCopy(
+            cachedURL: sampleSource,
+            filename: "Quarterly Spec.pdf",
+            mimeType: "application/pdf",
+            contentKey: "mxc://alkem.io/r39-spec"
+        )
+        XCTAssertTrue(FileManager.default.fileExists(atPath: openURL3.path))
+        AttachmentFileActions.cleanupStagedOpenFiles()
+        XCTAssertFalse(
+            FileManager.default.fileExists(atPath: openURL3.path),
+            "Session teardown cleanup must sweep staged attachment copies"
+        )
+        #endif
 
         // Failed logout preserves the saved room (teardown did not commit).
         restoreMock.logoutError = FfiError.Storage(message: "keychain locked")

@@ -887,15 +887,27 @@ public struct InspectorView: View {
                                     let capturedEpoch = store.sessionEpoch
                                     Task { @MainActor in
                                         do {
+                                            #if os(macOS)
                                             guard let openURL = try await AttachmentFileActions.resolveAndStageCopy(
                                                 mxcUri: mxc,
                                                 filename: item.mediaFilename,
                                                 mimeType: item.mediaMimeType,
-                                                store: store
+                                                store: store,
+                                                reuseByContentKey: true
                                             ) else { return }
-                                            #if os(macOS)
-                                            NSWorkspace.shared.open(openURL)
+                                            if !AttachmentFileActions.openStagedFileOnMac(openURL),
+                                               store.sessionEpoch == capturedEpoch
+                                            {
+                                                store.errorBanner = "Unable to open attachment"
+                                            }
                                             #elseif canImport(UIKit)
+                                            guard let openURL = try await AttachmentFileActions.resolveAndStageCopy(
+                                                mxcUri: mxc,
+                                                filename: item.mediaFilename,
+                                                mimeType: item.mediaMimeType,
+                                                store: store,
+                                                reuseByContentKey: false
+                                            ) else { return }
                                             _ = AttachmentFileActions.presentFileOnIOS(openURL)
                                             #endif
                                         } catch {

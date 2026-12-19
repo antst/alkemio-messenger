@@ -1161,6 +1161,7 @@ public final class MessengerStore {
         notificationSessionToken = UUID().uuidString
         publishDockBadgeIfChanged()
         onClearAllNotifications?()
+        AttachmentFileActions.cleanupStagedOpenFiles()
         onSelectedRoomChanged?(nil, connectionConfig.homeserverURL)
         pendingInitialRoomRestore = nil
         selectedRoomId = nil
@@ -1423,16 +1424,20 @@ public final class MessengerStore {
                 includeArchived: true
             ).map(sanitizingInFlightMainDraft) {
                 let nextJoinedById = Dictionary(uniqueKeysWithValues: joinedAll.map { ($0.id, $0) })
-                reconcileJoinedRoomsSnapshot(nextJoinedById)
+                reconcileJoinedRoomsSnapshot(nextJoinedById, authoritative: true)
             } else {
-                // Archive-inclusive cache read failed: update non-archived rooms while
-                // preserving previously known archived rooms so an open archived chat is
-                // never falsely treated as departed or has its thread drafts evicted.
-                var mergedJoinedById = allJoinedRoomsById.filter { $0.value.isArchived }
+                // Archive-inclusive cache read failed: merge newly fetched summaries into
+                // existing `allJoinedRoomsById` without removing any existing entry and skip
+                // departure reconciliation completely (covering freshly archived rooms as well
+                // as cases where both unfiltered reads fail).
+                var mergedJoinedById = allJoinedRoomsById
                 for room in allNonArchivedRooms {
                     mergedJoinedById[room.id] = room
                 }
-                reconcileJoinedRoomsSnapshot(mergedJoinedById)
+                for room in loaded {
+                    mergedJoinedById[room.id] = room
+                }
+                reconcileJoinedRoomsSnapshot(mergedJoinedById, authoritative: false)
             }
             restorePendingInitialSelectedRoomIfAvailable()
             processRoomNotificationsAndBadge(for: allNonArchivedRooms)
@@ -1454,7 +1459,10 @@ public final class MessengerStore {
         }
     }
 
-    private func reconcileJoinedRoomsSnapshot(_ nextJoinedById: [String: FfiRoomSummary]) {
+    private func reconcileJoinedRoomsSnapshot(
+        _ nextJoinedById: [String: FfiRoomSummary],
+        authoritative: Bool
+    ) {
         let previousJoinedById = allJoinedRoomsById
         allJoinedRoomsById = nextJoinedById
         for room in nextJoinedById.values where room.isMarkedUnread && previousJoinedById[room.id]?.isMarkedUnread != true {
@@ -1462,6 +1470,7 @@ public final class MessengerStore {
                 bumpManualUnreadEpoch(for: room.id)
             }
         }
+        guard authoritative else { return }
         for departedId in previousJoinedById.keys where nextJoinedById[departedId] == nil {
             bumpRoomLifetimeEpoch(for: departedId)
             evictThreadDrafts(forRoomId: departedId)
@@ -1474,7 +1483,7 @@ public final class MessengerStore {
             includeArchived: true
         ).map(sanitizingInFlightMainDraft) {
             let nextById = Dictionary(uniqueKeysWithValues: joinedAll.map { ($0.id, $0) })
-            reconcileJoinedRoomsSnapshot(nextById)
+            reconcileJoinedRoomsSnapshot(nextById, authoritative: true)
         }
     }
 

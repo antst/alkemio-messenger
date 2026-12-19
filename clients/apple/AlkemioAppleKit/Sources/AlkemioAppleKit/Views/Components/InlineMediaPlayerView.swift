@@ -587,23 +587,88 @@ public enum AttachmentFileActions {
         }
     }
 
+    /// Root temp directory for deterministic macOS `openAttachment` staged copies (swept on sign-out).
+    public static var stagedOpenRootDirectory: URL {
+        FileManager.default.temporaryDirectory
+            .appendingPathComponent("alkemio-open", isDirectory: true)
+    }
+
+    /// Root temp directory for ephemeral Save As / iOS share-sheet copies (cleaned up immediately by caller).
+    private static var ephemeralOpenRootDirectory: URL {
+        FileManager.default.temporaryDirectory
+            .appendingPathComponent("alkemio-open-ephemeral", isDirectory: true)
+    }
+
+    /// Sweeps all staged attachment copies on session teardown / sign-out so no sensitive files
+    /// linger across accounts or sessions.
+    public static func cleanupStagedOpenFiles() {
+        try? FileManager.default.removeItem(at: stagedOpenRootDirectory)
+        try? FileManager.default.removeItem(at: ephemeralOpenRootDirectory)
+    }
+
     /// Stages an isolated copy in a dedicated temp directory with the attachment's real
     /// filename so external apps (Preview, PowerPoint, Keynote, etc.) open it with the proper
     /// title and in-place edits in external apps can never mutate Messenger's cached original.
+    ///
+    /// When `contentKey` is provided (e.g. `mxcUri` for macOS open), stages into a deterministic
+    /// per-content-key subdirectory under `stagedOpenRootDirectory` and reuses an existing valid
+    /// copy instead of duplicating files on disk on repeated opens.
     public static func stageOpenableCopy(
         cachedURL: URL,
         filename: String?,
-        mimeType: String?
+        mimeType: String?,
+        contentKey: String? = nil
     ) throws -> URL {
+        let fm = FileManager.default
         let safeName = sanitizedFilename(filename, fallbackMimeType: mimeType)
-        let dir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("alkemio-open", isDirectory: true)
-            .appendingPathComponent(UUID().uuidString, isDirectory: true)
-        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        if let contentKey, !contentKey.isEmpty {
+            let digest = SHA256.hash(data: Data("\(contentKey)|\(safeName)".utf8))
+            let hex = digest.map { String(format: "%02x", $0) }.joined()
+            let dir = stagedOpenRootDirectory.appendingPathComponent(hex, isDirectory: true)
+            try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+            let dest = dir.appendingPathComponent(safeName)
+            let sourceAttrs = try fm.attributesOfItem(atPath: cachedURL.path)
+            let sourceSize = (sourceAttrs[.size] as? NSNumber)?.int64Value
+            if fm.fileExists(atPath: dest.path),
+               let existingAttrs = try? fm.attributesOfItem(atPath: dest.path),
+               (existingAttrs[.type] as? FileAttributeType) == .typeRegular,
+               sourceSize != nil,
+               (existingAttrs[.size] as? NSNumber)?.int64Value == sourceSize
+            {
+                return dest
+            }
+            let tmp = dir.appendingPathComponent(".\(UUID().uuidString).tmp")
+            do {
+                try fm.copyItem(at: cachedURL, to: tmp)
+                _ = try fm.replaceItemAt(dest, withItemAt: tmp)
+                return dest
+            } catch {
+                try? fm.removeItem(at: tmp)
+                throw error
+            }
+        }
+        let dir = ephemeralOpenRootDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try fm.createDirectory(at: dir, withIntermediateDirectories: true)
         let dest = dir.appendingPathComponent(safeName)
-        try FileManager.default.copyItem(at: cachedURL, to: dest)
+        try fm.copyItem(at: cachedURL, to: dest)
         return dest
     }
+
+    #if os(macOS)
+    /// Opens a staged attachment copy on macOS, immediately removing its staged directory if
+    /// `opener` returns `false` so failed launches never leave copies behind on disk.
+    @discardableResult
+    public static func openStagedFileOnMac(
+        _ fileURL: URL,
+        opener: (URL) -> Bool = { NSWorkspace.shared.open($0) }
+    ) -> Bool {
+        if opener(fileURL) {
+            return true
+        }
+        try? FileManager.default.removeItem(at: fileURL.deletingLastPathComponent())
+        return false
+    }
+    #endif
 
     /// Returns true if an error represents a missing source file (`ENOENT`), e.g. when LRU cache
     /// eviction unlinked a cached media file right before staging.
@@ -628,7 +693,8 @@ public enum AttachmentFileActions {
         mxcUri: String,
         filename: String?,
         mimeType: String?,
-        store: MessengerStore
+        store: MessengerStore,
+        reuseByContentKey: Bool = true
     ) async throws -> URL? {
         let capturedEpoch = store.sessionEpoch
         var forceResolve = false
@@ -647,7 +713,8 @@ public enum AttachmentFileActions {
                 return try stageOpenableCopy(
                     cachedURL: localURL,
                     filename: filename,
-                    mimeType: mimeType
+                    mimeType: mimeType,
+                    contentKey: reuseByContentKey ? mxcUri : nil
                 )
             } catch {
                 if attempt == 0 && isFileMissingError(error) {
@@ -673,7 +740,8 @@ public enum AttachmentFileActions {
             mxcUri: mxcUri,
             filename: filename,
             mimeType: mimeType,
-            store: store
+            store: store,
+            reuseByContentKey: false
         ) else {
             guard store.sessionEpoch == capturedEpoch else { return false }
             throw AttachmentSaveError.downloadFailed
@@ -837,22 +905,35 @@ public struct FileAttachmentCardView: View {
         Task { @MainActor in
             defer { isOpening = false }
             do {
+                #if os(macOS)
                 guard let openURL = try await AttachmentFileActions.resolveAndStageCopy(
                     mxcUri: targetUri,
                     filename: filename,
                     mimeType: mimeType,
-                    store: store
+                    store: store,
+                    reuseByContentKey: true
                 ) else {
                     if store.sessionEpoch == capturedEpoch {
                         statusError = "Download failed"
                     }
                     return
                 }
-                #if os(macOS)
-                if !NSWorkspace.shared.open(openURL) {
+                if !AttachmentFileActions.openStagedFileOnMac(openURL) {
                     statusError = "Unable to open file"
                 }
                 #elseif canImport(UIKit)
+                guard let openURL = try await AttachmentFileActions.resolveAndStageCopy(
+                    mxcUri: targetUri,
+                    filename: filename,
+                    mimeType: mimeType,
+                    store: store,
+                    reuseByContentKey: false
+                ) else {
+                    if store.sessionEpoch == capturedEpoch {
+                        statusError = "Download failed"
+                    }
+                    return
+                }
                 if !AttachmentFileActions.presentFileOnIOS(openURL) {
                     statusError = "Unable to open file"
                 }
