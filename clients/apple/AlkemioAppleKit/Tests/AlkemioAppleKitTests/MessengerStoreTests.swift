@@ -13341,6 +13341,85 @@ final class MessengerStoreTests: XCTestCase {
             "'(https://example.com/docs)' must preserve clean https://example.com/docs without trailing )'"
         )
 
+        // Round 32: `markdownLinkRange(wrapping:url:)` must handle balanced parens and CommonMark
+        // backslash-escaped punctuation (`\(` -> `(`) inside styled Markdown links.
+        let balancedParenStyledUrl = "https://example.com/wiki/Name_(topic)/*"
+        let balancedParenStyledPlain = "*[Docs](\(balancedParenStyledUrl))*"
+        let balancedParenStyledItem = FfiTimelineItem(
+            id: "evt-edit-balanced-paren-styled-md",
+            matrixEventId: "$evt-edit-balanced-paren-styled-md",
+            roomId: roomId,
+            senderId: "user-self",
+            senderName: "Self",
+            timestampMs: 1_722,
+            bodyPlain: balancedParenStyledPlain,
+            bodyHtml: "<em><a href=\"\(balancedParenStyledUrl)\">Docs</a></em>",
+            richBlocks: [],
+            mentionedUserIds: [],
+            mediaMxcUri: nil,
+            mediaMimeType: nil,
+            mediaFilename: nil,
+            isVoiceNote: false,
+            isRedacted: false,
+            isEdited: false,
+            replyToId: nil,
+            threadRootId: nil,
+            threadReplyCount: 0,
+            reactions: [],
+            sendState: .sent
+        )
+        let balancedParenStyledSels = MentionParser.reconstructSelections(from: balancedParenStyledItem)
+        XCTAssertEqual(
+            balancedParenStyledSels,
+            [SelectedMention(target: .literal, token: "[Docs](\(balancedParenStyledUrl))", location: 1)],
+            "Balanced-paren styled Markdown link must reconstruct as .literal over [Docs](...)"
+        )
+        let balancedParenStyledEditedExtract = MentionParser.extractMentions(
+            in: "\(balancedParenStyledPlain)!",
+            members: [],
+            selections: MentionParser.reconcileSelections(
+                balancedParenStyledSels,
+                from: balancedParenStyledPlain,
+                to: "\(balancedParenStyledPlain)!",
+                edit: TextEditRange(replacedRange: balancedParenStyledPlain.count..<balancedParenStyledPlain.count, replacementLength: 1)
+            ),
+            allowRoomMention: false
+        )
+        XCTAssertEqual(balancedParenStyledEditedExtract.preservedLinks, [])
+
+        let escapedParenStyledRawUrl = "https://example.com/a\\(b"
+        let escapedParenStyledHref = "https://example.com/a(b"
+        let escapedParenStyledPlain = "*[Docs](\(escapedParenStyledRawUrl))*"
+        let escapedParenStyledItem = FfiTimelineItem(
+            id: "evt-edit-escaped-paren-styled-md",
+            matrixEventId: "$evt-edit-escaped-paren-styled-md",
+            roomId: roomId,
+            senderId: "user-self",
+            senderName: "Self",
+            timestampMs: 1_723,
+            bodyPlain: escapedParenStyledPlain,
+            bodyHtml: "<em><a href=\"\(escapedParenStyledHref)\">Docs</a></em>",
+            richBlocks: [],
+            mentionedUserIds: [],
+            mediaMxcUri: nil,
+            mediaMimeType: nil,
+            mediaFilename: nil,
+            isVoiceNote: false,
+            isRedacted: false,
+            isEdited: false,
+            replyToId: nil,
+            threadRootId: nil,
+            threadReplyCount: 0,
+            reactions: [],
+            sendState: .sent
+        )
+        let escapedParenStyledSels = MentionParser.reconstructSelections(from: escapedParenStyledItem)
+        XCTAssertEqual(
+            escapedParenStyledSels,
+            [SelectedMention(target: .literal, token: "[Docs](\(escapedParenStyledRawUrl))", location: 1)],
+            "Backslash-escaped \\( in styled Markdown link must reconstruct as .literal over [Docs](https://example.com/a\\(b)"
+        )
+
         // Round 27 #1: Unquoted `"https://example.com/?q=o';https://other.example/path"` must
         // reject stale `.preservedLink("https://example.com/?q=o'")` on submit.
         let unquotedSemiQueryUrl = "https://example.com/?q=o'"

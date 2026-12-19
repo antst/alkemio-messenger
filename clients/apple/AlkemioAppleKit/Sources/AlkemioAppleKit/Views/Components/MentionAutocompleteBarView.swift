@@ -1176,22 +1176,86 @@ public enum MentionParser {
             return nil
         }
 
+        func isBackslashEscaped(at index: Int) -> Bool {
+            var count = 0
+            var pos = index - 1
+            while pos >= 0 && chars[pos] == "\\" {
+                count += 1
+                pos -= 1
+            }
+            return (count & 1) == 1
+        }
+
+        func isCommonMarkAsciiPunctuation(_ ch: Character) -> Bool {
+            guard let ascii = ch.asciiValue else { return false }
+            return (ascii >= 0x21 && ascii <= 0x2F)
+                || (ascii >= 0x3A && ascii <= 0x40)
+                || (ascii >= 0x5B && ascii <= 0x60)
+                || (ascii >= 0x7B && ascii <= 0x7E)
+        }
+
+        func unescapeCommonMarkAsciiPunctuation(_ raw: String) -> String {
+            let rawChars = Array(raw)
+            var out: [Character] = []
+            out.reserveCapacity(rawChars.count)
+            var idx = 0
+            while idx < rawChars.count {
+                if rawChars[idx] == "\\", idx + 1 < rawChars.count, isCommonMarkAsciiPunctuation(rawChars[idx + 1]) {
+                    out.append(rawChars[idx + 1])
+                    idx += 2
+                } else {
+                    out.append(rawChars[idx])
+                    idx += 1
+                }
+            }
+            return String(out)
+        }
+
         func markdownLinkRange(wrapping labelRange: Range<Int>, url: String) -> Range<Int>? {
             guard labelRange.lowerBound > 0,
                   chars[labelRange.lowerBound - 1] == "[",
+                  !isBackslashEscaped(at: labelRange.lowerBound - 1),
                   labelRange.upperBound + 1 < chars.count,
                   chars[labelRange.upperBound] == "]",
+                  !isBackslashEscaped(at: labelRange.upperBound),
                   chars[labelRange.upperBound + 1] == "("
             else {
                 return nil
             }
             let urlStart = labelRange.upperBound + 2
+            let targetUrl = url.trimmingCharacters(in: .whitespacesAndNewlines)
             var scan = urlStart
+            var parenDepth = 0
+            var escaped = false
             while scan < chars.count {
-                if chars[scan] == ")" {
+                let c = chars[scan]
+                if c.isWhitespace || c.unicodeScalars.contains(where: { $0.value < 0x20 || $0.value == 0x7F }) {
+                    return nil
+                }
+                if escaped {
+                    escaped = false
+                    scan += 1
+                    continue
+                }
+                if c == "\\" {
+                    escaped = true
+                    scan += 1
+                    continue
+                }
+                if c == "(" {
+                    parenDepth += 1
+                    scan += 1
+                    continue
+                }
+                if c == ")" {
+                    if parenDepth > 0 {
+                        parenDepth -= 1
+                        scan += 1
+                        continue
+                    }
                     let candidateUrl = String(chars[urlStart..<scan])
                         .trimmingCharacters(in: .whitespacesAndNewlines)
-                    if candidateUrl == url.trimmingCharacters(in: .whitespacesAndNewlines) {
+                    if candidateUrl == targetUrl || unescapeCommonMarkAsciiPunctuation(candidateUrl) == targetUrl {
                         return (labelRange.lowerBound - 1)..<(scan + 1)
                     }
                     return nil
