@@ -75,3 +75,14 @@
 - **Cross-room media forwarding (`forward_message`):**
   - **Verified against `server-go`:** `internal/adapter/postgres/matrix_media.go:40-85` (`MatrixMediaForSend`) enforces uploader/room media access checks on send rather than allowing arbitrary cross-room `mxc://` references.
   - **Behavior in `alkemio` today:** `forward_message` for media resolves the attachment from the local LRU `media_cache` (or downloads via authenticated Matrix media fetch if uncached) and stages it through the standard `enqueue_media_message` outbox pipeline (re-uploading cleanly for the target room with full optimistic echo, progress, cancellation, and offline retry).
+
+## 9. Cross-Device Custom Chat Folders (`alkem-io/server-go#348`) & Profile/Privacy Verification (Alkemio Clarity Notes)
+
+- **Custom chat folder definitions (`alkem-io/server-go#348`):**
+  - **Tracking issue:** `https://github.com/alkem-io/server-go/issues/348`
+  - **Why needed:** `server-go` already stores and syncs private per-user Matrix custom room tags (`PUT`/`DELETE /_matrix/client/v3/user/{userId}/rooms/{roomId}/tags/u.<tag>`), which handles per-chat folder membership. Declaring Matrix global user `account_data` type `io.alkemio.chat_folders` (with strict schema validation, delivered live over Sliding Sync and classic `/sync`) enables full cross-device sync of folder display names with instant 1-request rename, icons, tab order, hidden built-ins (`Unread`/`People`/`Groups`), empty folders, optional filter rules, and deletion tombstones without GraphQL polling.
+- **Idempotent 1-on-1 chat open (`createRoom`):**
+  - **Verified against `server-go`:** `createRoom` returns `403 M_FORBIDDEN` with message `"direct conversation already exists"` when a 1-on-1 chat already exists for the pair, while other refusals return `403 M_FORBIDDEN` with distinct messages. `alkemio-core::open_or_create_direct` resolves locally cached rooms first (including archived ones) and falls back to `GET /_matrix/client/v3/user/{userId}/account_data/m.direct` on `"direct conversation already exists"`.
+- **Profile avatar & account privacy settings (Slice 5 preconditions):**
+  - **Verified against `server-go`:** Own avatar upload/remove uses GraphQL `Mutation.requestUpload(action: "CREATE_AND_ATTACH", destination: "avatar", ...)` (single `PUT` with signed upload token) and `Mutation.detachFile(owner, file, destination: "avatar")`.
+  - **Verified caveat (`core.user_contact`):** `Mutation.setSettings(id, namespace: "core", name, value)` exposes `core.user_contact` (`"any_registered" | "nobody"`), `core.email_contact` (`boolean`), and `core.notification_prefs`. `core.user_contact` currently governs Alkemio's contact-message query (`contact_message.sql`) rather than Matrix `createRoom`; verify exact enforcement on `dev` before labeling the privacy toggle in Slice 5.

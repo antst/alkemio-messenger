@@ -1,0 +1,215 @@
+{
+  "version": 1,
+  "commands": [
+    {
+      "id": "quick_switcher",
+      "label_key": "quick_switcher.placeholder",
+      "category": "navigation",
+      "macos": "Cmd+K",
+      "desktop": "Ctrl+K"
+    },
+    {
+      "id": "new_chat",
+      "label_key": "chatlist.new_chat",
+      "category": "navigation",
+      "macos": "Cmd+N",
+      "desktop": "Ctrl+N"
+    },
+    {
+      "id": "open_settings",
+      "label_key": "settings.title",
+      "category": "app",
+      "macos": "Cmd+,",
+      "desktop": "Ctrl+,"
+    },
+    {
+      "id": "search_in_chat",
+      "label_key": "header.search_in_chat",
+      "category": "navigation",
+      "macos": "Cmd+F",
+      "desktop": "Ctrl+F"
+    },
+    {
+      "id": "search_everywhere",
+      "label_key": "chatlist.search_placeholder",
+      "category": "navigation",
+      "macos": "Cmd+Shift+F",
+      "desktop": "Ctrl+Shift+F"
+    },
+    {
+      "id": "select_folder_1_to_9",
+      "label_key": "settings.tab_folders",
+      "category": "folders",
+      "macos": "Cmd+1..9",
+      "desktop": "Ctrl+1..9"
+    },
+    {
+      "id": "next_folder",
+      "label_key": "settings.tab_folders",
+      "category": "folders",
+      "macos": "Ctrl+Tab",
+      "desktop": "Ctrl+Tab"
+    },
+    {
+      "id": "previous_folder",
+      "label_key": "settings.tab_folders",
+      "category": "folders",
+      "macos": "Ctrl+Shift+Tab",
+      "desktop": "Ctrl+Shift+Tab"
+    },
+    {
+      "id": "next_chat",
+      "label_key": "nav.chats",
+      "category": "navigation",
+      "macos": "Option+Down",
+      "desktop": "Alt+Down"
+    },
+    {
+      "id": "previous_chat",
+      "label_key": "nav.chats",
+      "category": "navigation",
+      "macos": "Option+Up",
+      "desktop": "Alt+Up"
+    },
+    {
+      "id": "next_unread_chat",
+      "label_key": "filter.unread",
+      "category": "navigation",
+      "macos": "Option+Shift+Down",
+      "desktop": "Alt+Shift+Down"
+    },
+    {
+      "id": "previous_unread_chat",
+      "label_key": "filter.unread",
+      "category": "navigation",
+      "macos": "Option+Shift+Up",
+      "desktop": "Alt+Shift+Up"
+    },
+    {
+      "id": "toggle_chat_info",
+      "label_key": "header.chat_info",
+      "category": "navigation",
+      "macos": "Cmd+Shift+I",
+      "desktop": "Ctrl+Shift+I"
+    },
+    {
+      "id": "send_message",
+      "label_key": "composer.placeholder_chat",
+      "category": "composer",
+      "macos": "Return|Cmd+Return",
+      "desktop": "Enter|Ctrl+Enter"
+    },
+    {
+      "id": "insert_newline",
+      "label_key": "composer.placeholder_chat",
+      "category": "composer",
+      "macos": "Shift+Return",
+      "desktop": "Shift+Enter"
+    },
+    {
+      "id": "format_bold",
+      "label_key": "composer.placeholder_chat",
+      "category": "formatting",
+      "macos": "Cmd+B",
+      "desktop": "Ctrl+B"
+    },
+    {
+      "id": "format_italic",
+      "label_key": "composer.placeholder_chat",
+      "category": "formatting",
+      "macos": "Cmd+I",
+      "desktop": "Ctrl+I"
+    },
+    {
+      "id": "format_underline",
+      "label_key": "composer.placeholder_chat",
+      "category": "formatting",
+      "macos": "Cmd+U",
+      "desktop": "Ctrl+U"
+    },
+    {
+      "id": "format_link",
+      "label_key": "composer.placeholder_chat",
+      "category": "formatting",
+      "macos": "Cmd+Shift+K",
+      "desktop": "Ctrl+Shift+K"
+    },
+    {
+      "id": "edit_last_message",
+      "label_key": "timeline.edit_message",
+      "category": "composer",
+      "macos": "Up",
+      "desktop": "Up"
+    },
+    {
+      "id": "cancel_action",
+      "label_key": "signin.cancel",
+      "category": "general",
+      "macos": "Escape",
+      "desktop": "Escape"
+    },
+    {
+      "id": "toggle_mute_mic",
+      "label_key": "header.voice_call",
+      "category": "calls",
+      "macos": "Cmd+D",
+      "desktop": "Ctrl+D"
+    },
+    {
+      "id": "toggle_camera",
+      "label_key": "header.video_call",
+      "category": "calls",
+      "macos": "Cmd+E",
+      "desktop": "Ctrl+E"
+    },
+    {
+      "id": "lightbox_zoom_in",
+      "label_key": "inspector.shared_media",
+      "category": "lightbox",
+      "macos": "Cmd++",
+      "desktop": "Ctrl++"
+    },
+    {
+      "id": "lightbox_zoom_out",
+      "label_key": "inspector.shared_media",
+      "category": "lightbox",
+      "macos": "Cmd+-",
+      "desktop": "Ctrl+-"
+    },
+    {
+      "id": "lightbox_zoom_fit",
+      "label_key": "inspector.shared_media",
+      "category": "lightbox",
+      "macos": "Cmd+0",
+      "desktop": "Ctrl+0"
+    },
+    {
+      "id": "lightbox_zoom_100",
+      "label_key": "inspector.shared_media",
+      "category": "lightbox",
+      "macos": "Cmd+1",
+      "desktop": "Ctrl+1"
+    },
+    {
+      "id": "close_window",
+      "label_key": "inspector.close",
+      "category": "app",
+      "macos": "Cmd+W",
+      "desktop": "Ctrl+W"
+    },
+    {
+      "id": "quit_app",
+      "label_key": "app.name",
+      "category": "app",
+      "macos": "Cmd+Q",
+      "desktop": "Ctrl+Q"
+    },
+    {
+      "id": "select_rail_section_1_to_4",
+      "label_key": "nav.chats",
+      "category": "navigation",
+      "macos": "Option+Cmd+1..4",
+      "desktop": "Alt+1..4"
+    }
+  ]
+}

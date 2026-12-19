@@ -1,6 +1,6 @@
 # In-Chat Functionality Matrix (`CHAT-FEATURE-MATRIX.md`)
 
-Systematic completeness audit of Alkemio Messenger's **DMs & Group Chats** against the **Telegram + `alkem-io/client-web`** bar so every gap is tracked, prioritized, and closed methodically rather than ad hoc.
+Systematic completeness audit of Alkemio Messenger's **People & Group Chats** against the **Telegram + Discord + Microsoft Teams + `alkem-io/client-web`** bar so every gap is tracked, prioritized, and closed methodically across **macOS, Linux/Windows (Qt 6/QML), iOS/iPadOS, and Android** rather than ad hoc.
 
 Legend:
 - **Done**: Shipped in Rust core + macOS UI with tests.
@@ -37,7 +37,7 @@ Legend:
 | 2.1 | File picker & drag-and-drop upload | P0 | **Done** | **Done** | Authenticated Bearer upload + outbox |
 | 2.2 | **Copy-paste images & files from clipboard (`⌘V`)** | P0 | **Done** | **Done** | Shipped in WP-M2d (`23ba84b`): `NSPasteboard` PNG/TIFF/fileURL paste -> attachment staging preview with optional caption |
 | 2.3 | **Attachment staging preview + caption before send** (multi-file queue, image thumbnail, remove item, caption input) | P0 | **Done** | **Done** | Shipped in WP-M2d (`23ba84b`): unified across main composer, thread composer, drag-drop, paste, and file picker with failed-send caption & context preservation |
-| 2.4 | **Full-screen image / media lightbox viewer** (zoom, pan, copy image, Save As / Reveal in Finder, prev/next navigation) | P0 | **Done** | **Done** | Shipped in WP-M2d (`23ba84b`): click-to-zoom lightbox with Copy Image and atomic Save As |
+| 2.4 | **Full-screen image / media lightbox viewer** (fit-to-window, zoom, pan, copy image, Save As / Show in Folder, prev/next navigation) | P0 | **Partial** | **Partial** | Basic sheet shipped in WP-M2d (`23ba84b`); fit-to-window zoom/pan overlay & prev/next carousel planned in **WP-UI2** (full paged media index in **WP-UI5**) |
 | 2.5 | **Upload / download progress indicator & cancel** | P1 | **Done** | **Done** | Shipped in WP-M3b (`eede248`): streaming byte progress events (`CoreEvent::MediaTransferProgress`), `cancel_media_transfer`, and progress/cancel overlays in Apple UI |
 | 2.6 | **Inline video & audio playback** | P1 | **Done** | **Done** | Shipped in WP-M3b (`eede248`): inline `AVKit` video player & Telegram-style audio/voice-note scrubber with MIME-aware `AVPlayableFileResolver` |
 | 2.7 | **Voice notes recording + waveform mini-player** | P2 | **Partial** | **Missing** | `org.matrix.msc3245.voice` marker blocked on `alkem-io/server-go#266`; basic `m.audio` works today |
@@ -62,7 +62,7 @@ Legend:
 | 4.1 | Quick reaction bar on message hover/context menu | P0 | **Done** | **Done** | Shipped in WP-M2d (`23ba84b`) with quick bar + `+` full picker |
 | 4.2 | **Full Unicode emoji picker for reactions** (matching `client-web`'s `emoji-picker-react` full set: Smileys, People, Nature, Food, Travel, Activities, Objects, Symbols, Flags + search + skin tones + recently used) | P0 | **Done** | **Done** | Shipped in WP-M2d (`23ba84b`), shared with composer emoji picker |
 | 4.3 | **Toggle own reaction on click (add / un-react via redaction)** | P0 | **Done** | **Done** | Shipped in WP-M2d (`23ba84b`): authoritative `toggle_reaction` with server `/relations` pagination + fenced SQLite reconciliation |
-| 4.4 | **Reaction hover tooltip & "Who reacted" popover** | P1 | **Done** | **Done** | Shipped in WP-M2d (`23ba84b`) + on-demand `list_message_reactions` reactor popover in WP-M2f (`ea0a85e`) |
+| 4.4 | **Reaction hover tooltip with reactor names & anchored tabbed "Reactions" popover** | P1 | **Partial** | **Partial** | On-demand `list_message_reactions` shipped in WP-M2f (`ea0a85e`); instant tooltip previews + pill-anchored 300 px tabbed popover (removing separate people button) planned in **WP-UI2** |
 | 4.5 | **Jumbo emojis** (1–3 emoji-only messages rendered larger like Telegram) | P2 | N/A | **Missing** | Pure presentation polish in `RichMessageView` |
 
 ---
@@ -93,13 +93,13 @@ Legend:
 |---|---|---|---|---|---|
 | 6.1 | Fast first sync (priority DM + group lists, incremental projection, decoupled background reconciler) | P0 | **Done** | **Done** | Shipped in `0c515ed` with timing instrumentation |
 | 6.2 | Instant last-message previews, timestamps, unread pills, draft badge | P0 | **Done** | **Done** | Populated directly from Sliding Sync `timeline_limit: 1` |
-| 6.3 | Filter tabs (`All`, `Unread`, `DM`, `Groups`) + Pin / Archive / Leave | P0 | **Done** | **Done** | Works end-to-end |
+| 6.3 | Filter & folder strip (`All`, `Unread`, `People`, `Groups`, + Custom Folders) + Pin / Archive / Leave | P0 | **Partial** | **Partial** | Built-in filters + Pin/Archive/Leave done; `People` terminology in **WP-UI1**; user-defined Custom Chat Folders (`alkem-io/server-go#348` + `u.*` tags) in **WP-UI3** |
 | 6.4 | **Mute / unmute room & notification level** | P0 | **Done** | **Done** | Shipped in WP-M2e (`3c79905`): local per-room mute persisted in `alkemio-store`, chat list context menu + Room Info toggle, muted badge styling & notification/Dock-badge exclusion |
 | 6.5 | **Mark chat as unread / read from context menu** | P1 | **Done** | **Done** | Shipped in WP-M3b (`eede248`): persistent `is_marked_unread` + monotonic `marked_unread_rev` fence, right-click Mark as Unread/Read, and viewport-verified receipt clearing |
 | 6.6 | **Live typing indicator in chat list row & timeline header** | P0 | **Done** | **Done** | Shipped in WP-M2e (`3c79905`): live `"typing…"` indicator in chat row & timeline header |
-| 6.7 | **Read receipts (`✓` sent / `✓✓` read) & presence dots** | P0 | **Done** | **Done** | Shipped in WP-M2e (`3c79905`): outgoing `✓` / `✓✓` peer read checkmarks over `m.read` receipts + presence indicators |
+| 6.7 | **Read receipts (`✓` sent / `✓✓` read) & presence dots** | P0 | **Partial** | **Partial** | Outgoing `✓` / `✓✓` peer read checkmarks done in WP-M2e (`3c79905`); `peer_presence` FFI projection & online presence dots in chat list/header planned in **WP-UI3** |
 | 6.8 | In-room search + global Quick Switcher (`⌘K`) | P0 | **Done** | **Done** | Jump-to-message with highlight |
-| 6.9 | **Create DM / Group chat + Room moderation (rename, avatar, invite, kick, ban/unban, Admin/Member roles)** | P1 | **Done** | **Done** | Shipped in WP-M3 (`1a98657`): real `RoomCapabilities` from `m.room.power_levels`, `set_room_avatar`/`set_room_avatar_from_file`, `list_banned_members`, `unban_member`, local cache sync on rename/avatar/leave, capability-gated Apple Room Info moderation UI |
+| 6.9 | **Start chat with Person (idempotent open-or-create) / Group chat + Group moderation (rename, avatar, invite, kick, ban/unban, Admin/Member roles)** | P1 | **Done** | **Done** | Moderation shipped in WP-M3 (`1a98657`); idempotent `open_or_create_direct` (transparently opening existing/archived 1-on-1 chats) lands in **WP-UI1** |
 | 6.10 | **Desktop notifications (macOS `UNUserNotificationCenter`) + Dock unread badge** | P0 | **Done** | **Done** | Shipped in WP-M2e (`3c79905`): `MacNotificationCoordinator` with per-account isolation, click-to-room routing, and unmuted Dock badge sync |
 | 6.11 | **Standard macOS app/window lifecycle** (close window keeps app alive, Dock reopen & deminiaturize) | P0 | N/A | **Done** | Shipped in `53f63a2` |
 | 6.12 | **2-Messenger Live E2E Verification Suite** | P0 | **Done** | N/A | `alkemio e2e-two-party` + `live_two_party_messenger_e2e` verified 13/13 steps PASS (1.84s, 77ms first sync) against live `alkem-io/server-go` `develop` (`1b8768b`), catching & fixing unbundled `/messages` `m.replace` edits |

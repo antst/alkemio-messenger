@@ -100,6 +100,36 @@ impl<'a> RoomOps<'a> {
         self.codec.parse_room(&resp.room_id)
     }
 
+    /// Reads the current user's `m.direct` global account-data map from
+    /// `GET /_matrix/client/v3/user/{userId}/account_data/m.direct`, returning an empty
+    /// map when the server reports `404 M_NOT_FOUND`.
+    pub async fn get_direct_rooms(&self) -> DomainResult<HashMap<ActorId, Vec<RoomId>>> {
+        let my_mxid = self.codec.format_user(self.my_actor_id);
+        let path = format!(
+            "/_matrix/client/v3/user/{}/account_data/m.direct",
+            encode_seg(&my_mxid)
+        );
+        let raw: HashMap<String, Vec<String>> = match self.http.get_json(&path).await {
+            Ok(map) => map,
+            Err(DomainError::NotFound(_)) => return Ok(HashMap::new()),
+            Err(err) => return Err(err),
+        };
+        let mut out: HashMap<ActorId, Vec<RoomId>> = HashMap::new();
+        for (mxid, room_ids) in raw {
+            let Ok(actor_id) = self.codec.parse_user(&mxid) else {
+                continue;
+            };
+            let parsed_rooms: Vec<RoomId> = room_ids
+                .iter()
+                .filter_map(|rid| self.codec.parse_room(rid).ok())
+                .collect();
+            if !parsed_rooms.is_empty() {
+                out.entry(actor_id).or_default().extend(parsed_rooms);
+            }
+        }
+        Ok(out)
+    }
+
     pub async fn create_group(
         &self,
         name: Option<&str>,

@@ -1914,3 +1914,70 @@ async fn media_streaming_upload_and_download_progress_contract() {
     let reqs = recorded.lock().unwrap();
     assert_eq!(reqs.len(), 2);
 }
+
+#[tokio::test]
+async fn get_direct_rooms_reads_m_direct_account_data_and_treats_404_as_empty() {
+    let codec = MatrixIdCodec::new("alkem.io").unwrap();
+    let me = ActorId(Uuid::new_v4());
+    let peer_a = ActorId(Uuid::new_v4());
+    let peer_b = ActorId(Uuid::new_v4());
+    let room_a = RoomId(Uuid::new_v4());
+    let room_b = RoomId(Uuid::new_v4());
+    let peer_a_mxid = codec.format_user(peer_a);
+    let peer_b_mxid = codec.format_user(peer_b);
+    let room_a_mxid = codec.format_room(room_a);
+    let room_b_mxid = codec.format_room(room_b);
+    let return_404 = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let return_404_h = return_404.clone();
+
+    let (base, recorded) = spawn_mock_server(move |req| {
+        if req.method == "GET" && req.path.ends_with("/account_data/m.direct") {
+            if return_404_h.load(std::sync::atomic::Ordering::SeqCst) {
+                return (
+                    404,
+                    "application/json",
+                    b"{\"errcode\":\"M_NOT_FOUND\",\"error\":\"not found\"}".to_vec(),
+                );
+            }
+            let body = serde_json::to_vec(&json!({
+                peer_a_mxid.clone(): [room_a_mxid, "not-a-valid-room"],
+                peer_b_mxid.clone(): [room_b_mxid],
+                "invalid-user": [room_a_mxid]
+            }))
+            .unwrap();
+            (200, "application/json", body)
+        } else {
+            (404, "application/json", b"{}".to_vec())
+        }
+    })
+    .await;
+
+    let http = MatrixHttp::new(
+        reqwest::Client::new(),
+        base,
+        Arc::new(StaticToken("tok-direct".into())),
+    );
+    let ops = alkemio_matrix::rooms::RoomOps {
+        http: &http,
+        codec: &codec,
+        my_actor_id: me,
+    };
+
+    let map = ops.get_direct_rooms().await.unwrap();
+    assert_eq!(map.get(&peer_a), Some(&vec![room_a]));
+    assert_eq!(map.get(&peer_b), Some(&vec![room_b]));
+    assert_eq!(map.len(), 2);
+
+    return_404.store(true, std::sync::atomic::Ordering::SeqCst);
+    let empty = ops.get_direct_rooms().await.unwrap();
+    assert!(empty.is_empty());
+
+    let reqs = recorded.lock().unwrap();
+    assert_eq!(reqs.len(), 2);
+    for req in reqs.iter() {
+        assert_eq!(req.method, "GET");
+        assert!(req.path.starts_with("/_matrix/client/v3/user/"));
+        assert!(req.path.ends_with("/account_data/m.direct"));
+        assert_eq!(req.auth.as_deref(), Some("Bearer tok-direct"));
+    }
+}

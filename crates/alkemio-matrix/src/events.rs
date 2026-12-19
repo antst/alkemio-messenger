@@ -204,11 +204,30 @@ fn extract_body(codec: &MatrixIdCodec, content: &Value) -> MessageBody {
 }
 
 fn optional_caption(content: &Value, body: MessageBody) -> Option<MessageBody> {
-    let filename = content.get("filename").and_then(Value::as_str);
-    if body.plain.is_empty() || filename == Some(body.plain.as_str()) {
-        None
-    } else {
-        Some(body)
+    let explicit_filename = content.get("filename").and_then(Value::as_str);
+    let has_rich_or_mentions =
+        body.html.is_some() || !body.mentions.user_ids.is_empty() || body.mentions.room;
+    if body.plain.is_empty() {
+        return None;
+    }
+    match explicit_filename {
+        Some(filename) => {
+            if !has_rich_or_mentions && filename == body.plain.as_str() {
+                None
+            } else {
+                Some(body)
+            }
+        }
+        // Standard Matrix media events without an explicit `filename` key put the filename
+        // directly in `body` (which `extract_media` already surfaces as `media.filename`).
+        // Avoid duplicating that filename as a caption unless rich formatting or mentions exist.
+        None => {
+            if has_rich_or_mentions {
+                Some(body)
+            } else {
+                None
+            }
+        }
     }
 }
 
@@ -640,6 +659,113 @@ mod tests {
                 }
                 other => panic!("expected Call, got {other:?}"),
             }
+        }
+    }
+
+    #[test]
+    fn media_filename_only_body_is_not_duplicated_as_caption() {
+        let codec = MatrixIdCodec::new("alkem.io").unwrap();
+        let room_id = RoomId(Uuid::new_v4());
+        let me = ActorId(Uuid::new_v4());
+        let sender = ActorId(Uuid::new_v4());
+
+        // Standard Matrix `m.file` without explicit `filename` key: `body` is the filename.
+        let file_no_explicit = json!({
+            "type": "m.room.message",
+            "event_id": codec.format_event(MessageId(Uuid::new_v4())),
+            "sender": codec.format_user(sender),
+            "origin_server_ts": 1000,
+            "content": {
+                "msgtype": "m.file",
+                "body": "Q4-Design-Architecture.pdf",
+                "url": "mxc://alkem.io/abc123"
+            }
+        });
+        let item = decode_timeline_event(&codec, room_id, me, &file_no_explicit).unwrap();
+        match item.content {
+            MessageContent::File { media, caption } => {
+                assert_eq!(
+                    media.filename.as_deref(),
+                    Some("Q4-Design-Architecture.pdf")
+                );
+                assert!(
+                    caption.is_none(),
+                    "filename-only body must not duplicate as caption"
+                );
+            }
+            other => panic!("expected File, got {other:?}"),
+        }
+
+        // Explicit `filename` with distinct caption preserves both.
+        let file_with_caption = json!({
+            "type": "m.room.message",
+            "event_id": codec.format_event(MessageId(Uuid::new_v4())),
+            "sender": codec.format_user(sender),
+            "origin_server_ts": 2000,
+            "content": {
+                "msgtype": "m.file",
+                "filename": "spec.pdf",
+                "body": "Please review section 3",
+                "url": "mxc://alkem.io/def456"
+            }
+        });
+        let item = decode_timeline_event(&codec, room_id, me, &file_with_caption).unwrap();
+        match item.content {
+            MessageContent::File { media, caption } => {
+                assert_eq!(media.filename.as_deref(), Some("spec.pdf"));
+                assert_eq!(
+                    caption.as_ref().map(|c| c.plain.as_str()),
+                    Some("Please review section 3")
+                );
+            }
+            other => panic!("expected File, got {other:?}"),
+        }
+
+        // Explicit `filename` equal to plain `body` drops redundant caption.
+        let image_dup_name = json!({
+            "type": "m.room.message",
+            "event_id": codec.format_event(MessageId(Uuid::new_v4())),
+            "sender": codec.format_user(sender),
+            "origin_server_ts": 3000,
+            "content": {
+                "msgtype": "m.image",
+                "filename": "diagram.png",
+                "body": "diagram.png",
+                "url": "mxc://alkem.io/img789"
+            }
+        });
+        let item = decode_timeline_event(&codec, room_id, me, &image_dup_name).unwrap();
+        match item.content {
+            MessageContent::Image { media, caption } => {
+                assert_eq!(media.filename.as_deref(), Some("diagram.png"));
+                assert!(caption.is_none());
+            }
+            other => panic!("expected Image, got {other:?}"),
+        }
+
+        // Media without explicit `filename` but with rich HTML caption keeps the caption.
+        let image_html_caption = json!({
+            "type": "m.room.message",
+            "event_id": codec.format_event(MessageId(Uuid::new_v4())),
+            "sender": codec.format_user(sender),
+            "origin_server_ts": 4000,
+            "content": {
+                "msgtype": "m.image",
+                "body": "Look at this!",
+                "format": "org.matrix.custom.html",
+                "formatted_body": "<strong>Look</strong> at this!",
+                "url": "mxc://alkem.io/img999"
+            }
+        });
+        let item = decode_timeline_event(&codec, room_id, me, &image_html_caption).unwrap();
+        match item.content {
+            MessageContent::Image { caption, .. } => {
+                assert_eq!(
+                    caption.as_ref().map(|c| c.plain.as_str()),
+                    Some("Look at this!")
+                );
+            }
+            other => panic!("expected Image, got {other:?}"),
         }
     }
 }

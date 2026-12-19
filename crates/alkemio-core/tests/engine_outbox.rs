@@ -21391,3 +21391,198 @@ async fn mark_read_aborts_before_read_markers_when_vc_reset_runs_during_receipt(
     engine.shutdown().await.unwrap();
     srv.abort();
 }
+
+#[tokio::test]
+async fn open_or_create_direct_reuses_cached_unarchives_and_resolves_duplicate_race() {
+    let codec = MatrixIdCodec::new("alkem.io").unwrap();
+    let me = ActorId(Uuid::new_v4());
+    let peer_active = ActorId(Uuid::new_v4());
+    let peer_archived = ActorId(Uuid::new_v4());
+    let peer_race = ActorId(Uuid::new_v4());
+    let peer_forbidden = ActorId(Uuid::new_v4());
+    let peer_new = ActorId(Uuid::new_v4());
+
+    let room_active = RoomId(Uuid::new_v4());
+    let room_archived = RoomId(Uuid::new_v4());
+    let room_race = RoomId(Uuid::new_v4());
+    let room_new = RoomId(Uuid::new_v4());
+
+    let peer_race_mxid = codec.format_user(peer_race);
+    let peer_forbidden_mxid = codec.format_user(peer_forbidden);
+    let peer_new_mxid = codec.format_user(peer_new);
+    let room_race_mxid = codec.format_room(room_race);
+    let room_new_mxid = codec.format_room(room_new);
+
+    let (base, recorded) = spawn_mock(move |req| {
+        if req.method == "DELETE" && req.path.ends_with("/tags/m.lowpriority") {
+            (200, b"{}".to_vec())
+        } else if req.method == "POST" && req.path == "/_matrix/client/v3/createRoom" {
+            if req.body.contains(&peer_race_mxid) {
+                (
+                    403,
+                    serde_json::to_vec(&json!({
+                        "errcode": "M_FORBIDDEN",
+                        "error": "direct conversation already exists"
+                    }))
+                    .unwrap(),
+                )
+            } else if req.body.contains(&peer_forbidden_mxid) {
+                (
+                    403,
+                    serde_json::to_vec(&json!({
+                        "errcode": "M_FORBIDDEN",
+                        "error": "recipient is not accepting new messages"
+                    }))
+                    .unwrap(),
+                )
+            } else if req.body.contains(&peer_new_mxid) {
+                (
+                    200,
+                    serde_json::to_vec(&json!({ "room_id": room_new_mxid })).unwrap(),
+                )
+            } else {
+                (500, b"{\"errcode\":\"M_UNKNOWN\"}".to_vec())
+            }
+        } else if req.method == "GET" && req.path.ends_with("/account_data/m.direct") {
+            let body = serde_json::to_vec(&json!({
+                peer_race_mxid.clone(): [room_race_mxid]
+            }))
+            .unwrap();
+            (200, body)
+        } else {
+            (200, b"{}".to_vec())
+        }
+    })
+    .await;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let config = EngineConfig::new(
+        base.clone(),
+        base.join("/graphql").unwrap(),
+        "alkem.io",
+        tmp.path().to_path_buf(),
+        OidcConfig::default(),
+    );
+    let engine = MessengerEngine::new(config, Arc::new(InMemorySecureStore::default())).unwrap();
+    engine
+        .login_with_session(AuthSession {
+            homeserver_url: base.clone(),
+            graphql_url: base.join("/graphql").unwrap(),
+            server_name: "alkem.io".into(),
+            actor_id: me,
+            matrix_user_id: codec.format_user(me),
+            device_id: DeviceId(Uuid::new_v4().to_string()),
+            access_token: "tok-direct-open".into(),
+            refresh_token: None,
+            expires_at_unix_secs: Some(9_999_999_999),
+        })
+        .await
+        .unwrap();
+
+    let acct_dir = alkemio_core::account_storage_dir(
+        tmp.path(),
+        &base,
+        &base.join("/graphql").unwrap(),
+        "alkem.io",
+        me,
+    );
+    let store = alkemio_store::LocalStore::open(&acct_dir, 4 * 1024 * 1024).unwrap();
+    let make_dm = |id: RoomId, peer: ActorId, archived: bool| alkemio_domain::RoomSummary {
+        id,
+        matrix_room_id: codec.format_room(id),
+        kind: alkemio_domain::RoomKind::Direct,
+        title: "Person".into(),
+        topic: None,
+        avatar_mxc: None,
+        avatar_monogram: "PE".into(),
+        avatar_color_index: 0,
+        unread_count: 0,
+        highlight_count: 0,
+        last_message_id: None,
+        last_message_preview: None,
+        last_message_ts_ms: Some(1_000),
+        typing_actors: vec![],
+        is_pinned: false,
+        is_muted: false,
+        is_archived: archived,
+        is_marked_unread: false,
+        draft_text: None,
+        peer_presence: None,
+        fully_read_event_id: None,
+        fully_read_up_to_ts_ms: None,
+        peer_read_event_id: None,
+        peer_read_up_to_ts_ms: None,
+        direct_peer_id: Some(peer),
+        is_virtual_contributor: false,
+        active_call_id: None,
+        active_call_participants: vec![],
+        active_call_memberships: vec![],
+        context: None,
+        capabilities: alkemio_domain::RoomCapabilities::default(),
+    };
+
+    store
+        .upsert_room(&make_dm(room_active, peer_active, false))
+        .unwrap();
+    store
+        .upsert_room(&make_dm(room_archived, peer_archived, true))
+        .unwrap();
+
+    // 1. Cached active chat returns immediately without hitting `/createRoom`.
+    assert_eq!(
+        engine.open_or_create_direct(peer_active).await.unwrap(),
+        room_active
+    );
+    assert!(
+        recorded
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|r| r.path != "/_matrix/client/v3/createRoom")
+    );
+
+    // 2. Cached archived chat unarchives (`DELETE .../tags/m.lowpriority`) and returns existing ID.
+    assert_eq!(
+        engine.open_or_create_direct(peer_archived).await.unwrap(),
+        room_archived
+    );
+    assert!(
+        !store.get_room(room_archived).unwrap().unwrap().is_archived,
+        "archived direct chat must be unarchived when reopened"
+    );
+    assert!(
+        recorded
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|r| r.method == "DELETE" && r.path.ends_with("/tags/m.lowpriority"))
+    );
+
+    // 3. Uncached duplicate race (`403 direct conversation already exists`) resolves via `m.direct`.
+    assert_eq!(
+        engine.open_or_create_direct(peer_race).await.unwrap(),
+        room_race
+    );
+    assert!(
+        recorded
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|r| r.method == "GET" && r.path.ends_with("/account_data/m.direct"))
+    );
+
+    // 4. Unrelated 403 error is preserved and NOT swallowed.
+    let err = engine
+        .open_or_create_direct(peer_forbidden)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, DomainError::Forbidden(_)));
+
+    // 5. Genuine new chat creates normally via `POST /createRoom`.
+    assert_eq!(
+        engine.open_or_create_direct(peer_new).await.unwrap(),
+        room_new
+    );
+
+    engine.shutdown().await.unwrap();
+}

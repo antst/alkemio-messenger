@@ -2957,6 +2957,38 @@ impl LocalStore {
         Ok(Some(room))
     }
 
+    /// Finds an existing 1-on-1 direct chat with `peer_actor_id` (including archived chats,
+    /// preferring non-archived and most recently active rooms when multiple exist).
+    pub fn find_direct_room_by_peer(
+        &self,
+        peer_actor_id: ActorId,
+    ) -> DomainResult<Option<RoomSummary>> {
+        let conn = self.lock()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT summary_json, is_archived
+                 FROM rooms
+                 WHERE kind = 'direct'
+                 ORDER BY is_archived ASC, COALESCE(last_message_ts_ms, 0) DESC",
+            )
+            .map_err(sql_err)?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? != 0))
+            })
+            .map_err(sql_err)?;
+        for row in rows {
+            let (summary_json, is_archived) = row.map_err(sql_err)?;
+            let mut room: RoomSummary = serde_json::from_str(&summary_json).map_err(ser_err)?;
+            room.is_archived = is_archived;
+            if room.direct_peer_id == Some(peer_actor_id) {
+                apply_direct_peer_kind_on(&conn, &mut room)?;
+                return Ok(Some(room));
+            }
+        }
+        Ok(None)
+    }
+
     /// Updates cached room title and/or avatar immediately after a successful moderation mutation
     /// (`set_room_name` / `set_room_avatar`) so UI shells reflect changes before the next sync tick.
     pub fn update_room_metadata_locally(
@@ -13801,5 +13833,54 @@ mod tests {
             .stage_outbox_media_bytes(txn_bytes, payload_b)
             .unwrap();
         assert_eq!(fs::read(&staged_bytes).unwrap(), payload_b);
+    }
+
+    #[test]
+    fn find_direct_room_by_peer_finds_active_and_archived_and_ignores_groups() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = LocalStore::open(dir.path(), 1024 * 1024).unwrap();
+        let peer_active = ActorId(Uuid::new_v4());
+        let peer_archived = ActorId(Uuid::new_v4());
+        let peer_missing = ActorId(Uuid::new_v4());
+
+        let mut archived_older = sample_room(Uuid::new_v4(), RoomKind::Direct, false, 10_000, 0);
+        archived_older.is_archived = true;
+        archived_older.direct_peer_id = Some(peer_active);
+
+        let mut active_dm = sample_room(Uuid::new_v4(), RoomKind::Direct, false, 5_000, 0);
+        active_dm.direct_peer_id = Some(peer_active);
+
+        let mut only_archived = sample_room(Uuid::new_v4(), RoomKind::Direct, false, 8_000, 0);
+        only_archived.is_archived = true;
+        only_archived.direct_peer_id = Some(peer_archived);
+
+        let mut group = sample_room(Uuid::new_v4(), RoomKind::Group, false, 20_000, 0);
+        group.direct_peer_id = Some(peer_missing);
+
+        store.upsert_room(&archived_older).unwrap();
+        store.upsert_room(&active_dm).unwrap();
+        store.upsert_room(&only_archived).unwrap();
+        store.upsert_room(&group).unwrap();
+
+        let found_active = store
+            .find_direct_room_by_peer(peer_active)
+            .unwrap()
+            .unwrap();
+        assert_eq!(found_active.id, active_dm.id);
+        assert!(!found_active.is_archived);
+
+        let found_archived = store
+            .find_direct_room_by_peer(peer_archived)
+            .unwrap()
+            .unwrap();
+        assert_eq!(found_archived.id, only_archived.id);
+        assert!(found_archived.is_archived);
+
+        assert!(
+            store
+                .find_direct_room_by_peer(peer_missing)
+                .unwrap()
+                .is_none()
+        );
     }
 }

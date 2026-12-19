@@ -1628,6 +1628,10 @@ impl MatrixAdapter {
         self.rooms().create_direct(peer).await
     }
 
+    pub async fn get_direct_rooms(&self) -> DomainResult<HashMap<ActorId, Vec<RoomId>>> {
+        self.rooms().get_direct_rooms().await
+    }
+
     pub async fn create_group(
         &self,
         name: Option<&str>,

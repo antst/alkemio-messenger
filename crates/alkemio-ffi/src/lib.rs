@@ -52,6 +52,8 @@ pub enum FfiError {
     NotFound { message: String },
     #[error("network error: {message}")]
     Network { message: String },
+    #[error("service temporarily unavailable: {message}")]
+    Unavailable { message: String },
     #[error("storage error: {message}")]
     Storage { message: String },
     #[error("rate limited: retry after {retry_after_ms}ms")]
@@ -70,9 +72,8 @@ impl From<DomainError> for FfiError {
             DomainError::SecondFactorRequired => Self::SecondFactorRequired,
             DomainError::Forbidden(message) => Self::Forbidden { message },
             DomainError::NotFound(message) => Self::NotFound { message },
-            DomainError::Network(message) | DomainError::Unavailable(message) => {
-                Self::Network { message }
-            }
+            DomainError::Network(message) => Self::Network { message },
+            DomainError::Unavailable(message) => Self::Unavailable { message },
             DomainError::Storage(message) => Self::Storage { message },
             DomainError::RateLimited { retry_after_ms } => Self::RateLimited { retry_after_ms },
             other => Self::Internal {
@@ -1989,10 +1990,16 @@ impl AlkemioClient {
         Ok(rows.into_iter().map(Into::into).collect())
     }
 
-    pub async fn create_direct(&self, peer_actor_uuid: String) -> Result<String, FfiError> {
+    /// Idempotently opens an existing 1-on-1 chat with `peer_actor_uuid` (unarchiving if
+    /// archived) or creates a new one if none exists yet.
+    pub async fn open_or_create_direct(&self, peer_actor_uuid: String) -> Result<String, FfiError> {
         let peer = ActorId(parse_uuid(&peer_actor_uuid, "peer_actor_uuid")?);
-        let id = self.engine.create_direct(peer).await?;
+        let id = self.engine.open_or_create_direct(peer).await?;
         Ok(id.0.to_string())
+    }
+
+    pub async fn create_direct(&self, peer_actor_uuid: String) -> Result<String, FfiError> {
+        self.open_or_create_direct(peer_actor_uuid).await
     }
 
     pub async fn create_group(

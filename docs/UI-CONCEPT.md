@@ -3,7 +3,7 @@
 ## Core Design Goal
 
 Achieve **Telegram's speed, calm visual hierarchy, and effortless daily chat** while cleanly accommodating Alkemio's broader structure:
-1. **Conversations** (DMs & Group chats — MVP)
+1. **Conversations** (People & Groups — MVP)
 2. **Multi-level Spaces & Forums hierarchy** (`Space -> Subspace -> Forum / Category -> Updates / Discussions`)
 3. **Activity Log** (separate cross-platform feed of mentions, replies, invitations, updates)
 4. **Calendar** (upcoming events, one-click LiveKit call join, linked event discussions)
@@ -13,10 +13,10 @@ Achieve **Telegram's speed, calm visual hierarchy, and effortless daily chat** w
 ## 1. The Anti-Clutter Principles
 
 Why Teams/Element often feel overwhelming while Telegram feels fast:
-- **Never mix deep trees and flat DMs into one noisy list.** Conversations stay flat, fast, and Telegram-pure; Spaces get their own dedicated mode.
+- **Never mix deep trees and flat chats into one noisy list.** Conversations stay flat, fast, and uncluttered; Spaces get their own dedicated mode.
 - **Never indent past 2 visual levels in a sidebar.** Deep trees (`Space -> Subspace -> Forum -> Category -> Room`) truncate and collapse into visual noise in a 280px pane. Solve deep hierarchies with **Scoped Drill-Down + Breadcrumbs**, not 5-level nested tree views.
 - **Two main panes by default; Inspector opens only on demand.** Threads, Room Info, Shared Media, and Search Results live in a collapsible right inspector so the everyday workspace stays calm.
-- **One unified timeline & composer everywhere.** Whether chatting in a DM, a Group, a Space Updates room, or a Forum Discussion, reading/replying/reacting/calling works identically.
+- **One unified timeline & composer everywhere.** Whether chatting with a Person, in a Group, a Space Updates room, or a Forum Discussion, reading/replying/reacting/calling works identically.
 
 ---
 
@@ -28,7 +28,7 @@ Why Teams/Element often feel overwhelming while Telegram feels fast:
 │ 56px │ 280–320px                │ Flexible                            │ 320px (closed def.)  │
 ├──────┼──────────────────────────┼─────────────────────────────────────┼──────────────────────┤
 │ [💬] │ [ Search / Cmd+K      ]  │ Climate Lab › Policy › Proposals    │ Thread (6 replies) ✕ │
-│ Chats│ All | Unread | DM | Grp  │ # Carbon Budget 2027   [📞][🔍][ⓘ] │ ──────────────────── │
+│ Chats│ All | Unread | People|Grp│ # Carbon Budget 2027   [📞][🔍][ⓘ] │ ──────────────────── │
 │      │ ──────────────────────── │ ─────────────────────────────────── │ Root message preview │
 │ [🌐] │ 📌 Alex Mercer       2m  │   [Date pill: Today]                │ ──────────────────── │
 │Spaces│    Draft: Looks good…    │                                     │ Maya: Agreed, let's  │
@@ -51,7 +51,7 @@ Why Teams/Element often feel overwhelming while Telegram feels fast:
 
 | Rail Mode | Sidebar Content | Main Canvas |
 |---|---|---|
-| **Chats** *(MVP)* | Telegram-pure flat list of DMs & Groups + lightweight filter pills (`All`, `Unread`, `Direct`, `Groups`, custom folders). Pinned rooms at top, inline drafts, typing indicators, presence dots. | Conversation timeline + composer. |
+| **Chats** *(MVP)* | Flat list of People & Groups + unified folder strip (`All`, `Unread`, `People`, `Groups`, plus custom user folders). Pinned chats at top, inline drafts, typing indicators, presence dots. | Conversation timeline + composer. |
 | **Spaces** *(Post-MVP)* | **Scoped Drill-Down** (see §3): Breadcrumb header (`All Spaces › Climate Lab › Policy`), direct rooms (`# Updates`), clickable Subspace drill-in rows (`▸`), and Forums. | Selected Updates room, Forum discussion list, or Discussion timeline (with clickable hierarchy breadcrumb in header). |
 | **Activity** *(Post-MVP)* | Filterable feed (`All`, `Mentions`, `Replies`, `Invitations`, `Space Updates`) with unread dots and mark-all-read. | Clicking any activity item previews/opens the exact message, discussion, or invitation inline—with a "Open in Space/Chat" action. |
 | **Calendar** *(Future)* | Mini month picker + agenda list of today's/upcoming events with instant **"Join Call"** buttons. | Day/Week/Month calendar grid OR selected event detail + linked event comments/call room. |
@@ -61,10 +61,10 @@ Why Teams/Element often feel overwhelming while Telegram feels fast:
 ### Local Sync & Content Visibility Settings *(Planned — Post-MVP, ADR-0009 / `server-go#283`)*
 
 Unlike stock Matrix clients governed by a server-side `matrix_excluded_content_room_categories` filter, Alkemio Messenger will give each user **local, granular control** over what syncs beyond Conversations once Spaces support and `server-go#283` land:
-- **Default:** **Conversations only (DMs & Groups)** — zero space content noise out of the box. *(During MVP, `alkemio-matrix` excludes `m.space` on the wire and filters out rooms carrying `io.alkemio.room_context` client-side; strict wire-level conversations-only sync and user opt-in require `server-go#283`.)*
+- **Default:** **Conversations only (People & Groups)** — zero space content noise out of the box. *(During MVP, `alkemio-matrix` excludes `m.space` on the wire and filters out rooms carrying `io.alkemio.room_context` client-side; strict wire-level conversations-only sync and user opt-in require `server-go#283`.)*
 - **Tier 1 — Global Content Categories** (*Settings → Sync & Content*, planned): independent toggles (all off by default) for **Space Updates**, **Forums**, **Callouts**, **Posts**, and **Calendar Events**.
 - **Tier 2 — Per-Space Overrides** *(planned)*: collapsible list of joined Spaces where each Space defaults to **Follow Global** (or **Off**) and can be overridden to **Off**, **Follow Global**, or **Custom** (pick exact categories for that Space, with optional include-subspaces) so members of many Spaces only sync discussions from the Spaces they care about.
-- **Calm routing:** Enabling any Space content category activates the **Spaces** rail mode (and **Calendar Events** hooks into **Calendar**), while **Chats** stays strictly DMs & Groups unless the user explicitly pins a specific room to Favorites. The Rust core will resolve matching Matrix `Room.id`s via GraphQL and explicitly subscribe only to those rooms on Matrix (`server-go#283`).
+- **Calm routing:** Enabling any Space content category activates the **Spaces** rail mode (and **Calendar Events** hooks into **Calendar**), while **Chats** stays strictly People & Groups unless the user explicitly adds a Space room to a custom folder. The Rust core will resolve matching Matrix `Room.id`s via GraphQL and explicitly subscribe only to those rooms on Matrix (`server-go#283`).
 
 ---
 

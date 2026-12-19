@@ -5742,9 +5742,97 @@ impl MessengerEngine {
         Ok(users)
     }
 
-    pub async fn create_direct(&self, peer: ActorId) -> DomainResult<RoomId> {
+    /// Idempotently opens an existing 1-on-1 chat with `peer` (including archived chats,
+    /// unarchiving them when online) or creates a new one if none exists yet.
+    ///
+    /// Lookup order:
+    /// 1. Local SQLite room cache (`find_direct_room_by_peer`, including archived chats).
+    /// 2. `POST /_matrix/client/v3/createRoom` (`is_direct: true`).
+    /// 3. On `403 M_FORBIDDEN` `"direct conversation already exists"` (race or unsynced chat),
+    ///    re-checks local store and falls back to `GET /_matrix/client/v3/user/{me}/account_data/m.direct`.
+    pub async fn open_or_create_direct(&self, peer: ActorId) -> DomainResult<RoomId> {
         let rt = self.require_runtime().await?;
-        rt.matrix.create_direct(peer).await
+
+        if let Some(existing) = rt.store.find_direct_room_by_peer(peer)? {
+            if existing.is_archived {
+                self.unarchive_direct_room_best_effort(&rt, existing.id)
+                    .await;
+            }
+            return Ok(existing.id);
+        }
+
+        match rt.matrix.create_direct(peer).await {
+            Ok(room_id) => Ok(room_id),
+            Err(DomainError::Forbidden(msg)) if is_duplicate_direct_room_error(&msg) => {
+                if let Some(existing) = rt.store.find_direct_room_by_peer(peer)? {
+                    if existing.is_archived {
+                        self.unarchive_direct_room_best_effort(&rt, existing.id)
+                            .await;
+                    }
+                    return Ok(existing.id);
+                }
+                if let Ok(direct_map) = rt.matrix.get_direct_rooms().await
+                    && let Some(candidates) = direct_map.get(&peer)
+                    && !candidates.is_empty()
+                {
+                    let mut chosen: Option<(RoomId, bool)> = None;
+                    for &rid in candidates {
+                        if let Ok(Some(cached)) = rt.store.get_room(rid) {
+                            if !cached.is_archived {
+                                chosen = Some((rid, false));
+                                break;
+                            }
+                            if chosen.is_none() {
+                                chosen = Some((rid, true));
+                            }
+                        }
+                    }
+                    let (room_id, is_archived) = chosen.unwrap_or((candidates[0], false));
+                    if is_archived {
+                        self.unarchive_direct_room_best_effort(&rt, room_id).await;
+                    }
+                    return Ok(room_id);
+                }
+                Err(DomainError::Forbidden(msg))
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    async fn unarchive_direct_room_best_effort(&self, rt: &Arc<ActiveRuntime>, room_id: RoomId) {
+        match rt.matrix.set_room_archived(room_id, false).await {
+            Ok(()) => {
+                if self.ensure_same_runtime(rt).await.is_ok()
+                    && rt
+                        .store
+                        .set_room_archived(room_id, false)
+                        .ok()
+                        .flatten()
+                        .is_some()
+                    && !rt.store.is_retired()
+                    && let Ok((reset_epoch, all)) =
+                        rt.store.list_conversations_fenced(&ChatFilter::All, false)
+                {
+                    let _ = self.events.send_rooms_snapshot(
+                        rt.session_epoch,
+                        &rt.store,
+                        reset_epoch,
+                        all,
+                    );
+                }
+            }
+            Err(err) => {
+                tracing::warn!(
+                    room = %room_id.0,
+                    error = %err,
+                    "open_or_create_direct could not unarchive existing chat; opening anyway"
+                );
+            }
+        }
+    }
+
+    pub async fn create_direct(&self, peer: ActorId) -> DomainResult<RoomId> {
+        self.open_or_create_direct(peer).await
     }
 
     pub async fn create_group(
@@ -9716,6 +9804,12 @@ fn format_outgoing_body_html(
         return format_message_markdown(&body.plain);
     }
     format_message_markdown_with_mention_ranges(&body.plain, &targets)
+}
+
+fn is_duplicate_direct_room_error(message: &str) -> bool {
+    message
+        .to_ascii_lowercase()
+        .contains("direct conversation already exists")
 }
 
 #[cfg(test)]
