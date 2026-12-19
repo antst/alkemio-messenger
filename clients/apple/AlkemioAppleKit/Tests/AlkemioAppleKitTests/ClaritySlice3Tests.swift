@@ -279,6 +279,76 @@ final class ClaritySlice3Tests: XCTestCase {
         XCTAssertNil(store.cachedTimelineSnapshot(forRoomId: roomA.id))
     }
 
+    func testTimelineResizeStickyBottomAndScrolledUpAnchorPreservation() {
+        // 1. Vertical shrink while pinned to bottom: maxOffsetY increases from 1400 -> 1600,
+        //    sticky-bottom MUST keep the bottom message glued at 1600.
+        XCTAssertTrue(
+            TimelineViewportPlanner.isViewportHeightResize(previousHeight: 800, currentHeight: 600)
+        )
+        XCTAssertFalse(
+            TimelineViewportPlanner.isViewportHeightResize(previousHeight: 800, currentHeight: 800.2)
+        )
+        XCTAssertEqual(
+            TimelineViewportPlanner.resizeTargetOffsetY(
+                wasPinnedToBottom: true,
+                minOffsetY: -12,
+                maxOffsetY: 1600
+            ),
+            1600
+        )
+
+        // 2. Vertical grow while pinned to bottom: maxOffsetY decreases to 1100 -> glued at 1100.
+        XCTAssertEqual(
+            TimelineViewportPlanner.resizeTargetOffsetY(
+                wasPinnedToBottom: true,
+                minOffsetY: -12,
+                maxOffsetY: 1100
+            ),
+            1100
+        )
+
+        // 3. Short timeline (contentHeight < viewportHeight -> maxOffsetY == minOffsetY):
+        //    stays cleanly clamped at minOffsetY without detaching.
+        XCTAssertEqual(
+            TimelineViewportPlanner.resizeTargetOffsetY(
+                wasPinnedToBottom: true,
+                minOffsetY: -12,
+                maxOffsetY: -12
+            ),
+            -12
+        )
+
+        // 4. Scrolled up reading older history on vertical-only resize: returns nil (never jumps to bottom).
+        XCTAssertNil(
+            TimelineViewportPlanner.resizeTargetOffsetY(
+                wasPinnedToBottom: false,
+                minOffsetY: -12,
+                maxOffsetY: 1600,
+                reanchoredTopOffsetY: nil
+            )
+        )
+
+        // 5. Scrolled up reading older history on horizontal width re-wrap: restores clamped top-edge anchor.
+        XCTAssertEqual(
+            TimelineViewportPlanner.resizeTargetOffsetY(
+                wasPinnedToBottom: false,
+                minOffsetY: -12,
+                maxOffsetY: 1600,
+                reanchoredTopOffsetY: 420
+            ),
+            420
+        )
+        XCTAssertEqual(
+            TimelineViewportPlanner.resizeTargetOffsetY(
+                wasPinnedToBottom: false,
+                minOffsetY: -12,
+                maxOffsetY: 300,
+                reanchoredTopOffsetY: 420
+            ),
+            300
+        )
+    }
+
     private static func makeProfile(id: String, handle: String, name: String, tagline: String) -> FfiActorProfile {
         FfiActorProfile(
             id: id,

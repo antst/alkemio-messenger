@@ -120,6 +120,39 @@ public enum TimelineViewportPlanner {
         return (maxOffset - minOffset) <= 0.5 || (maxOffset - currentOffsetY) <= threshold
     }
 
+    /// Returns `true` when `viewportHeight` changed enough to indicate a window/split resize
+    /// rather than a user scroll at constant viewport height.
+    public static func isViewportHeightResize(
+        previousHeight: CGFloat,
+        currentHeight: CGFloat,
+        tolerance: CGFloat = 0.5
+    ) -> Bool {
+        previousHeight > 1 && currentHeight > 1 && abs(currentHeight - previousHeight) > tolerance
+    }
+
+    /// Computes the target scroll offset after a viewport resize (vertical height change,
+    /// horizontal width re-wrap, or diagonal live-drag resize).
+    ///
+    /// - When `wasPinnedToBottom` is `true`, always returns `bottomOffsetY` so the bottom-most
+    ///   message stays glued to the bottom edge across both vertical and horizontal resizes.
+    /// - When `wasPinnedToBottom` is `false` (reader is scrolled up in history), returns the
+    ///   clamped `reanchoredTopOffsetY` if a width change re-wrapped rows, or `nil` on a
+    ///   vertical-only resize so the reader's top anchor stays undisturbed without jumping.
+    public static func resizeTargetOffsetY(
+        wasPinnedToBottom: Bool,
+        minOffsetY: CGFloat,
+        maxOffsetY: CGFloat,
+        reanchoredTopOffsetY: CGFloat? = nil
+    ) -> CGFloat? {
+        if wasPinnedToBottom {
+            return bottomOffsetY(minOffsetY: minOffsetY, maxOffsetY: maxOffsetY)
+        }
+        if let reanchoredTopOffsetY {
+            return clampOffsetY(reanchoredTopOffsetY, minOffsetY: minOffsetY, maxOffsetY: maxOffsetY)
+        }
+        return nil
+    }
+
     public static func canCompleteInitialPositioning(
         rowCount: Int,
         unreadDividerBeforeEventId: String?,
@@ -806,6 +839,8 @@ struct NativeTimelineListView<RowContent: View>: NSViewRepresentable {
         private let maxCachedHeightRooms: Int = 24
         private var lastMeasuredWidth: CGFloat = 0
         private var lastTableLayoutWidth: CGFloat = 0
+        private var lastKnownViewportHeight: CGFloat = 0
+        private var isPinnedToBottom: Bool = true
         private var heightCache: [String: CGFloat] = [:]
         private var heightMeasurementEntryById: [String: TimelineListEntry] = [:]
         private var heightCacheByRoom: [String: RoomHeightCacheBucket] = [:]
@@ -994,7 +1029,18 @@ struct NativeTimelineListView<RowContent: View>: NSViewRepresentable {
                     }
                 }
             }
-            observers = [boundsToken, frameToken, appActiveToken, windowKeyToken, windowMainToken, windowOcclusionToken, liveScrollToken, didLiveScrollToken, endLiveScrollToken]
+            let endLiveResizeToken = NotificationCenter.default.addObserver(
+                forName: NSWindow.didEndLiveResizeNotification,
+                object: nil,
+                queue: nil
+            ) { [weak self] note in
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    if let target = note.object as? NSWindow, target !== self.scrollView?.window { return }
+                    self.handleViewportDidResize()
+                }
+            }
+            observers = [boundsToken, frameToken, appActiveToken, windowKeyToken, windowMainToken, windowOcclusionToken, liveScrollToken, didLiveScrollToken, endLiveScrollToken, endLiveResizeToken]
         }
 
         private func buildEntries(from view: NativeTimelineListView<RowContent>) -> [TimelineListEntry] {
@@ -1139,6 +1185,8 @@ struct NativeTimelineListView<RowContent: View>: NSViewRepresentable {
                                 self.setOffsetY(latestBottomY, animated: false)
                             }
                         }
+                        self.lastKnownViewportHeight = self.scrollBounds().viewportHeight
+                        self.isPinnedToBottom = self.isCurrentlyAtBottom()
                         self.reportViewportStateIfChanged()
                         onCompleted?()
                     }
@@ -1156,6 +1204,8 @@ struct NativeTimelineListView<RowContent: View>: NSViewRepresentable {
                     }
                     sv.reflectScrolledClipView(clipView)
                 }
+                lastKnownViewportHeight = scrollBounds().viewportHeight
+                isPinnedToBottom = isCurrentlyAtBottom()
                 onCompleted?()
             }
         }
@@ -1268,7 +1318,23 @@ struct NativeTimelineListView<RowContent: View>: NSViewRepresentable {
 
         private func handleViewportDidScroll() {
             guard programmaticScrollDepth == 0 && programmaticAnimationCount == 0 else { return }
+            let bounds = scrollBounds()
+            if TimelineViewportPlanner.isViewportHeightResize(
+                previousHeight: lastKnownViewportHeight,
+                currentHeight: bounds.viewportHeight
+            ) {
+                // `boundsDidChangeNotification` fired as part of a window/split vertical resize
+                // rather than user scrolling. Delegate to `handleViewportDidResize()` WITHOUT
+                // clobbering `isPinnedToBottom` so bottom-pinned timelines stay glued on shrink
+                // and scrolled-up timelines don't accidentally flip to bottom-pinned on grow.
+                handleViewportDidResize()
+                return
+            }
+            if bounds.viewportHeight > 1 {
+                lastKnownViewportHeight = bounds.viewportHeight
+            }
             let atBottom = isCurrentlyAtBottom()
+            isPinnedToBottom = atBottom
             if !atBottom {
                 hasDeferredReadReceiptWhileInactive = false
             }
@@ -1302,43 +1368,64 @@ struct NativeTimelineListView<RowContent: View>: NSViewRepresentable {
                 positionInitialViewport(animated: false)
                 return
             }
+            // Capture sticky-bottom intent BEFORE any height/width layout mutation.
+            let wasPinned = isPinnedToBottom
             let width = currentWidth()
-            guard TimelineViewportPlanner.needsWidthRemeasurement(
+            let widthChanged = TimelineViewportPlanner.needsWidthRemeasurement(
                 measuredWidth: lastTableLayoutWidth,
                 currentWidth: width,
                 entryCount: entries.count
-            ) else {
-                reportViewportStateIfChanged()
-                return
+            )
+            let anchors = (!wasPinned && widthChanged) ? captureVisibleAnchors() : []
+
+            if widthChanged {
+                heightCache.removeAll()
+                heightMeasurementEntryById.removeAll()
+                lastMeasuredWidth = width
+                lastTableLayoutWidth = width
+                withProgrammaticScroll {
+                    NSAnimationContext.runAnimationGroup { ctx in
+                        ctx.duration = 0
+                        tv.noteHeightOfRows(withIndexesChanged: IndexSet(integersIn: 0..<entries.count))
+                    }
+                    tv.layoutSubtreeIfNeeded()
+                }
             }
-            let wasAtBottom = isCurrentlyAtBottom()
-            let anchors = captureVisibleAnchors()
-            heightCache.removeAll()
-            heightMeasurementEntryById.removeAll()
-            lastMeasuredWidth = width
-            lastTableLayoutWidth = width
-            NSAnimationContext.runAnimationGroup { ctx in
-                ctx.duration = 0
-                tv.noteHeightOfRows(withIndexesChanged: IndexSet(integersIn: 0..<entries.count))
-            }
-            tv.layoutSubtreeIfNeeded()
-            if wasAtBottom && !isUserLiveScrolling && programmaticAnimationCount == 0 {
-                let bounds = scrollBounds()
-                setOffsetY(TimelineViewportPlanner.bottomOffsetY(minOffsetY: bounds.minOffsetY, maxOffsetY: bounds.maxOffsetY), animated: false)
-            } else if programmaticAnimationCount == 0,
-                      let match = TimelineViewportPlanner.resolveSurvivingAnchor(candidates: anchors, in: parent.rows.map(\.item)) {
+
+            let bounds = scrollBounds()
+            var reanchoredTopY: CGFloat? = nil
+            if !wasPinned, widthChanged, programmaticAnimationCount == 0,
+               let match = TimelineViewportPlanner.resolveSurvivingAnchor(candidates: anchors, in: parent.rows.map(\.item))
+            {
                 let rowIdx = entryIndex(forMessageIndex: match.newIndex)
                 if rowIdx < entries.count {
-                    let bounds = scrollBounds()
-                    let targetY = TimelineViewportPlanner.prependRestoreOffsetY(
+                    reanchoredTopY = TimelineViewportPlanner.prependRestoreOffsetY(
                         newRowMinY: tv.rect(ofRow: rowIdx).minY,
                         savedOffsetFromViewportTop: match.candidate.offsetFromViewportTop,
                         minOffsetY: bounds.minOffsetY,
                         maxOffsetY: bounds.maxOffsetY
                     )
-                    setOffsetY(targetY, animated: false)
                 }
             }
+
+            if !isUserLiveScrolling,
+               programmaticAnimationCount == 0,
+               let targetY = TimelineViewportPlanner.resizeTargetOffsetY(
+                   wasPinnedToBottom: wasPinned,
+                   minOffsetY: bounds.minOffsetY,
+                   maxOffsetY: bounds.maxOffsetY,
+                   reanchoredTopOffsetY: reanchoredTopY
+               )
+            {
+                setOffsetY(targetY, animated: false)
+            }
+
+            // Preserve sticky-bottom intent across vertical/horizontal resize so shrinking never
+            // detaches a bottom-pinned timeline and growing never falsely flips scrolled-up state.
+            if bounds.viewportHeight > 1 {
+                lastKnownViewportHeight = bounds.viewportHeight
+            }
+            isPinnedToBottom = wasPinned
             reportViewportStateIfChanged()
         }
 
@@ -1852,6 +1939,8 @@ struct NativeTimelineListView<RowContent: View>: NSViewRepresentable {
                 )
             }
             hasCompletedInitialPositioning = true
+            lastKnownViewportHeight = scrollBounds().viewportHeight
+            isPinnedToBottom = isCurrentlyAtBottom()
             reportViewportStateIfChanged()
             if isCurrentlyAtBottom() && !isUserLiveScrolling {
                 notifyReachedBottom()
