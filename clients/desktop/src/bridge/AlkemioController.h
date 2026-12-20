@@ -13,6 +13,7 @@
 
 #include <QHash>
 #include <QObject>
+#include <QThreadPool>
 #include <QTimer>
 #include <QUrl>
 #include <memory>
@@ -109,14 +110,15 @@ public:
     static constexpr qint64 kMaxAvatarFileBytes = 20LL * 1024 * 1024;
 
     static QString sanitizeSharedFilename(const QString &filename);
-    static bool isBlockedExecutableFilename(const QString &filename);
+    static bool isSafeToDirectOpenFilename(const QString &filename);
     static QString stageSharedFileForOpen(const QString &cachedPath,
                                           const QString &filename,
-                                          bool *outBlockedExecutable = nullptr);
+                                          bool *outSafeToDirectOpen = nullptr);
 
     explicit AlkemioController(std::unique_ptr<AlkemioBackend> backend,
                                std::unique_ptr<alkemio::platform::PlatformShim> platform,
                                QObject *parent = nullptr);
+    ~AlkemioController() override;
 
     AlkemioBackend *backend() const { return m_backend.get(); }
 
@@ -381,6 +383,7 @@ private:
     QString m_toastMessage;
     QString m_toastDetails;
     QTimer m_toastTimer;
+    QThreadPool m_ioPool;
 };
 
 } // namespace alkemio::bridge

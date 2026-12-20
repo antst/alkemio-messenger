@@ -12,7 +12,7 @@
 #include <QPointer>
 #include <QSet>
 #include <QStandardPaths>
-#include <QThreadPool>
+#include <QUuid>
 
 namespace alkemio::bridge {
 
@@ -22,6 +22,7 @@ AlkemioController::AlkemioController(std::unique_ptr<AlkemioBackend> backend,
     : QObject(parent),
       m_backend(std::move(backend)),
       m_platform(std::move(platform)) {
+    m_ioPool.setMaxThreadCount(2);
     m_topReactionEmojis = m_backend
         ? m_backend->topReactionEmojis(6)
         : QStringList{QStringLiteral("\U0001F44D"), QStringLiteral("\u2764\uFE0F"),
@@ -196,6 +197,12 @@ AlkemioController::AlkemioController(std::unique_ptr<AlkemioBackend> backend,
                     showErrorToast(err);
                 });
     }
+}
+
+AlkemioController::~AlkemioController() {
+    ++m_sessionGen;
+    ++m_avatarUploadGen;
+    m_ioPool.waitForDone();
 }
 
 QString AlkemioController::serverHost() const {
@@ -1412,8 +1419,8 @@ void AlkemioController::uploadMyAvatarFromFile(const QString &fileUrlOrPath) {
     QPointer<AlkemioController> self(this);
 
     // Perform bounded file-size check, disk read, MIME sniffing, and aspect-ratio decode
-    // off the GUI thread so large/slow storage never blocks UI rendering.
-    QThreadPool::globalInstance()->start([self, localPath, sessionGen, uploadGen]() {
+    // off the GUI thread on the controller-owned IO pool (joined cleanly in ~AlkemioController).
+    m_ioPool.start([self, localPath, sessionGen, uploadGen]() {
         struct LoadedAvatar {
             QString errorMsg;
             QByteArray bytes;
@@ -1751,12 +1758,29 @@ QString AlkemioController::sanitizeSharedFilename(const QString &filename) {
         }
         cleaned.append(ch);
     }
-    cleaned = cleaned.trimmed();
-    while (cleaned.startsWith(QLatin1Char('.'))) {
+    // Strip leading dots & whitespace, AND repeatedly strip trailing dots & whitespace
+    // so Windows cannot collapse "evil.exe. ." back into "evil.exe".
+    while (!cleaned.isEmpty() && (cleaned.startsWith(QLatin1Char('.')) || cleaned.front().isSpace())) {
         cleaned.remove(0, 1);
+    }
+    while (!cleaned.isEmpty() && (cleaned.endsWith(QLatin1Char('.')) || cleaned.back().isSpace())) {
+        cleaned.chop(1);
     }
     if (cleaned.isEmpty() || cleaned == QLatin1String(".") || cleaned == QLatin1String("..")) {
         return QStringLiteral("shared-file");
+    }
+    // Neutralize Windows reserved DOS device names (CON, PRN, AUX, NUL, COM1-9, LPT1-9).
+    static const QSet<QString> kWinReserved = {
+        QStringLiteral("CON"),  QStringLiteral("PRN"),  QStringLiteral("AUX"),  QStringLiteral("NUL"),
+        QStringLiteral("COM1"), QStringLiteral("COM2"), QStringLiteral("COM3"), QStringLiteral("COM4"),
+        QStringLiteral("COM5"), QStringLiteral("COM6"), QStringLiteral("COM7"), QStringLiteral("COM8"),
+        QStringLiteral("COM9"), QStringLiteral("LPT1"), QStringLiteral("LPT2"), QStringLiteral("LPT3"),
+        QStringLiteral("LPT4"), QStringLiteral("LPT5"), QStringLiteral("LPT6"), QStringLiteral("LPT7"),
+        QStringLiteral("LPT8"), QStringLiteral("LPT9"),
+    };
+    const QString stem = cleaned.section(QLatin1Char('.'), 0, 0).trimmed().toUpper();
+    if (kWinReserved.contains(stem)) {
+        cleaned.prepend(QLatin1Char('_'));
     }
     if (cleaned.size() > 180) {
         const QFileInfo fi(cleaned);
@@ -1766,63 +1790,86 @@ QString AlkemioController::sanitizeSharedFilename(const QString &filename) {
         } else {
             cleaned = cleaned.left(180);
         }
+        while (!cleaned.isEmpty() && (cleaned.endsWith(QLatin1Char('.')) || cleaned.back().isSpace())) {
+            cleaned.chop(1);
+        }
     }
-    return cleaned;
+    return cleaned.isEmpty() ? QStringLiteral("shared-file") : cleaned;
 }
 
-bool AlkemioController::isBlockedExecutableFilename(const QString &filename) {
-    static const QSet<QString> kBlockedExts = {
-        QStringLiteral("exe"),      QStringLiteral("bat"),     QStringLiteral("cmd"),
-        QStringLiteral("ps1"),      QStringLiteral("psm1"),    QStringLiteral("psd1"),
-        QStringLiteral("sh"),       QStringLiteral("bash"),    QStringLiteral("zsh"),
-        QStringLiteral("csh"),      QStringLiteral("ksh"),     QStringLiteral("js"),
-        QStringLiteral("jse"),      QStringLiteral("mjs"),     QStringLiteral("vbs"),
-        QStringLiteral("vbe"),      QStringLiteral("wsf"),     QStringLiteral("wsh"),
-        QStringLiteral("hta"),      QStringLiteral("lnk"),     QStringLiteral("url"),
-        QStringLiteral("desktop"),  QStringLiteral("app"),     QStringLiteral("dmg"),
-        QStringLiteral("pkg"),      QStringLiteral("msi"),     QStringLiteral("msp"),
-        QStringLiteral("com"),      QStringLiteral("scr"),     QStringLiteral("pif"),
-        QStringLiteral("jar"),      QStringLiteral("jnlp"),    QStringLiteral("terminal"),
-        QStringLiteral("command"),  QStringLiteral("webloc"),  QStringLiteral("inetloc"),
-        QStringLiteral("cpl"),      QStringLiteral("reg"),     QStringLiteral("inf"),
-        QStringLiteral("scf"),      QStringLiteral("action"),  QStringLiteral("workflow"),
-        QStringLiteral("appimage"), QStringLiteral("run"),     QStringLiteral("bin"),
-        QStringLiteral("elf"),      QStringLiteral("deb"),     QStringLiteral("rpm"),
-        QStringLiteral("apk"),      QStringLiteral("so"),      QStringLiteral("dll"),
-        QStringLiteral("dylib"),    QStringLiteral("py"),      QStringLiteral("rb"),
-        QStringLiteral("pl"),       QStringLiteral("php"),
+bool AlkemioController::isSafeToDirectOpenFilename(const QString &filename) {
+    // Strict allowlist of passive document, media, and archive types safe for direct OS launch.
+    // Explicitly excludes active/script/macro/container/shortcut types (svg, html, docm, xlsm,
+    // pptm, msc, chm, iso, img, vhd, msix, appx, exe, bat, cmd, ps1, sh, js, lnk, desktop, etc.).
+    static const QSet<QString> kSafeExts = {
+        // Passive raster images (no SVG)
+        QStringLiteral("png"),  QStringLiteral("jpg"),  QStringLiteral("jpeg"),
+        QStringLiteral("gif"),  QStringLiteral("webp"), QStringLiteral("bmp"),
+        QStringLiteral("heic"), QStringLiteral("avif"), QStringLiteral("tiff"),
+        QStringLiteral("tif"),
+        // Audio & video
+        QStringLiteral("mp3"),  QStringLiteral("m4a"),  QStringLiteral("ogg"),
+        QStringLiteral("opus"), QStringLiteral("wav"),  QStringLiteral("flac"),
+        QStringLiteral("aac"),  QStringLiteral("mp4"),  QStringLiteral("mov"),
+        QStringLiteral("webm"), QStringLiteral("mkv"),  QStringLiteral("m4v"),
+        // Passive documents & plain data (no macro-enabled Office, no HTML/CHM)
+        QStringLiteral("pdf"),  QStringLiteral("txt"),  QStringLiteral("md"),
+        QStringLiteral("csv"),  QStringLiteral("tsv"),  QStringLiteral("json"),
+        QStringLiteral("yaml"), QStringLiteral("yml"),  QStringLiteral("rtf"),
+        QStringLiteral("odt"),  QStringLiteral("ods"),  QStringLiteral("odp"),
+        QStringLiteral("docx"), QStringLiteral("xlsx"), QStringLiteral("pptx"),
+        QStringLiteral("epub"),
+        // Passive archives (no ISO/IMG/VHD/DMG/MSIX/APPX)
+        QStringLiteral("zip"),  QStringLiteral("tar"),  QStringLiteral("gz"),
+        QStringLiteral("bz2"),  QStringLiteral("xz"),   QStringLiteral("7z"),
     };
     const QString sanitized = sanitizeSharedFilename(filename);
     const QString ext = QFileInfo(sanitized).suffix().toLower();
-    return !ext.isEmpty() && kBlockedExts.contains(ext);
+    return !ext.isEmpty() && kSafeExts.contains(ext);
 }
 
 QString AlkemioController::stageSharedFileForOpen(const QString &cachedPath,
                                                   const QString &filename,
-                                                  bool *outBlockedExecutable) {
-    const QString sanitized = sanitizeSharedFilename(filename.isEmpty() ? QFileInfo(cachedPath).fileName() : filename);
+                                                  bool *outSafeToDirectOpen) {
+    const QString sanitized = sanitizeSharedFilename(
+        filename.isEmpty() ? QFileInfo(cachedPath).fileName() : filename);
     const QFileInfo srcInfo(cachedPath);
-    const bool blocked = isBlockedExecutableFilename(sanitized) ||
-                         (QFileInfo(sanitized).suffix().isEmpty() && srcInfo.isExecutable());
-    if (outBlockedExecutable) {
-        *outBlockedExecutable = blocked;
+    const bool safeToOpen = isSafeToDirectOpenFilename(sanitized) && !srcInfo.isExecutable();
+    if (outSafeToDirectOpen) {
+        *outSafeToDirectOpen = safeToOpen;
     }
 
-    const QString stageRoot =
-        QDir(QStandardPaths::writableLocation(QStandardPaths::TempLocation))
-            .filePath(QStringLiteral("alkemio-shared"));
-    QDir().mkpath(stageRoot);
-    QFile::setPermissions(stageRoot, QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner);
-
-    const QString stagedPath = QDir(stageRoot).filePath(sanitized);
-    if (QFile::exists(stagedPath)) {
-        QFile::remove(stagedPath);
+    // Stage into a per-user private cache directory with a unique per-open UUID subfolder
+    // (avoids world-shared /tmp symlink races, same-name collisions, and Windows file-lock conflicts).
+    QString cacheBase = QStandardPaths::writableLocation(QStandardPaths::CacheLocation);
+    if (cacheBase.isEmpty()) {
+        cacheBase = QStandardPaths::writableLocation(QStandardPaths::AppLocalDataLocation);
     }
+    const QString sharedRoot = QDir(cacheBase).filePath(QStringLiteral("shared-open"));
+    QDir().mkpath(sharedRoot);
+    QFile::setPermissions(sharedRoot, QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner);
+
+    const QString uniqueDir = QDir(sharedRoot).filePath(QUuid::createUuid().toString(QUuid::WithoutBraces));
+    if (!QDir().mkpath(uniqueDir)) {
+        return QString();
+    }
+    QFile::setPermissions(uniqueDir, QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner);
+
+    const QString stagedPath = QDir(uniqueDir).filePath(sanitized);
     if (!QFile::copy(cachedPath, stagedPath)) {
         return QString();
     }
     // Never preserve executable bits on staged untrusted files.
     QFile::setPermissions(stagedPath, QFileDevice::ReadOwner | QFileDevice::WriteOwner);
+
+#ifdef Q_OS_WIN
+    // Apply Windows Mark-of-the-Web (Internet ZoneId=3) so SmartScreen & Office Protected View apply.
+    QFile motw(stagedPath + QStringLiteral(":Zone.Identifier"));
+    if (motw.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+        motw.write("[ZoneTransfer]\r\nZoneId=3\r\n");
+        motw.close();
+    }
+#endif
     return stagedPath;
 }
 
@@ -1842,19 +1889,31 @@ void AlkemioController::openSharedFile(const QString &mxcUri, const QString &fil
                                      : *result.error);
             return;
         }
-        bool blocked = false;
-        const QString stagedPath = stageSharedFileForOpen(*result.value, filename, &blocked);
-        if (stagedPath.isEmpty()) {
-            self->showToastInternal(QStringLiteral("Couldn't open that file."));
-            return;
-        }
-        if (blocked) {
-            self->showToastInternal(
-                QStringLiteral("For your safety, Alkemio opened the folder instead of running this file."));
-            QDesktopServices::openUrl(QUrl::fromLocalFile(QFileInfo(stagedPath).absolutePath()));
-            return;
-        }
-        QDesktopServices::openUrl(QUrl::fromLocalFile(stagedPath));
+        const QString cachedPath = *result.value;
+        // Stage copy off the GUI thread on the controller-owned IO pool.
+        self->m_ioPool.start([self, sessionGen, cachedPath, filename]() {
+            bool safeToOpen = false;
+            const QString stagedPath = stageSharedFileForOpen(cachedPath, filename, &safeToOpen);
+            QMetaObject::invokeMethod(
+                self,
+                [self, sessionGen, stagedPath, safeToOpen]() {
+                    if (!self || sessionGen != self->m_sessionGen) {
+                        return;
+                    }
+                    if (stagedPath.isEmpty()) {
+                        self->showToastInternal(QStringLiteral("Couldn't open that file."));
+                        return;
+                    }
+                    if (!safeToOpen) {
+                        self->showToastInternal(
+                            QStringLiteral("For your safety, Alkemio opened the folder instead of running this file."));
+                        QDesktopServices::openUrl(QUrl::fromLocalFile(QFileInfo(stagedPath).absolutePath()));
+                        return;
+                    }
+                    QDesktopServices::openUrl(QUrl::fromLocalFile(stagedPath));
+                },
+                Qt::QueuedConnection);
+        });
     });
 }
 

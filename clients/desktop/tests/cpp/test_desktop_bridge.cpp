@@ -1135,19 +1135,32 @@ private slots:
         QCOMPARE(ctrl.sharedLinksCount(), 2);
     }
 
-    void slice5SafeOpenSharedFileStagingAndExecutableDenylist() {
-        // 1. Path traversal & illegal characters stripped cleanly
+    void slice5SafeOpenSharedFileStagingAndAllowlist() {
+        // 1. Path traversal, illegal chars, trailing dot/space Windows bypasses, and DOS reserved names
         QCOMPARE(AlkemioController::sanitizeSharedFilename(QStringLiteral("../../etc/passwd")),
                  QStringLiteral("passwd"));
         QCOMPARE(AlkemioController::sanitizeSharedFilename(QStringLiteral("C:\\Windows\\System32\\calc.exe")),
                  QStringLiteral("calc.exe"));
         QCOMPARE(AlkemioController::sanitizeSharedFilename(QStringLiteral("..hidden.pdf")),
                  QStringLiteral("hidden.pdf"));
+        QCOMPARE(AlkemioController::sanitizeSharedFilename(QStringLiteral("evil.exe.")),
+                 QStringLiteral("evil.exe"));
+        QCOMPARE(AlkemioController::sanitizeSharedFilename(QStringLiteral("evil.exe. .")),
+                 QStringLiteral("evil.exe"));
+        QCOMPARE(AlkemioController::sanitizeSharedFilename(QStringLiteral("CON.txt")),
+                 QStringLiteral("_CON.txt"));
+        QCOMPARE(AlkemioController::sanitizeSharedFilename(QStringLiteral("NUL")),
+                 QStringLiteral("_NUL"));
         QCOMPARE(AlkemioController::sanitizeSharedFilename(QStringLiteral("   ")),
                  QStringLiteral("shared-file"));
 
-        // 2. Risky executables, scripts, installers, and shortcuts MUST be blocked
+        // 2. Strict allowlist: active/script/macro/container/shortcut/HTML/SVG/trailing-dot MUST be rejected
         const QStringList blockedNames = {
+            QStringLiteral("evil.exe."),       QStringLiteral("evil.exe. ."),
+            QStringLiteral("evil.msc"),        QStringLiteral("macro.docm"),
+            QStringLiteral("macro.xlsm"),      QStringLiteral("macro.pptm"),
+            QStringLiteral("page.html"),       QStringLiteral("graphic.svg"),
+            QStringLiteral("disk.iso"),        QStringLiteral("help.chm"),
             QStringLiteral("installer.exe"),   QStringLiteral("SCRIPT.BAT"),
             QStringLiteral("run.cmd"),         QStringLiteral("deploy.ps1"),
             QStringLiteral("setup.sh"),        QStringLiteral("payload.js"),
@@ -1156,29 +1169,34 @@ private slots:
             QStringLiteral("bundle.dmg"),      QStringLiteral("setup.msi"),
             QStringLiteral("invoice.pdf.exe"), QStringLiteral("open.command"),
             QStringLiteral("link.webloc"),     QStringLiteral("app.jar"),
+            QStringLiteral("noextension"),
         };
         for (const auto &name : blockedNames) {
-            QVERIFY2(AlkemioController::isBlockedExecutableFilename(name),
-                     qPrintable(QStringLiteral("Expected blocked executable: %1").arg(name)));
+            QVERIFY2(!AlkemioController::isSafeToDirectOpenFilename(name),
+                     qPrintable(QStringLiteral("Expected unsafe/reveal-only file: %1").arg(name)));
         }
 
-        // 3. Safe documents and media extensions MUST be allowed
+        // 3. Strict allowlist: safe passive documents, media, and archives MUST be allowed
         const QStringList safeNames = {
+            QStringLiteral("report.pdf"),
+            QStringLiteral("notes.txt"),
             QStringLiteral("Q4-Design-Architecture.pdf"),
             QStringLiteral("screenshot.png"),
             QStringLiteral("photo.jpeg"),
             QStringLiteral("brief.docx"),
+            QStringLiteral("budget.xlsx"),
             QStringLiteral("walkthrough.mp4"),
             QStringLiteral("voice-note.ogg"),
-            QStringLiteral("notes.txt"),
-            QStringLiteral("budget.csv"),
+            QStringLiteral("data.csv"),
+            QStringLiteral("archive.zip"),
         };
         for (const auto &name : safeNames) {
-            QVERIFY2(!AlkemioController::isBlockedExecutableFilename(name),
-                     qPrintable(QStringLiteral("Expected safe file: %1").arg(name)));
+            QVERIFY2(AlkemioController::isSafeToDirectOpenFilename(name),
+                     qPrintable(QStringLiteral("Expected safe passive file: %1").arg(name)));
         }
 
-        // 4. Staging preserves real extension on cached <uuid> blob & strips execute bits
+        // 4. Staging uses per-user private CacheLocation with unique per-open subfolder,
+        //    preserves sanitized extension, and strips executable bits.
         QTemporaryDir tempDir;
         QVERIFY(tempDir.isValid());
         const QString cachedBlob = tempDir.filePath(QStringLiteral("cache-key-8f9a1b"));
@@ -1187,20 +1205,28 @@ private slots:
         f.write("%PDF-1.7 test");
         f.close();
 
-        bool blockedPdf = true;
-        const QString stagedPdf = AlkemioController::stageSharedFileForOpen(
-            cachedBlob, QStringLiteral("Q4-Design.pdf"), &blockedPdf);
-        QVERIFY(!stagedPdf.isEmpty());
-        QCOMPARE(blockedPdf, false);
-        QVERIFY(stagedPdf.endsWith(QStringLiteral("/Q4-Design.pdf")));
-        QVERIFY(!(QFileInfo(stagedPdf).permissions() & QFileDevice::ExeOwner));
+        bool safePdf1 = false;
+        const QString stagedPdf1 = AlkemioController::stageSharedFileForOpen(
+            cachedBlob, QStringLiteral("report.pdf"), &safePdf1);
+        bool safePdf2 = false;
+        const QString stagedPdf2 = AlkemioController::stageSharedFileForOpen(
+            cachedBlob, QStringLiteral("report.pdf"), &safePdf2);
+        QVERIFY(!stagedPdf1.isEmpty());
+        QVERIFY(!stagedPdf2.isEmpty());
+        QCOMPARE(safePdf1, true);
+        QCOMPARE(safePdf2, true);
+        QVERIFY(stagedPdf1.endsWith(QStringLiteral("/report.pdf")));
+        QVERIFY(stagedPdf1 != stagedPdf2); // unique per-open subfolder avoids collisions & locks
+        QVERIFY(stagedPdf1.contains(QStringLiteral("/shared-open/")));
+        QVERIFY(!(QFileInfo(stagedPdf1).permissions() & QFileDevice::ExeOwner));
 
-        bool blockedSh = false;
-        const QString stagedSh = AlkemioController::stageSharedFileForOpen(
-            cachedBlob, QStringLiteral("payload.sh"), &blockedSh);
-        QVERIFY(!stagedSh.isEmpty());
-        QCOMPARE(blockedSh, true);
-        QVERIFY(!(QFileInfo(stagedSh).permissions() & QFileDevice::ExeOwner));
+        bool safeEvilTrailing = true;
+        const QString stagedEvil = AlkemioController::stageSharedFileForOpen(
+            cachedBlob, QStringLiteral("evil.exe. ."), &safeEvilTrailing);
+        QVERIFY(!stagedEvil.isEmpty());
+        QCOMPARE(safeEvilTrailing, false);
+        QVERIFY(stagedEvil.endsWith(QStringLiteral("/evil.exe")));
+        QVERIFY(!(QFileInfo(stagedEvil).permissions() & QFileDevice::ExeOwner));
     }
 
 #ifdef Q_OS_LINUX
