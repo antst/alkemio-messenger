@@ -908,7 +908,7 @@ Item {
 
             ClarityTokens.dark = true
             ClarityTokens.highContrast = false
-            compare(ClarityTokens.surfaceOwn.toString(), "#1e2f34")
+            compare(ClarityTokens.surfaceOwn.toString(), "#21262a")
             compare(ClarityTokens.surfaceOwn.a, 1.0)
 
             ClarityTokens.dark = false
@@ -917,7 +917,7 @@ Item {
 
             ClarityTokens.dark = true
             ClarityTokens.highContrast = true
-            compare(ClarityTokens.surfaceOwn.toString(), "#1e3238")
+            compare(ClarityTokens.surfaceOwn.toString(), "#1a2125")
 
             ClarityTokens.dark = savedDark
             ClarityTokens.highContrast = savedHc

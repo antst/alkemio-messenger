@@ -1397,6 +1397,12 @@ Item {
                                                         anchors.verticalCenter: parent.children[0].verticalCenter
                                                         width: 18
                                                         height: 16
+                                                        Accessible.role: msgDelegate.canOpenReadBy ? Accessible.Button : Accessible.StaticText
+                                                        Accessible.name: msgDelegate.sendState === "failed"
+                                                                         ? "Message failed to send"
+                                                                         : (msgDelegate.sendState === "sending"
+                                                                            ? "Sending message"
+                                                                            : (msgDelegate.isReadByPeer ? "Read" : "Sent"))
 
                                                         ClarityIcon {
                                                             anchors.centerIn: parent
@@ -1439,7 +1445,8 @@ Item {
                                                     }
                                                 }
 
-                                                // Single Unified Telegram-Style Quote & Reply Card (`surfaceCanvas` inside own turns; `surfaceRaised` on peer turns)
+                                                // Single Unified Telegram-Style Quote & Reply Card (outlined `surfaceCanvas` on BOTH
+                                                // peer & own turns so soft fill unambiguously means "mine", per fable Clarity ruling)
                                                 Rectangle {
                                                     id: unifiedQuoteCard
                                                     objectName: "unifiedQuoteCard"
@@ -1448,7 +1455,7 @@ Item {
                                                     implicitHeight: quoteCardCol.implicitHeight + ClarityTokens.space_s12
                                                     height: implicitHeight
                                                     radius: ClarityTokens.radius_r6
-                                                    color: msgDelegate.isSelf ? ClarityTokens.surfaceCanvas : ClarityTokens.surfaceRaised
+                                                    color: ClarityTokens.surfaceCanvas
                                                     border.width: Clarity.hairline(Screen.devicePixelRatio)
                                                     border.color: ClarityTokens.separator
 
@@ -1560,7 +1567,7 @@ Item {
                                                                     anchors.rightMargin: ClarityTokens.space_s12
                                                                     text: parent.parent.isCode ? parent.parent.modelData.text : ""
                                                                     color: ClarityTokens.textPrimary
-                                                                    font.family: "monospace"
+                                                                    font.family: Qt.platform.os === "windows" ? "Consolas" : "monospace"
                                                                     font.pixelSize: ClarityTokens.fontSize_mono
                                                                     lineHeight: ClarityTokens.lineHeight_mono
                                                                     lineHeightMode: Text.FixedHeight
@@ -1615,6 +1622,12 @@ Item {
                                                         anchors.verticalCenter: parent.verticalCenter
                                                         width: 18
                                                         height: 16
+                                                        Accessible.role: msgDelegate.canOpenReadBy ? Accessible.Button : Accessible.StaticText
+                                                        Accessible.name: msgDelegate.sendState === "failed"
+                                                                         ? "Message failed to send"
+                                                                         : (msgDelegate.sendState === "sending"
+                                                                            ? "Sending message"
+                                                                            : (msgDelegate.isReadByPeer ? "Read" : "Sent"))
 
                                                         ClarityIcon {
                                                             anchors.centerIn: parent
