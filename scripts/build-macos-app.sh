@@ -25,6 +25,24 @@ ENTITLEMENTS_TEMPLATE="$APPLE_DIR/AlkemioMac/Sources/AlkemioMac.entitlements"
 SIGN_IDENTITY="${CODESIGN_IDENTITY:-}"
 PROFILE_PATH="${PROVISIONING_PROFILE:-}"
 BUNDLE_ID="${BUNDLE_ID:-io.alkem.messenger}"
+NOTARY_PROFILE="${NOTARY_PROFILE:-}"
+CREATE_DMG=false
+
+for arg in "$@"; do
+  case "$arg" in
+    --release) ;;
+    --dmg) CREATE_DMG=true ;;
+    --notarize)
+      if [[ -z "$NOTARY_PROFILE" ]]; then
+        NOTARY_PROFILE="alkemio-notary"
+      fi
+      ;;
+    *)
+      echo "error: unknown option '$arg' (supported: --release, --notarize, --dmg)" >&2
+      exit 1
+      ;;
+  esac
+done
 
 if [[ ! "$BUNDLE_ID" =~ ^[A-Za-z0-9][A-Za-z0-9.-]*$ ]]; then
   echo "error: invalid BUNDLE_ID '$BUNDLE_ID' (expected reverse-DNS identifier like io.alkem.messenger)" >&2
@@ -193,10 +211,10 @@ shopt -s nullglob
 for fw in "$APP_BUNDLE/Contents/Frameworks"/*.framework; do
   # Sign embedded frameworks WITHOUT app entitlements so Hardened Runtime / AMFI
   # never rejects dynamic libraries carrying application-only entitlements.
-  codesign --force --options runtime --sign "$SIGN_IDENTITY" "$fw"
+  codesign --force --timestamp --options runtime --sign "$SIGN_IDENTITY" "$fw"
 done
 shopt -u nullglob
-codesign --force --options runtime \
+codesign --force --timestamp --options runtime \
   --entitlements "$RESOLVED_ENTITLEMENTS" \
   --sign "$SIGN_IDENTITY" \
   "$APP_BUNDLE"
@@ -214,6 +232,36 @@ shopt -u nullglob
 if ! codesign -d --entitlements :- "$APP_BUNDLE" 2>/dev/null | grep -Fq "$EXPECTED_ACCESS_GROUP"; then
   echo "error: signed bundle does not contain expected keychain-access-groups entry: $EXPECTED_ACCESS_GROUP" >&2
   exit 1
+fi
+
+if [[ -n "$NOTARY_PROFILE" ]]; then
+  NOTARY_ZIP="$WORK_TMP/Alkemio-notary.zip"
+  echo "==> Submitting $APP_BUNDLE to Apple notarization (profile: $NOTARY_PROFILE)..."
+  ditto -c -k --keepParent "$APP_BUNDLE" "$NOTARY_ZIP"
+  xcrun notarytool submit "$NOTARY_ZIP" --keychain-profile "$NOTARY_PROFILE" --wait
+  echo "==> Stapling notarization ticket to $APP_BUNDLE..."
+  xcrun stapler staple "$APP_BUNDLE"
+  xcrun stapler validate "$APP_BUNDLE"
+  spctl -a -vvv -t exec "$APP_BUNDLE"
+fi
+
+if [[ "$CREATE_DMG" == "true" ]]; then
+  DMG_PATH="$APPLE_DIR/dist/Alkemio.dmg"
+  DMG_STAGE="$WORK_TMP/dmg-stage"
+  mkdir -p "$DMG_STAGE"
+  cp -R "$APP_BUNDLE" "$DMG_STAGE/"
+  ln -s /Applications "$DMG_STAGE/Applications"
+  rm -f "$DMG_PATH"
+  echo "==> Creating $DMG_PATH..."
+  hdiutil create -volname "Alkemio" -srcfolder "$DMG_STAGE" -ov -format UDZO "$DMG_PATH" >/dev/null
+  codesign --force --timestamp --sign "$SIGN_IDENTITY" "$DMG_PATH"
+  if [[ -n "$NOTARY_PROFILE" ]]; then
+    echo "==> Notarizing and stapling $DMG_PATH..."
+    xcrun notarytool submit "$DMG_PATH" --keychain-profile "$NOTARY_PROFILE" --wait
+    xcrun stapler staple "$DMG_PATH"
+    xcrun stapler validate "$DMG_PATH"
+  fi
+  echo "==> Distributable DMG ready: $DMG_PATH"
 fi
 
 echo "==> Packaged and signed! Launch with: open \"$APP_BUNDLE\""
