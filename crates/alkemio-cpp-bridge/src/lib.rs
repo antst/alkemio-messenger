@@ -2610,6 +2610,7 @@ fn map_core_event(ev: CoreEvent) -> Option<ffi::CppCoreEvent> {
             room_id: room_id.0.to_string(),
             ..base
         }),
+        CoreEvent::PeerReadsUpdated { .. } => None,
         CoreEvent::OutboxUpdated { room_id } => Some(ffi::CppCoreEvent {
             kind: ffi::CppCoreEventKind::OutboxUpdated,
             room_id: room_id.0.to_string(),

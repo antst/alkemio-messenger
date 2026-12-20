@@ -10770,36 +10770,34 @@ fn hydrate_timeline_items_on(conn: &Connection, items: &mut [TimelineItem]) -> D
     // Resolve quoted reply authors strictly from `reply.target_message_id` (first within the
     // current slice, then batched via `messages` in SQLite). Never attribute `reply.sender_id`'s
     // decoder placeholder (which holds the replier's ID) as the quoted message author.
-    let mut slice_targets: HashMap<(RoomId, MessageId), (ActorId, Option<MessageBody>)> =
-        HashMap::with_capacity(items.len());
+    let mut needed_reply_keys: HashSet<(RoomId, MessageId)> = HashSet::new();
     for item in items.iter() {
-        let target_body = match &item.content {
-            MessageContent::Text(b) => Some(b.clone()),
-            _ => None,
-        };
-        slice_targets.insert((item.room_id, item.id), (item.sender_id, target_body));
+        if let Some(ref reply) = item.reply_to {
+            needed_reply_keys.insert((item.room_id, reply.target_message_id));
+        }
     }
 
     let mut resolved_reply_targets: HashMap<(RoomId, MessageId), (ActorId, Option<MessageBody>)> =
-        HashMap::new();
+        HashMap::with_capacity(needed_reply_keys.len());
+    if !needed_reply_keys.is_empty() {
+        for item in items.iter() {
+            let key = (item.room_id, item.id);
+            if needed_reply_keys.contains(&key) {
+                let target_body = match &item.content {
+                    MessageContent::Text(b) => Some(b.clone()),
+                    _ => None,
+                };
+                resolved_reply_targets.insert(key, (item.sender_id, target_body));
+            }
+        }
+    }
     let mut missing_replies_by_room: HashMap<RoomId, Vec<MessageId>> = HashMap::new();
-    let mut queued_missing: HashSet<(RoomId, MessageId)> = HashSet::new();
-    for item in items.iter() {
-        if let Some(ref reply) = item.reply_to {
-            let key = (item.room_id, reply.target_message_id);
-            if resolved_reply_targets.contains_key(&key) {
-                continue;
-            }
-            if let Some(target_info) = slice_targets.get(&key) {
-                resolved_reply_targets.insert(key, target_info.clone());
-                continue;
-            }
-            if queued_missing.insert(key) {
-                missing_replies_by_room
-                    .entry(item.room_id)
-                    .or_default()
-                    .push(reply.target_message_id);
-            }
+    for (room_id, target_id) in needed_reply_keys {
+        if !resolved_reply_targets.contains_key(&(room_id, target_id)) {
+            missing_replies_by_room
+                .entry(room_id)
+                .or_default()
+                .push(target_id);
         }
     }
     for (room_id, target_ids) in missing_replies_by_room {

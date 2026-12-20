@@ -90,8 +90,10 @@ struct LatestPreview {
     ts_ms: i64,
 }
 
-type PeerReadReceiptsMap = HashMap<RoomId, HashMap<(ActorId, bool), (MessageId, Option<i64>)>>;
-type PeerReadUpdate = ((ActorId, bool), (MessageId, Option<i64>));
+type PeerReadReceiptsMap =
+    HashMap<RoomId, HashMap<(String, bool), (Option<ActorId>, MessageId, Option<i64>)>>;
+type PeerReadDeltaMap = HashMap<RoomId, Vec<(Option<ActorId>, MessageId, Option<i64>)>>;
+type PeerReadUpdate = ((String, bool), (Option<ActorId>, MessageId, Option<i64>));
 
 /// Matrix transport adapter combining:
 /// 1. `matrix-sdk` (E2EE disabled) for SQLite sync state & Simplified Sliding Sync (`MSC3575`),
@@ -114,6 +116,7 @@ pub struct MatrixAdapter {
     /// unthreaded receipt and a `main`-thread receipt from the same peer in the same batch both
     /// reach `alkemio-store` instead of overwriting each other in arbitrary map order.
     peer_read_by_room: Arc<RwLock<PeerReadReceiptsMap>>,
+    pending_peer_read_deltas: Arc<AsyncMutex<PeerReadDeltaMap>>,
     receipt_dirty_rooms: Arc<AsyncMutex<HashSet<RoomId>>>,
     account_data_dirty_rooms: Arc<AsyncMutex<HashSet<RoomId>>>,
     /// Latest message preview observed in Sliding Sync (`timeline_limit: 1`) so chat list
@@ -214,6 +217,7 @@ impl MatrixAdapter {
             typing_by_room: Arc::new(RwLock::new(HashMap::new())),
             typing_dirty_rooms: Arc::new(AsyncMutex::new(HashSet::new())),
             peer_read_by_room: Arc::new(RwLock::new(HashMap::new())),
+            pending_peer_read_deltas: Arc::new(AsyncMutex::new(HashMap::new())),
             receipt_dirty_rooms: Arc::new(AsyncMutex::new(HashSet::new())),
             account_data_dirty_rooms: Arc::new(AsyncMutex::new(HashSet::new())),
             latest_preview_by_room: Arc::new(RwLock::new(HashMap::new())),
@@ -300,11 +304,13 @@ impl MatrixAdapter {
         });
 
         let peer_reads = self.peer_read_by_room.clone();
+        let peer_read_deltas = self.pending_peer_read_deltas.clone();
         let receipt_dirty = self.receipt_dirty_rooms.clone();
         let codec_receipts = self.codec.clone();
         let my_user_id = self.matrix_user_id.clone();
         client.add_event_handler(move |ev: SyncReceiptEvent, room: Room| {
             let peer_reads = peer_reads.clone();
+            let peer_read_deltas = peer_read_deltas.clone();
             let receipt_dirty = receipt_dirty.clone();
             let codec = codec_receipts.clone();
             let my_user_id = my_user_id.clone();
@@ -322,29 +328,43 @@ impl MatrixAdapter {
                             if user_id.as_str() == my_user_id {
                                 continue;
                             }
-                            let Ok(actor_id) = codec.parse_user(user_id.as_str()) else {
-                                continue;
-                            };
                             let is_main = match receipt.thread {
                                 ReceiptThread::Unthreaded => Some(false),
                                 ReceiptThread::Main => Some(true),
                                 _ => None,
                             };
                             if let Some(is_main) = is_main {
+                                let actor_id = codec.parse_user(user_id.as_str()).ok();
                                 let read_at_ms = receipt.ts.map(|ts| i64::from(ts.0));
-                                updates.push(((actor_id, is_main), (msg_id, read_at_ms)));
+                                updates.push((
+                                    (user_id.as_str().to_string(), is_main),
+                                    (actor_id, msg_id, read_at_ms),
+                                ));
                             }
                         }
                     }
                 }
                 if !updates.is_empty() {
+                    let mut changed_deltas: Vec<(Option<ActorId>, MessageId, Option<i64>)> =
+                        Vec::new();
                     let mut guard = peer_reads.write().await;
                     let by_user = guard.entry(room_id).or_default();
                     for (key, value) in updates {
-                        by_user.insert(key, value);
+                        if by_user.get(&key) != Some(&value) {
+                            by_user.insert(key, value);
+                            changed_deltas.push(value);
+                        }
                     }
                     drop(guard);
-                    receipt_dirty.lock().await.insert(room_id);
+                    if !changed_deltas.is_empty() {
+                        peer_read_deltas
+                            .lock()
+                            .await
+                            .entry(room_id)
+                            .or_default()
+                            .extend(changed_deltas);
+                        receipt_dirty.lock().await.insert(room_id);
+                    }
                 }
             }
         });
@@ -940,35 +960,35 @@ impl MatrixAdapter {
                                         HashMap<RoomId, Vec<MessageId>>,
                                         HashMap<RoomId, Vec<ObservedPeerRead>>,
                                     ) = {
-                                        let guard = self.peer_read_by_room.read().await;
+                                        let mut deltas = self.pending_peer_read_deltas.lock().await;
                                         let mut event_map = HashMap::new();
                                         let mut detail_map = HashMap::new();
-                                        for rid in
-                                            dirty_projection.iter().filter(|r| joined_set.contains(r))
-                                        {
-                                            if let Some(by_user) = guard.get(rid)
-                                                && !by_user.is_empty()
-                                            {
-                                                let mut ids: Vec<MessageId> = by_user
-                                                    .values()
-                                                    .map(|(msg_id, _)| *msg_id)
-                                                    .collect();
-                                                ids.sort_by_key(|m| m.0);
-                                                ids.dedup();
-                                                event_map.insert(*rid, ids);
+                                        for (rid, entries) in deltas.drain() {
+                                            if !joined_set.contains(&rid) || entries.is_empty() {
+                                                continue;
+                                            }
+                                            let mut ids: Vec<MessageId> = entries
+                                                .iter()
+                                                .map(|(_, msg_id, _)| *msg_id)
+                                                .collect();
+                                            ids.sort_by_key(|m| m.0);
+                                            ids.dedup();
+                                            event_map.insert(rid, ids);
 
-                                                let mut details: Vec<ObservedPeerRead> = by_user
-                                                    .iter()
-                                                    .map(|((actor_id, _), (event_id, read_at_ms))| {
-                                                        ObservedPeerRead {
-                                                            actor_id: *actor_id,
-                                                            event_id: *event_id,
-                                                            read_at_ms: *read_at_ms,
-                                                        }
+                                            let mut details: Vec<ObservedPeerRead> = entries
+                                                .into_iter()
+                                                .filter_map(|(actor_opt, event_id, read_at_ms)| {
+                                                    actor_opt.map(|actor_id| ObservedPeerRead {
+                                                        actor_id,
+                                                        event_id,
+                                                        read_at_ms,
                                                     })
-                                                    .collect();
+                                                })
+                                                .collect();
+                                            if !details.is_empty() {
                                                 details.sort_by_key(|r| (r.actor_id.0, r.event_id.0));
-                                                detail_map.insert(*rid, details);
+                                                details.dedup();
+                                                detail_map.insert(rid, details);
                                             }
                                         }
                                         (event_map, detail_map)
@@ -1981,6 +2001,7 @@ impl MatrixAdapter {
         self.latest_preview_by_room.write().await.remove(&room_id);
         self.typing_by_room.write().await.remove(&room_id);
         self.peer_read_by_room.write().await.remove(&room_id);
+        self.pending_peer_read_deltas.lock().await.remove(&room_id);
     }
 
     /// Bumps the room's reset epoch and clears in-memory previews so any Sliding Sync tick

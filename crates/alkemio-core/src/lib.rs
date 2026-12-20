@@ -69,6 +69,9 @@ pub enum CoreEvent {
     TimelineUpdated {
         room_id: RoomId,
     },
+    PeerReadsUpdated {
+        room_id: RoomId,
+    },
     OutboxUpdated {
         room_id: RoomId,
     },
@@ -3281,23 +3284,53 @@ impl MessengerEngine {
                             {
                                 warn!(error = %err, "failed to cache observed actor profiles");
                             }
-                            for (room_id, peer_reads) in &batch.peer_reads_by_room {
-                                match store_inner.record_peer_reads(*room_id, peer_reads) {
-                                    Ok((_summary_opt, reads_changed)) => {
-                                        if reads_changed {
-                                            let _ = events_inner.send_for_session(
-                                                session_epoch,
-                                                CoreEvent::TimelineUpdated { room_id: *room_id },
+                            for (room_id, peer_events) in &batch.peer_read_events_by_room {
+                                if let Some(peer_reads) = batch.peer_reads_by_room.get(room_id) {
+                                    match store_inner.record_peer_reads(*room_id, peer_reads) {
+                                        Ok((_summary_opt, reads_changed)) => {
+                                            if reads_changed {
+                                                let _ = events_inner.send_for_session(
+                                                    session_epoch,
+                                                    CoreEvent::PeerReadsUpdated {
+                                                        room_id: *room_id,
+                                                    },
+                                                );
+                                            }
+                                        }
+                                        Err(err) => {
+                                            warn!(
+                                                error = %err,
+                                                room = %room_id.0,
+                                                "failed to record peer read receipts"
                                             );
                                         }
                                     }
-                                    Err(err) => {
+                                    // Preserve room-wide watermark for any non-UUID/bridged peers.
+                                    let actor_event_set: HashSet<MessageId> =
+                                        peer_reads.iter().map(|r| r.event_id).collect();
+                                    let extra_events: Vec<MessageId> = peer_events
+                                        .iter()
+                                        .copied()
+                                        .filter(|id| !actor_event_set.contains(id))
+                                        .collect();
+                                    if !extra_events.is_empty()
+                                        && let Err(err) = store_inner
+                                            .record_peer_read_receipts(*room_id, &extra_events)
+                                    {
                                         warn!(
                                             error = %err,
                                             room = %room_id.0,
-                                            "failed to record peer read receipts"
+                                            "failed to record fallback peer read receipts"
                                         );
                                     }
+                                } else if let Err(err) =
+                                    store_inner.record_peer_read_receipts(*room_id, peer_events)
+                                {
+                                    warn!(
+                                        error = %err,
+                                        room = %room_id.0,
+                                        "failed to record peer read receipts"
+                                    );
                                 }
                             }
                             if let Err(err) =

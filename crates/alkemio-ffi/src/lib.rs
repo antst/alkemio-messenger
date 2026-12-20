@@ -1915,6 +1915,11 @@ pub struct FfiTimelineItem {
     pub body_plain: String,
     pub body_html: Option<String>,
     pub rich_blocks: Vec<FfiRichBlock>,
+    /// Display-ready rich blocks with any redundant leading partial-quote block stripped when
+    /// `reply_quote_excerpt` is present (while `rich_blocks` and `body_plain` stay unstripped
+    /// for backward compatibility, Edit, and Copy).
+    #[uniffi(default = [])]
+    pub display_rich_blocks: Vec<FfiRichBlock>,
     pub mentioned_user_ids: Vec<String>,
     pub mentions_room: bool,
     pub media_mxc_uri: Option<String>,
@@ -1934,6 +1939,10 @@ pub struct FfiTimelineItem {
     pub is_redacted: bool,
     pub is_edited: bool,
     pub reply_to_id: Option<String>,
+    #[uniffi(default = None)]
+    pub reply_sender_name: Option<String>,
+    #[uniffi(default = None)]
+    pub reply_preview_snippet: Option<String>,
     #[uniffi(default = None)]
     pub reply_quote_excerpt: Option<String>,
     pub thread_root_id: Option<String>,
@@ -1974,6 +1983,7 @@ impl From<TimelineItem> for FfiTimelineItem {
             body_plain,
             body_html,
             rich_blocks,
+            display_rich_blocks,
             mentioned_user_ids,
             mentions_room,
             media_mxc_uri,
@@ -1985,11 +1995,13 @@ impl From<TimelineItem> for FfiTimelineItem {
             MessageContent::Text(b) => {
                 let raw_blocks = parse_message_blocks(&b);
                 let display_blocks = if has_reply_quote_excerpt {
-                    strip_leading_reply_quote_blocks(raw_blocks)
+                    strip_leading_reply_quote_blocks(raw_blocks.clone())
                 } else {
-                    raw_blocks
+                    raw_blocks.clone()
                 };
-                let blocks = display_blocks.into_iter().map(Into::into).collect();
+                let blocks: Vec<FfiRichBlock> = raw_blocks.into_iter().map(Into::into).collect();
+                let display_blocks: Vec<FfiRichBlock> =
+                    display_blocks.into_iter().map(Into::into).collect();
                 let mentioned_user_ids = b
                     .mentions
                     .user_ids
@@ -2000,6 +2012,7 @@ impl From<TimelineItem> for FfiTimelineItem {
                     b.plain,
                     b.html,
                     blocks,
+                    display_blocks,
                     mentioned_user_ids,
                     b.mentions.room,
                     None,
@@ -2012,7 +2025,7 @@ impl From<TimelineItem> for FfiTimelineItem {
             MessageContent::Image { caption, media }
             | MessageContent::File { caption, media }
             | MessageContent::Video { caption, media } => {
-                let blocks = caption
+                let blocks: Vec<FfiRichBlock> = caption
                     .as_ref()
                     .map(|c| {
                         parse_message_blocks(c)
@@ -2037,6 +2050,7 @@ impl From<TimelineItem> for FfiTimelineItem {
                 (
                     plain,
                     html,
+                    blocks.clone(),
                     blocks,
                     mentioned_user_ids,
                     mentions_room,
@@ -2052,7 +2066,7 @@ impl From<TimelineItem> for FfiTimelineItem {
                 media,
                 is_voice_note,
             } => {
-                let blocks = caption
+                let blocks: Vec<FfiRichBlock> = caption
                     .as_ref()
                     .map(|c| {
                         parse_message_blocks(c)
@@ -2077,6 +2091,7 @@ impl From<TimelineItem> for FfiTimelineItem {
                 (
                     plain,
                     html,
+                    blocks.clone(),
                     blocks,
                     mentioned_user_ids,
                     mentions_room,
@@ -2092,6 +2107,7 @@ impl From<TimelineItem> for FfiTimelineItem {
                 None,
                 Vec::new(),
                 Vec::new(),
+                Vec::new(),
                 false,
                 None,
                 None,
@@ -2104,6 +2120,7 @@ impl From<TimelineItem> for FfiTimelineItem {
                 None,
                 Vec::new(),
                 Vec::new(),
+                Vec::new(),
                 false,
                 None,
                 None,
@@ -2112,6 +2129,21 @@ impl From<TimelineItem> for FfiTimelineItem {
                 true,
             ),
         };
+
+        let (reply_to_id, reply_sender_name, reply_preview_snippet, reply_quote_excerpt) =
+            match t.reply_to {
+                Some(r) => (
+                    Some(r.target_message_id.0.to_string()),
+                    r.sender_name,
+                    if r.snippet.is_empty() {
+                        None
+                    } else {
+                        Some(r.snippet)
+                    },
+                    r.quoted_excerpt,
+                ),
+                None => (None, None, None, None),
+            };
 
         Self {
             id: t.id.0.to_string(),
@@ -2126,6 +2158,7 @@ impl From<TimelineItem> for FfiTimelineItem {
             body_plain,
             body_html,
             rich_blocks,
+            display_rich_blocks,
             mentioned_user_ids,
             mentions_room,
             media_mxc_uri,
@@ -2139,11 +2172,10 @@ impl From<TimelineItem> for FfiTimelineItem {
             is_voice_note,
             is_redacted,
             is_edited: t.is_edited,
-            reply_to_id: t
-                .reply_to
-                .as_ref()
-                .map(|r| r.target_message_id.0.to_string()),
-            reply_quote_excerpt: t.reply_to.and_then(|r| r.quoted_excerpt),
+            reply_to_id,
+            reply_sender_name,
+            reply_preview_snippet,
+            reply_quote_excerpt,
             thread_root_id: t.thread_root_id.map(|id| id.0.to_string()),
             thread_reply_count: t.thread_summary.map(|s| s.reply_count).unwrap_or(0),
             reactions: t.reactions.into_iter().map(Into::into).collect(),
@@ -3798,6 +3830,7 @@ fn map_core_event(ev: CoreEvent) -> Option<FfiCoreEvent> {
         CoreEvent::TimelineUpdated { room_id } => Some(FfiCoreEvent::TimelineUpdated {
             room_id: room_id.0.to_string(),
         }),
+        CoreEvent::PeerReadsUpdated { .. } => None,
         CoreEvent::OutboxUpdated { room_id } => Some(FfiCoreEvent::OutboxUpdated {
             room_id: room_id.0.to_string(),
         }),
