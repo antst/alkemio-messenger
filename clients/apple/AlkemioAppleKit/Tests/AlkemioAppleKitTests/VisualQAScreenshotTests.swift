@@ -1053,8 +1053,42 @@ final class VisualQAScreenshotTests: XCTestCase {
             return url
         }
 
+        func writePortraitAvatarPNG(filename: String) throws -> URL {
+            let size = NSSize(width: 320, height: 320)
+            let img = NSImage(size: size)
+            img.lockFocus()
+            // Warm studio backdrop gradient (synthetic portrait photo, zero real PII)
+            NSGradient(
+                starting: NSColor(srgbRed: 0.94, green: 0.78, blue: 0.64, alpha: 1),
+                ending: NSColor(srgbRed: 0.22, green: 0.52, blue: 0.62, alpha: 1)
+            )?.draw(in: NSRect(origin: .zero, size: size), angle: -55)
+            // Soft bokeh highlight
+            NSColor.white.withAlphaComponent(0.22).setFill()
+            NSBezierPath(ovalIn: NSRect(x: 200, y: 205, width: 88, height: 88)).fill()
+            // Stylized shoulders & head silhouette
+            NSColor(srgbRed: 0.14, green: 0.24, blue: 0.30, alpha: 1).setFill()
+            NSBezierPath(ovalIn: NSRect(x: 52, y: -56, width: 216, height: 170)).fill()
+            NSColor(srgbRed: 0.95, green: 0.80, blue: 0.70, alpha: 1).setFill()
+            NSBezierPath(ovalIn: NSRect(x: 112, y: 126, width: 96, height: 106)).fill()
+            // Hair arc
+            NSColor(srgbRed: 0.20, green: 0.14, blue: 0.12, alpha: 1).setFill()
+            NSBezierPath(ovalIn: NSRect(x: 104, y: 162, width: 112, height: 82)).fill()
+            NSColor(srgbRed: 0.95, green: 0.80, blue: 0.70, alpha: 1).setFill()
+            NSBezierPath(ovalIn: NSRect(x: 116, y: 128, width: 88, height: 90)).fill()
+            img.unlockFocus()
+            let url = assetDir.appendingPathComponent(filename)
+            if let tiff = img.tiffRepresentation,
+               let rep = NSBitmapImageRep(data: tiff),
+               let png = rep.representation(using: .png, properties: [:])
+            {
+                try png.write(to: url)
+            }
+            return url
+        }
+
         let avatarMxc = "mxc://alkem.io/qa-elena-avatar"
-        let avatarURL = try writeTilePNG(index: 0, filename: "avatar.png")
+        let avatarURL = try writePortraitAvatarPNG(filename: "avatar.png")
+        store.cachedMediaPaths["\(avatarMxc)|160x160"] = avatarURL
         store.cachedMediaPaths["\(avatarMxc)|128x128"] = avatarURL
         store.cachedMediaPaths["\(avatarMxc)|96x96"] = avatarURL
         store.cachedMediaPaths["\(avatarMxc)|0x0"] = avatarURL
@@ -1101,10 +1135,10 @@ final class VisualQAScreenshotTests: XCTestCase {
 
         // 16: Own Profile Edit with Avatar Choose/Remove (Light & Dark)
         let profileEditView = ActorProfileSheet(store: store, initialIsEditing: true)
-        try capture(profileEditView, name: "16-profile-edit-avatar-light.png", appearance: .aqua, to: outputDir, size: CGSize(width: 480, height: 560))
-        try capture(profileEditView, name: "16-profile-edit-avatar-dark.png", appearance: .darkAqua, to: outputDir, size: CGSize(width: 480, height: 560))
+        try capture(profileEditView, name: "16-profile-edit-avatar-light.png", appearance: .aqua, to: outputDir, size: CGSize(width: 480, height: 630))
+        try capture(profileEditView, name: "16-profile-edit-avatar-dark.png", appearance: .darkAqua, to: outputDir, size: CGSize(width: 480, height: 630))
 
-        // 17: Settings -> Privacy & Account (2-Card This App + Alkemio Account Privacy + Profile Photo)
+        // 17: Settings -> Privacy & Account (Own Profile at Top + This App + Alkemio Account Privacy)
         let settingsPrivacyView = SettingsSheetView(
             store: store,
             initialTab: .privacy,
@@ -1194,7 +1228,7 @@ final class VisualQAScreenshotTests: XCTestCase {
         store.sharedContentHasMore = true
 
         let inspectorView = InspectorView(store: store)
-        try capture(inspectorView, name: "18-inspector-shared-media-light.png", appearance: .aqua, to: outputDir, size: CGSize(width: 360, height: 760))
+        try capture(inspectorView, name: "18-inspector-shared-media-light.png", appearance: .aqua, to: outputDir, size: CGSize(width: 340, height: 760))
 
         store.sharedContentTab = .links
         store.sharedContentHasMore = false
@@ -1280,7 +1314,7 @@ final class VisualQAScreenshotTests: XCTestCase {
                 textSnippet: "Public challenge hub preview for testing contactability rules."
             ),
         ]
-        try capture(inspectorView, name: "18-inspector-shared-links-dark.png", appearance: .darkAqua, to: outputDir, size: CGSize(width: 360, height: 760))
+        try capture(inspectorView, name: "18-inspector-shared-links-dark.png", appearance: .darkAqua, to: outputDir, size: CGSize(width: 340, height: 760))
     }
 
     // MARK: - Synthetic Asset Generators

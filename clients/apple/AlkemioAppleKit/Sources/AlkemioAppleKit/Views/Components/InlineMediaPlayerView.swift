@@ -3,6 +3,7 @@ import AVKit
 import CryptoKit
 import Foundation
 import SwiftUI
+import UniformTypeIdentifiers
 #if os(macOS)
 import AppKit
 #endif
@@ -1295,11 +1296,85 @@ public enum AttachmentFileActions {
         }
     }
 
+    private static let riskyOpenExtensions: Set<String> = [
+        "terminal", "command", "webloc", "inetloc", "fileloc",
+        "dmg", "pkg", "mpkg", "app", "action", "workflow",
+        "scpt", "scptd", "applescript", "jar", "osa",
+        "sh", "zsh", "bash", "csh", "tcsh", "ksh", "fish",
+        "py", "rb", "pl", "js", "mjs", "cjs", "vbs",
+        "bat", "cmd", "ps1", "exe", "msi", "lnk", "desktop",
+        "tool", "out", "run", "bin", "xpc", "kext", "dylib",
+        "so", "bundle", "plugin", "prefpane", "qlgenerator",
+        "mdimporter", "saver", "service", "appex", "mobileconfig"
+    ]
+
+    /// Returns `true` for executables, scripts, installers, bundles, and internet-location files
+    /// that must NEVER be auto-launched via `NSWorkspace.shared.open` from an untrusted sender;
+    /// callers should reveal them in Finder instead.
+    public static func shouldRevealInsteadOfOpen(_ fileURL: URL) -> Bool {
+        let ext = fileURL.pathExtension.lowercased()
+        if !ext.isEmpty && riskyOpenExtensions.contains(ext) {
+            return true
+        }
+        if !ext.isEmpty, let utType = UTType(filenameExtension: ext) {
+            let riskyTypes: [UTType] = [
+                .executable,
+                .unixExecutable,
+                .script,
+                .shellScript,
+                .appleScript,
+                .osaScript,
+                .javaScript,
+                .pythonScript,
+                .rubyScript,
+                .perlScript,
+                .phpScript,
+                .application,
+                .applicationBundle,
+                .package,
+                .diskImage,
+            ]
+            if riskyTypes.contains(where: { utType.conforms(to: $0) }) {
+                return true
+            }
+            let extraIdentifiers = [
+                "com.apple.installer-package-archive",
+                "com.apple.terminal.shell-script",
+                "com.apple.web-internet-location",
+                "com.apple.internet-location",
+            ]
+            for identifier in extraIdentifiers {
+                if let extra = UTType(identifier), utType.conforms(to: extra) {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    #if os(macOS)
+    /// Marks a staged attachment copy with macOS LaunchServices quarantine metadata so Gatekeeper
+    /// and LaunchServices treat every downloaded file as untrusted external content.
+    private static func applyQuarantineAttributes(to fileURL: URL) {
+        var mutableURL = fileURL
+        var values = URLResourceValues()
+        values.quarantineProperties = [
+            kLSQuarantineTypeKey as String: kLSQuarantineTypeOtherDownload as String,
+            kLSQuarantineAgentNameKey as String: "Alkemio",
+            kLSQuarantineTimeStampKey as String: Date(),
+        ]
+        try? mutableURL.setResourceValues(values)
+    }
+    #endif
+
     private static func copyReadOnlyAndLockDir(from cachedURL: URL, to dest: URL, in dir: URL) throws {
         let fm = FileManager()
         let tmp = dir.appendingPathComponent(".\(UUID().uuidString).tmp")
         do {
             try fm.copyItem(at: cachedURL, to: tmp)
+            #if os(macOS)
+            applyQuarantineAttributes(to: tmp)
+            #endif
             try? fm.setAttributes([.posixPermissions: NSNumber(value: Int16(0o444))], ofItemAtPath: tmp.path)
             try fm.moveItem(at: tmp, to: dest)
             _ = Darwin.chmod(dir.path, 0o555)
@@ -1423,14 +1498,19 @@ public enum AttachmentFileActions {
     }
 
     #if os(macOS)
-    /// Opens a staged attachment copy on macOS, immediately removing that staged file (and its
-    /// parent directory if empty) if `opener` returns `false` so failed launches never leave
-    /// copies behind on disk.
+    /// Opens a quarantined staged attachment copy on macOS, or reveals risky executable/script/
+    /// installer/location files in Finder instead of launching them. Immediately removes the
+    /// staged file (and its parent directory if empty) if `opener` returns `false`.
     @discardableResult
     public static func openStagedFileOnMac(
         _ fileURL: URL,
-        opener: (URL) -> Bool = { NSWorkspace.shared.open($0) }
+        opener: (URL) -> Bool = { NSWorkspace.shared.open($0) },
+        revealer: (URL) -> Void = { NSWorkspace.shared.activateFileViewerSelecting([$0]) }
     ) -> Bool {
+        if shouldRevealInsteadOfOpen(fileURL) {
+            revealer(fileURL)
+            return true
+        }
         if opener(fileURL) {
             return true
         }

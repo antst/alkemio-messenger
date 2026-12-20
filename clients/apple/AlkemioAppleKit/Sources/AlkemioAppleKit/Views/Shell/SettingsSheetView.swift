@@ -1,6 +1,5 @@
 import AlkemioFFI
 import SwiftUI
-import UniformTypeIdentifiers
 #if os(macOS)
 import ServiceManagement
 #endif
@@ -46,7 +45,6 @@ public struct SettingsSheetView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var selectedTab: ClaritySettingsTab
     @State private var showSignOutConfirmation: Bool = false
-    @State private var showAvatarPicker: Bool = false
     @State private var osNotificationsDisabled: Bool = false
     private let isEmbeddedWindow: Bool
 
@@ -87,17 +85,6 @@ public struct SettingsSheetView: View {
         .onChange(of: selectedTab) { _, nextTab in
             if nextTab == .privacy && store.accountPrivacySettings == nil && !store.isLoadingAccountPrivacySettings {
                 Task { await store.loadAccountPrivacySettings() }
-            }
-        }
-        .fileImporter(
-            isPresented: $showAvatarPicker,
-            allowedContentTypes: [.png, .jpeg, .webP]
-        ) { result in
-            switch result {
-            case .success(let url):
-                Task { await store.uploadMyAvatar(fromFileURL: url) }
-            case .failure(let error):
-                store.profileError = UserFacingError.message(for: error)
             }
         }
         .confirmationDialog(
@@ -481,6 +468,42 @@ public struct SettingsSheetView: View {
     private var privacyTab: some View {
         VStack(alignment: .leading, spacing: ClarityTokens.Space.s16) {
             settingsCard {
+                HStack(spacing: ClarityTokens.Space.s12) {
+                    AvatarView(
+                        monogram: store.myProfile?.avatarMonogram ?? "ME",
+                        colorIndex: store.myProfile?.avatarColorIndex ?? 0,
+                        avatarMxc: store.myProfile?.avatarMxcUri,
+                        size: 48,
+                        store: store
+                    )
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(store.myProfile?.displayName ?? ClarityStrings.appName)
+                            .font(ClarityTokens.Typography.rowTitle.font)
+                            .foregroundStyle(ClarityTokens.Colors.textPrimary)
+                        let subtitleParts: [String] = [
+                            store.myProfile?.handle.flatMap { h in
+                                h.isEmpty ? nil : (h.hasPrefix("@") ? h : "@\(h)")
+                            },
+                            store.myProfile?.tagline.flatMap { $0.isEmpty ? nil : $0 },
+                        ].compactMap { $0 }
+                        if !subtitleParts.isEmpty {
+                            Text(subtitleParts.joined(separator: " · "))
+                                .font(ClarityTokens.Typography.caption.font)
+                                .foregroundStyle(ClarityTokens.Colors.textSecondary)
+                                .lineLimit(1)
+                        }
+                    }
+                    Spacer()
+                    Button(ClarityStrings.profileEdit) {
+                        if !isEmbeddedWindow { dismiss() }
+                        Task { await store.openMyProfile() }
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.regular)
+                }
+            }
+
+            settingsCard {
                 Text("This App")
                     .font(ClarityTokens.Typography.rowTitle.font)
                     .foregroundStyle(ClarityTokens.Colors.textPrimary)
@@ -595,61 +618,6 @@ public struct SettingsSheetView: View {
             }
 
             settingsCard {
-                HStack(spacing: ClarityTokens.Space.s12) {
-                    AvatarView(
-                        monogram: store.myProfile?.avatarMonogram ?? "ME",
-                        colorIndex: store.myProfile?.avatarColorIndex ?? 0,
-                        avatarMxc: store.myProfile?.avatarMxcUri,
-                        size: 48,
-                        store: store
-                    )
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text(store.myProfile?.displayName ?? ClarityStrings.appName)
-                            .font(ClarityTokens.Typography.rowTitle.font)
-                            .foregroundStyle(ClarityTokens.Colors.textPrimary)
-                        if let handle = store.myProfile?.handle, !handle.isEmpty {
-                            Text(handle.hasPrefix("@") ? handle : "@\(handle)")
-                                .font(ClarityTokens.Typography.caption.font)
-                                .foregroundStyle(ClarityTokens.Colors.textSecondary)
-                        }
-                        if store.myProfile?.can.update != false {
-                            HStack(spacing: 8) {
-                                if store.isUploadingMyAvatar {
-                                    ProgressView()
-                                        .controlSize(.small)
-                                    Text(ClarityStrings.profileUploadingPhoto)
-                                        .font(ClarityTokens.Typography.caption.font)
-                                        .foregroundStyle(ClarityTokens.Colors.textSecondary)
-                                } else {
-                                    Button(ClarityStrings.profileChoosePhoto) {
-                                        showAvatarPicker = true
-                                    }
-                                    .buttonStyle(.bordered)
-                                    .controlSize(.mini)
-
-                                    if store.myProfile?.avatarMxcUri != nil || store.myProfile?.avatarFileId != nil {
-                                        Button(ClarityStrings.profileRemovePhoto, role: .destructive) {
-                                            Task { await store.removeMyAvatar() }
-                                        }
-                                        .buttonStyle(.bordered)
-                                        .controlSize(.mini)
-                                    }
-                                }
-                            }
-                            .padding(.top, 2)
-                        }
-                    }
-                    Spacer()
-                    Button(ClarityStrings.profileEdit) {
-                        if !isEmbeddedWindow { dismiss() }
-                        Task { await store.openMyProfile() }
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                }
-
-                cardDivider
-
                 Button(role: .destructive) {
                     showSignOutConfirmation = true
                 } label: {

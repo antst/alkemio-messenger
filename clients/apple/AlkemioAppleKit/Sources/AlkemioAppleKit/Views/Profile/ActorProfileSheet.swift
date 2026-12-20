@@ -89,7 +89,7 @@ public struct ActorProfileSheet: View {
             }
         }
         .padding(20)
-        .frame(width: 480, height: 560)
+        .frame(width: 480, height: 630)
         .background(ClarityTokens.Colors.surfaceCanvas)
         .onAppear {
             if isEditing, editBaseline == nil, let profile = store.inspectedProfile {
@@ -224,52 +224,103 @@ public struct ActorProfileSheet: View {
 
     private func editForm(for profile: FfiActorProfile) -> some View {
         let baseline = editBaseline ?? profile
-        return VStack(spacing: 12) {
-            if profile.isSelf && profile.can.update {
-                HStack(spacing: ClarityTokens.Space.s16) {
-                    AvatarView(
-                        monogram: profile.avatarMonogram,
-                        colorIndex: profile.avatarColorIndex,
-                        avatarMxc: profile.avatarMxcUri,
-                        size: 64,
-                        store: store
-                    )
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text("Profile Photo")
-                            .font(ClarityTokens.Typography.rowTitle.font)
-                            .foregroundStyle(ClarityTokens.Colors.textPrimary)
-                        avatarActionButtons(for: profile)
-                    }
-                    Spacer()
-                }
-                .padding(ClarityTokens.Space.s12)
-                .background(
-                    ClarityTokens.Colors.surfaceRaised,
-                    in: RoundedRectangle(cornerRadius: ClarityTokens.Radius.r10, style: .continuous)
-                )
-                .overlay(
-                    RoundedRectangle(cornerRadius: ClarityTokens.Radius.r10, style: .continuous)
-                        .strokeBorder(ClarityTokens.Colors.separator, lineWidth: 1)
-                )
-            }
+        return VStack(spacing: ClarityTokens.Space.s12) {
+            ScrollView {
+                VStack(alignment: .leading, spacing: ClarityTokens.Space.s16) {
+                    if profile.isSelf && profile.can.update {
+                        HStack(spacing: ClarityTokens.Space.s16) {
+                            Button {
+                                showAvatarPicker = true
+                            } label: {
+                                ZStack(alignment: .bottomTrailing) {
+                                    AvatarView(
+                                        monogram: profile.avatarMonogram,
+                                        colorIndex: profile.avatarColorIndex,
+                                        avatarMxc: profile.avatarMxcUri,
+                                        size: 80,
+                                        store: store
+                                    )
+                                    Circle()
+                                        .fill(ClarityTokens.Colors.accent)
+                                        .frame(width: 26, height: 26)
+                                        .overlay(
+                                            Image(systemName: "camera.fill")
+                                                .font(.system(size: 11, weight: .semibold))
+                                                .foregroundStyle(ClarityTokens.Colors.textOnAccent)
+                                        )
+                                        .overlay(
+                                            Circle()
+                                                .strokeBorder(ClarityTokens.Colors.surfaceRaised, lineWidth: 2)
+                                        )
+                                }
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(store.isSavingProfile || store.isUploadingMyAvatar)
+                            .help(ClarityStrings.profileChoosePhoto)
 
-            Form {
-                Section("About") {
-                    TextField("Display Name", text: $displayName)
-                    TextField("Tagline", text: $tagline)
-                    TextField("Bio / Description", text: $bioDescription, axis: .vertical)
-                        .lineLimit(2...5)
-                }
+                            VStack(alignment: .leading, spacing: 8) {
+                                Text("Profile Photo")
+                                    .font(ClarityTokens.Typography.rowTitle.font)
+                                    .foregroundStyle(ClarityTokens.Colors.textPrimary)
+                                avatarActionButtons(for: profile)
+                            }
+                            Spacer()
+                        }
+                        .padding(ClarityTokens.Space.s16)
+                        .background(
+                            ClarityTokens.Colors.surfaceRaised,
+                            in: RoundedRectangle(cornerRadius: ClarityTokens.Radius.r10, style: .continuous)
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: ClarityTokens.Radius.r10, style: .continuous)
+                                .strokeBorder(ClarityTokens.Colors.separator, lineWidth: 1)
+                        )
+                    }
 
-                if baseline.kind == .user {
-                    Section("Personal Details") {
-                        TextField("First Name", text: $firstName)
-                        TextField("Last Name", text: $lastName)
-                        TextField("Phone", text: $phone)
+                    clarityEditCard(title: "About") {
+                        clarityFieldRow(label: "Display Name") {
+                            TextField("Display Name", text: $displayName)
+                                .textFieldStyle(.plain)
+                        }
+                        editCardDivider
+                        clarityFieldRow(label: "Tagline") {
+                            TextField("Tagline", text: $tagline)
+                                .textFieldStyle(.plain)
+                        }
+                        editCardDivider
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text("Bio / Description")
+                                .font(ClarityTokens.Typography.caption.font.weight(.medium))
+                                .foregroundStyle(ClarityTokens.Colors.textSecondary)
+                            TextField("Tell people about yourself…", text: $bioDescription, axis: .vertical)
+                                .textFieldStyle(.plain)
+                                .font(ClarityTokens.Typography.bodySmall.font)
+                                .foregroundStyle(ClarityTokens.Colors.textPrimary)
+                                .lineLimit(2...4)
+                        }
+                    }
+
+                    if baseline.kind == .user {
+                        clarityEditCard(title: "Personal Details") {
+                            clarityFieldRow(label: "First Name") {
+                                TextField("First Name", text: $firstName)
+                                    .textFieldStyle(.plain)
+                            }
+                            editCardDivider
+                            clarityFieldRow(label: "Last Name") {
+                                TextField("Last Name", text: $lastName)
+                                    .textFieldStyle(.plain)
+                            }
+                            editCardDivider
+                            clarityFieldRow(label: "Phone") {
+                                TextField("Phone", text: $phone)
+                                    .textFieldStyle(.plain)
+                            }
+                        }
                     }
                 }
+                .padding(.vertical, 2)
             }
-            .formStyle(.grouped)
 
             HStack {
                 Spacer()
@@ -301,6 +352,54 @@ public struct ActorProfileSheet: View {
         }
     }
 
+    private func clarityEditCard<Content: View>(
+        title: String,
+        @ViewBuilder content: () -> Content
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(title)
+                .font(ClarityTokens.Typography.caption.font.weight(.semibold))
+                .foregroundStyle(ClarityTokens.Colors.textSecondary)
+                .padding(.horizontal, 2)
+
+            VStack(alignment: .leading, spacing: 10) {
+                content()
+            }
+            .padding(ClarityTokens.Space.s16)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(
+                ClarityTokens.Colors.surfaceRaised,
+                in: RoundedRectangle(cornerRadius: ClarityTokens.Radius.r10, style: .continuous)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: ClarityTokens.Radius.r10, style: .continuous)
+                    .strokeBorder(ClarityTokens.Colors.separator, lineWidth: 1)
+            )
+        }
+    }
+
+    private func clarityFieldRow<Field: View>(
+        label: String,
+        @ViewBuilder field: () -> Field
+    ) -> some View {
+        HStack(spacing: ClarityTokens.Space.s12) {
+            Text(label)
+                .font(ClarityTokens.Typography.bodySmall.font)
+                .foregroundStyle(ClarityTokens.Colors.textSecondary)
+                .frame(width: 104, alignment: .leading)
+            field()
+                .font(ClarityTokens.Typography.bodySmall.font)
+                .foregroundStyle(ClarityTokens.Colors.textPrimary)
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    private var editCardDivider: some View {
+        Rectangle()
+            .fill(ClarityTokens.Colors.separator)
+            .frame(height: 1)
+    }
+
     @ViewBuilder
     private func avatarActionButtons(for profile: FfiActorProfile) -> some View {
         let hasPhoto = profile.avatarMxcUri != nil || profile.avatarFileId != nil
@@ -313,20 +412,40 @@ public struct ActorProfileSheet: View {
                     .foregroundStyle(ClarityTokens.Colors.textSecondary)
             }
         } else {
-            HStack(spacing: 8) {
-                Button(ClarityStrings.profileChoosePhoto) {
+            HStack(spacing: 14) {
+                Button {
                     showAvatarPicker = true
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: "camera")
+                            .font(.system(size: 11.5, weight: .medium))
+                        Text(ClarityStrings.profileChoosePhoto)
+                            .font(ClarityTokens.Typography.caption.font.weight(.medium))
+                    }
+                    .foregroundStyle(ClarityTokens.Colors.textPrimary)
+                    .padding(.horizontal, 11)
+                    .padding(.vertical, 6)
+                    .background(
+                        ClarityTokens.Colors.surfaceCanvas,
+                        in: RoundedRectangle(cornerRadius: ClarityTokens.Radius.r6, style: .continuous)
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: ClarityTokens.Radius.r6, style: .continuous)
+                            .strokeBorder(ClarityTokens.Colors.separator, lineWidth: 1)
+                    )
                 }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
+                .buttonStyle(.plain)
                 .disabled(store.isSavingProfile)
 
                 if hasPhoto {
-                    Button(ClarityStrings.profileRemovePhoto, role: .destructive) {
+                    Button(role: .destructive) {
                         Task { await store.removeMyAvatar() }
+                    } label: {
+                        Text(ClarityStrings.profileRemovePhoto)
+                            .font(ClarityTokens.Typography.caption.font.weight(.medium))
+                            .foregroundStyle(ClarityTokens.Colors.danger)
                     }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
+                    .buttonStyle(.plain)
                     .disabled(store.isSavingProfile)
                 }
             }

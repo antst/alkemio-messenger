@@ -197,7 +197,7 @@ public extension FfiAccountPrivacySettings {
     static var defaultSettings: FfiAccountPrivacySettings {
         FfiAccountPrivacySettings(
             chatContact: .anyRegistered,
-            allowEmailContact: true,
+            allowEmailContact: false,
             profileVisibility: .registered,
             showContributionRolesPublicly: true
         )
@@ -418,6 +418,8 @@ public final class MessengerStore {
     public var sharedContentItems: [FfiSharedContentItem] = []
     public var sharedContentHasMore: Bool = false
     public var isLoadingSharedContent: Bool = false
+    private var sharedContentCountsEpoch: UInt64 = 0
+    private var sharedContentListEpoch: UInt64 = 0
     var sharedContentCountsOverride: ((String) throws -> FfiSharedContentCounts)?
     var sharedContentListOverride: ((String, FfiSharedContentKind, Int64?, UInt32) throws -> [FfiSharedContentItem])?
     private var inspectorDirectPeerProfileCache: [String: FfiActorProfile] = [:]
@@ -1583,7 +1585,7 @@ public final class MessengerStore {
                     refreshSharedContentCounts(for: roomId)
                 } else if inspectorMode == .sharedMedia {
                     refreshSharedContentCounts(for: roomId)
-                    loadSharedContent(for: roomId, kind: sharedContentTab, reset: true)
+                    mergeNewestSharedContentPage(for: roomId, kind: sharedContentTab)
                 }
             } else {
                 invalidateTimelineMemoryCache(forRoomId: roomId)
@@ -1598,7 +1600,7 @@ public final class MessengerStore {
                     refreshSharedContentCounts(for: roomId)
                 } else if inspectorMode == .sharedMedia {
                     refreshSharedContentCounts(for: roomId)
-                    loadSharedContent(for: roomId, kind: sharedContentTab, reset: true)
+                    mergeNewestSharedContentPage(for: roomId, kind: sharedContentTab)
                 }
             } else {
                 invalidateTimelineMemoryCache(forRoomId: roomId)
@@ -2466,10 +2468,17 @@ public final class MessengerStore {
             }
         }
         invalidateInspectorDirectPeerProfileForRoomSwitch(to: roomId)
-        refreshSharedContentCounts(for: roomId)
+        sharedContentCountsEpoch &+= 1
+        sharedContentListEpoch &+= 1
+        sharedContentCounts = FfiSharedContentCounts(mediaCount: 0, filesCount: 0, linksCount: 0)
+        sharedContentItems = []
+        sharedContentHasMore = false
+        isLoadingSharedContent = false
         if inspectorMode == .roomInfo {
             scheduleInspectorDirectPeerProfileLoad(for: roomId)
+            refreshSharedContentCounts(for: roomId)
         } else if inspectorMode == .sharedMedia {
+            refreshSharedContentCounts(for: roomId)
             loadSharedContent(for: roomId, kind: sharedContentTab, reset: true)
         }
         Task {
@@ -6700,26 +6709,44 @@ public final class MessengerStore {
 
     // MARK: - Own Profile Avatar, Alkemio Account Privacy & Shared Content (WP-UI5)
 
+    public static let maxAvatarUploadBytes: Int = 20 * 1024 * 1024
+
     @discardableResult
     public func uploadMyAvatar(fromFileURL url: URL) async -> Bool {
-        let scoped = url.startAccessingSecurityScopedResource()
-        defer {
-            if scoped {
-                url.stopAccessingSecurityScopedResource()
-            }
+        let mimeType = Self.detectAvatarMimeType(for: url)
+        guard ["image/png", "image/jpeg", "image/webp"].contains(mimeType) else {
+            profileError = "Please choose a PNG, JPEG, or WebP image."
+            return false
+        }
+        let maxBytes = Self.maxAvatarUploadBytes
+        enum AvatarReadError: Error {
+            case empty
+            case tooLarge
         }
         do {
-            let bytes = try Data(contentsOf: url)
-            guard !bytes.isEmpty else {
-                profileError = "The selected image file is empty."
-                return false
-            }
-            let mimeType = Self.detectAvatarMimeType(for: url)
-            guard ["image/png", "image/jpeg", "image/webp"].contains(mimeType) else {
-                profileError = "Please choose a PNG, JPEG, or WebP image."
-                return false
-            }
-            let aspectRatio = Self.extractImageAspectRatio(from: bytes)
+            let (bytes, aspectRatio): (Data, Double?) = try await Task.detached(priority: .userInitiated) {
+                let scoped = url.startAccessingSecurityScopedResource()
+                defer {
+                    if scoped {
+                        url.stopAccessingSecurityScopedResource()
+                    }
+                }
+                if let resourceValues = try? url.resourceValues(forKeys: [.fileSizeKey]),
+                   let size = resourceValues.fileSize,
+                   size > maxBytes
+                {
+                    throw AvatarReadError.tooLarge
+                }
+                let data = try Data(contentsOf: url, options: [.mappedIfSafe])
+                guard !data.isEmpty else {
+                    throw AvatarReadError.empty
+                }
+                guard data.count <= maxBytes else {
+                    throw AvatarReadError.tooLarge
+                }
+                let ratio = Self.extractImageAspectRatio(from: data)
+                return (data, ratio)
+            }.value
             let filename = url.lastPathComponent.isEmpty ? "avatar.png" : url.lastPathComponent
             return await uploadMyAvatar(
                 bytes: bytes,
@@ -6727,6 +6754,12 @@ public final class MessengerStore {
                 filename: filename,
                 aspectRatio: aspectRatio
             )
+        } catch AvatarReadError.empty {
+            profileError = "The selected image file is empty."
+            return false
+        } catch AvatarReadError.tooLarge {
+            profileError = "Please choose an image smaller than 20 MB."
+            return false
         } catch {
             profileError = describeError(error)
             return false
@@ -6867,7 +6900,7 @@ public final class MessengerStore {
         }
     }
 
-    private static func extractImageAspectRatio(from data: Data) -> Double? {
+    nonisolated private static func extractImageAspectRatio(from data: Data) -> Double? {
         guard let source = CGImageSourceCreateWithData(data as CFData, nil),
               let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
               let width = props[kCGImagePropertyPixelWidth] as? NSNumber,
@@ -7007,14 +7040,38 @@ public final class MessengerStore {
 
     public func refreshSharedContentCounts(for roomId: String) {
         guard selectedRoomId == roomId else { return }
-        do {
-            if let override = sharedContentCountsOverride {
+        sharedContentCountsEpoch &+= 1
+        let capturedCountsEpoch = sharedContentCountsEpoch
+        let capturedSession = sessionEpoch
+
+        if let override = sharedContentCountsOverride {
+            do {
                 sharedContentCounts = try override(roomId)
-            } else if let client {
-                sharedContentCounts = try client.roomSharedContentCounts(roomUuid: roomId)
+            } catch {
+                // Non-fatal: keep existing counts if local index query fails.
             }
-        } catch {
-            // Non-fatal: keep existing counts if local index query fails.
+            return
+        }
+        guard let currentClient = client else { return }
+        let clientBox = ClientBox(currentClient)
+        let opId = beginProfileOperation()
+        Task { [weak self] in
+            defer {
+                clientBox.client = nil
+                self?.endProfileOperation(opId)
+            }
+            let fetched: FfiSharedContentCounts? = await Task.detached(priority: .userInitiated) {
+                try? clientBox.client?.roomSharedContentCounts(roomUuid: roomId)
+            }.value
+            guard let self,
+                  self.sessionEpoch == capturedSession,
+                  self.selectedRoomId == roomId,
+                  self.sharedContentCountsEpoch == capturedCountsEpoch,
+                  let fetched
+            else {
+                return
+            }
+            self.sharedContentCounts = fetched
         }
     }
 
@@ -7026,39 +7083,150 @@ public final class MessengerStore {
         guard selectedRoomId == roomId else { return }
         let pageLimit: UInt32 = 30
         let beforeTsMs: Int64? = reset ? nil : sharedContentItems.last?.timestampMs
-        isLoadingSharedContent = true
-        defer { isLoadingSharedContent = false }
+        sharedContentListEpoch &+= 1
+        let capturedListEpoch = sharedContentListEpoch
+        let capturedSession = sessionEpoch
+        if reset {
+            sharedContentTab = kind
+        }
 
-        do {
-            let page: [FfiSharedContentItem]
-            if let override = sharedContentListOverride {
-                page = try override(roomId, kind, beforeTsMs, pageLimit)
-            } else if let client {
-                page = try client.listRoomSharedContent(
+        if let override = sharedContentListOverride {
+            isLoadingSharedContent = true
+            defer { isLoadingSharedContent = false }
+            do {
+                let page = try override(roomId, kind, beforeTsMs, pageLimit)
+                applyLoadedSharedContentPage(page, for: roomId, kind: kind, reset: reset, pageLimit: pageLimit)
+            } catch {
+                errorBanner = describeError(error)
+            }
+            return
+        }
+
+        guard let currentClient = client else {
+            if reset {
+                sharedContentItems = []
+                sharedContentHasMore = false
+            }
+            return
+        }
+        isLoadingSharedContent = true
+        let clientBox = ClientBox(currentClient)
+        let opId = beginProfileOperation()
+        Task { [weak self] in
+            defer {
+                clientBox.client = nil
+                self?.endProfileOperation(opId)
+            }
+            let result: Result<[FfiSharedContentItem], Error> = await Task.detached(priority: .userInitiated) {
+                do {
+                    let items = try clientBox.client?.listRoomSharedContent(
+                        roomUuid: roomId,
+                        kind: kind,
+                        beforeTsMs: beforeTsMs,
+                        limit: pageLimit
+                    ) ?? []
+                    return .success(items)
+                } catch {
+                    return .failure(error)
+                }
+            }.value
+            guard let self,
+                  self.sessionEpoch == capturedSession,
+                  self.selectedRoomId == roomId,
+                  self.sharedContentListEpoch == capturedListEpoch
+            else {
+                return
+            }
+            self.isLoadingSharedContent = false
+            switch result {
+            case .success(let page):
+                self.applyLoadedSharedContentPage(page, for: roomId, kind: kind, reset: reset, pageLimit: pageLimit)
+            case .failure(let error):
+                self.errorBanner = self.describeError(error)
+            }
+        }
+    }
+
+    /// Merges newly arrived items from the top page on `timelineUpdated` / `outboxUpdated`
+    /// without wiping already-loaded older pagination pages or resetting scroll position.
+    private func mergeNewestSharedContentPage(for roomId: String, kind: FfiSharedContentKind) {
+        guard selectedRoomId == roomId, sharedContentTab == kind else { return }
+        let pageLimit: UInt32 = 30
+        let capturedSession = sessionEpoch
+        let capturedListEpoch = sharedContentListEpoch
+
+        if let override = sharedContentListOverride {
+            if let page = try? override(roomId, kind, nil, pageLimit) {
+                prependNewSharedContentItems(page, for: roomId, kind: kind)
+            }
+            return
+        }
+        guard let currentClient = client else { return }
+        let clientBox = ClientBox(currentClient)
+        let opId = beginProfileOperation()
+        Task { [weak self] in
+            defer {
+                clientBox.client = nil
+                self?.endProfileOperation(opId)
+            }
+            let page: [FfiSharedContentItem]? = await Task.detached(priority: .utility) {
+                try? clientBox.client?.listRoomSharedContent(
                     roomUuid: roomId,
                     kind: kind,
-                    beforeTsMs: beforeTsMs,
+                    beforeTsMs: nil,
                     limit: pageLimit
                 )
-            } else {
-                page = []
+            }.value
+            guard let self,
+                  self.sessionEpoch == capturedSession,
+                  self.selectedRoomId == roomId,
+                  self.sharedContentTab == kind,
+                  self.sharedContentListEpoch == capturedListEpoch,
+                  let page
+            else {
+                return
             }
-            guard selectedRoomId == roomId else { return }
-            if reset {
-                sharedContentTab = kind
-                sharedContentItems = page
-            } else if sharedContentTab == kind {
-                var existingKeys = Set(sharedContentItems.map { sharedContentItemKey($0) })
-                for item in page {
-                    let key = sharedContentItemKey(item)
-                    if existingKeys.insert(key).inserted {
-                        sharedContentItems.append(item)
-                    }
+            self.prependNewSharedContentItems(page, for: roomId, kind: kind)
+        }
+    }
+
+    private func applyLoadedSharedContentPage(
+        _ page: [FfiSharedContentItem],
+        for roomId: String,
+        kind: FfiSharedContentKind,
+        reset: Bool,
+        pageLimit: UInt32
+    ) {
+        guard selectedRoomId == roomId else { return }
+        if reset {
+            sharedContentTab = kind
+            sharedContentItems = page
+        } else if sharedContentTab == kind {
+            var existingKeys = Set(sharedContentItems.map { sharedContentItemKey($0) })
+            for item in page {
+                let key = sharedContentItemKey(item)
+                if existingKeys.insert(key).inserted {
+                    sharedContentItems.append(item)
                 }
             }
-            sharedContentHasMore = page.count >= Int(pageLimit)
-        } catch {
-            errorBanner = describeError(error)
+        }
+        sharedContentHasMore = page.count >= Int(pageLimit)
+    }
+
+    private func prependNewSharedContentItems(
+        _ newestPage: [FfiSharedContentItem],
+        for roomId: String,
+        kind: FfiSharedContentKind
+    ) {
+        guard selectedRoomId == roomId, sharedContentTab == kind else { return }
+        if sharedContentItems.isEmpty {
+            sharedContentItems = newestPage
+            return
+        }
+        let existingKeys = Set(sharedContentItems.map { sharedContentItemKey($0) })
+        let additions = newestPage.filter { !existingKeys.contains(sharedContentItemKey($0)) }
+        if !additions.isEmpty {
+            sharedContentItems.insert(contentsOf: additions, at: 0)
         }
     }
 

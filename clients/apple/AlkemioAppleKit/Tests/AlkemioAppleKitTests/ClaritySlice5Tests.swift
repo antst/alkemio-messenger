@@ -331,4 +331,185 @@ final class ClaritySlice5Tests: XCTestCase {
         XCTAssertEqual(store.sharedContentItems.count, 1)
         XCTAssertEqual(store.sharedContentItems.first?.urlDomain, "alkem.io")
     }
+
+    func testTimelineUpdatedPreservesLoadedSharedContentPaginationPages() {
+        let store = makeSignedInStore()
+        let roomId = "room-shared-live"
+        store.selectedRoomId = roomId
+
+        var includeNewestItem = false
+        store.sharedContentCountsOverride = { _ in
+            FfiSharedContentCounts(mediaCount: includeNewestItem ? 32 : 31, filesCount: 0, linksCount: 0)
+        }
+        store.sharedContentListOverride = { _, _, beforeTsMs, limit in
+            if beforeTsMs == nil {
+                var items: [FfiSharedContentItem] = []
+                if includeNewestItem {
+                    items.append(
+                        FfiSharedContentItem(
+                            messageId: "m-new",
+                            roomId: roomId,
+                            senderId: "actor-3",
+                            senderName: "Priya Patel",
+                            timestampMs: 3_000_000,
+                            kind: .media,
+                            mediaKind: .image,
+                            mxcUri: "mxc://alkem.io/img-new",
+                            mimeType: "image/png",
+                            filename: "new.png",
+                            width: 800,
+                            height: 600,
+                            sizeBytes: 90_000,
+                            durationMs: nil,
+                            isVoiceNote: false,
+                            url: nil,
+                            urlDomain: nil,
+                            textSnippet: nil
+                        )
+                    )
+                }
+                let remaining = Int(limit) - items.count
+                items.append(contentsOf: (0..<remaining).map { idx in
+                    FfiSharedContentItem(
+                        messageId: "m-\(idx)",
+                        roomId: roomId,
+                        senderId: "actor-1",
+                        senderName: "Marcus Chen",
+                        timestampMs: Int64(2_000_000 - idx * 1000),
+                        kind: .media,
+                        mediaKind: .image,
+                        mxcUri: "mxc://alkem.io/img-\(idx)",
+                        mimeType: "image/png",
+                        filename: "shot-\(idx).png",
+                        width: 800,
+                        height: 600,
+                        sizeBytes: 120_000,
+                        durationMs: nil,
+                        isVoiceNote: false,
+                        url: nil,
+                        urlDomain: nil,
+                        textSnippet: nil
+                    )
+                })
+                return items
+            }
+            return [
+                FfiSharedContentItem(
+                    messageId: "m-page2",
+                    roomId: roomId,
+                    senderId: "actor-2",
+                    senderName: "Sofia Lind",
+                    timestampMs: 1_500_000,
+                    kind: .media,
+                    mediaKind: .image,
+                    mxcUri: "mxc://alkem.io/img-page2",
+                    mimeType: "image/png",
+                    filename: "page2.png",
+                    width: 800,
+                    height: 600,
+                    sizeBytes: 110_000,
+                    durationMs: nil,
+                    isVoiceNote: false,
+                    url: nil,
+                    urlDomain: nil,
+                    textSnippet: nil
+                )
+            ]
+        }
+
+        store.openSharedContent(tab: .media)
+        store.loadSharedContent(for: roomId, kind: .media, reset: false)
+        XCTAssertEqual(store.sharedContentItems.count, 31)
+        XCTAssertEqual(store.sharedContentItems.last?.messageId, "m-page2")
+
+        // Incoming live timeline update must prepend the new item WITHOUT wiping page 2.
+        includeNewestItem = true
+        store.handleCoreEvent(.timelineUpdated(roomId: roomId))
+
+        XCTAssertEqual(store.sharedContentCounts.mediaCount, 32)
+        XCTAssertEqual(store.sharedContentItems.first?.messageId, "m-new")
+        XCTAssertTrue(store.sharedContentItems.contains(where: { $0.messageId == "m-page2" }))
+        XCTAssertEqual(store.sharedContentItems.count, 32)
+    }
+
+    func testAttachmentFileActionsQuarantineAndRiskyExtensionRevealOnly() throws {
+        // Risky executable/script/installer/location extensions MUST be reveal-only.
+        let riskyFilenames = [
+            "payload.terminal",
+            "installer.pkg",
+            "runme.command",
+            "fake.app",
+            "phish.webloc",
+            "link.inetloc",
+            "local.fileloc",
+            "script.sh",
+            "bundle.dmg",
+            "win.exe",
+        ]
+        for name in riskyFilenames {
+            let url = URL(fileURLWithPath: "/tmp/\(name)")
+            XCTAssertTrue(
+                AttachmentFileActions.shouldRevealInsteadOfOpen(url),
+                "Expected \(name) to be classified as reveal-only"
+            )
+            #if os(macOS)
+            var didOpen = false
+            var didReveal = false
+            let ok = AttachmentFileActions.openStagedFileOnMac(
+                url,
+                opener: { _ in didOpen = true; return true },
+                revealer: { _ in didReveal = true }
+            )
+            XCTAssertTrue(ok)
+            XCTAssertFalse(didOpen, "\(name) must never be auto-opened")
+            XCTAssertTrue(didReveal, "\(name) must be revealed in Finder instead")
+            #endif
+        }
+
+        // Safe document types are opened normally AND carry macOS quarantine metadata on staged copies.
+        let srcDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("alkemio-quarantine-test-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: srcDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: srcDir) }
+
+        let srcFile = srcDir.appendingPathComponent("source.pdf")
+        try Data("%PDF-1.4\n".utf8).write(to: srcFile)
+
+        let scopeId = "slice5-quarantine-\(UUID().uuidString)"
+        let staged = try AttachmentFileActions.stageOpenableCopy(
+            cachedURL: srcFile,
+            filename: "report.pdf",
+            mimeType: "application/pdf",
+            contentKey: nil,
+            scopeId: scopeId
+        )
+        defer {
+            let parentDir = staged.deletingLastPathComponent()
+            _ = Darwin.chmod(parentDir.path, 0o700)
+            try? FileManager.default.removeItem(at: parentDir)
+        }
+
+        XCTAssertFalse(AttachmentFileActions.shouldRevealInsteadOfOpen(staged))
+        #if os(macOS)
+        let values = try staged.resourceValues(forKeys: [.quarantinePropertiesKey])
+        let quarantine = values.quarantineProperties
+        XCTAssertNotNil(quarantine, "Staged attachment copies must carry macOS quarantine properties")
+        XCTAssertEqual(quarantine?[kLSQuarantineAgentNameKey as String] as? String, "Alkemio")
+
+        var openedURL: URL?
+        var revealedURL: URL?
+        let ok = AttachmentFileActions.openStagedFileOnMac(
+            staged,
+            opener: { openedURL = $0; return true },
+            revealer: { revealedURL = $0 }
+        )
+        XCTAssertTrue(ok)
+        XCTAssertEqual(openedURL, staged)
+        XCTAssertNil(revealedURL)
+        #endif
+    }
+
+    func testAccountPrivacyDefaultMatchesRustAllowEmailContactFalse() {
+        XCTAssertFalse(FfiAccountPrivacySettings.defaultSettings.allowEmailContact)
+    }
 }

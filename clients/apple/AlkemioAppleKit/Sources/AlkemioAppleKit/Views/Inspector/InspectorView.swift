@@ -1556,27 +1556,19 @@ public struct InspectorView: View {
                 store.sharedContentTab = kind
             }
         } label: {
-            HStack(spacing: 4) {
-                Text(title)
-                    .font(ClarityTokens.Typography.caption.font.weight(isSelected ? .semibold : .medium))
-                    .foregroundStyle(
-                        isSelected ? ClarityTokens.Colors.textPrimary : ClarityTokens.Colors.textSecondary
-                    )
-                if count > 0 {
-                    Text("\(count)")
-                        .font(ClarityTokens.Typography.badge.font)
-                        .foregroundStyle(
-                            isSelected ? ClarityTokens.Colors.accent : ClarityTokens.Colors.textTertiary
-                        )
-                }
-            }
-            .frame(maxWidth: .infinity)
-            .padding(.vertical, 6)
-            .background(
-                isSelected ? ClarityTokens.Colors.surfaceSelected : Color.clear,
-                in: RoundedRectangle(cornerRadius: ClarityTokens.Radius.r6, style: .continuous)
-            )
-            .contentShape(RoundedRectangle(cornerRadius: ClarityTokens.Radius.r6, style: .continuous))
+            Text(count > 0 ? "\(title) · \(count)" : title)
+                .font(ClarityTokens.Typography.caption.font.weight(isSelected ? .semibold : .medium))
+                .foregroundStyle(
+                    isSelected ? ClarityTokens.Colors.textPrimary : ClarityTokens.Colors.textSecondary
+                )
+                .lineLimit(1)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 6)
+                .background(
+                    isSelected ? ClarityTokens.Colors.surfaceSelected : Color.clear,
+                    in: RoundedRectangle(cornerRadius: ClarityTokens.Radius.r6, style: .continuous)
+                )
+                .contentShape(RoundedRectangle(cornerRadius: ClarityTokens.Radius.r6, style: .continuous))
         }
         .buttonStyle(.plain)
     }
@@ -1767,6 +1759,19 @@ public struct InspectorView: View {
                             .foregroundStyle(ClarityTokens.Colors.accent)
                             .lineLimit(1)
                         Spacer()
+                        if let rawUrl = item.url, let parsedUrl = normalizedExternalURL(rawUrl) {
+                            Button {
+                                openURL(parsedUrl)
+                            } label: {
+                                Image(systemName: "arrow.up.right.square")
+                                    .font(.system(size: 12, weight: .medium))
+                                    .foregroundStyle(ClarityTokens.Colors.textSecondary)
+                                    .frame(width: 22, height: 22)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .help("Open link in browser")
+                        }
                         Button {
                             store.jumpToMessage(id: item.messageId)
                         } label: {
