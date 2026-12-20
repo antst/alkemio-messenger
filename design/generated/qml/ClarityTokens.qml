@@ -20,7 +20,7 @@ QtObject {
     readonly property color surfaceHover: dark ? (highContrast ? Qt.rgba(1.0000, 1.0000, 1.0000, 0.1000) : Qt.rgba(1.0000, 1.0000, 1.0000, 0.0600)) : (highContrast ? Qt.rgba(0.0000, 0.0000, 0.0000, 0.0800) : Qt.rgba(0.0000, 0.0000, 0.0000, 0.0400))
     readonly property color surfacePressed: dark ? (highContrast ? Qt.rgba(1.0000, 1.0000, 1.0000, 0.1600) : Qt.rgba(1.0000, 1.0000, 1.0000, 0.1000)) : (highContrast ? Qt.rgba(0.0000, 0.0000, 0.0000, 0.1400) : Qt.rgba(0.0000, 0.0000, 0.0000, 0.0800))
     readonly property color surfaceSelected: dark ? (highContrast ? Qt.rgba(0.1804, 0.7686, 0.8549, 0.3200) : Qt.rgba(0.1804, 0.7686, 0.8549, 0.2400)) : (highContrast ? Qt.rgba(0.0431, 0.4471, 0.5216, 0.2200) : Qt.rgba(0.0431, 0.4471, 0.5216, 0.1400))
-    readonly property color surfaceOwn: dark ? (highContrast ? "#1E3238" : "#1E2F34") : (highContrast ? "#E6EEF0" : "#EEF5F6")
+    readonly property color surfaceOwn: dark ? (highContrast ? "#1A2125" : "#21262A") : (highContrast ? "#E6EEF0" : "#EEF5F6")
     readonly property color surfaceStage: dark ? (highContrast ? "#0E0F11" : "#0E0F11") : (highContrast ? "#0E0F11" : "#0E0F11")
     readonly property color surfaceHud: dark ? (highContrast ? Qt.rgba(0.0784, 0.0863, 0.0980, 0.9000) : Qt.rgba(0.0784, 0.0863, 0.0980, 0.7800)) : (highContrast ? Qt.rgba(0.0784, 0.0863, 0.0980, 0.9000) : Qt.rgba(0.0784, 0.0863, 0.0980, 0.7800))
     readonly property color separator: dark ? (highContrast ? Qt.rgba(1.0000, 1.0000, 1.0000, 0.3000) : Qt.rgba(1.0000, 1.0000, 1.0000, 0.0900)) : (highContrast ? Qt.rgba(0.0000, 0.0000, 0.0000, 0.3000) : Qt.rgba(0.0000, 0.0000, 0.0000, 0.0900))
