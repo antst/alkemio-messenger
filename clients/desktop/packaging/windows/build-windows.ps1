@@ -1,22 +1,30 @@
 <#
 .SYNOPSIS
-    Builds and packages Alkemio Messenger for Windows 11 (MSVC + Qt 6.8 + Rust alkemio-cpp-bridge).
+    Builds and packages Alkemio Messenger for Windows 10/11 (MSVC + Qt 6.8 + Rust alkemio-cpp-bridge).
 .DESCRIPTION
     1. Builds Release Rust static library (`alkemio_cpp_bridge.lib`) and stages C++20 headers.
     2. Configures & compiles `clients/desktop` using the `windows-msvc-release` CMake preset.
-    3. Runs `windeployqt` with `--qmldir` to bundle Qt 6.8 runtime DLLs, QML modules, and multimedia plugins.
-    4. Emits a portable `.zip` and (when WiX or NSIS is installed) a signed-ready Windows installer.
+    3. Runs `windeployqt` with `--qmldir` to bundle Qt 6.8 runtime DLLs, QML modules, and multimedia plugins
+       (plus MSVC runtime DLLs when present so the package runs cleanly on fresh Windows 11 machines).
+    4. Emits a per-user Inno Setup `.exe` installer (`Alkemio-Messenger-v<version>-win64-setup.exe`)
+       and/or portable `.zip` (`Alkemio-Messenger-v<version>-win64-portable.zip`).
 .EXAMPLE
-    .\clients\desktop\packaging\windows\build-windows.ps1 -QtRoot "C:\Qt\6.8.3\msvc2022_64"
+    .\clients\desktop\packaging\windows\build-windows.ps1 -QtRoot "C:\Qt\6.8.3\msvc2022_64" -Version "0.0.1" -PackageFormat "ALL"
 #>
 param(
     [string]$QtRoot = $env:QT_ROOT_DIR,
+    [string]$Version = "0.0.1",
     [switch]$SkipTests,
-    [ValidateSet("ZIP", "WIX", "NSIS", "ALL")]
-    [string]$PackageFormat = "ZIP"
+    [ValidateSet("INNO", "ZIP", "INNO_AND_ZIP", "WIX", "NSIS", "ALL")]
+    [string]$PackageFormat = "INNO_AND_ZIP"
 )
 
 $ErrorActionPreference = "Stop"
+
+$CleanVersion = $Version.Trim().TrimStart("v")
+if ($CleanVersion -notmatch '^\d+\.\d+\.\d+') {
+    throw "Version must start with MAJOR.MINOR.PATCH (got '$Version')."
+}
 
 $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $DesktopDir = Resolve-Path (Join-Path $ScriptDir "..\..")
@@ -32,7 +40,7 @@ if (-not $QtRoot) {
 $env:PATH = "$(Join-Path $QtRoot 'bin');$env:PATH"
 $env:CMAKE_PREFIX_PATH = $QtRoot
 
-Write-Host "==> Building Release Rust alkemio-cpp-bridge"
+Write-Host "==> Building Release Rust alkemio-cpp-bridge (v$CleanVersion)"
 Push-Location $RepoRoot
 try {
     cargo build --release -p alkemio-cpp-bridge
@@ -47,13 +55,14 @@ try {
     Pop-Location
 }
 
-Write-Host "==> Configuring & building Qt 6.8 MSVC Release"
+Write-Host "==> Configuring & building Qt 6.8 MSVC Release (v$CleanVersion)"
 Push-Location $DesktopDir
 try {
     $BridgeLib = Join-Path $RepoRoot "target\release\alkemio_cpp_bridge.lib"
     $BuildTestsOpt = if ($SkipTests) { "OFF" } else { "ON" }
     cmake --preset windows-msvc-release `
         "-DCMAKE_PREFIX_PATH=$QtRoot" `
+        "-DALKEMIO_VERSION=$CleanVersion" `
         "-DALKEMIO_DESKTOP_REQUIRE_CPP_BRIDGE=ON" `
         "-DALKEMIO_CPP_BRIDGE_LIB=$BridgeLib" `
         "-DALKEMIO_DESKTOP_BUILD_TESTS=$BuildTestsOpt"
@@ -78,6 +87,11 @@ New-Item -ItemType Directory -Force -Path $DistDir | Out-Null
 $ExePath = Join-Path $BuildDir "alkemio-desktop.exe"
 Copy-Item -Force $ExePath (Join-Path $StageDir "alkemio-desktop.exe")
 
+$LicenseFile = Join-Path $RepoRoot "LICENSE"
+if (Test-Path $LicenseFile) {
+    Copy-Item -Force $LicenseFile (Join-Path $StageDir "LICENSE.txt")
+}
+
 & (Join-Path $QtRoot "bin\windeployqt.exe") `
     --release `
     --no-compiler-runtime `
@@ -85,14 +99,50 @@ Copy-Item -Force $ExePath (Join-Path $StageDir "alkemio-desktop.exe")
     (Join-Path $StageDir "alkemio-desktop.exe")
 if ($LASTEXITCODE -ne 0) { throw "windeployqt failed" }
 
-if ($PackageFormat -eq "ZIP" -or $PackageFormat -eq "ALL") {
-    $ZipPath = Join-Path $DistDir "Alkemio-0.1.0-win64-portable.zip"
+# Bundle MSVC C++ redistributable runtime DLLs (vcruntime140 / msvcp140) when available
+# so both the portable ZIP and per-user installer run on fresh Windows 11 systems.
+if ($env:VCToolsRedistDir) {
+    $CrtDir = Join-Path $env:VCToolsRedistDir "x64\Microsoft.VC143.CRT"
+    if (-not (Test-Path $CrtDir)) {
+        $CrtDir = Join-Path $env:VCToolsRedistDir "x64\Microsoft.VC142.CRT"
+    }
+    if (Test-Path $CrtDir) {
+        Copy-Item -Force (Join-Path $CrtDir "*.dll") $StageDir
+    }
+}
+
+if ($PackageFormat -eq "ZIP" -or $PackageFormat -eq "INNO_AND_ZIP" -or $PackageFormat -eq "ALL") {
+    $ZipPath = Join-Path $DistDir "Alkemio-Messenger-v$CleanVersion-win64-portable.zip"
     if (Test-Path $ZipPath) { Remove-Item -Force $ZipPath }
     Compress-Archive -Path (Join-Path $StageDir "*") -DestinationPath $ZipPath
     Write-Host "Built portable ZIP: $ZipPath"
 }
 
-if ($PackageFormat -eq "WIX" -or $PackageFormat -eq "ALL") {
+if ($PackageFormat -eq "INNO" -or $PackageFormat -eq "INNO_AND_ZIP" -or $PackageFormat -eq "ALL") {
+    $IsccCmd = Get-Command "iscc.exe" -ErrorAction SilentlyContinue
+    $IsccPath = if ($IsccCmd) {
+        $IsccCmd.Source
+    } elseif (Test-Path "C:\Program Files (x86)\Inno Setup 6\ISCC.exe") {
+        "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+    } elseif (Test-Path "C:\Program Files\Inno Setup 6\ISCC.exe") {
+        "C:\Program Files\Inno Setup 6\ISCC.exe"
+    } else {
+        throw "Inno Setup compiler (ISCC.exe) not found in PATH or Program Files."
+    }
+
+    Write-Host "==> Compiling Inno Setup per-user installer via $IsccPath"
+    $IssFile = Join-Path $ScriptDir "alkemio-installer.iss"
+    & $IsccPath `
+        "/DMyAppVersion=$CleanVersion" `
+        "/DStageDir=$StageDir" `
+        "/DOutputDir=$DistDir" `
+        "/DLicensePath=$LicenseFile" `
+        $IssFile
+    if ($LASTEXITCODE -ne 0) { throw "ISCC.exe failed" }
+    Write-Host "Built Inno Setup installer: $(Join-Path $DistDir "Alkemio-Messenger-v$CleanVersion-win64-setup.exe")"
+}
+
+if ($PackageFormat -eq "WIX") {
     Push-Location $BuildDir
     try {
         cpack -G WIX -B $DistDir
@@ -101,7 +151,7 @@ if ($PackageFormat -eq "WIX" -or $PackageFormat -eq "ALL") {
     }
 }
 
-if ($PackageFormat -eq "NSIS" -or $PackageFormat -eq "ALL") {
+if ($PackageFormat -eq "NSIS") {
     Push-Location $BuildDir
     try {
         cpack -G NSIS -B $DistDir

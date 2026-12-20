@@ -8,6 +8,8 @@
 #include <QSettings>
 #include <QStyleHints>
 #include <QSystemTrayIcon>
+#include <QWindow>
+#include <dwmapi.h>
 #include <windows.h>
 #include <wincred.h>
 
@@ -152,6 +154,24 @@ public:
 
     bool openExternalUrl(const QUrl &url) override { return QDesktopServices::openUrl(url); }
     QString platformName() const override { return QStringLiteral("windows"); }
+
+    void applyWindowTheme(QWindow *window, bool darkMode) override {
+        if (!window) {
+            return;
+        }
+        const HWND hwnd = reinterpret_cast<HWND>(window->winId());
+        if (!hwnd) {
+            return;
+        }
+        const BOOL useDark = darkMode ? TRUE : FALSE;
+        // 20 = DWMWA_USE_IMMERSIVE_DARK_MODE (Windows 10 20H1+ & Windows 11);
+        // 19 = legacy pre-20H1 Windows 10 attribute fallback.
+        constexpr DWORD kDwmwaUseImmersiveDarkMode = 20;
+        constexpr DWORD kDwmwaUseImmersiveDarkModeLegacy = 19;
+        if (FAILED(DwmSetWindowAttribute(hwnd, kDwmwaUseImmersiveDarkMode, &useDark, sizeof(useDark)))) {
+            (void)DwmSetWindowAttribute(hwnd, kDwmwaUseImmersiveDarkModeLegacy, &useDark, sizeof(useDark));
+        }
+    }
 };
 
 } // namespace

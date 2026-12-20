@@ -35,6 +35,11 @@ ApplicationWindow {
                 settingsWindow.close()
             }
         }
+        function onAppearanceChanged() {
+            if (AlkemioApp) {
+                AlkemioApp.syncNativeWindowTheme(window)
+            }
+        }
         function onWindowActivateRequested() {
             window.show()
             window.raise()
@@ -195,6 +200,9 @@ ApplicationWindow {
     }
 
     Component.onCompleted: {
+        if (AlkemioApp) {
+            AlkemioApp.syncNativeWindowTheme(window)
+        }
         if (typeof AlkemioInitialScene === "undefined") return
         if (AlkemioInitialScene === "lightbox" || AlkemioInitialScene === "lightbox-zoom") {
             rootLightbox.openAt([

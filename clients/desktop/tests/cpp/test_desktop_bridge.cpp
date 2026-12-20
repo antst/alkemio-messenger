@@ -23,6 +23,7 @@
 #include <QThread>
 #include <QVideoFrame>
 #include <QVideoSink>
+#include <QWindow>
 #include <QtTest>
 
 using namespace alkemio::bridge;
@@ -179,6 +180,11 @@ public:
     }
 
     QString platformName() const override { return QStringLiteral("stub"); }
+
+    QVector<bool> appliedWindowDarkStates;
+    void applyWindowTheme(QWindow * /*window*/, bool darkMode) override {
+        appliedWindowDarkStates.append(darkMode);
+    }
 };
 
 } // namespace
@@ -2088,6 +2094,26 @@ private slots:
         QCOMPARE(ctrl.folders()->allFoldersList().size(), 6);
         QCOMPARE(ctrl.folders()->allFoldersList().first().toMap().value(QStringLiteral("folderId")).toString(),
                  QStringLiteral("folder-launch"));
+    }
+
+    void nativeWindowDarkTitlebarThemeSync() {
+        auto backend = std::make_unique<MockAlkemioBackend>(true);
+        auto platform = std::make_unique<StubPlatformShim>();
+        auto *platRaw = platform.get();
+        AlkemioController ctrl(std::move(backend), std::move(platform));
+
+        QWindow win;
+        ctrl.setThemePreference(QStringLiteral("light"));
+        ctrl.syncNativeWindowTheme(&win);
+        ctrl.setThemePreference(QStringLiteral("dark"));
+        ctrl.syncNativeWindowTheme(&win);
+        ctrl.setThemePreference(QStringLiteral("light"));
+        ctrl.syncNativeWindowTheme(&win);
+        // Non-QWindow QObjects are ignored safely.
+        QObject nonWindow;
+        ctrl.syncNativeWindowTheme(&nonWindow);
+
+        QCOMPARE(platRaw->appliedWindowDarkStates, QVector<bool>({false, true, false}));
     }
 
     void lastSelectedFolderPersistsAndFallsBackCleanly() {

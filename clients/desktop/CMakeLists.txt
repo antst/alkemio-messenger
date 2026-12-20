@@ -1,5 +1,15 @@
 cmake_minimum_required(VERSION 3.24)
-project(alkemio_desktop VERSION 0.1.0 LANGUAGES CXX)
+
+set(ALKEMIO_VERSION "0.0.1" CACHE STRING "Alkemio Messenger semantic release version (e.g. 0.0.1)")
+string(REGEX REPLACE "^v" "" ALKEMIO_VERSION_CLEAN "${ALKEMIO_VERSION}")
+if(NOT ALKEMIO_VERSION_CLEAN MATCHES "^([0-9]+)\\.([0-9]+)\\.([0-9]+)")
+    message(FATAL_ERROR "ALKEMIO_VERSION must start with MAJOR.MINOR.PATCH (got '${ALKEMIO_VERSION}')")
+endif()
+set(ALKEMIO_VER_MAJOR "${CMAKE_MATCH_1}")
+set(ALKEMIO_VER_MINOR "${CMAKE_MATCH_2}")
+set(ALKEMIO_VER_PATCH "${CMAKE_MATCH_3}")
+
+project(alkemio_desktop VERSION ${ALKEMIO_VER_MAJOR}.${ALKEMIO_VER_MINOR}.${ALKEMIO_VER_PATCH} LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -123,6 +133,7 @@ if(UNIX AND NOT APPLE)
 elseif(WIN32)
     target_link_libraries(alkemio_desktop_core PUBLIC
         advapi32
+        dwmapi
         shell32
     )
 endif()
@@ -300,6 +311,14 @@ endif()
 
 qt_add_executable(alkemio-desktop
     ${ALKEMIO_APP_SOURCES}
+)
+
+target_compile_definitions(alkemio-desktop PRIVATE
+    ALKEMIO_DESKTOP_VERSION="${PROJECT_VERSION}"
+    ALKEMIO_VER_MAJOR=${ALKEMIO_VER_MAJOR}
+    ALKEMIO_VER_MINOR=${ALKEMIO_VER_MINOR}
+    ALKEMIO_VER_PATCH=${ALKEMIO_VER_PATCH}
+    ALKEMIO_VERSION_STR="${PROJECT_VERSION}.0"
 )
 
 target_link_libraries(alkemio-desktop PRIVATE

@@ -17,6 +17,7 @@
 #include <QSettings>
 #include <QStandardPaths>
 #include <QUuid>
+#include <QWindow>
 
 namespace alkemio::bridge {
 
@@ -1501,6 +1502,15 @@ void AlkemioController::dismissToast() {
 
 void AlkemioController::showErrorToast(const BackendError &error) {
     showToastInternal(UserFacingError::message(error), error.rawMessage);
+}
+
+void AlkemioController::syncNativeWindowTheme(QObject *windowObj) {
+    if (!m_platform) {
+        return;
+    }
+    if (auto *win = qobject_cast<QWindow *>(windowObj)) {
+        m_platform->applyWindowTheme(win, darkMode());
+    }
 }
 
 void AlkemioController::setAuthState(const QString &state) {

@@ -39,8 +39,21 @@ Window {
         confirmSignOut = false
         syncPrivacyTabData()
         show()
+        if (appController && typeof appController.syncNativeWindowTheme === "function") {
+            appController.syncNativeWindowTheme(root)
+        }
         raise()
         requestActivate()
+    }
+
+    Connections {
+        target: root.appController
+        ignoreUnknownSignals: true
+        function onAppearanceChanged() {
+            if (root.visible && root.appController && typeof root.appController.syncNativeWindowTheme === "function") {
+                root.appController.syncNativeWindowTheme(root)
+            }
+        }
     }
 
     function syncPrivacyTabData() {
