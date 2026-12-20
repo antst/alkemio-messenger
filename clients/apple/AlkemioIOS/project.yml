@@ -24,8 +24,6 @@ targets:
         excludes:
           - Info.plist
           - AlkemioIOS.entitlements
-    info:
-      path: Sources/Info.plist
     entitlements:
       path: Sources/AlkemioIOS.entitlements
     settings:

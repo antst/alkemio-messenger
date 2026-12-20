@@ -55,15 +55,20 @@ public struct TimelineView: View {
         return item.bodyPlain.trimmingCharacters(in: .whitespacesAndNewlines) == filename
     }
 
-    public init(store: MessengerStore) {
+    private let showHeader: Bool
+
+    public init(store: MessengerStore, showHeader: Bool = true) {
         self.store = store
+        self.showHeader = showHeader
     }
 
     public var body: some View {
         if let room = store.selectedRoom, !store.pendingUnreadOpenAwaitingRealSummary {
             VStack(spacing: 0) {
-                roomHeader(room)
-                Divider()
+                if showHeader {
+                    roomHeader(room)
+                    Divider()
+                }
 
                 if !room.activeCallParticipants.isEmpty && store.callSurfaceMode == .hidden {
                     HStack(spacing: 10) {

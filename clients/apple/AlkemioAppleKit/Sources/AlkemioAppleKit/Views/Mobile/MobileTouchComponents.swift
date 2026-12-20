@@ -1,4 +1,5 @@
 import AlkemioFFI
+import LiveKit
 import SwiftUI
 #if os(iOS)
 import Photos
@@ -89,19 +90,22 @@ public struct TelegramLongPressOverlay: View {
     public let onDismiss: () -> Void
     public let onOpenEmojiPicker: () -> Void
     public let onOpenReactionsSheet: () -> Void
+    public let onRequestDelete: ((FfiTimelineItem) -> Void)?
 
     public init(
         item: FfiTimelineItem,
         store: MessengerStore,
         onDismiss: @escaping () -> Void,
         onOpenEmojiPicker: @escaping () -> Void,
-        onOpenReactionsSheet: @escaping () -> Void
+        onOpenReactionsSheet: @escaping () -> Void,
+        onRequestDelete: ((FfiTimelineItem) -> Void)? = nil
     ) {
         self.item = item
         self.store = store
         self.onDismiss = onDismiss
         self.onOpenEmojiPicker = onOpenEmojiPicker
         self.onOpenReactionsSheet = onOpenReactionsSheet
+        self.onRequestDelete = onRequestDelete
     }
 
     private var quickEmojis: [String] {
@@ -238,7 +242,11 @@ public struct TelegramLongPressOverlay: View {
                             onOpenReactionsSheet()
                         }
                     }
-                    if item.senderId == store.myActorId {
+                    if item.senderId == store.myActorId,
+                       !item.isRedacted,
+                       item.sendState == .sent,
+                       item.localEchoId == nil
+                    {
                         actionDivider
                         actionRow(icon: .messageEdit, title: ClarityStrings.timelineEditMessage) {
                             store.beginEdit(item: item)
@@ -251,7 +259,11 @@ public struct TelegramLongPressOverlay: View {
                             isDestructive: true
                         ) {
                             onDismiss()
-                            Task { await store.redact(item: item) }
+                            if let onRequestDelete {
+                                onRequestDelete(item)
+                            } else {
+                                Task { await store.redact(item: item) }
+                            }
                         }
                     }
                 }
@@ -417,6 +429,8 @@ public struct MobileMediaLightboxView: View {
     @State private var zoomScale: CGFloat = 1.0
     @State private var lastZoomScale: CGFloat = 1.0
     @State private var dragDismissY: CGFloat = 0
+    @State private var panOffset: CGSize = .zero
+    @State private var panStartOffset: CGSize = .zero
     @State private var saveStatusText: String?
 
     public init(item: LightboxMediaItem, store: MessengerStore, onDismiss: @escaping () -> Void) {
@@ -438,7 +452,10 @@ public struct MobileMediaLightboxView: View {
                 store: store
             )
             .scaleEffect(zoomScale)
-            .offset(y: dragDismissY)
+            .offset(
+                x: zoomScale > 1.01 ? panOffset.width : 0,
+                y: zoomScale > 1.01 ? panOffset.height : dragDismissY
+            )
             .gesture(
                 MagnificationGesture()
                     .onChanged { value in
@@ -446,16 +463,28 @@ public struct MobileMediaLightboxView: View {
                     }
                     .onEnded { _ in
                         lastZoomScale = zoomScale
+                        if zoomScale <= 1.01 {
+                            panOffset = .zero
+                            panStartOffset = .zero
+                        }
                     }
             )
             .simultaneousGesture(
                 DragGesture()
                     .onChanged { value in
-                        guard zoomScale <= 1.01, abs(value.translation.height) > abs(value.translation.width) else { return }
-                        dragDismissY = value.translation.height
+                        if zoomScale > 1.01 {
+                            panOffset = CGSize(
+                                width: panStartOffset.width + value.translation.width,
+                                height: panStartOffset.height + value.translation.height
+                            )
+                        } else if abs(value.translation.height) > abs(value.translation.width) {
+                            dragDismissY = value.translation.height
+                        }
                     }
                     .onEnded { value in
-                        if abs(value.translation.height) > 110 {
+                        if zoomScale > 1.01 {
+                            panStartOffset = panOffset
+                        } else if abs(value.translation.height) > 110 {
                             onDismiss()
                         } else {
                             withAnimation(.spring(response: 0.25, dampingFraction: 0.85)) {
@@ -469,6 +498,8 @@ public struct MobileMediaLightboxView: View {
                     if zoomScale > 1.05 {
                         zoomScale = 1.0
                         lastZoomScale = 1.0
+                        panOffset = .zero
+                        panStartOffset = .zero
                     } else {
                         zoomScale = 2.5
                         lastZoomScale = 2.5
@@ -524,6 +555,12 @@ public struct MobileMediaLightboxView: View {
                 }
             }
         }
+        #if !os(macOS)
+        .onKeyPress(.escape) {
+            onDismiss()
+            return .handled
+        }
+        #endif
     }
 
     #if os(iOS)
@@ -577,6 +614,27 @@ public struct MobileComposerBar: View {
 
     public var body: some View {
         VStack(spacing: 0) {
+            if case .edit(let editing) = store.composerMode {
+                composerContextBanner(
+                    icon: .messageEdit,
+                    title: ClarityStrings.timelineEditMessage,
+                    preview: editing.bodyPlain
+                ) {
+                    store.cancelComposerMode()
+                }
+            } else if case .reply(let reply) = store.composerMode {
+                composerContextBanner(
+                    icon: .messageReply,
+                    title: ClarityStrings.format(
+                        ClarityStrings.timelineReplyTo,
+                        ["name": store.displayName(for: reply.senderId, fallback: reply.senderName)]
+                    ),
+                    preview: reply.bodyPlain
+                ) {
+                    store.cancelComposerMode()
+                }
+            }
+
             if !store.currentStagedAttachments.isEmpty {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: ClarityTokens.Space.s8) {
@@ -621,6 +679,8 @@ public struct MobileComposerBar: View {
                         .frame(width: 36, height: 36)
                         .background(ClarityTokens.Colors.surfaceRaised, in: Circle())
                         .overlay(Circle().strokeBorder(ClarityTokens.Colors.separator, lineWidth: 1))
+                        .frame(width: 44, height: 44)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel(ClarityStrings.a11yAttachFile)
@@ -672,6 +732,8 @@ public struct MobileComposerBar: View {
                                 canSubmit ? ClarityTokens.Colors.textOnAccent : ClarityTokens.Colors.textTertiary
                             )
                     }
+                    .frame(width: 44, height: 44)
+                    .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .disabled(!canSubmit)
@@ -682,6 +744,44 @@ public struct MobileComposerBar: View {
         }
         .background(ClarityTokens.Colors.surfaceCanvas)
     }
+
+    private func composerContextBanner(
+        icon: ClarityIcon,
+        title: String,
+        preview: String,
+        onCancel: @escaping () -> Void
+    ) -> some View {
+        HStack(spacing: ClarityTokens.Space.s8) {
+            Rectangle()
+                .fill(ClarityTokens.Colors.accent)
+                .frame(width: 3)
+                .clipShape(Capsule())
+            ClarityIconView(icon, size: 14, lineWidth: 1.8)
+                .foregroundStyle(ClarityTokens.Colors.accent)
+            VStack(alignment: .leading, spacing: 1) {
+                Text(title)
+                    .font(ClarityTokens.Typography.caption.font.weight(.semibold))
+                    .foregroundStyle(ClarityTokens.Colors.accent)
+                    .lineLimit(1)
+                Text(preview)
+                    .font(ClarityTokens.Typography.caption.font)
+                    .foregroundStyle(ClarityTokens.Colors.textSecondary)
+                    .lineLimit(1)
+            }
+            Spacer(minLength: 4)
+            Button(action: onCancel) {
+                ClarityIconView(.actionClose, size: 13, lineWidth: 2)
+                    .foregroundStyle(ClarityTokens.Colors.textSecondary)
+                    .frame(width: 36, height: 36)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(ClarityStrings.inspectorClose)
+        }
+        .padding(.horizontal, ClarityTokens.Space.s12)
+        .padding(.vertical, 6)
+        .background(ClarityTokens.Colors.surfaceRaised)
+    }
 }
 
 // MARK: - Mobile Call Stage & Minimized Bubble (§8.6)
@@ -691,7 +791,9 @@ public struct MobileComposerBar: View {
 public struct MobileCallStageView: View {
     @Bindable var store: MessengerStore
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var pipOffset: CGSize = .zero
+    @State private var pipBaseOffset: CGSize = .zero
+    @State private var pipDragOffset: CGSize = .zero
+    @State private var isSpeakerEnabled: Bool = true
     private let fixedElapsedSeconds: UInt64?
 
     public init(store: MessengerStore, fixedElapsedSeconds: UInt64? = nil) {
@@ -710,7 +812,7 @@ public struct MobileCallStageView: View {
                 .padding(.bottom, 108)
                 .padding(.horizontal, 12)
 
-            // Top bar: room + elapsed timer + minimize button
+            // Top bar: room + live elapsed timer + minimize button
             VStack {
                 HStack {
                     HStack(spacing: 7) {
@@ -723,9 +825,19 @@ public struct MobileCallStageView: View {
                             .lineLimit(1)
                         Text("·")
                             .foregroundStyle(Color.white.opacity(0.45))
-                        Text(formatCallElapsedDuration(elapsedSecs: fixedElapsedSeconds ?? 0))
-                            .font(ClarityTokens.Typography.caption.font.monospacedDigit())
-                            .foregroundStyle(Color.white.opacity(0.82))
+                        if let fixedElapsedSeconds {
+                            Text(formatCallElapsedDuration(elapsedSecs: fixedElapsedSeconds))
+                                .font(ClarityTokens.Typography.caption.font.monospacedDigit())
+                                .foregroundStyle(Color.white.opacity(0.82))
+                        } else {
+                            SwiftUI.TimelineView(.periodic(from: .now, by: 1.0)) { context in
+                                let started = store.activeCall?.startedAt ?? context.date
+                                let elapsed = UInt64(max(0, context.date.timeIntervalSince(started)))
+                                Text(formatCallElapsedDuration(elapsedSecs: elapsed))
+                                    .font(ClarityTokens.Typography.caption.font.monospacedDigit())
+                                    .foregroundStyle(Color.white.opacity(0.82))
+                            }
+                        }
                     }
                     .padding(.horizontal, 12)
                     .padding(.vertical, 7)
@@ -739,7 +851,7 @@ public struct MobileCallStageView: View {
                         Image(systemName: "chevron.down")
                             .font(.system(size: 14, weight: .semibold))
                             .foregroundStyle(.white)
-                            .frame(width: 36, height: 36)
+                            .frame(width: 44, height: 44)
                             .background(ClarityTokens.Colors.surfaceHud, in: Circle())
                     }
                     .buttonStyle(.plain)
@@ -751,10 +863,10 @@ public struct MobileCallStageView: View {
                 Spacer()
             }
 
-            // Bottom floating mobile call capsule
+            // Bottom floating mobile call capsule (Mic, Camera, Flip, Speaker, Leave)
             VStack {
                 Spacer()
-                HStack(spacing: 12) {
+                HStack(spacing: 10) {
                     mobileHudCircle(
                         icon: store.isCallMicEnabled ? .composerMic : .composerMicOff,
                         label: store.isCallMicEnabled ? ClarityStrings.callsMuteMic : ClarityStrings.callsUnmuteMic,
@@ -771,10 +883,31 @@ public struct MobileCallStageView: View {
                         Task { await store.toggleCallCamera() }
                     }
 
+                    if store.isCallCameraEnabled {
+                        Button {
+                            MobileHaptics.light()
+                            Task { await store.switchCallCameraPosition() }
+                        } label: {
+                            Image(systemName: "arrow.triangle.2.circlepath.camera")
+                                .font(.system(size: 17, weight: .medium))
+                                .foregroundStyle(.white)
+                                .frame(width: 48, height: 48)
+                                .background(Color.white.opacity(0.14), in: Circle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("Flip camera")
+                    }
+
                     mobileHudCircle(
                         icon: .callSpeaker,
-                        label: ClarityStrings.callsAudioDevices
-                    ) {}
+                        label: ClarityStrings.callsAudioDevices,
+                        isActive: isSpeakerEnabled
+                    ) {
+                        isSpeakerEnabled.toggle()
+                        #if os(iOS)
+                        IOSCallKitCoordinator.shared.setSpeakerOutputEnabled(isSpeakerEnabled)
+                        #endif
+                    }
 
                     Button(role: .destructive) {
                         Task { await store.leaveActiveCall() }
@@ -783,16 +916,18 @@ public struct MobileCallStageView: View {
                             ClarityIconView(.callPhoneOff, size: 16, lineWidth: 2)
                             Text(ClarityStrings.callsLeave)
                                 .font(ClarityTokens.Typography.bodySmall.font.weight(.semibold))
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
                         }
                         .foregroundStyle(ClarityTokens.Colors.textOnAccent)
-                        .padding(.horizontal, 18)
+                        .padding(.horizontal, 16)
                         .frame(height: 48)
                         .background(ClarityTokens.Colors.danger, in: Capsule(style: .circular))
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel(ClarityStrings.callsLeave)
                 }
-                .padding(.horizontal, 14)
+                .padding(.horizontal, 12)
                 .padding(.vertical, 10)
                 .background(ClarityTokens.Colors.surfaceHud, in: Capsule(style: .circular))
                 .overlay(
@@ -801,6 +936,11 @@ public struct MobileCallStageView: View {
                 )
                 .padding(.bottom, 22)
             }
+        }
+        .onAppear {
+            #if os(iOS)
+            isSpeakerEnabled = IOSCallKitCoordinator.shared.isSpeakerOutputEnabled
+            #endif
         }
     }
 
@@ -818,20 +958,38 @@ public struct MobileCallStageView: View {
                 mobileParticipantTile(local, avatarSize: 40)
                     .frame(width: 112, height: 152)
                     .shadow(color: .black.opacity(0.35), radius: 10, x: 0, y: 4)
-                    .offset(pipOffset)
+                    .offset(
+                        x: pipBaseOffset.width + pipDragOffset.width,
+                        y: pipBaseOffset.height + pipDragOffset.height
+                    )
                     .gesture(
                         DragGesture()
-                            .onChanged { value in pipOffset = value.translation }
+                            .onChanged { value in
+                                pipDragOffset = value.translation
+                            }
+                            .onEnded { value in
+                                pipBaseOffset = CGSize(
+                                    width: pipBaseOffset.width + value.translation.width,
+                                    height: pipBaseOffset.height + value.translation.height
+                                )
+                                pipDragOffset = .zero
+                            }
                     )
                     .padding(12)
             }
+        } else if store.callParticipants.count == 1, let sole = store.callParticipants.first {
+            mobileParticipantTile(sole, avatarSize: 80)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else {
-            let cols = store.callParticipants.count <= 1 ? 1 : 2
-            let columns = Array(repeating: GridItem(.flexible(), spacing: 10), count: cols)
-            LazyVGrid(columns: columns, spacing: 10) {
-                ForEach(store.callParticipants) { participant in
-                    mobileParticipantTile(participant, avatarSize: cols == 1 ? 80 : 52)
-                        .frame(height: cols == 1 ? 480 : 210)
+            let columns = Array(repeating: GridItem(.flexible(), spacing: 10), count: 2)
+            GeometryReader { geo in
+                let rows = max(1, (store.callParticipants.count + 1) / 2)
+                let tileH = max(140, (geo.size.height - CGFloat(rows - 1) * 10) / CGFloat(rows))
+                LazyVGrid(columns: columns, spacing: 10) {
+                    ForEach(store.callParticipants) { participant in
+                        mobileParticipantTile(participant, avatarSize: 52)
+                            .frame(height: tileH)
+                    }
                 }
             }
         }
@@ -856,14 +1014,22 @@ public struct MobileCallStageView: View {
             RoundedRectangle(cornerRadius: 16, style: .continuous)
                 .fill(Color.white.opacity(0.07))
 
-            AvatarView(
-                monogram: monogram,
-                colorIndex: colorIdx,
-                avatarMxc: participant.isLocal ? store.myProfile?.avatarMxcUri : nil,
-                size: avatarSize,
-                store: store
-            )
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            if let shareTrack = participant.screenShareVideoTrack, participant.hasScreenShare {
+                SwiftUIVideoView(shareTrack, layoutMode: .fit)
+                    .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+            } else if let cameraTrack = participant.cameraVideoTrack, participant.hasCamera {
+                SwiftUIVideoView(cameraTrack, layoutMode: .fill)
+                    .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+            } else {
+                AvatarView(
+                    monogram: monogram,
+                    colorIndex: colorIdx,
+                    avatarMxc: participant.isLocal ? store.myProfile?.avatarMxcUri : nil,
+                    size: avatarSize,
+                    store: store
+                )
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
 
             HStack(spacing: 4) {
                 if participant.isMuted {

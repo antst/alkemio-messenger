@@ -108,6 +108,10 @@ public struct MediaLightboxView: View {
     @State private var isHoveringRightEdge: Bool = false
     @State private var copied: Bool = false
     @State private var saveError: String?
+    @State private var latestFitScale: CGFloat = 1.0
+    #if os(macOS)
+    @State private var keyMonitor: Any?
+    #endif
 
     public init(
         media: LightboxMediaItem,
@@ -218,6 +222,76 @@ public struct MediaLightboxView: View {
         return min(max(base * pinchScale, min(fitScale, 0.25)), 8.0)
     }
 
+    #if os(macOS)
+    private func installMacKeyMonitor() {
+        removeMacKeyMonitor()
+        keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
+            guard let window = event.window,
+                  window == NSApp.keyWindow,
+                  window.attachedSheet == nil
+            else {
+                return event
+            }
+            let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+            // Esc (53) -> dismiss reliably regardless of composer/table focus
+            if event.keyCode == 53 && flags.isEmpty {
+                onDismiss()
+                return nil
+            }
+            // Left / Right arrows (123 / 124)
+            if event.keyCode == 123 && flags.isEmpty {
+                navigate(delta: -1)
+                return nil
+            }
+            if event.keyCode == 124 && flags.isEmpty {
+                navigate(delta: 1)
+                return nil
+            }
+            // Space (49) for images -> dismiss
+            if event.keyCode == 49 && flags.isEmpty && !currentItem.isVideo {
+                onDismiss()
+                return nil
+            }
+            if flags == .command {
+                switch event.charactersIgnoringModifiers?.lowercased() {
+                case "+" where !currentItem.isVideo, "=" where !currentItem.isVideo:
+                    zoomStep(delta: 0.25, fitScale: latestFitScale)
+                    return nil
+                case "-" where !currentItem.isVideo:
+                    zoomStep(delta: -0.25, fitScale: latestFitScale)
+                    return nil
+                case "0" where !currentItem.isVideo:
+                    withAnimation(.easeOut(duration: 0.18)) { resetTransform() }
+                    return nil
+                case "1" where !currentItem.isVideo:
+                    withAnimation(.easeOut(duration: 0.18)) {
+                        explicitZoomScale = 1.0
+                        panOffset = .zero
+                        dragStartOffset = .zero
+                    }
+                    return nil
+                case "c" where !currentItem.isVideo:
+                    copyImageToClipboard()
+                    return nil
+                case "s":
+                    saveMediaAs()
+                    return nil
+                default:
+                    break
+                }
+            }
+            return event
+        }
+    }
+
+    private func removeMacKeyMonitor() {
+        if let monitor = keyMonitor {
+            NSEvent.removeMonitor(monitor)
+            keyMonitor = nil
+        }
+    }
+    #endif
+
     private func revealHudTemporarily() {
         hudVisible = true
         hudHideTask?.cancel()
@@ -256,17 +330,21 @@ public struct MediaLightboxView: View {
                         onDismiss()
                     }
 
-                // Active media stage
-                if currentItem.isVideo {
-                    videoStage(in: mediaBounds)
-                } else {
-                    imageStage(
-                        fitScale: fitScale,
-                        currentScale: currentScale,
-                        isZoomed: isZoomed,
-                        mediaBounds: mediaBounds
-                    )
+                // Active media stage (clipped to viewport so 100%..800% zoom never expands the ZStack or pushes HUD off-screen)
+                Group {
+                    if currentItem.isVideo {
+                        videoStage(in: mediaBounds)
+                    } else {
+                        imageStage(
+                            fitScale: fitScale,
+                            currentScale: currentScale,
+                            isZoomed: isZoomed,
+                            mediaBounds: mediaBounds
+                        )
+                    }
                 }
+                .frame(width: viewportSize.width, height: viewportSize.height)
+                .clipped()
 
                 // Left / Right gallery chevrons
                 if galleryItems.count > 1 {
@@ -330,12 +408,23 @@ public struct MediaLightboxView: View {
                 .padding(.top, 16)
                 .padding(.horizontal, 18)
             }
+            .frame(width: viewportSize.width, height: viewportSize.height)
+            .clipped()
+            .onChange(of: fitScale, initial: true) { _, newValue in
+                latestFitScale = newValue
+            }
             .onContinuousHover { phase in
                 if case .active = phase {
                     revealHudTemporarily()
                 }
             }
-            // Keyboard shortcuts (hidden buttons)
+            #if !os(macOS)
+            .onKeyPress(.escape) {
+                onDismiss()
+                return .handled
+            }
+            #endif
+            // Keyboard shortcuts fallback (macOS also uses scoped NSEvent local monitor so Esc works regardless of first responder)
             .background(
                 Group {
                     Button("") { onDismiss() }.keyboardShortcut(.escape, modifiers: [])
@@ -362,10 +451,16 @@ public struct MediaLightboxView: View {
         }
         .onAppear {
             revealHudTemporarily()
+            #if os(macOS)
+            installMacKeyMonitor()
+            #endif
         }
         .onDisappear {
             hudHideTask?.cancel()
             teardownVideoPlayer()
+            #if os(macOS)
+            removeMacKeyMonitor()
+            #endif
         }
         .task(id: "\(currentItem.id)#\(retryNonce)") {
             await loadCurrentMedia()

@@ -1,23 +1,36 @@
 import Foundation
 #if os(iOS)
 import UIKit
-import UserNotifications
+@preconcurrency import UserNotifications
 
 /// Native iOS/iPadOS notification & APNs token coordinator (`WP-M4a`).
 ///
-/// Wires `UNUserNotificationCenter` permissions, local notifications, badge sync, and APNs
+/// Wires `UNUserNotificationCenter` permissions (requested in context after sign-in),
+/// local notifications, active-room suppression in `willPresent`, badge sync, and APNs
 /// hex token capture ready for `alkem-io/server-go#264` push registration.
 @MainActor
 public final class IOSNotificationCoordinator: NSObject {
     public static let shared = IOSNotificationCoordinator()
 
     public private(set) var apnsTokenHex: String?
+    private var hasRequestedAuthorization = false
     private var onOpenRoom: ((String) -> Void)?
+    private var isRoomActivelyFocused: ((String) -> Bool)?
 
-    public func configure(onOpenRoom: @escaping (String) -> Void) {
+    public func configure(
+        onOpenRoom: @escaping (String) -> Void,
+        isRoomActivelyFocused: @escaping (String) -> Bool
+    ) {
         self.onOpenRoom = onOpenRoom
+        self.isRoomActivelyFocused = isRoomActivelyFocused
+        UNUserNotificationCenter.current().delegate = self
+    }
+
+    /// Requests notification authorization after the user signs in (never on cold launch before sign-in).
+    public func requestAuthorizationAfterSignIn() {
+        guard !hasRequestedAuthorization else { return }
+        hasRequestedAuthorization = true
         let center = UNUserNotificationCenter.current()
-        center.delegate = self
         Task {
             let granted = (try? await center.requestAuthorization(options: [.alert, .badge, .sound])) ?? false
             if granted {
@@ -90,7 +103,14 @@ extension IOSNotificationCoordinator: UNUserNotificationCenterDelegate {
         willPresent notification: UNNotification,
         withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void
     ) {
-        completionHandler([.banner, .sound, .badge])
+        let roomId = notification.request.content.userInfo["room_id"] as? String
+        Task { @MainActor in
+            if let roomId, !roomId.isEmpty, self.isRoomActivelyFocused?(roomId) == true {
+                completionHandler([])
+            } else {
+                completionHandler([.banner, .sound, .badge])
+            }
+        }
     }
 }
 #endif

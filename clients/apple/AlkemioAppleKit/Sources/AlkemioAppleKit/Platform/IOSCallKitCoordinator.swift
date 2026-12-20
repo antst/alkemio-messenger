@@ -23,6 +23,7 @@ public final class IOSCallKitCoordinator: NSObject, CallKitCoordinating {
     private var provider: CXProvider?
     private let callController = CXCallController()
     private var activeCallHasVideoByUUID: [UUID: Bool] = [:]
+    public private(set) var isSpeakerOutputEnabled: Bool = false
 
     private var onAnswer: ((UUID, Bool) -> Void)?
     private var onEnd: ((UUID) -> Void)?
@@ -73,14 +74,28 @@ public final class IOSCallKitCoordinator: NSObject, CallKitCoordinating {
     public func configureAudioSessionForCall(isVideo: Bool) {
         let session = AVAudioSession.sharedInstance()
         do {
+            let options: AVAudioSession.CategoryOptions = isVideo
+                ? [.allowBluetooth, .defaultToSpeaker]
+                : [.allowBluetooth]
             try session.setCategory(
                 .playAndRecord,
                 mode: isVideo ? .videoChat : .voiceChat,
-                options: [.allowBluetooth, .defaultToSpeaker]
+                options: options
             )
             try session.setActive(true)
+            isSpeakerOutputEnabled = isVideo
         } catch {
             NSLog("AlkemioIOS: AVAudioSession activation failed: %@", error.localizedDescription)
+        }
+    }
+
+    public func setSpeakerOutputEnabled(_ enabled: Bool) {
+        let session = AVAudioSession.sharedInstance()
+        do {
+            try session.overrideOutputAudioPort(enabled ? .speaker : .none)
+            isSpeakerOutputEnabled = enabled
+        } catch {
+            NSLog("AlkemioIOS: Speaker route toggle failed: %@", error.localizedDescription)
         }
     }
 }
@@ -88,7 +103,19 @@ public final class IOSCallKitCoordinator: NSObject, CallKitCoordinating {
 extension IOSCallKitCoordinator: CXProviderDelegate {
     nonisolated public func providerDidReset(_ provider: CXProvider) {
         Task { @MainActor in
+            let uuids = Array(self.activeCallHasVideoByUUID.keys)
             self.activeCallHasVideoByUUID.removeAll()
+            for uuid in uuids {
+                self.onEnd?(uuid)
+            }
+        }
+    }
+
+    nonisolated public func provider(_ provider: CXProvider, perform action: CXStartCallAction) {
+        Task { @MainActor in
+            let isVideo = action.isVideo || (self.activeCallHasVideoByUUID[action.callUUID] ?? false)
+            self.configureAudioSessionForCall(isVideo: isVideo)
+            action.fulfill()
         }
     }
 
@@ -113,6 +140,12 @@ extension IOSCallKitCoordinator: CXProviderDelegate {
         Task { @MainActor in
             self.onMuteChanged?(action.callUUID, action.isMuted)
             action.fulfill()
+        }
+    }
+
+    nonisolated public func provider(_ provider: CXProvider, didActivate audioSession: AVAudioSession) {
+        Task { @MainActor in
+            NSLog("AlkemioIOS: CallKit activated audio session.")
         }
     }
 }

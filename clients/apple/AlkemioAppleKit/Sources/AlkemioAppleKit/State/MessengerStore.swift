@@ -5527,6 +5527,15 @@ public final class MessengerStore {
         }
     }
 
+    public func switchCallCameraPosition() async {
+        guard activeCall != nil, isCallCameraEnabled else { return }
+        do {
+            try await callTransport.switchCameraPosition()
+        } catch {
+            errorBanner = "Camera error: \(describeError(error))"
+        }
+    }
+
     public func startScreenShare(
         source: ScreenShareSourceDescriptor?,
         options: ScreenShareOptions

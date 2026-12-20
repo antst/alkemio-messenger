@@ -26,8 +26,10 @@ public enum MobileRootTab: String, CaseIterable, Identifiable, Sendable {
 
 /// Adaptive cross-Apple Messenger Shell (`WP-M4a`):
 /// - **Compact (`< 600 pt`, iPhone)**: 2-tab bottom bar (`Chats` + `Settings`, hidden inside pushed chat),
-///   swipe-action chat list (`Chat actions` default vs `Switch folders`), pushed chat timeline with
-///   swipe-left-to-reply + Telegram-style long-press overlay, mobile composer, and full-screen modals.
+///   `NavigationStack(path:)` driven directly by `store.selectedRoomId` (supporting notification taps,
+///   Quick Switcher, New Chat, deep links, and native edge-swipe-back), `72 pt` phone chat rows with
+///   `52 pt` avatars and swipe actions (`Read`/`Unread`, `Pin`, `Mute`, `Archive`), full `TimelineView`
+///   parity inside pushed chat, Telegram-style long-press overlay, and full-screen modals.
 /// - **Medium (`600–839 pt`, iPad Split View / mini)**: `64 pt` rail + `300 pt` chat list + timeline +
 ///   `360 pt` trailing slide-over Inspector over dimmed scrim.
 /// - **Expanded (`840–1099 pt`) & Wide (`>= 1100 pt`, iPad full / Stage Manager)**: `64 pt` rail +
@@ -35,22 +37,32 @@ public enum MobileRootTab: String, CaseIterable, Identifiable, Sendable {
 public struct AdaptiveMessengerShellView: View {
     @Bindable var store: MessengerStore
     private let overrideWidth: CGFloat?
+    private let initialLongPressItemId: String?
+    private let fixedCallElapsedSeconds: UInt64?
+    private let onActiveRoomFocusChanged: ((String?) -> Void)?
 
     @State private var selectedTab: MobileRootTab = .chats
-    @State private var pushedRoomId: String?
-    @State private var showSearchField: Bool = false
+    @State private var compactNavigationPath: [String] = []
     @State private var localSearchQuery: String = ""
-    @State private var chatListSwipeMode: ChatListSwipeMode = ChatListSwipeMode.load()
     @State private var longPressedMessage: FfiTimelineItem?
+    @State private var confirmDeleteItem: FfiTimelineItem?
     @State private var reactionsSheetItem: FfiTimelineItem?
     @State private var emojiPickerTargetItem: FfiTimelineItem?
-    @State private var showMobileComposerEmoji: Bool = false
     @State private var showMobileFileImporter: Bool = false
     @State private var showNotificationsSheet: Bool = false
 
-    public init(store: MessengerStore, overrideWidth: CGFloat? = nil) {
+    public init(
+        store: MessengerStore,
+        overrideWidth: CGFloat? = nil,
+        initialLongPressItemId: String? = nil,
+        fixedCallElapsedSeconds: UInt64? = nil,
+        onActiveRoomFocusChanged: ((String?) -> Void)? = nil
+    ) {
         self.store = store
         self.overrideWidth = overrideWidth
+        self.initialLongPressItemId = initialLongPressItemId
+        self.fixedCallElapsedSeconds = fixedCallElapsedSeconds
+        self.onActiveRoomFocusChanged = onActiveRoomFocusChanged
     }
 
     public var body: some View {
@@ -75,6 +87,27 @@ public struct AdaptiveMessengerShellView: View {
                 case .signedIn:
                     signedInAdaptiveWorkspace(for: breakpoint)
                 }
+            }
+            .onChange(of: breakpoint, initial: true) { _, nextBreakpoint in
+                syncCompactPathFromSelectedRoom(for: nextBreakpoint)
+                reportActiveFocusedRoom(for: nextBreakpoint)
+            }
+            .onChange(of: store.selectedRoomId, initial: true) { _, _ in
+                syncCompactPathFromSelectedRoom(for: breakpoint)
+                reportActiveFocusedRoom(for: breakpoint)
+            }
+            .onChange(of: compactNavigationPath) { _, nextPath in
+                if breakpoint == .compact, nextPath.isEmpty, store.selectedRoomId != nil {
+                    store.selectedRoomId = nil
+                }
+                reportActiveFocusedRoom(for: breakpoint)
+            }
+        }
+        .onAppear {
+            if let initialLongPressItemId,
+               let match = store.timeline.first(where: { $0.id == initialLongPressItemId })
+            {
+                longPressedMessage = match
             }
         }
         .sheet(isPresented: $store.showNewChatSheet) {
@@ -125,7 +158,10 @@ public struct AdaptiveMessengerShellView: View {
             allowsMultipleSelection: true
         ) { result in
             if case .success(let urls) = result {
-                store.stageAttachments(urls: urls)
+                let epoch = store.sessionEpoch
+                for url in urls {
+                    store.stagePickedFile(url: url, expectedSessionEpoch: epoch)
+                }
             }
         }
         .fullScreenCoverIfSupported(item: $store.lightboxMedia) { media in
@@ -133,6 +169,47 @@ public struct AdaptiveMessengerShellView: View {
                 store.lightboxMedia = nil
             }
         }
+        .alert(
+            ClarityStrings.timelineDeleteMessage,
+            isPresented: Binding(
+                get: { confirmDeleteItem != nil },
+                set: { if !$0 { confirmDeleteItem = nil } }
+            )
+        ) {
+            Button(ClarityStrings.timelineDeleteMessage, role: .destructive) {
+                if let item = confirmDeleteItem {
+                    confirmDeleteItem = nil
+                    Task { await store.redact(item: item) }
+                }
+            }
+            Button(ClarityStrings.signinCancel, role: .cancel) {
+                confirmDeleteItem = nil
+            }
+        } message: {
+            Text("This removes the message for everyone in the chat.")
+        }
+    }
+
+    private func syncCompactPathFromSelectedRoom(for breakpoint: ClarityBreakpoint) {
+        guard breakpoint == .compact else { return }
+        if let roomId = store.selectedRoomId {
+            if compactNavigationPath.last != roomId {
+                selectedTab = .chats
+                compactNavigationPath = [roomId]
+            }
+        } else if !compactNavigationPath.isEmpty {
+            compactNavigationPath.removeAll()
+        }
+    }
+
+    private func reportActiveFocusedRoom(for breakpoint: ClarityBreakpoint) {
+        let activeRoomId: String?
+        if breakpoint == .compact {
+            activeRoomId = compactNavigationPath.last
+        } else {
+            activeRoomId = store.selectedRoomId
+        }
+        onActiveRoomFocusChanged?(activeRoomId)
     }
 
     @ViewBuilder
@@ -150,18 +227,22 @@ public struct AdaptiveMessengerShellView: View {
     private var compactPhoneWorkspace: some View {
         ZStack(alignment: .topTrailing) {
             if store.callSurfaceMode == .stage {
-                MobileCallStageView(store: store)
+                MobileCallStageView(store: store, fixedElapsedSeconds: fixedCallElapsedSeconds)
             } else {
-                VStack(spacing: 0) {
-                    if let roomId = pushedRoomId, store.selectedRoomId == roomId {
-                        compactPushedTimelineView
-                    } else {
+                NavigationStack(path: $compactNavigationPath) {
+                    VStack(spacing: 0) {
                         if selectedTab == .chats {
                             compactChatsTabView
                         } else {
                             compactSettingsTabView
                         }
                         compactBottomTabBar
+                    }
+                    #if os(iOS)
+                    .toolbar(.hidden, for: .navigationBar)
+                    #endif
+                    .navigationDestination(for: String.self) { roomId in
+                        compactPushedTimelineView(roomId: roomId)
                     }
                 }
             }
@@ -184,7 +265,8 @@ public struct AdaptiveMessengerShellView: View {
                     store: store,
                     onDismiss: { longPressedMessage = nil },
                     onOpenEmojiPicker: { emojiPickerTargetItem = target },
-                    onOpenReactionsSheet: { reactionsSheetItem = target }
+                    onOpenReactionsSheet: { reactionsSheetItem = target },
+                    onRequestDelete: { item in confirmDeleteItem = item }
                 )
             }
         }
@@ -202,8 +284,8 @@ public struct AdaptiveMessengerShellView: View {
         }()
 
         return VStack(spacing: 0) {
-            // Compact Chats Header: own avatar, "Chats", bell with unread badge, New Chat
-            HStack(spacing: ClarityTokens.Space.s12) {
+            // Compact Chats Header: own avatar, "Chats", bell with unread badge, New Chat (>= 44pt targets)
+            HStack(spacing: ClarityTokens.Space.s8) {
                 Button {
                     Task { await store.openMyProfile() }
                 } label: {
@@ -211,45 +293,38 @@ public struct AdaptiveMessengerShellView: View {
                         monogram: store.myProfile?.avatarMonogram ?? "ME",
                         colorIndex: store.myProfile?.avatarColorIndex ?? 0,
                         avatarMxc: store.myProfile?.avatarMxcUri,
-                        size: 32,
+                        size: 34,
                         store: store
                     )
+                    .frame(width: 44, height: 44)
+                    .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel(ClarityStrings.a11yEditProfile)
 
                 Text(ClarityStrings.navChats)
-                    .font(ClarityTokens.Typography.title.font)
+                    .font(ClarityTokens.Typography.display.font)
                     .foregroundStyle(ClarityTokens.Colors.textPrimary)
 
                 Spacer()
-
-                Button {
-                    showSearchField.toggle()
-                } label: {
-                    ClarityIconView(.actionSearch, size: 17, lineWidth: 1.8)
-                        .foregroundStyle(ClarityTokens.Colors.textSecondary)
-                        .frame(width: 32, height: 32)
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel(ClarityStrings.a11ySearchInChat)
 
                 Button {
                     showNotificationsSheet = true
                     Task { await store.loadAlkemioNotifications(reset: true) }
                 } label: {
                     ZStack(alignment: .topTrailing) {
-                        ClarityIconView(.navActivity, size: 18, lineWidth: 1.8)
+                        ClarityIconView(.navActivity, size: 19, lineWidth: 1.8)
                             .foregroundStyle(ClarityTokens.Colors.textSecondary)
-                            .frame(width: 32, height: 32)
+                            .frame(width: 44, height: 44)
                         if store.alkemioNotificationsUnreadCount > 0 {
                             ClarityCountBadge(
                                 count: Int(store.alkemioNotificationsUnreadCount),
                                 isMuted: false
                             )
-                            .offset(x: 4, y: -2)
+                            .offset(x: -2, y: 4)
                         }
                     }
+                    .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel(ClarityStrings.a11yOpenNotifications)
@@ -257,66 +332,60 @@ public struct AdaptiveMessengerShellView: View {
                 Button {
                     store.showNewChatSheet = true
                 } label: {
-                    ClarityIconView(.actionNewChat, size: 18, lineWidth: 1.8)
+                    ClarityIconView(.actionNewChat, size: 19, lineWidth: 1.8)
                         .foregroundStyle(ClarityTokens.Colors.accent)
-                        .frame(width: 32, height: 32)
+                        .frame(width: 44, height: 44)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel(ClarityStrings.chatlistNewChat)
             }
             .padding(.horizontal, ClarityTokens.Space.s16)
-            .padding(.vertical, 10)
+            .padding(.top, 4)
+            .padding(.bottom, 4)
 
-            if showSearchField {
-                HStack(spacing: 8) {
-                    ClarityIconView(.actionSearch, size: 14, lineWidth: 1.75)
-                        .foregroundStyle(ClarityTokens.Colors.textTertiary)
-                    TextField(ClarityStrings.chatlistSearchPlaceholder, text: $localSearchQuery)
-                        .textFieldStyle(.plain)
-                        .font(ClarityTokens.Typography.bodySmall.font)
-                    if !localSearchQuery.isEmpty {
-                        Button { localSearchQuery = "" } label: {
-                            ClarityIconView(.actionClose, size: 12, lineWidth: 2)
-                                .foregroundStyle(ClarityTokens.Colors.textSecondary)
-                        }
-                        .buttonStyle(.plain)
+            // Search bar below header (§8.3)
+            HStack(spacing: 8) {
+                ClarityIconView(.actionSearch, size: 15, lineWidth: 1.75)
+                    .foregroundStyle(ClarityTokens.Colors.textTertiary)
+                TextField(ClarityStrings.chatlistSearchPlaceholder, text: $localSearchQuery)
+                    .textFieldStyle(.plain)
+                    .font(ClarityTokens.Typography.bodySmall.font)
+                if !localSearchQuery.isEmpty {
+                    Button { localSearchQuery = "" } label: {
+                        ClarityIconView(.actionClose, size: 12, lineWidth: 2)
+                            .foregroundStyle(ClarityTokens.Colors.textSecondary)
+                            .frame(width: 28, height: 28)
                     }
+                    .buttonStyle(.plain)
                 }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 8)
-                .background(
-                    ClarityTokens.Colors.surfaceRaised,
-                    in: RoundedRectangle(cornerRadius: ClarityTokens.Radius.r10, style: .continuous)
-                )
-                .padding(.horizontal, ClarityTokens.Space.s16)
-                .padding(.bottom, 8)
             }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+            .background(
+                ClarityTokens.Colors.surfaceRaised,
+                in: RoundedRectangle(cornerRadius: ClarityTokens.Radius.r10, style: .continuous)
+            )
+            .padding(.horizontal, ClarityTokens.Space.s16)
+            .padding(.bottom, 8)
 
             FolderStripView(store: store)
+                .frame(minHeight: 38)
 
             Rectangle()
                 .fill(ClarityTokens.Colors.separator)
                 .frame(height: 1)
 
             List(filteredRooms, id: \.id) { room in
-                ChatListRowView(
-                    room: room,
-                    isSelected: false,
-                    hasActiveCall: !room.activeCallParticipants.isEmpty
-                        || store.activeCall?.roomId == room.id
-                        || store.activeCallRoomIds.contains(room.id),
-                    store: store
-                )
-                .listRowInsets(EdgeInsets(top: 2, leading: 10, bottom: 2, trailing: 10))
-                .listRowSeparator(.hidden)
-                .listRowBackground(Color.clear)
-                .contentShape(Rectangle())
-                .onTapGesture {
-                    store.selectRoom(room.id)
-                    pushedRoomId = room.id
-                }
-                .swipeActions(edge: .leading, allowsFullSwipe: true) {
-                    if chatListSwipeMode == .chatActions {
+                compactChatRow(room)
+                    .listRowInsets(EdgeInsets(top: 0, leading: 16, bottom: 0, trailing: 16))
+                    .listRowSeparator(.hidden)
+                    .listRowBackground(Color.clear)
+                    .contentShape(Rectangle())
+                    .onTapGesture {
+                        store.selectRoom(room.id)
+                    }
+                    .swipeActions(edge: .leading, allowsFullSwipe: true) {
                         Button {
                             MobileHaptics.light()
                             Task {
@@ -327,7 +396,7 @@ public struct AdaptiveMessengerShellView: View {
                             }
                         } label: {
                             Label(
-                                room.unreadCount > 0 || room.isMarkedUnread ? "Read" : "Unread",
+                                room.unreadCount > 0 || room.isMarkedUnread ? "Read" : ClarityStrings.filterUnread,
                                 systemImage: room.unreadCount > 0 || room.isMarkedUnread
                                     ? "envelope.open"
                                     : "envelope.badge"
@@ -346,9 +415,7 @@ public struct AdaptiveMessengerShellView: View {
                         }
                         .tint(ClarityTokens.Colors.warning)
                     }
-                }
-                .swipeActions(edge: .trailing, allowsFullSwipe: true) {
-                    if chatListSwipeMode == .chatActions {
+                    .swipeActions(edge: .trailing, allowsFullSwipe: true) {
                         Button {
                             MobileHaptics.light()
                             Task { await store.setArchived(roomId: room.id, archived: !room.isArchived) }
@@ -371,7 +438,6 @@ public struct AdaptiveMessengerShellView: View {
                         }
                         .tint(.indigo)
                     }
-                }
             }
             .listStyle(.plain)
             .scrollContentBackground(.hidden)
@@ -380,257 +446,195 @@ public struct AdaptiveMessengerShellView: View {
         .background(ClarityTokens.Colors.surfaceCanvas)
     }
 
-    private var compactPushedTimelineView: some View {
-        let room = store.selectedRoom
-        return VStack(spacing: 0) {
-            // Mobile pushed chat header
-            HStack(spacing: ClarityTokens.Space.s8) {
-                Button {
-                    pushedRoomId = nil
-                } label: {
-                    Image(systemName: "chevron.left")
-                        .font(.system(size: 17, weight: .semibold))
-                        .foregroundStyle(ClarityTokens.Colors.accent)
-                        .frame(width: 32, height: 32)
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel(ClarityStrings.navChats)
+    /// Mobile Clarity §8.3 chat row: `72 pt` height, `52 pt` avatar, `16 pt` side gutter.
+    private func compactChatRow(_ room: FfiRoomSummary) -> some View {
+        let hasActiveCall = !room.activeCallParticipants.isEmpty
+            || store.activeCall?.roomId == room.id
+            || store.activeCallRoomIds.contains(room.id)
 
-                if let room {
-                    Button {
-                        store.toggleInspector(.roomInfo)
-                    } label: {
-                        HStack(spacing: ClarityTokens.Space.s8) {
-                            AvatarView(
-                                monogram: room.avatarMonogram,
-                                colorIndex: room.avatarColorIndex,
-                                avatarMxc: store.roomAvatarMxc(for: room),
-                                size: 32,
-                                store: store
-                            )
-                            VStack(alignment: .leading, spacing: 1) {
-                                Text(room.title)
-                                    .font(ClarityTokens.Typography.rowTitle.font)
-                                    .foregroundStyle(ClarityTokens.Colors.textPrimary)
-                                    .lineLimit(1)
-                                Text(room.kind == .direct ? "Direct message" : "Group chat")
-                                    .font(ClarityTokens.Typography.badge.font)
-                                    .foregroundStyle(ClarityTokens.Colors.textSecondary)
-                            }
-                        }
-                    }
-                    .buttonStyle(.plain)
-                }
-
-                Spacer()
-
-                if let room, MessengerStore.canStartCall(in: room) {
-                    ClarityIconButton(icon: .callPhone, size: 16, buttonSize: 32, helpText: ClarityStrings.headerVoiceCall) {
-                        Task { await store.startOrJoinCall(roomId: room.id, isVideo: false) }
-                    }
-                    .accessibilityLabel(ClarityStrings.a11yStartVoiceCall)
-
-                    ClarityIconButton(icon: .callVideo, size: 16, buttonSize: 32, helpText: ClarityStrings.headerVideoCall) {
-                        Task { await store.startOrJoinCall(roomId: room.id, isVideo: true) }
-                    }
-                    .accessibilityLabel(ClarityStrings.a11yStartVideoCall)
+        return HStack(spacing: ClarityTokens.Space.s12) {
+            ZStack(alignment: .bottomTrailing) {
+                AvatarView(
+                    monogram: room.avatarMonogram,
+                    colorIndex: room.avatarColorIndex,
+                    avatarMxc: store.roomAvatarMxc(for: room),
+                    size: 52,
+                    store: store
+                )
+                if room.kind == .direct, let presence = room.peerPresence, presence != .offline {
+                    Circle()
+                        .fill(presence == .online ? ClarityTokens.Colors.success : ClarityTokens.Colors.warning)
+                        .frame(width: 12, height: 12)
+                        .overlay(
+                            Circle().strokeBorder(ClarityTokens.Colors.surfaceCanvas, lineWidth: 2)
+                        )
+                        .offset(x: 1, y: 1)
                 }
             }
-            .padding(.horizontal, ClarityTokens.Space.s12)
-            .padding(.vertical, 8)
-            .background(ClarityTokens.Colors.surfaceSidebar)
 
-            Rectangle()
-                .fill(ClarityTokens.Colors.separator)
-                .frame(height: 1)
-
-            // Message list with Swipe-Left-to-Reply & Telegram Long-Press Overlay
-            ScrollView {
-                LazyVStack(alignment: .leading, spacing: ClarityTokens.Space.s12) {
-                    ForEach(store.timeline, id: \.id) { item in
-                        MobileSwipeToReplyRow(onReply: {
-                            store.beginReply(to: item)
-                        }) {
-                            compactTimelineRow(item)
-                        }
-                        .onLongPressGesture(minimumDuration: 0.32) {
-                            MobileHaptics.medium()
-                            longPressedMessage = item
-                        }
-                    }
-                }
-                .padding(.horizontal, ClarityTokens.Space.s12)
-                .padding(.vertical, ClarityTokens.Space.s12)
-            }
-            .scrollDismissesKeyboard(.interactively)
-            .accessibilityLabel(ClarityStrings.a11yMessageTimeline)
-
-            Rectangle()
-                .fill(ClarityTokens.Colors.separator)
-                .frame(height: 1)
-
-            MobileComposerBar(
-                store: store,
-                onAttachFile: { showMobileFileImporter = true },
-                onOpenEmojiPicker: { showMobileComposerEmoji = true },
-                onSubmit: { Task { await store.submitComposerMessage() } }
-            )
-        }
-        .sheet(isPresented: $showMobileComposerEmoji) {
-            EmojiPickerView { emoji in
-                showMobileComposerEmoji = false
-                store.onComposerTextChanged(store.composerText + emoji)
-            }
-            .presentationDetents([.medium, .large])
-        }
-        .sheet(isPresented: Binding(
-            get: { store.inspectorMode != .none },
-            set: { if !$0 { store.inspectorMode = .none } }
-        )) {
-            InspectorView(store: store)
-        }
-    }
-
-    private func compactTimelineRow(_ item: FfiTimelineItem) -> some View {
-        HStack(alignment: .top, spacing: ClarityTokens.Space.s8) {
-            AvatarView(
-                monogram: item.senderAvatarMonogram,
-                colorIndex: item.senderAvatarColorIndex,
-                avatarMxc: item.senderAvatarMxc,
-                size: 32,
-                store: store
-            )
             VStack(alignment: .leading, spacing: 4) {
-                HStack(spacing: 6) {
-                    Text(store.displayName(for: item.senderId, fallback: item.senderName))
+                HStack(spacing: 5) {
+                    if room.kind == .group {
+                        ClarityIconView(.peopleUsers, size: 13, lineWidth: 1.8)
+                            .foregroundStyle(ClarityTokens.Colors.textTertiary)
+                    }
+                    Text(room.title)
                         .font(ClarityTokens.Typography.rowTitle.font)
                         .foregroundStyle(ClarityTokens.Colors.textPrimary)
-                    Text(formatMessageTime(item.timestampMs))
-                        .font(ClarityTokens.Typography.badge.font)
-                        .foregroundStyle(ClarityTokens.Colors.textTertiary)
-                }
-
-                if item.isRedacted {
-                    Text("Message deleted")
-                        .font(ClarityTokens.Typography.bodySmall.font)
-                        .italic()
-                        .foregroundStyle(ClarityTokens.Colors.textSecondary)
-                } else {
-                    RichMessageView(
-                        blocks: item.richBlocks,
-                        fallbackPlain: item.bodyPlain,
-                        fontSize: ClarityTokens.Typography.body.size
-                    )
-                }
-
-                if !item.reactions.isEmpty {
-                    ClarityFlowLayout(horizontalSpacing: 6, verticalSpacing: 6) {
-                        ForEach(item.reactions, id: \.key) { group in
-                            HStack(spacing: 4) {
-                                Text(group.key)
-                                    .font(.system(size: 13))
-                                Text("\(group.count)")
-                                    .font(ClarityTokens.Typography.badge.font)
-                                    .foregroundStyle(
-                                        group.reactedByMe
-                                            ? ClarityTokens.Colors.accent
-                                            : ClarityTokens.Colors.textSecondary
-                                    )
-                            }
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 4)
-                            .background(
-                                group.reactedByMe
-                                    ? ClarityTokens.Colors.surfaceSelected
-                                    : ClarityTokens.Colors.surfaceRaised,
-                                in: Capsule(style: .circular)
-                            )
-                            .overlay(
-                                Capsule(style: .circular)
-                                    .strokeBorder(
-                                        group.reactedByMe
-                                            ? ClarityTokens.Colors.accent.opacity(0.45)
-                                            : ClarityTokens.Colors.separator,
-                                        lineWidth: 1
-                                    )
-                            )
-                            .onTapGesture {
-                                MobileHaptics.light()
-                                Task { await store.toggleReaction(on: item, emoji: group.key) }
-                            }
-                            .onLongPressGesture {
-                                MobileHaptics.medium()
-                                reactionsSheetItem = item
-                            }
-                        }
+                        .lineLimit(1)
+                    if room.isVirtualContributor {
+                        Text("AI")
+                            .font(ClarityTokens.Typography.badge.font)
+                            .foregroundStyle(ClarityTokens.Colors.accent)
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1)
+                            .background(ClarityTokens.Colors.surfaceSelected, in: Capsule(style: .circular))
                     }
-                    .padding(.top, 2)
+                    if room.isMuted {
+                        ClarityIconView(.actionMute, size: 12, lineWidth: 1.75)
+                            .foregroundStyle(ClarityTokens.Colors.textTertiary)
+                    }
+                    Spacer(minLength: 4)
+                    if let ts = room.lastMessageTsMs {
+                        Text(formatCompactTimestamp(ts))
+                            .font(ClarityTokens.Typography.caption.font)
+                            .foregroundStyle(ClarityTokens.Colors.textTertiary)
+                    }
+                }
+
+                HStack(spacing: 6) {
+                    if !room.typingNames.isEmpty {
+                        Text("\(room.typingNames[0]) is \(ClarityStrings.chatlistTyping)")
+                            .font(ClarityTokens.Typography.bodySmall.font)
+                            .foregroundStyle(ClarityTokens.Colors.accent)
+                            .lineLimit(1)
+                    } else if let draft = room.draftText, !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        HStack(spacing: 3) {
+                            Text(ClarityStrings.chatlistDraftPrefix)
+                                .font(ClarityTokens.Typography.bodySmall.font.weight(.semibold))
+                                .foregroundStyle(ClarityTokens.Colors.danger)
+                            Text(draft)
+                                .font(ClarityTokens.Typography.bodySmall.font)
+                                .foregroundStyle(ClarityTokens.Colors.textSecondary)
+                                .lineLimit(1)
+                        }
+                    } else {
+                        Text(room.lastMessagePreview ?? "")
+                            .font(ClarityTokens.Typography.bodySmall.font)
+                            .foregroundStyle(ClarityTokens.Colors.textSecondary)
+                            .lineLimit(1)
+                    }
+
+                    Spacer(minLength: 4)
+
+                    if hasActiveCall {
+                        HStack(spacing: 3) {
+                            ClarityIconView(.callPhone, size: 10, lineWidth: 2)
+                            Text("Live")
+                                .font(ClarityTokens.Typography.badge.font)
+                        }
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2)
+                        .background(ClarityTokens.Colors.success, in: Capsule(style: .circular))
+                    }
+
+                    if room.highlightCount > 0 {
+                        Text("@")
+                            .font(ClarityTokens.Typography.badge.font)
+                            .foregroundStyle(ClarityTokens.Colors.textOnAccent)
+                            .frame(width: 20, height: 20)
+                            .background(ClarityTokens.Colors.accent, in: Circle())
+                    }
+
+                    if room.unreadCount > 0 {
+                        ClarityCountBadge(count: Int(room.unreadCount), isMuted: room.isMuted)
+                    } else if room.isMarkedUnread {
+                        Circle()
+                            .fill(ClarityTokens.Colors.accent)
+                            .frame(width: 9, height: 9)
+                    } else if room.isPinned {
+                        ClarityIconView(.actionPin, size: 12, lineWidth: 1.75)
+                            .foregroundStyle(ClarityTokens.Colors.textTertiary)
+                    }
                 }
             }
-            Spacer(minLength: 0)
         }
+        .frame(height: 72)
+    }
+
+    /// Full-parity pushed chat on iPhone: reuses `TimelineView(store:)` (bottom-anchoring,
+    /// read-marking, pagination, attachments, upload progress, retry, reply quotes, typing,
+    /// reactions, Forward sheet, Delete confirmation) inside `NavigationStack`.
+    private func compactPushedTimelineView(roomId: String) -> some View {
+        let room = store.selectedRoom ?? store.rooms.first(where: { $0.id == roomId })
+        return TimelineView(store: store, showHeader: false)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(ClarityTokens.Colors.surfaceCanvas)
+            #if os(iOS)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .principal) {
+                    if let room {
+                        Button {
+                            store.toggleInspector(.roomInfo)
+                        } label: {
+                            HStack(spacing: 8) {
+                                AvatarView(
+                                    monogram: room.avatarMonogram,
+                                    colorIndex: room.avatarColorIndex,
+                                    avatarMxc: store.roomAvatarMxc(for: room),
+                                    size: 30,
+                                    store: store
+                                )
+                                VStack(alignment: .leading, spacing: 0) {
+                                    Text(room.title)
+                                        .font(ClarityTokens.Typography.rowTitle.font)
+                                        .foregroundStyle(ClarityTokens.Colors.textPrimary)
+                                        .lineLimit(1)
+                                    Text(room.kind == .direct ? ClarityStrings.inspectorContactInfo : ClarityStrings.inspectorGroupInfo)
+                                        .font(ClarityTokens.Typography.badge.font)
+                                        .foregroundStyle(ClarityTokens.Colors.textSecondary)
+                                }
+                            }
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                ToolbarItem(placement: .topBarTrailing) {
+                    if let room, MessengerStore.canStartCall(in: room) {
+                        Menu {
+                            Button {
+                                Task { await store.startOrJoinCall(roomId: room.id, isVideo: false) }
+                            } label: {
+                                Label(ClarityStrings.headerVoiceCall, systemImage: "phone")
+                            }
+                            Button {
+                                Task { await store.startOrJoinCall(roomId: room.id, isVideo: true) }
+                            } label: {
+                                Label(ClarityStrings.headerVideoCall, systemImage: "video")
+                            }
+                        } label: {
+                            ClarityIconView(.callPhone, size: 17, lineWidth: 1.8)
+                                .foregroundStyle(ClarityTokens.Colors.accent)
+                                .frame(width: 44, height: 44)
+                                .contentShape(Rectangle())
+                        }
+                        .accessibilityLabel(ClarityStrings.headerVoiceCall)
+                    }
+                }
+            }
+            #endif
+            .sheet(isPresented: Binding(
+                get: { store.inspectorMode != .none },
+                set: { if !$0 { store.inspectorMode = .none } }
+            )) {
+                InspectorView(store: store)
+            }
     }
 
     private var compactSettingsTabView: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: ClarityTokens.Space.s16) {
-                Text(ClarityStrings.navSettings)
-                    .font(ClarityTokens.Typography.display.font)
-                    .foregroundStyle(ClarityTokens.Colors.textPrimary)
-
-                // Mobile-specific swipe mode preference (§8.5)
-                VStack(alignment: .leading, spacing: 10) {
-                    Text("Swiping the chat list")
-                        .font(ClarityTokens.Typography.rowTitle.font)
-                        .foregroundStyle(ClarityTokens.Colors.textPrimary)
-                    Picker("Swiping the chat list", selection: $chatListSwipeMode) {
-                        ForEach(ChatListSwipeMode.allCases) { mode in
-                            Text(mode.title).tag(mode)
-                        }
-                    }
-                    .pickerStyle(.segmented)
-                    .onChange(of: chatListSwipeMode) { _, next in
-                        next.save()
-                    }
-                }
-                .padding(ClarityTokens.Space.s16)
-                .background(
-                    ClarityTokens.Colors.surfaceRaised,
-                    in: RoundedRectangle(cornerRadius: ClarityTokens.Radius.r10, style: .continuous)
-                )
-                .overlay(
-                    RoundedRectangle(cornerRadius: ClarityTokens.Radius.r10, style: .continuous)
-                        .strokeBorder(ClarityTokens.Colors.separator, lineWidth: 1)
-                )
-
-                Button {
-                    store.showSettingsSheet = true
-                } label: {
-                    HStack {
-                        Text("All Settings (Notifications, Folders, Privacy)")
-                            .font(ClarityTokens.Typography.bodySmall.font.weight(.medium))
-                            .foregroundStyle(ClarityTokens.Colors.textPrimary)
-                        Spacer()
-                        ClarityIconView(.actionChevronRight, size: 13, lineWidth: 1.75)
-                            .foregroundStyle(ClarityTokens.Colors.textTertiary)
-                    }
-                    .padding(ClarityTokens.Space.s16)
-                    .background(
-                        ClarityTokens.Colors.surfaceRaised,
-                        in: RoundedRectangle(cornerRadius: ClarityTokens.Radius.r10, style: .continuous)
-                    )
-                    .overlay(
-                        RoundedRectangle(cornerRadius: ClarityTokens.Radius.r10, style: .continuous)
-                            .strokeBorder(ClarityTokens.Colors.separator, lineWidth: 1)
-                    )
-                }
-                .buttonStyle(.plain)
-            }
-            .padding(ClarityTokens.Space.s16)
-        }
-        .sheet(isPresented: $store.showSettingsSheet) {
-            SettingsSheetView(store: store)
-        }
+        SettingsSheetView(store: store)
     }
 
     private var compactBottomTabBar: some View {
@@ -647,7 +651,7 @@ public struct AdaptiveMessengerShellView: View {
                     } label: {
                         VStack(spacing: 4) {
                             ZStack(alignment: .topTrailing) {
-                                ClarityIconView(tab.icon, size: 21, lineWidth: isSelected ? 2.1 : 1.75)
+                                ClarityIconView(tab.icon, size: 22, lineWidth: isSelected ? 2.1 : 1.75)
                                     .foregroundStyle(
                                         isSelected ? ClarityTokens.Colors.accent : ClarityTokens.Colors.textSecondary
                                     )
@@ -662,8 +666,8 @@ public struct AdaptiveMessengerShellView: View {
                                     isSelected ? ClarityTokens.Colors.accent : ClarityTokens.Colors.textSecondary
                                 )
                         }
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 8)
+                        .frame(maxWidth: .infinity, minHeight: 49)
+                        .padding(.vertical, 6)
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
@@ -684,7 +688,7 @@ public struct AdaptiveMessengerShellView: View {
                 Rectangle().fill(ClarityTokens.Colors.separator).frame(width: 1)
 
                 if store.callSurfaceMode == .stage {
-                    CallStageView(store: store)
+                    CallStageView(store: store, fixedElapsedSeconds: fixedCallElapsedSeconds)
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else {
                     if store.showAlkemioNotificationsFeed {

@@ -448,6 +448,11 @@ public protocol CallTransport: AnyObject {
     func stopScreenShare() async throws
     func selectAudioInput(deviceId: String) async
     func selectAudioOutput(deviceId: String) async
+    func switchCameraPosition() async throws
+}
+
+public extension CallTransport {
+    func switchCameraPosition() async throws {}
 }
 
 /// LiveKit Swift SDK (`2.21+`) implementation of `CallTransport` for macOS 14+ and iOS 17+.
@@ -1617,6 +1622,18 @@ public final class LiveKitCallTransport: NSObject, CallTransport {
         }
         if let firstError {
             throw firstError
+        }
+    }
+
+    public func switchCameraPosition() async throws {
+        guard let room, isRoomConnected else { return }
+        for pub in room.localParticipant.localVideoTracks where pub.source == .camera {
+            if let videoTrack = pub.track as? LocalVideoTrack,
+               let cameraCapturer = videoTrack.capturer as? CameraCapturer
+            {
+                try await cameraCapturer.switchCameraPosition()
+                return
+            }
         }
     }
 
