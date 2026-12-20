@@ -279,8 +279,8 @@ ApplicationWindow {
         anchors.horizontalCenter: parent.horizontalCenter
         anchors.bottom: parent.bottom
         anchors.bottomMargin: ClarityTokens.space_s20
-        width: Math.min(480, toastRow.implicitWidth + ClarityTokens.space_s24)
-        height: Math.max(40, toastRow.implicitHeight + ClarityTokens.space_s16)
+        width: Math.min(560, Math.max(260, toastMessageText.implicitWidth + 64))
+        height: Math.max(40, toastMessageText.implicitHeight + ClarityTokens.space_s16)
         surfaceColor: ClarityTokens.surfaceOverlay
         cornerRadius: ClarityTokens.radius_r14
         elevation: 2
@@ -288,18 +288,26 @@ ApplicationWindow {
 
         Row {
             id: toastRow
-            anchors.centerIn: parent
+            anchors.fill: parent
+            anchors.leftMargin: ClarityTokens.space_s16
+            anchors.rightMargin: ClarityTokens.space_s12
             spacing: ClarityTokens.space_s12
 
             Text {
+                id: toastMessageText
+                width: parent.width - 24 - parent.spacing
                 anchors.verticalCenter: parent.verticalCenter
                 text: AlkemioApp ? AlkemioApp.toastMessage : ""
                 color: ClarityTokens.textPrimary
                 font.pixelSize: ClarityTokens.fontSize_bodySmall
+                wrapMode: Text.Wrap
+                maximumLineCount: 3
+                elide: Text.ElideRight
             }
 
             ClarityButton {
                 variant: "icon"
+                anchors.verticalCenter: parent.verticalCenter
                 implicitWidth: 24
                 implicitHeight: 24
                 iconSource: ClarityIcons.actionClose

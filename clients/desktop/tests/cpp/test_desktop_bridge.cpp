@@ -1806,6 +1806,198 @@ private slots:
         QVERIFY(raw->declineCalls.isEmpty());
     }
 
+    void prodCallsMatrixRtcInteropEmptyCallIdAcceptAndErrors() {
+        // Test backend exercising MatrixRTC room-scoped `call_id: ""`, rotated memberships,
+        // ended-call handling, and exact step-annotated signaling / LiveKit errors.
+        class ProdCallFakeBackend final : public MockAlkemioBackend {
+        public:
+            ProdCallFakeBackend() : MockAlkemioBackend(true) {}
+            bool supportsLiveCalls() const override { return true; }
+            bool isSimulatedCallsBackend() const override { return false; }
+
+            QStringList joinRequestedCallIds;
+            QStringList leftAttempts;
+            std::optional<BackendError> nextJoinError;
+            std::optional<BackendError> nextConnectError;
+            int joinSeq = 0;
+
+            void setRoomActiveCall(const QString &roomId,
+                                   const QString &callId,
+                                   const QStringList &participants) {
+                auto rooms = cachedConversations();
+                for (auto &r : rooms) {
+                    if (r.id == roomId) {
+                        r.activeCallId = callId;
+                        r.activeCallParticipants = participants;
+                    }
+                }
+                emit roomsUpdated(rooms);
+            }
+
+            void joinCallSignaling(const QString &roomId,
+                                   const QString &callId,
+                                   std::function<void(BackendResult<LiveKitJoinDto>)> cb) override {
+                joinRequestedCallIds.append(callId);
+                if (nextJoinError) {
+                    auto err = *nextJoinError;
+                    nextJoinError.reset();
+                    cb(BackendResult<LiveKitJoinDto>::err(err));
+                    return;
+                }
+                const int seq = ++joinSeq;
+                cb(BackendResult<LiveKitJoinDto>::ok(LiveKitJoinDto{
+                    .roomId = roomId,
+                    .callId = callId,
+                    .livekitUrl = QStringLiteral("wss://livekit.alkem.io"),
+                    .jwt = QStringLiteral("jwt-%1").arg(seq),
+                    .memberEventId = QStringLiteral("$member-%1").arg(seq),
+                    .joinToken = QStringLiteral("tok-%1").arg(seq),
+                }));
+            }
+            void leaveCallSignaling(const QString & /*roomId*/,
+                                    std::function<void(BackendResult<Unit>)> cb) override {
+                cb(BackendResult<Unit>::ok(Unit{}));
+            }
+            void leaveCallAttempt(const QString &roomId,
+                                  const QString &joinToken,
+                                  std::function<void(BackendResult<Unit>)> cb) override {
+                leftAttempts.append(QStringLiteral("%1:%2").arg(roomId, joinToken));
+                cb(BackendResult<Unit>::ok(Unit{}));
+            }
+            void sendCallNotify(const QString & /*roomId*/,
+                                const QString & /*callId*/,
+                                const QString & /*joinToken*/,
+                                bool /*isVideo*/,
+                                std::function<void(BackendResult<QString>)> cb) override {
+                cb(BackendResult<QString>::ok(QStringLiteral("$notify")));
+            }
+            void connectCallMedia(const QString & /*livekitUrl*/,
+                                  const QString & /*jwt*/,
+                                  const QString & /*ownDisplayName*/,
+                                  bool /*enableMic*/,
+                                  bool /*enableCamera*/,
+                                  std::function<void(BackendResult<Unit>)> cb) override {
+                if (nextConnectError) {
+                    auto err = *nextConnectError;
+                    nextConnectError.reset();
+                    cb(BackendResult<Unit>::err(err));
+                    return;
+                }
+                cb(BackendResult<Unit>::ok(Unit{}));
+            }
+            void disconnectCallMedia(std::function<void(BackendResult<Unit>)> cb) override {
+                cb(BackendResult<Unit>::ok(Unit{}));
+            }
+            CallMediaSnapshotDto callMediaSnapshot() const override {
+                CallMediaSnapshotDto snap;
+                snap.connectionState = CallConnectionState::Connected;
+                snap.isMicEnabled = true;
+                return snap;
+            }
+        };
+
+        auto fake = std::make_unique<ProdCallFakeBackend>();
+        auto *raw = fake.get();
+        AlkemioController ctrl(std::move(fake), std::make_unique<StubPlatformShim>());
+        ctrl.bootstrap();
+
+        // 1. Room-scoped MatrixRTC active call with empty `call_id: ""` MUST be detected as active.
+        raw->setRoomActiveCall(QStringLiteral("room-maya"), QString(), {QStringLiteral("Maya Lin")});
+        const int mayaRow = ctrl.rooms()->indexOfRoom(QStringLiteral("room-maya"));
+        QVERIFY(mayaRow >= 0);
+        QCOMPARE(ctrl.rooms()->data(ctrl.rooms()->index(mayaRow, 0), RoomListModel::HasActiveCallRole).toBool(), true);
+        ctrl.selectRoom(QStringLiteral("room-maya"));
+        QCOMPARE(ctrl.selectedRoomHasActiveCall(), true);
+        QCOMPARE(ctrl.selectedRoomCallSummary(), QStringLiteral("Maya Lin is in a call"));
+
+        // Clear participants even with stale activeCallId -> MUST report NOT active.
+        raw->setRoomActiveCall(QStringLiteral("room-maya"), QStringLiteral("stale-call-id"), {});
+        QCOMPARE(ctrl.rooms()->data(ctrl.rooms()->index(mayaRow, 0), RoomListModel::HasActiveCallRole).toBool(), false);
+        QCOMPARE(ctrl.selectedRoomHasActiveCall(), false);
+        QCOMPARE(ctrl.selectedRoomCallSummary(), QString());
+
+        // 2. Outgoing fresh room call MUST default `call_id` to `""` (not a random UUID).
+        raw->joinRequestedCallIds.clear();
+        ctrl.joinRoomCall(QStringLiteral("room-maya"), false);
+        QCOMPARE(raw->joinRequestedCallIds, QStringList({QString()}));
+        QCOMPARE(ctrl.hasActiveCall(), true);
+        ctrl.leaveCall();
+
+        // 3. Incoming call whose caller membership rotated to empty `call_id: ""` STILL connects cleanly.
+        raw->joinRequestedCallIds.clear();
+        raw->setRoomActiveCall(QStringLiteral("room-maya"), QString(), {QStringLiteral("Maya Lin")});
+        emit raw->incomingCallReceived(IncomingCallDto{
+            .active = true,
+            .roomId = QStringLiteral("room-maya"),
+            .roomTitle = QStringLiteral("Maya Lin"),
+            .callId = QStringLiteral("rotated-old-id"),
+            .notificationEventId = QStringLiteral("$notify-1"),
+            .memberEventId = QStringLiteral("$member-rotated-away"),
+            .callerId = QStringLiteral("actor-maya"),
+            .callerName = QStringLiteral("Maya Lin"),
+            .callerMonogram = QStringLiteral("ML"),
+            .callerColorIndex = 1,
+            .isVideo = false,
+            .expiresAtMs = QDateTime::currentMSecsSinceEpoch() + 60'000,
+        });
+        QCOMPARE(ctrl.hasIncomingCall(), true);
+        ctrl.acceptIncomingCall(false);
+        QCOMPARE(ctrl.hasIncomingCall(), false);
+        QCOMPARE(ctrl.hasActiveCall(), true);
+        QCOMPARE(raw->joinRequestedCallIds, QStringList({QString()}));
+        ctrl.leaveCall();
+
+        // 4. Ended incoming call (callStateChanged false + no live participants) MUST show
+        //    "This call has ended." toast instead of silently returning or starting a ghost call.
+        raw->joinRequestedCallIds.clear();
+        raw->setRoomActiveCall(QStringLiteral("room-maya"), QString(), {});
+        emit raw->incomingCallReceived(IncomingCallDto{
+            .active = true,
+            .roomId = QStringLiteral("room-maya"),
+            .roomTitle = QStringLiteral("Maya Lin"),
+            .callId = QString(),
+            .notificationEventId = QStringLiteral("$notify-2"),
+            .callerId = QStringLiteral("actor-maya"),
+            .callerName = QStringLiteral("Maya Lin"),
+            .callerMonogram = QStringLiteral("ML"),
+            .callerColorIndex = 1,
+            .isVideo = false,
+            .expiresAtMs = QDateTime::currentMSecsSinceEpoch() + 60'000,
+        });
+        emit raw->callStateChanged(QStringLiteral("room-maya"), false);
+        ctrl.acceptIncomingCall(false);
+        QCOMPARE(ctrl.hasIncomingCall(), false);
+        QCOMPARE(ctrl.hasActiveCall(), false);
+        QVERIFY(raw->joinRequestedCallIds.isEmpty());
+        QCOMPARE(ctrl.toastMessage(), QStringLiteral("This call has ended."));
+
+        // 5. Step-annotated joinCallSignaling error is surfaced verbatim in toastMessage & toastDetails.
+        ctrl.dismissToast();
+        raw->nextJoinError = BackendError{
+            ErrorKind::Unavailable,
+            QStringLiteral("[rtc/transports] no livekit RTC transport advertised"),
+            0,
+        };
+        ctrl.joinRoomCall(QStringLiteral("room-maya"), false);
+        QCOMPARE(ctrl.hasActiveCall(), false);
+        QVERIFY(ctrl.toastMessage().contains(QStringLiteral("[rtc/transports] no livekit RTC transport advertised")));
+        QCOMPARE(ctrl.toastDetails(), QStringLiteral("[rtc/transports] no livekit RTC transport advertised"));
+
+        // 6. Step-annotated LiveKit connect error is surfaced verbatim & cleans up join attempt.
+        ctrl.dismissToast();
+        raw->leftAttempts.clear();
+        raw->nextConnectError = BackendError{
+            ErrorKind::Network,
+            QStringLiteral("[livekit] websocket handshake timed out"),
+            0,
+        };
+        ctrl.joinRoomCall(QStringLiteral("room-maya"), false);
+        QCOMPARE(ctrl.hasActiveCall(), false);
+        QVERIFY(ctrl.toastMessage().contains(QStringLiteral("[livekit] websocket handshake timed out")));
+        QCOMPARE(ctrl.toastDetails(), QStringLiteral("[livekit] websocket handshake timed out"));
+        QVERIFY(!raw->leftAttempts.isEmpty());
+    }
+
     void allPortsUxPolishReadByUnifiedQuoteSidebarWidthAndFolderReorder() {
         QTemporaryDir tempDir;
         QVERIFY(tempDir.isValid());

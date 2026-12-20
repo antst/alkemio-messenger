@@ -452,6 +452,7 @@ private:
     void dispatchIncomingRoomAlerts(const QVector<RoomSummaryDto> &rooms);
     void updateAppBadge();
     void showToastInternal(const QString &message, const QString &details = QString());
+    void showCallErrorToast(const QString &phase, const BackendError &error);
     static QVariantMap profileToVariantMap(const ActorProfileDto &p);
 
     void syncLiveCallSnapshot();
@@ -491,6 +492,7 @@ private:
     QString m_activeCallJoinToken;
     bool m_callMediaConnected = false;
     bool m_joiningFromIncomingCall = false;
+    bool m_incomingCallEnded = false;
     QString m_pendingIncomingCallId;
     int m_pendingMicCommands = 0;
     int m_pendingCameraCommands = 0;

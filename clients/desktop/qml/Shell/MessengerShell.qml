@@ -1695,6 +1695,7 @@ Item {
                                 ClarityButton {
                                     Layout.fillWidth: true
                                     variant: "ghost"
+                                    alignLeft: true
                                     implicitHeight: 32
                                     iconSource: ClarityIcons.messageReply
                                     text: ClarityStrings.timelineReply
@@ -1714,6 +1715,7 @@ Item {
                                     visible: Boolean(messageMoreMenu.targetInfo.isSelf)
                                     Layout.fillWidth: true
                                     variant: "ghost"
+                                    alignLeft: true
                                     implicitHeight: 32
                                     iconSource: ClarityIcons.messageEdit
                                     text: ClarityStrings.timelineEditMessage
