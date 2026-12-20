@@ -148,6 +148,10 @@ pub struct MatrixAdapter {
     /// Monotonic per-room conversation-reset epoch bumped on `mark_room_reset` to fence
     /// in-flight Sliding Sync ticks from writing back deleted pre-reset previews.
     room_reset_epochs: Arc<RwLock<HashMap<RoomId, u64>>>,
+    /// Active parsed `org.matrix.msc3401.call.member` entries per room (sorted oldest-first)
+    /// observed in Sliding Sync so `prepare_call_join` reuses the oldest active participant's
+    /// LiveKit focus (`livekit_alias` / same-origin `livekit_service_url`).
+    active_call_focus_by_room: Arc<RwLock<HashMap<RoomId, Vec<calls::ParsedCallMember>>>>,
 }
 
 impl MatrixAdapter {
@@ -231,6 +235,7 @@ impl MatrixAdapter {
             pending_call_declines: Arc::new(AsyncMutex::new(Vec::new())),
             seen_call_notify_events: Arc::new(AsyncMutex::new(HashSet::new())),
             room_reset_epochs: Arc::new(RwLock::new(HashMap::new())),
+            active_call_focus_by_room: Arc::new(RwLock::new(HashMap::new())),
         }
     }
 
@@ -1340,7 +1345,7 @@ impl MatrixAdapter {
 
         let capabilities = self.compute_room_capabilities(room, kind).await;
         let (active_call_id, active_call_participants, active_call_memberships) =
-            self.extract_active_call_state(room).await;
+            self.extract_active_call_state(id, room).await;
 
         let mut folder_ids: Vec<alkemio_domain::ChatFolderId> = room
             .tags()
@@ -1459,6 +1464,7 @@ impl MatrixAdapter {
 
     async fn extract_active_call_state(
         &self,
+        room_id: RoomId,
         room: &Room,
     ) -> (
         Option<String>,
@@ -1476,27 +1482,51 @@ impl MatrixAdapter {
         let mut seen: HashSet<ActorId> = HashSet::new();
         let mut memberships: Vec<alkemio_domain::ActiveCallMembership> = Vec::new();
         let mut active_call_id: Option<String> = None;
+        let mut parsed_members: Vec<calls::ParsedCallMember> = Vec::new();
         for raw in raw_events {
             let Some(val) = raw_state_value(&raw) else {
                 continue;
             };
-            if let Some((actor_id, call_id, event_id)) =
-                calls::parse_call_member_state(&self.codec, &val, now_ms)
-            {
-                if active_call_id.as_deref().is_none_or(str::is_empty) {
-                    active_call_id = Some(call_id.clone());
-                }
-                if seen.insert(actor_id) {
-                    participants.push(actor_id);
-                }
-                let entry = alkemio_domain::ActiveCallMembership {
-                    actor_id,
-                    event_id,
-                    call_id,
-                };
-                if !memberships.contains(&entry) {
-                    memberships.push(entry);
-                }
+            if let Some(member) = calls::parse_call_member_event(&self.codec, &val, now_ms) {
+                parsed_members.push(member);
+            }
+        }
+        parsed_members.sort_by(|a, b| {
+            (
+                a.origin_server_ts,
+                a.event_id.as_deref(),
+                a.actor_id.0,
+                a.call_id.as_str(),
+            )
+                .cmp(&(
+                    b.origin_server_ts,
+                    b.event_id.as_deref(),
+                    b.actor_id.0,
+                    b.call_id.as_str(),
+                ))
+        });
+        {
+            let mut focus_map = self.active_call_focus_by_room.write().await;
+            if parsed_members.is_empty() {
+                focus_map.remove(&room_id);
+            } else {
+                focus_map.insert(room_id, parsed_members.clone());
+            }
+        }
+        for member in parsed_members {
+            if active_call_id.is_none() {
+                active_call_id = Some(member.call_id.clone());
+            }
+            if seen.insert(member.actor_id) {
+                participants.push(member.actor_id);
+            }
+            let entry = alkemio_domain::ActiveCallMembership {
+                actor_id: member.actor_id,
+                event_id: member.event_id,
+                call_id: member.call_id,
+            };
+            if !memberships.contains(&entry) {
+                memberships.push(entry);
             }
         }
         participants.sort_by_key(|a| a.0);
@@ -1942,8 +1972,51 @@ impl MatrixAdapter {
             .await
     }
 
-    pub async fn prepare_call_join(&self, room_id: RoomId) -> DomainResult<PreparedCallJoin> {
-        self.calls().prepare_join(room_id).await
+    async fn resolve_active_call_focus(
+        &self,
+        room_id: RoomId,
+        call_id: &str,
+    ) -> (Option<String>, Option<String>) {
+        let now_ms = unix_now_ms();
+        let guard = self.active_call_focus_by_room.read().await;
+        let Some(members) = guard.get(&room_id) else {
+            return (None, None);
+        };
+        let live = |m: &&calls::ParsedCallMember| {
+            m.expires_at_ms.is_none_or(|exp| exp > now_ms)
+                && (m.livekit_alias.is_some() || m.livekit_service_url.is_some())
+        };
+        let selected = members
+            .iter()
+            .filter(live)
+            .find(|m| m.call_id == call_id)
+            .or_else(|| {
+                if call_id.is_empty() {
+                    members.iter().find(live)
+                } else {
+                    None
+                }
+            });
+        match selected {
+            Some(m) => (m.livekit_alias.clone(), m.livekit_service_url.clone()),
+            None => (None, None),
+        }
+    }
+
+    pub async fn prepare_call_join(
+        &self,
+        room_id: RoomId,
+        call_id: &str,
+    ) -> DomainResult<PreparedCallJoin> {
+        let (preferred_alias, preferred_service_url) =
+            self.resolve_active_call_focus(room_id, call_id).await;
+        self.calls()
+            .prepare_join_with_focus(
+                room_id,
+                preferred_alias.as_deref(),
+                preferred_service_url.as_deref(),
+            )
+            .await
     }
 
     pub async fn publish_call_membership(
@@ -2002,6 +2075,10 @@ impl MatrixAdapter {
         self.typing_by_room.write().await.remove(&room_id);
         self.peer_read_by_room.write().await.remove(&room_id);
         self.pending_peer_read_deltas.lock().await.remove(&room_id);
+        self.active_call_focus_by_room
+            .write()
+            .await
+            .remove(&room_id);
     }
 
     /// Bumps the room's reset epoch and clears in-memory previews so any Sliding Sync tick

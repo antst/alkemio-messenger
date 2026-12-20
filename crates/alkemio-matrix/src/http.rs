@@ -92,6 +92,19 @@ impl MatrixHttp {
             .await
     }
 
+    /// Performs an unauthenticated GET relative to `base_url` (e.g., `/.well-known/matrix/client`).
+    pub async fn get_public_json<T: DeserializeOwned>(&self, path: &str) -> DomainResult<T> {
+        let url = self.join(path)?;
+        let resp = self
+            .http
+            .get(url.clone())
+            .send()
+            .await
+            .map_err(|e| DomainError::Network(format!("GET {url} failed: {e}")))?;
+        let resp = check_matrix_status(resp).await?;
+        parse_json_response(resp).await
+    }
+
     pub async fn post_json<B: serde::Serialize, T: DeserializeOwned>(
         &self,
         path: &str,

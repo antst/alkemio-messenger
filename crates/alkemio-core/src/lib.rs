@@ -6951,8 +6951,9 @@ impl MessengerEngine {
         let _call_guard = self.call_lock.lock().await;
         let rt = self.require_runtime().await?;
 
-        // Phase 1: non-mutating discovery + OpenID + LiveKit JWT exchange.
-        let prepared = rt.matrix.prepare_call_join(room_id).await?;
+        // Phase 1: non-mutating discovery + OpenID + LiveKit JWT exchange (reusing oldest active
+        // peer's `foci_preferred` `livekit_alias` when joining an existing MatrixRTC call).
+        let prepared = rt.matrix.prepare_call_join(room_id, call_id).await?;
 
         // Phase 2: cancel previous delayed leave before publishing replacement under same state key.
         let prev_delay_id = {
