@@ -63,7 +63,7 @@ jobs:
         working-directory: clients/desktop
         run: |
           cmake --preset linux-offscreen-test \
-            -DCMAKE_PREFIX_PATH="${Qt6_DIR}" \
+            -DCMAKE_PREFIX_PATH="${QT_ROOT_DIR}" \
             -DALKEMIO_DESKTOP_REQUIRE_CPP_BRIDGE=ON
           cmake --build --preset linux-offscreen-test --parallel
           ctest --preset linux-offscreen-test --output-on-failure
@@ -86,7 +86,7 @@ jobs:
         shell: pwsh
         run: |
           .\clients\desktop\packaging\windows\build-windows.ps1 `
-            -QtRoot "$env:Qt6_DIR" `
+            -QtRoot "$env:QT_ROOT_DIR" `
             -PackageFormat "ZIP"
 
   apple-macos-ios:

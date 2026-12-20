@@ -195,7 +195,7 @@ jobs:
         shell: pwsh
         run: |
           .\clients\desktop\packaging\windows\build-windows.ps1 `
-            -QtRoot "$env:Qt6_DIR" `
+            -QtRoot "$env:QT_ROOT_DIR" `
             -Version "$env:VERSION" `
             -PackageFormat "INNO_AND_ZIP"
           New-Item -ItemType Directory -Force -Path release-artifacts | Out-Null
