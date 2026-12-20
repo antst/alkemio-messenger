@@ -1985,24 +1985,41 @@ void LiveAlkemioBackend::updateAccountPrivacySettings(
     });
 }
 
-SharedContentCountsDto LiveAlkemioBackend::roomSharedContentCounts(const QString &roomId) const {
+void LiveAlkemioBackend::roomSharedContentCounts(
+    const QString &roomId,
+    std::function<void(BackendResult<SharedContentCountsDto>)> cbFn) {
     std::shared_ptr<ClientInstance> inst;
     {
         QMutexLocker locker(&m_clientMutex);
         inst = m_client;
     }
     if (!inst || roomId.isEmpty()) {
-        return {};
+        cbFn(BackendResult<SharedContentCountsDto>::ok(SharedContentCountsDto{}));
+        return;
     }
-    const auto res = inst->client->room_shared_content_counts(roomId.toStdString());
-    if (res.error.has_error) {
-        return {};
-    }
-    return SharedContentCountsDto{
-        .mediaCount = static_cast<int>(res.counts.media_count),
-        .filesCount = static_cast<int>(res.counts.files_count),
-        .linksCount = static_cast<int>(res.counts.links_count),
-    };
+    QPointer<LiveAlkemioBackend> self(this);
+    m_workerPool.start([self, inst, roomId, cbFn = std::move(cbFn)]() mutable {
+        const auto res = inst->client->room_shared_content_counts(roomId.toStdString());
+        if (res.error.has_error) {
+            const auto err = mapError(res.error);
+            QMetaObject::invokeMethod(
+                self, [cbFn = std::move(cbFn), err]() {
+                    cbFn(BackendResult<SharedContentCountsDto>::err(err));
+                },
+                Qt::QueuedConnection);
+            return;
+        }
+        const SharedContentCountsDto counts{
+            .mediaCount = static_cast<int>(res.counts.media_count),
+            .filesCount = static_cast<int>(res.counts.files_count),
+            .linksCount = static_cast<int>(res.counts.links_count),
+        };
+        QMetaObject::invokeMethod(
+            self, [cbFn = std::move(cbFn), counts]() {
+                cbFn(BackendResult<SharedContentCountsDto>::ok(counts));
+            },
+            Qt::QueuedConnection);
+    });
 }
 
 void LiveAlkemioBackend::listRoomSharedContent(

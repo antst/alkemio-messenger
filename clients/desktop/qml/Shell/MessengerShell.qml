@@ -1306,6 +1306,14 @@ Item {
                 onOpenNewFolderRequested: (rid) => folderEditorDialog.openCreate(rid)
                 onSearchInChatRequested: if (root.appController) root.appController.inspectorMode = "search"
                 onOpenLightboxRequested: (items, idx) => root.openLightboxRequested(items, idx)
+                onJumpToMessageRequested: (msgId) => {
+                    if (!root.appController || !msgId || msgId.length === 0) return
+                    const idx = root.appController.timeline.indexOfMessage(msgId)
+                    if (idx >= 0) {
+                        timelineListView.pinnedToBottom = false
+                        timelineListView.positionViewAtIndex(idx, ListView.Center)
+                    }
+                }
             }
         }
     }

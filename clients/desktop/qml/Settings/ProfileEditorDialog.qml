@@ -107,7 +107,7 @@ ClarityDialog {
                         anchors.centerIn: parent
                         iconUrl: ClarityIcons.peopleCamera
                         size: 13
-                        color: "#FFFFFF"
+                        color: ClarityTokens.textOnAccent
                     }
 
                     MouseArea {

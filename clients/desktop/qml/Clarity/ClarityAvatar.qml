@@ -12,13 +12,11 @@ Item {
     property bool online: false
     property color ringColor: ClarityTokens.surfaceSidebar
 
+    // Security invariant: ONLY accept authenticated `mxc://` media URIs routed through
+    // `image://alkemio-media/`. Reject http/https/file/qrc/image schemes so untrusted room or
+    // member avatars can never bypass media auth or leak client IP / read timing.
     readonly property string resolvedSource: {
-        if (!mxcUri || mxcUri.length === 0) return ""
-        if (mxcUri.startsWith("http://") || mxcUri.startsWith("https://") ||
-            mxcUri.startsWith("file://") || mxcUri.startsWith("qrc:/") ||
-            mxcUri.startsWith("image://")) {
-            return mxcUri
-        }
+        if (!mxcUri || !mxcUri.startsWith("mxc://")) return ""
         return "image://alkemio-media/" + encodeURIComponent(mxcUri)
     }
 

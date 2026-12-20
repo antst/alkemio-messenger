@@ -109,7 +109,9 @@ public:
     void getAccountPrivacySettings(std::function<void(BackendResult<AccountPrivacySettingsDto>)> cb) override;
     void updateAccountPrivacySettings(const AccountPrivacySettingsDto &settings,
                                       std::function<void(BackendResult<AccountPrivacySettingsDto>)> cb) override;
-    SharedContentCountsDto roomSharedContentCounts(const QString &roomId) const override;
+    void roomSharedContentCounts(
+        const QString &roomId,
+        std::function<void(BackendResult<SharedContentCountsDto>)> cb) override;
     void listRoomSharedContent(const QString &roomId,
                                SharedContentKind kind,
                                std::optional<std::int64_t> beforeTsMs,

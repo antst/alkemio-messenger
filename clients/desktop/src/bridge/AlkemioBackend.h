@@ -181,8 +181,10 @@ public:
                                               std::function<void(BackendResult<AccountPrivacySettingsDto>)> cb) {
         cb(BackendResult<AccountPrivacySettingsDto>::ok(settings));
     }
-    virtual SharedContentCountsDto roomSharedContentCounts(const QString & /*roomId*/) const {
-        return {};
+    virtual void roomSharedContentCounts(
+        const QString & /*roomId*/,
+        std::function<void(BackendResult<SharedContentCountsDto>)> cb) {
+        cb(BackendResult<SharedContentCountsDto>::ok(SharedContentCountsDto{}));
     }
     virtual void listRoomSharedContent(const QString & /*roomId*/,
                                        SharedContentKind /*kind*/,

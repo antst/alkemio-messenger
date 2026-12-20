@@ -878,9 +878,11 @@ Window {
                         }
 
                         ClarityButton {
+                            objectName: "settingsSignOutButton"
                             visible: !root.confirmSignOut
-                            variant: "danger"
-                            implicitHeight: 36
+                            variant: "ghost"
+                            destructive: true
+                            implicitHeight: 34
                             iconSource: ClarityIcons.statusLogOut
                             text: ClarityStrings.signinSignOut
                             onClicked: root.confirmSignOut = true

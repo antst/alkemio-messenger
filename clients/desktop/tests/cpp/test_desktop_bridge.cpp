@@ -894,7 +894,8 @@ private slots:
         QCOMPARE(ctrl.myProfile().value(QStringLiteral("description")).toString(),
                  QStringLiteral("Building native Linux & Windows clients."));
 
-        // 2. Upload real PNG photo -> updates avatarMxcUri immediately; reject non-image cleanly.
+        // 2. Upload real PNG photo (off-GUI-thread bounded read) -> updates avatarMxcUri immediately;
+        //    reject non-image and oversized (> 20 MiB) files cleanly.
         QTemporaryDir tempDir;
         QVERIFY(tempDir.isValid());
         const QString pngPath = tempDir.filePath(QStringLiteral("avatar.png"));
@@ -903,7 +904,7 @@ private slots:
         QVERIFY(img.save(pngPath, "PNG"));
 
         ctrl.uploadMyAvatarFromFile(pngPath);
-        QCOMPARE(ctrl.myAvatarUploading(), false);
+        QTRY_COMPARE_WITH_TIMEOUT(ctrl.myAvatarUploading(), false, 3000);
         QVERIFY(ctrl.myProfile().value(QStringLiteral("avatarMxcUri")).toString().startsWith(QStringLiteral("mxc://")));
 
         const QString badPath = tempDir.filePath(QStringLiteral("notes.txt"));
@@ -913,8 +914,19 @@ private slots:
         bad.close();
         ctrl.dismissToast();
         ctrl.uploadMyAvatarFromFile(badPath);
+        QTRY_COMPARE_WITH_TIMEOUT(ctrl.myAvatarUploading(), false, 3000);
         QVERIFY(ctrl.hasToast());
-        QCOMPARE(ctrl.myAvatarUploading(), false);
+
+        // Oversized (> 20 MiB) photo rejected before reading full file or uploading.
+        const QString hugePath = tempDir.filePath(QStringLiteral("huge.png"));
+        QFile huge(hugePath);
+        QVERIFY(huge.open(QIODevice::WriteOnly));
+        QVERIFY(huge.resize(AlkemioController::kMaxAvatarFileBytes + 1024));
+        huge.close();
+        ctrl.dismissToast();
+        ctrl.uploadMyAvatarFromFile(hugePath);
+        QTRY_COMPARE_WITH_TIMEOUT(ctrl.myAvatarUploading(), false, 3000);
+        QVERIFY(ctrl.hasToast());
 
         // 3. Remove avatar clears avatarMxcUri cleanly.
         ctrl.removeMyAvatar();
@@ -925,7 +937,7 @@ private slots:
         backendPtr->deferNextAvatar = true;
         ctrl.uploadMyAvatarFromFile(pngPath);
         QCOMPARE(ctrl.myAvatarUploading(), true);
-        QVERIFY(static_cast<bool>(backendPtr->pendingAvatarCb));
+        QTRY_VERIFY_WITH_TIMEOUT(static_cast<bool>(backendPtr->pendingAvatarCb), 3000);
 
         ctrl.signOut();
         QCOMPARE(ctrl.authState(), QStringLiteral("signed_out"));
@@ -1020,13 +1032,20 @@ private slots:
         public:
             using MockAlkemioBackend::MockAlkemioBackend;
             QVector<SharedContentItemDto> extraLinks;
+            int countsCalls = 0;
 
-            SharedContentCountsDto roomSharedContentCounts(const QString &roomId) const override {
-                auto c = MockAlkemioBackend::roomSharedContentCounts(roomId);
-                if (roomId == QLatin1String("room-core-team")) {
-                    c.linksCount = static_cast<int>(extraLinks.size());
-                }
-                return c;
+            void roomSharedContentCounts(
+                const QString &roomId,
+                std::function<void(BackendResult<SharedContentCountsDto>)> cb) override {
+                ++countsCalls;
+                MockAlkemioBackend::roomSharedContentCounts(
+                    roomId,
+                    [this, roomId, cb = std::move(cb)](BackendResult<SharedContentCountsDto> res) {
+                        if (res.isOk() && roomId == QLatin1String("room-core-team")) {
+                            res.value->linksCount = static_cast<int>(extraLinks.size());
+                        }
+                        cb(std::move(res));
+                    });
             }
 
             void listRoomSharedContent(
@@ -1055,6 +1074,7 @@ private slots:
         };
 
         auto backend = std::make_unique<PagedSharedBackend>(true);
+        auto *backendPtr = backend.get();
         // Seed 30 descending links to test 24 + 6 cursor pagination via beforeTsMs
         for (int i = 0; i < 30; ++i) {
             backend->extraLinks.append(SharedContentItemDto{
@@ -1075,6 +1095,14 @@ private slots:
         ctrl.bootstrap();
         ctrl.selectRoom(QStringLiteral("room-core-team"));
 
+        // Inspector-gated: counts MUST NOT be scanned when Inspector is closed!
+        QCOMPARE(backendPtr->countsCalls, 0);
+        emit backendPtr->timelineUpdated(QStringLiteral("room-core-team"));
+        QCOMPARE(backendPtr->countsCalls, 0);
+
+        // Opening Inspector to "info" fetches counts off the hot timeline path.
+        ctrl.setInspectorMode(QStringLiteral("info"));
+        QCOMPARE(backendPtr->countsCalls, 1);
         QCOMPARE(ctrl.sharedMediaCount(), 4);
         QCOMPARE(ctrl.sharedFilesCount(), 2);
         QCOMPARE(ctrl.sharedLinksCount(), 30);
@@ -1098,13 +1126,81 @@ private slots:
         QCOMPARE(ctrl.sharedContent()->rowCount(), 30);
         QCOMPARE(ctrl.sharedContent()->hasMore(), false);
 
-        // Switching rooms resets shared tab cleanly and loads new room's counts.
+        // Switching rooms while Inspector is open resets shared tab and loads new room's counts.
         ctrl.selectRoom(QStringLiteral("room-maya"));
         QCOMPARE(ctrl.sharedContentTab(), QString());
         QCOMPARE(ctrl.sharedContent()->rowCount(), 0);
         QCOMPARE(ctrl.sharedMediaCount(), 2);
         QCOMPARE(ctrl.sharedFilesCount(), 1);
         QCOMPARE(ctrl.sharedLinksCount(), 2);
+    }
+
+    void slice5SafeOpenSharedFileStagingAndExecutableDenylist() {
+        // 1. Path traversal & illegal characters stripped cleanly
+        QCOMPARE(AlkemioController::sanitizeSharedFilename(QStringLiteral("../../etc/passwd")),
+                 QStringLiteral("passwd"));
+        QCOMPARE(AlkemioController::sanitizeSharedFilename(QStringLiteral("C:\\Windows\\System32\\calc.exe")),
+                 QStringLiteral("calc.exe"));
+        QCOMPARE(AlkemioController::sanitizeSharedFilename(QStringLiteral("..hidden.pdf")),
+                 QStringLiteral("hidden.pdf"));
+        QCOMPARE(AlkemioController::sanitizeSharedFilename(QStringLiteral("   ")),
+                 QStringLiteral("shared-file"));
+
+        // 2. Risky executables, scripts, installers, and shortcuts MUST be blocked
+        const QStringList blockedNames = {
+            QStringLiteral("installer.exe"),   QStringLiteral("SCRIPT.BAT"),
+            QStringLiteral("run.cmd"),         QStringLiteral("deploy.ps1"),
+            QStringLiteral("setup.sh"),        QStringLiteral("payload.js"),
+            QStringLiteral("evil.vbs"),        QStringLiteral("phish.hta"),
+            QStringLiteral("shortcut.lnk"),    QStringLiteral("launch.desktop"),
+            QStringLiteral("bundle.dmg"),      QStringLiteral("setup.msi"),
+            QStringLiteral("invoice.pdf.exe"), QStringLiteral("open.command"),
+            QStringLiteral("link.webloc"),     QStringLiteral("app.jar"),
+        };
+        for (const auto &name : blockedNames) {
+            QVERIFY2(AlkemioController::isBlockedExecutableFilename(name),
+                     qPrintable(QStringLiteral("Expected blocked executable: %1").arg(name)));
+        }
+
+        // 3. Safe documents and media extensions MUST be allowed
+        const QStringList safeNames = {
+            QStringLiteral("Q4-Design-Architecture.pdf"),
+            QStringLiteral("screenshot.png"),
+            QStringLiteral("photo.jpeg"),
+            QStringLiteral("brief.docx"),
+            QStringLiteral("walkthrough.mp4"),
+            QStringLiteral("voice-note.ogg"),
+            QStringLiteral("notes.txt"),
+            QStringLiteral("budget.csv"),
+        };
+        for (const auto &name : safeNames) {
+            QVERIFY2(!AlkemioController::isBlockedExecutableFilename(name),
+                     qPrintable(QStringLiteral("Expected safe file: %1").arg(name)));
+        }
+
+        // 4. Staging preserves real extension on cached <uuid> blob & strips execute bits
+        QTemporaryDir tempDir;
+        QVERIFY(tempDir.isValid());
+        const QString cachedBlob = tempDir.filePath(QStringLiteral("cache-key-8f9a1b"));
+        QFile f(cachedBlob);
+        QVERIFY(f.open(QIODevice::WriteOnly));
+        f.write("%PDF-1.7 test");
+        f.close();
+
+        bool blockedPdf = true;
+        const QString stagedPdf = AlkemioController::stageSharedFileForOpen(
+            cachedBlob, QStringLiteral("Q4-Design.pdf"), &blockedPdf);
+        QVERIFY(!stagedPdf.isEmpty());
+        QCOMPARE(blockedPdf, false);
+        QVERIFY(stagedPdf.endsWith(QStringLiteral("/Q4-Design.pdf")));
+        QVERIFY(!(QFileInfo(stagedPdf).permissions() & QFileDevice::ExeOwner));
+
+        bool blockedSh = false;
+        const QString stagedSh = AlkemioController::stageSharedFileForOpen(
+            cachedBlob, QStringLiteral("payload.sh"), &blockedSh);
+        QVERIFY(!stagedSh.isEmpty());
+        QCOMPARE(blockedSh, true);
+        QVERIFY(!(QFileInfo(stagedSh).permissions() & QFileDevice::ExeOwner));
     }
 
 #ifdef Q_OS_LINUX
@@ -1202,11 +1298,22 @@ private slots:
         QCOMPARE(topEmojis.first(), QStringLiteral("\U0001F44D"));
         QCOMPARE(topEmojis.last(), QStringLiteral("\U0001F525"));
 
-        // Live Rust room_shared_content_counts returns zero cleanly on empty SQLite store.
-        const auto sharedCounts = liveRaw->roomSharedContentCounts(QStringLiteral("00000000-0000-0000-0000-000000000000"));
-        QCOMPARE(sharedCounts.mediaCount, 0);
-        QCOMPARE(sharedCounts.filesCount, 0);
-        QCOMPARE(sharedCounts.linksCount, 0);
+        // Live Rust room_shared_content_counts runs off GUI thread and maps Unauthenticated cleanly when signed out.
+        bool countsDone = false;
+        bool countsOk = true;
+        ErrorKind countsErrKind = ErrorKind::Internal;
+        liveRaw->roomSharedContentCounts(
+            QStringLiteral("00000000-0000-0000-0000-000000000000"),
+            [&](BackendResult<SharedContentCountsDto> res) {
+                countsOk = res.isOk();
+                if (!res.isOk()) {
+                    countsErrKind = res.error->kind;
+                }
+                countsDone = true;
+            });
+        QTRY_VERIFY_WITH_TIMEOUT(countsDone, 3000);
+        QCOMPARE(countsOk, false);
+        QCOMPARE(countsErrKind, ErrorKind::Unauthenticated);
 
         // cancelLogin + shutdownSync must complete cleanly with zero hangs.
         liveRaw->cancelLogin();

@@ -105,6 +105,14 @@ class AlkemioController final : public QObject {
 
 public:
     static constexpr auto kDefaultServerUrl = "https://alkem.io";
+    // Bounded avatar upload cap (20 MiB) checked off the GUI thread before reading file bytes.
+    static constexpr qint64 kMaxAvatarFileBytes = 20LL * 1024 * 1024;
+
+    static QString sanitizeSharedFilename(const QString &filename);
+    static bool isBlockedExecutableFilename(const QString &filename);
+    static QString stageSharedFileForOpen(const QString &cachedPath,
+                                          const QString &filename,
+                                          bool *outBlockedExecutable = nullptr);
 
     explicit AlkemioController(std::unique_ptr<AlkemioBackend> backend,
                                std::unique_ptr<alkemio::platform::PlatformShim> platform,
@@ -326,6 +334,8 @@ private:
     std::uint64_t m_prefsWriteSeq = 0;
     std::uint64_t m_feedRequestGen = 0;
     std::uint64_t m_sessionGen = 0;
+    std::uint64_t m_avatarUploadGen = 0;
+    std::uint64_t m_sharedCountsGen = 0;
     std::uint64_t m_sharedContentGen = 0;
     QVariantMap m_myProfile;
     bool m_myProfileLoading = false;

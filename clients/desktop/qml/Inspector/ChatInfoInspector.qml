@@ -16,6 +16,7 @@ Rectangle {
     signal openNewFolderRequested(string preselectedRoomId)
     signal searchInChatRequested()
     signal openLightboxRequested(var items, int startIndex)
+    signal jumpToMessageRequested(string messageId)
 
     readonly property bool isGroup: appController ? appController.selectedRoomIsGroup : false
     readonly property bool isAi: appController ? appController.selectedRoomIsAi : false
@@ -420,6 +421,7 @@ Rectangle {
                             model: (root.sharedTab === "links" && root.appController) ? root.appController.sharedContent : null
 
                             Rectangle {
+                                required property string messageId
                                 required property string url
                                 required property string urlDomain
                                 required property string textSnippet
@@ -497,18 +499,37 @@ Rectangle {
                                         }
                                     }
 
-                                    ClarityIcon {
+                                    ColumnLayout {
                                         Layout.alignment: Qt.AlignTop
-                                        Layout.topMargin: 2
-                                        iconUrl: ClarityIcons.messageExternalLink
-                                        size: 14
-                                        color: ClarityTokens.textTertiary
+                                        spacing: 2
+
+                                        ClarityButton {
+                                            variant: "icon"
+                                            implicitWidth: 26
+                                            implicitHeight: 26
+                                            cornerRadius: ClarityTokens.radius_r6
+                                            iconSource: ClarityIcons.messageExternalLink
+                                            accessibleLabel: ClarityStrings.feedOpenInBrowser
+                                            onClicked: if (root.appController) root.appController.openExternalUrl(url)
+                                        }
+
+                                        ClarityButton {
+                                            objectName: "sharedLinkJumpButton"
+                                            variant: "icon"
+                                            implicitWidth: 26
+                                            implicitHeight: 26
+                                            cornerRadius: ClarityTokens.radius_r6
+                                            iconSource: ClarityIcons.messageJumpBottom
+                                            accessibleLabel: ClarityStrings.mediaShowInChat
+                                            onClicked: root.jumpToMessageRequested(messageId)
+                                        }
                                     }
                                 }
 
                                 MouseArea {
                                     id: linkMouse
                                     anchors.fill: parent
+                                    z: -1
                                     hoverEnabled: true
                                     cursorShape: Qt.PointingHandCursor
                                     onClicked: if (root.appController) root.appController.openExternalUrl(url)

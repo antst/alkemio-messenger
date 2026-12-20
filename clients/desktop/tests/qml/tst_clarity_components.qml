@@ -292,6 +292,13 @@ Item {
         appController: mockApp
     }
 
+    ClarityAvatar {
+        id: avatarSecurityProbe
+        monogram: "ML"
+        colorIndex: 1
+        size: 40
+    }
+
     // Sticky-bottom timeline probe matching MessengerShell.qml resize semantics
     ListView {
         id: stickyTimelineProbe
@@ -642,7 +649,7 @@ Item {
             compare(removeBtn.visible, false)
 
             mockApp.myProfile = Object.assign({}, mockApp.myProfile, {
-                avatarMxcUri: "qrc:/qt/qml/Alkemio/Clarity/resources/branding/alkemio-icon-512.png"
+                avatarMxcUri: "mxc://alkem.io/a1"
             })
             compare(removeBtn.visible, true)
             profileEditorProbe.close()
@@ -671,6 +678,27 @@ Item {
             compare(sharedPane.visible, false)
             compare(header.text, ClarityStrings.inspectorContactInfo)
             inspectorProbe.visible = false
+        }
+
+        function test_clarity_avatar_mxc_only_security_invariant() {
+            // Untrusted remote/local/resource schemes MUST NEVER bypass alkemio-media auth
+            const blockedUris = [
+                "https://attacker.example/pixel.png",
+                "http://evil.example/track.gif",
+                "file:///etc/passwd",
+                "qrc:/qt/qml/Alkemio/Clarity/resources/branding/alkemio-icon-512.png",
+                "image://alkemio-icon/x",
+                ""
+            ]
+            for (let i = 0; i < blockedUris.length; ++i) {
+                avatarSecurityProbe.mxcUri = blockedUris[i]
+                compare(avatarSecurityProbe.resolvedSource, "")
+            }
+
+            // Authenticated mxc:// URIs resolve exclusively through image://alkemio-media/
+            avatarSecurityProbe.mxcUri = "mxc://alkem.io/avatar-123"
+            compare(avatarSecurityProbe.resolvedSource,
+                    "image://alkemio-media/mxc%3A%2F%2Falkem.io%2Favatar-123")
         }
     }
 }

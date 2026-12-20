@@ -1397,7 +1397,9 @@ void MockAlkemioBackend::updateAccountPrivacySettings(
     cb(BackendResult<AccountPrivacySettingsDto>::ok(m_accountPrivacy));
 }
 
-SharedContentCountsDto MockAlkemioBackend::roomSharedContentCounts(const QString &roomId) const {
+void MockAlkemioBackend::roomSharedContentCounts(
+    const QString &roomId,
+    std::function<void(BackendResult<SharedContentCountsDto>)> cb) {
     SharedContentCountsDto counts;
     const auto items = m_sharedContent.value(roomId);
     for (const auto &it : items) {
@@ -1407,7 +1409,7 @@ SharedContentCountsDto MockAlkemioBackend::roomSharedContentCounts(const QString
         case SharedContentKind::Links: ++counts.linksCount; break;
         }
     }
-    return counts;
+    cb(BackendResult<SharedContentCountsDto>::ok(counts));
 }
 
 void MockAlkemioBackend::listRoomSharedContent(

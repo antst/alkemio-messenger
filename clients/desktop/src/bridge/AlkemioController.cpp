@@ -2,6 +2,7 @@
 #include "bridge/UserFacingError.h"
 
 #include <QDesktopServices>
+#include <QDir>
 #include <QFile>
 #include <QFileDialog>
 #include <QFileInfo>
@@ -9,6 +10,9 @@
 #include <QImageReader>
 #include <QMimeDatabase>
 #include <QPointer>
+#include <QSet>
+#include <QStandardPaths>
+#include <QThreadPool>
 
 namespace alkemio::bridge {
 
@@ -82,7 +86,9 @@ AlkemioController::AlkemioController(std::unique_ptr<AlkemioBackend> backend,
                 [this](const QString &roomId) {
                     if (roomId == m_selectedRoomId) {
                         m_timeline.setItems(m_backend->cachedTimeline(roomId));
-                        refreshSharedContentCounts();
+                        if (m_inspectorMode == QLatin1String("info")) {
+                            refreshSharedContentCounts();
+                        }
                     }
                 });
         connect(m_backend.get(), &AlkemioBackend::membersUpdated, this,
@@ -125,7 +131,9 @@ AlkemioController::AlkemioController(std::unique_ptr<AlkemioBackend> backend,
                         refreshRoomsAndSelection();
                     } else {
                         ++m_sessionGen;
+                        ++m_avatarUploadGen;
                         ++m_feedRequestGen;
+                        ++m_sharedCountsGen;
                         ++m_sharedContentGen;
                         m_hasSeenLiveSync = false;
                         m_liveSyncBaselineReady = false;
@@ -617,14 +625,21 @@ void AlkemioController::selectRoom(const QString &roomId) {
         setComposerText(nextRoom ? nextRoom->draftText : QString());
     }
 
-    // Clear stale contact profile & shared content tab on room switch.
+    // Clear stale contact profile & shared content on room switch.
+    ++m_sharedCountsGen;
     ++m_sharedContentGen;
     if (!m_sharedContentTab.isEmpty()) {
         m_sharedContentTab.clear();
         emit sharedContentTabChanged();
     }
     m_sharedContent.clear();
-    refreshSharedContentCounts();
+    if (!(m_sharedCounts == SharedContentCountsDto{})) {
+        m_sharedCounts = SharedContentCountsDto{};
+        emit sharedContentCountsChanged();
+    }
+    if (m_inspectorMode == QLatin1String("info")) {
+        refreshSharedContentCounts();
+    }
 
     if (!m_selectedContactProfile.isEmpty() || m_selectedContactProfileLoading) {
         m_selectedContactProfile.clear();
@@ -1287,7 +1302,7 @@ void AlkemioController::refreshRoomsAndSelection() {
     refreshNotificationsFeed(false);
     if (m_selectedRoomId.isEmpty() && m_rooms.rowCount() > 0) {
         selectRoom(m_rooms.roomIdAt(0));
-    } else if (!m_selectedRoomId.isEmpty()) {
+    } else if (!m_selectedRoomId.isEmpty() && m_inspectorMode == QLatin1String("info")) {
         refreshSharedContentCounts();
     }
 }
@@ -1388,62 +1403,105 @@ void AlkemioController::uploadMyAvatarFromFile(const QString &fileUrlOrPath) {
     if (localPath.isEmpty()) {
         return;
     }
-    QFile f(localPath);
-    if (!f.open(QIODevice::ReadOnly)) {
-        showToastInternal(QStringLiteral("Couldn't read that photo."));
-        return;
-    }
-    const QByteArray bytes = f.readAll();
-    f.close();
-    if (bytes.isEmpty()) {
-        showToastInternal(QStringLiteral("That photo file is empty."));
-        return;
-    }
-    const QFileInfo fi(localPath);
-    const QString ext = fi.suffix().toLower();
-    QString mimeType;
-    if (ext == QLatin1String("png")) {
-        mimeType = QStringLiteral("image/png");
-    } else if (ext == QLatin1String("jpg") || ext == QLatin1String("jpeg")) {
-        mimeType = QStringLiteral("image/jpeg");
-    } else if (ext == QLatin1String("webp")) {
-        mimeType = QStringLiteral("image/webp");
-    } else {
-        const QMimeDatabase db;
-        mimeType = db.mimeTypeForData(bytes).name();
-    }
-    if (mimeType != QLatin1String("image/png") &&
-        mimeType != QLatin1String("image/jpeg") &&
-        mimeType != QLatin1String("image/webp")) {
-        showToastInternal(QStringLiteral("Please choose a PNG, JPEG, or WebP photo."));
-        return;
-    }
-
-    double aspectRatio = 1.0;
-    QImageReader reader(localPath);
-    const QSize imgSize = reader.size();
-    if (imgSize.isValid() && imgSize.width() > 0 && imgSize.height() > 0) {
-        aspectRatio = static_cast<double>(imgSize.width()) / static_cast<double>(imgSize.height());
-    }
 
     m_myAvatarUploading = true;
     emit myProfileChanged();
+
     const std::uint64_t sessionGen = m_sessionGen;
+    const std::uint64_t uploadGen = ++m_avatarUploadGen;
     QPointer<AlkemioController> self(this);
-    m_backend->uploadMyAvatar(
-        bytes, mimeType, fi.fileName(), aspectRatio,
-        [self, sessionGen](BackendResult<ActorProfileDto> result) {
-            if (!self || sessionGen != self->m_sessionGen) {
-                return;
-            }
-            self->m_myAvatarUploading = false;
-            if (result.isOk()) {
-                self->m_myProfile = profileToVariantMap(*result.value);
+
+    // Perform bounded file-size check, disk read, MIME sniffing, and aspect-ratio decode
+    // off the GUI thread so large/slow storage never blocks UI rendering.
+    QThreadPool::globalInstance()->start([self, localPath, sessionGen, uploadGen]() {
+        struct LoadedAvatar {
+            QString errorMsg;
+            QByteArray bytes;
+            QString mimeType;
+            QString filename;
+            double aspectRatio = 1.0;
+        };
+        LoadedAvatar loaded;
+        const QFileInfo fi(localPath);
+        if (!fi.exists() || !fi.isFile()) {
+            loaded.errorMsg = QStringLiteral("Couldn't read that photo.");
+        } else if (fi.size() <= 0) {
+            loaded.errorMsg = QStringLiteral("That photo file is empty.");
+        } else if (fi.size() > kMaxAvatarFileBytes) {
+            loaded.errorMsg = QStringLiteral("That photo is too large. Choose an image under 20 MB.");
+        } else {
+            QFile f(localPath);
+            if (!f.open(QIODevice::ReadOnly)) {
+                loaded.errorMsg = QStringLiteral("Couldn't read that photo.");
             } else {
-                self->showErrorToast(*result.error);
+                loaded.bytes = f.read(kMaxAvatarFileBytes + 1);
+                f.close();
+                if (loaded.bytes.isEmpty()) {
+                    loaded.errorMsg = QStringLiteral("That photo file is empty.");
+                } else if (loaded.bytes.size() > kMaxAvatarFileBytes) {
+                    loaded.bytes.clear();
+                    loaded.errorMsg = QStringLiteral("That photo is too large. Choose an image under 20 MB.");
+                } else {
+                    const QString ext = fi.suffix().toLower();
+                    if (ext == QLatin1String("png")) {
+                        loaded.mimeType = QStringLiteral("image/png");
+                    } else if (ext == QLatin1String("jpg") || ext == QLatin1String("jpeg")) {
+                        loaded.mimeType = QStringLiteral("image/jpeg");
+                    } else if (ext == QLatin1String("webp")) {
+                        loaded.mimeType = QStringLiteral("image/webp");
+                    } else {
+                        const QMimeDatabase db;
+                        loaded.mimeType = db.mimeTypeForData(loaded.bytes).name();
+                    }
+                    if (loaded.mimeType != QLatin1String("image/png") &&
+                        loaded.mimeType != QLatin1String("image/jpeg") &&
+                        loaded.mimeType != QLatin1String("image/webp")) {
+                        loaded.bytes.clear();
+                        loaded.errorMsg = QStringLiteral("Please choose a PNG, JPEG, or WebP photo.");
+                    } else {
+                        loaded.filename = fi.fileName();
+                        QImageReader reader(localPath);
+                        const QSize imgSize = reader.size();
+                        if (imgSize.isValid() && imgSize.width() > 0 && imgSize.height() > 0) {
+                            loaded.aspectRatio =
+                                static_cast<double>(imgSize.width()) / static_cast<double>(imgSize.height());
+                        }
+                    }
+                }
             }
-            emit self->myProfileChanged();
-        });
+        }
+
+        QMetaObject::invokeMethod(
+            self,
+            [self, sessionGen, uploadGen, loaded = std::move(loaded)]() mutable {
+                if (!self || sessionGen != self->m_sessionGen || uploadGen != self->m_avatarUploadGen) {
+                    return;
+                }
+                if (!loaded.errorMsg.isEmpty() || !self->m_backend) {
+                    self->m_myAvatarUploading = false;
+                    if (!loaded.errorMsg.isEmpty()) {
+                        self->showToastInternal(loaded.errorMsg);
+                    }
+                    emit self->myProfileChanged();
+                    return;
+                }
+                self->m_backend->uploadMyAvatar(
+                    loaded.bytes, loaded.mimeType, loaded.filename, loaded.aspectRatio,
+                    [self, sessionGen, uploadGen](BackendResult<ActorProfileDto> result) {
+                        if (!self || sessionGen != self->m_sessionGen || uploadGen != self->m_avatarUploadGen) {
+                            return;
+                        }
+                        self->m_myAvatarUploading = false;
+                        if (result.isOk()) {
+                            self->m_myProfile = profileToVariantMap(*result.value);
+                        } else {
+                            self->showErrorToast(*result.error);
+                        }
+                        emit self->myProfileChanged();
+                    });
+            },
+            Qt::QueuedConnection);
+    });
 }
 
 void AlkemioController::removeMyAvatar() {
@@ -1453,9 +1511,10 @@ void AlkemioController::removeMyAvatar() {
     m_myAvatarUploading = true;
     emit myProfileChanged();
     const std::uint64_t sessionGen = m_sessionGen;
+    const std::uint64_t uploadGen = ++m_avatarUploadGen;
     QPointer<AlkemioController> self(this);
-    m_backend->removeMyAvatar([self, sessionGen](BackendResult<ActorProfileDto> result) {
-        if (!self || sessionGen != self->m_sessionGen) {
+    m_backend->removeMyAvatar([self, sessionGen, uploadGen](BackendResult<ActorProfileDto> result) {
+        if (!self || sessionGen != self->m_sessionGen || uploadGen != self->m_avatarUploadGen) {
             return;
         }
         self->m_myAvatarUploading = false;
@@ -1573,14 +1632,28 @@ void AlkemioController::setSharedContentTab(const QString &tab) {
 }
 
 void AlkemioController::refreshSharedContentCounts() {
-    SharedContentCountsDto next;
-    if (m_backend && !m_selectedRoomId.isEmpty()) {
-        next = m_backend->roomSharedContentCounts(m_selectedRoomId);
+    if (!m_backend || m_selectedRoomId.isEmpty() || m_inspectorMode != QLatin1String("info")) {
+        return;
     }
-    if (!(next == m_sharedCounts)) {
-        m_sharedCounts = next;
-        emit sharedContentCountsChanged();
-    }
+    const std::uint64_t countsGen = ++m_sharedCountsGen;
+    const std::uint64_t sessionGen = m_sessionGen;
+    const QString roomId = m_selectedRoomId;
+    QPointer<AlkemioController> self(this);
+    m_backend->roomSharedContentCounts(
+        roomId,
+        [self, countsGen, sessionGen, roomId](BackendResult<SharedContentCountsDto> result) {
+            if (!self || countsGen != self->m_sharedCountsGen ||
+                sessionGen != self->m_sessionGen || roomId != self->m_selectedRoomId) {
+                return;
+            }
+            if (!result.isOk()) {
+                return;
+            }
+            if (!(*result.value == self->m_sharedCounts)) {
+                self->m_sharedCounts = *result.value;
+                emit self->sharedContentCountsChanged();
+            }
+        });
 }
 
 void AlkemioController::openSharedContentTab(const QString &tab) {
@@ -1659,13 +1732,107 @@ void AlkemioController::fetchSharedContentPage(bool loadMore) {
         });
 }
 
-void AlkemioController::openSharedFile(const QString &mxcUri, const QString & /*filename*/) {
+QString AlkemioController::sanitizeSharedFilename(const QString &filename) {
+    QString base = filename;
+    // Strip any path components from both Unix and Windows separators.
+    base.replace(QLatin1Char('\\'), QLatin1Char('/'));
+    const qsizetype slashIdx = base.lastIndexOf(QLatin1Char('/'));
+    if (slashIdx >= 0) {
+        base = base.mid(slashIdx + 1);
+    }
+    QString cleaned;
+    cleaned.reserve(base.size());
+    for (const QChar ch : base) {
+        const ushort code = ch.unicode();
+        if (code < 0x20 || code == 0x7F || ch == QLatin1Char(':') || ch == QLatin1Char('*') ||
+            ch == QLatin1Char('?') || ch == QLatin1Char('"') || ch == QLatin1Char('<') ||
+            ch == QLatin1Char('>') || ch == QLatin1Char('|')) {
+            continue;
+        }
+        cleaned.append(ch);
+    }
+    cleaned = cleaned.trimmed();
+    while (cleaned.startsWith(QLatin1Char('.'))) {
+        cleaned.remove(0, 1);
+    }
+    if (cleaned.isEmpty() || cleaned == QLatin1String(".") || cleaned == QLatin1String("..")) {
+        return QStringLiteral("shared-file");
+    }
+    if (cleaned.size() > 180) {
+        const QFileInfo fi(cleaned);
+        const QString ext = fi.suffix();
+        if (!ext.isEmpty() && ext.size() <= 16) {
+            cleaned = cleaned.left(180 - ext.size() - 1) + QLatin1Char('.') + ext;
+        } else {
+            cleaned = cleaned.left(180);
+        }
+    }
+    return cleaned;
+}
+
+bool AlkemioController::isBlockedExecutableFilename(const QString &filename) {
+    static const QSet<QString> kBlockedExts = {
+        QStringLiteral("exe"),      QStringLiteral("bat"),     QStringLiteral("cmd"),
+        QStringLiteral("ps1"),      QStringLiteral("psm1"),    QStringLiteral("psd1"),
+        QStringLiteral("sh"),       QStringLiteral("bash"),    QStringLiteral("zsh"),
+        QStringLiteral("csh"),      QStringLiteral("ksh"),     QStringLiteral("js"),
+        QStringLiteral("jse"),      QStringLiteral("mjs"),     QStringLiteral("vbs"),
+        QStringLiteral("vbe"),      QStringLiteral("wsf"),     QStringLiteral("wsh"),
+        QStringLiteral("hta"),      QStringLiteral("lnk"),     QStringLiteral("url"),
+        QStringLiteral("desktop"),  QStringLiteral("app"),     QStringLiteral("dmg"),
+        QStringLiteral("pkg"),      QStringLiteral("msi"),     QStringLiteral("msp"),
+        QStringLiteral("com"),      QStringLiteral("scr"),     QStringLiteral("pif"),
+        QStringLiteral("jar"),      QStringLiteral("jnlp"),    QStringLiteral("terminal"),
+        QStringLiteral("command"),  QStringLiteral("webloc"),  QStringLiteral("inetloc"),
+        QStringLiteral("cpl"),      QStringLiteral("reg"),     QStringLiteral("inf"),
+        QStringLiteral("scf"),      QStringLiteral("action"),  QStringLiteral("workflow"),
+        QStringLiteral("appimage"), QStringLiteral("run"),     QStringLiteral("bin"),
+        QStringLiteral("elf"),      QStringLiteral("deb"),     QStringLiteral("rpm"),
+        QStringLiteral("apk"),      QStringLiteral("so"),      QStringLiteral("dll"),
+        QStringLiteral("dylib"),    QStringLiteral("py"),      QStringLiteral("rb"),
+        QStringLiteral("pl"),       QStringLiteral("php"),
+    };
+    const QString sanitized = sanitizeSharedFilename(filename);
+    const QString ext = QFileInfo(sanitized).suffix().toLower();
+    return !ext.isEmpty() && kBlockedExts.contains(ext);
+}
+
+QString AlkemioController::stageSharedFileForOpen(const QString &cachedPath,
+                                                  const QString &filename,
+                                                  bool *outBlockedExecutable) {
+    const QString sanitized = sanitizeSharedFilename(filename.isEmpty() ? QFileInfo(cachedPath).fileName() : filename);
+    const QFileInfo srcInfo(cachedPath);
+    const bool blocked = isBlockedExecutableFilename(sanitized) ||
+                         (QFileInfo(sanitized).suffix().isEmpty() && srcInfo.isExecutable());
+    if (outBlockedExecutable) {
+        *outBlockedExecutable = blocked;
+    }
+
+    const QString stageRoot =
+        QDir(QStandardPaths::writableLocation(QStandardPaths::TempLocation))
+            .filePath(QStringLiteral("alkemio-shared"));
+    QDir().mkpath(stageRoot);
+    QFile::setPermissions(stageRoot, QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner);
+
+    const QString stagedPath = QDir(stageRoot).filePath(sanitized);
+    if (QFile::exists(stagedPath)) {
+        QFile::remove(stagedPath);
+    }
+    if (!QFile::copy(cachedPath, stagedPath)) {
+        return QString();
+    }
+    // Never preserve executable bits on staged untrusted files.
+    QFile::setPermissions(stagedPath, QFileDevice::ReadOwner | QFileDevice::WriteOwner);
+    return stagedPath;
+}
+
+void AlkemioController::openSharedFile(const QString &mxcUri, const QString &filename) {
     if (!m_backend || mxcUri.isEmpty()) {
         return;
     }
     const std::uint64_t sessionGen = m_sessionGen;
     QPointer<AlkemioController> self(this);
-    m_backend->fetchMediaPath(mxcUri, [self, sessionGen](BackendResult<QString> result) {
+    m_backend->fetchMediaPath(mxcUri, [self, sessionGen, filename](BackendResult<QString> result) {
         if (!self || sessionGen != self->m_sessionGen) {
             return;
         }
@@ -1675,7 +1842,19 @@ void AlkemioController::openSharedFile(const QString &mxcUri, const QString & /*
                                      : *result.error);
             return;
         }
-        QDesktopServices::openUrl(QUrl::fromLocalFile(*result.value));
+        bool blocked = false;
+        const QString stagedPath = stageSharedFileForOpen(*result.value, filename, &blocked);
+        if (stagedPath.isEmpty()) {
+            self->showToastInternal(QStringLiteral("Couldn't open that file."));
+            return;
+        }
+        if (blocked) {
+            self->showToastInternal(
+                QStringLiteral("For your safety, Alkemio opened the folder instead of running this file."));
+            QDesktopServices::openUrl(QUrl::fromLocalFile(QFileInfo(stagedPath).absolutePath()));
+            return;
+        }
+        QDesktopServices::openUrl(QUrl::fromLocalFile(stagedPath));
     });
 }
 
