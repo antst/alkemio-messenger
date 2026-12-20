@@ -66,6 +66,7 @@ int main(int argc, char *argv[]) {
                             scene == QLatin1String("inspector-rich-thread") ||
                             scene == QLatin1String("composer-emoji-mentions") ||
                             scene == QLatin1String("read-by-popover") ||
+                            scene == QLatin1String("read-by-context-menu") ||
                             scene == QLatin1String("unified-quote-reply") ||
                             scene == QLatin1String("reordered-folders") ||
                             scene == QLatin1String("notifications-feed") ||
@@ -95,6 +96,9 @@ int main(int argc, char *argv[]) {
 
     alkemio::bridge::AlkemioController controller(std::move(backend), std::move(platform));
     controller.setPersistLayoutEnabled(!useDemo);
+    if (!useDemo) {
+        controller.loadLayoutSettings();
+    }
     if (liveBackendRaw) {
         QObject::connect(&app, &QCoreApplication::aboutToQuit, liveBackendRaw,
                          &alkemio::bridge::LiveAlkemioBackend::shutdownSync);

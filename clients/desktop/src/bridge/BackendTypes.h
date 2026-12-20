@@ -163,6 +163,7 @@ struct TimelineItemDto {
     std::uint32_t threadReplyCount = 0;
     QVector<ReactionGroupDto> reactions;
     SendState sendState = SendState::Sent;
+    bool isReadByPeer = false;
     bool isGroupedWithPrevious = false;
     bool startsNewDayUtc = false;
     bool hasServerGrouping = false;

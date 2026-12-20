@@ -122,6 +122,28 @@ Item {
         }
     }
 
+    function showVisualQaReadByContextMenu() {
+        if (!root.appController) return
+        root.appController.activeNavSection = "chats"
+        root.appController.selectRoom("room-core-team")
+        qaReadByContextMenuTimer.restart()
+    }
+
+    Timer {
+        id: qaReadByContextMenuTimer
+        interval: 90
+        repeat: false
+        onTriggered: {
+            timelineListView.scrollToBottom()
+            const lastItem = timelineListView.itemAtIndex(timelineListView.count - 1)
+            if (lastItem && root.appController) {
+                const anchor = typeof lastItem.readByAnchorItem === "function" ? lastItem.readByAnchorItem() : lastItem
+                const info = root.appController.timeline.messageInfo("msg-core-5")
+                messageMoreMenu.openForMessage(anchor || lastItem, info)
+            }
+        }
+    }
+
     function showVisualQaUnifiedQuoteReply() {
         if (!root.appController) return
         root.appController.activeNavSection = "chats"
@@ -1026,10 +1048,12 @@ Item {
                                 required property int senderAvatarColorIndex
                                 required property bool isSelf
                                 required property string sendState
+                                required property bool isReadByPeer
                                 required property string timeText
                                 required property string bodyPlain
                                 required property string displayBodyPlain
                                 required property string replyPreviewSender
+                                required property string replyPreviewSnippet
                                 required property string replyQuoteExcerpt
                                 required property string mediaMxcUri
                                 required property string mediaFriendlyLabel
@@ -1207,25 +1231,35 @@ Item {
                                                         font.pixelSize: ClarityTokens.fontSize_caption
                                                     }
 
-                                                    // Group "Read by" ✓✓ checkmark on own sent messages (clickable + 300ms hover)
+                                                    // Delivery/read checkmark on own sent messages:
+                                                    // - Teal ✓✓ ONLY when read by at least one peer (`isReadByPeer`)
+                                                    // - Subtle grey ✓ when sent but not yet read by any peer
+                                                    // - In groups, teal ✓✓ is clickable + 300 ms hoverable to open "Read by"
                                                     Item {
                                                         id: readByCheckmarkBtn
                                                         objectName: "messageReadByCheckmark"
-                                                        visible: msgDelegate.isSelf && msgDelegate.sendState === "sent" &&
-                                                                 Boolean(root.appController && root.appController.selectedRoomIsGroup)
+                                                        readonly property bool canOpenReadBy:
+                                                            msgDelegate.isReadByPeer &&
+                                                            Boolean(root.appController && root.appController.selectedRoomIsGroup)
+                                                        visible: msgDelegate.isSelf && msgDelegate.sendState === "sent"
                                                         anchors.verticalCenter: parent.children[0].verticalCenter
                                                         width: 18
                                                         height: 16
 
                                                         ClarityIcon {
                                                             anchors.centerIn: parent
-                                                            iconUrl: ClarityIcons.actionCheckDouble
+                                                            iconUrl: msgDelegate.isReadByPeer
+                                                                     ? ClarityIcons.actionCheckDouble
+                                                                     : ClarityIcons.actionCheck
                                                             size: 13
-                                                            color: readByBtnHover.hovered ? ClarityTokens.accent : ClarityTokens.textTertiary
+                                                            color: msgDelegate.isReadByPeer
+                                                                   ? ClarityTokens.accent
+                                                                   : ClarityTokens.textTertiary
                                                         }
 
                                                         HoverHandler {
                                                             id: readByBtnHover
+                                                            enabled: readByCheckmarkBtn.canOpenReadBy
                                                             onHoveredChanged: {
                                                                 if (hovered) {
                                                                     readByHoverTimer.pendingAnchor = readByCheckmarkBtn
@@ -1242,7 +1276,8 @@ Item {
 
                                                         MouseArea {
                                                             anchors.fill: parent
-                                                            cursorShape: Qt.PointingHandCursor
+                                                            enabled: readByCheckmarkBtn.canOpenReadBy
+                                                            cursorShape: readByCheckmarkBtn.canOpenReadBy ? Qt.PointingHandCursor : Qt.ArrowCursor
                                                             onClicked: {
                                                                 readByHoverTimer.stop()
                                                                 readByCloseTimer.stop()
@@ -1260,7 +1295,7 @@ Item {
                                                 Rectangle {
                                                     id: unifiedQuoteCard
                                                     objectName: "unifiedQuoteCard"
-                                                    visible: msgDelegate.replyQuoteExcerpt.length > 0
+                                                    visible: msgDelegate.replyQuoteExcerpt.length > 0 || msgDelegate.replyPreviewSnippet.length > 0
                                                     width: Math.min(parent.width, 520)
                                                     implicitHeight: quoteCardCol.implicitHeight + ClarityTokens.space_s12
                                                     height: implicitHeight
@@ -1302,6 +1337,7 @@ Item {
                                                             }
 
                                                             Text {
+                                                                visible: msgDelegate.replyQuoteExcerpt.length > 0
                                                                 text: "\u275E"
                                                                 color: ClarityTokens.textTertiary
                                                                 font.pixelSize: 13
@@ -1310,7 +1346,9 @@ Item {
 
                                                         Text {
                                                             width: parent.width
-                                                            text: msgDelegate.replyQuoteExcerpt
+                                                            text: msgDelegate.replyQuoteExcerpt.length > 0
+                                                                  ? msgDelegate.replyQuoteExcerpt
+                                                                  : msgDelegate.replyPreviewSnippet
                                                             color: ClarityTokens.textSecondary
                                                             font.pixelSize: ClarityTokens.fontSize_secondary
                                                             wrapMode: Text.Wrap
@@ -1500,7 +1538,7 @@ Item {
                         // Right-click & "More" message context menu with zero-travel quick-reaction strip + "✓✓ N Seen"
                         ClarityFlyout {
                             id: messageMoreMenu
-                            width: 248
+                            width: 260
                             property var targetInfo: ({})
                             property var targetReaders: []
                             property var targetAnchorItem: null
@@ -1514,6 +1552,15 @@ Item {
                                 } else {
                                     targetReaders = []
                                 }
+                                // Compute deterministic popup height before `openAnchoredTo(...)` so
+                                // `ClarityFlyout` flips cleanly above near-bottom messages without clipping.
+                                const hasReaders = targetReaders.length > 0
+                                const canEdit = Boolean(targetInfo.isSelf)
+                                height = (ClarityTokens.space_s12 * 2) +
+                                         (hasReaders ? 43 : 0) +
+                                         39 +
+                                         32 +
+                                         (canEdit ? 36 : 0)
                                 openAnchoredTo(anchorItem)
                             }
 
@@ -1554,12 +1601,12 @@ Item {
                                         }
 
                                         Row {
-                                            spacing: -5
+                                            spacing: 2
                                             Repeater {
                                                 model: messageMoreMenu.targetReaders.slice(0, 3)
                                                 ClarityAvatar {
                                                     required property var modelData
-                                                    size: 18
+                                                    size: 20
                                                     mxcUri: modelData.avatarMxc || ""
                                                     monogram: modelData.avatarMonogram || "?"
                                                     colorIndex: modelData.avatarColorIndex !== undefined ? modelData.avatarColorIndex : 0

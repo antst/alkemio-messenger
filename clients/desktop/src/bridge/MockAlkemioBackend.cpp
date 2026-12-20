@@ -1171,7 +1171,13 @@ void MockAlkemioBackend::clearDraft(const QString &roomId) {
 }
 
 QVector<TimelineItemDto> MockAlkemioBackend::cachedTimeline(const QString &roomId) const {
-    return m_timelines.value(roomId);
+    auto items = m_timelines.value(roomId);
+    for (auto &it : items) {
+        if (it.isSelf && it.sendState == SendState::Sent && !m_messageReaders.value(it.id).isEmpty()) {
+            it.isReadByPeer = true;
+        }
+    }
+    return items;
 }
 
 QVector<TimelineItemDto> MockAlkemioBackend::cachedThreadReplies(const QString & /*roomId*/,
@@ -1231,6 +1237,18 @@ void MockAlkemioBackend::sendTextMessage(const QString &roomId,
         return;
     }
     const qint64 now = QDateTime::currentMSecsSinceEpoch();
+    QString replySender;
+    QString replySnippet;
+    if (!replyToId.isEmpty()) {
+        const auto &roomMsgs = m_timelines.value(roomId);
+        for (const auto &parent : roomMsgs) {
+            if (parent.id == replyToId) {
+                replySender = parent.senderName;
+                replySnippet = parent.bodyPlain.isEmpty() ? parent.mediaFilename : parent.bodyPlain;
+                break;
+            }
+        }
+    }
     TimelineItemDto item{
         .id = QStringLiteral("msg-local-%1").arg(++m_nextMsgSeq),
         .roomId = roomId,
@@ -1242,6 +1260,8 @@ void MockAlkemioBackend::sendTextMessage(const QString &roomId,
         .timestampMs = now,
         .bodyPlain = plainText,
         .replyToId = replyToId,
+        .replyPreviewSender = replySender,
+        .replyPreviewSnippet = replySnippet,
         .sendState = SendState::Sent,
     };
     m_timelines[roomId].append(item);

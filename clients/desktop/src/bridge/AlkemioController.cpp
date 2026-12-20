@@ -26,7 +26,8 @@ AlkemioController::AlkemioController(std::unique_ptr<AlkemioBackend> backend,
       m_backend(std::move(backend)),
       m_platform(std::move(platform)) {
     m_ioPool.setMaxThreadCount(2);
-    loadLayoutSettings();
+    // Defer loading QSettings until caller configures `setPersistLayoutEnabled(...)` so
+    // `--demo` / Visual QA runs never read host user settings.
     // Prune ONLY previous-session staged open-file subfolders strictly older than app startup
     // so an immediate post-launch openSharedFile can never race with startup cleanup.
     const std::int64_t startupCutoffMs = QDateTime::currentMSecsSinceEpoch();
@@ -3143,6 +3144,10 @@ void AlkemioController::setPersistLayoutEnabled(bool enabled) {
     m_persistLayout = enabled;
     if (!enabled) {
         m_pendingRestoredFolderId.clear();
+        if (m_sidebarWidth != kSidebarDefaultWidth) {
+            m_sidebarWidth = kSidebarDefaultWidth;
+            emit sidebarWidthChanged();
+        }
     }
 }
 
@@ -3200,8 +3205,8 @@ void AlkemioController::applyRestoredFolderOrFallback() {
     }
     if (!m_pendingRestoredFolderId.isEmpty()) {
         const QString desired = m_pendingRestoredFolderId;
-        m_pendingRestoredFolderId.clear();
         if (m_folders.indexOfFolder(desired) >= 0) {
+            m_pendingRestoredFolderId.clear();
             if (desired != m_selectedFolderId) {
                 m_selectedFolderId = desired;
                 m_rooms.setFilter(desired);
@@ -3209,13 +3214,14 @@ void AlkemioController::applyRestoredFolderOrFallback() {
             }
             return;
         }
-        // Persisted folder no longer exists or is hidden -> fall back cleanly to "all".
+        // Persisted folder does not exist yet or is hidden: fall back cleanly to "all" for the
+        // current view WITHOUT overwriting QSettings so a custom folder still restores once
+        // account data finishes syncing.
         if (m_selectedFolderId != QLatin1String("all")) {
             m_selectedFolderId = QStringLiteral("all");
             m_rooms.setFilter(m_selectedFolderId);
             emit selectedFolderChanged();
         }
-        persistLastSelectedFolderId(QStringLiteral("all"));
         return;
     }
 
@@ -3223,7 +3229,6 @@ void AlkemioController::applyRestoredFolderOrFallback() {
         m_folders.indexOfFolder(m_selectedFolderId) < 0) {
         m_selectedFolderId = QStringLiteral("all");
         m_rooms.setFilter(m_selectedFolderId);
-        persistLastSelectedFolderId(m_selectedFolderId);
         emit selectedFolderChanged();
     }
 }

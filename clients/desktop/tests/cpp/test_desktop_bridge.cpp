@@ -1841,6 +1841,18 @@ private slots:
         QVERIFY(dispBody.contains(QStringLiteral("unified quote cards")));
         QVERIFY(quoteExcerpt.contains(QStringLiteral("Clarity layout card rendering")));
         QCOMPARE(quoteSender, QStringLiteral("Maya Lin"));
+        // msg-core-5 has 3 readers -> teal ✓✓ (`isReadByPeer == true`)
+        QCOMPARE(ctrl.timeline()->data(mi, TimelineModel::IsReadByPeerRole).toBool(), true);
+
+        // Freshly sent plain non-quote reply: 0 readers -> subtle grey ✓ (`isReadByPeer == false`)
+        // AND empty `replyQuoteExcerpt` (so no `❞` quote badge) while `replyPreviewSnippet` is set!
+        ctrl.sendMessage(QStringLiteral("Plain reply without quote"), QStringLiteral("msg-core-1"));
+        const int plainIdx = ctrl.timeline()->rowCount() - 1;
+        QVERIFY(plainIdx > idx);
+        const QModelIndex plainMi = ctrl.timeline()->index(plainIdx, 0);
+        QCOMPARE(ctrl.timeline()->data(plainMi, TimelineModel::IsReadByPeerRole).toBool(), false);
+        QCOMPARE(ctrl.timeline()->data(plainMi, TimelineModel::ReplyQuoteExcerptRole).toString(), QString());
+        QVERIFY(!ctrl.timeline()->data(plainMi, TimelineModel::ReplyPreviewSnippetRole).toString().isEmpty());
 
         // 3. Persisted Sidebar Width across restarts (clamped cleanly to [280, 360])
         ctrl.setSidebarWidth(100);
@@ -1943,7 +1955,8 @@ private slots:
                      QStringLiteral("folder-launch"));
         }
 
-        // 4. Deleted / nonexistent folder ID falls back cleanly to "all".
+        // 4. Unsynced / deleted folder ID falls back cleanly to "all" in-memory WITHOUT
+        //    clobbering QSettings (so a custom folder still restores once account data syncs).
         {
             QSettings stale(iniPath, QSettings::IniFormat);
             stale.setValue(QStringLiteral("layout/lastSelectedFolderId"),
@@ -1953,13 +1966,17 @@ private slots:
         {
             AlkemioController fallbackCtrl(std::make_unique<MockAlkemioBackend>(true),
                                            std::make_unique<StubPlatformShim>());
+            // Before loadLayoutSettings(), defaults are strictly deterministic (never reads host QSettings).
+            QCOMPARE(fallbackCtrl.sidebarWidth(), AlkemioController::kSidebarDefaultWidth);
+            QCOMPARE(fallbackCtrl.selectedFolderId(), QStringLiteral("all"));
+
             fallbackCtrl.setPersistLayoutEnabled(true);
             fallbackCtrl.loadLayoutSettings(iniPath);
             fallbackCtrl.bootstrap();
             QCOMPARE(fallbackCtrl.selectedFolderId(), QStringLiteral("all"));
             QSettings checkFallback(iniPath, QSettings::IniFormat);
             QCOMPARE(checkFallback.value(QStringLiteral("layout/lastSelectedFolderId")).toString(),
-                     QStringLiteral("all"));
+                     QStringLiteral("folder-deleted-uuid"));
         }
     }
 

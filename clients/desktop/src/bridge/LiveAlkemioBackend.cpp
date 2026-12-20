@@ -1409,7 +1409,32 @@ QVector<TimelineItemDto> LiveAlkemioBackend::cachedTimeline(const QString &roomI
         return {};
     }
     const auto res = inst->client->cached_timeline(roomId.toStdString(), 80);
-    return res.error.has_error ? QVector<TimelineItemDto>{} : mapTimelineItems(res.items);
+    if (res.error.has_error) {
+        return {};
+    }
+    auto items = mapTimelineItems(res.items);
+    // Mark own sent messages as read by at least one peer via 100% local SQLite receipt lookup.
+    // Because read receipts advance monotonically along timeline order, once the newest read
+    // message is found, all older own sent messages in the room are also read.
+    const std::string roomStd = roomId.toStdString();
+    bool peerReadWatermarkReached = false;
+    for (auto it = items.rbegin(); it != items.rend(); ++it) {
+        if (!it->isSelf || it->sendState != SendState::Sent) {
+            continue;
+        }
+        if (peerReadWatermarkReached) {
+            it->isReadByPeer = true;
+            continue;
+        }
+        if (!it->id.isEmpty()) {
+            const auto readersRes = inst->client->list_message_readers(roomStd, it->id.toStdString());
+            if (!readersRes.error.has_error && !readersRes.readers.empty()) {
+                it->isReadByPeer = true;
+                peerReadWatermarkReached = true;
+            }
+        }
+    }
+    return items;
 }
 
 QVector<MessageReaderDto> LiveAlkemioBackend::listMessageReaders(const QString &roomId,

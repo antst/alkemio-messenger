@@ -258,6 +258,8 @@ ApplicationWindow {
             shellView.showVisualQaComposerEmojiMentions()
         } else if (AlkemioInitialScene === "read-by-popover") {
             shellView.showVisualQaReadByPopover()
+        } else if (AlkemioInitialScene === "read-by-context-menu") {
+            shellView.showVisualQaReadByContextMenu()
         } else if (AlkemioInitialScene === "unified-quote-reply") {
             shellView.showVisualQaUnifiedQuoteReply()
         } else if (AlkemioInitialScene === "reordered-folders") {

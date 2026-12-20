@@ -52,6 +52,7 @@ public:
         ThreadReplyCountRole,
         ReactionsRole,
         SendStateRole,
+        IsReadByPeerRole,
         IsGroupStartRole,
         ShowDateSeparatorRole,
         DateLabelRole,
