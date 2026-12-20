@@ -1,5 +1,6 @@
 import AlkemioFFI
 import SwiftUI
+import UniformTypeIdentifiers
 #if os(macOS)
 import ServiceManagement
 #endif
@@ -45,6 +46,7 @@ public struct SettingsSheetView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var selectedTab: ClaritySettingsTab
     @State private var showSignOutConfirmation: Bool = false
+    @State private var showAvatarPicker: Bool = false
     @State private var osNotificationsDisabled: Bool = false
     private let isEmbeddedWindow: Bool
 
@@ -72,12 +74,31 @@ public struct SettingsSheetView: View {
         .background(ClarityTokens.Colors.surfaceCanvas)
         .task {
             store.refreshAppPreferences()
+            if selectedTab == .privacy && store.accountPrivacySettings == nil {
+                await store.loadAccountPrivacySettings()
+            }
             #if os(macOS)
             if !osNotificationsDisabled {
                 let authorized = await MacNotificationCoordinator.shared.isSystemNotificationAuthorized()
                 osNotificationsDisabled = !authorized
             }
             #endif
+        }
+        .onChange(of: selectedTab) { _, nextTab in
+            if nextTab == .privacy && store.accountPrivacySettings == nil && !store.isLoadingAccountPrivacySettings {
+                Task { await store.loadAccountPrivacySettings() }
+            }
+        }
+        .fileImporter(
+            isPresented: $showAvatarPicker,
+            allowedContentTypes: [.png, .jpeg, .webP]
+        ) { result in
+            switch result {
+            case .success(let url):
+                Task { await store.uploadMyAvatar(fromFileURL: url) }
+            case .failure(let error):
+                store.profileError = UserFacingError.message(for: error)
+            }
         }
         .confirmationDialog(
             ClarityStrings.settingsSignOutTitle,
@@ -460,6 +481,10 @@ public struct SettingsSheetView: View {
     private var privacyTab: some View {
         VStack(alignment: .leading, spacing: ClarityTokens.Space.s16) {
             settingsCard {
+                Text("This App")
+                    .font(ClarityTokens.Typography.rowTitle.font)
+                    .foregroundStyle(ClarityTokens.Colors.textPrimary)
+                cardDivider
                 settingsToggleRow(
                     title: ClarityStrings.settingsPrivacyReadReceipts,
                     isOn: prefBinding(\.sendReadReceipts)
@@ -472,15 +497,113 @@ public struct SettingsSheetView: View {
             }
 
             settingsCard {
+                HStack(spacing: ClarityTokens.Space.s8) {
+                    Text(ClarityStrings.settingsAccountContactabilityHeader)
+                        .font(ClarityTokens.Typography.rowTitle.font)
+                        .foregroundStyle(ClarityTokens.Colors.textPrimary)
+                    Spacer()
+                    if store.isSavingAccountPrivacySettings {
+                        ProgressView()
+                            .controlSize(.small)
+                    }
+                }
+                Text(ClarityStrings.settingsAccountContactabilityNote)
+                    .font(ClarityTokens.Typography.caption.font)
+                    .foregroundStyle(ClarityTokens.Colors.textSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
+
+                if let error = store.accountPrivacyError {
+                    HStack(spacing: ClarityTokens.Space.s8) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .foregroundStyle(ClarityTokens.Colors.warning)
+                        Text(error)
+                            .font(ClarityTokens.Typography.caption.font)
+                            .foregroundStyle(ClarityTokens.Colors.textPrimary)
+                            .lineLimit(3)
+                        Spacer()
+                        Button("Retry") {
+                            Task { await store.loadAccountPrivacySettings() }
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
+                    }
+                    .padding(ClarityTokens.Space.s8)
+                    .background(
+                        ClarityTokens.Colors.warning.opacity(0.12),
+                        in: RoundedRectangle(cornerRadius: ClarityTokens.Radius.r6, style: .continuous)
+                    )
+                }
+
+                cardDivider
+
+                if store.accountPrivacySettings != nil {
+                    settingsPickerRow(title: ClarityStrings.settingsAccountWhoCanMessage) {
+                        Picker("", selection: accountPrivacyBinding(\.chatContact)) {
+                            Text(ClarityStrings.settingsAccountContactAnyone)
+                                .tag(FfiUserContactPolicy.anyRegistered)
+                            Text(ClarityStrings.settingsAccountContactNobody)
+                                .tag(FfiUserContactPolicy.nobody)
+                        }
+                        .labelsHidden()
+                        .frame(width: 190)
+                    }
+                    cardDivider
+                    settingsToggleRow(
+                        title: ClarityStrings.settingsAccountAllowEmailContact,
+                        isOn: accountPrivacyBinding(\.allowEmailContact)
+                    )
+                    cardDivider
+                    settingsPickerRow(title: ClarityStrings.settingsAccountProfileVisibility) {
+                        Picker("", selection: accountPrivacyBinding(\.profileVisibility)) {
+                            Text(ClarityStrings.settingsAccountVisibilityPublic)
+                                .tag(FfiProfileVisibility.public)
+                            Text(ClarityStrings.settingsAccountVisibilityRegistered)
+                                .tag(FfiProfileVisibility.registered)
+                            Text(ClarityStrings.settingsAccountVisibilityMembers)
+                                .tag(FfiProfileVisibility.members)
+                        }
+                        .labelsHidden()
+                        .frame(width: 190)
+                    }
+                    cardDivider
+                    settingsToggleRow(
+                        title: ClarityStrings.settingsAccountShowRoles,
+                        isOn: accountPrivacyBinding(\.showContributionRolesPublicly)
+                    )
+                } else if store.isLoadingAccountPrivacySettings {
+                    HStack(spacing: ClarityTokens.Space.s8) {
+                        ProgressView()
+                            .controlSize(.small)
+                        Text("Loading account privacy…")
+                            .font(ClarityTokens.Typography.caption.font)
+                            .foregroundStyle(ClarityTokens.Colors.textSecondary)
+                    }
+                    .padding(.vertical, 4)
+                } else {
+                    HStack {
+                        Text("Account privacy settings unavailable.")
+                            .font(ClarityTokens.Typography.caption.font)
+                            .foregroundStyle(ClarityTokens.Colors.textSecondary)
+                        Spacer()
+                        Button("Try Again") {
+                            Task { await store.loadAccountPrivacySettings() }
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    }
+                }
+            }
+
+            settingsCard {
                 HStack(spacing: ClarityTokens.Space.s12) {
                     AvatarView(
                         monogram: store.myProfile?.avatarMonogram ?? "ME",
                         colorIndex: store.myProfile?.avatarColorIndex ?? 0,
                         avatarMxc: store.myProfile?.avatarMxcUri,
-                        size: 44,
+                        size: 48,
                         store: store
                     )
-                    VStack(alignment: .leading, spacing: 2) {
+                    VStack(alignment: .leading, spacing: 3) {
                         Text(store.myProfile?.displayName ?? ClarityStrings.appName)
                             .font(ClarityTokens.Typography.rowTitle.font)
                             .foregroundStyle(ClarityTokens.Colors.textPrimary)
@@ -488,6 +611,32 @@ public struct SettingsSheetView: View {
                             Text(handle.hasPrefix("@") ? handle : "@\(handle)")
                                 .font(ClarityTokens.Typography.caption.font)
                                 .foregroundStyle(ClarityTokens.Colors.textSecondary)
+                        }
+                        if store.myProfile?.can.update != false {
+                            HStack(spacing: 8) {
+                                if store.isUploadingMyAvatar {
+                                    ProgressView()
+                                        .controlSize(.small)
+                                    Text(ClarityStrings.profileUploadingPhoto)
+                                        .font(ClarityTokens.Typography.caption.font)
+                                        .foregroundStyle(ClarityTokens.Colors.textSecondary)
+                                } else {
+                                    Button(ClarityStrings.profileChoosePhoto) {
+                                        showAvatarPicker = true
+                                    }
+                                    .buttonStyle(.bordered)
+                                    .controlSize(.mini)
+
+                                    if store.myProfile?.avatarMxcUri != nil || store.myProfile?.avatarFileId != nil {
+                                        Button(ClarityStrings.profileRemovePhoto, role: .destructive) {
+                                            Task { await store.removeMyAvatar() }
+                                        }
+                                        .buttonStyle(.bordered)
+                                        .controlSize(.mini)
+                                    }
+                                }
+                            }
+                            .padding(.top, 2)
                         }
                     }
                     Spacer()
@@ -515,6 +664,19 @@ public struct SettingsSheetView: View {
                 .buttonStyle(.plain)
             }
         }
+    }
+
+    private func accountPrivacyBinding<Value>(
+        _ keyPath: WritableKeyPath<FfiAccountPrivacySettings, Value>
+    ) -> Binding<Value> {
+        Binding(
+            get: { (store.accountPrivacySettings ?? .defaultSettings)[keyPath: keyPath] },
+            set: { newValue in
+                var next = store.accountPrivacySettings ?? .defaultSettings
+                next[keyPath: keyPath] = newValue
+                Task { await store.updateAccountPrivacySettings(next) }
+            }
+        )
     }
 
     // MARK: - Advanced Tab

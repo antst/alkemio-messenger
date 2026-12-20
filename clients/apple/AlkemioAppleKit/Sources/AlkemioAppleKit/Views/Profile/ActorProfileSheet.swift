@@ -1,16 +1,18 @@
 import AlkemioFFI
 import SwiftUI
+import UniformTypeIdentifiers
 
 /// Native Alkemio GraphQL actor profile viewer & own-profile editor (ADR-0007).
 ///
 /// Displays Users, AI Agents / Virtual Contributors, and Organizations resolved via
 /// `Query.node(id: UUID!)`, and enables own-profile editing via `Mutation.updateActor`
-/// whenever `profile.can.update` is granted by `server-go`.
+/// and avatar upload/removal (`WP-UI5`) whenever `profile.can.update` is granted by `server-go`.
 public struct ActorProfileSheet: View {
     @Bindable var store: MessengerStore
     @Environment(\.dismiss) private var dismiss
 
-    @State private var isEditing: Bool = false
+    @State private var isEditing: Bool
+    @State private var showAvatarPicker: Bool = false
     @State private var editBaseline: FfiActorProfile?
     @State private var displayName: String = ""
     @State private var tagline: String = ""
@@ -19,8 +21,9 @@ public struct ActorProfileSheet: View {
     @State private var lastName: String = ""
     @State private var phone: String = ""
 
-    public init(store: MessengerStore) {
+    public init(store: MessengerStore, initialIsEditing: Bool = false) {
         self.store = store
+        self._isEditing = State(initialValue: initialIsEditing)
     }
 
     public var body: some View {
@@ -86,7 +89,25 @@ public struct ActorProfileSheet: View {
             }
         }
         .padding(20)
-        .frame(width: 460, height: 520)
+        .frame(width: 480, height: 560)
+        .background(ClarityTokens.Colors.surfaceCanvas)
+        .onAppear {
+            if isEditing, editBaseline == nil, let profile = store.inspectedProfile {
+                editBaseline = profile
+                seedEditor(from: profile)
+            }
+        }
+        .fileImporter(
+            isPresented: $showAvatarPicker,
+            allowedContentTypes: [.png, .jpeg, .webP]
+        ) { result in
+            switch result {
+            case .success(let url):
+                Task { await store.uploadMyAvatar(fromFileURL: url) }
+            case .failure(let error):
+                store.profileError = UserFacingError.message(for: error)
+            }
+        }
     }
 
     private func profileDetailView(_ profile: FfiActorProfile) -> some View {
@@ -115,6 +136,10 @@ public struct ActorProfileSheet: View {
                             Text(tagline)
                                 .font(.subheadline)
                                 .foregroundStyle(.secondary)
+                        }
+                        if profile.isSelf && profile.can.update {
+                            avatarActionButtons(for: profile)
+                                .padding(.top, 4)
                         }
                     }
                 }
@@ -200,6 +225,34 @@ public struct ActorProfileSheet: View {
     private func editForm(for profile: FfiActorProfile) -> some View {
         let baseline = editBaseline ?? profile
         return VStack(spacing: 12) {
+            if profile.isSelf && profile.can.update {
+                HStack(spacing: ClarityTokens.Space.s16) {
+                    AvatarView(
+                        monogram: profile.avatarMonogram,
+                        colorIndex: profile.avatarColorIndex,
+                        avatarMxc: profile.avatarMxcUri,
+                        size: 64,
+                        store: store
+                    )
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("Profile Photo")
+                            .font(ClarityTokens.Typography.rowTitle.font)
+                            .foregroundStyle(ClarityTokens.Colors.textPrimary)
+                        avatarActionButtons(for: profile)
+                    }
+                    Spacer()
+                }
+                .padding(ClarityTokens.Space.s12)
+                .background(
+                    ClarityTokens.Colors.surfaceRaised,
+                    in: RoundedRectangle(cornerRadius: ClarityTokens.Radius.r10, style: .continuous)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: ClarityTokens.Radius.r10, style: .continuous)
+                        .strokeBorder(ClarityTokens.Colors.separator, lineWidth: 1)
+                )
+            }
+
             Form {
                 Section("About") {
                     TextField("Display Name", text: $displayName)
@@ -239,10 +292,43 @@ public struct ActorProfileSheet: View {
                 .buttonStyle(.borderedProminent)
                 .disabled(
                     store.isSavingProfile
+                        || store.isUploadingMyAvatar
                         || !baseline.isSelf
                         || !baseline.can.update
                         || !hasChanges(comparedTo: baseline)
                 )
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func avatarActionButtons(for profile: FfiActorProfile) -> some View {
+        let hasPhoto = profile.avatarMxcUri != nil || profile.avatarFileId != nil
+        if store.isUploadingMyAvatar {
+            HStack(spacing: 6) {
+                ProgressView()
+                    .controlSize(.small)
+                Text(ClarityStrings.profileUploadingPhoto)
+                    .font(ClarityTokens.Typography.caption.font)
+                    .foregroundStyle(ClarityTokens.Colors.textSecondary)
+            }
+        } else {
+            HStack(spacing: 8) {
+                Button(ClarityStrings.profileChoosePhoto) {
+                    showAvatarPicker = true
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(store.isSavingProfile)
+
+                if hasPhoto {
+                    Button(ClarityStrings.profileRemovePhoto, role: .destructive) {
+                        Task { await store.removeMyAvatar() }
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .disabled(store.isSavingProfile)
+                }
             }
         }
     }

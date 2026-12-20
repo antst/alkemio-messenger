@@ -106,7 +106,7 @@ final class ClaritySlice3Tests: XCTestCase {
         XCTAssertEqual(InspectorView.headerTitle(for: .roomInfo, roomKind: .group), "Group Info")
         XCTAssertEqual(InspectorView.headerTitle(for: .roomInfo, roomKind: nil), "Group Info")
         XCTAssertEqual(InspectorView.headerTitle(for: .thread(rootMessageId: "evt-1"), roomKind: .direct), "Thread")
-        XCTAssertEqual(InspectorView.headerTitle(for: .sharedMedia, roomKind: .direct), ClarityStrings.inspectorSharedMedia)
+        XCTAssertEqual(InspectorView.headerTitle(for: .sharedMedia, roomKind: .direct), ClarityStrings.inspectorShared)
         XCTAssertEqual(InspectorView.headerTitle(for: .search, roomKind: .group), "Search Messages")
         XCTAssertEqual(InspectorView.headerTitle(for: .none, roomKind: .direct), "")
     }

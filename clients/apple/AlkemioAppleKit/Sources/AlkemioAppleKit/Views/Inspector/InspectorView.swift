@@ -41,7 +41,7 @@ public struct InspectorView: View {
         case .roomInfo:
             return roomKind == .direct ? "Contact Info" : "Group Info"
         case .sharedMedia:
-            return ClarityStrings.inspectorSharedMedia
+            return ClarityStrings.inspectorShared
         case .search:
             return "Search Messages"
         }
@@ -73,6 +73,19 @@ public struct InspectorView: View {
 
     private var inspectorHeader: some View {
         HStack(spacing: ClarityTokens.Space.s8) {
+            if store.inspectorMode == .sharedMedia {
+                Button {
+                    store.inspectorMode = .roomInfo
+                } label: {
+                    Image(systemName: "chevron.left")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(ClarityTokens.Colors.textSecondary)
+                        .frame(width: 24, height: 24)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help("Back to Info")
+            }
             Text(Self.headerTitle(for: store.inspectorMode, roomKind: store.selectedRoom?.kind))
                 .font(ClarityTokens.Typography.title.font)
                 .foregroundStyle(ClarityTokens.Colors.textPrimary)
@@ -1278,27 +1291,39 @@ public struct InspectorView: View {
     }
 
     private var sharedMediaRowButton: some View {
-        let mediaCount = store.timeline.filter { $0.mediaMxcUri != nil && !$0.isRedacted }.count
-        return Button {
-            store.inspectorMode = .sharedMedia
-        } label: {
-            HStack(spacing: ClarityTokens.Space.s8) {
-                ClarityIconView(.composerImage, size: 15, lineWidth: 1.75)
-                    .foregroundStyle(ClarityTokens.Colors.textSecondary)
-                Text(ClarityStrings.inspectorSharedMedia)
-                    .font(ClarityTokens.Typography.body.font)
-                    .foregroundStyle(ClarityTokens.Colors.textPrimary)
-                Spacer()
-                if mediaCount > 0 {
-                    Text("\(mediaCount)")
-                        .font(ClarityTokens.Typography.caption.font)
-                        .foregroundStyle(ClarityTokens.Colors.textTertiary)
+        let counts = store.sharedContentCounts
+        return VStack(alignment: .leading, spacing: ClarityTokens.Space.s8) {
+            Text(ClarityStrings.inspectorShared)
+                .font(ClarityTokens.Typography.caption.font.weight(.semibold))
+                .foregroundStyle(ClarityTokens.Colors.textSecondary)
+
+            VStack(spacing: 0) {
+                sharedSummaryRow(
+                    icon: .composerImage,
+                    title: ClarityStrings.inspectorSharedMedia,
+                    count: counts.mediaCount
+                ) {
+                    store.openSharedContent(tab: .media)
                 }
-                ClarityIconView(.actionChevronRight, size: 12.5, lineWidth: 1.75)
-                    .foregroundStyle(ClarityTokens.Colors.textTertiary)
+                inspectorDivider
+                    .padding(.leading, 34)
+                sharedSummaryRow(
+                    icon: .composerFile,
+                    title: ClarityStrings.inspectorSharedFiles,
+                    count: counts.filesCount
+                ) {
+                    store.openSharedContent(tab: .files)
+                }
+                inspectorDivider
+                    .padding(.leading, 34)
+                sharedSummaryRow(
+                    systemImage: "link",
+                    title: ClarityStrings.inspectorSharedLinks,
+                    count: counts.linksCount
+                ) {
+                    store.openSharedContent(tab: .links)
+                }
             }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 9)
             .background(
                 ClarityTokens.Colors.surfaceRaised,
                 in: RoundedRectangle(cornerRadius: ClarityTokens.Radius.r10, style: .continuous)
@@ -1307,7 +1332,41 @@ public struct InspectorView: View {
                 RoundedRectangle(cornerRadius: ClarityTokens.Radius.r10, style: .continuous)
                     .strokeBorder(ClarityTokens.Colors.separator, lineWidth: 1)
             )
-            .contentShape(RoundedRectangle(cornerRadius: ClarityTokens.Radius.r10, style: .continuous))
+        }
+    }
+
+    private func sharedSummaryRow(
+        icon: ClarityIcon? = nil,
+        systemImage: String? = nil,
+        title: String,
+        count: UInt32,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            HStack(spacing: ClarityTokens.Space.s8) {
+                if let icon {
+                    ClarityIconView(icon, size: 15, lineWidth: 1.75)
+                        .foregroundStyle(ClarityTokens.Colors.textSecondary)
+                        .frame(width: 18)
+                } else if let systemImage {
+                    Image(systemName: systemImage)
+                        .font(.system(size: 13.5, weight: .medium))
+                        .foregroundStyle(ClarityTokens.Colors.textSecondary)
+                        .frame(width: 18)
+                }
+                Text(title)
+                    .font(ClarityTokens.Typography.body.font)
+                    .foregroundStyle(ClarityTokens.Colors.textPrimary)
+                Spacer()
+                Text("\(count)")
+                    .font(ClarityTokens.Typography.caption.font)
+                    .foregroundStyle(ClarityTokens.Colors.textTertiary)
+                ClarityIconView(.actionChevronRight, size: 12.5, lineWidth: 1.75)
+                    .foregroundStyle(ClarityTokens.Colors.textTertiary)
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 9)
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
     }
@@ -1403,100 +1462,382 @@ public struct InspectorView: View {
         .background(Color.purple.opacity(0.14), in: Capsule(style: .circular))
     }
 
-    // MARK: - Shared Media
+    // MARK: - Shared Content (Media | Files | Links)
 
     private var sharedMediaInspector: some View {
-        let mediaItems = store.timeline.filter { $0.mediaMxcUri != nil && !$0.isRedacted }
-        return ScrollView {
-            if mediaItems.isEmpty {
-                VStack(spacing: ClarityTokens.Space.s8) {
-                    ClarityIconView(.composerImage, size: 28, lineWidth: 1.5)
-                        .foregroundStyle(ClarityTokens.Colors.textTertiary)
-                    Text("No shared media yet")
-                        .font(ClarityTokens.Typography.body.font)
-                        .foregroundStyle(ClarityTokens.Colors.textSecondary)
-                }
-                .frame(maxWidth: .infinity)
-                .padding(.top, 48)
-            } else {
-                LazyVGrid(columns: [GridItem(.adaptive(minimum: 120), spacing: 8)], spacing: 8) {
-                    ForEach(mediaItems, id: \.id) { item in
-                        if let mxc = item.mediaMxcUri {
-                            if (item.mediaMimeType ?? "").hasPrefix("image/") {
-                                Button {
-                                    store.lightboxMedia = LightboxMediaItem(
-                                        mxcUri: mxc,
-                                        filename: item.mediaFilename
-                                    )
-                                } label: {
-                                    CachedMediaImageView(
-                                        mxcUri: mxc,
-                                        maxWidth: 140,
-                                        maxHeight: 120,
-                                        store: store
-                                    )
+        VStack(spacing: 0) {
+            sharedContentTabBar
+                .padding(.horizontal, ClarityTokens.Space.s12)
+                .padding(.vertical, 10)
+            inspectorDivider
+
+            ScrollView {
+                VStack(spacing: ClarityTokens.Space.s12) {
+                    if store.sharedContentItems.isEmpty && !store.isLoadingSharedContent {
+                        sharedContentEmptyState
+                    } else {
+                        switch store.sharedContentTab {
+                        case .media:
+                            sharedMediaGrid
+                        case .files:
+                            sharedFilesList
+                        case .links:
+                            sharedLinksList
+                        }
+
+                        if store.sharedContentHasMore, let roomId = store.selectedRoomId {
+                            Button {
+                                store.loadSharedContent(
+                                    for: roomId,
+                                    kind: store.sharedContentTab,
+                                    reset: false
+                                )
+                            } label: {
+                                if store.isLoadingSharedContent {
+                                    ProgressView()
+                                        .controlSize(.small)
+                                } else {
+                                    Text("Load more")
+                                        .font(ClarityTokens.Typography.caption.font.weight(.medium))
                                 }
-                                .buttonStyle(.plain)
-                            } else {
-                                Button {
-                                    let capturedEpoch = store.sessionEpoch
-                                    Task { @MainActor in
-                                        do {
-                                            #if os(macOS)
-                                            guard let openURL = try await AttachmentFileActions.resolveAndStageCopy(
-                                                mxcUri: mxc,
-                                                filename: item.mediaFilename,
-                                                mimeType: item.mediaMimeType,
-                                                store: store,
-                                                reuseByContentKey: true
-                                            ) else { return }
-                                            if !AttachmentFileActions.openStagedFileOnMac(openURL),
-                                               store.sessionEpoch == capturedEpoch
-                                            {
-                                                store.errorBanner = "Unable to open attachment"
-                                            }
-                                            #elseif canImport(UIKit)
-                                            guard let openURL = try await AttachmentFileActions.resolveAndStageCopy(
-                                                mxcUri: mxc,
-                                                filename: item.mediaFilename,
-                                                mimeType: item.mediaMimeType,
-                                                store: store,
-                                                reuseByContentKey: false
-                                            ) else { return }
-                                            _ = AttachmentFileActions.presentFileOnIOS(openURL)
-                                            #endif
-                                        } catch {
-                                            if store.sessionEpoch == capturedEpoch {
-                                                store.errorBanner = "Couldn't open file. \(UserFacingError.message(for: error))"
-                                            }
-                                        }
-                                    }
-                                } label: {
-                                    VStack(spacing: 4) {
-                                        ClarityIconView(.composerFile, size: 22, lineWidth: 1.75)
-                                            .foregroundStyle(ClarityTokens.Colors.accent)
-                                        Text(item.mediaFilename ?? "File")
-                                            .font(ClarityTokens.Typography.caption.font)
-                                            .foregroundStyle(ClarityTokens.Colors.textPrimary)
-                                            .lineLimit(2)
-                                            .multilineTextAlignment(.center)
-                                    }
-                                    .frame(maxWidth: .infinity, minHeight: 80)
-                                    .padding(ClarityTokens.Space.s8)
-                                    .background(
-                                        ClarityTokens.Colors.surfaceRaised,
-                                        in: RoundedRectangle(cornerRadius: ClarityTokens.Radius.r10, style: .continuous)
-                                    )
-                                }
-                                .buttonStyle(.plain)
-                                .help("Download and open \(item.mediaFilename ?? "File")")
                             }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                            .disabled(store.isLoadingSharedContent)
+                            .padding(.top, 4)
                         }
                     }
                 }
-                .padding(ClarityTokens.Space.s16)
+                .padding(ClarityTokens.Space.s12)
             }
         }
+    }
+
+    private var sharedContentTabBar: some View {
+        let counts = store.sharedContentCounts
+        return HStack(spacing: 4) {
+            sharedTabPill(
+                kind: .media,
+                title: ClarityStrings.inspectorSharedMedia,
+                count: counts.mediaCount
+            )
+            sharedTabPill(
+                kind: .files,
+                title: ClarityStrings.inspectorSharedFiles,
+                count: counts.filesCount
+            )
+            sharedTabPill(
+                kind: .links,
+                title: ClarityStrings.inspectorSharedLinks,
+                count: counts.linksCount
+            )
+        }
+        .padding(3)
+        .background(
+            ClarityTokens.Colors.surfaceRaised,
+            in: RoundedRectangle(cornerRadius: ClarityTokens.Radius.r10, style: .continuous)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: ClarityTokens.Radius.r10, style: .continuous)
+                .strokeBorder(ClarityTokens.Colors.separator, lineWidth: 1)
+        )
+    }
+
+    private func sharedTabPill(
+        kind: FfiSharedContentKind,
+        title: String,
+        count: UInt32
+    ) -> some View {
+        let isSelected = (store.sharedContentTab == kind)
+        return Button {
+            if let roomId = store.selectedRoomId {
+                store.loadSharedContent(for: roomId, kind: kind, reset: true)
+            } else {
+                store.sharedContentTab = kind
+            }
+        } label: {
+            HStack(spacing: 4) {
+                Text(title)
+                    .font(ClarityTokens.Typography.caption.font.weight(isSelected ? .semibold : .medium))
+                    .foregroundStyle(
+                        isSelected ? ClarityTokens.Colors.textPrimary : ClarityTokens.Colors.textSecondary
+                    )
+                if count > 0 {
+                    Text("\(count)")
+                        .font(ClarityTokens.Typography.badge.font)
+                        .foregroundStyle(
+                            isSelected ? ClarityTokens.Colors.accent : ClarityTokens.Colors.textTertiary
+                        )
+                }
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 6)
+            .background(
+                isSelected ? ClarityTokens.Colors.surfaceSelected : Color.clear,
+                in: RoundedRectangle(cornerRadius: ClarityTokens.Radius.r6, style: .continuous)
+            )
+            .contentShape(RoundedRectangle(cornerRadius: ClarityTokens.Radius.r6, style: .continuous))
+        }
+        .buttonStyle(.plain)
+    }
+
+    private var sharedContentEmptyState: some View {
+        let (systemIcon, message): (String, String) = switch store.sharedContentTab {
+        case .media: ("photo.on.rectangle", ClarityStrings.inspectorSharedEmptyMedia)
+        case .files: ("doc", ClarityStrings.inspectorSharedEmptyFiles)
+        case .links: ("link", ClarityStrings.inspectorSharedEmptyLinks)
+        }
+        return VStack(spacing: ClarityTokens.Space.s8) {
+            Image(systemName: systemIcon)
+                .font(.system(size: 26, weight: .light))
+                .foregroundStyle(ClarityTokens.Colors.textTertiary)
+            Text(message)
+                .font(ClarityTokens.Typography.bodySmall.font)
+                .foregroundStyle(ClarityTokens.Colors.textSecondary)
+                .multilineTextAlignment(.center)
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.top, 48)
+    }
+
+    private var sharedMediaGrid: some View {
+        let columns = [
+            GridItem(.flexible(), spacing: 6),
+            GridItem(.flexible(), spacing: 6),
+            GridItem(.flexible(), spacing: 6)
+        ]
+        return LazyVGrid(columns: columns, spacing: 6) {
+            ForEach(Array(store.sharedContentItems.enumerated()), id: \.offset) { _, item in
+                if let mxc = item.mxcUri {
+                    let isVideo = (item.mediaKind == .video) || (item.mimeType ?? "").hasPrefix("video/")
+                    Button {
+                        store.lightboxMedia = LightboxMediaItem(
+                            mxcUri: mxc,
+                            filename: item.filename,
+                            mimeType: item.mimeType,
+                            isVideo: isVideo,
+                            messageId: item.messageId,
+                            senderName: item.senderName,
+                            timestampMs: item.timestampMs
+                        )
+                    } label: {
+                        ZStack(alignment: .bottomTrailing) {
+                            Color.clear
+                                .aspectRatio(1, contentMode: .fit)
+                                .overlay {
+                                    CachedMediaImageView(
+                                        mxcUri: mxc,
+                                        maxWidth: 120,
+                                        maxHeight: 120,
+                                        store: store
+                                    )
+                                    .scaledToFill()
+                                }
+                                .clipped()
+                                .background(ClarityTokens.Colors.surfaceRaised)
+                                .clipShape(
+                                    RoundedRectangle(cornerRadius: ClarityTokens.Radius.r6, style: .continuous)
+                                )
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: ClarityTokens.Radius.r6, style: .continuous)
+                                        .strokeBorder(ClarityTokens.Colors.separator, lineWidth: 0.75)
+                                )
+
+                            if isVideo {
+                                HStack(spacing: 3) {
+                                    Image(systemName: "play.fill")
+                                        .font(.system(size: 8, weight: .bold))
+                                    if let ms = item.durationMs, ms > 0 {
+                                        Text(formatDurationLabel(ms: ms))
+                                            .font(.system(size: 10, weight: .semibold).monospacedDigit())
+                                    }
+                                }
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 2)
+                                .background(Color.black.opacity(0.62), in: Capsule(style: .circular))
+                                .padding(4)
+                            }
+                        }
+                    }
+                    .buttonStyle(.plain)
+                    .help(item.filename ?? "View media")
+                }
+            }
+        }
+    }
+
+    private var sharedFilesList: some View {
+        LazyVStack(spacing: ClarityTokens.Space.s8) {
+            ForEach(Array(store.sharedContentItems.enumerated()), id: \.offset) { _, item in
+                Button {
+                    guard let mxc = item.mxcUri else { return }
+                    let capturedEpoch = store.sessionEpoch
+                    Task { @MainActor in
+                        do {
+                            #if os(macOS)
+                            guard let openURL = try await AttachmentFileActions.resolveAndStageCopy(
+                                mxcUri: mxc,
+                                filename: item.filename,
+                                mimeType: item.mimeType,
+                                store: store,
+                                reuseByContentKey: true
+                            ) else { return }
+                            if !AttachmentFileActions.openStagedFileOnMac(openURL),
+                               store.sessionEpoch == capturedEpoch
+                            {
+                                store.errorBanner = "Unable to open attachment"
+                            }
+                            #elseif canImport(UIKit)
+                            guard let openURL = try await AttachmentFileActions.resolveAndStageCopy(
+                                mxcUri: mxc,
+                                filename: item.filename,
+                                mimeType: item.mimeType,
+                                store: store,
+                                reuseByContentKey: false
+                            ) else { return }
+                            _ = AttachmentFileActions.presentFileOnIOS(openURL)
+                            #endif
+                        } catch {
+                            if store.sessionEpoch == capturedEpoch {
+                                store.errorBanner = "Couldn't open file. \(UserFacingError.message(for: error))"
+                            }
+                        }
+                    }
+                } label: {
+                    HStack(spacing: 10) {
+                        ZStack {
+                            RoundedRectangle(cornerRadius: ClarityTokens.Radius.r6, style: .continuous)
+                                .fill(ClarityTokens.Colors.surfaceSelected)
+                                .frame(width: 34, height: 34)
+                            ClarityIconView(
+                                item.mediaKind == .audio ? .mediaPlay : .composerFile,
+                                size: 15,
+                                lineWidth: 1.75
+                            )
+                            .foregroundStyle(ClarityTokens.Colors.accent)
+                        }
+
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(item.filename ?? "File")
+                                .font(ClarityTokens.Typography.bodySmall.font.weight(.medium))
+                                .foregroundStyle(ClarityTokens.Colors.textPrimary)
+                                .lineLimit(1)
+                            HStack(spacing: 6) {
+                                if let size = item.sizeBytes, size > 0 {
+                                    Text(formatByteSize(size))
+                                }
+                                if let sender = nonEmpty(item.senderName) {
+                                    Text(sender)
+                                }
+                                Text(formatCompactTimestamp(item.timestampMs))
+                            }
+                            .font(ClarityTokens.Typography.badge.font)
+                            .foregroundStyle(ClarityTokens.Colors.textTertiary)
+                            .lineLimit(1)
+                        }
+                        Spacer(minLength: 4)
+                    }
+                    .padding(10)
+                    .background(
+                        ClarityTokens.Colors.surfaceRaised,
+                        in: RoundedRectangle(cornerRadius: ClarityTokens.Radius.r10, style: .continuous)
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: ClarityTokens.Radius.r10, style: .continuous)
+                            .strokeBorder(ClarityTokens.Colors.separator, lineWidth: 1)
+                    )
+                    .contentShape(RoundedRectangle(cornerRadius: ClarityTokens.Radius.r10, style: .continuous))
+                }
+                .buttonStyle(.plain)
+            }
+        }
+    }
+
+    private var sharedLinksList: some View {
+        LazyVStack(spacing: ClarityTokens.Space.s8) {
+            ForEach(Array(store.sharedContentItems.enumerated()), id: \.offset) { _, item in
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: 6) {
+                        Image(systemName: "link")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(ClarityTokens.Colors.accent)
+                        Text(item.urlDomain ?? item.url ?? "Link")
+                            .font(ClarityTokens.Typography.caption.font.weight(.semibold))
+                            .foregroundStyle(ClarityTokens.Colors.accent)
+                            .lineLimit(1)
+                        Spacer()
+                        Button {
+                            store.jumpToMessage(id: item.messageId)
+                        } label: {
+                            Text("Jump")
+                                .font(ClarityTokens.Typography.badge.font)
+                                .foregroundStyle(ClarityTokens.Colors.textSecondary)
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 2)
+                                .background(
+                                    ClarityTokens.Colors.surfaceCanvas,
+                                    in: Capsule(style: .circular)
+                                )
+                                .overlay(
+                                    Capsule(style: .circular)
+                                        .strokeBorder(ClarityTokens.Colors.separator, lineWidth: 0.75)
+                                )
+                        }
+                        .buttonStyle(.plain)
+                        .help("Jump to message")
+                    }
+
+                    if let rawUrl = item.url, let parsedUrl = normalizedExternalURL(rawUrl) {
+                        Button {
+                            openURL(parsedUrl)
+                        } label: {
+                            Text(rawUrl)
+                                .font(ClarityTokens.Typography.caption.font)
+                                .foregroundStyle(ClarityTokens.Colors.textPrimary)
+                                .lineLimit(2)
+                                .multilineTextAlignment(.leading)
+                        }
+                        .buttonStyle(.plain)
+                    }
+
+                    if let snippet = nonEmpty(item.textSnippet) {
+                        Text(snippet)
+                            .font(ClarityTokens.Typography.caption.font)
+                            .foregroundStyle(ClarityTokens.Colors.textSecondary)
+                            .lineLimit(2)
+                    }
+
+                    HStack(spacing: 6) {
+                        if let sender = nonEmpty(item.senderName) {
+                            Text(sender)
+                        }
+                        Text(formatCompactTimestamp(item.timestampMs))
+                    }
+                    .font(ClarityTokens.Typography.badge.font)
+                    .foregroundStyle(ClarityTokens.Colors.textTertiary)
+                }
+                .padding(10)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(
+                    ClarityTokens.Colors.surfaceRaised,
+                    in: RoundedRectangle(cornerRadius: ClarityTokens.Radius.r10, style: .continuous)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: ClarityTokens.Radius.r10, style: .continuous)
+                        .strokeBorder(ClarityTokens.Colors.separator, lineWidth: 1)
+                )
+            }
+        }
+    }
+
+    private func formatDurationLabel(ms: UInt64) -> String {
+        let totalSeconds = Int(ms / 1000)
+        return String(format: "%d:%02d", totalSeconds / 60, totalSeconds % 60)
+    }
+
+    private func formatByteSize(_ bytes: UInt64) -> String {
+        ByteCountFormatter.string(fromByteCount: Int64(bytes), countStyle: .file)
     }
 
     // MARK: - Server-Side Search

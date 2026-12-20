@@ -1,6 +1,8 @@
 import AlkemioFFI
 import Foundation
+import ImageIO
 import Observation
+import UniformTypeIdentifiers
 
 /// Weak bridge implementing `FfiEventListener` so Rust's event task never retains `MessengerStore`.
 /// Tagged with the owning subscription epoch so late events from a cancelled subscription can
@@ -187,6 +189,17 @@ public extension FfiAppPreferences {
             playSoundInOpenChat: false,
             muteSoundsInCall: true,
             badgeMode: .unreadMessages
+        )
+    }
+}
+
+public extension FfiAccountPrivacySettings {
+    static var defaultSettings: FfiAccountPrivacySettings {
+        FfiAccountPrivacySettings(
+            chatContact: .anyRegistered,
+            allowEmailContact: true,
+            profileVisibility: .registered,
+            showContributionRolesPublicly: true
         )
     }
 }
@@ -382,7 +395,31 @@ public final class MessengerStore {
     public var isLoadingInspectorDirectPeerProfile: Bool = false
     public var isLoadingProfile: Bool = false
     public var isSavingProfile: Bool = false
+    public var isUploadingMyAvatar: Bool = false
     public var profileError: String?
+    var uploadMyAvatarOverride: ((Data, String, String, Double?) async throws -> FfiActorProfile)?
+    var removeMyAvatarOverride: (() async throws -> FfiActorProfile)?
+
+    /// Alkemio account-level privacy & contactability settings (`WP-UI5`, synced across web & apps).
+    public var accountPrivacySettings: FfiAccountPrivacySettings?
+    public var isLoadingAccountPrivacySettings: Bool = false
+    public var isSavingAccountPrivacySettings: Bool = false
+    public var accountPrivacyError: String?
+    private var lastCommittedAccountPrivacy: FfiAccountPrivacySettings?
+    private var isWritingAccountPrivacy: Bool = false
+    private var pendingAccountPrivacyWrite: FfiAccountPrivacySettings?
+    private var accountPrivacyWriteEpoch: UInt64 = 0
+    var accountPrivacyLoaderOverride: (() async throws -> FfiAccountPrivacySettings)?
+    var accountPrivacyWriterOverride: ((FfiAccountPrivacySettings) async throws -> FfiAccountPrivacySettings)?
+
+    /// Full paged shared content index (`Media | Files | Links`) for the active room (`WP-UI5`).
+    public var sharedContentTab: FfiSharedContentKind = .media
+    public var sharedContentCounts: FfiSharedContentCounts = FfiSharedContentCounts(mediaCount: 0, filesCount: 0, linksCount: 0)
+    public var sharedContentItems: [FfiSharedContentItem] = []
+    public var sharedContentHasMore: Bool = false
+    public var isLoadingSharedContent: Bool = false
+    var sharedContentCountsOverride: ((String) throws -> FfiSharedContentCounts)?
+    var sharedContentListOverride: ((String, FfiSharedContentKind, Int64?, UInt32) throws -> [FfiSharedContentItem])?
     private var inspectorDirectPeerProfileCache: [String: FfiActorProfile] = [:]
     private var inspectorDirectPeerProfileRequestEpoch: UInt64 = 0
     private var inspectorDirectPeerProfileTask: Task<Void, Never>?
@@ -1490,6 +1527,20 @@ public final class MessengerStore {
         isWritingAppPreferences = false
         pendingAppPreferencesWrite = nil
         appPreferencesWriteEpoch &+= 1
+        isUploadingMyAvatar = false
+        accountPrivacySettings = nil
+        lastCommittedAccountPrivacy = nil
+        isLoadingAccountPrivacySettings = false
+        isSavingAccountPrivacySettings = false
+        accountPrivacyError = nil
+        isWritingAccountPrivacy = false
+        pendingAccountPrivacyWrite = nil
+        accountPrivacyWriteEpoch &+= 1
+        sharedContentTab = .media
+        sharedContentCounts = FfiSharedContentCounts(mediaCount: 0, filesCount: 0, linksCount: 0)
+        sharedContentItems = []
+        sharedContentHasMore = false
+        isLoadingSharedContent = false
         isLoadingProfile = false
         isSavingProfile = false
         profileError = nil
@@ -1528,6 +1579,11 @@ public final class MessengerStore {
                 refreshCachedTimeline(for: roomId)
                 if case .thread(let rootId) = inspectorMode {
                     refreshCachedThread(roomId: roomId, rootId: rootId)
+                } else if inspectorMode == .roomInfo {
+                    refreshSharedContentCounts(for: roomId)
+                } else if inspectorMode == .sharedMedia {
+                    refreshSharedContentCounts(for: roomId)
+                    loadSharedContent(for: roomId, kind: sharedContentTab, reset: true)
                 }
             } else {
                 invalidateTimelineMemoryCache(forRoomId: roomId)
@@ -1538,6 +1594,11 @@ public final class MessengerStore {
                 refreshCachedTimeline(for: roomId)
                 if case .thread(let rootId) = inspectorMode {
                     refreshCachedThread(roomId: roomId, rootId: rootId)
+                } else if inspectorMode == .roomInfo {
+                    refreshSharedContentCounts(for: roomId)
+                } else if inspectorMode == .sharedMedia {
+                    refreshSharedContentCounts(for: roomId)
+                    loadSharedContent(for: roomId, kind: sharedContentTab, reset: true)
                 }
             } else {
                 invalidateTimelineMemoryCache(forRoomId: roomId)
@@ -2405,8 +2466,11 @@ public final class MessengerStore {
             }
         }
         invalidateInspectorDirectPeerProfileForRoomSwitch(to: roomId)
+        refreshSharedContentCounts(for: roomId)
         if inspectorMode == .roomInfo {
             scheduleInspectorDirectPeerProfileLoad(for: roomId)
+        } else if inspectorMode == .sharedMedia {
+            loadSharedContent(for: roomId, kind: sharedContentTab, reset: true)
         }
         Task {
             await hydrateRoomHistory(roomId: roomId, paginateOlder: false)
@@ -4078,6 +4142,10 @@ public final class MessengerStore {
             if mode == .roomInfo, let roomId = selectedRoomId {
                 Task { await loadMembers(for: roomId) }
                 scheduleInspectorDirectPeerProfileLoad(for: roomId)
+                refreshSharedContentCounts(for: roomId)
+            } else if mode == .sharedMedia, let roomId = selectedRoomId {
+                refreshSharedContentCounts(for: roomId)
+                loadSharedContent(for: roomId, kind: sharedContentTab, reset: true)
             } else {
                 inspectorDirectPeerProfileTask?.cancel()
                 inspectorDirectPeerProfileTask = nil
@@ -6436,6 +6504,7 @@ public final class MessengerStore {
     }
 
     public func refreshAppPreferences() {
+        guard !isWritingAppPreferences, pendingAppPreferencesWrite == nil else { return }
         guard let client else { return }
         if let prefs = try? client.appPreferences() {
             applyLoadedAppPreferences(prefs, fromRemoteEvent: false, commitAsAuthoritative: true)
@@ -6627,6 +6696,383 @@ public final class MessengerStore {
             selectRoom(roomUuid)
         }
         return target
+    }
+
+    // MARK: - Own Profile Avatar, Alkemio Account Privacy & Shared Content (WP-UI5)
+
+    @discardableResult
+    public func uploadMyAvatar(fromFileURL url: URL) async -> Bool {
+        let scoped = url.startAccessingSecurityScopedResource()
+        defer {
+            if scoped {
+                url.stopAccessingSecurityScopedResource()
+            }
+        }
+        do {
+            let bytes = try Data(contentsOf: url)
+            guard !bytes.isEmpty else {
+                profileError = "The selected image file is empty."
+                return false
+            }
+            let mimeType = Self.detectAvatarMimeType(for: url)
+            guard ["image/png", "image/jpeg", "image/webp"].contains(mimeType) else {
+                profileError = "Please choose a PNG, JPEG, or WebP image."
+                return false
+            }
+            let aspectRatio = Self.extractImageAspectRatio(from: bytes)
+            let filename = url.lastPathComponent.isEmpty ? "avatar.png" : url.lastPathComponent
+            return await uploadMyAvatar(
+                bytes: bytes,
+                mimeType: mimeType,
+                filename: filename,
+                aspectRatio: aspectRatio
+            )
+        } catch {
+            profileError = describeError(error)
+            return false
+        }
+    }
+
+    @discardableResult
+    public func uploadMyAvatar(
+        bytes: Data,
+        mimeType: String,
+        filename: String,
+        aspectRatio: Double? = nil
+    ) async -> Bool {
+        guard sessionState == .signedIn, client != nil || uploadMyAvatarOverride != nil else {
+            return false
+        }
+        guard !isUploadingMyAvatar else { return false }
+
+        let clientBox = ClientBox(client)
+        let opId = beginProfileOperation()
+        defer {
+            clientBox.client = nil
+            endProfileOperation(opId)
+        }
+
+        let capturedSession = sessionEpoch
+        profileRequestEpoch &+= 1
+        let capturedProfile = profileRequestEpoch
+        isUploadingMyAvatar = true
+        profileError = nil
+
+        do {
+            let updated: FfiActorProfile?
+            if let override = uploadMyAvatarOverride {
+                updated = try await override(bytes, mimeType, filename, aspectRatio)
+            } else {
+                updated = try await clientBox.client?.uploadMyAvatar(
+                    bytes: bytes,
+                    mimeType: mimeType,
+                    filename: filename,
+                    aspectRatio: aspectRatio
+                )
+            }
+            guard sessionEpoch == capturedSession else {
+                return false
+            }
+            isUploadingMyAvatar = false
+            guard let updated else {
+                return false
+            }
+            profileSaveCompletedEpoch &+= 1
+            myProfileEpoch &+= 1
+            let capturedSelfEpoch = myProfileEpoch
+            myProfile = updated
+            if inspectedProfile?.id == updated.id || inspectedProfile?.isSelf == true {
+                inspectedProfile = updated
+            }
+            if updated.avatarMxcUri == nil, let hydrationClient = clientBox.client {
+                hydrateProfileAvatar(
+                    actorId: updated.id,
+                    expectedAvatarFileId: updated.avatarFileId,
+                    sessionEpoch: capturedSession,
+                    profileEpoch: capturedProfile,
+                    selfProfileEpoch: capturedSelfEpoch,
+                    client: hydrationClient
+                )
+            }
+            return true
+        } catch {
+            if sessionEpoch == capturedSession {
+                isUploadingMyAvatar = false
+                profileError = describeError(error)
+            }
+            return false
+        }
+    }
+
+    @discardableResult
+    public func removeMyAvatar() async -> Bool {
+        guard sessionState == .signedIn, client != nil || removeMyAvatarOverride != nil else {
+            return false
+        }
+        guard !isUploadingMyAvatar else { return false }
+
+        let clientBox = ClientBox(client)
+        let opId = beginProfileOperation()
+        defer {
+            clientBox.client = nil
+            endProfileOperation(opId)
+        }
+
+        let capturedSession = sessionEpoch
+        profileRequestEpoch &+= 1
+        isUploadingMyAvatar = true
+        profileError = nil
+
+        do {
+            let updated: FfiActorProfile?
+            if let override = removeMyAvatarOverride {
+                updated = try await override()
+            } else {
+                updated = try await clientBox.client?.removeMyAvatar()
+            }
+            guard sessionEpoch == capturedSession else {
+                return false
+            }
+            isUploadingMyAvatar = false
+            guard let updated else {
+                return false
+            }
+            profileSaveCompletedEpoch &+= 1
+            myProfileEpoch &+= 1
+            myProfile = updated
+            if inspectedProfile?.id == updated.id || inspectedProfile?.isSelf == true {
+                inspectedProfile = updated
+            }
+            return true
+        } catch {
+            if sessionEpoch == capturedSession {
+                isUploadingMyAvatar = false
+                profileError = describeError(error)
+            }
+            return false
+        }
+    }
+
+    private static func detectAvatarMimeType(for url: URL) -> String {
+        if let type = UTType(filenameExtension: url.pathExtension),
+           let mime = type.preferredMIMEType?.lowercased()
+        {
+            return mime
+        }
+        switch url.pathExtension.lowercased() {
+        case "png": return "image/png"
+        case "jpg", "jpeg": return "image/jpeg"
+        case "webp": return "image/webp"
+        default: return "application/octet-stream"
+        }
+    }
+
+    private static func extractImageAspectRatio(from data: Data) -> Double? {
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil),
+              let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+              let width = props[kCGImagePropertyPixelWidth] as? NSNumber,
+              let height = props[kCGImagePropertyPixelHeight] as? NSNumber,
+              height.doubleValue > 0,
+              width.doubleValue > 0
+        else {
+            return nil
+        }
+        return width.doubleValue / height.doubleValue
+    }
+
+    public func loadAccountPrivacySettings() async {
+        guard sessionState == .signedIn, client != nil || accountPrivacyLoaderOverride != nil else {
+            return
+        }
+        let clientBox = ClientBox(client)
+        let opId = beginProfileOperation()
+        defer {
+            clientBox.client = nil
+            endProfileOperation(opId)
+        }
+
+        let capturedSession = sessionEpoch
+        let capturedWriteEpoch = accountPrivacyWriteEpoch
+        isLoadingAccountPrivacySettings = true
+        accountPrivacyError = nil
+
+        do {
+            let loaded: FfiAccountPrivacySettings?
+            if let override = accountPrivacyLoaderOverride {
+                loaded = try await override()
+            } else {
+                loaded = try await clientBox.client?.getAccountPrivacySettings()
+            }
+            guard sessionEpoch == capturedSession else { return }
+            isLoadingAccountPrivacySettings = false
+            guard let loaded else { return }
+            if accountPrivacyWriteEpoch == capturedWriteEpoch
+                && !isWritingAccountPrivacy
+                && pendingAccountPrivacyWrite == nil
+            {
+                accountPrivacySettings = loaded
+                lastCommittedAccountPrivacy = loaded
+            }
+        } catch {
+            if sessionEpoch == capturedSession {
+                isLoadingAccountPrivacySettings = false
+                accountPrivacyError = describeError(error)
+            }
+        }
+    }
+
+    public func updateAccountPrivacySettings(_ next: FfiAccountPrivacySettings) async {
+        guard sessionState == .signedIn, client != nil || accountPrivacyWriterOverride != nil else {
+            return
+        }
+        if lastCommittedAccountPrivacy == nil {
+            lastCommittedAccountPrivacy = accountPrivacySettings
+        }
+        accountPrivacySettings = next
+        accountPrivacyError = nil
+        accountPrivacyWriteEpoch &+= 1
+
+        if isWritingAccountPrivacy {
+            pendingAccountPrivacyWrite = next
+            return
+        }
+
+        let capturedSession = sessionEpoch
+        isWritingAccountPrivacy = true
+        isSavingAccountPrivacySettings = true
+        var target: FfiAccountPrivacySettings? = next
+
+        defer {
+            if sessionEpoch == capturedSession {
+                isWritingAccountPrivacy = false
+                isSavingAccountPrivacySettings = false
+            }
+        }
+
+        while let current = target {
+            pendingAccountPrivacyWrite = nil
+            let clientBox = ClientBox(client)
+            let opId = beginProfileOperation()
+            do {
+                let committed: FfiAccountPrivacySettings?
+                if let override = accountPrivacyWriterOverride {
+                    committed = try await override(current)
+                } else {
+                    committed = try await clientBox.client?.updateAccountPrivacySettings(settings: current)
+                }
+                clientBox.client = nil
+                endProfileOperation(opId)
+                guard sessionEpoch == capturedSession else { return }
+                if let committed {
+                    lastCommittedAccountPrivacy = committed
+                    if pendingAccountPrivacyWrite == nil {
+                        accountPrivacySettings = committed
+                    }
+                }
+            } catch {
+                clientBox.client = nil
+                endProfileOperation(opId)
+                guard sessionEpoch == capturedSession else { return }
+                accountPrivacyError = describeError(error)
+                if pendingAccountPrivacyWrite == nil {
+                    // Refresh authoritative server state so partial GraphQL commits never drift.
+                    let refreshBox = ClientBox(client)
+                    let refreshOpId = beginProfileOperation()
+                    let refreshed: FfiAccountPrivacySettings?
+                    do {
+                        if let loader = accountPrivacyLoaderOverride {
+                            refreshed = try await loader()
+                        } else {
+                            refreshed = try await refreshBox.client?.getAccountPrivacySettings()
+                        }
+                    } catch {
+                        refreshed = nil
+                    }
+                    refreshBox.client = nil
+                    endProfileOperation(refreshOpId)
+                    guard sessionEpoch == capturedSession else { return }
+                    if pendingAccountPrivacyWrite == nil {
+                        if let refreshed {
+                            lastCommittedAccountPrivacy = refreshed
+                            accountPrivacySettings = refreshed
+                        } else if let fallback = lastCommittedAccountPrivacy {
+                            accountPrivacySettings = fallback
+                        }
+                    }
+                }
+            }
+            target = pendingAccountPrivacyWrite
+        }
+    }
+
+    public func refreshSharedContentCounts(for roomId: String) {
+        guard selectedRoomId == roomId else { return }
+        do {
+            if let override = sharedContentCountsOverride {
+                sharedContentCounts = try override(roomId)
+            } else if let client {
+                sharedContentCounts = try client.roomSharedContentCounts(roomUuid: roomId)
+            }
+        } catch {
+            // Non-fatal: keep existing counts if local index query fails.
+        }
+    }
+
+    public func loadSharedContent(
+        for roomId: String,
+        kind: FfiSharedContentKind,
+        reset: Bool = true
+    ) {
+        guard selectedRoomId == roomId else { return }
+        let pageLimit: UInt32 = 30
+        let beforeTsMs: Int64? = reset ? nil : sharedContentItems.last?.timestampMs
+        isLoadingSharedContent = true
+        defer { isLoadingSharedContent = false }
+
+        do {
+            let page: [FfiSharedContentItem]
+            if let override = sharedContentListOverride {
+                page = try override(roomId, kind, beforeTsMs, pageLimit)
+            } else if let client {
+                page = try client.listRoomSharedContent(
+                    roomUuid: roomId,
+                    kind: kind,
+                    beforeTsMs: beforeTsMs,
+                    limit: pageLimit
+                )
+            } else {
+                page = []
+            }
+            guard selectedRoomId == roomId else { return }
+            if reset {
+                sharedContentTab = kind
+                sharedContentItems = page
+            } else if sharedContentTab == kind {
+                var existingKeys = Set(sharedContentItems.map { sharedContentItemKey($0) })
+                for item in page {
+                    let key = sharedContentItemKey(item)
+                    if existingKeys.insert(key).inserted {
+                        sharedContentItems.append(item)
+                    }
+                }
+            }
+            sharedContentHasMore = page.count >= Int(pageLimit)
+        } catch {
+            errorBanner = describeError(error)
+        }
+    }
+
+    public func openSharedContent(tab: FfiSharedContentKind) {
+        sharedContentTab = tab
+        inspectorMode = .sharedMedia
+        if let roomId = selectedRoomId {
+            refreshSharedContentCounts(for: roomId)
+            loadSharedContent(for: roomId, kind: tab, reset: true)
+        }
+    }
+
+    private func sharedContentItemKey(_ item: FfiSharedContentItem) -> String {
+        "\(item.messageId)|\(item.mxcUri ?? "")|\(item.url ?? "")"
     }
 
     public func openActorProfile(actorId: String) async {

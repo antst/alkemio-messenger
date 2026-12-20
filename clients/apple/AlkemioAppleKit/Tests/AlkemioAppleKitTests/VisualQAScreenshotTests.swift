@@ -997,6 +997,292 @@ final class VisualQAScreenshotTests: XCTestCase {
         .frame(width: Self.canvasSize.width, height: Self.canvasSize.height)
     }
 
+    // MARK: - Slice 5 Visual QA Capture (`ALKEMIO_CAPTURE_SLICE5_QA=1`)
+
+    func testCaptureSlice5VisualQABundle() async throws {
+        guard ProcessInfo.processInfo.environment["ALKEMIO_CAPTURE_SLICE5_QA"] == "1" else {
+            return
+        }
+
+        let outputDir = URL(fileURLWithPath: "/tmp/alkemio-slice5-visual-qa", isDirectory: true)
+        try FileManager.default.createDirectory(at: outputDir, withIntermediateDirectories: true)
+
+        let store = MessengerStore(
+            dataDir: FileManager.default.temporaryDirectory
+                .appendingPathComponent("alkemio-slice5-qa-\(UUID().uuidString)")
+                .path,
+            secureStore: VisualQAInMemorySecureStore(),
+            oauthAuthorizer: VisualQANoopOAuthAuthorizer()
+        )
+
+        // Synthetic local thumbnails for avatar & 6 shared media tiles (zero prod data).
+        let palette: [(NSColor, NSColor, String)] = [
+            (NSColor(srgbRed: 0.08, green: 0.44, blue: 0.54, alpha: 1), NSColor(srgbRed: 0.14, green: 0.66, blue: 0.72, alpha: 1), "EV"),
+            (NSColor(srgbRed: 0.12, green: 0.36, blue: 0.58, alpha: 1), NSColor(srgbRed: 0.24, green: 0.58, blue: 0.80, alpha: 1), "01"),
+            (NSColor(srgbRed: 0.10, green: 0.46, blue: 0.38, alpha: 1), NSColor(srgbRed: 0.22, green: 0.68, blue: 0.52, alpha: 1), "02"),
+            (NSColor(srgbRed: 0.46, green: 0.26, blue: 0.56, alpha: 1), NSColor(srgbRed: 0.68, green: 0.40, blue: 0.78, alpha: 1), "03"),
+            (NSColor(srgbRed: 0.58, green: 0.34, blue: 0.14, alpha: 1), NSColor(srgbRed: 0.82, green: 0.56, blue: 0.24, alpha: 1), "04"),
+            (NSColor(srgbRed: 0.22, green: 0.28, blue: 0.44, alpha: 1), NSColor(srgbRed: 0.38, green: 0.46, blue: 0.68, alpha: 1), "05"),
+            (NSColor(srgbRed: 0.16, green: 0.40, blue: 0.48, alpha: 1), NSColor(srgbRed: 0.30, green: 0.64, blue: 0.70, alpha: 1), "06"),
+        ]
+
+        let assetDir = outputDir.appendingPathComponent("assets", isDirectory: true)
+        try FileManager.default.createDirectory(at: assetDir, withIntermediateDirectories: true)
+
+        func writeTilePNG(index: Int, filename: String) throws -> URL {
+            let (c1, c2, label) = palette[index]
+            let size = NSSize(width: 320, height: 320)
+            let img = NSImage(size: size)
+            img.lockFocus()
+            NSGradient(starting: c1, ending: c2)?.draw(in: NSRect(origin: .zero, size: size), angle: -40)
+            let attrs: [NSAttributedString.Key: Any] = [
+                .font: NSFont.systemFont(ofSize: 72, weight: .bold),
+                .foregroundColor: NSColor.white.withAlphaComponent(0.9),
+            ]
+            let text = NSAttributedString(string: label, attributes: attrs)
+            let textSize = text.size()
+            text.draw(at: NSPoint(x: (size.width - textSize.width) / 2, y: (size.height - textSize.height) / 2))
+            img.unlockFocus()
+            let url = assetDir.appendingPathComponent(filename)
+            if let tiff = img.tiffRepresentation,
+               let rep = NSBitmapImageRep(data: tiff),
+               let png = rep.representation(using: .png, properties: [:])
+            {
+                try png.write(to: url)
+            }
+            return url
+        }
+
+        let avatarMxc = "mxc://alkem.io/qa-elena-avatar"
+        let avatarURL = try writeTilePNG(index: 0, filename: "avatar.png")
+        store.cachedMediaPaths["\(avatarMxc)|128x128"] = avatarURL
+        store.cachedMediaPaths["\(avatarMxc)|96x96"] = avatarURL
+        store.cachedMediaPaths["\(avatarMxc)|0x0"] = avatarURL
+
+        let selfProfile = FfiActorProfile(
+            id: "actor-elena",
+            isSelf: true,
+            actorType: "User",
+            kind: .user,
+            handle: "elena",
+            displayName: "Elena Vance",
+            tagline: "Design Systems Lead · Alkemio Clarity",
+            description: "Crafting calm, native collaboration tools across macOS, iOS, Android, and Linux.",
+            avatarFileId: "file-elena-avatar",
+            avatarMxcUri: avatarMxc,
+            avatarMonogram: "EV",
+            avatarColorIndex: 0,
+            locationCity: "Amsterdam",
+            locationCountry: "Netherlands",
+            locationDisplay: "Amsterdam, Netherlands",
+            firstName: "Elena",
+            lastName: "Vance",
+            email: "elena@alkem.io",
+            phone: "+31 20 555 0148",
+            skills: ["Design Systems", "SwiftUI", "Accessibility"],
+            keywords: ["Clarity", "Typography"],
+            agentKind: nil,
+            knowledgeDescription: nil,
+            legalName: nil,
+            domain: nil,
+            website: nil,
+            contactEmail: nil,
+            links: [],
+            can: FfiActorCapabilities(read: true, update: true, delete: false, message: true, invite: true)
+        )
+        store.myProfile = selfProfile
+        store.inspectedProfile = selfProfile
+        store.accountPrivacySettings = FfiAccountPrivacySettings(
+            chatContact: .anyRegistered,
+            allowEmailContact: true,
+            profileVisibility: .registered,
+            showContributionRolesPublicly: true
+        )
+
+        // 16: Own Profile Edit with Avatar Choose/Remove (Light & Dark)
+        let profileEditView = ActorProfileSheet(store: store, initialIsEditing: true)
+        try capture(profileEditView, name: "16-profile-edit-avatar-light.png", appearance: .aqua, to: outputDir, size: CGSize(width: 480, height: 560))
+        try capture(profileEditView, name: "16-profile-edit-avatar-dark.png", appearance: .darkAqua, to: outputDir, size: CGSize(width: 480, height: 560))
+
+        // 17: Settings -> Privacy & Account (2-Card This App + Alkemio Account Privacy + Profile Photo)
+        let settingsPrivacyView = SettingsSheetView(
+            store: store,
+            initialTab: .privacy,
+            isEmbeddedWindow: true
+        )
+        try capture(settingsPrivacyView, name: "17-settings-privacy-account-light.png", appearance: .aqua, to: outputDir, size: CGSize(width: 780, height: 700))
+        try capture(settingsPrivacyView, name: "17-settings-privacy-account-dark.png", appearance: .darkAqua, to: outputDir, size: CGSize(width: 780, height: 700))
+
+        // 18: Inspector Shared Content (Media Grid Light + Links List Dark)
+        let roomId = "room-clarity-design"
+        store.selectedRoomId = roomId
+        store.rooms = [
+            FfiRoomSummary(
+                id: roomId,
+                matrixRoomId: "!\(roomId):alkem.io",
+                kind: .group,
+                title: "Product Design",
+                topic: "Clarity design system",
+                avatarMxc: nil,
+                avatarMonogram: "PD",
+                avatarColorIndex: 2,
+                unreadCount: 0,
+                highlightCount: 0,
+                lastMessageId: nil,
+                lastMessagePreview: nil,
+                lastMessageTsMs: 1_766_200_000_000,
+                typingActorIds: [],
+                typingNames: [],
+                isPinned: false,
+                isMuted: false,
+                isArchived: false,
+                isMarkedUnread: false,
+                draftText: nil,
+                peerPresence: nil,
+                fullyReadEventId: nil,
+                fullyReadUpToTsMs: nil,
+                peerReadEventId: nil,
+                peerReadUpToTsMs: nil,
+                directPeerId: nil,
+                isVirtualContributor: false,
+                canEditInfo: true,
+                canInvite: true,
+                canKickBan: true,
+                canManageRoles: true,
+                canResetConversation: false,
+                activeCallId: nil,
+                activeCallParticipants: [],
+                activeCallMemberships: [],
+                folderIds: []
+            )
+        ]
+        store.sharedContentCounts = FfiSharedContentCounts(mediaCount: 6, filesCount: 3, linksCount: 4)
+        store.inspectorMode = .sharedMedia
+
+        var mediaItems: [FfiSharedContentItem] = []
+        for idx in 1...6 {
+            let mxc = "mxc://alkem.io/qa-shared-\(idx)"
+            let tileURL = try writeTilePNG(index: idx, filename: "tile-\(idx).png")
+            store.cachedMediaPaths["\(mxc)|240x240"] = tileURL
+            store.cachedMediaPaths["\(mxc)|0x0"] = tileURL
+            let isVid = (idx == 3)
+            mediaItems.append(
+                FfiSharedContentItem(
+                    messageId: "msg-media-\(idx)",
+                    roomId: roomId,
+                    senderId: "actor-\(idx)",
+                    senderName: idx.isMultiple(of: 2) ? "Marcus Chen" : "Sofia Lind",
+                    timestampMs: Int64(1_766_200_000_000 - idx * 3_600_000),
+                    kind: .media,
+                    mediaKind: isVid ? .video : .image,
+                    mxcUri: mxc,
+                    mimeType: isVid ? "video/mp4" : "image/png",
+                    filename: isVid ? "clarity-walkthrough.mp4" : "mockup-0\(idx).png",
+                    width: 1200,
+                    height: 900,
+                    sizeBytes: isVid ? 4_200_000 : 380_000,
+                    durationMs: isVid ? 42_000 : nil,
+                    isVoiceNote: false,
+                    url: nil,
+                    urlDomain: nil,
+                    textSnippet: nil
+                )
+            )
+        }
+        store.sharedContentTab = .media
+        store.sharedContentItems = mediaItems
+        store.sharedContentHasMore = true
+
+        let inspectorView = InspectorView(store: store)
+        try capture(inspectorView, name: "18-inspector-shared-media-light.png", appearance: .aqua, to: outputDir, size: CGSize(width: 360, height: 760))
+
+        store.sharedContentTab = .links
+        store.sharedContentHasMore = false
+        store.sharedContentItems = [
+            FfiSharedContentItem(
+                messageId: "msg-link-1",
+                roomId: roomId,
+                senderId: "actor-2",
+                senderName: "Sofia Lind",
+                timestampMs: 1_766_198_000_000,
+                kind: .links,
+                mediaKind: nil,
+                mxcUri: nil,
+                mimeType: nil,
+                filename: nil,
+                width: nil,
+                height: nil,
+                sizeBytes: nil,
+                durationMs: nil,
+                isVoiceNote: false,
+                url: "https://alkem.io/hubs/clarity-design/tokens",
+                urlDomain: "alkem.io",
+                textSnippet: "Updated spacing & surface tokens for Slice 5 across macOS and Qt."
+            ),
+            FfiSharedContentItem(
+                messageId: "msg-link-2",
+                roomId: roomId,
+                senderId: "actor-3",
+                senderName: "Marcus Chen",
+                timestampMs: 1_766_180_000_000,
+                kind: .links,
+                mediaKind: nil,
+                mxcUri: nil,
+                mimeType: nil,
+                filename: nil,
+                width: nil,
+                height: nil,
+                sizeBytes: nil,
+                durationMs: nil,
+                isVoiceNote: false,
+                url: "https://developer.apple.com/design/human-interface-guidelines/settings",
+                urlDomain: "developer.apple.com",
+                textSnippet: "Reference for macOS grouped Settings layout & account privacy toggles."
+            ),
+            FfiSharedContentItem(
+                messageId: "msg-link-3",
+                roomId: roomId,
+                senderId: "actor-4",
+                senderName: "Priya Patel",
+                timestampMs: 1_766_150_000_000,
+                kind: .links,
+                mediaKind: nil,
+                mxcUri: nil,
+                mimeType: nil,
+                filename: nil,
+                width: nil,
+                height: nil,
+                sizeBytes: nil,
+                durationMs: nil,
+                isVoiceNote: false,
+                url: "https://figma.com/file/clarity-inspector-v5",
+                urlDomain: "figma.com",
+                textSnippet: "Final 3-column Shared Media grid & Links list specs."
+            ),
+            FfiSharedContentItem(
+                messageId: "msg-link-4",
+                roomId: roomId,
+                senderId: "actor-5",
+                senderName: "Lucas Meyer",
+                timestampMs: 1_766_110_000_000,
+                kind: .links,
+                mediaKind: nil,
+                mxcUri: nil,
+                mimeType: nil,
+                filename: nil,
+                width: nil,
+                height: nil,
+                sizeBytes: nil,
+                durationMs: nil,
+                isVoiceNote: false,
+                url: "https://alkem.io/challenges/open-collaboration",
+                urlDomain: "alkem.io",
+                textSnippet: "Public challenge hub preview for testing contactability rules."
+            ),
+        ]
+        try capture(inspectorView, name: "18-inspector-shared-links-dark.png", appearance: .darkAqua, to: outputDir, size: CGSize(width: 360, height: 760))
+    }
+
     // MARK: - Synthetic Asset Generators
 
     private func makeSyntheticLandscapeImage(width: Int, height: Int) -> NSImage {

@@ -269,6 +269,44 @@ private final class MockAlkemioClient: AlkemioClientProtocol, @unchecked Sendabl
     func topReactionEmojis(limit: UInt32) throws -> [String] {
         Array(["👍", "❤️", "😂", "🎉", "👀", "🔥"].prefix(Int(limit)))
     }
+    func uploadMyAvatar(bytes: Data, mimeType: String, filename: String, aspectRatio: Double?) async throws -> FfiActorProfile {
+        FfiActorProfile(
+            id: "self", isSelf: true, actorType: "USER", kind: .user,
+            handle: "me", displayName: "Me", tagline: nil, description: nil,
+            avatarFileId: "file-avatar", avatarMxcUri: "mxc://alkem.io/avatar",
+            avatarMonogram: "ME", avatarColorIndex: 0, locationCity: nil,
+            locationCountry: nil, locationDisplay: nil, firstName: nil, lastName: nil,
+            email: nil, phone: nil, skills: [], keywords: [], agentKind: nil,
+            knowledgeDescription: nil, legalName: nil, domain: nil, website: nil,
+            contactEmail: nil, links: [],
+            can: FfiActorCapabilities(read: true, update: true, delete: false, message: false, invite: false)
+        )
+    }
+    func removeMyAvatar() async throws -> FfiActorProfile {
+        FfiActorProfile(
+            id: "self", isSelf: true, actorType: "USER", kind: .user,
+            handle: "me", displayName: "Me", tagline: nil, description: nil,
+            avatarFileId: nil, avatarMxcUri: nil,
+            avatarMonogram: "ME", avatarColorIndex: 0, locationCity: nil,
+            locationCountry: nil, locationDisplay: nil, firstName: nil, lastName: nil,
+            email: nil, phone: nil, skills: [], keywords: [], agentKind: nil,
+            knowledgeDescription: nil, legalName: nil, domain: nil, website: nil,
+            contactEmail: nil, links: [],
+            can: FfiActorCapabilities(read: true, update: true, delete: false, message: false, invite: false)
+        )
+    }
+    var storedAccountPrivacy: FfiAccountPrivacySettings = .defaultSettings
+    func getAccountPrivacySettings() async throws -> FfiAccountPrivacySettings { storedAccountPrivacy }
+    func updateAccountPrivacySettings(settings: FfiAccountPrivacySettings) async throws -> FfiAccountPrivacySettings {
+        storedAccountPrivacy = settings
+        return settings
+    }
+    func roomSharedContentCounts(roomUuid: String) throws -> FfiSharedContentCounts {
+        FfiSharedContentCounts(mediaCount: 0, filesCount: 0, linksCount: 0)
+    }
+    func listRoomSharedContent(roomUuid: String, kind: FfiSharedContentKind, beforeTsMs: Int64?, limit: UInt32) throws -> [FfiSharedContentItem] {
+        []
+    }
     func quickSwitcherSearch(query: String, limit: UInt32) throws -> [FfiQuickSwitcherItem] {
         let q = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let matchedRooms = rooms.filter { !$0.isArchived && (q.isEmpty || $0.title.lowercased().contains(q)) }.prefix(Int(limit)).map { room in
