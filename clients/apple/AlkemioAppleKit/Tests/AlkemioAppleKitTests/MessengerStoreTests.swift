@@ -167,6 +167,7 @@ private final class MockAlkemioClient: AlkemioClientProtocol, @unchecked Sendabl
     var bannedMembersResult: [FfiUserDirectoryEntry] = []
     var refreshedDirectPeerRooms: [String] = []
     var joinedCalls: [(roomId: String, callId: String)] = []
+    var joinCallError: Error?
     var joinCallGate: AsyncGate?
     var leftCalls: [String] = []
     var leftCallAttempts: [(roomId: String, joinToken: String)] = []
@@ -601,6 +602,9 @@ private final class MockAlkemioClient: AlkemioClientProtocol, @unchecked Sendabl
     }
     func joinCall(roomUuid: String, callId: String) async throws -> FfiLiveKitJoin {
         joinedCalls.append((roomUuid, callId))
+        if let joinCallError {
+            throw joinCallError
+        }
         let token = "join-token-\(joinedCalls.count)"
         if let joinCallGate {
             await joinCallGate.enterAndWait()
@@ -15719,6 +15723,120 @@ final class MessengerStoreTests: XCTestCase {
             "clearUserDirectorySearch must invalidate in-flight search results so Add Members dismissal cannot leak stale rows"
         )
         XCTAssertNil(store.userSearchError)
+
+        await store.signOut()
+    }
+
+    func testProdCallsMatrixRtcDefaultEmptyCallIdRotatedAcceptAndErrorFeedback() async {
+        let mock = MockAlkemioClient()
+        let mockTransport = MockCallTransport()
+        mock.restoreResult = true
+        mock.rooms = [
+            FfiRoomSummary(
+                id: "room-dm-1",
+                matrixRoomId: "!room-dm-1:alkem.io",
+                kind: .direct,
+                title: "Neil Smyth",
+                topic: nil,
+                avatarMxc: nil,
+                unreadCount: 0,
+                highlightCount: 0,
+                lastMessagePreview: nil,
+                lastMessageTsMs: nil,
+                isPinned: false,
+                isMuted: false,
+                isArchived: false,
+                draftText: nil
+            )
+        ]
+
+        let store = MessengerStore(
+            dataDir: "/tmp/alkemio-prod-calls-test",
+            callTransport: mockTransport,
+            clientFactory: { _, _ in mock }
+        )
+        await store.bootstrap()
+
+        // 1. Outgoing fresh call defaults to "" (standard MatrixRTC MSC4143 room-scoped call).
+        await store.startOrJoinCall(roomId: "room-dm-1", isVideo: true)
+        XCTAssertEqual(mock.joinedCalls.last?.roomId, "room-dm-1")
+        XCTAssertEqual(mock.joinedCalls.last?.callId, "")
+        XCTAssertEqual(store.activeCall?.callId, "")
+        await store.leaveActiveCall()
+
+        // 2. Incoming ring whose caller rotated `call.member` event_id (e.g. `expires` refresh)
+        //    on the same room-scoped call (`callId == ""`) STILL joins cleanly on Accept!
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1000.0)
+        mock.rooms[0].activeCallId = ""
+        mock.rooms[0].activeCallParticipants = ["actor-neil"]
+        mock.rooms[0].activeCallMemberships = [
+            FfiActiveCallMembership(actorId: "actor-neil", eventId: "$mem-initial", callId: "")
+        ]
+        store.handleCoreEvent(.roomsUpdated(rooms: mock.rooms))
+        store.handleCoreEvent(
+            .incomingCall(
+                roomId: "room-dm-1",
+                callerId: "actor-neil",
+                callerName: "Neil Smyth",
+                callId: "",
+                isVideo: true,
+                eventId: "evt-ring-1",
+                timestampMs: nowMs,
+                expiresAtMs: nowMs + 60_000,
+                memberEventId: "$mem-initial"
+            )
+        )
+        XCTAssertEqual(store.incomingCall?.eventId, "evt-ring-1")
+
+        // Caller's membership rotates to `$mem-refreshed` on the same `callId == ""` right before Accept:
+        mock.rooms[0].activeCallMemberships = [
+            FfiActiveCallMembership(actorId: "actor-neil", eventId: "$mem-refreshed", callId: "")
+        ]
+        await store.acceptIncomingCall(asVideo: true)
+        XCTAssertNil(store.incomingCall)
+        XCTAssertEqual(store.activeCall?.roomId, "room-dm-1")
+        XCTAssertEqual(store.activeCall?.callId, "")
+        XCTAssertNil(store.errorBanner)
+        await store.leaveActiveCall()
+
+        // 3. Accepting a ring after the caller already hung up NEVER silently vanishes — shows
+        //    "This call has ended." feedback.
+        mock.rooms[0].activeCallMemberships = [
+            FfiActiveCallMembership(actorId: "actor-neil", eventId: "$mem-2", callId: "")
+        ]
+        store.handleCoreEvent(.roomsUpdated(rooms: mock.rooms))
+        store.handleCoreEvent(
+            .incomingCall(
+                roomId: "room-dm-1",
+                callerId: "actor-neil",
+                callerName: "Neil Smyth",
+                callId: "",
+                isVideo: false,
+                eventId: "evt-ring-ended",
+                timestampMs: nowMs,
+                expiresAtMs: nowMs + 60_000,
+                memberEventId: "$mem-2"
+            )
+        )
+        XCTAssertNotNil(store.incomingCall)
+        mock.rooms[0].activeCallId = nil
+        mock.rooms[0].activeCallParticipants = []
+        mock.rooms[0].activeCallMemberships = []
+        await store.acceptIncomingCall(asVideo: false)
+        XCTAssertNil(store.activeCall)
+        XCTAssertEqual(store.errorBanner, "This call has ended.")
+
+        // 4. Join failure surfaces actionable error detail rather than swallowing it.
+        store.errorBanner = nil
+        mock.joinCallError = FfiError.Network(message: "[livekit/sfu/get] 502 Bad Gateway")
+        await store.startOrJoinCall(roomId: "room-dm-1", isVideo: true)
+        XCTAssertNil(store.activeCall)
+        XCTAssertFalse(store.showCallStage)
+        XCTAssertEqual(
+            store.errorBanner,
+            "\(ClarityStrings.callsJoinFailed) You're offline. We'll keep trying."
+        )
+        mock.joinCallError = nil
 
         await store.signOut()
     }

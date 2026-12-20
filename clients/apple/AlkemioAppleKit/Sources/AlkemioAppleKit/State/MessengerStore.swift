@@ -5313,8 +5313,9 @@ public final class MessengerStore {
     }
 
     /// Starts a new LiveKit call or joins an existing active call in `roomId`.
-    /// Reuses `room.activeCallId` if a call is already active; otherwise generates a fresh call ID
-    /// and sends a best-effort `m.call.notify` ring (`sendCallNotify`) to room peers.
+    /// Reuses `room.activeCallId` if a call is already active; otherwise defaults to `""`
+    /// (standard MatrixRTC `MSC4143` room-scoped call) and sends a best-effort `m.call.notify`
+    /// ring (`sendCallNotify`) to room peers.
     ///
     /// Stale/superseded join attempts roll back strictly via `leaveCallAttempt(roomUuid:joinToken:)`
     /// and NEVER disconnect a newer join attempt's `callTransport`.
@@ -5352,10 +5353,9 @@ public final class MessengerStore {
         }
 
         // Revalidate an accepted incoming ring AFTER previous-call teardown and IMMEDIATELY BEFORE
-        // dispatching `joinCall` so a ring that expired or whose exact matched membership was
-        // replaced/ended during teardown never joins a stale call. Scope any ring dismissal
-        // strictly to `acceptedRing.eventId` so a newer incoming ring delivered during teardown
-        // is never wiped out.
+        // dispatching `joinCall` so a ring that expired or whose call ended during teardown never
+        // joins a stale call. Scope any ring dismissal strictly to `acceptedRing.eventId` so a
+        // newer incoming ring delivered during teardown is never wiped out.
         if let acceptedRing {
             let nowMs = Int64(Date().timeIntervalSince1970 * 1000.0)
             guard nowMs < acceptedRing.expiresAtMs else {
@@ -5364,24 +5364,30 @@ public final class MessengerStore {
                 }
                 showCallStage = false
                 showScreenSharePicker = false
+                errorBanner = "This call has ended."
                 return
             }
             refreshUnfilteredJoinedRooms(client: client)
-            guard let currentRoom = allJoinedRoomsById[acceptedRing.roomId],
-                  Self.matchingActiveCallMembership(for: acceptedRing, in: currentRoom) != nil,
-                  acceptedMembership == nil || currentRoom.activeCallMemberships.contains(acceptedMembership!)
-            else {
+            let currentRoom = allJoinedRoomsById[acceptedRing.roomId]
+            let stillMatchesRing = currentRoom.flatMap {
+                Self.matchingActiveCallMembershipForAccept(for: acceptedRing, in: $0)
+            } != nil
+            let stillMatchesAcceptedCall = acceptedMembership == nil || (currentRoom?.activeCallMemberships.contains(where: {
+                $0.actorId == acceptedMembership!.actorId && $0.callId == acceptedMembership!.callId
+            }) ?? false)
+            guard stillMatchesRing && stillMatchesAcceptedCall else {
                 if incomingCall?.eventId == acceptedRing.eventId {
                     dismissIncomingCall()
                 }
                 showCallStage = false
                 showScreenSharePicker = false
+                errorBanner = "This call has ended."
                 return
             }
         }
 
         let hadExistingParticipants = !(room?.activeCallParticipants.isEmpty ?? true)
-        let callId = explicitCallId ?? room?.activeCallId ?? UUID().uuidString.lowercased()
+        let callId = explicitCallId ?? room?.activeCallId ?? ""
         let roomTitle = room?.title ?? "Conversation"
 
         activeCall = ActiveCallSession(
@@ -5403,7 +5409,7 @@ public final class MessengerStore {
                 effectiveRingCallId = currentRing.callId
             } else if currentRing.roomId == roomId,
                       let ringRoom = allJoinedRoomsById[roomId] ?? room,
-                      let matched = Self.matchingActiveCallMembership(for: currentRing, in: ringRoom)
+                      let matched = Self.matchingActiveCallMembershipForAccept(for: currentRing, in: ringRoom)
             {
                 effectiveRingCallId = matched.callId
             } else {
@@ -5415,7 +5421,7 @@ public final class MessengerStore {
             } else if !callId.isEmpty {
                 matchesSameRoomCall = effectiveRingCallId == callId
             } else {
-                matchesSameRoomCall = effectiveRingCallId.isEmpty && currentRing.memberEventId == nil
+                matchesSameRoomCall = effectiveRingCallId.isEmpty
             }
             if matchesAcceptedEvent || matchesSameRoomCall {
                 dismissIncomingCall()
@@ -5476,6 +5482,12 @@ public final class MessengerStore {
                 )
             }
         } catch {
+            NSLog(
+                "[Alkemio Calls] startOrJoinCall failed (room=%@, callId='%@'): %@",
+                roomId,
+                callId,
+                String(describing: error)
+            )
             if let token = acquiredJoinToken {
                 try? await client.leaveCallAttempt(roomUuid: roomId, joinToken: token)
             }
@@ -5486,7 +5498,15 @@ public final class MessengerStore {
             activeCall = nil
             showCallStage = false
             showScreenSharePicker = false
-            errorBanner = ClarityStrings.callsJoinFailed
+            let detail = describeError(error)
+            if !detail.isEmpty
+                && detail != ClarityStrings.callsJoinFailed
+                && detail != "Something went wrong. Try again."
+            {
+                errorBanner = "\(ClarityStrings.callsJoinFailed) \(detail)"
+            } else {
+                errorBanner = ClarityStrings.callsJoinFailed
+            }
         }
     }
 
@@ -5507,6 +5527,29 @@ public final class MessengerStore {
         }
     }
 
+    /// Resilient active-membership lookup used when the user explicitly clicks Accept on a live
+    /// incoming ring. Prefers an exact `matchingActiveCallMembership` match, and if the caller's
+    /// `org.matrix.msc3401.call.member` event rotated its `event_id` while ringing (e.g. `expires`
+    /// refresh), falls back to an active membership from the same caller on the same `callId`
+    /// (never matching a cross-actor `memberEventId` or a different non-empty `callId`).
+    public static func matchingActiveCallMembershipForAccept(
+        for ring: IncomingCallRing,
+        in room: FfiRoomSummary
+    ) -> FfiActiveCallMembership? {
+        if let exact = matchingActiveCallMembership(for: ring, in: room) {
+            return exact
+        }
+        if let ev = ring.memberEventId, !ev.isEmpty,
+           room.activeCallMemberships.contains(where: { $0.eventId == ev && $0.actorId != ring.callerId })
+        {
+            return nil
+        }
+        return room.activeCallMemberships.first { m in
+            guard m.actorId == ring.callerId else { return false }
+            return m.callId == ring.callId
+        }
+    }
+
     public static func isIncomingCallActive(_ ring: IncomingCallRing, in room: FfiRoomSummary) -> Bool {
         matchingActiveCallMembership(for: ring, in: room) != nil
     }
@@ -5515,19 +5558,23 @@ public final class MessengerStore {
         guard let ring = incomingCall else { return }
         let nowMs = Int64(Date().timeIntervalSince1970 * 1000.0)
         dismissIncomingCall()
-        guard nowMs < ring.expiresAtMs else { return }
+        guard nowMs < ring.expiresAtMs else {
+            errorBanner = "This call has ended."
+            return
+        }
         if let client {
             refreshUnfilteredJoinedRooms(client: client)
         }
         guard let room = allJoinedRoomsById[ring.roomId],
-              let matched = Self.matchingActiveCallMembership(for: ring, in: room)
+              let matched = Self.matchingActiveCallMembershipForAccept(for: ring, in: room)
         else {
+            errorBanner = "This call has ended."
             return
         }
-        let resolvedCallId: String? =
+        let resolvedCallId: String =
             !ring.callId.isEmpty
             ? ring.callId
-            : (!matched.callId.isEmpty ? matched.callId : room.activeCallId)
+            : (!matched.callId.isEmpty ? matched.callId : (room.activeCallId ?? ""))
         selectRoom(ring.roomId)
         await startOrJoinCall(
             roomId: ring.roomId,
