@@ -13,6 +13,7 @@
 #include <QMimeDatabase>
 #include <QPointer>
 #include <QSet>
+#include <QSettings>
 #include <QStandardPaths>
 #include <QUuid>
 
@@ -25,6 +26,7 @@ AlkemioController::AlkemioController(std::unique_ptr<AlkemioBackend> backend,
       m_backend(std::move(backend)),
       m_platform(std::move(platform)) {
     m_ioPool.setMaxThreadCount(2);
+    loadLayoutSettings();
     // Prune ONLY previous-session staged open-file subfolders strictly older than app startup
     // so an immediate post-launch openSharedFile can never race with startup cleanup.
     const std::int64_t startupCutoffMs = QDateTime::currentMSecsSinceEpoch();
@@ -2521,7 +2523,9 @@ void AlkemioController::joinRoomCall(const QString &roomId, bool withVideo) {
                     const CallMediaSnapshotDto initialSnap = self->m_backend->callMediaSnapshot();
                     const bool desiredMic = self->m_callSession.isMicEnabled;
                     const bool desiredCam = self->m_callSession.isCameraEnabled;
-                    if (desiredMic != initialSnap.isMicEnabled) {
+                    const bool audioLikelyUnavailable =
+                        initialSnap.errorMessage.contains(QStringLiteral("audio"), Qt::CaseInsensitive);
+                    if (desiredMic != initialSnap.isMicEnabled && !audioLikelyUnavailable) {
                         ++self->m_pendingMicCommands;
                         self->m_backend->setCallMediaMicEnabled(
                             desiredMic,
@@ -2530,7 +2534,9 @@ void AlkemioController::joinRoomCall(const QString &roomId, bool withVideo) {
                                     return;
                                 }
                                 self->m_pendingMicCommands = qMax(0, self->m_pendingMicCommands - 1);
-                                if (!res.isOk()) {
+                                if (!res.isOk() && res.error->kind != ErrorKind::Unavailable &&
+                                    !res.error->rawMessage.contains(QStringLiteral("platform audio not active"),
+                                                                    Qt::CaseInsensitive)) {
                                     self->showErrorToast(*res.error);
                                 }
                                 if (self->m_pendingMicCommands == 0) {
@@ -3114,6 +3120,127 @@ void AlkemioController::startLiveScreenCapture(const QString &sourceId, int targ
 void AlkemioController::setCallElapsedSecondsForDemo(quint64 elapsedSecs) {
     m_callSession.elapsedSecs = elapsedSecs;
     emit callElapsedChanged();
+}
+
+void AlkemioController::loadLayoutSettings(const QString &overrideIniPath) {
+    if (!overrideIniPath.isEmpty()) {
+        m_layoutSettingsIniPath = overrideIniPath;
+    }
+    int savedWidth = kSidebarDefaultWidth;
+    if (!m_layoutSettingsIniPath.isEmpty()) {
+        QSettings settings(m_layoutSettingsIniPath, QSettings::IniFormat);
+        savedWidth = settings.value(QStringLiteral("layout/sidebarWidth"), kSidebarDefaultWidth).toInt();
+    } else {
+        QSettings settings(QStringLiteral("Alkemio"), QStringLiteral("Messenger"));
+        savedWidth = settings.value(QStringLiteral("layout/sidebarWidth"), kSidebarDefaultWidth).toInt();
+    }
+    const int clamped = qBound(kSidebarMinWidth, savedWidth, kSidebarMaxWidth);
+    if (m_sidebarWidth != clamped) {
+        m_sidebarWidth = clamped;
+        emit sidebarWidthChanged();
+    }
+}
+
+void AlkemioController::setSidebarWidth(int width) {
+    const int clamped = qBound(kSidebarMinWidth, width, kSidebarMaxWidth);
+    if (m_sidebarWidth == clamped) {
+        return;
+    }
+    m_sidebarWidth = clamped;
+    if (m_persistLayout) {
+        if (!m_layoutSettingsIniPath.isEmpty()) {
+            QSettings settings(m_layoutSettingsIniPath, QSettings::IniFormat);
+            settings.setValue(QStringLiteral("layout/sidebarWidth"), clamped);
+            settings.sync();
+        } else {
+            QSettings settings(QStringLiteral("Alkemio"), QStringLiteral("Messenger"));
+            settings.setValue(QStringLiteral("layout/sidebarWidth"), clamped);
+        }
+    }
+    emit sidebarWidthChanged();
+}
+
+QVariantList AlkemioController::listMessageReaders(const QString &roomId, const QString &messageId) const {
+    if (!m_backend || roomId.isEmpty() || messageId.isEmpty()) {
+        return {};
+    }
+    auto readers = m_backend->listMessageReaders(roomId, messageId);
+    // Sort newest-first (readers without timestamps trail after timestamped readers).
+    std::stable_sort(readers.begin(), readers.end(), [](const MessageReaderDto &a, const MessageReaderDto &b) {
+        if (a.readAtMs.has_value() != b.readAtMs.has_value()) {
+            return a.readAtMs.has_value();
+        }
+        if (a.readAtMs.has_value() && b.readAtMs.has_value()) {
+            return *a.readAtMs > *b.readAtMs;
+        }
+        return false;
+    });
+
+    QVariantList out;
+    out.reserve(readers.size());
+    for (const auto &r : readers) {
+        QString timeText;
+        if (r.readAtMs.has_value() && *r.readAtMs > 0) {
+            timeText = QDateTime::fromMSecsSinceEpoch(*r.readAtMs).toLocalTime().toString(QStringLiteral("HH:mm"));
+        }
+        QVariantMap m;
+        m.insert(QStringLiteral("actorId"), r.actorId);
+        m.insert(QStringLiteral("displayName"), r.displayName.isEmpty() ? QStringLiteral("Unknown person") : r.displayName);
+        m.insert(QStringLiteral("avatarMxc"), r.avatarMxc);
+        m.insert(QStringLiteral("avatarMonogram"), r.avatarMonogram.isEmpty() ? QStringLiteral("?") : r.avatarMonogram);
+        m.insert(QStringLiteral("avatarColorIndex"), static_cast<int>(r.avatarColorIndex));
+        m.insert(QStringLiteral("readAtMs"), r.readAtMs.has_value() ? static_cast<qint64>(*r.readAtMs) : 0LL);
+        m.insert(QStringLiteral("timeText"), timeText);
+        out.append(m);
+    }
+    return out;
+}
+
+void AlkemioController::reorderChatFolders(const QStringList &orderedIds) {
+    if (!m_backend || orderedIds.isEmpty()) {
+        return;
+    }
+    const std::uint64_t sessionGen = m_sessionGen;
+    QPointer<AlkemioController> self(this);
+    m_backend->reorderChatFolders(
+        orderedIds,
+        [self, sessionGen](BackendResult<Unit> res) {
+            if (!self || sessionGen != self->m_sessionGen) {
+                return;
+            }
+            if (!res.isOk()) {
+                self->showErrorToast(*res.error);
+                return;
+            }
+            self->refreshFoldersAndBadges();
+        });
+}
+
+void AlkemioController::seedDemoCallDevices() {
+    if (!m_backend || !m_backend->isSimulatedCallsBackend()) {
+        return;
+    }
+    m_mediaDevices.applyExternalAudioDevices(
+        {
+            CallAudioDeviceDto{QStringLiteral("demo-mic-1"), QStringLiteral("Shure MV7 USB Microphone"), true},
+            CallAudioDeviceDto{QStringLiteral("demo-mic-2"), QStringLiteral("Built-in Array Microphone"), false},
+        },
+        {
+            CallAudioDeviceDto{QStringLiteral("demo-spk-1"), QStringLiteral("Sony WH-1000XM5 Headphones"), true},
+            CallAudioDeviceDto{QStringLiteral("demo-spk-2"), QStringLiteral("DisplayPort Monitor Speakers"), false},
+        });
+    m_mediaDevices.applyDemoVideoDevices({
+        QVariantMap{
+            {QStringLiteral("id"), QStringLiteral("demo-cam-1")},
+            {QStringLiteral("description"), QStringLiteral("Logitech Brio 4K Webcam")},
+            {QStringLiteral("isDefault"), true},
+        },
+        QVariantMap{
+            {QStringLiteral("id"), QStringLiteral("demo-cam-2")},
+            {QStringLiteral("description"), QStringLiteral("Integrated HD Camera")},
+            {QStringLiteral("isDefault"), false},
+        },
+    });
 }
 
 // =========================================================================

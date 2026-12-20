@@ -141,6 +141,7 @@ struct TimelineItemDto {
     bool isSelf = false;
     std::int64_t timestampMs = 0;
     QString bodyPlain;
+    QString displayBodyPlain;
     QString mediaMxcUri;
     QString mediaMimeType;
     QString mediaFilename;
@@ -157,6 +158,7 @@ struct TimelineItemDto {
     QString replyToId;
     QString replyPreviewSender;
     QString replyPreviewSnippet;
+    QString replyQuoteExcerpt;
     QString threadRootId;
     std::uint32_t threadReplyCount = 0;
     QVector<ReactionGroupDto> reactions;
@@ -174,6 +176,15 @@ struct RoomMemberDto {
     std::uint8_t avatarColorIndex = 0;
     MemberRole role = MemberRole::Member;
     PresenceState presence = PresenceState::Offline;
+};
+
+struct MessageReaderDto {
+    QString actorId;
+    QString displayName;
+    QString avatarMxc;
+    QString avatarMonogram;
+    std::uint8_t avatarColorIndex = 0;
+    std::optional<std::int64_t> readAtMs;
 };
 
 struct LoginRequestDto {

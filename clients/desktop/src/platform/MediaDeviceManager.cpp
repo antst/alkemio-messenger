@@ -162,6 +162,13 @@ void MediaDeviceManager::applyExternalAudioDevices(const QVector<alkemio::bridge
     }
 }
 
+void MediaDeviceManager::applyDemoVideoDevices(const QVariantList &cameras) {
+    m_videoInputs = cameras;
+    m_selectedVideoInputId = defaultDeviceId(m_videoInputs);
+    emit devicesChanged();
+    emit selectedDevicesChanged();
+}
+
 void MediaDeviceManager::clearExternalAudioDevices() {
     if (!m_usingExternalAudio) {
         return;

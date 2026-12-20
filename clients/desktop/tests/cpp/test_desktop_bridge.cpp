@@ -1797,6 +1797,71 @@ private slots:
         QVERIFY(raw->declineCalls.isEmpty());
     }
 
+    void allPortsUxPolishReadByUnifiedQuoteSidebarWidthAndFolderReorder() {
+        QTemporaryDir tempDir;
+        QVERIFY(tempDir.isValid());
+        const QString iniPath = tempDir.filePath(QStringLiteral("layout.ini"));
+
+        // 1. Group "Read by" (100% local, sorted newest-first with HH:mm timestamps)
+        auto backend = std::make_unique<MockAlkemioBackend>(true);
+        auto platform = std::make_unique<StubPlatformShim>();
+        AlkemioController ctrl(std::move(backend), std::move(platform));
+        ctrl.setPersistLayoutEnabled(true);
+        ctrl.loadLayoutSettings(iniPath);
+        ctrl.bootstrap();
+        ctrl.selectRoom(QStringLiteral("room-core-team"));
+        QCOMPARE(ctrl.selectedRoomIsGroup(), true);
+
+        const QVariantList readers = ctrl.listMessageReaders(QStringLiteral("room-core-team"), QStringLiteral("msg-core-5"));
+        QCOMPARE(readers.size(), 3);
+        QCOMPARE(readers.at(0).toMap().value(QStringLiteral("displayName")).toString(), QStringLiteral("Maya Lin"));
+        QCOMPARE(readers.at(1).toMap().value(QStringLiteral("displayName")).toString(), QStringLiteral("Liam Patel"));
+        QCOMPARE(readers.at(2).toMap().value(QStringLiteral("displayName")).toString(), QStringLiteral("Noah Kim"));
+        QVERIFY(!readers.at(0).toMap().value(QStringLiteral("timeText")).toString().isEmpty());
+
+        // 2. Single Unified Quote & Reply Card (displayBodyPlain stripped, bodyPlain preserved for Edit/Copy!)
+        const int idx = ctrl.timeline()->indexOfMessage(QStringLiteral("msg-core-5"));
+        QVERIFY(idx >= 0);
+        const QModelIndex mi = ctrl.timeline()->index(idx, 0);
+        const QString rawBody = ctrl.timeline()->data(mi, TimelineModel::BodyPlainRole).toString();
+        const QString dispBody = ctrl.timeline()->data(mi, TimelineModel::DisplayBodyPlainRole).toString();
+        const QString quoteExcerpt = ctrl.timeline()->data(mi, TimelineModel::ReplyQuoteExcerptRole).toString();
+        const QString quoteSender = ctrl.timeline()->data(mi, TimelineModel::ReplyPreviewSenderRole).toString();
+        QVERIFY(rawBody.startsWith(QStringLiteral("> <Maya Lin>")));
+        QVERIFY(!dispBody.startsWith(QStringLiteral(">")));
+        QVERIFY(dispBody.contains(QStringLiteral("unified quote cards")));
+        QVERIFY(quoteExcerpt.contains(QStringLiteral("Clarity layout card rendering")));
+        QCOMPARE(quoteSender, QStringLiteral("Maya Lin"));
+
+        // 3. Persisted Sidebar Width across restarts (clamped cleanly to [280, 360])
+        ctrl.setSidebarWidth(100);
+        QCOMPARE(ctrl.sidebarWidth(), AlkemioController::kSidebarMinWidth);
+        ctrl.setSidebarWidth(900);
+        QCOMPARE(ctrl.sidebarWidth(), AlkemioController::kSidebarMaxWidth);
+        ctrl.setSidebarWidth(342);
+        QCOMPARE(ctrl.sidebarWidth(), 342);
+
+        AlkemioController ctrl2(std::make_unique<MockAlkemioBackend>(true), std::make_unique<StubPlatformShim>());
+        ctrl2.setPersistLayoutEnabled(true);
+        ctrl2.loadLayoutSettings(iniPath);
+        QCOMPARE(ctrl2.sidebarWidth(), 342);
+
+        // 4. Reorder ALL Folder Chips (Built-in + Custom interleaved!)
+        const QStringList desiredOrder = {
+            QStringLiteral("folder-launch"),
+            QStringLiteral("all"),
+            QStringLiteral("groups"),
+            QStringLiteral("unread"),
+            QStringLiteral("people"),
+            QStringLiteral("folder-clients"),
+        };
+        ctrl.reorderChatFolders(desiredOrder);
+        QCOMPARE(ctrl.folders()->orderedFolderIds(), desiredOrder);
+        QCOMPARE(ctrl.folders()->allFoldersList().size(), 6);
+        QCOMPARE(ctrl.folders()->allFoldersList().first().toMap().value(QStringLiteral("folderId")).toString(),
+                 QStringLiteral("folder-launch"));
+    }
+
 #ifdef Q_OS_LINUX
     void linuxSecureStoreFallbackAndAutostartRoundTrip() {
         QTemporaryDir tempDir;
@@ -1914,6 +1979,7 @@ private slots:
         const QString dummyRootId = QStringLiteral("00000000-0000-0000-0000-000000000002");
         QVERIFY(liveRaw->cachedThreadReplies(QStringLiteral("not-a-uuid"), dummyRootId).isEmpty());
         QVERIFY(liveRaw->cachedThreadReplies(dummyRoomId, dummyRootId).isEmpty());
+        QVERIFY(liveRaw->listMessageReaders(dummyRoomId, dummyRootId).isEmpty());
 
         bool fetchThreadDone = false;
         bool fetchThreadOk = true;

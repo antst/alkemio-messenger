@@ -221,6 +221,7 @@ TimelineItemDto mapTimelineItem(const cb::CppTimelineItem &t) {
     out.senderAvatarColorIndex = t.sender_avatar_color_index;
     out.timestampMs = t.timestamp_ms;
     out.bodyPlain = toQString(t.body_plain);
+    out.displayBodyPlain = toQString(t.display_body_plain);
     out.mediaMxcUri = toQString(t.media_mxc_uri);
     out.mediaMimeType = toQString(t.media_mime_type);
     out.mediaFilename = toQString(t.media_filename);
@@ -236,6 +237,7 @@ TimelineItemDto mapTimelineItem(const cb::CppTimelineItem &t) {
     out.replyToId = toQString(t.reply_to_id);
     out.replyPreviewSender = toQString(t.reply_preview_sender);
     out.replyPreviewSnippet = toQString(t.reply_preview_snippet);
+    out.replyQuoteExcerpt = toQString(t.reply_quote_excerpt);
     out.threadRootId = toQString(t.thread_root_id);
     out.threadReplyCount = t.thread_reply_count;
     out.reactions.reserve(static_cast<qsizetype>(t.reactions.size()));
@@ -1309,6 +1311,38 @@ void LiveAlkemioBackend::markFolderRead(const QString &folderId,
     });
 }
 
+void LiveAlkemioBackend::reorderChatFolders(const QStringList &orderedIds,
+                                            std::function<void(BackendResult<Unit>)> cbFn) {
+    std::shared_ptr<ClientInstance> inst;
+    {
+        QMutexLocker locker(&m_clientMutex);
+        inst = m_client;
+    }
+    if (!inst) {
+        cbFn(BackendResult<Unit>::err(BackendError{ErrorKind::Unauthenticated, QStringLiteral("not signed in"), 0}));
+        return;
+    }
+    QPointer<LiveAlkemioBackend> self(this);
+    m_workerPool.start([self, inst, orderedIds, cbFn = std::move(cbFn)]() mutable {
+        rust::Vec<rust::String> ids;
+        ids.reserve(static_cast<std::size_t>(orderedIds.size()));
+        for (const auto &id : orderedIds) {
+            ids.push_back(id.toStdString());
+        }
+        const auto res = inst->client->reorder_chat_folders(rust::Slice<const rust::String>(ids.data(), ids.size()));
+        if (res.error.has_error) {
+            const auto err = mapError(res.error);
+            QMetaObject::invokeMethod(
+                self, [cbFn = std::move(cbFn), err]() { cbFn(BackendResult<Unit>::err(err)); },
+                Qt::QueuedConnection);
+            return;
+        }
+        QMetaObject::invokeMethod(
+            self, [cbFn = std::move(cbFn)]() { cbFn(BackendResult<Unit>::ok(Unit{})); },
+            Qt::QueuedConnection);
+    });
+}
+
 void LiveAlkemioBackend::editMessage(const QString &roomId,
                                      const QString &messageId,
                                      const QString &newBodyPlain,
@@ -1376,6 +1410,37 @@ QVector<TimelineItemDto> LiveAlkemioBackend::cachedTimeline(const QString &roomI
     }
     const auto res = inst->client->cached_timeline(roomId.toStdString(), 80);
     return res.error.has_error ? QVector<TimelineItemDto>{} : mapTimelineItems(res.items);
+}
+
+QVector<MessageReaderDto> LiveAlkemioBackend::listMessageReaders(const QString &roomId,
+                                                                 const QString &messageId) const {
+    std::shared_ptr<ClientInstance> inst;
+    {
+        QMutexLocker locker(&m_clientMutex);
+        inst = m_client;
+    }
+    if (!inst || roomId.isEmpty() || messageId.isEmpty()) {
+        return {};
+    }
+    const auto res = inst->client->list_message_readers(roomId.toStdString(), messageId.toStdString());
+    if (res.error.has_error) {
+        return {};
+    }
+    QVector<MessageReaderDto> out;
+    out.reserve(static_cast<qsizetype>(res.readers.size()));
+    for (const auto &r : res.readers) {
+        MessageReaderDto dto;
+        dto.actorId = toQString(r.actor_id);
+        dto.displayName = toQString(r.display_name);
+        dto.avatarMxc = toQString(r.avatar_mxc);
+        dto.avatarMonogram = toQString(r.avatar_monogram);
+        dto.avatarColorIndex = r.avatar_color_index;
+        if (r.has_read_at_ms) {
+            dto.readAtMs = r.read_at_ms;
+        }
+        out.append(std::move(dto));
+    }
+    return out;
 }
 
 QVector<TimelineItemDto> LiveAlkemioBackend::cachedThreadReplies(const QString &roomId,

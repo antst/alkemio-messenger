@@ -128,6 +128,7 @@ Item {
         property string lastSubmittedText: ""
         property int activatedSwitcherIndex: -1
         property string lastSwitcherQuery: ""
+        property var lastReorderedFolderIds: []
         signal composerActionChanged()
 
         property var folders: [
@@ -141,6 +142,7 @@ Item {
         ]
 
         function selectFolder(fid) { selectedFolderId = fid }
+        function reorderChatFolders(ids) { lastReorderedFolderIds = ids }
         function searchQuickSwitcher(q) { lastSwitcherQuery = q }
         function activateQuickSwitcherIndex(idx) { activatedSwitcherIndex = idx }
         function updatePreference(k, v) {}
@@ -272,6 +274,10 @@ Item {
 
     ReactorFlyout {
         id: reactorFlyout
+    }
+
+    ReadByPopover {
+        id: readByPopoverProbe
     }
 
     MediaLightboxOverlay {
@@ -840,6 +846,47 @@ Item {
             compare(title.text, ClarityStrings.inspectorThread)
             compare(sub.text, "in Product Design & Launch · 3 replies")
             threadInspectorProbe.visible = false
+        }
+
+        function test_read_by_popover_and_folder_reorder() {
+            // 1. ReadByPopover renders header count, 3 reader rows without scroll, and empty state
+            readByPopoverProbe.openForReaders(a11yBtn, "msg-core-5", [
+                { actorId: "a1", displayName: "Maya Lin", avatarMxc: "", avatarMonogram: "ML", avatarColorIndex: 1, timeText: "14:25" },
+                { actorId: "a2", displayName: "Liam Patel", avatarMxc: "", avatarMonogram: "LP", avatarColorIndex: 2, timeText: "14:22" },
+                { actorId: "a3", displayName: "Noah Kim", avatarMxc: "", avatarMonogram: "NK", avatarColorIndex: 4, timeText: "14:20" }
+            ])
+            compare(readByPopoverProbe.visible, true)
+            const hdr = findChild(readByPopoverProbe, "readByHeaderTitle")
+            const list = findChild(readByPopoverProbe, "readByListView")
+            compare(hdr.text, ClarityStrings.format(ClarityStrings.timelineReadByTitle, { count: 3 }))
+            compare(list.count, 3)
+            compare(list.interactive, false)
+
+            readByPopoverProbe.openForReaders(a11yBtn, "msg-empty", [])
+            const emptyLbl = findChild(readByPopoverProbe, "readByEmptyLabel")
+            compare(emptyLbl.visible, true)
+            compare(emptyLbl.text, ClarityStrings.timelineReadByEmpty)
+            readByPopoverProbe.close()
+
+            // 2. FolderStrip drag reorder moves custom folder ahead of built-in "All"
+            folderStripProbe.commitFolderDragReorder(2, 0)
+            compare(mockApp.lastReorderedFolderIds.length, 3)
+            compare(mockApp.lastReorderedFolderIds[0], "folder-launch")
+            compare(mockApp.lastReorderedFolderIds[1], "all")
+            compare(mockApp.lastReorderedFolderIds[2], "unread")
+
+            // 3. Mouse-wheel vertical delta scrolls FolderStrip horizontally & clamps cleanly
+            const savedW = folderStripProbe.width
+            folderStripProbe.width = 110
+            waitForRendering(folderStripProbe)
+            const flick = findChild(folderStripProbe, "folderStripFlickable")
+            verify(flick !== null)
+            compare(flick.contentX, 0)
+            folderStripProbe.scrollByWheelDelta(0, -120)
+            verify(flick.contentX > 0)
+            folderStripProbe.scrollByWheelDelta(0, 1200)
+            compare(flick.contentX, 0)
+            folderStripProbe.width = savedW
         }
     }
 }

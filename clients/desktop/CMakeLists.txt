@@ -278,6 +278,7 @@ qt_add_qml_module(alkemio_app_qml
         qml/Timeline/EmojiPickerPopover.qml
         qml/Timeline/HoverToolbar.qml
         qml/Timeline/ReactorFlyout.qml
+        qml/Timeline/ReadByPopover.qml
         qml/Timeline/MediaLightboxOverlay.qml
         qml/Timeline/MediaPlaybackController.qml
         qml/Timeline/MediaCard.qml

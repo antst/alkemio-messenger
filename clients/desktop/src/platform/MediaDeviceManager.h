@@ -50,6 +50,7 @@ public:
     /// `call_media_audio_devices()` so `call_media_set_audio_input/output` receives exact GUIDs.
     void applyExternalAudioDevices(const QVector<alkemio::bridge::CallAudioDeviceDto> &inputs,
                                    const QVector<alkemio::bridge::CallAudioDeviceDto> &outputs);
+    void applyDemoVideoDevices(const QVariantList &cameras);
     void clearExternalAudioDevices();
     bool usingExternalAudioDevices() const { return m_usingExternalAudio; }
 

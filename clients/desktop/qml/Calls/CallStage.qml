@@ -25,6 +25,21 @@ Rectangle {
     readonly property var mediaDevices: (appController && appController.mediaDevices) ? appController.mediaDevices : null
     property int videoStreamEpoch: 0
 
+    function openDeviceFlyout() {
+        const inCount = (root.mediaDevices && root.mediaDevices.audioInputs) ? root.mediaDevices.audioInputs.length : 0
+        const outCount = (root.mediaDevices && root.mediaDevices.audioOutputs) ? root.mediaDevices.audioOutputs.length : 0
+        const camCount = (root.mediaDevices && root.mediaDevices.videoInputs) ? root.mediaDevices.videoInputs.length : 0
+        const rowH = 34
+        const rowsH = (Math.max(1, inCount) + Math.max(1, outCount) + Math.max(1, camCount)) * rowH
+        const chromeH = 3 * 22 + 2 * 14 + ClarityTokens.space_s24 + ClarityTokens.space_s16
+        deviceFlyout.height = Math.min(440, rowsH + chromeH)
+        deviceFlyout.openAnchoredTo(deviceBtn, "top")
+    }
+
+    function openDeviceFlyoutForQa() {
+        openDeviceFlyout()
+    }
+
     Connections {
         target: root.videoHub
         enabled: root.videoHub !== null
@@ -657,8 +672,7 @@ Rectangle {
                             deviceFlyout.close()
                         } else {
                             if (root.mediaDevices) root.mediaDevices.refreshDevices()
-                            deviceFlyout.height = Math.min(360, deviceFlyoutCol.implicitHeight + ClarityTokens.space_s24)
-                            deviceFlyout.openAnchoredTo(deviceBtn, "top")
+                            root.openDeviceFlyout()
                         }
                     }
                 }
@@ -819,119 +833,132 @@ Rectangle {
     ClarityFlyout {
         id: deviceFlyout
         objectName: "callDeviceFlyout"
-        width: 280
+        width: 300
+        z: 220
 
-        ColumnLayout {
-            id: deviceFlyoutCol
-            width: parent.width
-            spacing: ClarityTokens.space_s8
+        Flickable {
+            anchors.fill: parent
+            clip: true
+            contentWidth: width
+            contentHeight: deviceFlyoutCol.implicitHeight
+            interactive: contentHeight > height
 
-            Text {
-                text: qsTr("Microphone")
-                color: ClarityTokens.textSecondary
-                font.pixelSize: ClarityTokens.fontSize_caption
-                font.weight: Font.DemiBold
-            }
+            ColumnLayout {
+                id: deviceFlyoutCol
+                width: parent.width
+                spacing: ClarityTokens.space_s4
 
-            Repeater {
-                model: (root.mediaDevices && root.mediaDevices.audioInputs) ? root.mediaDevices.audioInputs : []
-                ClarityButton {
-                    required property var modelData
-                    readonly property bool isSel: Boolean(root.mediaDevices && root.mediaDevices.selectedAudioInputId === modelData.id)
-                    Layout.fillWidth: true
-                    variant: "ghost"
-                    implicitHeight: 30
-                    active: isSel
-                    iconSource: isSel ? ClarityIcons.actionCheck : ClarityIcons.composerMic
-                    text: modelData.description || qsTr("Default microphone")
-                    onClicked: {
-                        if (root.mediaDevices) root.mediaDevices.selectAudioInput(modelData.id)
-                        deviceFlyout.close()
+                Text {
+                    text: qsTr("Microphone")
+                    color: ClarityTokens.textSecondary
+                    font.pixelSize: ClarityTokens.fontSize_caption
+                    font.weight: Font.DemiBold
+                }
+
+                Repeater {
+                    model: (root.mediaDevices && root.mediaDevices.audioInputs) ? root.mediaDevices.audioInputs : []
+                    ClarityButton {
+                        required property var modelData
+                        readonly property bool isSel: Boolean(root.mediaDevices && root.mediaDevices.selectedAudioInputId === modelData.id)
+                        Layout.fillWidth: true
+                        variant: "ghost"
+                        implicitHeight: 30
+                        active: isSel
+                        iconSource: isSel ? ClarityIcons.actionCheck : ClarityIcons.composerMic
+                        text: modelData.description || qsTr("Default microphone")
+                        onClicked: {
+                            if (root.mediaDevices) root.mediaDevices.selectAudioInput(modelData.id)
+                            deviceFlyout.close()
+                        }
                     }
                 }
-            }
 
-            Text {
-                visible: Boolean(!root.mediaDevices || !root.mediaDevices.audioInputs || root.mediaDevices.audioInputs.length === 0)
-                text: qsTr("No microphones detected")
-                color: ClarityTokens.textTertiary
-                font.pixelSize: ClarityTokens.fontSize_secondary
-            }
+                Text {
+                    visible: Boolean(!root.mediaDevices || !root.mediaDevices.audioInputs || root.mediaDevices.audioInputs.length === 0)
+                    text: qsTr("No microphones detected")
+                    color: ClarityTokens.textTertiary
+                    font.pixelSize: ClarityTokens.fontSize_secondary
+                }
 
-            Rectangle {
-                Layout.fillWidth: true
-                height: Clarity.hairline(Screen.devicePixelRatio)
-                color: ClarityTokens.separator
-            }
-
-            Text {
-                text: qsTr("Speaker")
-                color: ClarityTokens.textSecondary
-                font.pixelSize: ClarityTokens.fontSize_caption
-                font.weight: Font.DemiBold
-            }
-
-            Repeater {
-                model: (root.mediaDevices && root.mediaDevices.audioOutputs) ? root.mediaDevices.audioOutputs : []
-                ClarityButton {
-                    required property var modelData
-                    readonly property bool isSel: Boolean(root.mediaDevices && root.mediaDevices.selectedAudioOutputId === modelData.id)
+                Rectangle {
                     Layout.fillWidth: true
-                    variant: "ghost"
-                    implicitHeight: 30
-                    active: isSel
-                    iconSource: isSel ? ClarityIcons.actionCheck : ClarityIcons.callSpeaker
-                    text: modelData.description || qsTr("Default speaker")
-                    onClicked: {
-                        if (root.mediaDevices) root.mediaDevices.selectAudioOutput(modelData.id)
-                        deviceFlyout.close()
+                    Layout.topMargin: ClarityTokens.space_s4
+                    Layout.bottomMargin: ClarityTokens.space_s4
+                    height: Clarity.hairline(Screen.devicePixelRatio)
+                    color: ClarityTokens.separator
+                }
+
+                Text {
+                    text: qsTr("Speaker")
+                    color: ClarityTokens.textSecondary
+                    font.pixelSize: ClarityTokens.fontSize_caption
+                    font.weight: Font.DemiBold
+                }
+
+                Repeater {
+                    model: (root.mediaDevices && root.mediaDevices.audioOutputs) ? root.mediaDevices.audioOutputs : []
+                    ClarityButton {
+                        required property var modelData
+                        readonly property bool isSel: Boolean(root.mediaDevices && root.mediaDevices.selectedAudioOutputId === modelData.id)
+                        Layout.fillWidth: true
+                        variant: "ghost"
+                        implicitHeight: 30
+                        active: isSel
+                        iconSource: isSel ? ClarityIcons.actionCheck : ClarityIcons.callSpeaker
+                        text: modelData.description || qsTr("Default speaker")
+                        onClicked: {
+                            if (root.mediaDevices) root.mediaDevices.selectAudioOutput(modelData.id)
+                            deviceFlyout.close()
+                        }
                     }
                 }
-            }
 
-            Text {
-                visible: Boolean(!root.mediaDevices || !root.mediaDevices.audioOutputs || root.mediaDevices.audioOutputs.length === 0)
-                text: qsTr("No speakers detected")
-                color: ClarityTokens.textTertiary
-                font.pixelSize: ClarityTokens.fontSize_secondary
-            }
+                Text {
+                    visible: Boolean(!root.mediaDevices || !root.mediaDevices.audioOutputs || root.mediaDevices.audioOutputs.length === 0)
+                    text: qsTr("No speakers detected")
+                    color: ClarityTokens.textTertiary
+                    font.pixelSize: ClarityTokens.fontSize_secondary
+                }
 
-            Rectangle {
-                Layout.fillWidth: true
-                height: Clarity.hairline(Screen.devicePixelRatio)
-                color: ClarityTokens.separator
-            }
-
-            Text {
-                text: qsTr("Camera")
-                color: ClarityTokens.textSecondary
-                font.pixelSize: ClarityTokens.fontSize_caption
-                font.weight: Font.DemiBold
-            }
-
-            Repeater {
-                model: (root.mediaDevices && root.mediaDevices.videoInputs) ? root.mediaDevices.videoInputs : []
-                ClarityButton {
-                    required property var modelData
-                    readonly property bool isSel: Boolean(root.mediaDevices && root.mediaDevices.selectedVideoInputId === modelData.id)
+                Rectangle {
                     Layout.fillWidth: true
-                    variant: "ghost"
-                    implicitHeight: 30
-                    active: isSel
-                    iconSource: isSel ? ClarityIcons.actionCheck : ClarityIcons.callVideo
-                    text: modelData.description || qsTr("Default camera")
-                    onClicked: {
-                        if (root.mediaDevices) root.mediaDevices.selectVideoInput(modelData.id)
-                        deviceFlyout.close()
+                    Layout.topMargin: ClarityTokens.space_s4
+                    Layout.bottomMargin: ClarityTokens.space_s4
+                    height: Clarity.hairline(Screen.devicePixelRatio)
+                    color: ClarityTokens.separator
+                }
+
+                Text {
+                    text: qsTr("Camera")
+                    color: ClarityTokens.textSecondary
+                    font.pixelSize: ClarityTokens.fontSize_caption
+                    font.weight: Font.DemiBold
+                }
+
+                Repeater {
+                    model: (root.mediaDevices && root.mediaDevices.videoInputs) ? root.mediaDevices.videoInputs : []
+                    ClarityButton {
+                        required property var modelData
+                        readonly property bool isSel: Boolean(root.mediaDevices && root.mediaDevices.selectedVideoInputId === modelData.id)
+                        Layout.fillWidth: true
+                        variant: "ghost"
+                        implicitHeight: 30
+                        active: isSel
+                        iconSource: isSel ? ClarityIcons.actionCheck : ClarityIcons.callVideo
+                        text: modelData.description || qsTr("Default camera")
+                        onClicked: {
+                            if (root.mediaDevices) root.mediaDevices.selectVideoInput(modelData.id)
+                            deviceFlyout.close()
+                        }
                     }
                 }
-            }
 
-            Text {
-                visible: Boolean(!root.mediaDevices || !root.mediaDevices.videoInputs || root.mediaDevices.videoInputs.length === 0)
-                text: qsTr("No cameras detected")
-                color: ClarityTokens.textTertiary
-                font.pixelSize: ClarityTokens.fontSize_secondary
+                Text {
+                    visible: Boolean(!root.mediaDevices || !root.mediaDevices.videoInputs || root.mediaDevices.videoInputs.length === 0)
+                    text: qsTr("No cameras detected")
+                    color: ClarityTokens.textTertiary
+                    font.pixelSize: ClarityTokens.fontSize_secondary
+                }
             }
         }
     }

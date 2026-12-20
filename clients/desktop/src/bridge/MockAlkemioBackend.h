@@ -29,6 +29,8 @@ public:
     QVector<QuickSwitcherItemDto> quickSwitcherSearch(const QString &query,
                                                       int limit = 20) const override;
     QVector<TimelineItemDto> cachedTimeline(const QString &roomId) const override;
+    QVector<MessageReaderDto> listMessageReaders(const QString &roomId,
+                                                 const QString &messageId) const override;
     QVector<TimelineItemDto> cachedThreadReplies(const QString &roomId,
                                                  const QString &rootMessageId) const override;
     void sendThreadReply(const QString &roomId,
@@ -54,6 +56,8 @@ public:
                                  std::function<void(BackendResult<Unit>)> cb) override;
     void markFolderRead(const QString &folderId,
                         std::function<void(BackendResult<Unit>)> cb) override;
+    void reorderChatFolders(const QStringList &orderedIds,
+                            std::function<void(BackendResult<Unit>)> cb) override;
     void editMessage(const QString &roomId,
                      const QString &messageId,
                      const QString &newBodyPlain,
@@ -155,7 +159,9 @@ private:
     std::optional<BackendError> m_nextError;
     QVector<RoomSummaryDto> m_rooms;
     QVector<ChatFolderSummaryDto> m_customFolders;
+    QStringList m_folderOrder;
     QHash<QString, QVector<TimelineItemDto>> m_timelines;
+    QHash<QString, QVector<MessageReaderDto>> m_messageReaders;
     QHash<QString, QVector<TimelineItemDto>> m_threadReplies;
     QHash<QString, QVector<RoomMemberDto>> m_members;
     QHash<QString, QString> m_mediaPaths;

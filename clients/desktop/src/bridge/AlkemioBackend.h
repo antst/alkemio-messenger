@@ -57,6 +57,10 @@ public:
         return {};
     }
     virtual QVector<TimelineItemDto> cachedTimeline(const QString &roomId) const = 0;
+    virtual QVector<MessageReaderDto> listMessageReaders(const QString & /*roomId*/,
+                                                         const QString & /*messageId*/) const {
+        return {};
+    }
     virtual QVector<TimelineItemDto> cachedThreadReplies(const QString & /*roomId*/,
                                                          const QString & /*rootMessageId*/) const {
         return {};
@@ -104,6 +108,10 @@ public:
     }
     virtual void markFolderRead(const QString & /*folderId*/,
                                 std::function<void(BackendResult<Unit>)> cb) {
+        cb(BackendResult<Unit>::ok(Unit{}));
+    }
+    virtual void reorderChatFolders(const QStringList & /*orderedIds*/,
+                                    std::function<void(BackendResult<Unit>)> cb) {
         cb(BackendResult<Unit>::ok(Unit{}));
     }
     virtual void editMessage(const QString & /*roomId*/,

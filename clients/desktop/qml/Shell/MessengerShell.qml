@@ -83,6 +83,59 @@ Item {
         root.appController.setCallElapsedSecondsForDemo(258)
     }
 
+    function showVisualQaCallStageDevices() {
+        if (!root.appController) return
+        root.appController.activeNavSection = "chats"
+        root.appController.selectRoom("room-core-team")
+        root.appController.seedDemoCallDevices()
+        root.appController.joinRoomCall("room-core-team", false)
+        root.appController.setCallElapsedSecondsForDemo(258)
+        qaCallDevicesTimer.restart()
+    }
+
+    Timer {
+        id: qaCallDevicesTimer
+        interval: 90
+        repeat: false
+        onTriggered: callStageOverlay.openDeviceFlyoutForQa()
+    }
+
+    function showVisualQaReadByPopover() {
+        if (!root.appController) return
+        root.appController.activeNavSection = "chats"
+        root.appController.selectRoom("room-core-team")
+        qaReadByTimer.restart()
+    }
+
+    Timer {
+        id: qaReadByTimer
+        interval: 90
+        repeat: false
+        onTriggered: {
+            timelineListView.scrollToBottom()
+            const lastItem = timelineListView.itemAtIndex(timelineListView.count - 1)
+            if (lastItem && root.appController) {
+                const anchor = typeof lastItem.readByAnchorItem === "function" ? lastItem.readByAnchorItem() : lastItem
+                const readers = root.appController.listMessageReaders("room-core-team", "msg-core-5")
+                readByPopover.openForReaders(anchor || lastItem, "msg-core-5", readers)
+            }
+        }
+    }
+
+    function showVisualQaUnifiedQuoteReply() {
+        if (!root.appController) return
+        root.appController.activeNavSection = "chats"
+        root.appController.selectRoom("room-core-team")
+        Qt.callLater(timelineListView.scrollToBottom)
+    }
+
+    function showVisualQaReorderedFolders() {
+        if (!root.appController) return
+        root.appController.activeNavSection = "chats"
+        root.appController.reorderChatFolders(["folder-launch", "all", "groups", "unread", "people", "folder-clients"])
+        root.appController.selectFolder("folder-launch")
+    }
+
     function showVisualQaCallStageShareFocus() {
         if (!root.appController) return
         root.appController.activeNavSection = "chats"
@@ -333,13 +386,32 @@ Item {
                 color: ClarityTokens.separator
             }
 
-            // 2. Contextual Sidebar (280-360 px, default 300 px per Clarity spec)
+            // 2. Contextual Sidebar (280-360 px, default 300 px per Clarity spec; width persisted via QSettings)
             Rectangle {
+                id: sidebarPane
+                objectName: "chatListSidebarPane"
                 SplitView.minimumWidth: ClarityTokens.layout_sidebarMinWidth
-                SplitView.preferredWidth: ClarityTokens.layout_sidebarDefaultWidth
+                SplitView.preferredWidth: root.appController ? root.appController.sidebarWidth : ClarityTokens.layout_sidebarDefaultWidth
                 SplitView.maximumWidth: ClarityTokens.layout_sidebarMaxWidth
                 SplitView.fillHeight: true
                 color: ClarityTokens.surfaceSidebar
+
+                onWidthChanged: {
+                    if (visible && root.appController && width >= ClarityTokens.layout_sidebarMinWidth) {
+                        sidebarWidthSaveTimer.restart()
+                    }
+                }
+
+                Timer {
+                    id: sidebarWidthSaveTimer
+                    interval: 150
+                    repeat: false
+                    onTriggered: {
+                        if (root.appController && sidebarPane.width >= ClarityTokens.layout_sidebarMinWidth) {
+                            root.appController.sidebarWidth = Math.round(sidebarPane.width)
+                        }
+                    }
+                }
 
                 ColumnLayout {
                     anchors.fill: parent
@@ -939,6 +1011,9 @@ Item {
                                 function firstReactionPillItem() {
                                     return reactionRepeater.count > 0 ? reactionRepeater.itemAt(0) : null
                                 }
+                                function readByAnchorItem() {
+                                    return readByCheckmarkBtn.visible ? readByCheckmarkBtn : msgBodyCol
+                                }
                                 function measuredContentTrailingX() {
                                     const contentW = Math.max(msgHeaderRow.implicitWidth, msgBodyText.paintedWidth)
                                     return ClarityTokens.layout_timelineHorizontalPadding +
@@ -949,8 +1024,13 @@ Item {
                                 required property string senderAvatarMxc
                                 required property string senderAvatarMonogram
                                 required property int senderAvatarColorIndex
+                                required property bool isSelf
+                                required property string sendState
                                 required property string timeText
                                 required property string bodyPlain
+                                required property string displayBodyPlain
+                                required property string replyPreviewSender
+                                required property string replyQuoteExcerpt
                                 required property string mediaMxcUri
                                 required property string mediaFriendlyLabel
                                 required property string mediaFilename
@@ -1126,6 +1206,118 @@ Item {
                                                         color: ClarityTokens.textSecondary
                                                         font.pixelSize: ClarityTokens.fontSize_caption
                                                     }
+
+                                                    // Group "Read by" ✓✓ checkmark on own sent messages (clickable + 300ms hover)
+                                                    Item {
+                                                        id: readByCheckmarkBtn
+                                                        objectName: "messageReadByCheckmark"
+                                                        visible: msgDelegate.isSelf && msgDelegate.sendState === "sent" &&
+                                                                 Boolean(root.appController && root.appController.selectedRoomIsGroup)
+                                                        anchors.verticalCenter: parent.children[0].verticalCenter
+                                                        width: 18
+                                                        height: 16
+
+                                                        ClarityIcon {
+                                                            anchors.centerIn: parent
+                                                            iconUrl: ClarityIcons.actionCheckDouble
+                                                            size: 13
+                                                            color: readByBtnHover.hovered ? ClarityTokens.accent : ClarityTokens.textTertiary
+                                                        }
+
+                                                        HoverHandler {
+                                                            id: readByBtnHover
+                                                            onHoveredChanged: {
+                                                                if (hovered) {
+                                                                    readByHoverTimer.pendingAnchor = readByCheckmarkBtn
+                                                                    readByHoverTimer.pendingMessageId = msgDelegate.messageId
+                                                                    readByHoverTimer.restart()
+                                                                } else {
+                                                                    if (readByHoverTimer.pendingMessageId === msgDelegate.messageId) {
+                                                                        readByHoverTimer.stop()
+                                                                    }
+                                                                    readByCloseTimer.restart()
+                                                                }
+                                                            }
+                                                        }
+
+                                                        MouseArea {
+                                                            anchors.fill: parent
+                                                            cursorShape: Qt.PointingHandCursor
+                                                            onClicked: {
+                                                                readByHoverTimer.stop()
+                                                                readByCloseTimer.stop()
+                                                                if (root.appController) {
+                                                                    const readers = root.appController.listMessageReaders(
+                                                                        root.appController.selectedRoomId, msgDelegate.messageId)
+                                                                    readByPopover.openForReaders(readByCheckmarkBtn, msgDelegate.messageId, readers)
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+
+                                                // Single Unified Telegram-Style Quote & Reply Card (zero double-quoting!)
+                                                Rectangle {
+                                                    id: unifiedQuoteCard
+                                                    objectName: "unifiedQuoteCard"
+                                                    visible: msgDelegate.replyQuoteExcerpt.length > 0
+                                                    width: Math.min(parent.width, 520)
+                                                    implicitHeight: quoteCardCol.implicitHeight + ClarityTokens.space_s12
+                                                    height: implicitHeight
+                                                    radius: ClarityTokens.radius_r6
+                                                    color: Qt.rgba(ClarityTokens.accent.r, ClarityTokens.accent.g, ClarityTokens.accent.b,
+                                                                   ClarityTokens.dark ? 0.14 : 0.08)
+
+                                                    Rectangle {
+                                                        anchors.left: parent.left
+                                                        anchors.top: parent.top
+                                                        anchors.bottom: parent.bottom
+                                                        width: 3
+                                                        radius: 1.5
+                                                        color: ClarityTokens.accent
+                                                    }
+
+                                                    Column {
+                                                        id: quoteCardCol
+                                                        anchors.left: parent.left
+                                                        anchors.right: parent.right
+                                                        anchors.verticalCenter: parent.verticalCenter
+                                                        anchors.leftMargin: ClarityTokens.space_s12
+                                                        anchors.rightMargin: ClarityTokens.space_s12
+                                                        spacing: 2
+
+                                                        RowLayout {
+                                                            width: parent.width
+                                                            spacing: ClarityTokens.space_s8
+
+                                                            Text {
+                                                                Layout.fillWidth: true
+                                                                text: msgDelegate.replyPreviewSender.length > 0
+                                                                      ? msgDelegate.replyPreviewSender
+                                                                      : ClarityStrings.headerUnknownPerson
+                                                                color: ClarityTokens.accent
+                                                                font.pixelSize: ClarityTokens.fontSize_caption
+                                                                font.weight: Font.DemiBold
+                                                                elide: Text.ElideRight
+                                                            }
+
+                                                            Text {
+                                                                text: "\u275E"
+                                                                color: ClarityTokens.textTertiary
+                                                                font.pixelSize: 13
+                                                            }
+                                                        }
+
+                                                        Text {
+                                                            width: parent.width
+                                                            text: msgDelegate.replyQuoteExcerpt
+                                                            color: ClarityTokens.textSecondary
+                                                            font.pixelSize: ClarityTokens.fontSize_secondary
+                                                            wrapMode: Text.Wrap
+                                                            maximumLineCount: 3
+                                                            elide: Text.ElideRight
+                                                        }
+                                                    }
                                                 }
 
                                                 Text {
@@ -1133,16 +1325,19 @@ Item {
                                                     visible: text.length > 0
                                                     width: parent.width
                                                     text: {
+                                                        const shown = msgDelegate.displayBodyPlain.length > 0
+                                                                      ? msgDelegate.displayBodyPlain
+                                                                      : msgDelegate.bodyPlain
                                                         // Never duplicate attachment filename as caption (Clarity §3.5 / WP-UI1)
                                                         if (msgDelegate.mediaKind.length > 0 &&
                                                             msgDelegate.mediaFilename.length > 0 &&
-                                                            msgDelegate.bodyPlain.trim() === msgDelegate.mediaFilename.trim()) {
+                                                            shown.trim() === msgDelegate.mediaFilename.trim()) {
                                                             return ""
                                                         }
-                                                        if (msgDelegate.bodyPlain.length === 0) return ""
+                                                        if (shown.length === 0) return ""
                                                         return msgDelegate.isEdited
-                                                               ? (msgDelegate.bodyPlain + " " + ClarityStrings.timelineEdited)
-                                                               : msgDelegate.bodyPlain
+                                                               ? (shown + " " + ClarityStrings.timelineEdited)
+                                                               : shown
                                                     }
                                                     color: ClarityTokens.textPrimary
                                                     font.pixelSize: ClarityTokens.fontSize_body
@@ -1271,20 +1466,130 @@ Item {
                             id: reactorFlyout
                         }
 
-                        // Right-click & "More" message context menu with zero-travel quick-reaction strip
+                        // Anchored Group "Read by" popover (opened by ✓✓ click, 300ms hover, or right-click "N Seen")
+                        ReadByPopover {
+                            id: readByPopover
+                            objectName: "timelineReadByPopover"
+                        }
+
+                        Timer {
+                            id: readByHoverTimer
+                            interval: 300
+                            repeat: false
+                            property var pendingAnchor: null
+                            property string pendingMessageId: ""
+                            onTriggered: {
+                                if (!pendingAnchor || pendingMessageId.length === 0 || !root.appController) return
+                                const readers = root.appController.listMessageReaders(
+                                    root.appController.selectedRoomId, pendingMessageId)
+                                readByPopover.openForReaders(pendingAnchor, pendingMessageId, readers)
+                            }
+                        }
+
+                        Timer {
+                            id: readByCloseTimer
+                            interval: 220
+                            repeat: false
+                            onTriggered: {
+                                if (readByPopover.visible && !readByPopover.pointerInside) {
+                                    readByPopover.close()
+                                }
+                            }
+                        }
+
+                        // Right-click & "More" message context menu with zero-travel quick-reaction strip + "✓✓ N Seen"
                         ClarityFlyout {
                             id: messageMoreMenu
                             width: 248
                             property var targetInfo: ({})
+                            property var targetReaders: []
+                            property var targetAnchorItem: null
 
                             function openForMessage(anchorItem, info) {
                                 targetInfo = info || {}
+                                targetAnchorItem = anchorItem
+                                if (root.appController && targetInfo.isSelf && root.appController.selectedRoomIsGroup && targetInfo.messageId) {
+                                    targetReaders = root.appController.listMessageReaders(
+                                        root.appController.selectedRoomId, targetInfo.messageId)
+                                } else {
+                                    targetReaders = []
+                                }
                                 openAnchoredTo(anchorItem)
                             }
 
                             ColumnLayout {
                                 width: parent.width
                                 spacing: ClarityTokens.space_s4
+
+                                // Top Telegram-style "✓✓ N Seen" row with up to 3 overlapping 18 px mini-avatars
+                                Rectangle {
+                                    objectName: "contextMenuSeenByRow"
+                                    visible: messageMoreMenu.targetReaders.length > 0
+                                    Layout.fillWidth: true
+                                    Layout.preferredHeight: 34
+                                    radius: ClarityTokens.radius_r6
+                                    color: seenRowArea.containsMouse ? ClarityTokens.surfaceHover : "transparent"
+
+                                    RowLayout {
+                                        anchors.fill: parent
+                                        anchors.leftMargin: ClarityTokens.space_s8
+                                        anchors.rightMargin: ClarityTokens.space_s8
+                                        spacing: ClarityTokens.space_s8
+
+                                        ClarityIcon {
+                                            iconUrl: ClarityIcons.actionCheckDouble
+                                            size: 14
+                                            color: ClarityTokens.accent
+                                        }
+
+                                        Text {
+                                            Layout.fillWidth: true
+                                            text: ClarityStrings.format(ClarityStrings.timelineSeenByCount, {
+                                                count: messageMoreMenu.targetReaders.length
+                                            })
+                                            color: ClarityTokens.textPrimary
+                                            font.pixelSize: ClarityTokens.fontSize_bodySmall
+                                            font.weight: Font.Medium
+                                            elide: Text.ElideRight
+                                        }
+
+                                        Row {
+                                            spacing: -5
+                                            Repeater {
+                                                model: messageMoreMenu.targetReaders.slice(0, 3)
+                                                ClarityAvatar {
+                                                    required property var modelData
+                                                    size: 18
+                                                    mxcUri: modelData.avatarMxc || ""
+                                                    monogram: modelData.avatarMonogram || "?"
+                                                    colorIndex: modelData.avatarColorIndex !== undefined ? modelData.avatarColorIndex : 0
+                                                    ringColor: ClarityTokens.surfaceOverlay
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    MouseArea {
+                                        id: seenRowArea
+                                        anchors.fill: parent
+                                        hoverEnabled: true
+                                        cursorShape: Qt.PointingHandCursor
+                                        onClicked: {
+                                            const anchor = messageMoreMenu.targetAnchorItem || timelineListView
+                                            const mid = messageMoreMenu.targetInfo.messageId || ""
+                                            const readers = messageMoreMenu.targetReaders
+                                            messageMoreMenu.close()
+                                            readByPopover.openForReaders(anchor, mid, readers)
+                                        }
+                                    }
+                                }
+
+                                Rectangle {
+                                    visible: messageMoreMenu.targetReaders.length > 0
+                                    Layout.fillWidth: true
+                                    height: Clarity.hairline(Screen.devicePixelRatio)
+                                    color: ClarityTokens.separator
+                                }
 
                                 // Zero-travel quick-reaction strip at top of message context menu
                                 RowLayout {

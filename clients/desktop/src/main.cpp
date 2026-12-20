@@ -60,10 +60,14 @@ int main(int argc, char *argv[]) {
                             scene == QLatin1String("inspector-shared-media") ||
                             scene == QLatin1String("inspector-shared-links") ||
                             scene == QLatin1String("call-stage-grid") ||
+                            scene == QLatin1String("call-stage-devices") ||
                             scene == QLatin1String("call-stage-share-focus") ||
                             scene == QLatin1String("call-minimized-incoming") ||
                             scene == QLatin1String("inspector-rich-thread") ||
                             scene == QLatin1String("composer-emoji-mentions") ||
+                            scene == QLatin1String("read-by-popover") ||
+                            scene == QLatin1String("unified-quote-reply") ||
+                            scene == QLatin1String("reordered-folders") ||
                             scene == QLatin1String("notifications-feed") ||
                             scene == QLatin1String("contact-info") ||
                             scene == QLatin1String("group-info") ||
@@ -90,6 +94,7 @@ int main(int argc, char *argv[]) {
     }
 
     alkemio::bridge::AlkemioController controller(std::move(backend), std::move(platform));
+    controller.setPersistLayoutEnabled(!useDemo);
     if (liveBackendRaw) {
         QObject::connect(&app, &QCoreApplication::aboutToQuit, liveBackendRaw,
                          &alkemio::bridge::LiveAlkemioBackend::shutdownSync);

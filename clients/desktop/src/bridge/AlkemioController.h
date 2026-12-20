@@ -131,6 +131,7 @@ class AlkemioController final : public QObject {
     Q_PROPERTY(QVariantMap incomingCall READ incomingCallMap NOTIFY incomingCallChanged)
 
     Q_PROPERTY(QString inspectorMode READ inspectorMode WRITE setInspectorMode NOTIFY inspectorModeChanged)
+    Q_PROPERTY(int sidebarWidth READ sidebarWidth WRITE setSidebarWidth NOTIFY sidebarWidthChanged)
     Q_PROPERTY(QString windowTitle READ windowTitle NOTIFY windowTitleChanged)
 
     Q_PROPERTY(QString toastMessage READ toastMessage NOTIFY toastChanged)
@@ -270,6 +271,15 @@ public:
     bool hasIncomingCall() const { return m_incomingCall.active; }
     QVariantMap incomingCallMap() const;
 
+    static constexpr int kSidebarMinWidth = 280;
+    static constexpr int kSidebarDefaultWidth = 300;
+    static constexpr int kSidebarMaxWidth = 360;
+
+    int sidebarWidth() const { return m_sidebarWidth; }
+    void setSidebarWidth(int width);
+    void setPersistLayoutEnabled(bool enabled) { m_persistLayout = enabled; }
+    void loadLayoutSettings(const QString &overrideIniPath = QString());
+
     QString inspectorMode() const { return m_inspectorMode; }
     void setInspectorMode(const QString &mode);
     QString windowTitle() const;
@@ -298,6 +308,9 @@ public:
     Q_INVOKABLE void deleteFolder(const QString &folderId);
     Q_INVOKABLE void toggleRoomInFolder(const QString &folderId, const QString &roomId, bool isMember);
     Q_INVOKABLE void markFolderRead(const QString &folderId);
+    Q_INVOKABLE void reorderChatFolders(const QStringList &orderedIds);
+    Q_INVOKABLE QVariantList listMessageReaders(const QString &roomId, const QString &messageId) const;
+    Q_INVOKABLE void seedDemoCallDevices();
     Q_INVOKABLE void searchQuickSwitcher(const QString &query);
     Q_INVOKABLE void activateQuickSwitcherIndex(int index);
 
@@ -415,6 +428,7 @@ signals:
     void composerTextChanged();
     void composerActionChanged();
     void inspectorModeChanged();
+    void sidebarWidthChanged();
     void windowTitleChanged();
     void toastChanged();
     void topReactionEmojisChanged();
@@ -532,6 +546,9 @@ private:
     QString m_themePreference = QStringLiteral("system");
     QString m_selectedRoomId;
     QString m_inspectorMode;
+    int m_sidebarWidth = kSidebarDefaultWidth;
+    bool m_persistLayout = true;
+    QString m_layoutSettingsIniPath;
 
     QString m_toastMessage;
     QString m_toastDetails;

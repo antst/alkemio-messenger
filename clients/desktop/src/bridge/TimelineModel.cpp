@@ -37,6 +37,8 @@ QVariant TimelineModel::data(const QModelIndex &index, int role) const {
     case TimestampMsRole: return static_cast<qint64>(item.timestampMs);
     case TimeTextRole: return formatTimeText(item.timestampMs);
     case BodyPlainRole: return item.bodyPlain;
+    case DisplayBodyPlainRole:
+        return item.displayBodyPlain.isEmpty() ? item.bodyPlain : item.displayBodyPlain;
     case MediaMxcUriRole: return item.mediaMxcUri;
     case MediaFriendlyLabelRole:
         return UserFacingError::friendlyMimeLabel(item.mediaMimeType, item.isVoiceNote);
@@ -61,6 +63,8 @@ QVariant TimelineModel::data(const QModelIndex &index, int role) const {
     case ReplyToIdRole: return item.replyToId;
     case ReplyPreviewSenderRole: return item.replyPreviewSender;
     case ReplyPreviewSnippetRole: return item.replyPreviewSnippet;
+    case ReplyQuoteExcerptRole:
+        return item.replyQuoteExcerpt.isEmpty() ? item.replyPreviewSnippet : item.replyQuoteExcerpt;
     case ThreadReplyCountRole: return static_cast<int>(item.threadReplyCount);
     case ReactionsRole: {
         QVariantList list;
@@ -102,6 +106,7 @@ QHash<int, QByteArray> TimelineModel::roleNames() const {
         {TimestampMsRole, "timestampMs"},
         {TimeTextRole, "timeText"},
         {BodyPlainRole, "bodyPlain"},
+        {DisplayBodyPlainRole, "displayBodyPlain"},
         {MediaMxcUriRole, "mediaMxcUri"},
         {MediaFriendlyLabelRole, "mediaFriendlyLabel"},
         {MediaFilenameRole, "mediaFilename"},
@@ -118,6 +123,7 @@ QHash<int, QByteArray> TimelineModel::roleNames() const {
         {ReplyToIdRole, "replyToId"},
         {ReplyPreviewSenderRole, "replyPreviewSender"},
         {ReplyPreviewSnippetRole, "replyPreviewSnippet"},
+        {ReplyQuoteExcerptRole, "replyQuoteExcerpt"},
         {ThreadReplyCountRole, "threadReplyCount"},
         {ReactionsRole, "reactions"},
         {SendStateRole, "sendState"},
@@ -199,6 +205,9 @@ QVariantMap TimelineModel::messageInfo(const QString &messageId) const {
         {QStringLiteral("messageId"), it.id},
         {QStringLiteral("senderName"), it.senderName},
         {QStringLiteral("bodyPlain"), it.bodyPlain},
+        {QStringLiteral("displayBodyPlain"), it.displayBodyPlain.isEmpty() ? it.bodyPlain : it.displayBodyPlain},
+        {QStringLiteral("replyPreviewSender"), it.replyPreviewSender},
+        {QStringLiteral("replyQuoteExcerpt"), it.replyQuoteExcerpt.isEmpty() ? it.replyPreviewSnippet : it.replyQuoteExcerpt},
         {QStringLiteral("isSelf"), it.isSelf},
     };
 }
