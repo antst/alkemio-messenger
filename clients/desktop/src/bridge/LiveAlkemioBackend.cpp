@@ -786,6 +786,9 @@ void LiveAlkemioBackend::dispatchCoreEvent(const std::shared_ptr<ClientInstance>
         emit timelineUpdated(toQString(ev.room_id));
         break;
     case cb::CppCoreEventKind::CallStateChanged:
+    case cb::CppCoreEventKind::IncomingCall:
+    case cb::CppCoreEventKind::CallDeclined:
+    case cb::CppCoreEventKind::CallMediaChanged:
     case cb::CppCoreEventKind::Error:
         break;
     }

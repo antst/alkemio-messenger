@@ -503,6 +503,7 @@ pub mod ffi {
         pub call_id: String,
         pub caller_id: String,
         pub caller_name: String,
+        pub decliner_id: String,
         pub event_id: String,
         pub member_event_id: String,
         pub call_is_video: bool,
@@ -2516,6 +2517,7 @@ fn base_cpp_core_event(kind: ffi::CppCoreEventKind) -> ffi::CppCoreEvent {
         call_id: String::new(),
         caller_id: String::new(),
         caller_name: String::new(),
+        decliner_id: String::new(),
         event_id: String::new(),
         member_event_id: String::new(),
         call_is_video: false,
@@ -2592,7 +2594,7 @@ fn map_core_event(ev: CoreEvent) -> Option<ffi::CppCoreEvent> {
             kind: ffi::CppCoreEventKind::CallDeclined,
             room_id: room_id.0.to_string(),
             call_id,
-            caller_id: decliner_id.0.to_string(),
+            decliner_id: decliner_id.0.to_string(),
             event_id: notification_event_id
                 .map(|id| id.0.to_string())
                 .unwrap_or_default(),
@@ -2619,6 +2621,12 @@ fn map_call_media_error(err: CallMediaError) -> ffi::CppError {
             has_error: true,
             kind: ffi::CppErrorKind::Unavailable,
             message: "not connected to a call".into(),
+            retry_after_ms: 0,
+        },
+        CallMediaError::Cancelled => ffi::CppError {
+            has_error: true,
+            kind: ffi::CppErrorKind::Unavailable,
+            message: "call connection cancelled".into(),
             retry_after_ms: 0,
         },
         CallMediaError::Room(message) => ffi::CppError {

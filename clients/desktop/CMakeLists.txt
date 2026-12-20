@@ -130,9 +130,23 @@ if(EXISTS "${ALKEMIO_CPP_BRIDGE_INCLUDE_DIR}/alkemio_cpp_bridge.h" AND EXISTS "$
     target_include_directories(alkemio_desktop_core PUBLIC "${ALKEMIO_CPP_BRIDGE_INCLUDE_DIR}")
     target_link_libraries(alkemio_desktop_core PUBLIC "${ALKEMIO_CPP_BRIDGE_LIB}")
     if(UNIX AND NOT APPLE)
-        target_link_libraries(alkemio_desktop_core PUBLIC pthread dl m)
+        find_package(PkgConfig REQUIRED)
+        pkg_check_modules(ALKEMIO_WEBRTC_GLIB REQUIRED IMPORTED_TARGET gio-2.0 gobject-2.0 glib-2.0)
+        pkg_check_modules(ALKEMIO_WEBRTC_XTST IMPORTED_TARGET xtst)
+        target_link_libraries(alkemio_desktop_core PUBLIC
+            PkgConfig::ALKEMIO_WEBRTC_GLIB
+            pthread dl m rt
+        )
+        if(TARGET PkgConfig::ALKEMIO_WEBRTC_XTST)
+            target_link_libraries(alkemio_desktop_core PUBLIC PkgConfig::ALKEMIO_WEBRTC_XTST)
+        else()
+            target_link_libraries(alkemio_desktop_core PUBLIC "-l:libXtst.so.6")
+        endif()
     elseif(WIN32)
-        target_link_libraries(alkemio_desktop_core PUBLIC ws2_32 userenv bcrypt ntdll)
+        target_link_libraries(alkemio_desktop_core PUBLIC
+            msdmo wmcodecdspuuid dmoguids crypt32 iphlpapi ole32 secur32 winmm
+            strmiids d3d11 gdi32 dxgi dwmapi shcore ws2_32 userenv bcrypt ntdll
+        )
     endif()
 else()
     message(STATUS "Rust C++ bridge not found (run `make bindings-cpp` at repo root to enable live core); building mock-only shell.")

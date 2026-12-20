@@ -4,8 +4,9 @@
 //! and Android shells continue linking their native LiveKit SDKs without duplicating `libwebrtc`.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use alkemio_domain::{
     CallConnectionState, compute_avatar_color_index, compute_avatar_monogram,
@@ -21,12 +22,16 @@ use livekit::webrtc::video_source::{RtcVideoSource, VideoResolution};
 use livekit::webrtc::video_stream::native::NativeVideoStream;
 use livekit::{AudioProcessingOptions, PlatformAudio, PlayoutDeviceId, RecordingDeviceId};
 use thiserror::Error;
-use tokio::sync::Mutex as AsyncMutex;
+use tokio::sync::{Mutex as AsyncMutex, watch};
 use tokio::task::JoinHandle;
-use tracing::{debug, warn};
+use tracing::warn;
 
-/// Maximum single video frame dimension accepted from native camera/screen capture (8K guard).
+/// Maximum single video frame dimension (8K width, documented in ADR-0013).
 pub const MAX_VIDEO_FRAME_DIM: u32 = 7680;
+/// Maximum total pixel count per video frame (8K 16:9 = 7680×4320 = 33,177,600 px, ~126.5 MiB RGBA).
+pub const MAX_VIDEO_FRAME_PIXELS: u64 = 7680 * 4320;
+/// Bounded timeout for `Room::close()` so shutdown/logout/drop never stall on a dead network.
+const ROOM_CLOSE_TIMEOUT: Duration = Duration::from_secs(3);
 
 #[derive(Debug, Error)]
 pub enum CallMediaError {
@@ -34,6 +39,8 @@ pub enum CallMediaError {
     InvalidArgument(String),
     #[error("not connected to a call")]
     NotConnected,
+    #[error("call connection cancelled")]
+    Cancelled,
     #[error("livekit room error: {0}")]
     Room(String),
     #[error("audio device error: {0}")]
@@ -113,17 +120,31 @@ pub fn rgba_to_i420_buffer(
             "invalid video dimensions {width}x{height}"
         )));
     }
+    let pixels = u64::from(width) * u64::from(height);
+    if pixels > MAX_VIDEO_FRAME_PIXELS {
+        return Err(CallMediaError::InvalidArgument(format!(
+            "video frame {width}x{height} exceeds 8K pixel cap ({MAX_VIDEO_FRAME_PIXELS})"
+        )));
+    }
     let min_stride = width
         .checked_mul(4)
         .ok_or_else(|| CallMediaError::InvalidArgument("video stride overflow".into()))?;
-    if stride < min_stride {
+    if stride < min_stride || stride > i32::MAX as u32 {
         return Err(CallMediaError::InvalidArgument(format!(
-            "stride {stride} smaller than minimum {min_stride}"
+            "invalid stride {stride} (must be in [{min_stride}, {}])",
+            i32::MAX
         )));
     }
-    let required_bytes = (stride as usize)
-        .checked_mul(height as usize)
-        .ok_or_else(|| CallMediaError::InvalidArgument("video buffer size overflow".into()))?;
+    // Guard against u32 multiplication overflow inside libwebrtc's argb_assert_safety.
+    let required_u32 = stride
+        .checked_mul(height)
+        .ok_or_else(|| CallMediaError::InvalidArgument("video buffer byte size overflow".into()))?;
+    if required_u32 > i32::MAX as u32 {
+        return Err(CallMediaError::InvalidArgument(format!(
+            "video buffer byte size {required_u32} exceeds safe limit"
+        )));
+    }
+    let required_bytes = required_u32 as usize;
     if rgba.len() < required_bytes {
         return Err(CallMediaError::InvalidArgument(format!(
             "RGBA buffer too short: {} < {required_bytes}",
@@ -159,13 +180,24 @@ pub fn i420_buffer_to_rgba(i420: &I420Buffer) -> CallMediaResult<(u32, u32, u32,
             "invalid I420 dimensions {width}x{height}"
         )));
     }
+    let pixels = u64::from(width) * u64::from(height);
+    if pixels > MAX_VIDEO_FRAME_PIXELS {
+        return Err(CallMediaError::InvalidArgument(format!(
+            "I420 frame {width}x{height} exceeds 8K pixel cap ({MAX_VIDEO_FRAME_PIXELS})"
+        )));
+    }
     let stride = width
         .checked_mul(4)
         .ok_or_else(|| CallMediaError::InvalidArgument("RGBA stride overflow".into()))?;
-    let total = (stride as usize)
-        .checked_mul(height as usize)
+    let total_u32 = stride
+        .checked_mul(height)
         .ok_or_else(|| CallMediaError::InvalidArgument("RGBA buffer size overflow".into()))?;
-    let mut rgba = vec![0u8; total];
+    if total_u32 > i32::MAX as u32 {
+        return Err(CallMediaError::InvalidArgument(format!(
+            "RGBA buffer size {total_u32} exceeds safe limit"
+        )));
+    }
+    let mut rgba = vec![0u8; total_u32 as usize];
     let (sy, su, sv) = i420.strides();
     let (y, u, v) = i420.data();
     yuv_helper::i420_to_abgr(
@@ -184,6 +216,7 @@ pub fn i420_buffer_to_rgba(i420: &I420Buffer) -> CallMediaResult<(u32, u32, u32,
 }
 
 struct ActiveSession {
+    gen_id: u64,
     room: Arc<Room>,
     own_display_name: String,
     platform_audio: Option<PlatformAudio>,
@@ -208,6 +241,8 @@ pub struct CallMediaEngine {
     session: AsyncMutex<Option<ActiveSession>>,
     state: Arc<Mutex<SharedMediaState>>,
     on_change: ChangeListenerSlot,
+    session_gen: Arc<AtomicU64>,
+    connect_cancel: Mutex<Option<watch::Sender<bool>>>,
 }
 
 impl Default for CallMediaEngine {
@@ -222,6 +257,8 @@ impl CallMediaEngine {
             session: AsyncMutex::new(None),
             state: Arc::new(Mutex::new(SharedMediaState::default())),
             on_change: Arc::new(Mutex::new(None)),
+            session_gen: Arc::new(AtomicU64::new(0)),
+            connect_cancel: Mutex::new(None),
         }
     }
 
@@ -240,6 +277,80 @@ impl CallMediaEngine {
         }
     }
 
+    fn bump_generation_and_cancel_connect(&self) -> (u64, watch::Receiver<bool>) {
+        let next_gen = self.session_gen.fetch_add(1, Ordering::AcqRel) + 1;
+        let (tx, rx) = watch::channel(false);
+        if let Ok(mut slot) = self.connect_cancel.lock()
+            && let Some(prev) = slot.replace(tx)
+        {
+            let _ = prev.send_replace(true);
+        }
+        (next_gen, rx)
+    }
+
+    fn cancel_connect_only(&self) -> u64 {
+        let next_gen = self.session_gen.fetch_add(1, Ordering::AcqRel) + 1;
+        if let Ok(mut slot) = self.connect_cancel.lock()
+            && let Some(prev) = slot.take()
+        {
+            let _ = prev.send_replace(true);
+        }
+        next_gen
+    }
+
+    fn is_generation_current(&self, gen_id: u64) -> bool {
+        self.session_gen.load(Ordering::Acquire) == gen_id
+    }
+
+    async fn tear_down_session(sess: ActiveSession) {
+        sess.event_task.abort();
+        if let Ok(mut map) = sess.video_tasks.lock() {
+            for (_, handle) in map.drain() {
+                handle.abort();
+            }
+        }
+        if let Some(pub_track) = sess.screen_pub {
+            let _ = tokio::time::timeout(
+                ROOM_CLOSE_TIMEOUT,
+                sess.room
+                    .local_participant()
+                    .unpublish_track(&pub_track.sid()),
+            )
+            .await;
+        }
+        if let Some(pub_track) = sess.camera_pub {
+            let _ = tokio::time::timeout(
+                ROOM_CLOSE_TIMEOUT,
+                sess.room
+                    .local_participant()
+                    .unpublish_track(&pub_track.sid()),
+            )
+            .await;
+        }
+        if let Some(pub_track) = sess.mic_pub {
+            let _ = tokio::time::timeout(
+                ROOM_CLOSE_TIMEOUT,
+                sess.room
+                    .local_participant()
+                    .unpublish_track(&pub_track.sid()),
+            )
+            .await;
+        }
+        if let Some(ref audio) = sess.platform_audio {
+            let _ = audio.stop_recording();
+        }
+        let _ = tokio::time::timeout(ROOM_CLOSE_TIMEOUT, sess.room.close()).await;
+        drop(sess.platform_audio);
+    }
+
+    async fn close_aborted_room(room: &Room, platform_audio: Option<PlatformAudio>) {
+        if let Some(ref audio) = platform_audio {
+            let _ = audio.stop_recording();
+        }
+        let _ = tokio::time::timeout(ROOM_CLOSE_TIMEOUT, room.close()).await;
+        drop(platform_audio);
+    }
+
     pub fn snapshot(&self) -> CallMediaSnapshot {
         self.state
             .lock()
@@ -255,6 +366,10 @@ impl CallMediaEngine {
     }
 
     /// Connects to a LiveKit SFU room using credentials issued by `alkemio-core::join_call`.
+    ///
+    /// Fenced by a monotonic generation counter and cancellation channel so a concurrent
+    /// `disconnect()`, `logout()`, `shutdown()`, or superseding `connect()` can NEVER leave
+    /// an orphan live room or open microphone behind.
     pub async fn connect(
         &self,
         livekit_url: &str,
@@ -269,20 +384,24 @@ impl CallMediaEngine {
             ));
         }
 
-        // Tear down any previous session cleanly before connecting.
-        self.disconnect().await;
+        // Supersede any in-flight connect and tear down any existing session cleanly.
+        let (attempt_gen, mut cancel_rx) = self.bump_generation_and_cancel_connect();
+        if let Some(prev) = self.session.lock().await.take() {
+            Self::tear_down_session(prev).await;
+        }
+        if !self.is_generation_current(attempt_gen) {
+            return Err(CallMediaError::Cancelled);
+        }
 
-        {
-            if let Ok(mut st) = self.state.lock() {
-                st.snapshot.connection_state = CallConnectionState::Connecting;
-                st.snapshot.error_message = None;
-                st.snapshot.is_mic_enabled = enable_mic;
-                st.snapshot.is_camera_enabled = enable_camera;
-                st.snapshot.is_screen_sharing = false;
-                st.snapshot.participants.clear();
-                st.active_speakers.clear();
-                st.latest_frames.clear();
-            }
+        if let Ok(mut st) = self.state.lock() {
+            st.snapshot.connection_state = CallConnectionState::Connecting;
+            st.snapshot.error_message = None;
+            st.snapshot.is_mic_enabled = enable_mic;
+            st.snapshot.is_camera_enabled = enable_camera;
+            st.snapshot.is_screen_sharing = false;
+            st.snapshot.participants.clear();
+            st.active_speakers.clear();
+            st.latest_frames.clear();
         }
         Self::notify_changed(&self.on_change);
 
@@ -291,27 +410,46 @@ impl CallMediaEngine {
         opts.adaptive_stream = true;
         opts.dynacast = true;
 
-        let (room, mut events) = match Room::connect(livekit_url, jwt, opts).await {
+        let connect_res = tokio::select! {
+            biased;
+            _ = cancel_rx.wait_for(|&cancelled| cancelled) => {
+                return Err(CallMediaError::Cancelled);
+            }
+            res = Room::connect(livekit_url, jwt, opts) => res,
+        };
+
+        let (room, mut events) = match connect_res {
             Ok(pair) => pair,
             Err(err) => {
-                if let Ok(mut st) = self.state.lock() {
-                    st.snapshot.connection_state = CallConnectionState::Failed;
-                    st.snapshot.error_message = Some(err.to_string());
+                if self.is_generation_current(attempt_gen) {
+                    if let Ok(mut st) = self.state.lock() {
+                        st.snapshot.connection_state = CallConnectionState::Failed;
+                        st.snapshot.error_message = Some(err.to_string());
+                    }
+                    Self::notify_changed(&self.on_change);
                 }
-                Self::notify_changed(&self.on_change);
                 return Err(CallMediaError::Room(err.to_string()));
             }
         };
         let room = Arc::new(room);
 
+        if !self.is_generation_current(attempt_gen) {
+            Self::close_aborted_room(&room, None).await;
+            return Err(CallMediaError::Cancelled);
+        }
+
         // Initialize platform VoIP Audio Device Module (AEC + NS + AGC). Degrade gracefully on
-        // headless / offscreen hosts without audio hardware.
-        let mut platform_audio = match PlatformAudio::new() {
+        // headless / offscreen hosts without audio hardware, and keep PlatformAudio alive for
+        // remote speaker playback even if mic capture is disabled or fails to publish.
+        let platform_audio = match PlatformAudio::new() {
             Ok(audio) => {
                 if let Err(err) =
                     audio.configure_audio_processing(AudioProcessingOptions::default())
                 {
                     warn!(error = %err, "Failed to configure WebRTC audio processing");
+                }
+                if !enable_mic {
+                    let _ = audio.stop_recording();
                 }
                 Some(audio)
             }
@@ -322,7 +460,8 @@ impl CallMediaEngine {
         };
 
         let mut mic_pub = None;
-        if let Some(ref audio) = platform_audio {
+        if enable_mic && let Some(ref audio) = platform_audio {
+            let _ = audio.start_recording();
             let mic_track = LocalAudioTrack::create_audio_track("microphone", audio.rtc_source());
             let pub_opts = TrackPublishOptions {
                 source: TrackSource::Microphone,
@@ -334,16 +473,18 @@ impl CallMediaEngine {
                 .await
             {
                 Ok(publication) => {
-                    if !enable_mic {
-                        publication.mute();
-                    }
                     mic_pub = Some(publication);
                 }
                 Err(err) => {
-                    warn!(error = %err, "Failed to publish local microphone track");
-                    platform_audio.take();
+                    warn!(error = %err, "Failed to publish local microphone track; keeping remote playback active");
+                    let _ = audio.stop_recording();
                 }
             }
+        }
+
+        if !self.is_generation_current(attempt_gen) {
+            Self::close_aborted_room(&room, platform_audio).await;
+            return Err(CallMediaError::Cancelled);
         }
 
         let mut camera_source = None;
@@ -380,37 +521,27 @@ impl CallMediaEngine {
             }
         }
 
+        if !self.is_generation_current(attempt_gen) {
+            Self::close_aborted_room(&room, platform_audio).await;
+            return Err(CallMediaError::Cancelled);
+        }
+
         let video_tasks: Arc<Mutex<HashMap<TrackSid, JoinHandle<()>>>> =
             Arc::new(Mutex::new(HashMap::new()));
         let own_name = own_display_name.trim().to_owned();
-
-        // Populate initial participants & subscribe to any already-present remote video tracks.
-        Self::refresh_snapshot(
-            &room,
-            &own_name,
-            &self.state,
-            Some(CallConnectionState::Connected),
-            None,
-            mic_pub.as_ref().is_some_and(|p| !p.is_muted()),
-            camera_pub.is_some(),
-            false,
-        );
-        Self::attach_existing_remote_video_tracks(
-            &room,
-            &self.state,
-            &self.on_change,
-            &video_tasks,
-        );
-        Self::notify_changed(&self.on_change);
 
         let room_for_loop = Arc::clone(&room);
         let state_for_loop = Arc::clone(&self.state);
         let on_change_for_loop = Arc::clone(&self.on_change);
         let tasks_for_loop = Arc::clone(&video_tasks);
+        let gen_counter_for_loop = Arc::clone(&self.session_gen);
         let own_name_for_loop = own_name.clone();
 
         let event_task = tokio::spawn(async move {
             while let Some(ev) = events.recv().await {
+                if gen_counter_for_loop.load(Ordering::Acquire) != attempt_gen {
+                    break;
+                }
                 match ev {
                     RoomEvent::TrackSubscribed {
                         track: RemoteTrack::Video(video_track),
@@ -421,6 +552,7 @@ impl CallMediaEngine {
                         let pid = participant.identity().0;
                         let sid = publication.sid();
                         Self::spawn_remote_video_reader(
+                            attempt_gen,
                             pid,
                             is_screen,
                             sid,
@@ -428,6 +560,7 @@ impl CallMediaEngine {
                             &state_for_loop,
                             &on_change_for_loop,
                             &tasks_for_loop,
+                            &gen_counter_for_loop,
                         );
                     }
                     RoomEvent::TrackUnsubscribed {
@@ -465,9 +598,17 @@ impl CallMediaEngine {
                         }
                     }
                     RoomEvent::Disconnected { reason } => {
+                        if let Ok(mut map) = tasks_for_loop.lock() {
+                            for (_, handle) in map.drain() {
+                                handle.abort();
+                            }
+                        }
                         if let Ok(mut st) = state_for_loop.lock() {
                             st.snapshot.connection_state = CallConnectionState::Disconnected;
                             st.snapshot.error_message = Some(format!("{reason:?}"));
+                            st.snapshot.is_mic_enabled = false;
+                            st.snapshot.is_camera_enabled = false;
+                            st.snapshot.is_screen_sharing = false;
                             st.snapshot.participants.clear();
                             st.active_speakers.clear();
                             st.latest_frames.clear();
@@ -512,10 +653,10 @@ impl CallMediaEngine {
             }
         });
 
-        let mut guard = self.session.lock().await;
-        *guard = Some(ActiveSession {
-            room,
-            own_display_name: own_name,
+        let new_session = ActiveSession {
+            gen_id: attempt_gen,
+            room: Arc::clone(&room),
+            own_display_name: own_name.clone(),
             platform_audio,
             mic_pub,
             camera_source,
@@ -523,43 +664,52 @@ impl CallMediaEngine {
             screen_source: None,
             screen_pub: None,
             event_task,
-            video_tasks,
-        });
+            video_tasks: Arc::clone(&video_tasks),
+        };
+
+        // Atomically verify generation under `session.lock()` before installing. If a concurrent
+        // `disconnect()` or superseding `connect()` ran, tear down our just-built session cleanly.
+        let replaced = {
+            let mut guard = self.session.lock().await;
+            if !self.is_generation_current(attempt_gen) {
+                drop(guard);
+                Self::tear_down_session(new_session).await;
+                return Err(CallMediaError::Cancelled);
+            }
+            let mic_live = new_session.mic_pub.as_ref().is_some_and(|p| !p.is_muted());
+            let cam_live = new_session.camera_pub.is_some();
+            Self::refresh_snapshot(
+                &new_session.room,
+                &new_session.own_display_name,
+                &self.state,
+                Some(CallConnectionState::Connected),
+                None,
+                mic_live,
+                cam_live,
+                false,
+            );
+            Self::attach_existing_remote_video_tracks(
+                attempt_gen,
+                &new_session.room,
+                &self.state,
+                &self.on_change,
+                &new_session.video_tasks,
+                &self.session_gen,
+            );
+            guard.replace(new_session)
+        };
+        if let Some(prev) = replaced {
+            Self::tear_down_session(prev).await;
+        }
+        Self::notify_changed(&self.on_change);
         Ok(())
     }
 
     pub async fn disconnect(&self) {
+        let _ = self.cancel_connect_only();
         let existing = self.session.lock().await.take();
         if let Some(sess) = existing {
-            sess.event_task.abort();
-            if let Ok(mut map) = sess.video_tasks.lock() {
-                for (_, handle) in map.drain() {
-                    handle.abort();
-                }
-            }
-            if let Some(pub_track) = sess.screen_pub {
-                let _ = sess
-                    .room
-                    .local_participant()
-                    .unpublish_track(&pub_track.sid())
-                    .await;
-            }
-            if let Some(pub_track) = sess.camera_pub {
-                let _ = sess
-                    .room
-                    .local_participant()
-                    .unpublish_track(&pub_track.sid())
-                    .await;
-            }
-            if let Some(pub_track) = sess.mic_pub {
-                let _ = sess
-                    .room
-                    .local_participant()
-                    .unpublish_track(&pub_track.sid())
-                    .await;
-            }
-            let _ = sess.room.close().await;
-            drop(sess.platform_audio);
+            Self::tear_down_session(sess).await;
         }
 
         if let Ok(mut st) = self.state.lock() {
@@ -573,36 +723,51 @@ impl CallMediaEngine {
     pub async fn set_mic_enabled(&self, enabled: bool) -> CallMediaResult<()> {
         let mut guard = self.session.lock().await;
         let sess = guard.as_mut().ok_or(CallMediaError::NotConnected)?;
+        let gen_id = sess.gen_id;
 
-        if let Some(ref publication) = sess.mic_pub {
-            if enabled {
+        if enabled {
+            if let Some(ref audio) = sess.platform_audio {
+                let _ = audio.start_recording();
+            }
+            if let Some(ref publication) = sess.mic_pub {
                 publication.unmute();
             } else {
+                let audio = match sess.platform_audio.as_ref() {
+                    Some(a) => a.clone(),
+                    None => {
+                        let created = PlatformAudio::new()
+                            .map_err(|e| CallMediaError::Audio(e.to_string()))?;
+                        let _ =
+                            created.configure_audio_processing(AudioProcessingOptions::default());
+                        sess.platform_audio = Some(created.clone());
+                        created
+                    }
+                };
+                let _ = audio.start_recording();
+                let track = LocalAudioTrack::create_audio_track("microphone", audio.rtc_source());
+                let pub_opts = TrackPublishOptions {
+                    source: TrackSource::Microphone,
+                    ..Default::default()
+                };
+                let publication = sess
+                    .room
+                    .local_participant()
+                    .publish_track(LocalTrack::Audio(track), pub_opts)
+                    .await
+                    .map_err(|e| CallMediaError::Room(e.to_string()))?;
+                sess.mic_pub = Some(publication);
+            }
+        } else {
+            if let Some(ref publication) = sess.mic_pub {
                 publication.mute();
             }
-        } else if enabled {
-            let audio = match sess.platform_audio.as_ref() {
-                Some(a) => a.clone(),
-                None => {
-                    let created =
-                        PlatformAudio::new().map_err(|e| CallMediaError::Audio(e.to_string()))?;
-                    let _ = created.configure_audio_processing(AudioProcessingOptions::default());
-                    sess.platform_audio = Some(created.clone());
-                    created
-                }
-            };
-            let track = LocalAudioTrack::create_audio_track("microphone", audio.rtc_source());
-            let pub_opts = TrackPublishOptions {
-                source: TrackSource::Microphone,
-                ..Default::default()
-            };
-            let publication = sess
-                .room
-                .local_participant()
-                .publish_track(LocalTrack::Audio(track), pub_opts)
-                .await
-                .map_err(|e| CallMediaError::Room(e.to_string()))?;
-            sess.mic_pub = Some(publication);
+            if let Some(ref audio) = sess.platform_audio {
+                let _ = audio.stop_recording();
+            }
+        }
+
+        if !self.is_generation_current(gen_id) {
+            return Err(CallMediaError::Cancelled);
         }
 
         Self::refresh_snapshot(
@@ -611,7 +776,7 @@ impl CallMediaEngine {
             &self.state,
             None,
             None,
-            enabled,
+            enabled && sess.mic_pub.as_ref().is_some_and(|p| !p.is_muted()),
             sess.camera_pub.is_some(),
             sess.screen_pub.is_some(),
         );
@@ -623,6 +788,7 @@ impl CallMediaEngine {
     pub async fn set_camera_enabled(&self, enabled: bool) -> CallMediaResult<()> {
         let mut guard = self.session.lock().await;
         let sess = guard.as_mut().ok_or(CallMediaError::NotConnected)?;
+        let gen_id = sess.gen_id;
 
         if enabled {
             if sess.camera_pub.is_none() {
@@ -653,13 +819,19 @@ impl CallMediaEngine {
             }
         } else {
             if let Some(publication) = sess.camera_pub.take() {
-                let _ = sess
-                    .room
-                    .local_participant()
-                    .unpublish_track(&publication.sid())
-                    .await;
+                let _ = tokio::time::timeout(
+                    ROOM_CLOSE_TIMEOUT,
+                    sess.room
+                        .local_participant()
+                        .unpublish_track(&publication.sid()),
+                )
+                .await;
             }
             sess.camera_source = None;
+        }
+
+        if !self.is_generation_current(gen_id) {
+            return Err(CallMediaError::Cancelled);
         }
 
         Self::refresh_snapshot(
@@ -712,13 +884,14 @@ impl CallMediaEngine {
 
         let mut guard = self.session.lock().await;
         let sess = guard.as_mut().ok_or(CallMediaError::NotConnected)?;
+        let gen_id = sess.gen_id;
 
         if let Some(prev) = sess.screen_pub.take() {
-            let _ = sess
-                .room
-                .local_participant()
-                .unpublish_track(&prev.sid())
-                .await;
+            let _ = tokio::time::timeout(
+                ROOM_CLOSE_TIMEOUT,
+                sess.room.local_participant().unpublish_track(&prev.sid()),
+            )
+            .await;
         }
 
         let source = NativeVideoSource::new(
@@ -750,6 +923,10 @@ impl CallMediaEngine {
 
         sess.screen_source = Some(source);
         sess.screen_pub = Some(publication);
+
+        if !self.is_generation_current(gen_id) {
+            return Err(CallMediaError::Cancelled);
+        }
 
         Self::refresh_snapshot(
             &sess.room,
@@ -795,11 +972,13 @@ impl CallMediaEngine {
             return Ok(());
         };
         if let Some(publication) = sess.screen_pub.take() {
-            let _ = sess
-                .room
-                .local_participant()
-                .unpublish_track(&publication.sid())
-                .await;
+            let _ = tokio::time::timeout(
+                ROOM_CLOSE_TIMEOUT,
+                sess.room
+                    .local_participant()
+                    .unpublish_track(&publication.sid()),
+            )
+            .await;
         }
         sess.screen_source = None;
 
@@ -818,6 +997,9 @@ impl CallMediaEngine {
         Ok(())
     }
 
+    /// Lists audio devices from the currently active `PlatformAudio` session (returning empty
+    /// vectors when not in a call so enumerating outside a call never flashes the OS mic indicator;
+    /// Qt's `MediaDeviceManager` handles pre-call device discovery via `QMediaDevices`).
     pub async fn list_audio_devices(&self) -> (Vec<CallAudioDeviceInfo>, Vec<CallAudioDeviceInfo>) {
         let active_audio = self
             .session
@@ -825,11 +1007,7 @@ impl CallMediaEngine {
             .await
             .as_ref()
             .and_then(|s| s.platform_audio.clone());
-        let audio = match active_audio {
-            Some(a) => Some(a),
-            None => PlatformAudio::new().ok(),
-        };
-        let Some(audio) = audio else {
+        let Some(audio) = active_audio else {
             return (Vec::new(), Vec::new());
         };
         let inputs = audio
@@ -876,16 +1054,19 @@ impl CallMediaEngine {
     }
 
     fn attach_existing_remote_video_tracks(
+        gen_id: u64,
         room: &Room,
         state: &Arc<Mutex<SharedMediaState>>,
         on_change: &ChangeListenerSlot,
         video_tasks: &Arc<Mutex<HashMap<TrackSid, JoinHandle<()>>>>,
+        session_gen: &Arc<AtomicU64>,
     ) {
         for (_, remote) in room.remote_participants() {
             for (sid, pub_track) in remote.track_publications() {
                 if let Some(RemoteTrack::Video(video_track)) = pub_track.track() {
                     let is_screen = pub_track.source() == TrackSource::Screenshare;
                     Self::spawn_remote_video_reader(
+                        gen_id,
                         remote.identity().0,
                         is_screen,
                         sid,
@@ -893,13 +1074,16 @@ impl CallMediaEngine {
                         state,
                         on_change,
                         video_tasks,
+                        session_gen,
                     );
                 }
             }
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn spawn_remote_video_reader(
+        gen_id: u64,
         participant_id: String,
         is_screen_share: bool,
         sid: TrackSid,
@@ -907,15 +1091,23 @@ impl CallMediaEngine {
         state: &Arc<Mutex<SharedMediaState>>,
         on_change: &ChangeListenerSlot,
         video_tasks: &Arc<Mutex<HashMap<TrackSid, JoinHandle<()>>>>,
+        session_gen: &Arc<AtomicU64>,
     ) {
         let state = Arc::clone(state);
         let on_change = Arc::clone(on_change);
+        let session_gen = Arc::clone(session_gen);
         let handle = tokio::spawn(async move {
             let mut stream = NativeVideoStream::new(rtc_track);
             while let Some(frame) = stream.next().await {
+                if session_gen.load(Ordering::Acquire) != gen_id {
+                    break;
+                }
                 let i420 = frame.buffer.to_i420();
                 match i420_buffer_to_rgba(&i420) {
                     Ok((width, height, stride, rgba)) => {
+                        if session_gen.load(Ordering::Acquire) != gen_id {
+                            break;
+                        }
                         let decoded = DecodedVideoFrame {
                             participant_id: participant_id.clone(),
                             is_screen_share,
@@ -925,13 +1117,21 @@ impl CallMediaEngine {
                             rgba,
                         };
                         if let Ok(mut st) = state.lock() {
+                            if session_gen.load(Ordering::Acquire) != gen_id {
+                                break;
+                            }
                             st.latest_frames
                                 .insert((participant_id.clone(), is_screen_share), decoded);
                         }
                         Self::notify_changed(&on_change);
                     }
                     Err(err) => {
-                        debug!(error = %err, "Skipping malformed remote video frame");
+                        warn!(
+                            error = %err,
+                            participant_id,
+                            is_screen_share,
+                            "Dropping oversized or malformed remote video frame"
+                        );
                     }
                 }
             }
@@ -1106,11 +1306,15 @@ mod tests {
     }
 
     #[test]
-    fn rejects_invalid_video_frame_dimensions_and_short_buffers() {
+    fn rejects_invalid_video_frame_dimensions_pixels_stride_and_short_buffers() {
         assert!(rgba_to_i420_buffer(0, 4, 16, &[0; 64]).is_err());
         assert!(rgba_to_i420_buffer(4, 4, 8, &[0; 64]).is_err());
         assert!(rgba_to_i420_buffer(4, 4, 16, &[0; 32]).is_err());
         assert!(rgba_to_i420_buffer(MAX_VIDEO_FRAME_DIM + 2, 4, 40000, &[0; 64]).is_err());
+        // 7680x7680 exceeds MAX_VIDEO_FRAME_PIXELS (7680x4320)
+        assert!(rgba_to_i420_buffer(7680, 7680, 7680 * 4, &[]).is_err());
+        // Stride > i32::MAX rejected cleanly
+        assert!(rgba_to_i420_buffer(4, 4, (i32::MAX as u32) + 1, &[]).is_err());
     }
 
     #[tokio::test]
@@ -1126,5 +1330,60 @@ mod tests {
             engine.snapshot().connection_state,
             CallConnectionState::Disconnected
         );
+    }
+
+    #[tokio::test]
+    async fn disconnect_during_pending_connect_cancels_cleanly_without_leaving_live_session() {
+        // Bind a local TCP listener that accepts connections and holds them open without replying,
+        // simulating a slow/stalled LiveKit signaling handshake while the user hangs up.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind local listener");
+        let addr = listener.local_addr().expect("listener addr");
+        let _accept_task = tokio::spawn(async move {
+            let Ok((_stream, _)) = listener.accept().await else {
+                return;
+            };
+            tokio::time::sleep(Duration::from_secs(30)).await;
+        });
+
+        let engine = Arc::new(CallMediaEngine::new());
+        let engine_for_connect = Arc::clone(&engine);
+        let url = format!("ws://{addr}");
+        let connect_handle = tokio::spawn(async move {
+            engine_for_connect
+                .connect(&url, "fake-jwt-token", "Alex Mercer", true, false)
+                .await
+        });
+
+        // Give `connect` a brief moment to enter `Room::connect` and reach `Connecting` state.
+        for _ in 0..50 {
+            if engine.snapshot().connection_state == CallConnectionState::Connecting {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            engine.snapshot().connection_state,
+            CallConnectionState::Connecting
+        );
+
+        // User hangs up / logs out while connect is still in flight.
+        engine.disconnect().await;
+
+        let res = tokio::time::timeout(Duration::from_secs(3), connect_handle)
+            .await
+            .expect("connect must abort promptly on disconnect")
+            .expect("connect task must not panic");
+        assert!(
+            matches!(res, Err(CallMediaError::Cancelled)),
+            "expected Cancelled, got {res:?}"
+        );
+        assert_eq!(
+            engine.snapshot().connection_state,
+            CallConnectionState::Disconnected
+        );
+        assert!(engine.snapshot().participants.is_empty());
+        assert!(!engine.snapshot().is_mic_enabled);
     }
 }
