@@ -920,6 +920,19 @@ pub mod ffi {
         ) -> CppUnitResult;
         fn cached_timeline(self: &CppAlkemioClient, room_id: &str, limit: u32)
         -> CppTimelineResult;
+        fn cached_thread(
+            self: &CppAlkemioClient,
+            room_id: &str,
+            thread_root_id: &str,
+            limit: u32,
+        ) -> CppTimelineResult;
+        fn fetch_thread_replies(
+            self: &CppAlkemioClient,
+            room_id: &str,
+            thread_root_id: &str,
+            from_token: &str,
+            limit: u32,
+        ) -> CppHistoryPageResult;
         fn list_members(self: &CppAlkemioClient, room_id: &str) -> CppMembersResult;
         fn list_message_reactions(
             self: &CppAlkemioClient,
@@ -2990,6 +3003,83 @@ impl CppAlkemioClient {
             },
             Err(err) => ffi::CppTimelineResult {
                 items: Vec::new(),
+                error: map_error(err),
+            },
+        }
+    }
+
+    pub fn cached_thread(
+        &self,
+        room_id: &str,
+        thread_root_id: &str,
+        limit: u32,
+    ) -> ffi::CppTimelineResult {
+        let parsed = (|| -> DomainResult<(RoomId, MessageId)> {
+            Ok((
+                RoomId(parse_uuid(room_id, "room_id")?),
+                MessageId(parse_uuid(thread_root_id, "thread_root_id")?),
+            ))
+        })();
+        let (room_uuid, root_uuid) = match parsed {
+            Ok(v) => v,
+            Err(err) => {
+                return ffi::CppTimelineResult {
+                    items: Vec::new(),
+                    error: map_error(err),
+                };
+            }
+        };
+        match self
+            .engine
+            .cached_thread(room_uuid, root_uuid, limit as usize)
+        {
+            Ok(items) => ffi::CppTimelineResult {
+                items: map_timeline_items_with_presentation(items),
+                error: no_error(),
+            },
+            Err(err) => ffi::CppTimelineResult {
+                items: Vec::new(),
+                error: map_error(err),
+            },
+        }
+    }
+
+    pub fn fetch_thread_replies(
+        &self,
+        room_id: &str,
+        thread_root_id: &str,
+        from_token: &str,
+        limit: u32,
+    ) -> ffi::CppHistoryPageResult {
+        let parsed = (|| -> DomainResult<(RoomId, MessageId)> {
+            Ok((
+                RoomId(parse_uuid(room_id, "room_id")?),
+                MessageId(parse_uuid(thread_root_id, "thread_root_id")?),
+            ))
+        })();
+        let (room_uuid, root_uuid) = match parsed {
+            Ok(v) => v,
+            Err(err) => {
+                return ffi::CppHistoryPageResult {
+                    items: Vec::new(),
+                    next_batch: String::new(),
+                    error: map_error(err),
+                };
+            }
+        };
+        let token = (!from_token.trim().is_empty()).then_some(from_token);
+        match self.rt.block_on(
+            self.engine
+                .fetch_thread_replies(room_uuid, root_uuid, token, limit),
+        ) {
+            Ok(page) => ffi::CppHistoryPageResult {
+                items: map_timeline_items_with_presentation(page.items),
+                next_batch: page.next_batch.unwrap_or_default(),
+                error: no_error(),
+            },
+            Err(err) => ffi::CppHistoryPageResult {
+                items: Vec::new(),
+                next_batch: String::new(),
                 error: map_error(err),
             },
         }

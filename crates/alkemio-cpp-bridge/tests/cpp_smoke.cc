@@ -35,6 +35,10 @@ int main() {
     assert(bad.error.has_error);
     assert(bad.error.kind == alkemio::cpp_bridge::CppErrorKind::InvalidArgument);
 
+    auto badThread = client->cached_thread("invalid-uuid", "invalid-uuid", 20);
+    assert(badThread.error.has_error);
+    assert(badThread.error.kind == alkemio::cpp_bridge::CppErrorKind::InvalidArgument);
+
     client->cancel_login();
 
     auto shut = client->shutdown();
