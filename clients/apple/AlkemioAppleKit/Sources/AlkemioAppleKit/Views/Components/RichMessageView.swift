@@ -14,13 +14,20 @@ public struct RichMessageView: View {
     public let blocks: [FfiRichBlock]
     public let fallbackPlain: String
     public var fontSize: CGFloat
+    public var isInOwnSurface: Bool
 
     @State private var spoilersRevealed: Bool = false
 
-    public init(blocks: [FfiRichBlock], fallbackPlain: String, fontSize: CGFloat = 13.5) {
+    public init(
+        blocks: [FfiRichBlock],
+        fallbackPlain: String,
+        fontSize: CGFloat = 13.5,
+        isInOwnSurface: Bool = false
+    ) {
         self.blocks = blocks
         self.fallbackPlain = fallbackPlain
         self.fontSize = fontSize
+        self.isInOwnSurface = isInOwnSurface
     }
 
     public var body: some View {
@@ -29,7 +36,7 @@ public struct RichMessageView: View {
                 .font(.system(size: fontSize))
                 .desktopTextSelectionEnabled()
         } else {
-            VStack(alignment: .leading, spacing: 6) {
+            VStack(alignment: .leading, spacing: ClarityTokens.Layout.timelineParagraphGap) {
                 ForEach(Array(groupedSegments(from: blocks).enumerated()), id: \.offset) { _, segment in
                     switch segment {
                     case .prose(let proseBlocks):
@@ -45,9 +52,12 @@ public struct RichMessageView: View {
                         .fixedSize(horizontal: false, vertical: true)
                         .padding(.horizontal, 8)
                         .padding(.vertical, 4)
-                        .background(ClarityTokens.Colors.accent.opacity(0.08), in: RoundedRectangle(cornerRadius: 6))
+                        .background(
+                            isInOwnSurface ? ClarityTokens.Colors.surfaceCanvas : ClarityTokens.Colors.accent.opacity(0.08),
+                            in: RoundedRectangle(cornerRadius: 6)
+                        )
                     case .codeBlock(let language, let code):
-                        CodeBlockCardView(language: language, code: code)
+                        CodeBlockCardView(language: language, code: code, isInOwnSurface: isInOwnSurface)
                     }
                 }
             }
@@ -306,6 +316,7 @@ public struct RichMessageView: View {
 private struct CodeBlockCardView: View {
     let language: String?
     let code: String
+    var isInOwnSurface: Bool = false
     @State private var copied: Bool = false
 
     var body: some View {
@@ -346,7 +357,10 @@ private struct CodeBlockCardView: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
         }
-        .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 8))
+        .background(
+            isInOwnSurface ? ClarityTokens.Colors.surfaceCanvas : Color.primary.opacity(0.04),
+            in: RoundedRectangle(cornerRadius: 8)
+        )
         .overlay(
             RoundedRectangle(cornerRadius: 8)
                 .stroke(Color.primary.opacity(0.10), lineWidth: 1)

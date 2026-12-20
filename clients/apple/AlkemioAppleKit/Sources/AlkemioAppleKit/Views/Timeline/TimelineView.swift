@@ -397,7 +397,8 @@ public struct TimelineView: View {
         var rows: [TimelineRowModel] = []
         rows.reserveCapacity(items.count)
         var previous: FfiTimelineItem?
-        for item in items {
+        for (index, item) in items.enumerated() {
+            let next = (index + 1 < items.count) ? items[index + 1] : nil
             let replyTarget = item.replyToId.flatMap { itemsById[$0] }
             let replyTargetSenderName = replyTarget.map {
                 store.displayName(for: $0.senderId, fallback: $0.senderName)
@@ -409,14 +410,31 @@ public struct TimelineView: View {
                 myActorId: myActorId
             )
             let hasActiveUpload = item.sendState == .localEcho && activeTransfers[item.id] != nil
+            let showDate = shouldShowDateDivider(item: item, previous: previous)
+            let showUnread = (dividerEventId == item.id)
+            let showHeader = shouldShowSenderHeader(item: item, previous: previous) || showDate || showUnread
+            let isLastInTurn: Bool = {
+                guard let next else { return true }
+                if shouldShowSenderHeader(item: next, previous: item) { return true }
+                if shouldShowDateDivider(item: next, previous: item) { return true }
+                if dividerEventId == next.id { return true }
+                return false
+            }()
+            let showContinuationTimestamp: Bool = {
+                guard !showHeader, let previous else { return false }
+                return (item.timestampMs / 60_000) != (previous.timestampMs / 60_000)
+            }()
             rows.append(
                 TimelineRowModel(
                     item: item,
                     senderDisplayName: store.displayName(for: item.senderId, fallback: item.senderName),
                     senderAvatarMxc: item.senderAvatarMxc ?? store.avatarMxc(for: item.senderId),
-                    showSenderHeader: shouldShowSenderHeader(item: item, previous: previous),
-                    showDateDivider: shouldShowDateDivider(item: item, previous: previous),
-                    showUnreadDividerBefore: dividerEventId == item.id,
+                    showSenderHeader: showHeader,
+                    isLastInTurn: isLastInTurn,
+                    showContinuationTimestamp: showContinuationTimestamp,
+                    isFirstRowInTimeline: index == 0,
+                    showDateDivider: showDate,
+                    showUnreadDividerBefore: showUnread,
                     isOutgoing: isOutgoing,
                     isReadByPeer: isReadByPeer,
                     isHighlighted: highlightedId == item.id,
@@ -522,6 +540,9 @@ public struct TimelineView: View {
                             senderDisplayName: row.senderDisplayName,
                             senderAvatarMxc: row.senderAvatarMxc,
                             showSenderHeader: row.showSenderHeader,
+                            isLastInTurn: row.isLastInTurn,
+                            showContinuationTimestamp: row.showContinuationTimestamp,
+                            isFirstRowInTimeline: row.isFirstRowInTimeline || row.showDateDivider || row.showUnreadDividerBefore,
                             isOutgoing: row.isOutgoing,
                             isReadByPeer: row.isReadByPeer,
                             isHighlighted: row.isHighlighted,
@@ -557,6 +578,9 @@ public struct TimelineView: View {
                         senderDisplayName: row.senderDisplayName,
                         senderAvatarMxc: row.senderAvatarMxc,
                         showSenderHeader: row.showSenderHeader,
+                        isLastInTurn: row.isLastInTurn,
+                        showContinuationTimestamp: row.showContinuationTimestamp,
+                        isFirstRowInTimeline: row.isFirstRowInTimeline || row.showDateDivider || row.showUnreadDividerBefore,
                         isOutgoing: row.isOutgoing,
                         isReadByPeer: row.isReadByPeer,
                         isHighlighted: row.isHighlighted,
@@ -1468,6 +1492,9 @@ struct MessageRowView: View {
     let senderDisplayName: String
     let senderAvatarMxc: String?
     let showSenderHeader: Bool
+    var isLastInTurn: Bool = true
+    var showContinuationTimestamp: Bool = false
+    var isFirstRowInTimeline: Bool = false
     let isOutgoing: Bool
     let isReadByPeer: Bool
     let isHighlighted: Bool
@@ -1486,6 +1513,24 @@ struct MessageRowView: View {
 
     @State private var isHovered: Bool = false
     @State private var isLongPressing: Bool = false
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
+    #if os(iOS)
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    #endif
+
+    private var isPhoneLayout: Bool {
+        #if os(iOS)
+        return horizontalSizeClass == .compact
+        #else
+        return false
+        #endif
+    }
+
+    private var shouldShowDeliveryGlyph: Bool {
+        guard isOutgoing else { return false }
+        if isLastInTurn { return true }
+        return item.sendState == .localEcho || item.sendState == .failed
+    }
     @State private var rowAnchorBox = TimelineRectAnchorBox()
     @State private var fallbackRowRect: CGRect = .zero
     @State private var checkmarkAnchorBox = TimelineRectAnchorBox()
@@ -1518,7 +1563,32 @@ struct MessageRowView: View {
     }
 
     var body: some View {
-        HStack(alignment: .top, spacing: 10) {
+        let burstGap = isPhoneLayout
+            ? ClarityTokens.Layout.timelineBurstGapMobile
+            : ClarityTokens.Layout.timelineBurstGapDesktop
+        let turnGap = isPhoneLayout
+            ? ClarityTokens.Layout.timelineTurnGapMobile
+            : ClarityTokens.Layout.timelineTurnGapDesktop
+        let ownPad = isPhoneLayout
+            ? ClarityTokens.Layout.timelineOwnPanelPaddingMobile
+            : ClarityTokens.Layout.timelineOwnPanelPaddingDesktop
+        let ownBleed = ClarityTokens.Layout.timelineOwnPanelBleed
+        let ownTurnShape = UnevenRoundedRectangle(
+            topLeadingRadius: showSenderHeader ? ClarityTokens.Radius.r10 : 0,
+            bottomLeadingRadius: isLastInTurn ? ClarityTokens.Radius.r10 : 0,
+            bottomTrailingRadius: isLastInTurn ? ClarityTokens.Radius.r10 : 0,
+            topTrailingRadius: showSenderHeader ? ClarityTokens.Radius.r10 : 0,
+            style: .continuous
+        )
+        let innerTopPad: CGFloat = isOutgoing
+            ? (showSenderHeader ? ownPad : burstGap / 2)
+            : (showSenderHeader ? 0 : burstGap / 2)
+        let innerBottomPad: CGFloat = isOutgoing
+            ? (isLastInTurn ? ownPad : burstGap / 2)
+            : (isLastInTurn ? 0 : burstGap / 2)
+        let outerTopPad: CGFloat = (showSenderHeader && !isFirstRowInTimeline) ? turnGap : 0
+
+        return HStack(alignment: .top, spacing: 10) {
             if showSenderHeader {
                 Button {
                     Task { await store.openActorProfile(actorId: item.senderId) }
@@ -1536,11 +1606,18 @@ struct MessageRowView: View {
                 Color.clear
                     .frame(width: 32, height: 18)
                     .overlay(alignment: .trailing) {
+                        let showGutterTime: Bool = {
+                            #if os(macOS)
+                            return isHovered
+                            #else
+                            return showContinuationTimestamp
+                            #endif
+                        }()
                         Text(formatMessageTime(item.timestampMs))
                             .font(ClarityTokens.Typography.badge.font)
-                            .foregroundStyle(ClarityTokens.Colors.textTertiary)
+                            .foregroundStyle(ClarityTokens.Colors.textSecondary)
                             .fixedSize()
-                            .opacity(isHovered ? 1 : 0)
+                            .opacity(showGutterTime ? 1 : 0)
                     }
                     .padding(.top, 2)
             }
@@ -1553,18 +1630,22 @@ struct MessageRowView: View {
                         } label: {
                             Text(senderDisplayName)
                                 .font(ClarityTokens.Typography.rowTitle.font)
-                                .foregroundStyle(ClarityTokens.Colors.textPrimary)
+                                .foregroundStyle(
+                                    isOutgoing ? ClarityTokens.Colors.accent : ClarityTokens.Colors.textPrimary
+                                )
                         }
                         .buttonStyle(.plain)
                         Text(formatMessageTime(item.timestampMs))
                             .font(ClarityTokens.Typography.caption.font)
-                            .foregroundStyle(ClarityTokens.Colors.textTertiary)
+                            .foregroundStyle(ClarityTokens.Colors.textSecondary)
                         if item.isEdited {
                             Text(ClarityStrings.timelineEdited)
                                 .font(ClarityTokens.Typography.caption.font)
-                                .foregroundStyle(ClarityTokens.Colors.textTertiary)
+                                .foregroundStyle(ClarityTokens.Colors.textSecondary)
                         }
-                        sendStateIcon
+                        if shouldShowDeliveryGlyph {
+                            sendStateIcon
+                        }
                     }
                 }
 
@@ -1613,7 +1694,7 @@ struct MessageRowView: View {
                         .padding(.vertical, 5)
                         .padding(.horizontal, 8)
                         .background(
-                            ClarityTokens.Colors.accent.opacity(0.08),
+                            isOutgoing ? ClarityTokens.Colors.surfaceCanvas : ClarityTokens.Colors.accent.opacity(0.08),
                             in: RoundedRectangle(cornerRadius: 8, style: .continuous)
                         )
                     }
@@ -1635,14 +1716,15 @@ struct MessageRowView: View {
                             RichMessageView(
                                 blocks: effectiveDisplayBlocks,
                                 fallbackPlain: item.bodyPlain,
-                                fontSize: 13.5
+                                fontSize: 13.5,
+                                isInOwnSurface: isOutgoing
                             )
-                            if !showSenderHeader && isOutgoing {
+                            if !showSenderHeader && shouldShowDeliveryGlyph {
                                 sendStateIcon
                                     .padding(.bottom, 1)
                             }
                         }
-                    } else if !showSenderHeader && isOutgoing {
+                    } else if !showSenderHeader && shouldShowDeliveryGlyph {
                         sendStateIcon
                     }
                     if store.linkPreviewsEnabled, let previewURL = item.firstPreviewableURL {
@@ -1746,18 +1828,31 @@ struct MessageRowView: View {
 
             Spacer(minLength: 0)
         }
-        .padding(.vertical, showSenderHeader ? 4 : 1)
-        .padding(.horizontal, 4)
+        .padding(.top, innerTopPad)
+        .padding(.bottom, innerBottomPad)
+        .padding(.horizontal, ownBleed)
         .background(
             ZStack {
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                if isOutgoing {
+                    ownTurnShape
+                        .fill(ClarityTokens.Colors.surfaceOwn)
+                    if colorSchemeContrast == .increased {
+                        ownTurnShape
+                            .strokeBorder(ClarityTokens.Colors.separator, lineWidth: 1)
+                    }
+                }
+                RoundedRectangle(cornerRadius: ClarityTokens.Radius.r6, style: .continuous)
                     .fill(
                         isHighlighted
                             ? ClarityTokens.Colors.surfaceSelected
                             : (mentionsCurrentUser
                                 ? ClarityTokens.Colors.surfaceSelected.opacity(0.6)
-                                : (isHovered ? ClarityTokens.Colors.surfaceHover : Color.clear))
+                                : (isLongPressing
+                                    ? ClarityTokens.Colors.surfacePressed
+                                    : (isHovered ? ClarityTokens.Colors.surfaceHover : Color.clear)))
                     )
+                    .padding(.horizontal, isOutgoing ? 2 : 0)
+                    .padding(.vertical, isOutgoing ? 1 : 0)
                 TimelineRectAnchorProbe(box: rowAnchorBox)
                     .allowsHitTesting(false)
                 GeometryReader { geo in
@@ -1770,6 +1865,7 @@ struct MessageRowView: View {
                 .allowsHitTesting(false)
             }
         )
+        .padding(.top, outerTopPad)
         .onDisappear {
             if isHovered {
                 isHovered = false
@@ -1840,10 +1936,6 @@ struct MessageRowView: View {
             }
         }
         #else
-        .background(
-            ClarityTokens.Colors.surfaceSelected.opacity(isLongPressing ? 0.6 : 0),
-            in: RoundedRectangle(cornerRadius: ClarityTokens.Radius.r10, style: .continuous)
-        )
         .scaleEffect(isLongPressing ? 0.975 : 1.0)
         .animation(.easeInOut(duration: 0.16), value: isLongPressing)
         .contentShape(Rectangle())

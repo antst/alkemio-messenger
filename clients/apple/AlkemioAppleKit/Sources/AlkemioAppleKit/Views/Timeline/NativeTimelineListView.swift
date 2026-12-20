@@ -14,6 +14,9 @@ public struct TimelineRowModel: Identifiable, Equatable {
     public let senderDisplayName: String
     public let senderAvatarMxc: String?
     public let showSenderHeader: Bool
+    public let isLastInTurn: Bool
+    public let showContinuationTimestamp: Bool
+    public let isFirstRowInTimeline: Bool
     public let showDateDivider: Bool
     public let showUnreadDividerBefore: Bool
     public let isOutgoing: Bool
@@ -31,6 +34,9 @@ public struct TimelineRowModel: Identifiable, Equatable {
         senderDisplayName: String,
         senderAvatarMxc: String?,
         showSenderHeader: Bool,
+        isLastInTurn: Bool = true,
+        showContinuationTimestamp: Bool = false,
+        isFirstRowInTimeline: Bool = false,
         showDateDivider: Bool,
         showUnreadDividerBefore: Bool,
         isOutgoing: Bool,
@@ -45,6 +51,9 @@ public struct TimelineRowModel: Identifiable, Equatable {
         self.senderDisplayName = senderDisplayName
         self.senderAvatarMxc = senderAvatarMxc
         self.showSenderHeader = showSenderHeader
+        self.isLastInTurn = isLastInTurn
+        self.showContinuationTimestamp = showContinuationTimestamp
+        self.isFirstRowInTimeline = isFirstRowInTimeline
         self.showDateDivider = showDateDivider
         self.showUnreadDividerBefore = showUnreadDividerBefore
         self.isOutgoing = isOutgoing
@@ -1250,8 +1259,7 @@ struct NativeTimelineListView<RowContent: View>: NSViewRepresentable {
             case .message(let row):
                 return AnyView(
                     parent.rowContent(row)
-                        .padding(.horizontal, 16)
-                        .padding(.vertical, 2)
+                        .padding(.horizontal, 12)
                         .fixedSize(horizontal: false, vertical: true)
                         .id(entry.id)
                 )
@@ -2309,7 +2317,6 @@ struct NativeTimelineListView<RowContent: View>: UIViewRepresentable {
             case .message(let row):
                 return AnyView(
                     parent.rowContent(row)
-                        .padding(.vertical, 2)
                         .id(entry.id)
                 )
             }
