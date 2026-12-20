@@ -61,6 +61,15 @@ public:
                                                          const QString & /*rootMessageId*/) const {
         return {};
     }
+    virtual void fetchThreadReplies(const QString &roomId,
+                                    const QString &rootMessageId,
+                                    const QString &fromToken,
+                                    int limit,
+                                    std::function<void(BackendResult<QVector<TimelineItemDto>>)> cb) {
+        Q_UNUSED(fromToken);
+        Q_UNUSED(limit);
+        cb(BackendResult<QVector<TimelineItemDto>>::ok(cachedThreadReplies(roomId, rootMessageId)));
+    }
     virtual void sendThreadReply(const QString &roomId,
                                  const QString &rootMessageId,
                                  const QString &plainText,
@@ -150,6 +159,12 @@ public:
         };
         return limit <= 0 ? QStringList{} : kDefaults.mid(0, qMin(limit, static_cast<int>(kDefaults.size())));
     }
+
+    /// True ONLY when this backend actually supports live call media transport (or demo simulation).
+    /// LiveAlkemioBackend returns false until Rust LiveKit transport lands in WP-M6 so real users
+    /// never enter a simulated fake "Connected" call.
+    virtual bool supportsLiveCalls() const { return false; }
+    virtual QVector<ScreenShareSourceDto> screenShareSources() const { return {}; }
 
     virtual void listAlkemioNotifications(int /*first*/,
                                           const QString & /*after*/,

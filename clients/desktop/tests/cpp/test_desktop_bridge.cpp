@@ -1351,6 +1351,7 @@ private slots:
 
     void slice6RichThreadRepliesAndSharedOpenStagingCleanup() {
         auto backend = std::make_unique<MockAlkemioBackend>(true);
+        auto *mockRaw = backend.get();
         auto platform = std::make_unique<StubPlatformShim>();
         AlkemioController ctrl(std::move(backend), std::move(platform));
         ctrl.bootstrap();
@@ -1367,6 +1368,11 @@ private slots:
 
         ctrl.sendThreadReply(QStringLiteral("Verified on Wayland and Windows!"));
         QCOMPARE(ctrl.threadReplies()->rowCount(), 4);
+        const auto replies = mockRaw->cachedThreadReplies(QStringLiteral("room-core-team"), QStringLiteral("msg-core-2"));
+        QCOMPARE(replies.size(), 4);
+        QCOMPARE(replies.last().bodyPlain, QStringLiteral("Verified on Wayland and Windows!"));
+        QCOMPARE(replies.last().threadRootId, QStringLiteral("msg-core-2"));
+        QVERIFY(replies.last().replyToId.isEmpty());
 
         // 2. Staged CacheLocation/shared-open/ files are pruned cleanly on sign-out!
         QTemporaryDir tempDir;
@@ -1384,6 +1390,14 @@ private slots:
 
         ctrl.signOut();
         QTRY_VERIFY_WITH_TIMEOUT(!QDir(AlkemioController::sharedOpenStagingRoot()).exists(), 3000);
+
+        // 3. Startup pruning with cutoff timestamp preserves newer post-launch staged files!
+        const QString postLaunch = AlkemioController::stageSharedFileForOpen(srcFile, QStringLiteral("post.pdf"), &safe);
+        QVERIFY(safe && QFile::exists(postLaunch));
+        AlkemioController::pruneSharedOpenStagingDir(QDateTime::currentMSecsSinceEpoch() - 60'000);
+        QVERIFY(QFile::exists(postLaunch));
+        AlkemioController::pruneSharedOpenStagingDir(std::nullopt);
+        QVERIFY(!QDir(AlkemioController::sharedOpenStagingRoot()).exists());
     }
 
 #ifdef Q_OS_LINUX
@@ -1497,6 +1511,52 @@ private slots:
         QTRY_VERIFY_WITH_TIMEOUT(countsDone, 3000);
         QCOMPARE(countsOk, false);
         QCOMPARE(countsErrKind, ErrorKind::Unauthenticated);
+
+        // Live Rust real Matrix thread APIs (cached_thread, fetch_thread_replies, send_text_message thread_root_id).
+        const QString dummyRoomId = QStringLiteral("00000000-0000-0000-0000-000000000001");
+        const QString dummyRootId = QStringLiteral("00000000-0000-0000-0000-000000000002");
+        QVERIFY(liveRaw->cachedThreadReplies(QStringLiteral("not-a-uuid"), dummyRootId).isEmpty());
+        QVERIFY(liveRaw->cachedThreadReplies(dummyRoomId, dummyRootId).isEmpty());
+
+        bool fetchThreadDone = false;
+        bool fetchThreadOk = true;
+        ErrorKind fetchThreadErr = ErrorKind::Internal;
+        liveRaw->fetchThreadReplies(
+            dummyRoomId, dummyRootId, QString(), 25,
+            [&](BackendResult<QVector<TimelineItemDto>> res) {
+                fetchThreadOk = res.isOk();
+                if (!res.isOk()) {
+                    fetchThreadErr = res.error->kind;
+                }
+                fetchThreadDone = true;
+            });
+        QTRY_VERIFY_WITH_TIMEOUT(fetchThreadDone, 3000);
+        QCOMPARE(fetchThreadOk, false);
+        QCOMPARE(fetchThreadErr, ErrorKind::Unauthenticated);
+
+        bool sendThreadDone = false;
+        bool sendThreadOk = true;
+        ErrorKind sendThreadErr = ErrorKind::Internal;
+        liveRaw->sendThreadReply(
+            dummyRoomId, dummyRootId, QStringLiteral("Live thread reply check"),
+            [&](BackendResult<TimelineItemDto> res) {
+                sendThreadOk = res.isOk();
+                if (!res.isOk()) {
+                    sendThreadErr = res.error->kind;
+                }
+                sendThreadDone = true;
+            });
+        QTRY_VERIFY_WITH_TIMEOUT(sendThreadDone, 3000);
+        QCOMPARE(sendThreadOk, false);
+        QCOMPARE(sendThreadErr, ErrorKind::Unauthenticated);
+
+        // LiveAlkemioBackend MUST NOT simulate fake calls until Rust LiveKit transport lands in WP-M6.
+        QCOMPARE(liveRaw->supportsLiveCalls(), false);
+        QVERIFY(liveRaw->screenShareSources().isEmpty());
+        QCOMPARE(ctrl.selectedRoomCanStartCall(), false);
+        ctrl.joinRoomCall(QStringLiteral("00000000-0000-0000-0000-000000000000"), false);
+        QCOMPARE(ctrl.hasActiveCall(), false);
+        QCOMPARE(ctrl.callSurfaceMode(), QStringLiteral("hidden"));
 
         // cancelLogin + shutdownSync must complete cleanly with zero hangs.
         liveRaw->cancelLogin();

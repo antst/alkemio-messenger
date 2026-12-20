@@ -496,12 +496,19 @@ Rectangle {
                         Text {
                             Layout.fillWidth: true
                             text: modelData.isRoom
-                                  ? ("@everyone · " + ClarityStrings.composerEveryoneLabel)
+                                  ? ClarityStrings.composerEveryoneLabel
                                   : (modelData.displayName || modelData.insertLabel || "")
                             color: ClarityTokens.textPrimary
                             font.pixelSize: ClarityTokens.fontSize_bodySmall
                             font.weight: modelData.isRoom ? Font.DemiBold : Font.Normal
                             elide: Text.ElideRight
+                        }
+
+                        Text {
+                            visible: Boolean(modelData.isRoom)
+                            text: "@everyone"
+                            color: ClarityTokens.textSecondary
+                            font.pixelSize: ClarityTokens.fontSize_caption
                         }
                     }
 

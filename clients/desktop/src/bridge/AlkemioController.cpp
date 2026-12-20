@@ -25,20 +25,13 @@ AlkemioController::AlkemioController(std::unique_ptr<AlkemioBackend> backend,
       m_backend(std::move(backend)),
       m_platform(std::move(platform)) {
     m_ioPool.setMaxThreadCount(2);
-    // Prune any previous-session staged open-file copies cleanly off the GUI thread at startup.
-    m_ioPool.start([]() { pruneSharedOpenStagingDir(); });
+    // Prune ONLY previous-session staged open-file subfolders strictly older than app startup
+    // so an immediate post-launch openSharedFile can never race with startup cleanup.
+    const std::int64_t startupCutoffMs = QDateTime::currentMSecsSinceEpoch();
+    m_ioPool.start([startupCutoffMs]() { pruneSharedOpenStagingDir(startupCutoffMs); });
 
     m_callSession.capabilities = RustCoreHelpers::detectPlatformScreenShareCapabilities();
-    m_screenShareSources = {
-        ScreenShareSourceDto{QStringLiteral("screen-1"), QStringLiteral("Primary Display (2560 × 1440)"),
-                             QStringLiteral("screen"), QStringLiteral("Built-in / Main monitor"), 0},
-        ScreenShareSourceDto{QStringLiteral("screen-2"), QStringLiteral("External Display (3840 × 2160)"),
-                             QStringLiteral("screen"), QStringLiteral("Studio 4K"), 1},
-        ScreenShareSourceDto{QStringLiteral("win-1"), QStringLiteral("Alkemio Design Specs — Firefox"),
-                             QStringLiteral("window"), QStringLiteral("Browser window"), 2},
-        ScreenShareSourceDto{QStringLiteral("win-2"), QStringLiteral("alkemio-core — Terminal"),
-                             QStringLiteral("window"), QStringLiteral("Developer terminal"), 3},
-    };
+    m_screenShareSources = m_backend ? m_backend->screenShareSources() : QVector<ScreenShareSourceDto>{};
     m_callElapsedTimer.setInterval(1000);
     connect(&m_callElapsedTimer, &QTimer::timeout, this, [this]() {
         if (m_callSession.active) {
@@ -486,6 +479,9 @@ QString AlkemioController::selectedRoomCallSummary() const {
 }
 
 bool AlkemioController::selectedRoomCanStartCall() const {
+    if (!m_backend || !m_backend->supportsLiveCalls()) {
+        return false;
+    }
     const auto room = m_rooms.roomById(m_selectedRoomId);
     if (!room) {
         return false;
@@ -1902,11 +1898,25 @@ QString AlkemioController::sharedOpenStagingRoot() {
     return QDir(cacheBase).filePath(QStringLiteral("shared-open"));
 }
 
-void AlkemioController::pruneSharedOpenStagingDir() {
+void AlkemioController::pruneSharedOpenStagingDir(std::optional<std::int64_t> olderThanMs) {
     const QString root = sharedOpenStagingRoot();
     QDir dir(root);
-    if (dir.exists()) {
+    if (!dir.exists()) {
+        return;
+    }
+    if (!olderThanMs.has_value()) {
         dir.removeRecursively();
+        return;
+    }
+    const QFileInfoList entries = dir.entryInfoList(QDir::NoDotAndDotDot | QDir::AllEntries);
+    for (const QFileInfo &entry : entries) {
+        if (entry.lastModified().toMSecsSinceEpoch() < *olderThanMs) {
+            if (entry.isDir()) {
+                QDir(entry.absoluteFilePath()).removeRecursively();
+            } else {
+                QFile::remove(entry.absoluteFilePath());
+            }
+        }
     }
 }
 
@@ -2003,11 +2013,34 @@ void AlkemioController::openThread(const QString &rootMessageId) {
     if (!m_backend || m_selectedRoomId.isEmpty() || rootMessageId.isEmpty()) {
         return;
     }
+    const QString roomId = m_selectedRoomId;
+    const std::uint64_t sessionGen = m_sessionGen;
     m_activeThreadMessageId = rootMessageId;
     m_activeThreadRoot = m_timeline.messageInfo(rootMessageId);
-    m_threadReplies.setItems(m_backend->cachedThreadReplies(m_selectedRoomId, rootMessageId));
+    m_threadReplies.setItems(m_backend->cachedThreadReplies(roomId, rootMessageId));
     emit activeThreadChanged();
     setInspectorMode(QStringLiteral("thread"));
+
+    QPointer<AlkemioController> self(this);
+    m_backend->fetchThreadReplies(
+        roomId, rootMessageId, QString(), 50,
+        [self, sessionGen, roomId, rootMessageId](BackendResult<QVector<TimelineItemDto>> result) {
+            if (!self || sessionGen != self->m_sessionGen) {
+                return;
+            }
+            if (!result.isOk()) {
+                return;
+            }
+            if (self->m_selectedRoomId == roomId && self->m_activeThreadMessageId == rootMessageId) {
+                auto merged = self->m_backend->cachedThreadReplies(roomId, rootMessageId);
+                if (merged.isEmpty() && result.value && !result.value->isEmpty()) {
+                    merged = *result.value;
+                }
+                self->m_threadReplies.setItems(std::move(merged));
+                self->m_activeThreadRoot = self->m_timeline.messageInfo(rootMessageId);
+                emit self->activeThreadChanged();
+            }
+        });
 }
 
 void AlkemioController::closeThread() {
@@ -2160,6 +2193,9 @@ void AlkemioController::startVideoCall() {
 }
 
 void AlkemioController::joinRoomCall(const QString &roomId, bool withVideo) {
+    if (!m_backend || !m_backend->supportsLiveCalls()) {
+        return;
+    }
     const auto room = m_rooms.roomById(roomId);
     if (!room || !RustCoreHelpers::canStartCallInRoom(room->kind, room->isAiAssistant)) {
         return;
@@ -2189,15 +2225,16 @@ void AlkemioController::joinRoomCall(const QString &roomId, bool withVideo) {
 
     // Populate call participants: local participant ALWAYS normalized to "You" via Rust.
     QVector<CallParticipantDto> participants;
+    const QString ownActorId = m_myProfile.value(QStringLiteral("id")).toString();
     const QString selfAvatar = m_myProfile.value(QStringLiteral("avatarMxcUri")).toString();
-    const QString selfMono = m_myProfile.value(QStringLiteral("avatarMonogram"), QStringLiteral("AM")).toString();
+    const QString selfMono = m_myProfile.value(QStringLiteral("avatarMonogram")).toString();
     const auto selfColor = static_cast<std::uint8_t>(m_myProfile.value(QStringLiteral("avatarColorIndex"), 0).toInt());
     participants.append(CallParticipantDto{
-        .id = QStringLiteral("local"),
+        .id = ownActorId.isEmpty() ? QStringLiteral("local") : ownActorId,
         .displayName = RustCoreHelpers::normalizeCallParticipantName(
-            m_myProfile.value(QStringLiteral("displayName"), QStringLiteral("Alex Mercer")).toString(), true),
+            m_myProfile.value(QStringLiteral("displayName")).toString(), true),
         .avatarMxc = selfAvatar,
-        .avatarMonogram = selfMono,
+        .avatarMonogram = selfMono.isEmpty() ? QStringLiteral("Y") : selfMono,
         .avatarColorIndex = selfColor,
         .isLocal = true,
         .isSpeaking = false,
@@ -2206,27 +2243,25 @@ void AlkemioController::joinRoomCall(const QString &roomId, bool withVideo) {
         .hasScreenShare = false,
     });
 
-    if (m_backend) {
-        const auto roomMembers = m_backend->cachedMembers(room->id);
-        for (const auto &m : roomMembers) {
-            if (m.actorId == QLatin1String("actor-self")) {
-                continue;
-            }
-            participants.append(CallParticipantDto{
-                .id = m.actorId,
-                .displayName = RustCoreHelpers::normalizeCallParticipantName(m.displayName, false),
-                .avatarMxc = m.avatarMxc,
-                .avatarMonogram = m.avatarMonogram,
-                .avatarColorIndex = m.avatarColorIndex,
-                .isLocal = false,
-                .isSpeaking = (participants.size() == 1),
-                .isMuted = false,
-                .hasCamera = false,
-                .hasScreenShare = false,
-            });
-            if (participants.size() >= 4) {
-                break;
-            }
+    const auto roomMembers = m_backend->cachedMembers(room->id);
+    for (const auto &m : roomMembers) {
+        if (!ownActorId.isEmpty() && m.actorId == ownActorId) {
+            continue;
+        }
+        participants.append(CallParticipantDto{
+            .id = m.actorId,
+            .displayName = RustCoreHelpers::normalizeCallParticipantName(m.displayName, false),
+            .avatarMxc = m.avatarMxc,
+            .avatarMonogram = m.avatarMonogram,
+            .avatarColorIndex = m.avatarColorIndex,
+            .isLocal = false,
+            .isSpeaking = (participants.size() == 1),
+            .isMuted = false,
+            .hasCamera = false,
+            .hasScreenShare = false,
+        });
+        if (participants.size() >= 4) {
+            break;
         }
     }
     if (participants.size() == 1) {
@@ -2322,7 +2357,7 @@ void AlkemioController::startScreenShare(const QString & /*sourceId*/,
                                          bool includeSystemAudio,
                                          bool showCursor,
                                          const QString &optimization) {
-    if (!m_callSession.active) {
+    if (!m_backend || !m_backend->supportsLiveCalls() || !m_callSession.active) {
         return;
     }
     m_callSession.isScreenSharing = true;
@@ -2370,6 +2405,9 @@ void AlkemioController::triggerIncomingCall(const QString &roomId,
                                             const QString &callerMonogram,
                                             int callerColorIndex,
                                             bool isVideo) {
+    if (!m_backend || !m_backend->supportsLiveCalls()) {
+        return;
+    }
     m_incomingCall = IncomingCallDto{
         .active = true,
         .roomId = roomId,
@@ -2499,7 +2537,7 @@ QVariantMap AlkemioController::trailingMentionSuggestions(const QString &textBef
         };
     }
     const QVector<RoomMemberDto> roomMembers = m_backend ? m_backend->cachedMembers(m_selectedRoomId) : QVector<RoomMemberDto>{};
-    const QString myId = m_myProfile.value(QStringLiteral("id"), QStringLiteral("actor-self")).toString();
+    const QString myId = m_myProfile.value(QStringLiteral("id")).toString();
     const bool allowRoom = selectedRoomIsGroup();
     const auto ranked = RustCoreHelpers::rankMentionCandidates(q.query, roomMembers, myId, allowRoom, limit);
     QVariantList candidates;

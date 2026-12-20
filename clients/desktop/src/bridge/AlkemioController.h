@@ -137,7 +137,7 @@ public:
     static QString sanitizeSharedFilename(const QString &filename);
     static bool isSafeToDirectOpenFilename(const QString &filename);
     static QString sharedOpenStagingRoot();
-    static void pruneSharedOpenStagingDir();
+    static void pruneSharedOpenStagingDir(std::optional<std::int64_t> olderThanMs = std::nullopt);
     static QString stageSharedFileForOpen(const QString &cachedPath,
                                           const QString &filename,
                                           bool *outSafeToDirectOpen = nullptr);

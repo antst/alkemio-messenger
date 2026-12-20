@@ -94,6 +94,8 @@ public:
                               std::function<void(BackendResult<AppPreferencesDto>)> cb) override;
     int effectiveBadgeCount() const override;
     QStringList topReactionEmojis(int limit = 6) const override;
+    bool supportsLiveCalls() const override { return true; }
+    QVector<ScreenShareSourceDto> screenShareSources() const override;
 
     void listAlkemioNotifications(int first,
                                   const QString &after,

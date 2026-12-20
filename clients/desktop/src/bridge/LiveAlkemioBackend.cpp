@@ -1334,17 +1334,55 @@ QVector<TimelineItemDto> LiveAlkemioBackend::cachedTimeline(const QString &roomI
 
 QVector<TimelineItemDto> LiveAlkemioBackend::cachedThreadReplies(const QString &roomId,
                                                                  const QString &rootMessageId) const {
-    if (roomId.isEmpty() || rootMessageId.isEmpty()) {
+    std::shared_ptr<ClientInstance> inst;
+    {
+        QMutexLocker locker(&m_clientMutex);
+        inst = m_client;
+    }
+    if (!inst || roomId.isEmpty() || rootMessageId.isEmpty()) {
         return {};
     }
-    const auto all = cachedTimeline(roomId);
-    QVector<TimelineItemDto> replies;
-    for (const auto &it : all) {
-        if (it.replyToId == rootMessageId) {
-            replies.append(it);
-        }
+    const auto res = inst->client->cached_thread(roomId.toStdString(), rootMessageId.toStdString(), 100);
+    return res.error.has_error ? QVector<TimelineItemDto>{} : mapTimelineItems(res.items);
+}
+
+void LiveAlkemioBackend::fetchThreadReplies(const QString &roomId,
+                                            const QString &rootMessageId,
+                                            const QString &fromToken,
+                                            int limit,
+                                            std::function<void(BackendResult<QVector<TimelineItemDto>>)> cbFn) {
+    std::shared_ptr<ClientInstance> inst;
+    {
+        QMutexLocker locker(&m_clientMutex);
+        inst = m_client;
     }
-    return replies;
+    if (!inst) {
+        cbFn(BackendResult<QVector<TimelineItemDto>>::err(
+            BackendError{ErrorKind::Unauthenticated, QStringLiteral("not signed in"), 0}));
+        return;
+    }
+    QPointer<LiveAlkemioBackend> self(this);
+    const auto clampedLimit = static_cast<std::uint32_t>(qMax(1, limit));
+    m_workerPool.start([self, inst, roomId, rootMessageId, fromToken, clampedLimit,
+                        cbFn = std::move(cbFn)]() mutable {
+        const auto res = inst->client->fetch_thread_replies(
+            roomId.toStdString(), rootMessageId.toStdString(), fromToken.toStdString(), clampedLimit);
+        if (res.error.has_error) {
+            const auto err = mapError(res.error);
+            QMetaObject::invokeMethod(
+                self,
+                [cbFn = std::move(cbFn), err]() { cbFn(BackendResult<QVector<TimelineItemDto>>::err(err)); },
+                Qt::QueuedConnection);
+            return;
+        }
+        auto items = mapTimelineItems(res.items);
+        QMetaObject::invokeMethod(
+            self,
+            [cbFn = std::move(cbFn), items = std::move(items)]() {
+                cbFn(BackendResult<QVector<TimelineItemDto>>::ok(items));
+            },
+            Qt::QueuedConnection);
+    });
 }
 
 QVector<RoomMemberDto> LiveAlkemioBackend::cachedMembers(const QString &roomId) const {
@@ -1379,6 +1417,47 @@ void LiveAlkemioBackend::refreshMembers(const QString &roomId) {
         QMetaObject::invokeMethod(
             self, [self, roomId]() {
                 if (self) emit self->membersUpdated(roomId);
+            },
+            Qt::QueuedConnection);
+    });
+}
+
+void LiveAlkemioBackend::sendThreadReply(const QString &roomId,
+                                         const QString &rootMessageId,
+                                         const QString &plainText,
+                                         std::function<void(BackendResult<TimelineItemDto>)> cbFn) {
+    std::shared_ptr<ClientInstance> inst;
+    {
+        QMutexLocker locker(&m_clientMutex);
+        inst = m_client;
+    }
+    if (!inst) {
+        cbFn(BackendResult<TimelineItemDto>::err(BackendError{ErrorKind::Unauthenticated, QStringLiteral("not signed in"), 0}));
+        return;
+    }
+    QPointer<LiveAlkemioBackend> self(this);
+    m_workerPool.start([self, inst, roomId, rootMessageId, plainText, cbFn = std::move(cbFn)]() mutable {
+        // Real Matrix thread relation: pass `thread_root_id = rootMessageId` (4th arg).
+        const auto res = inst->client->send_text_message(
+            roomId.toStdString(), plainText.toStdString(), std::string(), rootMessageId.toStdString());
+        if (res.error.has_error) {
+            const auto err = mapError(res.error);
+            QMetaObject::invokeMethod(
+                self, [cbFn = std::move(cbFn), err]() { cbFn(BackendResult<TimelineItemDto>::err(err)); },
+                Qt::QueuedConnection);
+            return;
+        }
+        TimelineItemDto receipt;
+        receipt.id = toQString(res.value);
+        receipt.roomId = roomId;
+        receipt.bodyPlain = plainText;
+        receipt.threadRootId = rootMessageId;
+        receipt.isSelf = true;
+        receipt.sendState = SendState::LocalEcho;
+        QMetaObject::invokeMethod(
+            self,
+            [cbFn = std::move(cbFn), receipt = std::move(receipt)]() {
+                cbFn(BackendResult<TimelineItemDto>::ok(receipt));
             },
             Qt::QueuedConnection);
     });

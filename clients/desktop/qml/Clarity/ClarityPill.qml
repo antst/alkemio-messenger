@@ -28,8 +28,13 @@ AbstractButton {
             if (root.hovered) return ClarityTokens.surfaceHover
             return root.emoji.length > 0 ? ClarityTokens.surfaceRaised : "transparent"
         }
-        border.width: root.activeFocus ? 2 : (root.ownReaction ? 1 : 0)
-        border.color: ClarityTokens.accent
+        border.width: {
+            if (root.activeFocus) return 2
+            if (root.ownReaction || root.selected) return 1
+            return root.emoji.length > 0 ? Clarity.hairline(Screen.devicePixelRatio) : 0
+        }
+        border.color: (root.activeFocus || root.ownReaction || root.selected)
+                      ? ClarityTokens.accent : ClarityTokens.separator
 
         Behavior on color {
             enabled: Clarity.fastMs > 0

@@ -25,6 +25,8 @@ Item {
     property int mediaHeight: 0
     property double sizeBytes: 0
     property double durationMs: 0
+    property real maxCardWidth: ClarityTokens.layout_mediaMaxWidth
+    property real maxCardHeight: ClarityTokens.layout_mediaMaxHeight
     property color cornerBackgroundColor: ClarityTokens.surfaceCanvas
 
     signal openLightboxRequested()
@@ -41,12 +43,12 @@ Item {
 
     readonly property size visualSize: computeReservedSize(
         mediaWidth, mediaHeight,
-        ClarityTokens.layout_mediaMaxWidth,
-        ClarityTokens.layout_mediaMaxHeight
+        root.maxCardWidth,
+        root.maxCardHeight
     )
 
     readonly property bool isVisualCard: mediaKind === "image" || mediaKind === "video"
-    implicitWidth: isVisualCard ? visualSize.width : 300
+    implicitWidth: isVisualCard ? visualSize.width : Math.min(300, root.maxCardWidth)
     implicitHeight: {
         if (mediaKind === "image") return visualSize.height
         if (mediaKind === "video") return visualSize.height
@@ -77,7 +79,7 @@ Item {
             source: root.previewSource.length > 0 ? root.previewSource : root.mediaSource
             sourceSize.width: Math.max(256, root.visualSize.width * 2)
             sourceSize.height: Math.max(160, root.visualSize.height * 2)
-            fillMode: Image.PreserveAspectCrop
+            fillMode: Image.PreserveAspectFit
             smooth: true
             asynchronous: false
         }

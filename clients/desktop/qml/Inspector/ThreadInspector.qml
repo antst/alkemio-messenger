@@ -240,11 +240,12 @@ Rectangle {
                             wrapMode: Text.Wrap
                         }
 
-                        // Inline Image / Video / Audio / File card
+                        // Inline Image / Video / Audio / File card (respects inspector column width with zero crop!)
                         MediaCard {
                             visible: replyRow.mediaKind.length > 0
-                            Layout.fillWidth: true
-                            Layout.maximumWidth: 270
+                            maxCardWidth: 266
+                            maxCardHeight: 200
+                            Layout.maximumWidth: 266
                             mediaKind: replyRow.mediaKind
                             mediaSource: {
                                 if (replyRow.mediaKind === "file") return ""

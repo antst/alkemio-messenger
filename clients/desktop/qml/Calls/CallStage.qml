@@ -34,7 +34,7 @@ Rectangle {
         readonly property bool muted: Boolean(participant && participant.isMuted)
         readonly property bool hasCamera: Boolean(participant && participant.hasCamera)
 
-        radius: ClarityTokens.radius_r14
+        radius: 12
         color: "#1A1D22"
         clip: true
 
@@ -281,8 +281,8 @@ Rectangle {
             readonly property int rowCount: Math.max(1, Math.ceil(root.participants.length / columns))
             readonly property real maxTileW: (stageArea.width - (columns - 1) * columnSpacing) / columns
             readonly property real maxTileH: (stageArea.height - (rowCount - 1) * rowSpacing) / rowCount
-            readonly property real tileW: Math.max(180, Math.min(maxTileW, maxTileH * 16.0 / 9.0))
-            readonly property real tileH: tileW * 9.0 / 16.0
+            readonly property real tileW: Math.floor(Math.max(180, Math.min(maxTileW, maxTileH * 16.0 / 9.0)))
+            readonly property real tileH: Math.floor(tileW * 9.0 / 16.0)
 
             Repeater {
                 model: root.participants
@@ -343,20 +343,71 @@ Rectangle {
             Rectangle {
                 Layout.fillWidth: true
                 Layout.fillHeight: true
-                radius: ClarityTokens.radius_r14
-                color: "#15181D"
+                radius: 12
+                color: "#14171C"
                 border.width: 1.5
                 border.color: Qt.rgba(0.18, 0.77, 0.85, 0.55)
                 clip: true
 
-                // Crisp mock/preview presentation surface representing the shared display/window
-                Image {
+                // Subtle full-frame dark radial-like ambient gradient for the live sharing stage
+                Rectangle {
+                    anchors.fill: parent
+                    radius: parent.radius
+                    gradient: Gradient {
+                        GradientStop { position: 0.0; color: "#15242B" }
+                        GradientStop { position: 0.55; color: "#13171D" }
+                        GradientStop { position: 1.0; color: "#0F1217" }
+                    }
+                }
+
+                // Clean macOS-parity local sharing stage status (ZERO hardcoded placeholder SVG!)
+                ColumnLayout {
                     anchors.centerIn: parent
-                    width: Math.min(parent.width - 80, 620)
-                    height: Math.min(parent.height - 80, 380)
-                    source: "qrc:/qt/qml/Alkemio/Clarity/resources/branding/clarity-preview-card.svg"
-                    fillMode: Image.PreserveAspectFit
-                    smooth: true
+                    spacing: ClarityTokens.space_s12
+
+                    Rectangle {
+                        Layout.alignment: Qt.AlignHCenter
+                        width: 64
+                        height: 64
+                        radius: 32
+                        color: Qt.rgba(0.18, 0.77, 0.85, 0.16)
+                        border.width: 1
+                        border.color: Qt.rgba(0.18, 0.77, 0.85, 0.45)
+
+                        ClarityIcon {
+                            anchors.centerIn: parent
+                            iconUrl: ClarityIcons.callScreenShare
+                            size: 28
+                            color: "#2EC4DA"
+                        }
+                    }
+
+                    Text {
+                        Layout.alignment: Qt.AlignHCenter
+                        text: ClarityStrings.format(ClarityStrings.callsYouAreSharing, {
+                            title: root.sharingTitle.length > 0 ? root.sharingTitle : "Screen"
+                        })
+                        color: "#F2F4F6"
+                        font.pixelSize: ClarityTokens.fontSize_title + 2
+                        font.weight: ClarityTokens.fontWeight_title
+                    }
+
+                    Text {
+                        Layout.alignment: Qt.AlignHCenter
+                        text: qsTr("Everyone in this call can see your shared screen")
+                        color: "#A3ACB5"
+                        font.pixelSize: ClarityTokens.fontSize_secondary
+                    }
+
+                    ClarityButton {
+                        Layout.alignment: Qt.AlignHCenter
+                        Layout.topMargin: ClarityTokens.space_s4
+                        variant: "secondary"
+                        implicitHeight: 34
+                        iconSource: ClarityIcons.callScreenShareOff
+                        text: ClarityStrings.callsStopSharing
+                        onClicked: if (root.appController) root.appController.stopScreenShare()
+                    }
                 }
 
                 Rectangle {
@@ -383,7 +434,7 @@ Rectangle {
                         Text {
                             anchors.verticalCenter: parent.verticalCenter
                             text: ClarityStrings.format(ClarityStrings.callsSharingStatus, {
-                                title: root.sharingTitle.length > 0 ? root.sharingTitle : "Primary Display"
+                                title: root.sharingTitle.length > 0 ? root.sharingTitle : "Screen"
                             })
                             color: "#F2F4F6"
                             font.pixelSize: ClarityTokens.fontSize_secondary

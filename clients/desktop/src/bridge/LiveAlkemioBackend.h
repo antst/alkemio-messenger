@@ -53,6 +53,15 @@ public:
     QVector<TimelineItemDto> cachedTimeline(const QString &roomId) const override;
     QVector<TimelineItemDto> cachedThreadReplies(const QString &roomId,
                                                  const QString &rootMessageId) const override;
+    void fetchThreadReplies(const QString &roomId,
+                            const QString &rootMessageId,
+                            const QString &fromToken,
+                            int limit,
+                            std::function<void(BackendResult<QVector<TimelineItemDto>>)> cb) override;
+    void sendThreadReply(const QString &roomId,
+                         const QString &rootMessageId,
+                         const QString &plainText,
+                         std::function<void(BackendResult<TimelineItemDto>)> cb) override;
     QVector<RoomMemberDto> cachedMembers(const QString &roomId) const override;
     void refreshMembers(const QString &roomId) override;
 

@@ -728,10 +728,10 @@ void MockAlkemioBackend::seedDemoData() {
                 .mediaFilename = QStringLiteral("clarity-preview-card.svg"),
                 .mediaKind = QStringLiteral("image"),
                 .mediaPreviewSource = QStringLiteral("qrc:/qt/qml/Alkemio/Clarity/resources/branding/clarity-preview-card.svg"),
-                .mediaWidth = 1200,
-                .mediaHeight = 800,
+                .mediaWidth = 1280,
+                .mediaHeight = 720,
                 .mediaSizeBytes = 19'400,
-                .replyToId = QStringLiteral("msg-core-2"),
+                .threadRootId = QStringLiteral("msg-core-2"),
                 .reactions = {
                     ReactionGroupDto{QStringLiteral("🎉"), 2, true, QStringLiteral("rx-t1"), {QStringLiteral("You"), QStringLiteral("Maya Lin")}},
                     ReactionGroupDto{QStringLiteral("🔥"), 1, false, QString(), {QStringLiteral("Liam Patel")}},
@@ -752,7 +752,7 @@ void MockAlkemioBackend::seedDemoData() {
                 .mediaFilename = QStringLiteral("Calls-Stage-Checklist.pdf"),
                 .mediaKind = QStringLiteral("file"),
                 .mediaSizeBytes = 412'880,
-                .replyToId = QStringLiteral("msg-core-2"),
+                .threadRootId = QStringLiteral("msg-core-2"),
                 .reactions = {
                     ReactionGroupDto{QStringLiteral("👍"), 3, true, QStringLiteral("rx-t2"), {QStringLiteral("You"), QStringLiteral("Maya Lin"), QStringLiteral("Liam Patel")}},
                 },
@@ -767,7 +767,7 @@ void MockAlkemioBackend::seedDemoData() {
                 .isSelf = true,
                 .timestampMs = now - 9 * min,
                 .bodyPlain = QStringLiteral("Verified on both Wayland XDG portal and X11/Windows direct window enumeration. Ready to ship!"),
-                .replyToId = QStringLiteral("msg-core-2"),
+                .threadRootId = QStringLiteral("msg-core-2"),
             },
         });
 }
@@ -1127,7 +1127,7 @@ void MockAlkemioBackend::sendThreadReply(const QString &roomId,
         .isSelf = true,
         .timestampMs = now,
         .bodyPlain = plainText,
-        .replyToId = rootMessageId,
+        .threadRootId = rootMessageId,
         .sendState = SendState::Sent,
     };
     m_threadReplies[rootMessageId].append(item);
@@ -1388,6 +1388,19 @@ QStringList MockAlkemioBackend::topReactionEmojis(int limit) const {
         }
     }
     return out;
+}
+
+QVector<ScreenShareSourceDto> MockAlkemioBackend::screenShareSources() const {
+    return {
+        ScreenShareSourceDto{QStringLiteral("screen-1"), QStringLiteral("Primary Display (2560 × 1440)"),
+                             QStringLiteral("screen"), QStringLiteral("Built-in / Main monitor"), 0},
+        ScreenShareSourceDto{QStringLiteral("screen-2"), QStringLiteral("External Display (3840 × 2160)"),
+                             QStringLiteral("screen"), QStringLiteral("Studio 4K"), 1},
+        ScreenShareSourceDto{QStringLiteral("win-1"), QStringLiteral("Alkemio Design Specs — Firefox"),
+                             QStringLiteral("window"), QStringLiteral("Browser window"), 2},
+        ScreenShareSourceDto{QStringLiteral("win-2"), QStringLiteral("alkemio-core — Terminal"),
+                             QStringLiteral("window"), QStringLiteral("Developer terminal"), 3},
+    };
 }
 
 void MockAlkemioBackend::listAlkemioNotifications(int first,

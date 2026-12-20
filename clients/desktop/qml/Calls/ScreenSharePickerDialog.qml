@@ -185,14 +185,26 @@ ClarityDialog {
                                 Layout.fillHeight: true
                                 radius: ClarityTokens.radius_r6
                                 color: "#151920"
+                                border.width: Clarity.hairline(Screen.devicePixelRatio)
+                                border.color: Qt.rgba(1, 1, 1, 0.08)
 
-                                Image {
+                                Column {
                                     anchors.centerIn: parent
-                                    width: parent.width - 16
-                                    height: parent.height - 16
-                                    source: "qrc:/qt/qml/Alkemio/Clarity/resources/branding/clarity-preview-card.svg"
-                                    fillMode: Image.PreserveAspectFit
-                                    smooth: true
+                                    spacing: ClarityTokens.space_s4
+
+                                    ClarityIcon {
+                                        anchors.horizontalCenter: parent.horizontalCenter
+                                        iconUrl: ClarityIcons.callScreenShare
+                                        size: 24
+                                        color: isSel ? "#2EC4DA" : "#A3ACB5"
+                                    }
+
+                                    Text {
+                                        anchors.horizontalCenter: parent.horizontalCenter
+                                        text: modelData.subtitle || ""
+                                        color: "#A3ACB5"
+                                        font.pixelSize: ClarityTokens.fontSize_caption
+                                    }
                                 }
                             }
 
