@@ -3,6 +3,7 @@
 #include "bridge/UserFacingError.h"
 
 #include <QDateTime>
+#include <QDebug>
 #include <QDesktopServices>
 #include <QDir>
 #include <QFile>
@@ -265,6 +266,7 @@ AlkemioController::AlkemioController(std::unique_ptr<AlkemioBackend> backend,
                             leaveCall();
                         }
                         // Clear local incoming call UI on sign-out WITHOUT sending m.call.decline to the caller.
+                        m_incomingCallEnded = false;
                         if (m_incomingCall.active) {
                             m_incomingCall = IncomingCallDto{};
                             emit incomingCallChanged();
@@ -329,7 +331,10 @@ AlkemioController::AlkemioController(std::unique_ptr<AlkemioBackend> backend,
                     showErrorToast(err);
                 });
         connect(m_backend.get(), &AlkemioBackend::callStateChanged, this,
-                [this](const QString & /*roomId*/, bool /*callActive*/) {
+                [this](const QString &roomId, bool callActive) {
+                    if (m_incomingCall.active && m_incomingCall.roomId == roomId) {
+                        m_incomingCallEnded = !callActive;
+                    }
                     refreshRoomsAndSelection();
                 });
         connect(m_backend.get(), &AlkemioBackend::incomingCallReceived, this,
@@ -339,6 +344,7 @@ AlkemioController::AlkemioController(std::unique_ptr<AlkemioBackend> backend,
                     }
                     m_incomingCall = incoming;
                     m_incomingCall.active = true;
+                    m_incomingCallEnded = false;
                     emit incomingCallChanged();
                     if (m_platform && m_platform->notifier && m_preferences.notificationsEnabled &&
                         m_preferences.notificationScope != NotificationScope::Nothing) {
@@ -350,7 +356,13 @@ AlkemioController::AlkemioController(std::unique_ptr<AlkemioBackend> backend,
                     }
                 });
         connect(m_backend.get(), &AlkemioBackend::callDeclinedReceived, this,
-                [this](const QString &roomId, const QString &callId, const QString & /*declinerId*/) {
+                [this](const QString &roomId, const QString &callId, const QString &declinerId) {
+                    if (m_incomingCall.active && m_incomingCall.roomId == roomId &&
+                        !m_incomingCall.callerId.isEmpty() &&
+                        extractActorIdFromCallIdentity(declinerId) ==
+                            extractActorIdFromCallIdentity(m_incomingCall.callerId)) {
+                        m_incomingCallEnded = true;
+                    }
                     if (!m_callSession.active || m_callSession.roomId != roomId) {
                         return;
                     }
@@ -612,16 +624,13 @@ QStringList AlkemioController::selectedRoomFolderIds() const {
 
 bool AlkemioController::selectedRoomHasActiveCall() const {
     const auto room = m_rooms.roomById(m_selectedRoomId);
-    return room.has_value() && !room->activeCallId.isEmpty();
+    return room.has_value() && !room->activeCallParticipants.isEmpty();
 }
 
 QString AlkemioController::selectedRoomCallSummary() const {
     const auto room = m_rooms.roomById(m_selectedRoomId);
-    if (!room || room->activeCallId.isEmpty()) {
+    if (!room || room->activeCallParticipants.isEmpty()) {
         return {};
-    }
-    if (room->activeCallParticipants.isEmpty()) {
-        return QStringLiteral("Call in progress");
     }
     if (room->activeCallParticipants.size() == 1) {
         return QStringLiteral("%1 is in a call").arg(room->activeCallParticipants.first());
@@ -1411,7 +1420,7 @@ NotificationDecisionDto AlkemioController::evaluateAndDispatchIncomingAlert(cons
     const QString title = room ? room->title : senderName;
     const bool muted = room ? room->isMuted : false;
     const bool archived = room ? room->isArchived : false;
-    const bool inCall = room ? !room->activeCallId.isEmpty() : false;
+    const bool inCall = room ? !room->activeCallParticipants.isEmpty() : false;
     const bool isOpenFocused = windowFocused && (roomId == m_selectedRoomId) &&
                                (m_activeNavSection == QLatin1String("chats"));
 
@@ -2349,11 +2358,24 @@ void AlkemioController::startVideoCall() {
 }
 
 void AlkemioController::joinRoomCall(const QString &roomId, bool withVideo) {
+    const bool fromIncoming = m_joiningFromIncomingCall || (m_incomingCall.active && m_incomingCall.roomId == roomId);
+    const QString incomingCallId = !m_pendingIncomingCallId.isEmpty()
+        ? m_pendingIncomingCallId
+        : ((m_incomingCall.active && m_incomingCall.roomId == roomId) ? m_incomingCall.callId : QString());
+    m_joiningFromIncomingCall = false;
+    m_pendingIncomingCallId.clear();
+
     if (!m_backend || !m_backend->supportsLiveCalls()) {
+        if (fromIncoming) {
+            showToastInternal(QStringLiteral("Calls are not available right now."));
+        }
         return;
     }
     const auto room = m_rooms.roomById(roomId);
     if (!room || !RustCoreHelpers::canStartCallInRoom(room->kind, room->isAiAssistant)) {
+        if (fromIncoming) {
+            showToastInternal(QStringLiteral("Couldn't join call: this chat is no longer available."));
+        }
         return;
     }
 
@@ -2366,16 +2388,11 @@ void AlkemioController::joinRoomCall(const QString &roomId, bool withVideo) {
         leaveCall();
     }
 
-    const bool fromIncoming = m_joiningFromIncomingCall || (m_incomingCall.active && m_incomingCall.roomId == roomId);
-    const QString incomingCallId = !m_pendingIncomingCallId.isEmpty()
-        ? m_pendingIncomingCallId
-        : ((m_incomingCall.active && m_incomingCall.roomId == roomId) ? m_incomingCall.callId : QString());
-    const bool hadExistingActiveCall = !room->activeCallParticipants.isEmpty() || !room->activeCallId.isEmpty();
-    m_joiningFromIncomingCall = false;
-    m_pendingIncomingCallId.clear();
+    const bool hadExistingActiveCall = !room->activeCallParticipants.isEmpty();
 
     if (m_incomingCall.active && m_incomingCall.roomId == roomId) {
         m_incomingCall = IncomingCallDto{};
+        m_incomingCallEnded = false;
         emit incomingCallChanged();
     }
 
@@ -2390,10 +2407,12 @@ void AlkemioController::joinRoomCall(const QString &roomId, bool withVideo) {
     m_callSession.active = true;
     m_callSession.roomId = room->id;
     m_callSession.roomTitle = room->title;
-    const QString explicitCallId = !incomingCallId.isEmpty() ? incomingCallId : room->activeCallId;
-    m_callSession.callId = explicitCallId.isEmpty()
-        ? QStringLiteral("call-%1").arg(QUuid::createUuid().toString(QUuid::WithoutBraces).left(8))
-        : explicitCallId;
+    // Standard MatrixRTC / Element Call / server-go room calls default to empty `call_id: ""`.
+    // Preserve explicit incoming `call_id` or `room->activeCallId` when joining an active call.
+    const QString explicitCallId = !incomingCallId.isEmpty()
+        ? incomingCallId
+        : (hadExistingActiveCall ? room->activeCallId : QString());
+    m_callSession.callId = explicitCallId;
     m_callSession.connectionState = isSimulated ? CallConnectionState::Connected : CallConnectionState::Connecting;
     m_callSession.errorMessage.clear();
     m_callSession.stageExpanded = true;
@@ -2488,7 +2507,7 @@ void AlkemioController::joinRoomCall(const QString &roomId, bool withVideo) {
             }
             if (!joinRes.isOk()) {
                 if (callGen == self->m_callGen) {
-                    self->showErrorToast(*joinRes.error);
+                    self->showCallErrorToast(QStringLiteral("join_call"), *joinRes.error);
                     self->leaveCall();
                 }
                 return;
@@ -2524,7 +2543,7 @@ void AlkemioController::joinRoomCall(const QString &roomId, bool withVideo) {
                     }
                     if (!mediaRes.isOk()) {
                         self->m_backend->leaveCallAttempt(targetRoomId, joinToken, [](BackendResult<Unit>) {});
-                        self->showErrorToast(*mediaRes.error);
+                        self->showCallErrorToast(QStringLiteral("livekit_connect"), *mediaRes.error);
                         self->leaveCall();
                         return;
                     }
@@ -2857,6 +2876,7 @@ void AlkemioController::triggerIncomingCall(const QString &roomId,
         .callerColorIndex = static_cast<std::uint8_t>(qBound(0, callerColorIndex, 7)),
         .isVideo = isVideo,
     };
+    m_incomingCallEnded = false;
     emit incomingCallChanged();
 
     // Dispatch OS desktop notification alongside floating IncomingCallCard when notifications enabled
@@ -2874,16 +2894,56 @@ void AlkemioController::acceptIncomingCall(bool withVideo) {
     if (!m_incomingCall.active) {
         return;
     }
-    const QString targetRoom = m_incomingCall.roomId;
-    const QString targetCallId = m_incomingCall.callId;
+    const IncomingCallDto incoming = m_incomingCall;
+    const bool endedSignal = m_incomingCallEnded;
     m_incomingCall = IncomingCallDto{};
+    m_incomingCallEnded = false;
     emit incomingCallChanged();
-    if (!targetRoom.isEmpty()) {
-        m_joiningFromIncomingCall = true;
-        m_pendingIncomingCallId = targetCallId;
-        selectRoom(targetRoom);
-        joinRoomCall(targetRoom, withVideo);
+
+    if (incoming.roomId.isEmpty()) {
+        showToastInternal(QStringLiteral("This call has ended."));
+        return;
     }
+    if (!m_backend || !m_backend->supportsLiveCalls()) {
+        showToastInternal(QStringLiteral("Calls are not available right now."));
+        return;
+    }
+
+    const auto room = m_rooms.roomById(incoming.roomId);
+    const bool hasLiveParticipants = room && !room->activeCallParticipants.isEmpty();
+    const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
+    const bool expiredWithoutParticipants =
+        (incoming.expiresAtMs > 0 && nowMs > incoming.expiresAtMs && !hasLiveParticipants);
+
+    // Only refuse if the call has definitively ended (ended signal or expired with zero active
+    // participants). If the caller's `call.member` rotated during the ring or hasn't synced yet,
+    // proceed with join instead of silently dropping the user's Accept click.
+    if ((endedSignal && !hasLiveParticipants) || expiredWithoutParticipants) {
+        showToastInternal(QStringLiteral("This call has ended."));
+        return;
+    }
+
+    if (!room || !RustCoreHelpers::canStartCallInRoom(room->kind, room->isAiAssistant)) {
+        showToastInternal(QStringLiteral("Couldn't join call: this chat is no longer available."));
+        return;
+    }
+
+    // Prefer exact call_id when matching; if caller's active membership rotated to room-scoped
+    // empty `call_id: ""` (or incoming call_id was empty while room has an active call_id),
+    // align with the live membership so `prepare_call_join` reuses the peer's LiveKit focus.
+    QString resolvedCallId = incoming.callId;
+    if (hasLiveParticipants) {
+        if (resolvedCallId.isEmpty()) {
+            resolvedCallId = room->activeCallId;
+        } else if (room->activeCallId.isEmpty()) {
+            resolvedCallId.clear();
+        }
+    }
+
+    m_joiningFromIncomingCall = true;
+    m_pendingIncomingCallId = resolvedCallId;
+    selectRoom(incoming.roomId);
+    joinRoomCall(incoming.roomId, withVideo);
 }
 
 void AlkemioController::declineIncomingCall() {
@@ -2892,6 +2952,7 @@ void AlkemioController::declineIncomingCall() {
     }
     const IncomingCallDto declined = m_incomingCall;
     m_incomingCall = IncomingCallDto{};
+    m_incomingCallEnded = false;
     emit incomingCallChanged();
     if (m_backend && !m_backend->isSimulatedCallsBackend() &&
         !declined.roomId.isEmpty() && !declined.notificationEventId.isEmpty()) {
@@ -3527,6 +3588,16 @@ void AlkemioController::showToastInternal(const QString &message, const QString 
     m_toastDetails = details;
     emit toastChanged();
     m_toastTimer.start();
+}
+
+void AlkemioController::showCallErrorToast(const QString &phase, const BackendError &error) {
+    const QString detail = error.rawMessage.trimmed();
+    const QString effective = detail.isEmpty() ? UserFacingError::message(error) : detail;
+    qWarning().noquote() << QStringLiteral("[Alkemio Calls] %1 failed (kind=%2): %3")
+                                .arg(phase)
+                                .arg(static_cast<int>(error.kind))
+                                .arg(effective);
+    showToastInternal(QStringLiteral("Couldn't connect call: %1").arg(effective), detail);
 }
 
 } // namespace alkemio::bridge

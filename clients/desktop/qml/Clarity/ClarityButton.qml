@@ -12,6 +12,7 @@ AbstractButton {
     property bool onDarkSurface: false
     property bool destructive: false
     property bool isEmoji: false
+    property bool alignLeft: false
     property int cornerRadius: variant === "icon" ? ClarityTokens.radius_r6 : ClarityTokens.radius_r10
 
     implicitHeight: variant === "primary" ? 44 : (variant === "icon" ? 32 : 34)
@@ -62,7 +63,10 @@ AbstractButton {
 
         Row {
             id: contentRow
-            anchors.centerIn: parent
+            anchors.verticalCenter: parent.verticalCenter
+            anchors.horizontalCenter: root.alignLeft ? undefined : parent.horizontalCenter
+            anchors.left: root.alignLeft ? parent.left : undefined
+            anchors.leftMargin: root.alignLeft ? ClarityTokens.space_s8 : 0
             spacing: ClarityTokens.space_s8
 
             ClarityIcon {

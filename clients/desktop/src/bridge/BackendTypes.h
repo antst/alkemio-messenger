@@ -533,12 +533,14 @@ struct IncomingCallDto {
     QString roomTitle;
     QString callId;
     QString notificationEventId;
+    QString memberEventId;
     QString callerId;
     QString callerName;
     QString callerAvatarMxc;
     QString callerMonogram;
     std::uint8_t callerColorIndex = 0;
     bool isVideo = false;
+    std::int64_t expiresAtMs = 0;
 };
 
 struct LiveKitJoinDto {

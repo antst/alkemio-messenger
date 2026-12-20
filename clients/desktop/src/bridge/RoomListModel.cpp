@@ -46,7 +46,7 @@ QVariant RoomListModel::data(const QModelIndex &index, int role) const {
     }
     case IsOnlineRole: return r.kind == RoomKind::Direct && r.peerPresence == PresenceState::Online;
     case IsAiAssistantRole: return r.isAiAssistant;
-    case HasActiveCallRole: return !r.activeCallId.isEmpty();
+    case HasActiveCallRole: return !r.activeCallParticipants.isEmpty();
     case ActiveCallParticipantsRole: return r.activeCallParticipants;
     case FolderIdsRole: return r.folderIds;
     default: return {};

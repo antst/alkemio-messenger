@@ -818,12 +818,14 @@ void LiveAlkemioBackend::dispatchCoreEvent(const std::shared_ptr<ClientInstance>
             .roomTitle = roomTitle,
             .callId = toQString(ev.call_id),
             .notificationEventId = toQString(ev.event_id),
+            .memberEventId = toQString(ev.member_event_id),
             .callerId = toQString(ev.caller_id),
             .callerName = callerName.isEmpty() ? roomTitle : callerName,
             .callerAvatarMxc = QString(),
             .callerMonogram = callerMonogram,
             .callerColorIndex = callerColor,
             .isVideo = ev.call_is_video,
+            .expiresAtMs = ev.expires_at_ms,
         };
         emit incomingCallReceived(incoming);
         break;
