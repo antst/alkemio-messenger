@@ -1348,7 +1348,7 @@ final class MessengerStoreTests: XCTestCase {
 
         // Fresh store: signOut mid-completeLogin (before activation) AND mid-subscribeEvents
         let preActivateClient = MockAlkemioClient()
-        preActivateClient.completeLoginDelayNs = 60_000_000
+        preActivateClient.completeLoginDelayNs = 250_000_000
         let preActivateStore = MessengerStore(
             dataDir: tmpDir.path,
             secureStore: InMemorySecureStore(),
@@ -1356,7 +1356,11 @@ final class MessengerStoreTests: XCTestCase {
             clientFactory: { _, _ in preActivateClient }
         )
         let pendingPreActivate = Task { await preActivateStore.signIn() }
-        try? await Task.sleep(nanoseconds: 10_000_000)
+        let preActivateDeadline = Date().addingTimeInterval(2.0)
+        while preActivateStore.sessionState != .signingIn && Date() < preActivateDeadline {
+            try? await Task.sleep(nanoseconds: 5_000_000)
+        }
+        XCTAssertEqual(preActivateStore.sessionState, .signingIn)
         await preActivateStore.signOut()
         await pendingPreActivate.value
         XCTAssertEqual(preActivateStore.sessionState, .signedOut)
@@ -1364,7 +1368,7 @@ final class MessengerStoreTests: XCTestCase {
 
         let freshClient = MockAlkemioClient()
         freshClient.rooms = [roomA]
-        freshClient.subscribeDelaysNs = [60_000_000]
+        freshClient.subscribeDelaysNs = [250_000_000]
         let freshStore = MessengerStore(
             dataDir: tmpDir.path,
             secureStore: InMemorySecureStore(),
@@ -1372,7 +1376,10 @@ final class MessengerStoreTests: XCTestCase {
             clientFactory: { _, _ in freshClient }
         )
         let pendingSignIn = Task { await freshStore.signIn() }
-        try? await Task.sleep(nanoseconds: 10_000_000)
+        let freshDeadline = Date().addingTimeInterval(2.0)
+        while freshStore.sessionState != .signingIn && Date() < freshDeadline {
+            try? await Task.sleep(nanoseconds: 5_000_000)
+        }
         // Overlapping bootstrap() during signIn() MUST be ignored (cannot overwrite .signingIn)
         await freshStore.bootstrap()
         XCTAssertEqual(freshStore.sessionState, .signingIn)
