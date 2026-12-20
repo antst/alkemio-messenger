@@ -22,27 +22,49 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 APPLE_DIR="$ROOT_DIR/clients/apple"
 APP_BUNDLE="$APPLE_DIR/dist/Alkemio.app"
 ENTITLEMENTS_TEMPLATE="$APPLE_DIR/AlkemioMac/Sources/AlkemioMac.entitlements"
-SIGN_IDENTITY="${CODESIGN_IDENTITY:-}"
+SIGN_IDENTITY="${CODESIGN_IDENTITY:-${SIGN_IDENTITY:-}}"
+SIGN_KEYCHAIN="${CODESIGN_KEYCHAIN:-}"
 PROFILE_PATH="${PROVISIONING_PROFILE:-}"
 BUNDLE_ID="${BUNDLE_ID:-io.alkem.messenger}"
+MARKETING_VERSION="${MARKETING_VERSION:-}"
+BUILD_NUMBER="${BUILD_NUMBER:-}"
+DMG_NAME="${DMG_NAME:-}"
+DMG_PATH_OVERRIDE="${DMG_PATH:-${DMG_NAME:+$APPLE_DIR/dist/$DMG_NAME}}"
+MACOS_UNIVERSAL="${MACOS_UNIVERSAL:-false}"
 NOTARY_PROFILE="${NOTARY_PROFILE:-}"
+NOTARY_APPLE_ID="${NOTARY_APPLE_ID:-}"
+NOTARY_TEAM_ID="${NOTARY_TEAM_ID:-}"
+NOTARY_APP_PASSWORD="${NOTARY_APP_PASSWORD:-}"
 CREATE_DMG=false
 
 for arg in "$@"; do
   case "$arg" in
     --release) ;;
     --dmg) CREATE_DMG=true ;;
+    --universal) MACOS_UNIVERSAL=true ;;
     --notarize)
-      if [[ -z "$NOTARY_PROFILE" ]]; then
+      if [[ -z "$NOTARY_PROFILE" && -z "$NOTARY_APPLE_ID" ]]; then
         NOTARY_PROFILE="alkemio-notary"
       fi
       ;;
     *)
-      echo "error: unknown option '$arg' (supported: --release, --notarize, --dmg)" >&2
+      echo "error: unknown option '$arg' (supported: --release, --universal, --notarize, --dmg)" >&2
       exit 1
       ;;
   esac
 done
+
+CODESIGN_EXTRA_ARGS=()
+if [[ -n "$SIGN_KEYCHAIN" ]]; then
+  CODESIGN_EXTRA_ARGS+=(--keychain "$SIGN_KEYCHAIN")
+fi
+
+NOTARY_ARGS=()
+if [[ -n "$NOTARY_APPLE_ID" && -n "$NOTARY_TEAM_ID" && -n "$NOTARY_APP_PASSWORD" ]]; then
+  NOTARY_ARGS=(--apple-id "$NOTARY_APPLE_ID" --team-id "$NOTARY_TEAM_ID" --password "$NOTARY_APP_PASSWORD")
+elif [[ -n "$NOTARY_PROFILE" ]]; then
+  NOTARY_ARGS=(--keychain-profile "$NOTARY_PROFILE")
+fi
 
 if [[ ! "$BUNDLE_ID" =~ ^[A-Za-z0-9][A-Za-z0-9.-]*$ ]]; then
   echo "error: invalid BUNDLE_ID '$BUNDLE_ID' (expected reverse-DNS identifier like io.alkem.messenger)" >&2
@@ -145,8 +167,13 @@ fi
 
 echo "==> Building AlkemioMac release binary..."
 cd "$APPLE_DIR"
-swift build -c release --product AlkemioMac
-BIN_DIR="$(swift build -c release --show-bin-path)"
+SWIFT_BUILD_ARGS=(-c release)
+if [[ "$MACOS_UNIVERSAL" == "true" ]]; then
+  echo "==> Universal macOS build enabled (arm64 + x86_64)..."
+  SWIFT_BUILD_ARGS+=(--arch arm64 --arch x86_64)
+fi
+swift build "${SWIFT_BUILD_ARGS[@]}" --product AlkemioMac
+BIN_DIR="$(swift build "${SWIFT_BUILD_ARGS[@]}" --show-bin-path)"
 BIN_PATH="$BIN_DIR/AlkemioMac"
 RESOURCE_BUNDLE="$BIN_DIR/AlkemioApple_AlkemioAppleKit.bundle"
 if [[ ! -d "$RESOURCE_BUNDLE" ]]; then
@@ -167,6 +194,12 @@ cp "$BIN_PATH" "$APP_BUNDLE/Contents/MacOS/AlkemioMac"
 cp -R "$RESOURCE_BUNDLE" "$APP_BUNDLE/Contents/Resources/"
 cp "$APPLE_DIR/AlkemioMac/Sources/Info.plist" "$APP_BUNDLE/Contents/Info.plist"
 /usr/libexec/PlistBuddy -c "Set :CFBundleIdentifier $BUNDLE_ID" "$APP_BUNDLE/Contents/Info.plist"
+if [[ -n "$MARKETING_VERSION" ]]; then
+  /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $MARKETING_VERSION" "$APP_BUNDLE/Contents/Info.plist"
+fi
+if [[ -n "$BUILD_NUMBER" ]]; then
+  /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $BUILD_NUMBER" "$APP_BUNDLE/Contents/Info.plist"
+fi
 plutil -lint "$APP_BUNDLE/Contents/Info.plist" >/dev/null
 cp "$PROFILE_PATH" "$APP_BUNDLE/Contents/embedded.provisionprofile"
 printf 'APPL????' > "$APP_BUNDLE/Contents/PkgInfo"
@@ -211,10 +244,10 @@ shopt -s nullglob
 for fw in "$APP_BUNDLE/Contents/Frameworks"/*.framework; do
   # Sign embedded frameworks WITHOUT app entitlements so Hardened Runtime / AMFI
   # never rejects dynamic libraries carrying application-only entitlements.
-  codesign --force --timestamp --options runtime --sign "$SIGN_IDENTITY" "$fw"
+  codesign --force --timestamp --options runtime "${CODESIGN_EXTRA_ARGS[@]}" --sign "$SIGN_IDENTITY" "$fw"
 done
 shopt -u nullglob
-codesign --force --timestamp --options runtime \
+codesign --force --timestamp --options runtime "${CODESIGN_EXTRA_ARGS[@]}" \
   --entitlements "$RESOLVED_ENTITLEMENTS" \
   --sign "$SIGN_IDENTITY" \
   "$APP_BUNDLE"
@@ -234,11 +267,11 @@ if ! codesign -d --entitlements :- "$APP_BUNDLE" 2>/dev/null | grep -Fq "$EXPECT
   exit 1
 fi
 
-if [[ -n "$NOTARY_PROFILE" ]]; then
+if [[ "${#NOTARY_ARGS[@]}" -gt 0 ]]; then
   NOTARY_ZIP="$WORK_TMP/Alkemio-notary.zip"
-  echo "==> Submitting $APP_BUNDLE to Apple notarization (profile: $NOTARY_PROFILE)..."
+  echo "==> Submitting $APP_BUNDLE to Apple notarization..."
   ditto -c -k --keepParent "$APP_BUNDLE" "$NOTARY_ZIP"
-  xcrun notarytool submit "$NOTARY_ZIP" --keychain-profile "$NOTARY_PROFILE" --wait
+  xcrun notarytool submit "$NOTARY_ZIP" "${NOTARY_ARGS[@]}" --wait
   echo "==> Stapling notarization ticket to $APP_BUNDLE..."
   xcrun stapler staple "$APP_BUNDLE"
   xcrun stapler validate "$APP_BUNDLE"
@@ -246,18 +279,19 @@ if [[ -n "$NOTARY_PROFILE" ]]; then
 fi
 
 if [[ "$CREATE_DMG" == "true" ]]; then
-  DMG_PATH="$APPLE_DIR/dist/Alkemio.dmg"
+  DMG_PATH="${DMG_PATH_OVERRIDE:-$APPLE_DIR/dist/Alkemio.dmg}"
+  mkdir -p "$(dirname "$DMG_PATH")"
   DMG_STAGE="$WORK_TMP/dmg-stage"
   mkdir -p "$DMG_STAGE"
   cp -R "$APP_BUNDLE" "$DMG_STAGE/"
   ln -s /Applications "$DMG_STAGE/Applications"
   rm -f "$DMG_PATH"
   echo "==> Creating $DMG_PATH..."
-  hdiutil create -volname "Alkemio" -srcfolder "$DMG_STAGE" -ov -format UDZO "$DMG_PATH" >/dev/null
-  codesign --force --timestamp --sign "$SIGN_IDENTITY" "$DMG_PATH"
-  if [[ -n "$NOTARY_PROFILE" ]]; then
+  hdiutil create -volname "Alkemio Messenger" -srcfolder "$DMG_STAGE" -ov -format UDZO "$DMG_PATH" >/dev/null
+  codesign --force --timestamp "${CODESIGN_EXTRA_ARGS[@]}" --sign "$SIGN_IDENTITY" "$DMG_PATH"
+  if [[ "${#NOTARY_ARGS[@]}" -gt 0 ]]; then
     echo "==> Notarizing and stapling $DMG_PATH..."
-    xcrun notarytool submit "$DMG_PATH" --keychain-profile "$NOTARY_PROFILE" --wait
+    xcrun notarytool submit "$DMG_PATH" "${NOTARY_ARGS[@]}" --wait
     xcrun stapler staple "$DMG_PATH"
     xcrun stapler validate "$DMG_PATH"
   fi

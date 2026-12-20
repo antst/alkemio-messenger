@@ -30,7 +30,7 @@ targets:
       base:
         PRODUCT_NAME: Alkemio
         PRODUCT_BUNDLE_IDENTIFIER: io.alkem.messenger
-        MARKETING_VERSION: "0.1.0"
+        MARKETING_VERSION: "0.0.1"
         CURRENT_PROJECT_VERSION: "1"
         INFOPLIST_FILE: Sources/Info.plist
         CODE_SIGN_ENTITLEMENTS: Sources/AlkemioIOS.entitlements

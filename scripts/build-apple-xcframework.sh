@@ -7,9 +7,11 @@ set -euo pipefail
 # by `alkemio_ffi.swift`).
 #
 # Run on macOS with Xcode command line tools installed:
-#   ./scripts/build-apple-xcframework.sh               # macOS arm64 + x86_64
-#   ./scripts/build-apple-xcframework.sh --macos-only  # same as default (macOS arm64 + x86_64)
-#   ./scripts/build-apple-xcframework.sh --ios         # macOS + iOS device + iOS simulator
+#   ./scripts/build-apple-xcframework.sh                  # macOS arm64 + x86_64 (universal)
+#   ./scripts/build-apple-xcframework.sh --macos-only     # same as default (macOS arm64 + x86_64)
+#   ./scripts/build-apple-xcframework.sh --universal-macos # same as default (macOS arm64 + x86_64)
+#   ./scripts/build-apple-xcframework.sh --ios-sim-only   # fast CI: macOS arm64 + iOS Simulator arm64
+#   ./scripts/build-apple-xcframework.sh --ios            # macOS universal + iOS device + iOS simulator
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 APPLE_DIR="$ROOT_DIR/clients/apple"
@@ -17,7 +19,9 @@ GEN_DIR="$APPLE_DIR/Generated"
 SWIFT_SRC_DIR="$APPLE_DIR/AlkemioAppleKit/Sources/AlkemioFFI"
 XCFRAMEWORK_OUT="$APPLE_DIR/Frameworks/alkemio_ffiFFI.xcframework"
 HEADERS_STAGE="$ROOT_DIR/target/apple-headers"
-BUILD_IOS=false
+BUILD_MACOS_X86_64=true
+BUILD_IOS_DEVICE=false
+BUILD_IOS_SIM=false
 
 # Match SwiftPM platform minimums in `clients/apple/Package.swift` so Rust/C staticlibs
 # link cleanly without macOS/iOS deployment-target mismatch warnings.
@@ -26,8 +30,21 @@ export IPHONEOS_DEPLOYMENT_TARGET="${IPHONEOS_DEPLOYMENT_TARGET:-17.0}"
 
 for arg in "$@"; do
   case "$arg" in
-    --macos-only) BUILD_IOS=false ;;
-    --ios) BUILD_IOS=true ;;
+    --macos-only|--universal-macos)
+      BUILD_MACOS_X86_64=true
+      BUILD_IOS_DEVICE=false
+      BUILD_IOS_SIM=false
+      ;;
+    --ios-sim-only)
+      BUILD_MACOS_X86_64=false
+      BUILD_IOS_DEVICE=false
+      BUILD_IOS_SIM=true
+      ;;
+    --ios)
+      BUILD_MACOS_X86_64=true
+      BUILD_IOS_DEVICE=true
+      BUILD_IOS_SIM=true
+      ;;
     *) echo "Unknown argument: $arg" >&2; exit 1 ;;
   esac
 done
@@ -39,15 +56,22 @@ fi
 
 cd "$ROOT_DIR"
 
-echo "==> Building alkemio-ffi for macOS (aarch64 + x86_64, MACOSX_DEPLOYMENT_TARGET=$MACOSX_DEPLOYMENT_TARGET)..."
-cargo build --release -p alkemio-ffi --target aarch64-apple-darwin
-cargo build --release -p alkemio-ffi --target x86_64-apple-darwin
+if [[ "$BUILD_MACOS_X86_64" == "true" ]]; then
+  echo "==> Building alkemio-ffi for macOS (aarch64 + x86_64, MACOSX_DEPLOYMENT_TARGET=$MACOSX_DEPLOYMENT_TARGET)..."
+  cargo build --release -p alkemio-ffi --target aarch64-apple-darwin
+  cargo build --release -p alkemio-ffi --target x86_64-apple-darwin
 
-mkdir -p "$ROOT_DIR/target/apple-universal-macos"
-lipo -create \
-  "$ROOT_DIR/target/aarch64-apple-darwin/release/libalkemio_ffi.a" \
-  "$ROOT_DIR/target/x86_64-apple-darwin/release/libalkemio_ffi.a" \
-  -output "$ROOT_DIR/target/apple-universal-macos/libalkemio_ffi.a"
+  mkdir -p "$ROOT_DIR/target/apple-universal-macos"
+  lipo -create \
+    "$ROOT_DIR/target/aarch64-apple-darwin/release/libalkemio_ffi.a" \
+    "$ROOT_DIR/target/x86_64-apple-darwin/release/libalkemio_ffi.a" \
+    -output "$ROOT_DIR/target/apple-universal-macos/libalkemio_ffi.a"
+  MACOS_STATIC_LIB="$ROOT_DIR/target/apple-universal-macos/libalkemio_ffi.a"
+else
+  echo "==> Building alkemio-ffi for macOS (aarch64 only, MACOSX_DEPLOYMENT_TARGET=$MACOSX_DEPLOYMENT_TARGET)..."
+  cargo build --release -p alkemio-ffi --target aarch64-apple-darwin
+  MACOS_STATIC_LIB="$ROOT_DIR/target/aarch64-apple-darwin/release/libalkemio_ffi.a"
+fi
 
 echo "==> Generating Swift UniFFI bindings..."
 mkdir -p "$GEN_DIR" "$SWIFT_SRC_DIR"
@@ -64,17 +88,23 @@ cp "$GEN_DIR/alkemio_ffiFFI.h" "$HEADERS_STAGE/alkemio_ffiFFI.h"
 cp "$GEN_DIR/alkemio_ffiFFI.modulemap" "$HEADERS_STAGE/module.modulemap"
 
 XC_ARGS=(
-  -library "$ROOT_DIR/target/apple-universal-macos/libalkemio_ffi.a"
+  -library "$MACOS_STATIC_LIB"
   -headers "$HEADERS_STAGE"
 )
 
-if [[ "$BUILD_IOS" == "true" ]]; then
-  echo "==> Building alkemio-ffi for iOS device + simulator (IPHONEOS_DEPLOYMENT_TARGET=$IPHONEOS_DEPLOYMENT_TARGET)..."
+if [[ "$BUILD_IOS_DEVICE" == "true" ]]; then
+  echo "==> Building alkemio-ffi for iOS device (IPHONEOS_DEPLOYMENT_TARGET=$IPHONEOS_DEPLOYMENT_TARGET)..."
   cargo build --release -p alkemio-ffi --target aarch64-apple-ios
-  cargo build --release -p alkemio-ffi --target aarch64-apple-ios-sim
   XC_ARGS+=(
     -library "$ROOT_DIR/target/aarch64-apple-ios/release/libalkemio_ffi.a"
     -headers "$HEADERS_STAGE"
+  )
+fi
+
+if [[ "$BUILD_IOS_SIM" == "true" ]]; then
+  echo "==> Building alkemio-ffi for iOS simulator (IPHONEOS_DEPLOYMENT_TARGET=$IPHONEOS_DEPLOYMENT_TARGET)..."
+  cargo build --release -p alkemio-ffi --target aarch64-apple-ios-sim
+  XC_ARGS+=(
     -library "$ROOT_DIR/target/aarch64-apple-ios-sim/release/libalkemio_ffi.a"
     -headers "$HEADERS_STAGE"
   )
