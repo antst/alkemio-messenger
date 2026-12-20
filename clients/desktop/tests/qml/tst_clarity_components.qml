@@ -19,6 +19,53 @@ Item {
         property int cancelSignInCalls: 0
         property string selectedFolderId: "all"
         property string composerText: ""
+        property string sendKeyBehavior: "enter"
+        property string activeNavSection: "chats"
+        property bool selectedRoomIsGroup: false
+        property bool selectedRoomIsAi: false
+        property bool selectedRoomIsOnline: true
+        property bool selectedRoomIsMuted: false
+        property bool selectedRoomIsPinned: false
+        property bool selectedRoomIsArchived: false
+        property string selectedRoomId: "room-maya"
+        property string selectedRoomTitle: "Maya Lin"
+        property string selectedRoomTopic: "Clarity design"
+        property string selectedRoomMonogram: "ML"
+        property int selectedRoomColorIndex: 1
+        property string selectedRoomPresenceLabel: "Online"
+        property var selectedRoomFolderIds: ["folder-launch"]
+        property var selectedContactProfile: ({
+            handle: "mayalin",
+            tagline: "Principal Product Designer",
+            description: "Cross-platform Clarity UX",
+            locationDisplay: "Amsterdam",
+            website: "https://alkem.io/users/mayalin",
+            skills: ["Design Systems", "Accessibility"],
+            links: []
+        })
+        property var preferences: ({
+            appearance: "system",
+            sendKey: "enter",
+            notificationsEnabled: true,
+            notificationScope: "all",
+            playSound: true,
+            sound: "default",
+            badgeMode: "messages"
+        })
+        property string inspectorMode: "info"
+        property bool isConnected: true
+        property var members: [
+            { displayName: "Alex Mercer", avatarMonogram: "AM", avatarColorIndex: 0, roleLabel: "Admin", isOnline: true },
+            { displayName: "Maya Lin", avatarMonogram: "ML", avatarColorIndex: 1, roleLabel: "", isOnline: true }
+        ]
+        property QtObject notifications: QtObject {
+            property string filter: "all"
+            property int unreadCount: 1
+            property int count: 1
+            property bool hasNextPage: false
+            property bool loading: false
+            property bool loadFailed: false
+        }
         property string replyingToMessageId: ""
         property string replyingToSender: ""
         property string replyingToSnippet: ""
@@ -42,6 +89,17 @@ Item {
         function selectFolder(fid) { selectedFolderId = fid }
         function searchQuickSwitcher(q) { lastSwitcherQuery = q }
         function activateQuickSwitcherIndex(idx) { activatedSwitcherIndex = idx }
+        function updatePreference(k, v) {}
+        function previewNotificationSound(s) {}
+        function setInspectorMode(m) { inspectorMode = m }
+        function toggleSelectedRoomMuted() { selectedRoomIsMuted = !selectedRoomIsMuted }
+        function toggleSelectedRoomPinned() { selectedRoomIsPinned = !selectedRoomIsPinned }
+        function toggleSelectedRoomArchived() { selectedRoomIsArchived = !selectedRoomIsArchived }
+        function openExternalUrl(u) {}
+        function refreshNotificationsFeed(more) {}
+        function markAllNotificationsRead() {}
+        function openNotificationItem(id, u) {}
+        function signOut() {}
         function cancelComposerAction() {
             replyingToMessageId = ""
             replyingToSender = ""
@@ -155,6 +213,52 @@ Item {
         appController: mockApp
     }
 
+    ChatInfoInspector {
+        id: inspectorProbe
+        width: 320
+        height: 540
+        visible: false
+        appController: mockApp
+    }
+
+    SettingsDialog {
+        id: settingsProbe
+        appController: mockApp
+    }
+
+    // Sticky-bottom timeline probe matching MessengerShell.qml resize semantics
+    ListView {
+        id: stickyTimelineProbe
+        width: 520
+        height: 220
+        clip: true
+        cacheBuffer: 1200
+        footer: Item { width: 1; height: 16 }
+        property bool pinnedToBottom: true
+        model: 12
+        delegate: Item {
+            required property int index
+            width: ListView.view.width
+            implicitHeight: probeTxt.implicitHeight + 16
+            height: implicitHeight
+            Text {
+                id: probeTxt
+                width: parent.width - 40
+                x: 20
+                wrapMode: Text.Wrap
+                text: "Message #" + index + " — Long wrapping Clarity message body verifying sticky bottom position across vertical and horizontal window resizes."
+            }
+        }
+        function pinIfSticky() {
+            if (pinnedToBottom && count > 0) {
+                positionViewAtEnd()
+            }
+        }
+        onHeightChanged: pinIfSticky()
+        onWidthChanged: Qt.callLater(pinIfSticky)
+        onContentHeightChanged: Qt.callLater(pinIfSticky)
+    }
+
     TestCase {
         name: "ClarityComponentsAndSignIn"
         when: windowShown
@@ -225,12 +329,28 @@ Item {
         }
 
         function test_hover_toolbar_non_colliding_position() {
-            const pNormal = hoverBar.computeToolbarPosition(160, 900, 210, 34)
-            compare(pNormal.x, 900 - 210 - ClarityTokens.layout_rowGutter)
-            compare(pNormal.y, 160 - 17)
+            // Short line: toolbar sits cleanly BESIDE text inside the row (zero text overlap!)
+            const pBeside = hoverBar.computeToolbarPosition(160, 56, 900, 210, 34, 480)
+            verify(pBeside.x >= 480 + 12)
+            verify(pBeside.y >= 160)
+            verify(pBeside.y <= 160 + 6)
 
-            const pTop = hoverBar.computeToolbarPosition(4, 900, 210, 34)
-            verify(pTop.y >= ClarityTokens.space_s4)
+            // Wide 1800 px pane keeps toolbar near reading column (<= 760 px) instead of far right edge
+            const pWide = hoverBar.computeToolbarPosition(160, 56, 1800, 210, 34, 520)
+            verify(pWide.x >= 520 + 12)
+            verify(pWide.x <= 760)
+
+            // Long wrapped line extending under pill X range: lifts cleanly ABOVE the row (zero overlap!)
+            const pAbove = hoverBar.computeToolbarPosition(160, 64, 900, 210, 34, 820)
+            verify(pAbove.y < 160)
+
+            // requestHide(staleMessageId) NEVER hides newly hovered message (Qt 6 enter-before-leave order)
+            hoverBar.targetMessageId = "msg-2"
+            hoverBar.active = true
+            hoverBar.requestHide("msg-1")
+            compare(hoverBar.active, true)
+            compare(hoverBar.targetMessageId, "msg-2")
+            hoverBar.hideImmediately()
         }
 
         function test_reactor_flyout_tabs_and_clamped_height() {
@@ -364,6 +484,68 @@ Item {
             compare(mockApp.lastSubmittedText, "Edited message")
             compare(field.text, "")
             compare(strip.visible, false)
+        }
+
+        function test_sticky_bottom_timeline_across_vertical_and_horizontal_resize() {
+            stickyTimelineProbe.pinnedToBottom = true
+            stickyTimelineProbe.positionViewAtEnd()
+            waitForRendering(stickyTimelineProbe)
+            verify(stickyTimelineProbe.atYEnd)
+
+            // Vertical height resize keeps bottom message glued to bottom
+            stickyTimelineProbe.height = 320
+            waitForRendering(stickyTimelineProbe)
+            verify(stickyTimelineProbe.atYEnd)
+
+            stickyTimelineProbe.height = 180
+            waitForRendering(stickyTimelineProbe)
+            verify(stickyTimelineProbe.atYEnd)
+
+            // Horizontal width resize (re-wrapping message text & changing contentHeight) stays pinned
+            stickyTimelineProbe.width = 280
+            wait(20)
+            waitForRendering(stickyTimelineProbe)
+            verify(stickyTimelineProbe.atYEnd)
+
+            // When user scrolls up (pinnedToBottom = false), resize MUST preserve scroll position
+            stickyTimelineProbe.pinnedToBottom = false
+            stickyTimelineProbe.contentY = stickyTimelineProbe.originY + 30
+            const savedY = stickyTimelineProbe.contentY
+            stickyTimelineProbe.height = 240
+            waitForRendering(stickyTimelineProbe)
+            compare(stickyTimelineProbe.contentY, savedY)
+        }
+
+        function test_contact_info_vs_group_info_inspector_and_settings() {
+            inspectorProbe.visible = true
+            const header = findChild(inspectorProbe, "inspectorHeaderTitle")
+            const contactSec = findChild(inspectorProbe, "contactProfileSection")
+            const groupSec = findChild(inspectorProbe, "groupMembersSection")
+            const leaveBtn = findChild(inspectorProbe, "leaveGroupButton")
+
+            // 1-on-1 Direct -> Contact Info, profile visible, ZERO Members or Leave Group
+            mockApp.selectedRoomIsGroup = false
+            compare(header.text, ClarityStrings.inspectorContactInfo)
+            compare(contactSec.visible, true)
+            compare(groupSec.visible, false)
+            compare(leaveBtn.visible, false)
+
+            // Group -> Group Info, People (N) & Leave Group visible, no 1-on-1 profile section
+            mockApp.selectedRoomIsGroup = true
+            compare(header.text, ClarityStrings.inspectorGroupInfo)
+            compare(contactSec.visible, false)
+            compare(groupSec.visible, true)
+            compare(leaveBtn.visible, true)
+            mockApp.selectedRoomIsGroup = false
+            inspectorProbe.visible = false
+
+            // Settings is a separate non-modal Window opening cleanly to Notifications & Sounds tab
+            compare(settingsProbe.modality, Qt.NonModal)
+            settingsProbe.openToTab("notifications")
+            compare(settingsProbe.opened, true)
+            compare(settingsProbe.activeTab, "notifications")
+            settingsProbe.close()
+            compare(settingsProbe.opened, false)
         }
     }
 }

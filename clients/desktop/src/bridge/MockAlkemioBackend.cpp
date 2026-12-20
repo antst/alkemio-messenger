@@ -226,7 +226,7 @@ void MockAlkemioBackend::seedDemoData() {
                 .senderAvatarColorIndex = 0,
                 .isSelf = true,
                 .timestampMs = now - 8 * min,
-                .bodyPlain = QStringLiteral("Yes! Crisp 1px device-pixel hairlines and solid Clarity tokens across Light and Dark."),
+                .bodyPlain = QStringLiteral("Yes! Crisp 1px device-pixel hairlines, fluid full-width rows on 1800px wide displays, and unified Clarity tokens across Light and Dark on Linux, Windows, and macOS."),
                 .isEdited = true,
             },
             TimelineItemDto{
@@ -353,6 +353,150 @@ void MockAlkemioBackend::seedDemoData() {
             .showsUnreadCount = true,
         },
     };
+
+    m_alkemioNotifications = {
+        AlkemioNotificationItemDto{
+            .id = QStringLiteral("notif-1"),
+            .category = QStringLiteral("Challenge"),
+            .kind = QStringLiteral("COMMENT_MENTION"),
+            .title = QStringLiteral("Maya Lin mentioned you in Climate Lab Policy Sprint"),
+            .body = QStringLiteral("Can we include the 2026 desktop accessibility benchmarks before Friday's stakeholder review?"),
+            .actorName = QStringLiteral("Maya Lin"),
+            .actorAvatarMonogram = QStringLiteral("ML"),
+            .actorAvatarColorIndex = 1,
+            .isRead = false,
+            .createdAtMs = now - 8 * min,
+            .browserUrl = QStringLiteral("https://alkem.io/climate-lab/challenges/policy-sprint"),
+        },
+        AlkemioNotificationItemDto{
+            .id = QStringLiteral("notif-2"),
+            .category = QStringLiteral("Space"),
+            .kind = QStringLiteral("OPPORTUNITY_PUBLISHED"),
+            .title = QStringLiteral("New contribution opportunity in Circular Cities Hub"),
+            .body = QStringLiteral("Open call for urban mobility datasets and regional partner feedback."),
+            .actorName = QStringLiteral("Liam Patel"),
+            .actorAvatarMonogram = QStringLiteral("LP"),
+            .actorAvatarColorIndex = 2,
+            .isRead = false,
+            .createdAtMs = now - 45 * min,
+            .browserUrl = QStringLiteral("https://alkem.io/circular-cities/opportunities/mobility-data"),
+        },
+        AlkemioNotificationItemDto{
+            .id = QStringLiteral("notif-3"),
+            .category = QStringLiteral("Invitation"),
+            .kind = QStringLiteral("SPACE_INVITE"),
+            .title = QStringLiteral("Sofia Morales invited you to Open Civic Innovation"),
+            .body = QStringLiteral("Join the working group coordinating EU municipal climate pilots."),
+            .actorName = QStringLiteral("Sofia Morales"),
+            .actorAvatarMonogram = QStringLiteral("SM"),
+            .actorAvatarColorIndex = 4,
+            .isRead = false,
+            .createdAtMs = now - 2 * hr,
+            .browserUrl = QStringLiteral("https://alkem.io/open-civic-innovation"),
+        },
+        AlkemioNotificationItemDto{
+            .id = QStringLiteral("notif-4"),
+            .category = QStringLiteral("Update"),
+            .kind = QStringLiteral("MILESTONE_COMPLETED"),
+            .title = QStringLiteral("Alkemio Clarity Design System milestone reached"),
+            .body = QStringLiteral("Cross-platform design tokens and desktop accessibility checks passed."),
+            .actorName = QStringLiteral("Noah Kim"),
+            .actorAvatarMonogram = QStringLiteral("NK"),
+            .actorAvatarColorIndex = 3,
+            .isRead = true,
+            .createdAtMs = now - 26 * hr,
+            .browserUrl = QStringLiteral("https://alkem.io/alkemio/updates/clarity-milestone"),
+        },
+    };
+
+    m_actorProfiles.insert(
+        QStringLiteral("actor-maya"),
+        ActorProfileDto{
+            .id = QStringLiteral("actor-maya"),
+            .isSelf = false,
+            .actorType = QStringLiteral("User"),
+            .kind = ActorKind::User,
+            .handle = QStringLiteral("mayalin"),
+            .displayName = QStringLiteral("Maya Lin"),
+            .tagline = QStringLiteral("Principal Product Designer · Alkemio Clarity"),
+            .description = QStringLiteral("Leading cross-platform design systems, accessibility standards, and collaborative civic tooling across macOS, Linux, and Windows."),
+            .avatarMxcUri = QString(),
+            .avatarMonogram = QStringLiteral("ML"),
+            .avatarColorIndex = 1,
+            .locationDisplay = QStringLiteral("Amsterdam, Netherlands"),
+            .email = QStringLiteral("maya@alkem.io"),
+            .phone = QString(),
+            .website = QStringLiteral("https://alkem.io/users/mayalin"),
+            .skills = {QStringLiteral("Design Systems"), QStringLiteral("Accessibility"), QStringLiteral("Prototyping"), QStringLiteral("Civic Tech")},
+            .keywords = {QStringLiteral("Clarity"), QStringLiteral("Desktop UX")},
+            .links = {
+                ActorLinkDto{QStringLiteral("l1"), QStringLiteral("website"), QStringLiteral("https://alkem.io/users/mayalin"), QStringLiteral("Alkemio Profile"), QString(), 0},
+                ActorLinkDto{QStringLiteral("l2"), QStringLiteral("github"), QStringLiteral("https://github.com/alkem-io"), QStringLiteral("GitHub · alkem-io"), QString(), 1},
+            },
+        });
+
+    m_actorProfiles.insert(
+        QStringLiteral("actor-ai"),
+        ActorProfileDto{
+            .id = QStringLiteral("actor-ai"),
+            .isSelf = false,
+            .actorType = QStringLiteral("Agent"),
+            .kind = ActorKind::Agent,
+            .handle = QStringLiteral("alkemio-assistant"),
+            .displayName = QStringLiteral("Alkemio Assistant"),
+            .tagline = QStringLiteral("Virtual Contributor · Synthesis & Policy Research"),
+            .description = QStringLiteral("Summarizes workspace discussions, drafts community briefs, and surfaces relevant challenges across your Alkemio spaces."),
+            .avatarMxcUri = QString(),
+            .avatarMonogram = QStringLiteral("AA"),
+            .avatarColorIndex = 5,
+            .locationDisplay = QString(),
+            .email = QString(),
+            .phone = QString(),
+            .website = QStringLiteral("https://alkem.io/agents/alkemio-assistant"),
+            .skills = {QStringLiteral("Summaries"), QStringLiteral("Policy Synthesis"), QStringLiteral("Knowledge Graph")},
+            .keywords = {},
+            .links = {
+                ActorLinkDto{QStringLiteral("la1"), QStringLiteral("docs"), QStringLiteral("https://alkem.io/docs/virtual-contributors"), QStringLiteral("About Virtual Contributors"), QString(), 0},
+            },
+        });
+
+    m_actorProfiles.insert(
+        QStringLiteral("actor-sofia"),
+        ActorProfileDto{
+            .id = QStringLiteral("actor-sofia"),
+            .isSelf = false,
+            .actorType = QStringLiteral("User"),
+            .kind = ActorKind::User,
+            .handle = QStringLiteral("sofiamorales"),
+            .displayName = QStringLiteral("Sofia Morales"),
+            .tagline = QStringLiteral("Community Operations Lead"),
+            .description = QStringLiteral("Coordinating partner workshops, regional hubs, and onboarding programs."),
+            .avatarMxcUri = QString(),
+            .avatarMonogram = QStringLiteral("SM"),
+            .avatarColorIndex = 4,
+            .locationDisplay = QStringLiteral("Berlin, Germany"),
+            .website = QStringLiteral("https://alkem.io/users/sofiamorales"),
+            .skills = {QStringLiteral("Community Ops"), QStringLiteral("Facilitation")},
+        });
+
+    m_actorProfiles.insert(
+        QStringLiteral("actor-self"),
+        ActorProfileDto{
+            .id = QStringLiteral("actor-self"),
+            .isSelf = true,
+            .actorType = QStringLiteral("User"),
+            .kind = ActorKind::User,
+            .handle = QStringLiteral("alexmercer"),
+            .displayName = QStringLiteral("Alex Mercer"),
+            .tagline = QStringLiteral("Desktop Platform Engineer"),
+            .description = QStringLiteral("Building native Linux & Windows Clarity clients for Alkemio."),
+            .avatarMxcUri = QString(),
+            .avatarMonogram = QStringLiteral("AM"),
+            .avatarColorIndex = 0,
+            .locationDisplay = QStringLiteral("Utrecht, Netherlands"),
+            .website = QStringLiteral("https://alkem.io/users/alexmercer"),
+            .skills = {QStringLiteral("Rust"), QStringLiteral("Qt 6"), QStringLiteral("C++20")},
+        });
 }
 
 void MockAlkemioBackend::restoreSession(std::function<void(BackendResult<bool>)> cb) {
@@ -829,6 +973,135 @@ void MockAlkemioBackend::setRoomPinned(const QString &roomId,
         }
     }
     cb(BackendResult<Unit>::ok(Unit{}));
+}
+
+void MockAlkemioBackend::setRoomArchived(const QString &roomId,
+                                         bool archived,
+                                         std::function<void(BackendResult<Unit>)> cb) {
+    for (auto &room : m_rooms) {
+        if (room.id == roomId) {
+            room.isArchived = archived;
+            emit roomsUpdated(m_rooms);
+            break;
+        }
+    }
+    cb(BackendResult<Unit>::ok(Unit{}));
+}
+
+void MockAlkemioBackend::updateAppPreferences(const AppPreferencesDto &prefs,
+                                              std::function<void(BackendResult<AppPreferencesDto>)> cb) {
+    m_preferences = prefs;
+    emit appPreferencesChanged(m_preferences);
+    cb(BackendResult<AppPreferencesDto>::ok(m_preferences));
+}
+
+int MockAlkemioBackend::effectiveBadgeCount() const {
+    const BadgeSummary b = badgeSummary();
+    switch (m_preferences.badgeMode) {
+    case AppBadgeMode::UnreadMessages: return b.unreadMessages;
+    case AppBadgeMode::UnreadChats: return b.unreadChats;
+    case AppBadgeMode::Off: return 0;
+    }
+    return b.unreadMessages;
+}
+
+void MockAlkemioBackend::listAlkemioNotifications(int first,
+                                                  const QString & /*after*/,
+                                                  std::function<void(BackendResult<AlkemioNotificationsPageDto>)> cb) {
+    AlkemioNotificationsPageDto page;
+    int unread = 0;
+    for (const auto &it : m_alkemioNotifications) {
+        if (!it.isRead) {
+            ++unread;
+        }
+        if (page.items.size() < qMax(1, first)) {
+            page.items.append(it);
+        }
+    }
+    page.unreadCount = unread;
+    page.hasNextPage = false;
+    cb(BackendResult<AlkemioNotificationsPageDto>::ok(std::move(page)));
+}
+
+void MockAlkemioBackend::markAlkemioNotificationsRead(const QStringList &ids,
+                                                      std::function<void(BackendResult<int>)> cb) {
+    int updated = 0;
+    for (auto &it : m_alkemioNotifications) {
+        if (!it.isRead && ids.contains(it.id)) {
+            it.isRead = true;
+            ++updated;
+        }
+    }
+    cb(BackendResult<int>::ok(updated));
+}
+
+void MockAlkemioBackend::getActorProfile(const QString &actorId,
+                                         std::function<void(BackendResult<ActorProfileDto>)> cb) {
+    if (m_actorProfiles.contains(actorId)) {
+        cb(BackendResult<ActorProfileDto>::ok(m_actorProfiles.value(actorId)));
+        return;
+    }
+    cb(BackendResult<ActorProfileDto>::err(BackendError{ErrorKind::NotFound, QStringLiteral("profile not found"), 0}));
+}
+
+void MockAlkemioBackend::getMyProfile(std::function<void(BackendResult<ActorProfileDto>)> cb) {
+    getActorProfile(QStringLiteral("actor-self"), std::move(cb));
+}
+
+NotificationDecisionDto MockAlkemioBackend::evaluateDesktopNotification(const AppPreferencesDto &prefs,
+                                                                        RoomKind roomKind,
+                                                                        const QString &roomTitle,
+                                                                        bool roomIsMuted,
+                                                                        bool roomIsArchived,
+                                                                        const QString &senderName,
+                                                                        const QString &messagePreview,
+                                                                        bool mentionsMe,
+                                                                        bool isSelf,
+                                                                        bool isOpenFocusedRoom,
+                                                                        bool isInActiveCall) const {
+    NotificationDecisionDto d;
+    if (isSelf || roomIsMuted || roomIsArchived) {
+        return d;
+    }
+    if (!prefs.notificationsEnabled || prefs.notificationScope == NotificationScope::Nothing) {
+        return d;
+    }
+    if (prefs.notificationScope == NotificationScope::MentionsAndPeople &&
+        roomKind != RoomKind::Direct && !mentionsMe) {
+        return d;
+    }
+    d.showBanner = !isOpenFocusedRoom;
+    const bool allowSoundHere = !isOpenFocusedRoom || prefs.playSoundInOpenChat;
+    const bool mutedByCall = isInActiveCall && prefs.muteSoundsInCall;
+    d.playSound = prefs.playSound && prefs.sound != NotificationSound::None && allowSoundHere && !mutedByCall;
+    d.sound = d.playSound ? prefs.sound : NotificationSound::None;
+    d.bannerTitle = (roomKind == RoomKind::Direct) ? senderName : roomTitle;
+    if (!prefs.showMessagePreview) {
+        d.bannerBody = QStringLiteral("New message");
+    } else if (roomKind == RoomKind::Direct || senderName.trimmed().isEmpty()) {
+        d.bannerBody = messagePreview;
+    } else {
+        d.bannerBody = QStringLiteral("%1: %2").arg(senderName, messagePreview);
+    }
+    return d;
+}
+
+PushRouteTargetDto MockAlkemioBackend::routePushUrl(const QString &rawUrl,
+                                                    const QString & /*homeserverUrl*/) const {
+    const QString trimmed = rawUrl.trimmed();
+    if (trimmed.isEmpty()) {
+        return {};
+    }
+    if (trimmed.contains(QLatin1String("/chats/"))) {
+        const QString tail = trimmed.section(QLatin1String("/chats/"), -1).section(QLatin1Char('?'), 0, 0);
+        if (!tail.isEmpty()) {
+            return {PushRouteKind::OpenChat, tail, trimmed};
+        }
+    }
+    if (trimmed.startsWith(QLatin1String("https://")) || trimmed.startsWith(QLatin1String("http://"))) {
+        return {PushRouteKind::OpenExternalUrl, {}, trimmed};
+    }
+    return {};
 }
 
 void MockAlkemioBackend::openOrCreateDirect(const QString &peerActorId,

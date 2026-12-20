@@ -3,6 +3,7 @@
 #include "bridge/LucideIconProvider.h"
 #include "bridge/MediaImageProvider.h"
 #include "bridge/MockAlkemioBackend.h"
+#include "platform/DesktopCliOptions.h"
 #include "platform/PlatformShim.h"
 
 #include <QApplication>
@@ -32,20 +33,16 @@ int main(int argc, char *argv[]) {
     app.setDesktopFileName(QStringLiteral("io.alkem.messenger"));
 
     QCommandLineParser parser;
-    parser.setApplicationDescription(QStringLiteral("Alkemio Desktop Messenger"));
-    parser.addHelpOption();
-    QCommandLineOption demoOpt(QStringLiteral("demo"), QStringLiteral("Start with mock demo data"));
-    QCommandLineOption sceneOpt(QStringLiteral("scene"), QStringLiteral("Initial scene: signin | shell"), QStringLiteral("scene"));
-    QCommandLineOption themeOpt(QStringLiteral("theme"), QStringLiteral("Theme override: system | light | dark"), QStringLiteral("theme"), QStringLiteral("system"));
-    QCommandLineOption captureOpt(QStringLiteral("capture"), QStringLiteral("Render window to PNG and exit"), QStringLiteral("path"));
-    parser.addOption(demoOpt);
-    parser.addOption(sceneOpt);
-    parser.addOption(themeOpt);
-    parser.addOption(captureOpt);
+    alkemio::platform::configureDesktopCliParser(parser);
     parser.process(app);
 
-    const QString scene = parser.value(sceneOpt);
-    const bool useDemo = parser.isSet(demoOpt);
+    alkemio::platform::DesktopCliOptions cli;
+    alkemio::platform::parseDesktopCliArgs(app.arguments(), cli);
+
+    const QString scene = cli.scene;
+    const int initialWidth = cli.width;
+    const int initialHeight = cli.height;
+    const bool useDemo = cli.demo;
     const bool startAuth = useDemo &&
                            (scene == QLatin1String("shell") ||
                             scene == QLatin1String("lightbox") ||
@@ -53,7 +50,13 @@ int main(int argc, char *argv[]) {
                             scene == QLatin1String("reactor") ||
                             scene == QLatin1String("folders") ||
                             scene == QLatin1String("quickswitcher") ||
-                            scene == QLatin1String("foldereditor"));
+                            scene == QLatin1String("foldereditor") ||
+                            scene == QLatin1String("settings-general") ||
+                            scene == QLatin1String("settings-notifications") ||
+                            scene == QLatin1String("notifications-feed") ||
+                            scene == QLatin1String("contact-info") ||
+                            scene == QLatin1String("group-info") ||
+                            scene == QLatin1String("wide-timeline"));
 
     auto platform = alkemio::platform::createPlatformShim();
     std::unique_ptr<alkemio::bridge::AlkemioBackend> backend;
@@ -80,11 +83,13 @@ int main(int argc, char *argv[]) {
         QObject::connect(&app, &QCoreApplication::aboutToQuit, liveBackendRaw,
                          &alkemio::bridge::LiveAlkemioBackend::shutdownSync);
     }
-    controller.setThemePreference(parser.value(themeOpt));
+    controller.setThemePreference(cli.theme, cli.themeExplicit);
     controller.bootstrap();
-    if (scene == QLatin1String("media")) {
+    if (scene == QLatin1String("media") || scene == QLatin1String("group-info")) {
         controller.selectRoom(QStringLiteral("room-core-team"));
     }
+
+    const bool startMinimized = cli.minimized && controller.trayAvailable();
 
     QQmlApplicationEngine engine;
     engine.addImageProvider(QStringLiteral("alkemio-media"),
@@ -93,6 +98,9 @@ int main(int argc, char *argv[]) {
                             new alkemio::bridge::LucideIconProvider());
     engine.rootContext()->setContextProperty(QStringLiteral("AlkemioApp"), &controller);
     engine.rootContext()->setContextProperty(QStringLiteral("AlkemioInitialScene"), scene);
+    engine.rootContext()->setContextProperty(QStringLiteral("AlkemioInitialWidth"), initialWidth);
+    engine.rootContext()->setContextProperty(QStringLiteral("AlkemioInitialHeight"), initialHeight);
+    engine.rootContext()->setContextProperty(QStringLiteral("AlkemioStartMinimized"), startMinimized);
 
     QObject::connect(&engine, &QQmlApplicationEngine::objectCreationFailed,
                      &app, []() { QCoreApplication::exit(1); },
@@ -103,16 +111,25 @@ int main(int argc, char *argv[]) {
         return 1;
     }
 
-    const QString capturePath = parser.value(captureOpt);
+    const QString capturePath = cli.capturePath;
     if (!capturePath.isEmpty()) {
-        auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().first());
-        if (!window) {
+        auto *rootWindow = qobject_cast<QQuickWindow *>(engine.rootObjects().first());
+        if (!rootWindow) {
             std::cerr << "Root object is not a QQuickWindow\n";
             return 2;
         }
-        QTimer::singleShot(250, &app, [window, capturePath]() {
+        const bool captureSettingsWin =
+            scene == QLatin1String("settings-general") ||
+            scene == QLatin1String("settings-notifications");
+        QTimer::singleShot(280, &app, [rootWindow, captureSettingsWin, capturePath]() {
+            QQuickWindow *targetWindow = rootWindow;
+            if (captureSettingsWin) {
+                if (auto *sw = rootWindow->findChild<QQuickWindow *>(QStringLiteral("settingsWindow"))) {
+                    targetWindow = sw;
+                }
+            }
             QDir().mkpath(QFileInfo(capturePath).path());
-            const QImage frame = window->grabWindow();
+            const QImage frame = targetWindow->grabWindow();
             if (frame.isNull() || !frame.save(capturePath)) {
                 std::cerr << "Failed to capture scene to " << capturePath.toStdString() << "\n";
                 QCoreApplication::exit(3);

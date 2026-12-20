@@ -1,6 +1,7 @@
 #include "bridge/AlkemioController.h"
 #include "bridge/UserFacingError.h"
 
+#include <QGuiApplication>
 #include <QPointer>
 
 namespace alkemio::bridge {
@@ -23,10 +24,33 @@ AlkemioController::AlkemioController(std::unique_ptr<AlkemioBackend> backend,
                 this,
                 &AlkemioController::appearanceChanged);
     }
+    if (m_platform && m_platform->appBadge) {
+        connect(m_platform->appBadge.get(),
+                &alkemio::platform::AppBadgeShim::trayActivateRequested,
+                this,
+                &AlkemioController::windowActivateRequested);
+        connect(m_platform->appBadge.get(),
+                &alkemio::platform::AppBadgeShim::trayQuitRequested,
+                this,
+                &AlkemioController::appQuitRequested);
+    }
+    if (m_platform && m_platform->notifier) {
+        connect(m_platform->notifier.get(),
+                &alkemio::platform::NotificationShim::notificationActivated,
+                this,
+                [this](const QString &chatId) {
+                    if (!chatId.isEmpty()) {
+                        setActiveNavSection(QStringLiteral("chats"));
+                        selectRoom(chatId);
+                    }
+                    emit windowActivateRequested();
+                });
+    }
 
     if (m_backend) {
         connect(m_backend.get(), &AlkemioBackend::roomsUpdated, this,
                 [this](const QVector<RoomSummaryDto> &rooms) {
+                    dispatchIncomingRoomAlerts(rooms);
                     m_rooms.setRooms(rooms);
                     refreshFoldersAndBadges();
                     if (m_selectedRoomId.isEmpty() && m_rooms.rowCount() > 0) {
@@ -37,6 +61,12 @@ AlkemioController::AlkemioController(std::unique_ptr<AlkemioBackend> backend,
                 });
         connect(m_backend.get(), &AlkemioBackend::chatFoldersChanged, this,
                 [this]() { refreshFoldersAndBadges(); });
+        connect(m_backend.get(), &AlkemioBackend::appPreferencesChanged, this,
+                [this](const AppPreferencesDto &prefs) {
+                    if (!m_prefsWriteInFlight && !m_prefsWritePending) {
+                        applyLoadedPreferences(prefs);
+                    }
+                });
         connect(m_backend.get(), &AlkemioBackend::timelineUpdated, this,
                 [this](const QString &roomId) {
                     if (roomId == m_selectedRoomId) {
@@ -78,13 +108,31 @@ AlkemioController::AlkemioController(std::unique_ptr<AlkemioBackend> backend,
                         setAuthState(QStringLiteral("ready"));
                         refreshRoomsAndSelection();
                     } else {
+                        ++m_feedRequestGen;
+                        m_hasBaselineRoomsSnapshot = false;
+                        m_lastSeenMessageByRoom.clear();
+                        m_lastSeenUnreadByRoom.clear();
+                        m_lastSeenHighlightByRoom.clear();
+                        m_prefsWritePending = false;
                         dismissToast();
+                        cancelComposerAction();
+                        m_localDrafts.clear();
+                        setComposerText(QString());
                         m_selectedRoomId.clear();
                         m_inspectorMode.clear();
+                        m_selectedContactProfile.clear();
+                        m_selectedContactProfileActorId.clear();
+                        m_selectedContactProfileLoading = false;
+                        m_activeNavSection = QStringLiteral("chats");
                         m_rooms.setRooms({});
+                        m_rooms.setAuthoritativeBadgeSummary(BadgeSummary{});
                         m_timeline.setItems({});
                         m_members.setMembers({});
+                        m_notifications.clear();
                         setAuthState(QStringLiteral("signed_out"));
+                        updateAppBadge();
+                        emit activeNavSectionChanged();
+                        emit selectedContactProfileChanged();
                         emit selectedRoomChanged();
                         emit inspectorModeChanged();
                     }
@@ -104,18 +152,77 @@ QString AlkemioController::serverHost() const {
     return url.host().isEmpty() ? m_serverUrl : url.host();
 }
 
-void AlkemioController::setThemePreference(const QString &pref) {
+void AlkemioController::setThemePreference(const QString &pref, bool isCliOverride) {
     const QString normalized = pref.trimmed().toLower();
     if (normalized != QLatin1String("system") &&
         normalized != QLatin1String("light") &&
         normalized != QLatin1String("dark")) {
         return;
     }
+    if (isCliOverride && normalized != QLatin1String("system")) {
+        m_cliThemeOverride = true;
+    }
     if (normalized == m_themePreference) {
         return;
     }
     m_themePreference = normalized;
     emit appearanceChanged();
+}
+
+void AlkemioController::setActiveNavSection(const QString &section) {
+    const QString normalized =
+        (section == QLatin1String("notifications")) ? QStringLiteral("notifications") : QStringLiteral("chats");
+    if (normalized == m_activeNavSection) {
+        return;
+    }
+    m_activeNavSection = normalized;
+    emit activeNavSectionChanged();
+    if (m_activeNavSection == QLatin1String("notifications") && m_notifications.rowCount() == 0) {
+        refreshNotificationsFeed(false);
+    }
+}
+
+QString AlkemioController::sendKeyBehavior() const {
+    return m_preferences.sendKey == SendKeyBehavior::ModifierEnter
+               ? QStringLiteral("modifier_enter")
+               : QStringLiteral("enter");
+}
+
+bool AlkemioController::trayAvailable() const {
+    return m_platform && m_platform->appBadge && m_platform->appBadge->isTrayAvailable();
+}
+
+QVariantMap AlkemioController::preferencesMap() const {
+    QString appearanceStr = QStringLiteral("system");
+    if (m_preferences.appearance == AppearancePreference::Light) appearanceStr = QStringLiteral("light");
+    else if (m_preferences.appearance == AppearancePreference::Dark) appearanceStr = QStringLiteral("dark");
+
+    QString scopeStr = QStringLiteral("all");
+    if (m_preferences.notificationScope == NotificationScope::MentionsAndPeople) scopeStr = QStringLiteral("mentions");
+    else if (m_preferences.notificationScope == NotificationScope::Nothing) scopeStr = QStringLiteral("off");
+
+    QString badgeStr = QStringLiteral("messages");
+    if (m_preferences.badgeMode == AppBadgeMode::UnreadChats) badgeStr = QStringLiteral("chats");
+    else if (m_preferences.badgeMode == AppBadgeMode::Off) badgeStr = QStringLiteral("off");
+
+    return {
+        {QStringLiteral("sendKey"), sendKeyBehavior()},
+        {QStringLiteral("showLinkPreviews"), m_preferences.showLinkPreviews},
+        {QStringLiteral("showArchivedChats"), m_preferences.showArchivedChats},
+        {QStringLiteral("appearance"), appearanceStr},
+        {QStringLiteral("closeToTray"), m_preferences.closeToTray},
+        {QStringLiteral("launchAtLogin"), m_preferences.launchAtLogin},
+        {QStringLiteral("sendReadReceipts"), m_preferences.sendReadReceipts},
+        {QStringLiteral("sendTypingIndicators"), m_preferences.sendTypingIndicators},
+        {QStringLiteral("notificationsEnabled"), m_preferences.notificationsEnabled},
+        {QStringLiteral("notificationScope"), scopeStr},
+        {QStringLiteral("showMessagePreview"), m_preferences.showMessagePreview},
+        {QStringLiteral("playSound"), m_preferences.playSound},
+        {QStringLiteral("sound"), SoundPlayer::soundKey(m_preferences.sound)},
+        {QStringLiteral("playSoundInOpenChat"), m_preferences.playSoundInOpenChat},
+        {QStringLiteral("muteSoundsInCall"), m_preferences.muteSoundsInCall},
+        {QStringLiteral("badgeMode"), badgeStr},
+    };
 }
 
 bool AlkemioController::darkMode() const {
@@ -139,6 +246,13 @@ bool AlkemioController::highContrast() const {
 QString AlkemioController::selectedRoomTitle() const {
     if (const auto room = m_rooms.roomById(m_selectedRoomId)) {
         return room->title;
+    }
+    return {};
+}
+
+QString AlkemioController::selectedRoomTopic() const {
+    if (const auto room = m_rooms.roomById(m_selectedRoomId)) {
+        return room->topic;
     }
     return {};
 }
@@ -195,9 +309,60 @@ bool AlkemioController::selectedRoomIsOnline() const {
            room->peerPresence == PresenceState::Online;
 }
 
+QString AlkemioController::selectedRoomPresenceLabel() const {
+    const auto room = m_rooms.roomById(m_selectedRoomId);
+    if (!room || room->kind != RoomKind::Direct) {
+        return {};
+    }
+    if (room->isAiAssistant) {
+        return QStringLiteral("AI assistant");
+    }
+    switch (room->peerPresence) {
+    case PresenceState::Online: return QStringLiteral("Online");
+    case PresenceState::Unavailable: return QStringLiteral("Away");
+    case PresenceState::Offline: return QStringLiteral("Offline");
+    }
+    return QStringLiteral("Offline");
+}
+
 bool AlkemioController::selectedRoomIsAi() const {
     const auto room = m_rooms.roomById(m_selectedRoomId);
     return room.has_value() && room->isAiAssistant;
+}
+
+bool AlkemioController::selectedRoomIsMuted() const {
+    const auto room = m_rooms.roomById(m_selectedRoomId);
+    return room.has_value() && room->isMuted;
+}
+
+bool AlkemioController::selectedRoomIsPinned() const {
+    const auto room = m_rooms.roomById(m_selectedRoomId);
+    return room.has_value() && room->isPinned;
+}
+
+bool AlkemioController::selectedRoomIsArchived() const {
+    const auto room = m_rooms.roomById(m_selectedRoomId);
+    return room.has_value() && room->isArchived;
+}
+
+bool AlkemioController::selectedRoomCanEditInfo() const {
+    const auto room = m_rooms.roomById(m_selectedRoomId);
+    return room.has_value() && room->canEditInfo;
+}
+
+bool AlkemioController::selectedRoomCanInvite() const {
+    const auto room = m_rooms.roomById(m_selectedRoomId);
+    return room.has_value() && room->canInvite;
+}
+
+bool AlkemioController::selectedRoomCanResetConversation() const {
+    const auto room = m_rooms.roomById(m_selectedRoomId);
+    return room.has_value() && room->canResetConversation;
+}
+
+QStringList AlkemioController::selectedRoomFolderIds() const {
+    const auto room = m_rooms.roomById(m_selectedRoomId);
+    return room.has_value() ? room->folderIds : QStringList{};
 }
 
 bool AlkemioController::selectedRoomHasActiveCall() const {
@@ -226,10 +391,13 @@ void AlkemioController::setInspectorMode(const QString &mode) {
     }
     m_inspectorMode = mode;
     emit inspectorModeChanged();
+    if (m_inspectorMode == QLatin1String("info")) {
+        refreshSelectedContactProfile();
+    }
 }
 
 QString AlkemioController::windowTitle() const {
-    return alkemio::platform::AppBadgeShim::formatWindowTitle(m_rooms.totalUnreadMessages());
+    return alkemio::platform::AppBadgeShim::formatWindowTitle(effectiveBadgeCount());
 }
 
 void AlkemioController::bootstrap() {
@@ -403,6 +571,16 @@ void AlkemioController::selectRoom(const QString &roomId) {
         setComposerText(nextRoom ? nextRoom->draftText : QString());
     }
 
+    // Clear stale contact profile on room switch; fetch lazily only when Contact Info is open.
+    if (!m_selectedContactProfile.isEmpty() || m_selectedContactProfileLoading) {
+        m_selectedContactProfile.clear();
+        m_selectedContactProfileActorId.clear();
+        m_selectedContactProfileLoading = false;
+        emit selectedContactProfileChanged();
+    }
+    if (m_inspectorMode == QLatin1String("info")) {
+        refreshSelectedContactProfile();
+    }
     emit selectedRoomChanged();
 }
 
@@ -655,7 +833,345 @@ void AlkemioController::toggleInspector(const QString &mode) {
         setInspectorMode(QString());
     } else {
         setInspectorMode(mode);
+        if (mode == QLatin1String("info")) {
+            refreshSelectedContactProfile();
+        }
     }
+}
+
+void AlkemioController::toggleSelectedRoomMuted() {
+    if (!m_backend || m_selectedRoomId.isEmpty()) return;
+    const bool next = !selectedRoomIsMuted();
+    QPointer<AlkemioController> self(this);
+    m_backend->setRoomMuted(m_selectedRoomId, next, [self](BackendResult<Unit> res) {
+        if (!self) return;
+        if (!res.isOk()) self->showErrorToast(*res.error);
+        else {
+            self->refreshFoldersAndBadges();
+            emit self->selectedRoomChanged();
+        }
+    });
+}
+
+void AlkemioController::toggleSelectedRoomPinned() {
+    if (!m_backend || m_selectedRoomId.isEmpty()) return;
+    const bool next = !selectedRoomIsPinned();
+    QPointer<AlkemioController> self(this);
+    m_backend->setRoomPinned(m_selectedRoomId, next, [self](BackendResult<Unit> res) {
+        if (!self) return;
+        if (!res.isOk()) self->showErrorToast(*res.error);
+        else emit self->selectedRoomChanged();
+    });
+}
+
+void AlkemioController::toggleSelectedRoomArchived() {
+    if (!m_backend || m_selectedRoomId.isEmpty()) return;
+    const bool next = !selectedRoomIsArchived();
+    QPointer<AlkemioController> self(this);
+    m_backend->setRoomArchived(m_selectedRoomId, next, [self](BackendResult<Unit> res) {
+        if (!self) return;
+        if (!res.isOk()) self->showErrorToast(*res.error);
+        else {
+            self->refreshFoldersAndBadges();
+            emit self->selectedRoomChanged();
+        }
+    });
+}
+
+void AlkemioController::refreshSelectedContactProfile() {
+    const auto room = m_rooms.roomById(m_selectedRoomId);
+    if (!room || room->kind != RoomKind::Direct || room->directPeerId.isEmpty() || !m_backend) {
+        if (!m_selectedContactProfile.isEmpty() || m_selectedContactProfileLoading) {
+            m_selectedContactProfile.clear();
+            m_selectedContactProfileActorId.clear();
+            m_selectedContactProfileLoading = false;
+            emit selectedContactProfileChanged();
+        }
+        return;
+    }
+
+    const QString peerId = room->directPeerId;
+    if (peerId == m_selectedContactProfileActorId && !m_selectedContactProfile.isEmpty()) {
+        return;
+    }
+    m_selectedContactProfileActorId = peerId;
+    m_selectedContactProfile.clear();
+    m_selectedContactProfileLoading = true;
+    emit selectedContactProfileChanged();
+
+    QPointer<AlkemioController> self(this);
+    m_backend->getActorProfile(peerId, [self, peerId](BackendResult<ActorProfileDto> res) {
+        if (!self || self->m_selectedContactProfileActorId != peerId) {
+            return;
+        }
+        self->m_selectedContactProfileLoading = false;
+        if (res.isOk()) {
+            self->m_selectedContactProfile = profileToVariantMap(*res.value);
+        }
+        emit self->selectedContactProfileChanged();
+    });
+}
+
+void AlkemioController::updatePreference(const QString &key, const QVariant &value) {
+    AppPreferencesDto next = m_preferences;
+    if (key == QLatin1String("sendKey")) {
+        next.sendKey = (value.toString() == QLatin1String("modifier_enter"))
+                           ? SendKeyBehavior::ModifierEnter
+                           : SendKeyBehavior::Enter;
+    } else if (key == QLatin1String("showLinkPreviews")) {
+        next.showLinkPreviews = value.toBool();
+    } else if (key == QLatin1String("showArchivedChats")) {
+        next.showArchivedChats = value.toBool();
+    } else if (key == QLatin1String("appearance")) {
+        const QString s = value.toString().toLower();
+        if (s == QLatin1String("light")) next.appearance = AppearancePreference::Light;
+        else if (s == QLatin1String("dark")) next.appearance = AppearancePreference::Dark;
+        else next.appearance = AppearancePreference::System;
+        m_cliThemeOverride = false;
+        setThemePreference(s, false);
+    } else if (key == QLatin1String("closeToTray")) {
+        next.closeToTray = value.toBool();
+    } else if (key == QLatin1String("launchAtLogin")) {
+        const bool desired = value.toBool();
+        if (m_platform && m_platform->autostart && !m_platform->autostart->setEnabled(desired)) {
+            showErrorToast(BackendError{ErrorKind::Storage, QStringLiteral("Failed to update launch-at-login"), 0});
+            emit preferencesChanged();
+            return;
+        }
+        next.launchAtLogin = desired;
+    } else if (key == QLatin1String("sendReadReceipts")) {
+        next.sendReadReceipts = value.toBool();
+    } else if (key == QLatin1String("sendTypingIndicators")) {
+        next.sendTypingIndicators = value.toBool();
+    } else if (key == QLatin1String("notificationsEnabled")) {
+        next.notificationsEnabled = value.toBool();
+    } else if (key == QLatin1String("notificationScope")) {
+        const QString s = value.toString().toLower();
+        if (s == QLatin1String("mentions")) next.notificationScope = NotificationScope::MentionsAndPeople;
+        else if (s == QLatin1String("off")) next.notificationScope = NotificationScope::Nothing;
+        else next.notificationScope = NotificationScope::AllMessages;
+    } else if (key == QLatin1String("showMessagePreview")) {
+        next.showMessagePreview = value.toBool();
+    } else if (key == QLatin1String("playSound")) {
+        next.playSound = value.toBool();
+    } else if (key == QLatin1String("sound")) {
+        next.sound = SoundPlayer::soundFromKey(value.toString().toLower());
+    } else if (key == QLatin1String("playSoundInOpenChat")) {
+        next.playSoundInOpenChat = value.toBool();
+    } else if (key == QLatin1String("muteSoundsInCall")) {
+        next.muteSoundsInCall = value.toBool();
+    } else if (key == QLatin1String("badgeMode")) {
+        const QString s = value.toString().toLower();
+        if (s == QLatin1String("chats")) next.badgeMode = AppBadgeMode::UnreadChats;
+        else if (s == QLatin1String("off")) next.badgeMode = AppBadgeMode::Off;
+        else next.badgeMode = AppBadgeMode::UnreadMessages;
+    } else {
+        return;
+    }
+
+    m_preferences = next;
+    emit preferencesChanged();
+    updateAppBadge();
+
+    flushPendingPreferencesWrite();
+}
+
+void AlkemioController::flushPendingPreferencesWrite() {
+    if (!m_backend) {
+        return;
+    }
+    if (m_prefsWriteInFlight) {
+        m_prefsWritePending = true;
+        return;
+    }
+    m_prefsWriteInFlight = true;
+    m_prefsWritePending = false;
+    const std::uint64_t seq = ++m_prefsWriteSeq;
+    const AppPreferencesDto snapshot = m_preferences;
+    QPointer<AlkemioController> self(this);
+    m_backend->updateAppPreferences(snapshot, [self, seq](BackendResult<AppPreferencesDto> res) {
+        if (!self) return;
+        self->m_prefsWriteInFlight = false;
+        if (self->m_prefsWritePending) {
+            // A newer toggle arrived while this write was in flight; coalesce by flushing latest state.
+            self->flushPendingPreferencesWrite();
+            return;
+        }
+        if (!res.isOk()) {
+            self->showErrorToast(*res.error);
+            return;
+        }
+        if (seq == self->m_prefsWriteSeq) {
+            self->applyLoadedPreferences(*res.value);
+        }
+    });
+}
+
+void AlkemioController::previewNotificationSound(const QString &soundKey) {
+    m_soundPlayer.play(SoundPlayer::soundFromKey(soundKey));
+}
+
+void AlkemioController::refreshNotificationsFeed(bool loadMore) {
+    if (!m_backend || m_authState != QLatin1String("ready")) {
+        return;
+    }
+    if (!loadMore) {
+        ++m_feedRequestGen;
+    }
+    const std::uint64_t gen = m_feedRequestGen;
+    const QString cursor = loadMore ? m_notifications.endCursor() : QString();
+    m_notifications.setLoading(true, false);
+    QPointer<AlkemioController> self(this);
+    m_backend->listAlkemioNotifications(25, cursor, [self, loadMore, gen](BackendResult<AlkemioNotificationsPageDto> res) {
+        if (!self || self->m_feedRequestGen != gen || self->m_authState != QLatin1String("ready")) {
+            return;
+        }
+        if (!res.isOk()) {
+            self->m_notifications.setLoading(false, true);
+            return;
+        }
+        self->m_notifications.setPage(*res.value, loadMore);
+    });
+}
+
+void AlkemioController::openNotificationItem(const QString &notificationId, const QString &browserUrl) {
+    if (!notificationId.isEmpty()) {
+        m_notifications.markIdsReadLocally({notificationId});
+        if (m_backend) {
+            m_backend->markAlkemioNotificationsRead({notificationId}, [](BackendResult<int>) {});
+        }
+    }
+    if (!browserUrl.isEmpty()) {
+        handlePushUrl(browserUrl);
+    }
+}
+
+void AlkemioController::markAllNotificationsRead() {
+    const QStringList unreadIds = m_notifications.allUnreadIds();
+    if (unreadIds.isEmpty()) {
+        return;
+    }
+    m_notifications.markIdsReadLocally(unreadIds);
+    if (m_backend) {
+        m_backend->markAlkemioNotificationsRead(unreadIds, [](BackendResult<int>) {});
+    }
+}
+
+void AlkemioController::openExternalUrl(const QString &url) {
+    const QUrl parsed(url.trimmed());
+    if (!parsed.isValid() || (parsed.scheme() != QLatin1String("https") && parsed.scheme() != QLatin1String("http"))) {
+        return;
+    }
+    if (m_platform) {
+        m_platform->openExternalUrl(parsed);
+    }
+}
+
+void AlkemioController::handlePushUrl(const QString &rawUrl) {
+    if (!m_backend) {
+        openExternalUrl(rawUrl);
+        return;
+    }
+    const PushRouteTargetDto target = m_backend->routePushUrl(rawUrl, m_serverUrl);
+    switch (target.kind) {
+    case PushRouteKind::OpenChat:
+        if (!target.roomUuid.isEmpty()) {
+            setActiveNavSection(QStringLiteral("chats"));
+            selectFolder(QStringLiteral("all"));
+            selectRoom(target.roomUuid);
+            emit windowActivateRequested();
+        }
+        break;
+    case PushRouteKind::OpenExternalUrl:
+        openExternalUrl(target.url.isEmpty() ? rawUrl : target.url);
+        break;
+    case PushRouteKind::None:
+        break;
+    }
+}
+
+NotificationDecisionDto AlkemioController::evaluateAndDispatchIncomingAlert(const QString &roomId,
+                                                                            const QString &senderName,
+                                                                            const QString &messagePreview,
+                                                                            bool mentionsMe,
+                                                                            bool isSelf,
+                                                                            bool windowFocused) {
+    if (!m_backend) {
+        return {};
+    }
+    const auto room = m_rooms.roomById(roomId);
+    const RoomKind kind = room ? room->kind : RoomKind::Direct;
+    const QString title = room ? room->title : senderName;
+    const bool muted = room ? room->isMuted : false;
+    const bool archived = room ? room->isArchived : false;
+    const bool inCall = room ? !room->activeCallId.isEmpty() : false;
+    const bool isOpenFocused = windowFocused && (roomId == m_selectedRoomId) &&
+                               (m_activeNavSection == QLatin1String("chats"));
+
+    const NotificationDecisionDto dec = m_backend->evaluateDesktopNotification(
+        m_preferences, kind, title, muted, archived, senderName, messagePreview,
+        mentionsMe, isSelf, isOpenFocused, inCall);
+
+    if (dec.showBanner && m_platform && m_platform->notifier) {
+        m_platform->notifier->showNotification(roomId, dec.bannerTitle, dec.bannerBody, false);
+    }
+    if (dec.playSound) {
+        m_soundPlayer.play(dec.sound);
+    }
+    return dec;
+}
+
+void AlkemioController::applyLoadedPreferences(const AppPreferencesDto &prefs) {
+    const bool changed = !(m_preferences == prefs);
+    m_preferences = prefs;
+    if (!m_cliThemeOverride) {
+        switch (prefs.appearance) {
+        case AppearancePreference::System: setThemePreference(QStringLiteral("system"), false); break;
+        case AppearancePreference::Light: setThemePreference(QStringLiteral("light"), false); break;
+        case AppearancePreference::Dark: setThemePreference(QStringLiteral("dark"), false); break;
+        }
+    }
+    if (changed) {
+        emit preferencesChanged();
+    }
+    updateAppBadge();
+}
+
+QVariantMap AlkemioController::profileToVariantMap(const ActorProfileDto &p) {
+    QVariantList linksList;
+    for (const auto &l : p.links) {
+        linksList.append(QVariantMap{
+            {QStringLiteral("id"), l.id},
+            {QStringLiteral("role"), l.role},
+            {QStringLiteral("uri"), l.uri},
+            {QStringLiteral("title"), l.title.isEmpty() ? l.uri : l.title},
+            {QStringLiteral("description"), l.description},
+        });
+    }
+    QString kindStr = QStringLiteral("user");
+    if (p.kind == ActorKind::Agent) kindStr = QStringLiteral("agent");
+    else if (p.kind == ActorKind::Organization) kindStr = QStringLiteral("organization");
+    else if (p.kind == ActorKind::Generic) kindStr = QStringLiteral("generic");
+
+    return {
+        {QStringLiteral("id"), p.id},
+        {QStringLiteral("isSelf"), p.isSelf},
+        {QStringLiteral("kind"), kindStr},
+        {QStringLiteral("handle"), p.handle},
+        {QStringLiteral("displayName"), p.displayName},
+        {QStringLiteral("tagline"), p.tagline},
+        {QStringLiteral("description"), p.description},
+        {QStringLiteral("avatarMxcUri"), p.avatarMxcUri},
+        {QStringLiteral("avatarMonogram"), p.avatarMonogram},
+        {QStringLiteral("avatarColorIndex"), static_cast<int>(p.avatarColorIndex)},
+        {QStringLiteral("locationDisplay"), p.locationDisplay},
+        {QStringLiteral("email"), p.email},
+        {QStringLiteral("phone"), p.phone},
+        {QStringLiteral("website"), p.website},
+        {QStringLiteral("skills"), p.skills},
+        {QStringLiteral("keywords"), p.keywords},
+        {QStringLiteral("links"), linksList},
+    };
 }
 
 void AlkemioController::dismissToast() {
@@ -683,10 +1199,55 @@ void AlkemioController::refreshRoomsAndSelection() {
     if (!m_backend) {
         return;
     }
-    m_rooms.setRooms(m_backend->cachedConversations());
+    applyLoadedPreferences(m_backend->appPreferences());
+    const auto rooms = m_backend->cachedConversations();
+    m_lastSeenMessageByRoom.clear();
+    m_lastSeenUnreadByRoom.clear();
+    m_lastSeenHighlightByRoom.clear();
+    for (const auto &r : rooms) {
+        m_lastSeenMessageByRoom.insert(r.id, r.lastMessageId);
+        m_lastSeenUnreadByRoom.insert(r.id, r.unreadCount);
+        m_lastSeenHighlightByRoom.insert(r.id, r.highlightCount);
+    }
+    // Wait for the first real non-empty snapshot before dispatching live banners so
+    // post-login offline catch-up never bursts stale notifications.
+    m_hasBaselineRoomsSnapshot = !rooms.isEmpty();
+    m_rooms.setRooms(rooms);
     refreshFoldersAndBadges();
+    refreshNotificationsFeed(false);
     if (m_selectedRoomId.isEmpty() && m_rooms.rowCount() > 0) {
         selectRoom(m_rooms.roomIdAt(0));
+    }
+}
+
+void AlkemioController::dispatchIncomingRoomAlerts(const QVector<RoomSummaryDto> &rooms) {
+    if (!m_hasBaselineRoomsSnapshot || m_authState != QLatin1String("ready")) {
+        for (const auto &r : rooms) {
+            m_lastSeenMessageByRoom.insert(r.id, r.lastMessageId);
+            m_lastSeenUnreadByRoom.insert(r.id, r.unreadCount);
+            m_lastSeenHighlightByRoom.insert(r.id, r.highlightCount);
+        }
+        if (m_authState == QLatin1String("ready") && !rooms.isEmpty()) {
+            m_hasBaselineRoomsSnapshot = true;
+        }
+        return;
+    }
+    const bool windowFocused = QGuiApplication::applicationState() == Qt::ApplicationActive;
+    for (const auto &r : rooms) {
+        const QString prevMsgId = m_lastSeenMessageByRoom.value(r.id);
+        const std::uint32_t prevUnread = m_lastSeenUnreadByRoom.value(r.id, 0);
+        const std::uint32_t prevHighlight = m_lastSeenHighlightByRoom.value(r.id, 0);
+        m_lastSeenMessageByRoom.insert(r.id, r.lastMessageId);
+        m_lastSeenUnreadByRoom.insert(r.id, r.unreadCount);
+        m_lastSeenHighlightByRoom.insert(r.id, r.highlightCount);
+
+        if (!r.lastMessageId.isEmpty() && r.lastMessageId != prevMsgId && r.unreadCount > prevUnread) {
+            const bool mentionsMe = r.highlightCount > prevHighlight;
+            // Never split group lastMessagePreview on ':' (it has no sender prefix); pass empty sender
+            // for non-direct rooms so "Deadline: Friday" formats cleanly without doubling.
+            const QString sender = (r.kind == RoomKind::Direct) ? r.title : QString();
+            evaluateAndDispatchIncomingAlert(r.id, sender, r.lastMessagePreview, mentionsMe, false, windowFocused);
+        }
     }
 }
 
@@ -700,8 +1261,24 @@ void AlkemioController::refreshFoldersAndBadges() {
 }
 
 void AlkemioController::updateAppBadge() {
+    // Compute cached effective count in-memory (zero synchronous SQLite queries in windowTitle bindings).
+    int count = 0;
+    if (m_authState == QLatin1String("ready")) {
+        switch (m_preferences.badgeMode) {
+        case AppBadgeMode::UnreadMessages:
+            count = m_rooms.totalUnreadMessages();
+            break;
+        case AppBadgeMode::UnreadChats:
+            count = m_rooms.totalUnreadChats();
+            break;
+        case AppBadgeMode::Off:
+            count = 0;
+            break;
+        }
+    }
+    m_cachedEffectiveBadgeCount = qMax(0, count);
     if (m_platform && m_platform->appBadge) {
-        m_platform->appBadge->setUnreadCount(m_rooms.totalUnreadMessages());
+        m_platform->appBadge->setUnreadCount(m_cachedEffectiveBadgeCount);
     }
     emit windowTitleChanged();
 }

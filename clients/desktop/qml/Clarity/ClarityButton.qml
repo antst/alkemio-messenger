@@ -10,6 +10,7 @@ AbstractButton {
     property string accessibleLabel: text
     property bool active: false
     property bool onDarkSurface: false
+    property bool destructive: false
     property bool isEmoji: false
     property int cornerRadius: variant === "icon" ? ClarityTokens.radius_r6 : ClarityTokens.radius_r10
 
@@ -37,9 +38,11 @@ AbstractButton {
             ? "#FFFFFF"
             : ((variant === "primary" || variant === "danger")
                 ? ClarityTokens.textOnAccent
-                : (variant === "link"
-                    ? ClarityTokens.textSecondary
-                    : (active ? ClarityTokens.accent : ClarityTokens.textPrimary))))
+                : (destructive
+                    ? ClarityTokens.danger
+                    : (variant === "link"
+                        ? ClarityTokens.textSecondary
+                        : (active ? ClarityTokens.accent : ClarityTokens.textPrimary)))))
 
     background: Rectangle {
         radius: root.cornerRadius

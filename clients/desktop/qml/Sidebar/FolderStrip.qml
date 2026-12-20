@@ -22,6 +22,26 @@ Item {
         stripFlick.contentX = Math.max(0, stripFlick.contentWidth - stripFlick.width)
     }
 
+    function ensureSelectedVisible() {
+        for (let i = 0; i < folderRepeater.count; ++i) {
+            const item = folderRepeater.itemAt(i)
+            if (item && item.folderId === selectedFolderId) {
+                const left = item.x + folderRow.x
+                const right = left + item.width + ClarityTokens.space_s8
+                if (left < stripFlick.contentX + ClarityTokens.space_s8) {
+                    stripFlick.contentX = Math.max(0, left - ClarityTokens.space_s12)
+                } else if (right > stripFlick.contentX + stripFlick.width) {
+                    stripFlick.contentX = Math.min(
+                        Math.max(0, stripFlick.contentWidth - stripFlick.width),
+                        right - stripFlick.width + ClarityTokens.space_s8)
+                }
+                break
+            }
+        }
+    }
+
+    onSelectedFolderIdChanged: Qt.callLater(ensureSelectedVisible)
+
     implicitHeight: 34
     height: 34
 
@@ -29,22 +49,26 @@ Item {
         anchors.fill: parent
         spacing: 0
 
-        Flickable {
-            id: stripFlick
+        Item {
             Layout.fillWidth: true
             Layout.fillHeight: true
-            contentWidth: folderRow.implicitWidth + ClarityTokens.space_s16
-            clip: true
-            flickableDirection: Flickable.HorizontalFlick
 
-            Row {
-                id: folderRow
-                x: ClarityTokens.space_s12
-                anchors.verticalCenter: parent.verticalCenter
-                spacing: ClarityTokens.space_s2
+            Flickable {
+                id: stripFlick
+                anchors.fill: parent
+                contentWidth: folderRow.implicitWidth + ClarityTokens.space_s16
+                clip: true
+                flickableDirection: Flickable.HorizontalFlick
 
-                Repeater {
-                    model: root.appController ? root.appController.folders : null
+                Row {
+                    id: folderRow
+                    x: ClarityTokens.space_s12
+                    anchors.verticalCenter: parent.verticalCenter
+                    spacing: ClarityTokens.space_s2
+
+                    Repeater {
+                        id: folderRepeater
+                        model: root.appController ? root.appController.folders : null
 
                     ClarityPill {
                         id: folderChip
@@ -93,6 +117,37 @@ Item {
                     iconSource: ClarityIcons.actionPlus
                     accessibleLabel: ClarityStrings.foldersNewFolder
                     onClicked: root.newFolderRequested()
+                }
+            }
+        }
+
+            // Smooth 16 px left edge fade when horizontally scrolled
+            Rectangle {
+                visible: stripFlick.contentX > 2
+                anchors.left: parent.left
+                anchors.top: parent.top
+                anchors.bottom: parent.bottom
+                width: 16
+                z: 5
+                gradient: Gradient {
+                    orientation: Gradient.Horizontal
+                    GradientStop { position: 0.0; color: ClarityTokens.surfaceSidebar }
+                    GradientStop { position: 1.0; color: "transparent" }
+                }
+            }
+
+            // Smooth 16 px right edge fade when more folders sit to the right
+            Rectangle {
+                visible: stripFlick.contentX + stripFlick.width < stripFlick.contentWidth - 2
+                anchors.right: parent.right
+                anchors.top: parent.top
+                anchors.bottom: parent.bottom
+                width: 16
+                z: 5
+                gradient: Gradient {
+                    orientation: Gradient.Horizontal
+                    GradientStop { position: 0.0; color: "transparent" }
+                    GradientStop { position: 1.0; color: ClarityTokens.surfaceSidebar }
                 }
             }
         }

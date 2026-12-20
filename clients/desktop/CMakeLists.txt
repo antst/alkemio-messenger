@@ -33,6 +33,7 @@ qt_standard_project_setup(REQUIRES 6.8)
 
 # Shared core library (bridge + models + platform shims) linked by app and C++/QML tests.
 set(ALKEMIO_PLATFORM_SOURCES
+    src/platform/DesktopCliOptions.h
     src/platform/PlatformShim.h
 )
 if(UNIX AND NOT APPLE)
@@ -64,6 +65,10 @@ add_library(alkemio_desktop_core STATIC
     src/bridge/FolderListModel.cpp
     src/bridge/QuickSwitcherModel.h
     src/bridge/QuickSwitcherModel.cpp
+    src/bridge/NotificationFeedModel.h
+    src/bridge/NotificationFeedModel.cpp
+    src/bridge/SoundPlayer.h
+    src/bridge/SoundPlayer.cpp
     src/bridge/TimelineModel.h
     src/bridge/TimelineModel.cpp
     src/bridge/MemberListModel.h
@@ -216,6 +221,9 @@ qt_add_qml_module(alkemio_app_qml
         qml/Shell/QuickSwitcherOverlay.qml
         qml/Sidebar/FolderStrip.qml
         qml/Sidebar/FolderEditorDialog.qml
+        qml/Inspector/ChatInfoInspector.qml
+        qml/Settings/SettingsDialog.qml
+        qml/Notifications/NotificationsFeedPane.qml
         qml/Timeline/ComposerBar.qml
         qml/Timeline/HoverToolbar.qml
         qml/Timeline/ReactorFlyout.qml
@@ -319,6 +327,30 @@ if(ALKEMIO_DESKTOP_BUILD_TESTS)
             $<TARGET_FILE:alkemio-desktop> --demo --scene folders --theme dark --capture "${ALKEMIO_QA_OUT_DIR}/folders-custom-dark.png"
         COMMAND ${CMAKE_COMMAND} -E env QT_QPA_PLATFORM=offscreen LIBGL_ALWAYS_SOFTWARE=1
             $<TARGET_FILE:alkemio-desktop> --demo --scene foldereditor --theme dark --capture "${ALKEMIO_QA_OUT_DIR}/folder-editor-dark.png"
+        COMMAND ${CMAKE_COMMAND} -E env QT_QPA_PLATFORM=offscreen LIBGL_ALWAYS_SOFTWARE=1
+            $<TARGET_FILE:alkemio-desktop> --demo --scene settings-general --theme light --capture "${ALKEMIO_QA_OUT_DIR}/settings-general-light.png"
+        COMMAND ${CMAKE_COMMAND} -E env QT_QPA_PLATFORM=offscreen LIBGL_ALWAYS_SOFTWARE=1
+            $<TARGET_FILE:alkemio-desktop> --demo --scene settings-general --theme dark --capture "${ALKEMIO_QA_OUT_DIR}/settings-general-dark.png"
+        COMMAND ${CMAKE_COMMAND} -E env QT_QPA_PLATFORM=offscreen LIBGL_ALWAYS_SOFTWARE=1
+            $<TARGET_FILE:alkemio-desktop> --demo --scene settings-notifications --theme light --capture "${ALKEMIO_QA_OUT_DIR}/settings-notifications-light.png"
+        COMMAND ${CMAKE_COMMAND} -E env QT_QPA_PLATFORM=offscreen LIBGL_ALWAYS_SOFTWARE=1
+            $<TARGET_FILE:alkemio-desktop> --demo --scene settings-notifications --theme dark --capture "${ALKEMIO_QA_OUT_DIR}/settings-notifications-dark.png"
+        COMMAND ${CMAKE_COMMAND} -E env QT_QPA_PLATFORM=offscreen LIBGL_ALWAYS_SOFTWARE=1
+            $<TARGET_FILE:alkemio-desktop> --demo --scene notifications-feed --theme light --capture "${ALKEMIO_QA_OUT_DIR}/notifications-feed-light.png"
+        COMMAND ${CMAKE_COMMAND} -E env QT_QPA_PLATFORM=offscreen LIBGL_ALWAYS_SOFTWARE=1
+            $<TARGET_FILE:alkemio-desktop> --demo --scene notifications-feed --theme dark --capture "${ALKEMIO_QA_OUT_DIR}/notifications-feed-dark.png"
+        COMMAND ${CMAKE_COMMAND} -E env QT_QPA_PLATFORM=offscreen LIBGL_ALWAYS_SOFTWARE=1
+            $<TARGET_FILE:alkemio-desktop> --demo --scene contact-info --theme light --capture "${ALKEMIO_QA_OUT_DIR}/contact-info-light.png"
+        COMMAND ${CMAKE_COMMAND} -E env QT_QPA_PLATFORM=offscreen LIBGL_ALWAYS_SOFTWARE=1
+            $<TARGET_FILE:alkemio-desktop> --demo --scene contact-info --theme dark --capture "${ALKEMIO_QA_OUT_DIR}/contact-info-dark.png"
+        COMMAND ${CMAKE_COMMAND} -E env QT_QPA_PLATFORM=offscreen LIBGL_ALWAYS_SOFTWARE=1
+            $<TARGET_FILE:alkemio-desktop> --demo --scene group-info --theme light --capture "${ALKEMIO_QA_OUT_DIR}/group-info-light.png"
+        COMMAND ${CMAKE_COMMAND} -E env QT_QPA_PLATFORM=offscreen LIBGL_ALWAYS_SOFTWARE=1
+            $<TARGET_FILE:alkemio-desktop> --demo --scene group-info --theme dark --capture "${ALKEMIO_QA_OUT_DIR}/group-info-dark.png"
+        COMMAND ${CMAKE_COMMAND} -E env QT_QPA_PLATFORM=offscreen LIBGL_ALWAYS_SOFTWARE=1
+            $<TARGET_FILE:alkemio-desktop> --demo --scene wide-timeline --theme light --width 1800 --height 920 --capture "${ALKEMIO_QA_OUT_DIR}/wide-timeline-light.png"
+        COMMAND ${CMAKE_COMMAND} -E env QT_QPA_PLATFORM=offscreen LIBGL_ALWAYS_SOFTWARE=1
+            $<TARGET_FILE:alkemio-desktop> --demo --scene wide-timeline --theme dark --width 1800 --height 920 --capture "${ALKEMIO_QA_OUT_DIR}/wide-timeline-dark.png"
         DEPENDS alkemio-desktop
         COMMENT "Rendering offscreen Alkemio Clarity Visual QA PNGs into ${ALKEMIO_QA_OUT_DIR}"
     )

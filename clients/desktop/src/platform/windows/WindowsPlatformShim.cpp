@@ -3,6 +3,7 @@
 #ifdef Q_OS_WIN
 #include <QCoreApplication>
 #include <QDesktopServices>
+#include <QDir>
 #include <QGuiApplication>
 #include <QSettings>
 #include <QStyleHints>
@@ -126,8 +127,9 @@ public:
         QSettings reg(QStringLiteral("HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Run"),
                       QSettings::NativeFormat);
         if (enabled) {
+            const QString nativeExe = QDir::toNativeSeparators(QCoreApplication::applicationFilePath());
             reg.setValue(QStringLiteral("Alkemio"),
-                         QStringLiteral("\"%1\" --minimized").arg(QCoreApplication::applicationFilePath()));
+                         QStringLiteral("\"%1\" --minimized").arg(nativeExe));
         } else {
             reg.remove(QStringLiteral("Alkemio"));
         }

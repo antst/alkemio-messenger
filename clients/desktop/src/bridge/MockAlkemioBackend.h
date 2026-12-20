@@ -75,10 +75,41 @@ public:
     void setRoomPinned(const QString &roomId,
                        bool pinned,
                        std::function<void(BackendResult<Unit>)> cb) override;
+    void setRoomArchived(const QString &roomId,
+                         bool archived,
+                         std::function<void(BackendResult<Unit>)> cb) override;
     void openOrCreateDirect(const QString &peerActorId,
                             std::function<void(BackendResult<QString>)> cb) override;
     void fetchMediaPath(const QString &mxcUri,
                         std::function<void(BackendResult<QString>)> cb) override;
+
+    AppPreferencesDto appPreferences() const override { return m_preferences; }
+    void updateAppPreferences(const AppPreferencesDto &prefs,
+                              std::function<void(BackendResult<AppPreferencesDto>)> cb) override;
+    int effectiveBadgeCount() const override;
+
+    void listAlkemioNotifications(int first,
+                                  const QString &after,
+                                  std::function<void(BackendResult<AlkemioNotificationsPageDto>)> cb) override;
+    void markAlkemioNotificationsRead(const QStringList &ids,
+                                      std::function<void(BackendResult<int>)> cb) override;
+
+    void getActorProfile(const QString &actorId,
+                         std::function<void(BackendResult<ActorProfileDto>)> cb) override;
+    void getMyProfile(std::function<void(BackendResult<ActorProfileDto>)> cb) override;
+
+    NotificationDecisionDto evaluateDesktopNotification(const AppPreferencesDto &prefs,
+                                                        RoomKind roomKind,
+                                                        const QString &roomTitle,
+                                                        bool roomIsMuted,
+                                                        bool roomIsArchived,
+                                                        const QString &senderName,
+                                                        const QString &messagePreview,
+                                                        bool mentionsMe,
+                                                        bool isSelf,
+                                                        bool isOpenFocusedRoom,
+                                                        bool isInActiveCall) const override;
+    PushRouteTargetDto routePushUrl(const QString &rawUrl, const QString &homeserverUrl) const override;
 
     void setNextError(std::optional<BackendError> error) { m_nextError = std::move(error); }
     void registerMediaFixture(const QString &mxcUri, const QString &localPath) {
@@ -98,6 +129,9 @@ private:
     QHash<QString, QVector<TimelineItemDto>> m_timelines;
     QHash<QString, QVector<RoomMemberDto>> m_members;
     QHash<QString, QString> m_mediaPaths;
+    AppPreferencesDto m_preferences;
+    QVector<AlkemioNotificationItemDto> m_alkemioNotifications;
+    QHash<QString, ActorProfileDto> m_actorProfiles;
 };
 
 } // namespace alkemio::bridge

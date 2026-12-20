@@ -60,6 +60,7 @@ public:
 
     void setUnreadCount(int count) override;
     int unreadCount() const override { return m_unreadCount; }
+    bool isTrayAvailable() const override { return m_trayIcon != nullptr && QSystemTrayIcon::isSystemTrayAvailable(); }
 
 private:
     void initTrayIfAvailable();

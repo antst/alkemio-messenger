@@ -4,6 +4,7 @@
 #include "bridge/RoomListModel.h"
 #include "bridge/TimelineModel.h"
 #include "bridge/UserFacingError.h"
+#include "platform/DesktopCliOptions.h"
 #include "platform/PlatformShim.h"
 #ifdef Q_OS_LINUX
 #include "platform/linux/LinuxPlatformShim.h"
@@ -33,27 +34,95 @@ public:
 
 class StubNotificationShim final : public NotificationShim {
 public:
+    struct Shown {
+        QString chatId;
+        QString title;
+        QString body;
+    };
+    QVector<Shown> shownNotifications;
     QStringList clearedChats;
     bool supportsPermissionQuery() const override { return false; }
-    void showNotification(const QString &, const QString &, const QString &, bool) override {}
+    void showNotification(const QString &chatId, const QString &title, const QString &body, bool) override {
+        shownNotifications.append(Shown{chatId, title, body});
+    }
     void clearChatNotifications(const QString &chatId) override { clearedChats.append(chatId); }
 };
 
 class StubAppBadgeShim final : public AppBadgeShim {
 public:
     int lastCount = 0;
+    bool trayReady = false;
     void setUnreadCount(int count) override { lastCount = count; }
     int unreadCount() const override { return lastCount; }
+    bool isTrayAvailable() const override { return trayReady; }
 };
 
 class StubAutostartShim final : public AutostartShim {
 public:
     bool enabled = false;
+    bool failNextSet = false;
     bool isEnabled() const override { return enabled; }
     bool setEnabled(bool e) override {
+        if (failNextSet) {
+            return false;
+        }
         enabled = e;
         return true;
     }
+};
+
+/// Minimal mock wrapper that defers `updateAppPreferences` and `listAlkemioNotifications`
+/// callbacks on demand to deterministically test write coalescing and generation fencing.
+class DeferringMockBackend final : public AlkemioBackend {
+    Q_OBJECT
+public:
+    explicit DeferringMockBackend(QObject *parent = nullptr)
+        : AlkemioBackend(parent), m_inner(true) {
+        connect(&m_inner, &AlkemioBackend::roomsUpdated, this, &AlkemioBackend::roomsUpdated);
+        connect(&m_inner, &AlkemioBackend::sessionChanged, this, &AlkemioBackend::sessionChanged);
+    }
+
+    int prefWriteCalls = 0;
+    QVector<std::function<void()>> pendingPrefCallbacks;
+    QVector<std::function<void()>> pendingNotifCallbacks;
+
+    void restoreSession(std::function<void(BackendResult<bool>)> cb) override { m_inner.restoreSession(std::move(cb)); }
+    void beginLogin(const QString &u, std::function<void(BackendResult<LoginRequestDto>)> cb) override { m_inner.beginLogin(u, std::move(cb)); }
+    void cancelLogin() override { m_inner.cancelLogin(); }
+    void completeLogin(const QString &c, const QString &s, std::function<void(BackendResult<Unit>)> cb) override { m_inner.completeLogin(c, s, std::move(cb)); }
+    void logout(std::function<void(BackendResult<Unit>)> cb) override { m_inner.logout(std::move(cb)); }
+    QVector<RoomSummaryDto> cachedConversations() const override { return m_inner.cachedConversations(); }
+    BadgeSummary badgeSummary() const override { return m_inner.badgeSummary(); }
+    QVector<ChatFolderSummaryDto> listChatFolders() const override { return m_inner.listChatFolders(); }
+    QVector<TimelineItemDto> cachedTimeline(const QString &r) const override { return m_inner.cachedTimeline(r); }
+    QVector<RoomMemberDto> cachedMembers(const QString &r) const override { return m_inner.cachedMembers(r); }
+    void sendTextMessage(const QString &r, const QString &t, const QString &rep, std::function<void(BackendResult<TimelineItemDto>)> cb) override { m_inner.sendTextMessage(r, t, rep, std::move(cb)); }
+    void toggleReaction(const QString &r, const QString &m, const QString &e, std::function<void(BackendResult<Unit>)> cb) override { m_inner.toggleReaction(r, m, e, std::move(cb)); }
+    void fetchOlderHistory(const QString &r, std::function<void(BackendResult<QVector<TimelineItemDto>>)> cb) override { m_inner.fetchOlderHistory(r, std::move(cb)); }
+    void markRoomRead(const QString &r, std::function<void(BackendResult<Unit>)> cb) override { m_inner.markRoomRead(r, std::move(cb)); }
+    void setRoomMuted(const QString &r, bool m, std::function<void(BackendResult<Unit>)> cb) override { m_inner.setRoomMuted(r, m, std::move(cb)); }
+    void setRoomPinned(const QString &r, bool p, std::function<void(BackendResult<Unit>)> cb) override { m_inner.setRoomPinned(r, p, std::move(cb)); }
+    void openOrCreateDirect(const QString &p, std::function<void(BackendResult<QString>)> cb) override { m_inner.openOrCreateDirect(p, std::move(cb)); }
+    void fetchMediaPath(const QString &u, std::function<void(BackendResult<QString>)> cb) override { m_inner.fetchMediaPath(u, std::move(cb)); }
+
+    AppPreferencesDto appPreferences() const override { return m_inner.appPreferences(); }
+    void updateAppPreferences(const AppPreferencesDto &prefs,
+                              std::function<void(BackendResult<AppPreferencesDto>)> cb) override {
+        ++prefWriteCalls;
+        pendingPrefCallbacks.append([this, prefs, cb = std::move(cb)]() mutable {
+            m_inner.updateAppPreferences(prefs, std::move(cb));
+        });
+    }
+    void listAlkemioNotifications(int first,
+                                  const QString &after,
+                                  std::function<void(BackendResult<AlkemioNotificationsPageDto>)> cb) override {
+        pendingNotifCallbacks.append([this, first, after, cb = std::move(cb)]() mutable {
+            m_inner.listAlkemioNotifications(first, after, std::move(cb));
+        });
+    }
+
+private:
+    MockAlkemioBackend m_inner;
 };
 
 class StubSecureStoreShim final : public SecureStoreShim {
@@ -480,6 +549,238 @@ private slots:
         QCOMPARE(ctrl.composerText(), QStringLiteral("Looks great, let's ship it"));
     }
 
+    void slice4PreferencesBadgeModesAndDesktopNotificationPolicy() {
+        auto backend = std::make_unique<MockAlkemioBackend>(true);
+        auto platform = std::make_unique<StubPlatformShim>();
+        auto *platformPtr = platform.get();
+        auto *autostartPtr = static_cast<StubAutostartShim *>(platform->autostart.get());
+
+        AlkemioController ctrl(std::move(backend), std::move(platform));
+        ctrl.bootstrap();
+
+        const int unreadMsgs = ctrl.rooms()->totalUnreadMessages();
+        const int unreadChats = ctrl.rooms()->totalUnreadChats();
+        QVERIFY(unreadMsgs > unreadChats);
+        QCOMPARE(ctrl.effectiveBadgeCount(), unreadMsgs);
+        QCOMPARE(platformPtr->badgeRaw->unreadCount(), unreadMsgs);
+
+        // Badge mode switching updates effective count, window title, and tray badge.
+        ctrl.updatePreference(QStringLiteral("badgeMode"), QStringLiteral("chats"));
+        QCOMPARE(ctrl.effectiveBadgeCount(), unreadChats);
+        QCOMPARE(platformPtr->badgeRaw->unreadCount(), unreadChats);
+        QCOMPARE(ctrl.windowTitle(), AppBadgeShim::formatWindowTitle(unreadChats));
+
+        ctrl.updatePreference(QStringLiteral("badgeMode"), QStringLiteral("off"));
+        QCOMPARE(ctrl.effectiveBadgeCount(), 0);
+        QCOMPARE(platformPtr->badgeRaw->unreadCount(), 0);
+        QCOMPARE(ctrl.windowTitle(), QStringLiteral("Alkemio"));
+
+        // Autostart & send-key preferences persist cleanly.
+        ctrl.updatePreference(QStringLiteral("launchAtLogin"), true);
+        QCOMPARE(autostartPtr->isEnabled(), true);
+        ctrl.updatePreference(QStringLiteral("sendKey"), QStringLiteral("modifier_enter"));
+        QCOMPARE(ctrl.sendKeyBehavior(), QStringLiteral("modifier_enter"));
+
+        // Desktop notification policy: muted room suppressed; mentions-only filters group messages;
+        // preview off hides message body; active call mutes sound when muteSoundsInCall is true.
+        const auto mutedDec = ctrl.evaluateAndDispatchIncomingAlert(
+            QStringLiteral("room-muted"), QStringLiteral("Bot"), QStringLiteral("Release"), false, false, false);
+        QCOMPARE(mutedDec.showBanner, false);
+        QCOMPARE(mutedDec.playSound, false);
+
+        ctrl.updatePreference(QStringLiteral("notificationScope"), QStringLiteral("mentions"));
+        ctrl.updatePreference(QStringLiteral("showMessagePreview"), false);
+        const auto groupNoMention = ctrl.evaluateAndDispatchIncomingAlert(
+            QStringLiteral("room-climate"), QStringLiteral("Noah"), QStringLiteral("Secret text"), false, false, false);
+        QCOMPARE(groupNoMention.showBanner, false);
+
+        const auto dmPreviewHidden = ctrl.evaluateAndDispatchIncomingAlert(
+            QStringLiteral("room-sofia"), QStringLiteral("Sofia"), QStringLiteral("Private note"), false, false, false);
+        QCOMPARE(dmPreviewHidden.showBanner, true);
+        QCOMPARE(dmPreviewHidden.playSound, true);
+        QCOMPARE(dmPreviewHidden.bannerBody, QStringLiteral("New message"));
+
+        const auto inCallMutedSound = ctrl.evaluateAndDispatchIncomingAlert(
+            QStringLiteral("room-core-team"), QStringLiteral("Liam"), QStringLiteral("@you check this"), true, false, false);
+        QCOMPARE(inCallMutedSound.showBanner, true);
+        QCOMPARE(inCallMutedSound.playSound, false);
+
+        // SoundPlayer key round-trip
+        QCOMPARE(SoundPlayer::soundKey(SoundPlayer::soundFromKey(QStringLiteral("bell"))), QStringLiteral("bell"));
+        ctrl.previewNotificationSound(QStringLiteral("pop"));
+    }
+
+    void slice4NotificationsFeedContactInfoAndSignOutReset() {
+        auto backend = std::make_unique<MockAlkemioBackend>(true);
+        auto platform = std::make_unique<StubPlatformShim>();
+        auto *platformPtr = platform.get();
+        AlkemioController ctrl(std::move(backend), std::move(platform));
+        ctrl.bootstrap();
+
+        // Notifications feed loaded with unread items; Unread filter narrows list cleanly.
+        QVERIFY(ctrl.notifications()->rowCount() >= 4);
+        QCOMPARE(ctrl.notifications()->unreadCount(), 3);
+        ctrl.notifications()->setFilter(QStringLiteral("unread"));
+        QCOMPARE(ctrl.notifications()->rowCount(), 3);
+
+        // Opening an item marks it read and opens its browser URL via PlatformShim.
+        ctrl.openNotificationItem(QStringLiteral("notif-1"), QStringLiteral("https://alkem.io/climate-lab/challenges/policy-sprint"));
+        QCOMPARE(ctrl.notifications()->unreadCount(), 2);
+        QCOMPARE(platformPtr->lastOpenedUrl, QUrl(QStringLiteral("https://alkem.io/climate-lab/challenges/policy-sprint")));
+
+        // Push URL routing for a chat URL switches to Chats and selects that room.
+        ctrl.setActiveNavSection(QStringLiteral("notifications"));
+        ctrl.handlePushUrl(QStringLiteral("https://alkem.io/chats/room-core-team"));
+        QCOMPARE(ctrl.activeNavSection(), QStringLiteral("chats"));
+        QCOMPARE(ctrl.selectedRoomId(), QStringLiteral("room-core-team"));
+
+        ctrl.markAllNotificationsRead();
+        QCOMPARE(ctrl.notifications()->unreadCount(), 0);
+
+        // Contact Info fetches lazily ONLY when Inspector is open ("info"), and clears on group switch.
+        ctrl.selectRoom(QStringLiteral("room-maya"));
+        QCOMPARE(ctrl.selectedRoomIsGroup(), false);
+        QVERIFY(ctrl.selectedContactProfile().isEmpty());
+        ctrl.setInspectorMode(QStringLiteral("info"));
+        QCOMPARE(ctrl.selectedContactProfile().value(QStringLiteral("handle")).toString(), QStringLiteral("mayalin"));
+        QVERIFY(!ctrl.selectedContactProfile().value(QStringLiteral("skills")).toStringList().isEmpty());
+
+        ctrl.selectRoom(QStringLiteral("room-core-team"));
+        QCOMPARE(ctrl.selectedRoomIsGroup(), true);
+        QVERIFY(ctrl.selectedContactProfile().isEmpty());
+
+        // Sign-out clears composer text, reply/edit state, contact profile, notifications feed, AND app badge.
+        ctrl.startReply(QStringLiteral("msg-core-1"), QStringLiteral("Liam"), QStringLiteral("Hi"));
+        ctrl.setComposerText(QStringLiteral("Unsent text"));
+        ctrl.signOut();
+        QCOMPARE(ctrl.authState(), QStringLiteral("signed_out"));
+        QCOMPARE(ctrl.composerText(), QString());
+        QCOMPARE(ctrl.replyingToMessageId(), QString());
+        QCOMPARE(ctrl.notifications()->rowCount(), 0);
+        QCOMPARE(ctrl.activeNavSection(), QStringLiteral("chats"));
+        QCOMPARE(ctrl.effectiveBadgeCount(), 0);
+        QCOMPARE(platformPtr->badgeRaw->unreadCount(), 0);
+        QCOMPARE(ctrl.windowTitle(), QStringLiteral("Alkemio"));
+    }
+
+    void cliMinimizedParserTrayAvailabilityAndAutostartFailure() {
+        // Exact autostart arguments (`--minimized`) parse cleanly without error.
+        DesktopCliOptions opts;
+        QString err;
+        QVERIFY2(parseDesktopCliArgs({QStringLiteral("alkemio-desktop"), QStringLiteral("--minimized")}, opts, &err),
+                 qPrintable(err));
+        QCOMPARE(opts.minimized, true);
+        QCOMPARE(opts.demo, false);
+
+        // trayAvailable reflects real system tray presence.
+        auto platform = std::make_unique<StubPlatformShim>();
+        auto *badgePtr = platform->badgeRaw;
+        auto *autostartPtr = static_cast<StubAutostartShim *>(platform->autostart.get());
+        badgePtr->trayReady = false;
+
+        AlkemioController ctrl(std::make_unique<MockAlkemioBackend>(true), std::move(platform));
+        ctrl.bootstrap();
+        QCOMPARE(ctrl.trayAvailable(), false);
+        badgePtr->trayReady = true;
+        QCOMPARE(ctrl.trayAvailable(), true);
+
+        // Failing autostart->setEnabled must NOT persist launchAtLogin=true and must surface a toast.
+        autostartPtr->failNextSet = true;
+        ctrl.updatePreference(QStringLiteral("launchAtLogin"), true);
+        QCOMPARE(ctrl.preferences().launchAtLogin, false);
+        QVERIFY(ctrl.hasToast());
+    }
+
+    void coalescedPreferencesWriteAndStaleNotificationsFence() {
+        auto backend = std::make_unique<DeferringMockBackend>();
+        auto *backendPtr = backend.get();
+        auto platform = std::make_unique<StubPlatformShim>();
+
+        AlkemioController ctrl(std::move(backend), std::move(platform));
+        ctrl.bootstrap();
+
+        // Rapid toggles coalesce into a single in-flight write + one trailing write with latest state.
+        ctrl.updatePreference(QStringLiteral("sendReadReceipts"), false);
+        ctrl.updatePreference(QStringLiteral("sendTypingIndicators"), false);
+        ctrl.updatePreference(QStringLiteral("playSound"), false);
+        QCOMPARE(backendPtr->prefWriteCalls, 1);
+
+        // Completing write #1 MUST NOT overwrite newer playSound=false; instead it flushes write #2.
+        backendPtr->pendingPrefCallbacks.takeFirst()();
+        QCOMPARE(backendPtr->prefWriteCalls, 2);
+        QCOMPARE(ctrl.preferences().playSound, false);
+        QCOMPARE(ctrl.preferences().sendTypingIndicators, false);
+
+        backendPtr->pendingPrefCallbacks.takeFirst()();
+        QCOMPARE(ctrl.preferences().sendReadReceipts, false);
+        QCOMPARE(ctrl.preferences().sendTypingIndicators, false);
+        QCOMPARE(ctrl.preferences().playSound, false);
+
+        // Stale notifications callback finishing AFTER sign-out MUST be dropped (never repopulates feed).
+        QVERIFY(!backendPtr->pendingNotifCallbacks.isEmpty());
+        ctrl.signOut();
+        QCOMPARE(ctrl.authState(), QStringLiteral("signed_out"));
+        while (!backendPtr->pendingNotifCallbacks.isEmpty()) {
+            backendPtr->pendingNotifCallbacks.takeFirst()();
+        }
+        QCOMPARE(ctrl.notifications()->rowCount(), 0);
+        QCOMPARE(ctrl.notifications()->unreadCount(), 0);
+    }
+
+    void groupNotificationBannerNoColonDoublePrefixAndHighlightDelta() {
+        auto backend = std::make_unique<MockAlkemioBackend>(true);
+        auto *backendPtr = backend.get();
+        auto platform = std::make_unique<StubPlatformShim>();
+        auto *notifPtr = platform->notifierRaw;
+
+        AlkemioController ctrl(std::move(backend), std::move(platform));
+        ctrl.bootstrap();
+        // Select a different room so room-core-team alerts are never suppressed by open-room focus.
+        ctrl.selectRoom(QStringLiteral("room-maya"));
+        notifPtr->shownNotifications.clear();
+
+        // 1. Group message containing a colon ("Deadline: Friday") must NOT double-prefix ("Deadline: Deadline: Friday").
+        QVector<RoomSummaryDto> updated = backendPtr->cachedConversations();
+        for (auto &r : updated) {
+            if (r.id == QLatin1String("room-core-team")) {
+                r.lastMessageId = QStringLiteral("msg-deadline-1");
+                r.lastMessagePreview = QStringLiteral("Deadline: Friday");
+                r.unreadCount += 1;
+            }
+        }
+        emit backendPtr->roomsUpdated(updated);
+        QCOMPARE(notifPtr->shownNotifications.size(), 1);
+        QCOMPARE(notifPtr->shownNotifications.first().title, QStringLiteral("Product Design & Launch"));
+        QCOMPARE(notifPtr->shownNotifications.first().body, QStringLiteral("Deadline: Friday"));
+
+        // 2. Under MentionsAndPeople, highlightCount staying 1 -> 1 must NOT trigger mentionsMe,
+        //    whereas highlightCount incrementing 1 -> 2 MUST trigger with clean preview.
+        notifPtr->shownNotifications.clear();
+        ctrl.updatePreference(QStringLiteral("notificationScope"), QStringLiteral("mentions"));
+        for (auto &r : updated) {
+            if (r.id == QLatin1String("room-core-team")) {
+                r.lastMessageId = QStringLiteral("msg-no-mention-2");
+                r.lastMessagePreview = QStringLiteral("Note: still no mention");
+                r.unreadCount += 1;
+                // highlightCount unchanged (1 -> 1)
+            }
+        }
+        emit backendPtr->roomsUpdated(updated);
+        QCOMPARE(notifPtr->shownNotifications.size(), 0);
+
+        for (auto &r : updated) {
+            if (r.id == QLatin1String("room-core-team")) {
+                r.lastMessageId = QStringLiteral("msg-mention-3");
+                r.lastMessagePreview = QStringLiteral("Deadline: Friday");
+                r.unreadCount += 1;
+                r.highlightCount += 1;
+            }
+        }
+        emit backendPtr->roomsUpdated(updated);
+        QCOMPARE(notifPtr->shownNotifications.size(), 1);
+        QCOMPARE(notifPtr->shownNotifications.first().body, QStringLiteral("Deadline: Friday"));
+    }
+
 #ifdef Q_OS_LINUX
     void linuxSecureStoreFallbackAndAutostartRoundTrip() {
         QTemporaryDir tempDir;
@@ -549,6 +850,25 @@ private slots:
         QVERIFY(liveRaw->quickSwitcherSearch(QStringLiteral("test")).isEmpty());
         const BadgeSummary badge = liveRaw->badgeSummary();
         QCOMPARE(badge.unreadMessages, 0);
+        QCOMPARE(liveRaw->effectiveBadgeCount(), 0);
+
+        // Slice 4 Rust bridge pure helpers work cleanly without network or auth.
+        const AppPreferencesDto defaultPrefs = liveRaw->appPreferences();
+        const auto dec = liveRaw->evaluateDesktopNotification(
+            defaultPrefs, RoomKind::Direct, QStringLiteral("Maya"), false, false,
+            QStringLiteral("Maya"), QStringLiteral("Hello!"), false, false, false, false);
+        QCOMPARE(dec.showBanner, true);
+        QCOMPARE(dec.playSound, true);
+
+        const auto groupDec = liveRaw->evaluateDesktopNotification(
+            defaultPrefs, RoomKind::Group, QStringLiteral("Core Team"), false, false,
+            QString(), QStringLiteral("Deadline: Friday"), false, false, false, false);
+        QCOMPARE(groupDec.showBanner, true);
+        QCOMPARE(groupDec.bannerBody, QStringLiteral("Deadline: Friday"));
+
+        const auto route = liveRaw->routePushUrl(
+            QStringLiteral("https://alkem.io/challenges/climate"), QStringLiteral("https://alkem.io"));
+        QCOMPARE(route.kind, PushRouteKind::OpenExternalUrl);
 
         // cancelLogin + shutdownSync must complete cleanly with zero hangs.
         liveRaw->cancelLogin();

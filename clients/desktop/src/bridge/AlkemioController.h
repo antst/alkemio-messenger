@@ -3,8 +3,10 @@
 #include "bridge/AlkemioBackend.h"
 #include "bridge/FolderListModel.h"
 #include "bridge/MemberListModel.h"
+#include "bridge/NotificationFeedModel.h"
 #include "bridge/QuickSwitcherModel.h"
 #include "bridge/RoomListModel.h"
+#include "bridge/SoundPlayer.h"
 #include "bridge/TimelineModel.h"
 #include "platform/PlatformShim.h"
 
@@ -35,8 +37,19 @@ class AlkemioController final : public QObject {
     Q_PROPERTY(RoomListModel *rooms READ rooms CONSTANT)
     Q_PROPERTY(FolderListModel *folders READ folders CONSTANT)
     Q_PROPERTY(QuickSwitcherModel *quickSwitcher READ quickSwitcher CONSTANT)
+    Q_PROPERTY(NotificationFeedModel *notifications READ notifications CONSTANT)
     Q_PROPERTY(TimelineModel *timeline READ timeline CONSTANT)
     Q_PROPERTY(MemberListModel *members READ members CONSTANT)
+
+    Q_PROPERTY(QString activeNavSection READ activeNavSection WRITE setActiveNavSection NOTIFY activeNavSectionChanged)
+    Q_PROPERTY(QVariantMap preferences READ preferencesMap NOTIFY preferencesChanged)
+    Q_PROPERTY(bool closeToTray READ closeToTray NOTIFY preferencesChanged)
+    Q_PROPERTY(bool trayAvailable READ trayAvailable CONSTANT)
+    Q_PROPERTY(QString sendKeyBehavior READ sendKeyBehavior NOTIFY preferencesChanged)
+    Q_PROPERTY(int effectiveBadgeCount READ effectiveBadgeCount NOTIFY windowTitleChanged)
+
+    Q_PROPERTY(QVariantMap selectedContactProfile READ selectedContactProfile NOTIFY selectedContactProfileChanged)
+    Q_PROPERTY(bool selectedContactProfileLoading READ selectedContactProfileLoading NOTIFY selectedContactProfileChanged)
 
     Q_PROPERTY(QString selectedFolderId READ selectedFolderId NOTIFY selectedFolderChanged)
     Q_PROPERTY(QString composerText READ composerText WRITE setComposerText NOTIFY composerTextChanged)
@@ -48,12 +61,21 @@ class AlkemioController final : public QObject {
 
     Q_PROPERTY(QString selectedRoomId READ selectedRoomId NOTIFY selectedRoomChanged)
     Q_PROPERTY(QString selectedRoomTitle READ selectedRoomTitle NOTIFY selectedRoomChanged)
+    Q_PROPERTY(QString selectedRoomTopic READ selectedRoomTopic NOTIFY selectedRoomChanged)
     Q_PROPERTY(QString selectedRoomSubtitle READ selectedRoomSubtitle NOTIFY selectedRoomChanged)
     Q_PROPERTY(QString selectedRoomMonogram READ selectedRoomMonogram NOTIFY selectedRoomChanged)
     Q_PROPERTY(int selectedRoomColorIndex READ selectedRoomColorIndex NOTIFY selectedRoomChanged)
     Q_PROPERTY(bool selectedRoomIsGroup READ selectedRoomIsGroup NOTIFY selectedRoomChanged)
     Q_PROPERTY(bool selectedRoomIsOnline READ selectedRoomIsOnline NOTIFY selectedRoomChanged)
+    Q_PROPERTY(QString selectedRoomPresenceLabel READ selectedRoomPresenceLabel NOTIFY selectedRoomChanged)
     Q_PROPERTY(bool selectedRoomIsAi READ selectedRoomIsAi NOTIFY selectedRoomChanged)
+    Q_PROPERTY(bool selectedRoomIsMuted READ selectedRoomIsMuted NOTIFY selectedRoomChanged)
+    Q_PROPERTY(bool selectedRoomIsPinned READ selectedRoomIsPinned NOTIFY selectedRoomChanged)
+    Q_PROPERTY(bool selectedRoomIsArchived READ selectedRoomIsArchived NOTIFY selectedRoomChanged)
+    Q_PROPERTY(bool selectedRoomCanEditInfo READ selectedRoomCanEditInfo NOTIFY selectedRoomChanged)
+    Q_PROPERTY(bool selectedRoomCanInvite READ selectedRoomCanInvite NOTIFY selectedRoomChanged)
+    Q_PROPERTY(bool selectedRoomCanResetConversation READ selectedRoomCanResetConversation NOTIFY selectedRoomChanged)
+    Q_PROPERTY(QStringList selectedRoomFolderIds READ selectedRoomFolderIds NOTIFY selectedRoomChanged)
     Q_PROPERTY(bool selectedRoomHasActiveCall READ selectedRoomHasActiveCall NOTIFY selectedRoomChanged)
     Q_PROPERTY(QString selectedRoomCallSummary READ selectedRoomCallSummary NOTIFY selectedRoomChanged)
 
@@ -81,7 +103,7 @@ public:
     bool isConnected() const { return m_syncStatus.kind == SyncStatusKind::Syncing; }
 
     QString themePreference() const { return m_themePreference; }
-    void setThemePreference(const QString &pref);
+    void setThemePreference(const QString &pref, bool isCliOverride = false);
     bool darkMode() const;
     bool reducedMotion() const;
     bool highContrast() const;
@@ -89,8 +111,22 @@ public:
     RoomListModel *rooms() { return &m_rooms; }
     FolderListModel *folders() { return &m_folders; }
     QuickSwitcherModel *quickSwitcher() { return &m_quickSwitcher; }
+    NotificationFeedModel *notifications() { return &m_notifications; }
     TimelineModel *timeline() { return &m_timeline; }
     MemberListModel *members() { return &m_members; }
+
+    QString activeNavSection() const { return m_activeNavSection; }
+    void setActiveNavSection(const QString &section);
+
+    QVariantMap preferencesMap() const;
+    AppPreferencesDto preferences() const { return m_preferences; }
+    bool closeToTray() const { return m_preferences.closeToTray; }
+    bool trayAvailable() const;
+    QString sendKeyBehavior() const;
+    int effectiveBadgeCount() const { return m_cachedEffectiveBadgeCount; }
+
+    QVariantMap selectedContactProfile() const { return m_selectedContactProfile; }
+    bool selectedContactProfileLoading() const { return m_selectedContactProfileLoading; }
 
     QString selectedFolderId() const { return m_selectedFolderId; }
     QString composerText() const { return m_composerText; }
@@ -103,12 +139,21 @@ public:
 
     QString selectedRoomId() const { return m_selectedRoomId; }
     QString selectedRoomTitle() const;
+    QString selectedRoomTopic() const;
     QString selectedRoomSubtitle() const;
     QString selectedRoomMonogram() const;
     int selectedRoomColorIndex() const;
     bool selectedRoomIsGroup() const;
     bool selectedRoomIsOnline() const;
+    QString selectedRoomPresenceLabel() const;
     bool selectedRoomIsAi() const;
+    bool selectedRoomIsMuted() const;
+    bool selectedRoomIsPinned() const;
+    bool selectedRoomIsArchived() const;
+    bool selectedRoomCanEditInfo() const;
+    bool selectedRoomCanInvite() const;
+    bool selectedRoomCanResetConversation() const;
+    QStringList selectedRoomFolderIds() const;
     bool selectedRoomHasActiveCall() const;
     QString selectedRoomCallSummary() const;
 
@@ -151,6 +196,25 @@ public:
     Q_INVOKABLE void toggleReaction(const QString &messageId, const QString &emojiKey);
     Q_INVOKABLE void loadOlderHistory();
     Q_INVOKABLE void toggleInspector(const QString &mode);
+    Q_INVOKABLE void toggleSelectedRoomMuted();
+    Q_INVOKABLE void toggleSelectedRoomPinned();
+    Q_INVOKABLE void toggleSelectedRoomArchived();
+    Q_INVOKABLE void refreshSelectedContactProfile();
+
+    Q_INVOKABLE void updatePreference(const QString &key, const QVariant &value);
+    Q_INVOKABLE void previewNotificationSound(const QString &soundKey);
+    Q_INVOKABLE void refreshNotificationsFeed(bool loadMore = false);
+    Q_INVOKABLE void openNotificationItem(const QString &notificationId, const QString &browserUrl);
+    Q_INVOKABLE void markAllNotificationsRead();
+    Q_INVOKABLE void openExternalUrl(const QString &url);
+    Q_INVOKABLE void handlePushUrl(const QString &rawUrl);
+    Q_INVOKABLE NotificationDecisionDto evaluateAndDispatchIncomingAlert(const QString &roomId,
+                                                                         const QString &senderName,
+                                                                         const QString &messagePreview,
+                                                                         bool mentionsMe,
+                                                                         bool isSelf,
+                                                                         bool windowFocused);
+
     Q_INVOKABLE void dismissToast();
     Q_INVOKABLE void showErrorToast(const BackendError &error);
 
@@ -159,6 +223,9 @@ signals:
     void serverChanged();
     void syncStateChanged();
     void appearanceChanged();
+    void activeNavSectionChanged();
+    void preferencesChanged();
+    void selectedContactProfileChanged();
     void selectedRoomChanged();
     void selectedFolderChanged();
     void composerTextChanged();
@@ -166,13 +233,19 @@ signals:
     void inspectorModeChanged();
     void windowTitleChanged();
     void toastChanged();
+    void windowActivateRequested();
+    void appQuitRequested();
 
 private:
     void setAuthState(const QString &state);
     void refreshRoomsAndSelection();
     void refreshFoldersAndBadges();
+    void applyLoadedPreferences(const AppPreferencesDto &prefs);
+    void flushPendingPreferencesWrite();
+    void dispatchIncomingRoomAlerts(const QVector<RoomSummaryDto> &rooms);
     void updateAppBadge();
     void showToastInternal(const QString &message, const QString &details = QString());
+    static QVariantMap profileToVariantMap(const ActorProfileDto &p);
 
     std::unique_ptr<AlkemioBackend> m_backend;
     std::unique_ptr<alkemio::platform::PlatformShim> m_platform;
@@ -180,8 +253,26 @@ private:
     RoomListModel m_rooms;
     FolderListModel m_folders;
     QuickSwitcherModel m_quickSwitcher;
+    NotificationFeedModel m_notifications;
     TimelineModel m_timeline;
     MemberListModel m_members;
+    SoundPlayer m_soundPlayer;
+
+    QString m_activeNavSection = QStringLiteral("chats");
+    AppPreferencesDto m_preferences;
+    bool m_prefsWriteInFlight = false;
+    bool m_prefsWritePending = false;
+    std::uint64_t m_prefsWriteSeq = 0;
+    std::uint64_t m_feedRequestGen = 0;
+    int m_cachedEffectiveBadgeCount = 0;
+    bool m_hasBaselineRoomsSnapshot = false;
+    QHash<QString, QString> m_lastSeenMessageByRoom;
+    QHash<QString, std::uint32_t> m_lastSeenUnreadByRoom;
+    QHash<QString, std::uint32_t> m_lastSeenHighlightByRoom;
+    bool m_cliThemeOverride = false;
+    QVariantMap m_selectedContactProfile;
+    bool m_selectedContactProfileLoading = false;
+    QString m_selectedContactProfileActorId;
 
     QString m_selectedFolderId = QStringLiteral("all");
     QString m_composerText;

@@ -74,6 +74,7 @@ public:
 
     virtual void setUnreadCount(int count) = 0;
     virtual int unreadCount() const = 0;
+    virtual bool isTrayAvailable() const { return false; }
 
     /// Guaranteed cross-desktop fallback: `"(3) Alkemio"` when count > 0, `"Alkemio"` at zero.
     static QString formatWindowTitle(int unreadCount, const QString &baseTitle = QStringLiteral("Alkemio")) {

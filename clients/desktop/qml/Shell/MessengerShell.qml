@@ -11,6 +11,19 @@ Item {
 
     signal openLightboxRequested(var items, int startIndex)
     signal openQuickSwitcherRequested()
+    signal openSettingsRequested(string tabId)
+
+    function openSettings(tabId) {
+        openSettingsRequested(tabId || "general")
+    }
+
+    function openNewFolderDialog() {
+        folderEditorDialog.openCreate("")
+    }
+
+    function openEditFolderDialog(folderId) {
+        folderEditorDialog.openEdit(folderId)
+    }
 
     function showVisualQaReactorAndHover() {
         qaShowcaseTimer.start()
@@ -27,6 +40,29 @@ Item {
         folderEditorDialog.openCreate("room-core-team")
     }
 
+    function showVisualQaNotificationsFeed() {
+        if (root.appController) {
+            root.appController.activeNavSection = "notifications"
+            root.appController.refreshNotificationsFeed(false)
+        }
+    }
+
+    function showVisualQaContactInfo() {
+        if (root.appController) {
+            root.appController.activeNavSection = "chats"
+            root.appController.selectRoom("room-maya")
+            root.appController.inspectorMode = "info"
+        }
+    }
+
+    function showVisualQaGroupInfo() {
+        if (root.appController) {
+            root.appController.activeNavSection = "chats"
+            root.appController.selectRoom("room-core-team")
+            root.appController.inspectorMode = "info"
+        }
+    }
+
     // Invoked exclusively by `--scene reactor` offscreen Visual QA (never started in normal usage).
     Timer {
         id: qaShowcaseTimer
@@ -38,7 +74,9 @@ Item {
             const lastItem = timelineListView.itemAtIndex(timelineListView.count - 1)
             if (midItem) {
                 timelineHoverToolbar.targetMessageId = "msg-maya-2"
-                timelineHoverToolbar.anchorRowY = midItem.mapToItem(timelineListView, 0, 12).y
+                timelineHoverToolbar.anchorRowY = midItem.mapToItem(timelineListView, 0, 0).y
+                timelineHoverToolbar.anchorRowHeight = midItem.height
+                timelineHoverToolbar.contentTrailingX = midItem.measuredContentTrailingX()
                 timelineHoverToolbar.active = true
             }
             // Anchor ReactorFlyout directly to the real measured `🎉 3` pill via ClarityFlyout math!
@@ -91,7 +129,7 @@ Item {
                     }
                 }
 
-                // Chats section active pill with unified unread badge
+                // Chats section pill with effective unread badge
                 Item {
                     Layout.alignment: Qt.AlignHCenter
                     Layout.preferredWidth: 44
@@ -100,10 +138,11 @@ Item {
                     ClarityButton {
                         anchors.fill: parent
                         variant: "icon"
-                        active: true
+                        active: !root.appController || root.appController.activeNavSection === "chats"
                         cornerRadius: ClarityTokens.radius_r10
                         iconSource: ClarityIcons.navChats
                         accessibleLabel: ClarityStrings.navChats
+                        onClicked: if (root.appController) root.appController.activeNavSection = "chats"
                     }
 
                     ClarityBadge {
@@ -111,22 +150,46 @@ Item {
                         anchors.right: parent.right
                         anchors.topMargin: -2
                         anchors.rightMargin: -2
-                        count: root.appController ? root.appController.rooms.totalUnreadMessages : 0
+                        count: root.appController ? root.appController.effectiveBadgeCount : 0
+                    }
+                }
+
+                // Alkemio In-App Notifications Feed bell with unread badge (Slice 4 / WP-UI4)
+                Item {
+                    Layout.alignment: Qt.AlignHCenter
+                    Layout.preferredWidth: 44
+                    Layout.preferredHeight: 44
+
+                    ClarityButton {
+                        objectName: "railNotificationsBtn"
+                        anchors.fill: parent
+                        variant: "icon"
+                        active: root.appController && root.appController.activeNavSection === "notifications"
+                        cornerRadius: ClarityTokens.radius_r10
+                        iconSource: ClarityIcons.navActivity
+                        accessibleLabel: ClarityStrings.feedTitle
+                        onClicked: if (root.appController) root.appController.activeNavSection = "notifications"
+                    }
+
+                    ClarityBadge {
+                        anchors.top: parent.top
+                        anchors.right: parent.right
+                        anchors.topMargin: -2
+                        anchors.rightMargin: -2
+                        count: (root.appController && root.appController.notifications)
+                               ? root.appController.notifications.unreadCount : 0
                     }
                 }
 
                 Item { Layout.fillHeight: true }
 
                 ClarityButton {
+                    objectName: "railSettingsBtn"
                     Layout.alignment: Qt.AlignHCenter
                     variant: "icon"
                     iconSource: ClarityIcons.navSettings
                     accessibleLabel: ClarityStrings.navSettings
-                    onClicked: {
-                        if (root.appController) {
-                            root.appController.themePreference = ClarityTokens.dark ? "light" : "dark"
-                        }
-                    }
+                    onClicked: root.openSettings("general")
                 }
 
                 ClarityAvatar {
@@ -148,8 +211,17 @@ Item {
             }
         }
 
+        // Alkemio In-App Notifications Feed full-pane view when rail bell is active
+        NotificationsFeedPane {
+            visible: root.appController && root.appController.activeNavSection === "notifications"
+            Layout.fillWidth: true
+            Layout.fillHeight: true
+            appController: root.appController
+        }
+
         // 2-4. Resizable SplitView (Sidebar | Active Canvas | Optional Inspector)
         SplitView {
+            visible: !root.appController || root.appController.activeNavSection === "chats"
             Layout.fillWidth: true
             Layout.fillHeight: true
             orientation: Qt.Horizontal
@@ -643,6 +715,7 @@ Item {
 
                         ListView {
                             id: timelineListView
+                            objectName: "timelineListView"
                             anchors.fill: parent
                             clip: true
                             cacheBuffer: 1600
@@ -652,25 +725,76 @@ Item {
                             model: root.appController ? root.appController.timeline : null
                             onContentYChanged: timelineHoverToolbar.hideImmediately()
 
+                            property bool pinnedToBottom: true
+                            property bool _adjustingGeometry: false
+
                             function updateBottomAnchor() {
-                                // Bottom-anchor short timelines naturally above the composer without
-                                // creating a QML binding loop on topMargin/contentHeight.
                                 const desired = Math.max(ClarityTokens.space_s12, height - contentHeight)
                                 if (Math.abs(topMargin - desired) > 0.5) {
+                                    _adjustingGeometry = true
                                     topMargin = desired
+                                    _adjustingGeometry = false
+                                }
+                            }
+
+                            function pinIfSticky() {
+                                updateBottomAnchor()
+                                if (pinnedToBottom && count > 0) {
+                                    _adjustingGeometry = true
+                                    positionViewAtEnd()
+                                    _adjustingGeometry = false
                                 }
                             }
 
                             function scrollToBottom() {
-                                updateBottomAnchor()
-                                if (count > 0) {
-                                    positionViewAtEnd()
+                                pinnedToBottom = true
+                                pinIfSticky()
+                            }
+
+                            onDraggingVerticallyChanged: {
+                                if (!draggingVertically && !_adjustingGeometry) {
+                                    pinnedToBottom = atYEnd
+                                }
+                            }
+                            onMovementEnded: {
+                                if (!_adjustingGeometry) {
+                                    pinnedToBottom = atYEnd
                                 }
                             }
 
-                            onCountChanged: Qt.callLater(scrollToBottom)
-                            onHeightChanged: Qt.callLater(updateBottomAnchor)
-                            onContentHeightChanged: Qt.callLater(scrollToBottom)
+                            ScrollBar.vertical: ScrollBar {
+                                id: timelineScrollBar
+                                policy: ScrollBar.AsNeeded
+                                onPositionChanged: {
+                                    if (pressed && !timelineListView._adjustingGeometry) {
+                                        timelineListView.pinnedToBottom = timelineListView.atYEnd
+                                    }
+                                }
+                            }
+
+                            Keys.onPressed: (event) => {
+                                if (event.key === Qt.Key_PageUp || event.key === Qt.Key_Up || event.key === Qt.Key_Home) {
+                                    timelineListView.pinnedToBottom = false
+                                } else if (event.key === Qt.Key_End) {
+                                    timelineListView.scrollToBottom()
+                                }
+                            }
+
+                            WheelHandler {
+                                onWheel: (event) => {
+                                    if (event.angleDelta.y > 0) {
+                                        timelineListView.pinnedToBottom = false
+                                    } else if (event.angleDelta.y < 0 && timelineListView.atYEnd) {
+                                        timelineListView.pinnedToBottom = true
+                                    }
+                                    event.accepted = false
+                                }
+                            }
+
+                            onCountChanged: Qt.callLater(pinIfSticky)
+                            onHeightChanged: pinIfSticky()
+                            onWidthChanged: Qt.callLater(pinIfSticky)
+                            onContentHeightChanged: Qt.callLater(pinIfSticky)
                             Component.onCompleted: Qt.callLater(scrollToBottom)
 
                             Connections {
@@ -684,6 +808,11 @@ Item {
                                 id: msgDelegate
                                 function firstReactionPillItem() {
                                     return reactionRepeater.count > 0 ? reactionRepeater.itemAt(0) : null
+                                }
+                                function measuredContentTrailingX() {
+                                    const contentW = Math.max(msgHeaderRow.implicitWidth, msgBodyText.paintedWidth)
+                                    return ClarityTokens.layout_timelineHorizontalPadding +
+                                           ClarityTokens.avatar_message + ClarityTokens.space_s12 + contentW
                                 }
                                 required property string messageId
                                 required property string senderName
@@ -749,8 +878,8 @@ Item {
 
                                         RowLayout {
                                             anchors.fill: parent
-                                            anchors.leftMargin: ClarityTokens.layout_rowGutter
-                                            anchors.rightMargin: ClarityTokens.layout_rowGutter
+                                            anchors.leftMargin: ClarityTokens.layout_timelineHorizontalPadding
+                                            anchors.rightMargin: ClarityTokens.layout_timelineHorizontalPadding
                                             spacing: ClarityTokens.space_s8
 
                                             Rectangle {
@@ -781,9 +910,24 @@ Item {
                                             onHoveredChanged: {
                                                 if (hovered) {
                                                     const pt = parent.mapToItem(timelineListView, 0, 0)
-                                                    timelineHoverToolbar.requestShow(msgDelegate.messageId, pt.y)
+                                                    timelineHoverToolbar.requestShow(
+                                                        msgDelegate.messageId,
+                                                        pt.y,
+                                                        parent.height,
+                                                        msgDelegate.measuredContentTrailingX())
                                                 } else {
-                                                    timelineHoverToolbar.requestHide()
+                                                    timelineHoverToolbar.requestHide(msgDelegate.messageId)
+                                                }
+                                            }
+                                        }
+
+                                        TapHandler {
+                                            acceptedButtons: Qt.RightButton
+                                            onTapped: {
+                                                if (!root.appController) return
+                                                const info = root.appController.timeline.messageInfo(msgDelegate.messageId)
+                                                if (info && info.messageId) {
+                                                    messageMoreMenu.openForMessage(parent, info)
                                                 }
                                             }
                                         }
@@ -797,12 +941,12 @@ Item {
                                             color: ClarityTokens.accent
                                         }
 
+                                        // Fluid 100% pane width inside 20 px horizontal padding (ADR-0013)
                                         Row {
                                             id: rowBody
-                                            x: ClarityTokens.layout_rowGutter
+                                            x: ClarityTokens.layout_timelineHorizontalPadding
                                             y: msgDelegate.isGroupStart ? ClarityTokens.space_s12 : ClarityTokens.space_s2
-                                            width: Math.min(parent.width - ClarityTokens.layout_rowGutter * 2,
-                                                            ClarityTokens.layout_textMeasure + ClarityTokens.avatar_message + ClarityTokens.space_s12)
+                                            width: Math.max(0, parent.width - ClarityTokens.layout_timelineHorizontalPadding * 2)
                                             spacing: ClarityTokens.space_s12
 
                                             Item {
@@ -830,11 +974,12 @@ Item {
                                             }
 
                                             Column {
-                                                width: Math.min(parent.width - ClarityTokens.avatar_message - ClarityTokens.space_s12,
-                                                                ClarityTokens.layout_textMeasure)
+                                                id: msgBodyCol
+                                                width: Math.max(0, parent.width - ClarityTokens.avatar_message - ClarityTokens.space_s12)
                                                 spacing: ClarityTokens.space_s4
 
                                                 Row {
+                                                    id: msgHeaderRow
                                                     visible: msgDelegate.isGroupStart
                                                     spacing: ClarityTokens.space_s8
 
@@ -854,6 +999,7 @@ Item {
                                                 }
 
                                                 Text {
+                                                    id: msgBodyText
                                                     visible: text.length > 0
                                                     width: parent.width
                                                     text: {
@@ -982,9 +1128,10 @@ Item {
                             id: reactorFlyout
                         }
 
+                        // Right-click & "More" message context menu with zero-travel quick-reaction strip
                         ClarityFlyout {
                             id: messageMoreMenu
-                            width: 190
+                            width: 224
                             property var targetInfo: ({})
 
                             function openForMessage(anchorItem, info) {
@@ -995,6 +1142,47 @@ Item {
                             ColumnLayout {
                                 width: parent.width
                                 spacing: ClarityTokens.space_s4
+
+                                // Zero-travel quick-reaction strip at top of message context menu
+                                RowLayout {
+                                    Layout.fillWidth: true
+                                    spacing: ClarityTokens.space_s2
+
+                                    Repeater {
+                                        model: ["\uD83D\uDC4D", "\u2764\uFE0F", "\uD83D\uDE02", "\uD83C\uDF89", "\uD83D\uDC40"]
+
+                                        ClarityButton {
+                                            required property string modelData
+                                            variant: "icon"
+                                            isEmoji: true
+                                            implicitWidth: 30
+                                            implicitHeight: 30
+                                            text: modelData
+                                            accessibleLabel: ClarityStrings.timelineReactionsAdd + " " + modelData
+                                            onClicked: {
+                                                if (root.appController && messageMoreMenu.targetInfo.messageId) {
+                                                    root.appController.toggleReaction(messageMoreMenu.targetInfo.messageId, modelData)
+                                                }
+                                                messageMoreMenu.close()
+                                            }
+                                        }
+                                    }
+
+                                    ClarityButton {
+                                        variant: "icon"
+                                        implicitWidth: 30
+                                        implicitHeight: 30
+                                        iconSource: ClarityIcons.actionPlus
+                                        accessibleLabel: ClarityStrings.timelineReactionsAdd
+                                        onClicked: messageMoreMenu.close()
+                                    }
+                                }
+
+                                Rectangle {
+                                    Layout.fillWidth: true
+                                    height: Clarity.hairline(Screen.devicePixelRatio)
+                                    color: ClarityTokens.separator
+                                }
 
                                 ClarityButton {
                                     Layout.fillWidth: true
@@ -1047,135 +1235,16 @@ Item {
                 }
             }
 
-            // 4. Optional Collapsible Trailing Inspector
-            Rectangle {
+            // 4. Optional Collapsible Trailing Inspector (Distinct 1-on-1 Contact Info vs Group Info)
+            ChatInfoInspector {
                 visible: root.inspectorOpen
                 SplitView.minimumWidth: ClarityTokens.layout_inspectorMinWidth
                 SplitView.preferredWidth: ClarityTokens.layout_inspectorDefaultWidth
                 SplitView.maximumWidth: ClarityTokens.layout_inspectorMaxWidth
                 SplitView.fillHeight: true
-                color: ClarityTokens.surfaceSidebar
-
-                ColumnLayout {
-                    anchors.fill: parent
-                    spacing: 0
-
-                    Item {
-                        Layout.fillWidth: true
-                        Layout.preferredHeight: ClarityTokens.layout_headerHeight
-
-                        RowLayout {
-                            anchors.fill: parent
-                            anchors.leftMargin: ClarityTokens.space_s16
-                            anchors.rightMargin: ClarityTokens.space_s12
-
-                            Text {
-                                Layout.fillWidth: true
-                                text: root.appController && root.appController.inspectorMode === "search"
-                                      ? ClarityStrings.inspectorSearch
-                                      : ClarityStrings.inspectorChatInfo
-                                color: ClarityTokens.textPrimary
-                                font.pixelSize: ClarityTokens.fontSize_title
-                                font.weight: ClarityTokens.fontWeight_title
-                            }
-
-                            ClarityButton {
-                                variant: "icon"
-                                iconSource: ClarityIcons.actionClose
-                                accessibleLabel: ClarityStrings.inspectorClose
-                                onClicked: if (root.appController) root.appController.setInspectorMode("")
-                            }
-                        }
-
-                        Rectangle {
-                            anchors.left: parent.left
-                            anchors.right: parent.right
-                            anchors.bottom: parent.bottom
-                            height: Clarity.hairline(Screen.devicePixelRatio)
-                            color: ClarityTokens.separator
-                        }
-                    }
-
-                    ColumnLayout {
-                        Layout.fillWidth: true
-                        Layout.fillHeight: true
-                        Layout.margins: ClarityTokens.space_s16
-                        spacing: ClarityTokens.space_s16
-
-                        ClarityAvatar {
-                            Layout.alignment: Qt.AlignHCenter
-                            monogram: root.appController ? root.appController.selectedRoomMonogram : ""
-                            colorIndex: root.appController ? root.appController.selectedRoomColorIndex : 0
-                            size: ClarityTokens.avatar_info
-                            ringColor: ClarityTokens.surfaceSidebar
-                        }
-
-                        Text {
-                            Layout.fillWidth: true
-                            horizontalAlignment: Text.AlignHCenter
-                            text: root.appController ? root.appController.selectedRoomTitle : ""
-                            color: ClarityTokens.textPrimary
-                            font.pixelSize: ClarityTokens.fontSize_title
-                            font.weight: ClarityTokens.fontWeight_title
-                        }
-
-                        Text {
-                            visible: root.appController && root.appController.members.count > 0
-                            text: ClarityStrings.format(ClarityStrings.headerPeopleCount, {
-                                count: root.appController ? root.appController.members.count : 0
-                            })
-                            color: ClarityTokens.textSecondary
-                            font.pixelSize: ClarityTokens.fontSize_caption
-                            font.weight: ClarityTokens.fontWeight_caption
-                        }
-
-                        ListView {
-                            Layout.fillWidth: true
-                            Layout.fillHeight: true
-                            clip: true
-                            model: root.appController ? root.appController.members : null
-
-                            delegate: Item {
-                                required property string displayName
-                                required property string avatarMonogram
-                                required property int avatarColorIndex
-                                required property string roleLabel
-                                required property bool isOnline
-
-                                width: ListView.view.width
-                                height: 40
-
-                                RowLayout {
-                                    anchors.fill: parent
-                                    spacing: ClarityTokens.space_s8
-
-                                    ClarityAvatar {
-                                        monogram: avatarMonogram
-                                        colorIndex: avatarColorIndex
-                                        size: ClarityTokens.avatar_compact
-                                        online: isOnline
-                                        ringColor: ClarityTokens.surfaceSidebar
-                                    }
-
-                                    Text {
-                                        Layout.fillWidth: true
-                                        text: displayName
-                                        color: ClarityTokens.textPrimary
-                                        font.pixelSize: ClarityTokens.fontSize_bodySmall
-                                        elide: Text.ElideRight
-                                    }
-
-                                    Text {
-                                        visible: roleLabel.length > 0
-                                        text: roleLabel
-                                        color: ClarityTokens.textTertiary
-                                        font.pixelSize: ClarityTokens.fontSize_caption
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
+                appController: root.appController
+                onOpenNewFolderRequested: (rid) => folderEditorDialog.openCreate(rid)
+                onSearchInChatRequested: if (root.appController) root.appController.inspectorMode = "search"
             }
         }
     }

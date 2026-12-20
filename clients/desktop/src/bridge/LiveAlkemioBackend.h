@@ -98,10 +98,41 @@ public:
     void setRoomPinned(const QString &roomId,
                        bool pinned,
                        std::function<void(BackendResult<Unit>)> cb) override;
+    void setRoomArchived(const QString &roomId,
+                         bool archived,
+                         std::function<void(BackendResult<Unit>)> cb) override;
     void openOrCreateDirect(const QString &peerActorId,
                             std::function<void(BackendResult<QString>)> cb) override;
     void fetchMediaPath(const QString &mxcUri,
                         std::function<void(BackendResult<QString>)> cb) override;
+
+    AppPreferencesDto appPreferences() const override;
+    void updateAppPreferences(const AppPreferencesDto &prefs,
+                              std::function<void(BackendResult<AppPreferencesDto>)> cb) override;
+    int effectiveBadgeCount() const override;
+
+    void listAlkemioNotifications(int first,
+                                  const QString &after,
+                                  std::function<void(BackendResult<AlkemioNotificationsPageDto>)> cb) override;
+    void markAlkemioNotificationsRead(const QStringList &ids,
+                                      std::function<void(BackendResult<int>)> cb) override;
+
+    void getActorProfile(const QString &actorId,
+                         std::function<void(BackendResult<ActorProfileDto>)> cb) override;
+    void getMyProfile(std::function<void(BackendResult<ActorProfileDto>)> cb) override;
+
+    NotificationDecisionDto evaluateDesktopNotification(const AppPreferencesDto &prefs,
+                                                        RoomKind roomKind,
+                                                        const QString &roomTitle,
+                                                        bool roomIsMuted,
+                                                        bool roomIsArchived,
+                                                        const QString &senderName,
+                                                        const QString &messagePreview,
+                                                        bool mentionsMe,
+                                                        bool isSelf,
+                                                        bool isOpenFocusedRoom,
+                                                        bool isInActiveCall) const override;
+    PushRouteTargetDto routePushUrl(const QString &rawUrl, const QString &homeserverUrl) const override;
 
     /// Cleanly drains worker tasks, signals Rust shutdown, and joins the event pump thread.
     void shutdownSync();

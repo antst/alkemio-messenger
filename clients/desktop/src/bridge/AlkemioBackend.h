@@ -116,15 +116,68 @@ public:
     virtual void setRoomPinned(const QString &roomId,
                                bool pinned,
                                std::function<void(BackendResult<Unit>)> cb) = 0;
+    virtual void setRoomArchived(const QString & /*roomId*/,
+                                 bool /*archived*/,
+                                 std::function<void(BackendResult<Unit>)> cb) {
+        cb(BackendResult<Unit>::ok(Unit{}));
+    }
     virtual void openOrCreateDirect(const QString &peerActorId,
                                     std::function<void(BackendResult<QString>)> cb) = 0;
     virtual void fetchMediaPath(const QString &mxcUri,
                                 std::function<void(BackendResult<QString>)> cb) = 0;
 
+    // Slice 4: App-local preferences, badge mode, Alkemio In-App Notifications Feed, and Actor Profiles
+    virtual AppPreferencesDto appPreferences() const { return {}; }
+    virtual void updateAppPreferences(const AppPreferencesDto &prefs,
+                                      std::function<void(BackendResult<AppPreferencesDto>)> cb) {
+        cb(BackendResult<AppPreferencesDto>::ok(prefs));
+    }
+    virtual int effectiveBadgeCount() const { return badgeSummary().unreadMessages; }
+
+    virtual void listAlkemioNotifications(int /*first*/,
+                                          const QString & /*after*/,
+                                          std::function<void(BackendResult<AlkemioNotificationsPageDto>)> cb) {
+        cb(BackendResult<AlkemioNotificationsPageDto>::ok(AlkemioNotificationsPageDto{}));
+    }
+    virtual void markAlkemioNotificationsRead(const QStringList & /*ids*/,
+                                              std::function<void(BackendResult<int>)> cb) {
+        cb(BackendResult<int>::ok(0));
+    }
+
+    virtual void getActorProfile(const QString & /*actorId*/,
+                                 std::function<void(BackendResult<ActorProfileDto>)> cb) {
+        cb(BackendResult<ActorProfileDto>::err(BackendError{ErrorKind::NotFound, QStringLiteral("profile unavailable"), 0}));
+    }
+    virtual void getMyProfile(std::function<void(BackendResult<ActorProfileDto>)> cb) {
+        cb(BackendResult<ActorProfileDto>::err(BackendError{ErrorKind::NotFound, QStringLiteral("profile unavailable"), 0}));
+    }
+
+    virtual NotificationDecisionDto evaluateDesktopNotification(const AppPreferencesDto & /*prefs*/,
+                                                                RoomKind /*roomKind*/,
+                                                                const QString & /*roomTitle*/,
+                                                                bool /*roomIsMuted*/,
+                                                                bool /*roomIsArchived*/,
+                                                                const QString & /*senderName*/,
+                                                                const QString & /*messagePreview*/,
+                                                                bool /*mentionsMe*/,
+                                                                bool /*isSelf*/,
+                                                                bool /*isOpenFocusedRoom*/,
+                                                                bool /*isInActiveCall*/) const {
+        return {};
+    }
+
+    virtual PushRouteTargetDto routePushUrl(const QString &rawUrl, const QString & /*homeserverUrl*/) const {
+        if (rawUrl.startsWith(QLatin1String("https://")) || rawUrl.startsWith(QLatin1String("http://"))) {
+            return {PushRouteKind::OpenExternalUrl, {}, rawUrl};
+        }
+        return {};
+    }
+
 signals:
     void syncStatusChanged(SyncStatusDto status);
     void roomsUpdated(const QVector<RoomSummaryDto> &rooms);
     void chatFoldersChanged();
+    void appPreferencesChanged(const alkemio::bridge::AppPreferencesDto &prefs);
     void timelineUpdated(const QString &roomId);
     void membersUpdated(const QString &roomId);
     void sessionChanged(bool authenticated);

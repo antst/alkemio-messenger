@@ -6,13 +6,46 @@ import Alkemio.App
 ApplicationWindow {
     id: window
 
-    visible: true
-    width: 1280
-    height: 820
+    visible: typeof AlkemioStartMinimized === "undefined" ? true : !AlkemioStartMinimized
+    width: (typeof AlkemioInitialWidth !== "undefined" && AlkemioInitialWidth > 0) ? AlkemioInitialWidth : 1280
+    height: (typeof AlkemioInitialHeight !== "undefined" && AlkemioInitialHeight > 0) ? AlkemioInitialHeight : 820
     minimumWidth: 1040
     minimumHeight: 620
     title: AlkemioApp ? AlkemioApp.windowTitle : ClarityStrings.appName
     color: ClarityTokens.surfaceCanvas
+
+    property bool explicitQuitRequested: false
+
+    // Close-to-tray behavior ONLY when a real system tray icon is available (Slice 4 / WP-UI4).
+    // On real close/exit, also close standalone SettingsWindow so no orphan window remains.
+    onClosing: (close) => {
+        if (!explicitQuitRequested && AlkemioApp && AlkemioApp.authState === "ready" &&
+            AlkemioApp.closeToTray && AlkemioApp.trayAvailable) {
+            close.accepted = false
+            window.hide()
+            return
+        }
+        settingsWindow.close()
+    }
+
+    Connections {
+        target: AlkemioApp
+        function onAuthStateChanged() {
+            if (!AlkemioApp || AlkemioApp.authState !== "ready") {
+                settingsWindow.close()
+            }
+        }
+        function onWindowActivateRequested() {
+            window.show()
+            window.raise()
+            window.requestActivate()
+        }
+        function onAppQuitRequested() {
+            window.explicitQuitRequested = true
+            settingsWindow.close()
+            Qt.quit()
+        }
+    }
 
     // Sync generated `ClarityTokens` & runtime `Clarity` from OS/user theme preferences.
     Binding {
@@ -98,8 +131,15 @@ ApplicationWindow {
         onActivated: if (AlkemioApp && AlkemioApp.authState === "ready") AlkemioApp.toggleInspector("info")
     }
     Shortcut {
+        sequence: ClarityCommands.chord_openSettings
+        onActivated: if (AlkemioApp && AlkemioApp.authState === "ready") settingsWindow.openToTab("general")
+    }
+    Shortcut {
         sequence: ClarityCommands.chord_quitApp
-        onActivated: Qt.quit()
+        onActivated: {
+            window.explicitQuitRequested = true
+            Qt.quit()
+        }
     }
 
     SignInView {
@@ -115,6 +155,24 @@ ApplicationWindow {
         appController: AlkemioApp
         onOpenLightboxRequested: (items, idx) => rootLightbox.openAt(items, idx)
         onOpenQuickSwitcherRequested: quickSwitcherOverlay.show("")
+        onOpenSettingsRequested: (tabId) => settingsWindow.openToTab(tabId)
+    }
+
+    // Separate non-modal Settings Window (`Ctrl+,`, Slice 4 / WP-UI4)
+    SettingsDialog {
+        id: settingsWindow
+        objectName: "settingsWindow"
+        appController: AlkemioApp
+        onNewFolderRequested: {
+            window.show()
+            window.raise()
+            shellView.openNewFolderDialog()
+        }
+        onEditFolderRequested: (folderId) => {
+            window.show()
+            window.raise()
+            shellView.openEditFolderDialog(folderId)
+        }
     }
 
     // In-window 640 px Quick Switcher Palette (`Ctrl+K`, Clarity §3.9 & §6.9)
@@ -165,6 +223,16 @@ ApplicationWindow {
             quickSwitcherOverlay.show("")
         } else if (AlkemioInitialScene === "foldereditor") {
             shellView.showVisualQaFolderEditor()
+        } else if (AlkemioInitialScene === "settings-general") {
+            settingsWindow.openToTab("general")
+        } else if (AlkemioInitialScene === "settings-notifications") {
+            settingsWindow.openToTab("notifications")
+        } else if (AlkemioInitialScene === "notifications-feed") {
+            shellView.showVisualQaNotificationsFeed()
+        } else if (AlkemioInitialScene === "contact-info") {
+            shellView.showVisualQaContactInfo()
+        } else if (AlkemioInitialScene === "group-info") {
+            shellView.showVisualQaGroupInfo()
         }
     }
 

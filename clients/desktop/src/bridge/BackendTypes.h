@@ -127,6 +127,7 @@ struct RoomSummaryDto {
     bool canInvite = false;
     bool canKickBan = false;
     bool canManageRoles = false;
+    bool canResetConversation = false;
 };
 
 struct TimelineItemDto {
@@ -215,6 +216,137 @@ struct QuickSwitcherItemDto {
     int unreadCount = 0;
     bool isMuted = false;
     std::uint32_t matchScore = 0;
+};
+
+enum class SendKeyBehavior {
+    Enter,
+    ModifierEnter,
+};
+
+enum class AppearancePreference {
+    System,
+    Light,
+    Dark,
+};
+
+enum class NotificationScope {
+    AllMessages,
+    MentionsAndPeople,
+    Nothing,
+};
+
+enum class NotificationSound {
+    Default,
+    Pop,
+    Bell,
+    Soft,
+    None,
+};
+
+enum class AppBadgeMode {
+    UnreadMessages,
+    UnreadChats,
+    Off,
+};
+
+struct AppPreferencesDto {
+    SendKeyBehavior sendKey = SendKeyBehavior::Enter;
+    bool showLinkPreviews = true;
+    bool showArchivedChats = false;
+    AppearancePreference appearance = AppearancePreference::System;
+    bool closeToTray = true;
+    bool launchAtLogin = false;
+    bool sendReadReceipts = true;
+    bool sendTypingIndicators = true;
+    bool notificationsEnabled = true;
+    NotificationScope notificationScope = NotificationScope::AllMessages;
+    bool showMessagePreview = true;
+    bool playSound = true;
+    NotificationSound sound = NotificationSound::Default;
+    bool playSoundInOpenChat = false;
+    bool muteSoundsInCall = true;
+    AppBadgeMode badgeMode = AppBadgeMode::UnreadMessages;
+
+    bool operator==(const AppPreferencesDto &other) const = default;
+};
+
+struct NotificationDecisionDto {
+    bool showBanner = false;
+    bool playSound = false;
+    NotificationSound sound = NotificationSound::None;
+    QString bannerTitle;
+    QString bannerBody;
+};
+
+struct AlkemioNotificationItemDto {
+    QString id;
+    QString category;
+    QString kind;
+    QString title;
+    QString body;
+    QString actorName;
+    QString actorAvatarMxc;
+    QString actorAvatarMonogram;
+    std::uint8_t actorAvatarColorIndex = 0;
+    bool isRead = false;
+    std::int64_t createdAtMs = 0;
+    QString browserUrl;
+};
+
+struct AlkemioNotificationsPageDto {
+    QVector<AlkemioNotificationItemDto> items;
+    int unreadCount = 0;
+    QString endCursor;
+    bool hasNextPage = false;
+};
+
+enum class PushRouteKind {
+    None,
+    OpenChat,
+    OpenExternalUrl,
+};
+
+struct PushRouteTargetDto {
+    PushRouteKind kind = PushRouteKind::None;
+    QString roomUuid;
+    QString url;
+};
+
+enum class ActorKind {
+    User,
+    Agent,
+    Organization,
+    Generic,
+};
+
+struct ActorLinkDto {
+    QString id;
+    QString role;
+    QString uri;
+    QString title;
+    QString description;
+    int sortOrder = 0;
+};
+
+struct ActorProfileDto {
+    QString id;
+    bool isSelf = false;
+    QString actorType;
+    ActorKind kind = ActorKind::User;
+    QString handle;
+    QString displayName;
+    QString tagline;
+    QString description;
+    QString avatarMxcUri;
+    QString avatarMonogram;
+    std::uint8_t avatarColorIndex = 0;
+    QString locationDisplay;
+    QString email;
+    QString phone;
+    QString website;
+    QStringList skills;
+    QStringList keywords;
+    QVector<ActorLinkDto> links;
 };
 
 } // namespace alkemio::bridge

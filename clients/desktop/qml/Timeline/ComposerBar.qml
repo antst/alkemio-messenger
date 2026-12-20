@@ -192,10 +192,13 @@ Rectangle {
             }
         }
 
-        // Main input row (symmetric 12 px insets, radius-14 field, 32 px circular Send)
+        // Main input row (fluid 100% pane width inside 20 px horizontal padding; outer Attach & Send)
         RowLayout {
             Layout.fillWidth: true
-            Layout.margins: ClarityTokens.space_s12
+            Layout.topMargin: ClarityTokens.space_s12
+            Layout.bottomMargin: ClarityTokens.space_s12
+            Layout.leftMargin: ClarityTokens.layout_timelineHorizontalPadding
+            Layout.rightMargin: ClarityTokens.layout_timelineHorizontalPadding
             spacing: ClarityTokens.space_s8
 
             ClarityButton {
@@ -266,10 +269,14 @@ Rectangle {
                                         root.appController.cancelComposerAction()
                                         event.accepted = true
                                     }
-                                } else if ((event.key === Qt.Key_Return || event.key === Qt.Key_Enter) &&
-                                           !(event.modifiers & Qt.ShiftModifier)) {
-                                    root.sendCurrent()
-                                    event.accepted = true
+                                } else if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter) {
+                                    const modifierMode = root.appController && root.appController.sendKeyBehavior === "modifier_enter"
+                                    const hasModifier = Boolean(event.modifiers & (Qt.ControlModifier | Qt.MetaModifier))
+                                    const hasShift = Boolean(event.modifiers & Qt.ShiftModifier)
+                                    if (modifierMode ? hasModifier : !hasShift) {
+                                        root.sendCurrent()
+                                        event.accepted = true
+                                    }
                                 }
                             }
                         }

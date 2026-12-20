@@ -196,6 +196,7 @@ RoomSummaryDto mapRoomSummary(const cb::CppRoomSummary &r) {
     out.canInvite = r.can_invite;
     out.canKickBan = r.can_kick_ban;
     out.canManageRoles = r.can_manage_roles;
+    out.canResetConversation = r.can_reset_conversation;
     return out;
 }
 
@@ -315,6 +316,178 @@ RoomMemberDto mapRoomMember(const cb::CppRoomMember &m) {
         .role = mapMemberRole(m.role),
         .presence = mapPresence(m.presence),
     };
+}
+
+cb::CppRoomKind toCppRoomKind(RoomKind k) {
+    switch (k) {
+    case RoomKind::Direct: return cb::CppRoomKind::Direct;
+    case RoomKind::Group: return cb::CppRoomKind::Group;
+    case RoomKind::Updates: return cb::CppRoomKind::Updates;
+    case RoomKind::Comments: return cb::CppRoomKind::Comments;
+    case RoomKind::Discussion: return cb::CppRoomKind::Discussion;
+    }
+    return cb::CppRoomKind::Direct;
+}
+
+AppPreferencesDto mapPreferences(const cb::CppAppPreferences &p) {
+    AppPreferencesDto out;
+    out.sendKey = (p.send_key == cb::CppSendKeyBehavior::ModifierEnter)
+                      ? SendKeyBehavior::ModifierEnter
+                      : SendKeyBehavior::Enter;
+    out.showLinkPreviews = p.show_link_previews;
+    out.showArchivedChats = p.show_archived_chats;
+    switch (p.appearance) {
+    case cb::CppAppearancePreference::System: out.appearance = AppearancePreference::System; break;
+    case cb::CppAppearancePreference::Light: out.appearance = AppearancePreference::Light; break;
+    case cb::CppAppearancePreference::Dark: out.appearance = AppearancePreference::Dark; break;
+    }
+    out.closeToTray = p.close_to_tray;
+    out.launchAtLogin = p.launch_at_login;
+    out.sendReadReceipts = p.send_read_receipts;
+    out.sendTypingIndicators = p.send_typing_indicators;
+    out.notificationsEnabled = p.notifications_enabled;
+    switch (p.notification_scope) {
+    case cb::CppNotificationScope::AllMessages: out.notificationScope = NotificationScope::AllMessages; break;
+    case cb::CppNotificationScope::MentionsAndPeople: out.notificationScope = NotificationScope::MentionsAndPeople; break;
+    case cb::CppNotificationScope::Nothing: out.notificationScope = NotificationScope::Nothing; break;
+    }
+    out.showMessagePreview = p.show_message_preview;
+    out.playSound = p.play_sound;
+    switch (p.sound) {
+    case cb::CppNotificationSound::Default: out.sound = NotificationSound::Default; break;
+    case cb::CppNotificationSound::Pop: out.sound = NotificationSound::Pop; break;
+    case cb::CppNotificationSound::Bell: out.sound = NotificationSound::Bell; break;
+    case cb::CppNotificationSound::Soft: out.sound = NotificationSound::Soft; break;
+    case cb::CppNotificationSound::None: out.sound = NotificationSound::None; break;
+    }
+    out.playSoundInOpenChat = p.play_sound_in_open_chat;
+    out.muteSoundsInCall = p.mute_sounds_in_call;
+    switch (p.badge_mode) {
+    case cb::CppAppBadgeMode::UnreadMessages: out.badgeMode = AppBadgeMode::UnreadMessages; break;
+    case cb::CppAppBadgeMode::UnreadChats: out.badgeMode = AppBadgeMode::UnreadChats; break;
+    case cb::CppAppBadgeMode::Off: out.badgeMode = AppBadgeMode::Off; break;
+    }
+    return out;
+}
+
+cb::CppAppPreferences toCppPreferences(const AppPreferencesDto &p) {
+    cb::CppAppPreferences out{};
+    out.send_key = (p.sendKey == SendKeyBehavior::ModifierEnter)
+                       ? cb::CppSendKeyBehavior::ModifierEnter
+                       : cb::CppSendKeyBehavior::Enter;
+    out.show_link_previews = p.showLinkPreviews;
+    out.show_archived_chats = p.showArchivedChats;
+    switch (p.appearance) {
+    case AppearancePreference::System: out.appearance = cb::CppAppearancePreference::System; break;
+    case AppearancePreference::Light: out.appearance = cb::CppAppearancePreference::Light; break;
+    case AppearancePreference::Dark: out.appearance = cb::CppAppearancePreference::Dark; break;
+    }
+    out.close_to_tray = p.closeToTray;
+    out.launch_at_login = p.launchAtLogin;
+    out.send_read_receipts = p.sendReadReceipts;
+    out.send_typing_indicators = p.sendTypingIndicators;
+    out.notifications_enabled = p.notificationsEnabled;
+    switch (p.notificationScope) {
+    case NotificationScope::AllMessages: out.notification_scope = cb::CppNotificationScope::AllMessages; break;
+    case NotificationScope::MentionsAndPeople: out.notification_scope = cb::CppNotificationScope::MentionsAndPeople; break;
+    case NotificationScope::Nothing: out.notification_scope = cb::CppNotificationScope::Nothing; break;
+    }
+    out.show_message_preview = p.showMessagePreview;
+    out.play_sound = p.playSound;
+    switch (p.sound) {
+    case NotificationSound::Default: out.sound = cb::CppNotificationSound::Default; break;
+    case NotificationSound::Pop: out.sound = cb::CppNotificationSound::Pop; break;
+    case NotificationSound::Bell: out.sound = cb::CppNotificationSound::Bell; break;
+    case NotificationSound::Soft: out.sound = cb::CppNotificationSound::Soft; break;
+    case NotificationSound::None: out.sound = cb::CppNotificationSound::None; break;
+    }
+    out.play_sound_in_open_chat = p.playSoundInOpenChat;
+    out.mute_sounds_in_call = p.muteSoundsInCall;
+    switch (p.badgeMode) {
+    case AppBadgeMode::UnreadMessages: out.badge_mode = cb::CppAppBadgeMode::UnreadMessages; break;
+    case AppBadgeMode::UnreadChats: out.badge_mode = cb::CppAppBadgeMode::UnreadChats; break;
+    case AppBadgeMode::Off: out.badge_mode = cb::CppAppBadgeMode::Off; break;
+    }
+    return out;
+}
+
+NotificationSound mapSound(cb::CppNotificationSound s) {
+    switch (s) {
+    case cb::CppNotificationSound::Default: return NotificationSound::Default;
+    case cb::CppNotificationSound::Pop: return NotificationSound::Pop;
+    case cb::CppNotificationSound::Bell: return NotificationSound::Bell;
+    case cb::CppNotificationSound::Soft: return NotificationSound::Soft;
+    case cb::CppNotificationSound::None: return NotificationSound::None;
+    }
+    return NotificationSound::None;
+}
+
+AlkemioNotificationsPageDto mapNotificationsPage(const cb::CppAlkemioNotificationsPage &page) {
+    AlkemioNotificationsPageDto out;
+    out.unreadCount = static_cast<int>(page.unread_count);
+    out.endCursor = toQString(page.end_cursor);
+    out.hasNextPage = page.has_next_page;
+    out.items.reserve(static_cast<qsizetype>(page.items.size()));
+    for (const auto &it : page.items) {
+        out.items.append(AlkemioNotificationItemDto{
+            .id = toQString(it.id),
+            .category = toQString(it.category),
+            .kind = toQString(it.kind),
+            .title = toQString(it.title),
+            .body = toQString(it.body),
+            .actorName = toQString(it.actor_name),
+            .actorAvatarMxc = toQString(it.actor_avatar_mxc),
+            .actorAvatarMonogram = toQString(it.actor_avatar_monogram),
+            .actorAvatarColorIndex = it.actor_avatar_color_index,
+            .isRead = it.is_read,
+            .createdAtMs = it.created_at_ms,
+            .browserUrl = toQString(it.browser_url),
+        });
+    }
+    return out;
+}
+
+ActorKind mapActorKind(cb::CppActorKind k) {
+    switch (k) {
+    case cb::CppActorKind::User: return ActorKind::User;
+    case cb::CppActorKind::Agent: return ActorKind::Agent;
+    case cb::CppActorKind::Organization: return ActorKind::Organization;
+    case cb::CppActorKind::Generic: return ActorKind::Generic;
+    }
+    return ActorKind::User;
+}
+
+ActorProfileDto mapActorProfile(const cb::CppActorProfile &p) {
+    ActorProfileDto out;
+    out.id = toQString(p.id);
+    out.isSelf = p.is_self;
+    out.actorType = toQString(p.actor_type);
+    out.kind = mapActorKind(p.kind);
+    out.handle = toQString(p.handle);
+    out.displayName = toQString(p.display_name);
+    out.tagline = toQString(p.tagline);
+    out.description = toQString(p.description);
+    out.avatarMxcUri = toQString(p.avatar_mxc_uri);
+    out.avatarMonogram = toQString(p.avatar_monogram);
+    out.avatarColorIndex = p.avatar_color_index;
+    out.locationDisplay = toQString(p.location_display);
+    out.email = toQString(p.email);
+    out.phone = toQString(p.phone);
+    out.website = toQString(p.website);
+    out.skills = toQStringList(p.skills);
+    out.keywords = toQStringList(p.keywords);
+    out.links.reserve(static_cast<qsizetype>(p.links.size()));
+    for (const auto &l : p.links) {
+        out.links.append(ActorLinkDto{
+            .id = toQString(l.id),
+            .role = toQString(l.role),
+            .uri = toQString(l.uri),
+            .title = toQString(l.title),
+            .description = toQString(l.description),
+            .sortOrder = l.sort_order,
+        });
+    }
+    return out;
 }
 
 QString sanitizeHostForDir(const QString &serverUrl) {
@@ -511,6 +684,9 @@ void LiveAlkemioBackend::dispatchCoreEvent(const std::shared_ptr<ClientInstance>
         break;
     case cb::CppCoreEventKind::ChatFoldersChanged:
         emit chatFoldersChanged();
+        break;
+    case cb::CppCoreEventKind::AppPreferencesChanged:
+        emit appPreferencesChanged(mapPreferences(ev.preferences));
         break;
     case cb::CppCoreEventKind::TimelineUpdated:
     case cb::CppCoreEventKind::OutboxUpdated:
@@ -1286,6 +1462,276 @@ void LiveAlkemioBackend::setRoomPinned(const QString &roomId,
             self, [cbFn = std::move(cbFn)]() { cbFn(BackendResult<Unit>::ok(Unit{})); },
             Qt::QueuedConnection);
     });
+}
+
+void LiveAlkemioBackend::setRoomArchived(const QString &roomId,
+                                         bool archived,
+                                         std::function<void(BackendResult<Unit>)> cbFn) {
+    std::shared_ptr<ClientInstance> inst;
+    {
+        QMutexLocker locker(&m_clientMutex);
+        inst = m_client;
+    }
+    if (!inst) {
+        cbFn(BackendResult<Unit>::err(BackendError{ErrorKind::Unauthenticated, QStringLiteral("not signed in"), 0}));
+        return;
+    }
+    QPointer<LiveAlkemioBackend> self(this);
+    m_workerPool.start([self, inst, roomId, archived, cbFn = std::move(cbFn)]() mutable {
+        const auto res = inst->client->set_room_archived(roomId.toStdString(), archived);
+        if (res.error.has_error) {
+            const auto err = mapError(res.error);
+            QMetaObject::invokeMethod(
+                self, [cbFn = std::move(cbFn), err]() { cbFn(BackendResult<Unit>::err(err)); },
+                Qt::QueuedConnection);
+            return;
+        }
+        QMetaObject::invokeMethod(
+            self, [cbFn = std::move(cbFn)]() { cbFn(BackendResult<Unit>::ok(Unit{})); },
+            Qt::QueuedConnection);
+    });
+}
+
+AppPreferencesDto LiveAlkemioBackend::appPreferences() const {
+    std::shared_ptr<ClientInstance> inst;
+    {
+        QMutexLocker locker(&m_clientMutex);
+        inst = m_client;
+    }
+    if (!inst) {
+        return {};
+    }
+    const auto res = inst->client->app_preferences();
+    if (res.error.has_error) {
+        return {};
+    }
+    return mapPreferences(res.preferences);
+}
+
+void LiveAlkemioBackend::updateAppPreferences(const AppPreferencesDto &prefs,
+                                              std::function<void(BackendResult<AppPreferencesDto>)> cbFn) {
+    std::shared_ptr<ClientInstance> inst;
+    {
+        QMutexLocker locker(&m_clientMutex);
+        inst = m_client;
+    }
+    if (!inst) {
+        cbFn(BackendResult<AppPreferencesDto>::ok(prefs));
+        return;
+    }
+    const auto cppPrefs = toCppPreferences(prefs);
+    QPointer<LiveAlkemioBackend> self(this);
+    m_workerPool.start([self, inst, cppPrefs, cbFn = std::move(cbFn)]() mutable {
+        const auto res = inst->client->update_app_preferences(cppPrefs);
+        if (res.error.has_error) {
+            const auto err = mapError(res.error);
+            QMetaObject::invokeMethod(
+                self, [cbFn = std::move(cbFn), err]() { cbFn(BackendResult<AppPreferencesDto>::err(err)); },
+                Qt::QueuedConnection);
+            return;
+        }
+        const auto mapped = mapPreferences(res.preferences);
+        QMetaObject::invokeMethod(
+            self,
+            [self, cbFn = std::move(cbFn), mapped]() {
+                if (self) emit self->appPreferencesChanged(mapped);
+                cbFn(BackendResult<AppPreferencesDto>::ok(mapped));
+            },
+            Qt::QueuedConnection);
+    });
+}
+
+int LiveAlkemioBackend::effectiveBadgeCount() const {
+    std::shared_ptr<ClientInstance> inst;
+    {
+        QMutexLocker locker(&m_clientMutex);
+        inst = m_client;
+    }
+    if (!inst) {
+        return 0;
+    }
+    const auto res = inst->client->effective_badge_count();
+    return res.error.has_error ? 0 : static_cast<int>(res.value);
+}
+
+void LiveAlkemioBackend::listAlkemioNotifications(int first,
+                                                  const QString &after,
+                                                  std::function<void(BackendResult<AlkemioNotificationsPageDto>)> cbFn) {
+    std::shared_ptr<ClientInstance> inst;
+    {
+        QMutexLocker locker(&m_clientMutex);
+        inst = m_client;
+    }
+    if (!inst) {
+        cbFn(BackendResult<AlkemioNotificationsPageDto>::err(
+            BackendError{ErrorKind::Unauthenticated, QStringLiteral("not signed in"), 0}));
+        return;
+    }
+    QPointer<LiveAlkemioBackend> self(this);
+    m_workerPool.start([self, inst, first, after, cbFn = std::move(cbFn)]() mutable {
+        const auto res = inst->client->list_alkemio_notifications(
+            static_cast<std::uint32_t>(qMax(1, first)), after.toStdString());
+        if (res.error.has_error) {
+            const auto err = mapError(res.error);
+            QMetaObject::invokeMethod(
+                self, [cbFn = std::move(cbFn), err]() { cbFn(BackendResult<AlkemioNotificationsPageDto>::err(err)); },
+                Qt::QueuedConnection);
+            return;
+        }
+        auto mapped = mapNotificationsPage(res.page);
+        QMetaObject::invokeMethod(
+            self,
+            [cbFn = std::move(cbFn), mapped = std::move(mapped)]() {
+                cbFn(BackendResult<AlkemioNotificationsPageDto>::ok(mapped));
+            },
+            Qt::QueuedConnection);
+    });
+}
+
+void LiveAlkemioBackend::markAlkemioNotificationsRead(const QStringList &ids,
+                                                      std::function<void(BackendResult<int>)> cbFn) {
+    std::shared_ptr<ClientInstance> inst;
+    {
+        QMutexLocker locker(&m_clientMutex);
+        inst = m_client;
+    }
+    if (!inst) {
+        cbFn(BackendResult<int>::ok(0));
+        return;
+    }
+    QPointer<LiveAlkemioBackend> self(this);
+    m_workerPool.start([self, inst, ids, cbFn = std::move(cbFn)]() mutable {
+        std::vector<rust::String> rustIds;
+        rustIds.reserve(static_cast<std::size_t>(ids.size()));
+        for (const auto &id : ids) {
+            rustIds.emplace_back(id.toStdString());
+        }
+        const rust::Slice<const rust::String> slice(rustIds.data(), rustIds.size());
+        const auto res = inst->client->mark_alkemio_notifications_read(slice);
+        if (res.error.has_error) {
+            const auto err = mapError(res.error);
+            QMetaObject::invokeMethod(
+                self, [cbFn = std::move(cbFn), err]() { cbFn(BackendResult<int>::err(err)); },
+                Qt::QueuedConnection);
+            return;
+        }
+        const int count = static_cast<int>(res.value);
+        QMetaObject::invokeMethod(
+            self, [cbFn = std::move(cbFn), count]() { cbFn(BackendResult<int>::ok(count)); },
+            Qt::QueuedConnection);
+    });
+}
+
+void LiveAlkemioBackend::getActorProfile(const QString &actorId,
+                                         std::function<void(BackendResult<ActorProfileDto>)> cbFn) {
+    std::shared_ptr<ClientInstance> inst;
+    {
+        QMutexLocker locker(&m_clientMutex);
+        inst = m_client;
+    }
+    if (!inst) {
+        cbFn(BackendResult<ActorProfileDto>::err(
+            BackendError{ErrorKind::Unauthenticated, QStringLiteral("not signed in"), 0}));
+        return;
+    }
+    QPointer<LiveAlkemioBackend> self(this);
+    m_workerPool.start([self, inst, actorId, cbFn = std::move(cbFn)]() mutable {
+        const auto res = inst->client->get_actor_profile(actorId.toStdString());
+        if (res.error.has_error) {
+            const auto err = mapError(res.error);
+            QMetaObject::invokeMethod(
+                self, [cbFn = std::move(cbFn), err]() { cbFn(BackendResult<ActorProfileDto>::err(err)); },
+                Qt::QueuedConnection);
+            return;
+        }
+        auto mapped = mapActorProfile(res.profile);
+        QMetaObject::invokeMethod(
+            self,
+            [cbFn = std::move(cbFn), mapped = std::move(mapped)]() {
+                cbFn(BackendResult<ActorProfileDto>::ok(mapped));
+            },
+            Qt::QueuedConnection);
+    });
+}
+
+void LiveAlkemioBackend::getMyProfile(std::function<void(BackendResult<ActorProfileDto>)> cbFn) {
+    std::shared_ptr<ClientInstance> inst;
+    {
+        QMutexLocker locker(&m_clientMutex);
+        inst = m_client;
+    }
+    if (!inst) {
+        cbFn(BackendResult<ActorProfileDto>::err(
+            BackendError{ErrorKind::Unauthenticated, QStringLiteral("not signed in"), 0}));
+        return;
+    }
+    QPointer<LiveAlkemioBackend> self(this);
+    m_workerPool.start([self, inst, cbFn = std::move(cbFn)]() mutable {
+        const auto res = inst->client->get_my_profile();
+        if (res.error.has_error) {
+            const auto err = mapError(res.error);
+            QMetaObject::invokeMethod(
+                self, [cbFn = std::move(cbFn), err]() { cbFn(BackendResult<ActorProfileDto>::err(err)); },
+                Qt::QueuedConnection);
+            return;
+        }
+        auto mapped = mapActorProfile(res.profile);
+        QMetaObject::invokeMethod(
+            self,
+            [cbFn = std::move(cbFn), mapped = std::move(mapped)]() {
+                cbFn(BackendResult<ActorProfileDto>::ok(mapped));
+            },
+            Qt::QueuedConnection);
+    });
+}
+
+NotificationDecisionDto LiveAlkemioBackend::evaluateDesktopNotification(const AppPreferencesDto &prefs,
+                                                                        RoomKind roomKind,
+                                                                        const QString &roomTitle,
+                                                                        bool roomIsMuted,
+                                                                        bool roomIsArchived,
+                                                                        const QString &senderName,
+                                                                        const QString &messagePreview,
+                                                                        bool mentionsMe,
+                                                                        bool isSelf,
+                                                                        bool isOpenFocusedRoom,
+                                                                        bool isInActiveCall) const {
+    const auto cppPrefs = toCppPreferences(prefs);
+    const auto dec = cb::evaluate_desktop_notification(
+        cppPrefs,
+        toCppRoomKind(roomKind),
+        roomTitle.toStdString(),
+        roomIsMuted,
+        roomIsArchived,
+        senderName.toStdString(),
+        messagePreview.toStdString(),
+        mentionsMe,
+        isSelf,
+        isOpenFocusedRoom,
+        isInActiveCall);
+    return NotificationDecisionDto{
+        .showBanner = dec.show_banner,
+        .playSound = dec.play_sound,
+        .sound = mapSound(dec.sound),
+        .bannerTitle = toQString(dec.banner_title),
+        .bannerBody = toQString(dec.banner_body),
+    };
+}
+
+PushRouteTargetDto LiveAlkemioBackend::routePushUrl(const QString &rawUrl,
+                                                    const QString &homeserverUrl) const {
+    const auto res = cb::route_alkemio_push_url(rawUrl.toStdString(), homeserverUrl.toStdString());
+    PushRouteKind k = PushRouteKind::None;
+    switch (res.kind) {
+    case cb::CppPushRouteKind::None: k = PushRouteKind::None; break;
+    case cb::CppPushRouteKind::OpenChat: k = PushRouteKind::OpenChat; break;
+    case cb::CppPushRouteKind::OpenExternalUrl: k = PushRouteKind::OpenExternalUrl; break;
+    }
+    return PushRouteTargetDto{
+        .kind = k,
+        .roomUuid = toQString(res.room_uuid),
+        .url = toQString(res.url),
+    };
 }
 
 void LiveAlkemioBackend::openOrCreateDirect(const QString &peerActorId,
