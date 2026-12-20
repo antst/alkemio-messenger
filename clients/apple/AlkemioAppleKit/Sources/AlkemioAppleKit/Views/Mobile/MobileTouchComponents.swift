@@ -189,8 +189,53 @@ public struct TelegramLongPressOverlay: View {
                             .font(ClarityTokens.Typography.badge.font)
                             .foregroundStyle(ClarityTokens.Colors.textTertiary)
                     }
+                    if item.replyToId != nil {
+                        let quoteExcerpt = item.replyQuoteExcerpt?.trimmingCharacters(in: .whitespacesAndNewlines)
+                        let isQuoteReply = quoteExcerpt.map { !$0.isEmpty } ?? false
+                        let resolvedSender = item.replySenderName ?? ClarityStrings.timelineReply
+                        let resolvedPreview: String = {
+                            if let quoteExcerpt, !quoteExcerpt.isEmpty {
+                                return quoteExcerpt
+                            }
+                            return item.replyPreviewSnippet ?? ""
+                        }()
+                        HStack(alignment: .top, spacing: 8) {
+                            Capsule()
+                                .fill(ClarityTokens.Colors.accent)
+                                .frame(width: 2.5)
+                            VStack(alignment: .leading, spacing: 2) {
+                                HStack(spacing: 6) {
+                                    Text(resolvedSender)
+                                        .font(ClarityTokens.Typography.caption.font.weight(.semibold))
+                                        .foregroundStyle(ClarityTokens.Colors.accent)
+                                        .lineLimit(1)
+                                    if isQuoteReply {
+                                        Spacer(minLength: 4)
+                                        Text("❞")
+                                            .font(.system(size: 11, weight: .semibold))
+                                            .foregroundStyle(ClarityTokens.Colors.accent.opacity(0.75))
+                                    }
+                                }
+                                if !resolvedPreview.isEmpty {
+                                    Text(resolvedPreview)
+                                        .font(ClarityTokens.Typography.caption.font)
+                                        .foregroundStyle(ClarityTokens.Colors.textSecondary)
+                                        .lineLimit(isQuoteReply ? 3 : 1)
+                                        .multilineTextAlignment(.leading)
+                                }
+                            }
+                        }
+                        .fixedSize(horizontal: false, vertical: true)
+                        .padding(.vertical, 5)
+                        .padding(.horizontal, 8)
+                        .background(
+                            ClarityTokens.Colors.accent.opacity(0.08),
+                            in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        )
+                    }
+                    let effectiveDisplayBlocks = item.displayRichBlocks.isEmpty ? item.richBlocks : item.displayRichBlocks
                     RichMessageView(
-                        blocks: item.richBlocks,
+                        blocks: effectiveDisplayBlocks,
                         fallbackPlain: item.bodyPlain,
                         fontSize: ClarityTokens.Typography.body.size
                     )
