@@ -4,11 +4,24 @@
 #define RT_MANIFEST 24
 #endif
 
+#ifndef ALKEMIO_VER_MAJOR
+#define ALKEMIO_VER_MAJOR 0
+#endif
+#ifndef ALKEMIO_VER_MINOR
+#define ALKEMIO_VER_MINOR 0
+#endif
+#ifndef ALKEMIO_VER_PATCH
+#define ALKEMIO_VER_PATCH 1
+#endif
+#ifndef ALKEMIO_VERSION_STR
+#define ALKEMIO_VERSION_STR "0.0.1.0"
+#endif
+
 1 RT_MANIFEST "alkemio.manifest"
 
 VS_VERSION_INFO VERSIONINFO
- FILEVERSION 0,1,0,0
- PRODUCTVERSION 0,1,0,0
+ FILEVERSION ALKEMIO_VER_MAJOR,ALKEMIO_VER_MINOR,ALKEMIO_VER_PATCH,0
+ PRODUCTVERSION ALKEMIO_VER_MAJOR,ALKEMIO_VER_MINOR,ALKEMIO_VER_PATCH,0
  FILEFLAGSMASK 0x3fL
  FILEFLAGS 0x0L
  FILEOS VOS_NT_WINDOWS32
@@ -21,12 +34,12 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "Alkemio"
             VALUE "FileDescription", "Alkemio Messenger"
-            VALUE "FileVersion", "0.1.0.0"
+            VALUE "FileVersion", ALKEMIO_VERSION_STR
             VALUE "InternalName", "alkemio-desktop"
-            VALUE "LegalCopyright", "Copyright (c) Alkemio"
+            VALUE "LegalCopyright", "Copyright (c) Alkemio (EUPL-1.2)"
             VALUE "OriginalFilename", "alkemio-desktop.exe"
             VALUE "ProductName", "Alkemio Messenger"
-            VALUE "ProductVersion", "0.1.0.0"
+            VALUE "ProductVersion", ALKEMIO_VERSION_STR
         END
     END
     BLOCK "VarFileInfo"

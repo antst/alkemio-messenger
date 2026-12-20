@@ -6,6 +6,8 @@
 #include <memory>
 #include <optional>
 
+class QWindow;
+
 namespace alkemio::platform {
 
 struct SecureStoreResult {
@@ -108,6 +110,8 @@ struct PlatformShim {
     virtual ~PlatformShim() = default;
     virtual bool openExternalUrl(const QUrl &url) = 0;
     virtual QString platformName() const = 0;
+    /// Syncs native OS window chrome (e.g., Windows 11 DWM dark titlebar) with the active theme.
+    virtual void applyWindowTheme(QWindow * /*window*/, bool /*darkMode*/) {}
 };
 
 std::unique_ptr<PlatformShim> createPlatformShim(const QString &profileName = QStringLiteral("default"),

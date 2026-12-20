@@ -2,7 +2,7 @@
 <component type="desktop-application">
   <id>io.alkem.Messenger</id>
   <metadata_license>CC0-1.0</metadata_license>
-  <project_license>Apache-2.0</project_license>
+  <project_license>EUPL-1.2</project_license>
   <name>Alkemio Messenger</name>
   <summary>Fast, calm messaging for Alkemio people and communities</summary>
   <description>
@@ -14,9 +14,18 @@
   </description>
   <launchable type="desktop-id">io.alkem.Messenger.desktop</launchable>
   <url type="homepage">https://alkem.io</url>
+  <url type="vcs-browser">https://github.com/antst/alkemio-messenger</url>
+  <url type="bugtracker">https://github.com/antst/alkemio-messenger/issues</url>
   <developer id="io.alkem">
     <name>Alkemio</name>
   </developer>
+  <releases>
+    <release version="0.0.1" date="2026-12-20">
+      <description>
+        <p>Initial preview release of Alkemio Messenger for Linux and Windows.</p>
+      </description>
+    </release>
+  </releases>
   <content_rating type="oars-1.1">
     <content_attribute id="social-chat">intense</content_attribute>
     <content_attribute id="social-audio">intense</content_attribute>

@@ -410,6 +410,7 @@ public:
 
     Q_INVOKABLE void dismissToast();
     Q_INVOKABLE void showErrorToast(const BackendError &error);
+    Q_INVOKABLE void syncNativeWindowTheme(QObject *windowObj);
 
 signals:
     void authStateChanged();

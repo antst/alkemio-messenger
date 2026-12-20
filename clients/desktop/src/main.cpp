@@ -32,6 +32,9 @@ int main(int argc, char *argv[]) {
     app.setOrganizationName(QStringLiteral("Alkemio"));
     app.setApplicationName(QStringLiteral("Alkemio"));
     app.setApplicationDisplayName(QStringLiteral("Alkemio Messenger"));
+#ifdef ALKEMIO_DESKTOP_VERSION
+    app.setApplicationVersion(QStringLiteral(ALKEMIO_DESKTOP_VERSION));
+#endif
     app.setDesktopFileName(QStringLiteral("io.alkem.messenger"));
 
     QCommandLineParser parser;
