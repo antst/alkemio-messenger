@@ -244,6 +244,7 @@ private:
     std::atomic<bool> m_stopEventPump{false};
     std::unique_ptr<QThread> m_eventThread;
     QThreadPool m_workerPool;
+    QThreadPool m_callMediaPool; // Single-threaded FIFO queue for all LiveKit media commands
 
     mutable QMutex m_cacheMutex;
     QHash<QString, QString> m_nextBatchByRoom;

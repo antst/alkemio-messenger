@@ -21,6 +21,7 @@ if(UNIX AND NOT APPLE)
     find_package(Qt6 6.8 REQUIRED COMPONENTS DBus)
     find_package(PkgConfig REQUIRED)
     pkg_check_modules(LIBSECRET REQUIRED IMPORTED_TARGET libsecret-1)
+    pkg_check_modules(LIBPIPEWIRE IMPORTED_TARGET libpipewire-0.3)
 endif()
 
 option(ALKEMIO_DESKTOP_BUILD_TESTS "Build C++ and QML automated tests" ON)
@@ -114,6 +115,11 @@ if(UNIX AND NOT APPLE)
         Qt6::DBus
         PkgConfig::LIBSECRET
     )
+    if(TARGET PkgConfig::LIBPIPEWIRE)
+        message(STATUS "Enabling Linux Wayland PipeWire screen-share stream consumer (libpipewire-0.3)")
+        target_compile_definitions(alkemio_desktop_core PUBLIC ALKEMIO_HAS_PIPEWIRE=1)
+        target_link_libraries(alkemio_desktop_core PUBLIC PkgConfig::LIBPIPEWIRE)
+    endif()
 elseif(WIN32)
     target_link_libraries(alkemio_desktop_core PUBLIC
         advapi32

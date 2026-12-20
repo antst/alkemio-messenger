@@ -1484,12 +1484,16 @@ private slots:
 
     void m6aScreenCaptureCapabilitiesEnumerationAndMediaDevices() {
         // 1. Runtime capability matrix across Linux Wayland, Flatpak, X11, and Windows 11
-        const auto wayland = ScreenCaptureShim::detectCapabilitiesFor(QStringLiteral("wayland"), true, false, false);
+        const auto wayland = ScreenCaptureShim::detectCapabilitiesFor(QStringLiteral("wayland"), true, false, false, true);
         QCOMPARE(wayland.usesSystemPickerPortal, true);
         QCOMPARE(wayland.canEnumerateDisplays, false);
         QCOMPARE(wayland.supportsSystemAudio, true);
 
-        const auto flatpak = ScreenCaptureShim::detectCapabilitiesFor(QStringLiteral("xcb"), false, true, false);
+        const auto waylandNoPw = ScreenCaptureShim::detectCapabilitiesFor(QStringLiteral("wayland"), true, false, false, false);
+        QCOMPARE(waylandNoPw.usesSystemPickerPortal, false);
+        QCOMPARE(waylandNoPw.supportsSystemAudio, false);
+
+        const auto flatpak = ScreenCaptureShim::detectCapabilitiesFor(QStringLiteral("xcb"), false, true, false, true);
         QCOMPARE(flatpak.usesSystemPickerPortal, true);
 
         const auto x11 = ScreenCaptureShim::detectCapabilitiesFor(QStringLiteral("xcb"), false, false, false);
@@ -1555,6 +1559,205 @@ private slots:
 
         ctrl.leaveCall();
         QTRY_COMPARE_WITH_TIMEOUT(ctrl.videoHub()->hasActiveFrame(QStringLiteral("actor-maya"), false), false, 2000);
+    }
+
+    void m6bLiveCallOrderingStaleConnectAndSwitchRoomTests() {
+        // Controllable fake live-call backend exercising the REAL non-simulated AlkemioController pipeline.
+        class FakeLiveCallBackend final : public MockAlkemioBackend {
+        public:
+            explicit FakeLiveCallBackend() : MockAlkemioBackend(true) {}
+            bool supportsLiveCalls() const override { return true; }
+            bool isSimulatedCallsBackend() const override { return false; }
+
+            QStringList eventsLog;
+            QVector<bool> micCommands;
+            QVector<std::function<void()>> pendingMicCallbacks;
+            QVector<std::function<void(BackendResult<Unit>)>> pendingConnectCallbacks;
+            QStringList leftAttempts;
+            QStringList leftRooms;
+            QStringList notifyCalls;
+            QStringList declineCalls;
+            QStringList joinRequestedCallIds;
+            int disconnectCount = 0;
+            CallMediaSnapshotDto snapshot;
+            int joinSeq = 0;
+
+            void joinCallSignaling(const QString &roomId,
+                                   const QString &callId,
+                                   std::function<void(BackendResult<LiveKitJoinDto>)> cb) override {
+                eventsLog.append(QStringLiteral("join:%1").arg(roomId));
+                joinRequestedCallIds.append(callId);
+                const int seq = ++joinSeq;
+                cb(BackendResult<LiveKitJoinDto>::ok(LiveKitJoinDto{
+                    .roomId = roomId,
+                    .callId = callId.isEmpty() ? QStringLiteral("call-gen-%1").arg(seq) : callId,
+                    .livekitUrl = QStringLiteral("wss://lk.example"),
+                    .jwt = QStringLiteral("jwt-%1").arg(seq),
+                    .memberEventId = QStringLiteral("ev-%1").arg(seq),
+                    .joinToken = QStringLiteral("tok-%1").arg(seq),
+                }));
+            }
+            void leaveCallSignaling(const QString &roomId,
+                                    std::function<void(BackendResult<Unit>)> cb) override {
+                eventsLog.append(QStringLiteral("leave:%1").arg(roomId));
+                leftRooms.append(roomId);
+                cb(BackendResult<Unit>::ok(Unit{}));
+            }
+            void leaveCallAttempt(const QString &roomId,
+                                  const QString &joinToken,
+                                  std::function<void(BackendResult<Unit>)> cb) override {
+                eventsLog.append(QStringLiteral("leaveAttempt:%1:%2").arg(roomId, joinToken));
+                leftAttempts.append(QStringLiteral("%1:%2").arg(roomId, joinToken));
+                cb(BackendResult<Unit>::ok(Unit{}));
+            }
+            void sendCallNotify(const QString &roomId,
+                                const QString &callId,
+                                const QString & /*joinToken*/,
+                                bool /*isVideo*/,
+                                std::function<void(BackendResult<QString>)> cb) override {
+                notifyCalls.append(QStringLiteral("%1:%2").arg(roomId, callId));
+                cb(BackendResult<QString>::ok(QStringLiteral("notify-ev")));
+            }
+            void declineCallSignaling(const QString &roomId,
+                                      const QString &notificationEventId,
+                                      const QString & /*callId*/,
+                                      std::function<void(BackendResult<QString>)> cb) override {
+                declineCalls.append(QStringLiteral("%1:%2").arg(roomId, notificationEventId));
+                cb(BackendResult<QString>::ok(QStringLiteral("decline-ev")));
+            }
+            void connectCallMedia(const QString & /*livekitUrl*/,
+                                  const QString & /*jwt*/,
+                                  const QString & /*ownDisplayName*/,
+                                  bool enableMic,
+                                  bool enableCamera,
+                                  std::function<void(BackendResult<Unit>)> cb) override {
+                eventsLog.append(QStringLiteral("connectMedia"));
+                snapshot.connectionState = CallConnectionState::Connected;
+                snapshot.isMicEnabled = enableMic;
+                snapshot.isCameraEnabled = enableCamera;
+                pendingConnectCallbacks.append(std::move(cb));
+            }
+            void disconnectCallMedia(std::function<void(BackendResult<Unit>)> cb) override {
+                eventsLog.append(QStringLiteral("disconnectMedia"));
+                ++disconnectCount;
+                cb(BackendResult<Unit>::ok(Unit{}));
+            }
+            void setCallMediaMicEnabled(bool enabled, std::function<void(BackendResult<Unit>)> cb) override {
+                micCommands.append(enabled);
+                pendingMicCallbacks.append([this, enabled, cb = std::move(cb)]() mutable {
+                    snapshot.isMicEnabled = enabled;
+                    cb(BackendResult<Unit>::ok(Unit{}));
+                });
+            }
+            CallMediaSnapshotDto callMediaSnapshot() const override { return snapshot; }
+        };
+
+        auto fake = std::make_unique<FakeLiveCallBackend>();
+        auto *raw = fake.get();
+        auto platform = std::make_unique<StubPlatformShim>();
+        AlkemioController ctrl(std::move(fake), std::move(platform));
+        ctrl.bootstrap();
+
+        // Identity extraction helper (Matrix ID, MatrixRTC identity, plain UUID)
+        QCOMPARE(AlkemioController::extractActorIdFromCallIdentity(QStringLiteral("@actor-maya:alkem.io")),
+                 QStringLiteral("actor-maya"));
+        QCOMPARE(AlkemioController::extractActorIdFromCallIdentity(QStringLiteral("actor-maya:DEV01")),
+                 QStringLiteral("actor-maya"));
+        QCOMPARE(AlkemioController::extractActorIdFromCallIdentity(QStringLiteral("actor-maya")),
+                 QStringLiteral("actor-maya"));
+
+        // -----------------------------------------------------------------
+        // 1. Stale connect callback after hang-up + redial MUST NOT kill Call B!
+        // -----------------------------------------------------------------
+        ctrl.joinRoomCall(QStringLiteral("room-maya"), false);
+        QCOMPARE(raw->pendingConnectCallbacks.size(), 1);
+        auto staleConnectCb = std::move(raw->pendingConnectCallbacks.first());
+        raw->pendingConnectCallbacks.removeFirst();
+
+        // Hang up Call A before its connect settles, then immediately dial Call B (`room-core-team`).
+        ctrl.leaveCall();
+        const int disconnectsAfterLeaveA = raw->disconnectCount;
+
+        ctrl.joinRoomCall(QStringLiteral("room-core-team"), false);
+        QCOMPARE(raw->pendingConnectCallbacks.size(), 1);
+        auto callBConnectCb = std::move(raw->pendingConnectCallbacks.first());
+        raw->pendingConnectCallbacks.removeFirst();
+        callBConnectCb(BackendResult<Unit>::ok(Unit{}));
+        QCOMPARE(ctrl.hasActiveCall(), true);
+        QCOMPARE(ctrl.callRoomId(), QStringLiteral("room-core-team"));
+
+        // Room `room-core-team` already has an active call -> MUST NOT re-ring (`sendCallNotify`).
+        QCOMPARE(raw->notifyCalls.size(), 1); // Only room-maya rang; room-core-team did NOT re-ring!
+        QVERIFY(raw->notifyCalls.first().startsWith(QStringLiteral("room-maya:")));
+
+        // Now fire Call A's stale connect callback -> MUST NOT disconnect Call B!
+        staleConnectCb(BackendResult<Unit>::ok(Unit{}));
+        QCOMPARE(ctrl.hasActiveCall(), true);
+        QCOMPARE(ctrl.callRoomId(), QStringLiteral("room-core-team"));
+        QCOMPARE(raw->disconnectCount, disconnectsAfterLeaveA);
+        QVERIFY(raw->leftAttempts.contains(QStringLiteral("room-maya:tok-1")));
+
+        // -----------------------------------------------------------------
+        // 2. Rapid mute -> unmute -> mute ordering & optimistic UI stability!
+        // -----------------------------------------------------------------
+        QCOMPARE(ctrl.callMicEnabled(), true);
+        ctrl.toggleCallMic(); // -> false
+        ctrl.toggleCallMic(); // -> true
+        ctrl.toggleCallMic(); // -> false
+        QCOMPARE(raw->micCommands, QVector<bool>({false, true, false}));
+        QCOMPARE(ctrl.callMicEnabled(), false);
+
+        // Stale intermediate snapshot reporting mic=true while commands are in flight MUST NOT clobber UI!
+        raw->snapshot.isMicEnabled = true;
+        emit raw->callMediaChanged();
+        QCOMPARE(ctrl.callMicEnabled(), false);
+
+        // Drain all 3 pending callbacks in FIFO order -> settles cleanly to false.
+        while (!raw->pendingMicCallbacks.isEmpty()) {
+            auto fn = std::move(raw->pendingMicCallbacks.first());
+            raw->pendingMicCallbacks.removeFirst();
+            fn();
+        }
+        QCOMPARE(ctrl.callMicEnabled(), false);
+
+        // -----------------------------------------------------------------
+        // 3. Joining Call C (`room-maya`) while already in Call B (`room-core-team`)
+        //    MUST cleanly leave Call B FIRST!
+        // -----------------------------------------------------------------
+        raw->eventsLog.clear();
+        ctrl.joinRoomCall(QStringLiteral("room-maya"), false);
+        const int idxLeaveB = raw->eventsLog.indexOf(QStringLiteral("leave:room-core-team"));
+        const int idxJoinC = raw->eventsLog.indexOf(QStringLiteral("join:room-maya"));
+        QVERIFY2(idxLeaveB >= 0 && idxJoinC > idxLeaveB, "Must leave Call B before joining Call C");
+        auto callCConnectCb = std::move(raw->pendingConnectCallbacks.first());
+        raw->pendingConnectCallbacks.removeFirst();
+        callCConnectCb(BackendResult<Unit>::ok(Unit{}));
+
+        // 4. Server-side Disconnected snapshot triggers leaveCallSignaling automatically.
+        raw->leftRooms.clear();
+        raw->snapshot.connectionState = CallConnectionState::Disconnected;
+        emit raw->callMediaChanged();
+        QCOMPARE(ctrl.hasActiveCall(), false);
+        QVERIFY(raw->leftRooms.contains(QStringLiteral("room-maya")));
+
+        // 5. Sign-out clears active incoming ring UI WITHOUT sending m.call.decline to the caller!
+        raw->declineCalls.clear();
+        emit raw->incomingCallReceived(IncomingCallDto{
+            .active = true,
+            .roomId = QStringLiteral("room-maya"),
+            .roomTitle = QStringLiteral("Maya Lin"),
+            .callId = QStringLiteral("call-ring-99"),
+            .notificationEventId = QStringLiteral("ev-ring-99"),
+            .callerId = QStringLiteral("actor-maya"),
+            .callerName = QStringLiteral("Maya Lin"),
+            .callerMonogram = QStringLiteral("ML"),
+            .callerColorIndex = 1,
+            .isVideo = false,
+        });
+        QCOMPARE(ctrl.hasIncomingCall(), true);
+        ctrl.signOut();
+        QTRY_COMPARE_WITH_TIMEOUT(ctrl.hasIncomingCall(), false, 2000);
+        QVERIFY(raw->declineCalls.isEmpty());
     }
 
 #ifdef Q_OS_LINUX

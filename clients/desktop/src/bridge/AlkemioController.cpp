@@ -41,10 +41,29 @@ AlkemioController::AlkemioController(std::unique_ptr<AlkemioBackend> backend,
     m_screenShareSources = m_backend ? m_backend->screenShareSources() : QVector<ScreenShareSourceDto>{};
 
     connect(&m_screenCapture, &alkemio::platform::ScreenCaptureShim::portalStreamReady, this,
-            [this](int /*pipeWireFd*/, quint32 /*nodeId*/, const QString &sourceLabel) {
+            [this](int pipeWireFd, quint32 nodeId, const QString &sourceLabel) {
                 if (!m_callSession.active) {
                     m_screenCapture.stopCapture();
                     return;
+                }
+                const int fps = RustCoreHelpers::screenShareTargetFps(m_callSession.shareOptions.optimization);
+                if (m_backend && !m_backend->isSimulatedCallsBackend()) {
+                    AlkemioBackend *backendRaw = m_backend.get();
+                    alkemio::calls::CallVideoHub *hubRaw = &m_callVideoHub;
+                    const bool started = m_screenCapture.startPipeWireCapture(
+                        pipeWireFd, nodeId, fps,
+                        [this, backendRaw, hubRaw](int w, int h, int stride, const std::uint8_t *rgba, std::size_t len) {
+                            const QString localId = localCallParticipantId();
+                            hubRaw->pushRgbaFrame(localId, true, w, h, stride, rgba, len, /*isBgra=*/false);
+                            backendRaw->pushCallScreenFrameRgba(w, h, stride, rgba, len);
+                        });
+                    if (!started) {
+                        m_screenCapture.stopCapture();
+                        setScreenShareError(QStringLiteral("Screen sharing on Wayland requires PipeWire support."));
+                        showToastInternal(QStringLiteral("Screen sharing on Wayland requires PipeWire support."));
+                        return;
+                    }
+                    m_backend->startCallMediaScreenShare(1920, 1080, fps, [](BackendResult<Unit>) {});
                 }
                 m_callSession.isScreenSharing = true;
                 m_callSession.sharingSourceTitle = sourceLabel.isEmpty() ? QStringLiteral("Shared screen") : sourceLabel;
@@ -55,36 +74,37 @@ AlkemioController::AlkemioController(std::unique_ptr<AlkemioBackend> backend,
                         p.hasScreenShare = true;
                     }
                 }
-                if (m_backend && !m_backend->isSimulatedCallsBackend()) {
-                    const int fps = RustCoreHelpers::screenShareTargetFps(m_callSession.shareOptions.optimization);
-                    m_backend->startCallMediaScreenShare(1920, 1080, fps, [](BackendResult<Unit>) {});
-                }
                 emit callStateChanged();
             });
     connect(&m_screenCapture, &alkemio::platform::ScreenCaptureShim::captureFailed, this,
-            [this](const QString &userMessage) { setScreenShareError(userMessage); });
+            [this](const QString &userMessage) {
+                setScreenShareError(userMessage);
+                showToastInternal(userMessage);
+            });
     connect(&m_screenCapture, &alkemio::platform::ScreenCaptureShim::portalCancelled, this, [this]() {
         m_callSession.errorMessage.clear();
         emit callStateChanged();
     });
 
-    m_videoPollTimer.setInterval(33); // ~30 fps bounded frame drain during live calls
+    m_videoPollTimer.setInterval(33); // ~30 fps bounded off-GUI frame drain during live calls
     connect(&m_videoPollTimer, &QTimer::timeout, this, &AlkemioController::pumpLiveCallVideoFrames);
 
-    connect(&m_mediaDevices, &alkemio::platform::MediaDeviceManager::selectedDevicesChanged, this, [this]() {
-        if (!m_callSession.active || !m_backend || m_backend->isSimulatedCallsBackend()) {
+    // Only forward WebRTC audio GUIDs (never Qt base64 IDs) and never restart camera on audio changes.
+    connect(&m_mediaDevices, &alkemio::platform::MediaDeviceManager::selectedAudioDevicesChanged, this, [this]() {
+        if (!m_callSession.active || !m_backend || m_backend->isSimulatedCallsBackend() ||
+            !m_callMediaConnected || !m_mediaDevices.usingExternalAudioDevices()) {
             return;
         }
-        if (m_callMediaConnected) {
-            const QString inId = m_mediaDevices.selectedAudioInputId();
-            if (!inId.isEmpty()) {
-                m_backend->setCallMediaAudioInput(inId, [](BackendResult<Unit>) {});
-            }
-            const QString outId = m_mediaDevices.selectedAudioOutputId();
-            if (!outId.isEmpty()) {
-                m_backend->setCallMediaAudioOutput(outId, [](BackendResult<Unit>) {});
-            }
+        const QString inId = m_mediaDevices.selectedAudioInputId();
+        if (!inId.isEmpty()) {
+            m_backend->setCallMediaAudioInput(inId, [](BackendResult<Unit>) {});
         }
+        const QString outId = m_mediaDevices.selectedAudioOutputId();
+        if (!outId.isEmpty()) {
+            m_backend->setCallMediaAudioOutput(outId, [](BackendResult<Unit>) {});
+        }
+    });
+    connect(&m_mediaDevices, &alkemio::platform::MediaDeviceManager::selectedVideoDeviceChanged, this, [this]() {
         if (m_localCamera.isActive()) {
             m_localCamera.switchDevice(m_mediaDevices.selectedVideoInputId());
         }
@@ -239,8 +259,10 @@ AlkemioController::AlkemioController(std::unique_ptr<AlkemioBackend> backend,
                         if (m_callSession.active) {
                             leaveCall();
                         }
+                        // Clear local incoming call UI on sign-out WITHOUT sending m.call.decline to the caller.
                         if (m_incomingCall.active) {
-                            declineIncomingCall();
+                            m_incomingCall = IncomingCallDto{};
+                            emit incomingCallChanged();
                         }
                         // Prune staged shared-open files on sign-out so previous-account files never linger.
                         m_ioPool.start([]() { pruneSharedOpenStagingDir(); });
@@ -2311,10 +2333,20 @@ void AlkemioController::joinRoomCall(const QString &roomId, bool withVideo) {
         return;
     }
 
+    // If already in a call, leave Call 1 cleanly BEFORE starting Call 2 (or expand if already connected in this room).
+    if (m_callSession.active) {
+        if (m_callSession.roomId == room->id && (m_callMediaConnected || m_backend->isSimulatedCallsBackend())) {
+            expandCallStage();
+            return;
+        }
+        leaveCall();
+    }
+
     const bool fromIncoming = m_joiningFromIncomingCall || (m_incomingCall.active && m_incomingCall.roomId == roomId);
     const QString incomingCallId = !m_pendingIncomingCallId.isEmpty()
         ? m_pendingIncomingCallId
         : ((m_incomingCall.active && m_incomingCall.roomId == roomId) ? m_incomingCall.callId : QString());
+    const bool hadExistingActiveCall = !room->activeCallParticipants.isEmpty() || !room->activeCallId.isEmpty();
     m_joiningFromIncomingCall = false;
     m_pendingIncomingCallId.clear();
 
@@ -2328,15 +2360,16 @@ void AlkemioController::joinRoomCall(const QString &roomId, bool withVideo) {
     const std::uint64_t sessionGen = m_sessionGen;
     m_activeCallJoinToken.clear();
     m_callMediaConnected = false;
+    m_pendingMicCommands = 0;
+    m_pendingCameraCommands = 0;
 
     m_callSession.active = true;
     m_callSession.roomId = room->id;
     m_callSession.roomTitle = room->title;
-    m_callSession.callId = !incomingCallId.isEmpty()
-        ? incomingCallId
-        : (room->activeCallId.isEmpty()
-               ? QStringLiteral("call-%1").arg(QUuid::createUuid().toString(QUuid::WithoutBraces).left(8))
-               : room->activeCallId);
+    const QString explicitCallId = !incomingCallId.isEmpty() ? incomingCallId : room->activeCallId;
+    m_callSession.callId = explicitCallId.isEmpty()
+        ? QStringLiteral("call-%1").arg(QUuid::createUuid().toString(QUuid::WithoutBraces).left(8))
+        : explicitCallId;
     m_callSession.connectionState = isSimulated ? CallConnectionState::Connected : CallConnectionState::Connecting;
     m_callSession.errorMessage.clear();
     m_callSession.stageExpanded = true;
@@ -2356,8 +2389,10 @@ void AlkemioController::joinRoomCall(const QString &roomId, bool withVideo) {
     const QString selfAvatar = m_myProfile.value(QStringLiteral("avatarMxcUri")).toString();
     const QString selfMono = m_myProfile.value(QStringLiteral("avatarMonogram")).toString();
     const auto selfColor = static_cast<std::uint8_t>(m_myProfile.value(QStringLiteral("avatarColorIndex"), 0).toInt());
+    const QString initialLocalId = ownActorId.isEmpty() ? QStringLiteral("local") : ownActorId;
+    setLocalCallParticipantId(initialLocalId);
     participants.append(CallParticipantDto{
-        .id = ownActorId.isEmpty() ? QStringLiteral("local") : ownActorId,
+        .id = initialLocalId,
         .displayName = RustCoreHelpers::normalizeCallParticipantName(ownDisplayName, true),
         .avatarMxc = selfAvatar,
         .avatarMonogram = selfMono.isEmpty() ? QStringLiteral("Y") : selfMono,
@@ -2418,11 +2453,11 @@ void AlkemioController::joinRoomCall(const QString &roomId, bool withVideo) {
     emit callElapsedChanged();
 
     const QString targetRoomId = room->id;
-    const QString requestedCallId = incomingCallId;
+    const QString requestedCallId = explicitCallId;
     QPointer<AlkemioController> self(this);
     m_backend->joinCallSignaling(
         targetRoomId, requestedCallId,
-        [self, callGen, sessionGen, targetRoomId, ownDisplayName, withVideo, fromIncoming](
+        [self, callGen, sessionGen, targetRoomId, ownDisplayName, withVideo, fromIncoming, hadExistingActiveCall](
             BackendResult<LiveKitJoinDto> joinRes) {
             if (!self || sessionGen != self->m_sessionGen) {
                 return;
@@ -2436,7 +2471,7 @@ void AlkemioController::joinRoomCall(const QString &roomId, bool withVideo) {
             }
             const LiveKitJoinDto join = *joinRes.value;
             if (callGen != self->m_callGen || !self->m_callSession.active) {
-                // User already cancelled/left while join_call was in flight — release our attempt cleanly.
+                // Superseded before media connect: release ONLY Room A's signaling attempt (never touch Call B media).
                 self->m_backend->leaveCallAttempt(targetRoomId, join.joinToken, [](BackendResult<Unit>) {});
                 return;
             }
@@ -2444,7 +2479,8 @@ void AlkemioController::joinRoomCall(const QString &roomId, bool withVideo) {
             self->m_callSession.callId = join.callId;
             self->m_activeCallJoinToken = join.joinToken;
 
-            if (!fromIncoming) {
+            // Only ring remote peers when initiating a brand-new call (not joining an already-running call).
+            if (!fromIncoming && !hadExistingActiveCall) {
                 self->m_backend->sendCallNotify(
                     targetRoomId, join.callId, join.joinToken, withVideo, [](BackendResult<QString>) {});
             }
@@ -2457,7 +2493,8 @@ void AlkemioController::joinRoomCall(const QString &roomId, bool withVideo) {
                         return;
                     }
                     if (callGen != self->m_callGen || !self->m_callSession.active) {
-                        self->m_backend->disconnectCallMedia([](BackendResult<Unit>) {});
+                        // NEVER call disconnectCallMedia() from a stale callback — it would kill Call B!
+                        // Rust CallMediaEngine::connect already tears down superseded sessions.
                         self->m_backend->leaveCallAttempt(targetRoomId, joinToken, [](BackendResult<Unit>) {});
                         return;
                     }
@@ -2484,10 +2521,10 @@ void AlkemioController::joinRoomCall(const QString &roomId, bool withVideo) {
                                 devRes.value->inputs, devRes.value->outputs);
                         });
 
+                    self->syncLiveCallSnapshot();
                     if (withVideo && self->m_callSession.isCameraEnabled) {
                         self->startLocalCameraForCall();
                     }
-                    self->syncLiveCallSnapshot();
                     self->pumpLiveCallVideoFrames();
                     emit self->callStateChanged();
                     emit self->callElapsedChanged();
@@ -2510,6 +2547,9 @@ void AlkemioController::leaveCall() {
     m_mediaDevices.clearExternalAudioDevices();
     m_activeCallJoinToken.clear();
     m_callMediaConnected = false;
+    m_pendingMicCommands = 0;
+    m_pendingCameraCommands = 0;
+    setLocalCallParticipantId(QString());
 
     const auto caps = m_callSession.capabilities;
     m_callSession = CallSessionDto{};
@@ -2560,7 +2600,23 @@ void AlkemioController::toggleCallMic() {
         }
     }
     if (m_backend && !m_backend->isSimulatedCallsBackend() && m_callMediaConnected) {
-        m_backend->setCallMediaMicEnabled(m_callSession.isMicEnabled, [](BackendResult<Unit>) {});
+        const std::uint64_t callGen = m_callGen;
+        ++m_pendingMicCommands;
+        QPointer<AlkemioController> self(this);
+        m_backend->setCallMediaMicEnabled(
+            m_callSession.isMicEnabled,
+            [self, callGen](BackendResult<Unit> res) {
+                if (!self || callGen != self->m_callGen) {
+                    return;
+                }
+                self->m_pendingMicCommands = qMax(0, self->m_pendingMicCommands - 1);
+                if (!res.isOk()) {
+                    self->showErrorToast(*res.error);
+                }
+                if (self->m_pendingMicCommands == 0) {
+                    self->syncLiveCallSnapshot();
+                }
+            });
     }
     emit callStateChanged();
 }
@@ -2576,7 +2632,23 @@ void AlkemioController::toggleCallCamera() {
         }
     }
     if (m_backend && !m_backend->isSimulatedCallsBackend() && m_callMediaConnected) {
-        m_backend->setCallMediaCameraEnabled(m_callSession.isCameraEnabled, [](BackendResult<Unit>) {});
+        const std::uint64_t callGen = m_callGen;
+        ++m_pendingCameraCommands;
+        QPointer<AlkemioController> self(this);
+        m_backend->setCallMediaCameraEnabled(
+            m_callSession.isCameraEnabled,
+            [self, callGen](BackendResult<Unit> res) {
+                if (!self || callGen != self->m_callGen) {
+                    return;
+                }
+                self->m_pendingCameraCommands = qMax(0, self->m_pendingCameraCommands - 1);
+                if (!res.isOk()) {
+                    self->showErrorToast(*res.error);
+                }
+                if (self->m_pendingCameraCommands == 0) {
+                    self->syncLiveCallSnapshot();
+                }
+            });
         if (m_callSession.isCameraEnabled) {
             startLocalCameraForCall();
         } else {
@@ -2758,7 +2830,30 @@ void AlkemioController::declineIncomingCall() {
     }
 }
 
+QString AlkemioController::extractActorIdFromCallIdentity(const QString &identity) {
+    QString s = identity.trimmed();
+    if (s.isEmpty()) {
+        return {};
+    }
+    // Strip leading '@' for Matrix user IDs like "@<uuid>:<server>"
+    if (s.startsWith(QLatin1Char('@'))) {
+        s.remove(0, 1);
+    }
+    // Strip trailing ":<server>" or ":<device_id>"
+    const qsizetype colonIdx = s.indexOf(QLatin1Char(':'));
+    if (colonIdx > 0) {
+        s = s.left(colonIdx);
+    }
+    return s;
+}
+
 QString AlkemioController::localCallParticipantId() const {
+    {
+        QMutexLocker locker(&m_localParticipantIdMutex);
+        if (!m_localParticipantId.isEmpty()) {
+            return m_localParticipantId;
+        }
+    }
     for (const auto &p : m_callSession.participants) {
         if (p.isLocal && !p.id.isEmpty()) {
             return p.id;
@@ -2768,38 +2863,116 @@ QString AlkemioController::localCallParticipantId() const {
     return ownId.isEmpty() ? QStringLiteral("local") : ownId;
 }
 
+void AlkemioController::setLocalCallParticipantId(const QString &participantId) {
+    QString previous;
+    {
+        QMutexLocker locker(&m_localParticipantIdMutex);
+        if (m_localParticipantId == participantId) {
+            return;
+        }
+        previous = m_localParticipantId;
+        m_localParticipantId = participantId;
+    }
+    if (!previous.isEmpty() && previous != participantId) {
+        m_callVideoHub.clearStream(previous, false);
+        m_callVideoHub.clearStream(previous, true);
+    }
+}
+
 void AlkemioController::syncLiveCallSnapshot() {
     if (!m_backend || m_backend->isSimulatedCallsBackend() || !m_callSession.active) {
         return;
     }
     const CallMediaSnapshotDto snap = m_backend->callMediaSnapshot();
-    m_callSession.connectionState = snap.connectionState;
-    if (!snap.errorMessage.isEmpty()) {
-        m_callSession.errorMessage = snap.errorMessage;
+
+    // Server-side disconnect/failure cleanup: don't leave MatrixRTC membership lingering!
+    if (m_callMediaConnected &&
+        (snap.connectionState == CallConnectionState::Disconnected ||
+         snap.connectionState == CallConnectionState::Failed)) {
+        if (snap.connectionState == CallConnectionState::Failed && !snap.errorMessage.isEmpty()) {
+            showToastInternal(snap.errorMessage);
+        }
+        leaveCall();
+        return;
     }
-    m_callSession.isMicEnabled = snap.isMicEnabled;
-    m_callSession.isCameraEnabled = snap.isCameraEnabled;
-    m_callSession.isScreenSharing = snap.isScreenSharing;
+
+    const CallConnectionState nextConn = snap.connectionState;
+    const QString nextErr = !snap.errorMessage.isEmpty() ? snap.errorMessage : m_callSession.errorMessage;
+    // Preserve optimistic local toggles while in-flight mic/camera commands haven't settled yet.
+    const bool nextMic = (m_pendingMicCommands > 0) ? m_callSession.isMicEnabled : snap.isMicEnabled;
+    const bool nextCam = (m_pendingCameraCommands > 0) ? m_callSession.isCameraEnabled : snap.isCameraEnabled;
+    const bool nextShare = snap.isScreenSharing;
+
+    QVector<CallParticipantDto> nextParticipants = m_callSession.participants;
     if (!snap.participants.isEmpty()) {
-        // Enrich participant avatars from own profile & cached room members.
         const QString ownAvatar = m_myProfile.value(QStringLiteral("avatarMxcUri")).toString();
         const auto members = m_backend->cachedMembers(m_callSession.roomId);
         QHash<QString, QString> memberAvatars;
         for (const auto &m : members) {
             if (!m.avatarMxc.isEmpty()) {
                 memberAvatars.insert(m.actorId, m.avatarMxc);
+                memberAvatars.insert(extractActorIdFromCallIdentity(m.actorId), m.avatarMxc);
             }
         }
         QVector<CallParticipantDto> enriched = snap.participants;
         for (auto &p : enriched) {
             if (p.isLocal) {
                 p.avatarMxc = ownAvatar;
-            } else if (memberAvatars.contains(p.id)) {
-                p.avatarMxc = memberAvatars.value(p.id);
+                if (m_pendingMicCommands > 0) {
+                    p.isMuted = !nextMic;
+                }
+                if (m_pendingCameraCommands > 0) {
+                    p.hasCamera = nextCam;
+                }
+                if (!p.id.isEmpty()) {
+                    setLocalCallParticipantId(p.id);
+                }
+            } else {
+                const QString actorKey = extractActorIdFromCallIdentity(p.id);
+                if (memberAvatars.contains(p.id)) {
+                    p.avatarMxc = memberAvatars.value(p.id);
+                } else if (!actorKey.isEmpty() && memberAvatars.contains(actorKey)) {
+                    p.avatarMxc = memberAvatars.value(actorKey);
+                }
             }
         }
-        m_callSession.participants = std::move(enriched);
+        nextParticipants = std::move(enriched);
     }
+
+    auto participantsEqual = [](const QVector<CallParticipantDto> &a, const QVector<CallParticipantDto> &b) {
+        if (a.size() != b.size()) {
+            return false;
+        }
+        for (qsizetype i = 0; i < a.size(); ++i) {
+            const auto &x = a[i];
+            const auto &y = b[i];
+            if (x.id != y.id || x.displayName != y.displayName || x.avatarMxc != y.avatarMxc ||
+                x.isLocal != y.isLocal || x.isSpeaking != y.isSpeaking || x.isMuted != y.isMuted ||
+                x.hasCamera != y.hasCamera || x.hasScreenShare != y.hasScreenShare) {
+                return false;
+            }
+        }
+        return true;
+    };
+
+    const bool changed =
+        nextConn != m_callSession.connectionState ||
+        nextErr != m_callSession.errorMessage ||
+        nextMic != m_callSession.isMicEnabled ||
+        nextCam != m_callSession.isCameraEnabled ||
+        nextShare != m_callSession.isScreenSharing ||
+        !participantsEqual(nextParticipants, m_callSession.participants);
+
+    if (!changed) {
+        return;
+    }
+
+    m_callSession.connectionState = nextConn;
+    m_callSession.errorMessage = nextErr;
+    m_callSession.isMicEnabled = nextMic;
+    m_callSession.isCameraEnabled = nextCam;
+    m_callSession.isScreenSharing = nextShare;
+    m_callSession.participants = std::move(nextParticipants);
     emit callStateChanged();
 }
 
@@ -2807,33 +2980,46 @@ void AlkemioController::pumpLiveCallVideoFrames() {
     if (!m_backend || m_backend->isSimulatedCallsBackend() || !m_callSession.active) {
         return;
     }
-    const auto frames = m_backend->pollCallVideoFrames();
-    for (const auto &f : frames) {
-        if (f.rgba.isEmpty() || f.width < 2 || f.height < 2) {
-            continue;
-        }
-        m_callVideoHub.pushRgbaFrame(
-            f.participantId,
-            f.isScreenShare,
-            f.width,
-            f.height,
-            f.stride,
-            reinterpret_cast<const std::uint8_t *>(f.rgba.constData()),
-            static_cast<std::size_t>(f.rgba.size()),
-            /*isBgra=*/false);
+    bool expected = false;
+    if (!m_videoPollInFlight.compare_exchange_strong(expected, true)) {
+        return;
     }
+    AlkemioBackend *backendRaw = m_backend.get();
+    alkemio::calls::CallVideoHub *hubRaw = &m_callVideoHub;
+    m_ioPool.start([this, backendRaw, hubRaw]() {
+        struct PollReset {
+            std::atomic<bool> &flag;
+            ~PollReset() { flag.store(false, std::memory_order_release); }
+        } reset{m_videoPollInFlight};
+
+        const auto frames = backendRaw->pollCallVideoFrames();
+        for (const auto &f : frames) {
+            if (f.rgba.isEmpty() || f.width < 2 || f.height < 2) {
+                continue;
+            }
+            hubRaw->pushRgbaFrame(
+                f.participantId,
+                f.isScreenShare,
+                f.width,
+                f.height,
+                f.stride,
+                reinterpret_cast<const std::uint8_t *>(f.rgba.constData()),
+                static_cast<std::size_t>(f.rgba.size()),
+                /*isBgra=*/false);
+        }
+    });
 }
 
 void AlkemioController::startLocalCameraForCall() {
     if (!m_backend || m_backend->isSimulatedCallsBackend()) {
         return;
     }
-    const QString localId = localCallParticipantId();
     AlkemioBackend *backendRaw = m_backend.get();
     alkemio::calls::CallVideoHub *hubRaw = &m_callVideoHub;
     m_localCamera.start(
         m_mediaDevices.selectedVideoInputId(),
-        [backendRaw, hubRaw, localId](int w, int h, int stride, const std::uint8_t *rgba, std::size_t len) {
+        [this, backendRaw, hubRaw](int w, int h, int stride, const std::uint8_t *rgba, std::size_t len) {
+            const QString localId = localCallParticipantId();
             hubRaw->pushRgbaFrame(localId, false, w, h, stride, rgba, len, /*isBgra=*/false);
             backendRaw->pushCallCameraFrameRgba(w, h, stride, rgba, len);
         });
@@ -2859,12 +3045,12 @@ void AlkemioController::startLiveScreenCapture(const QString &sourceId, int targ
         }
     }
     m_backend->startCallMediaScreenShare(shareW, shareH, targetFps, [](BackendResult<Unit>) {});
-    const QString localId = localCallParticipantId();
     AlkemioBackend *backendRaw = m_backend.get();
     alkemio::calls::CallVideoHub *hubRaw = &m_callVideoHub;
     m_screenCapture.startDisplayCapture(
         sourceId, targetFps,
-        [backendRaw, hubRaw, localId](int w, int h, int stride, const std::uint8_t *rgba, std::size_t len) {
+        [this, backendRaw, hubRaw](int w, int h, int stride, const std::uint8_t *rgba, std::size_t len) {
+            const QString localId = localCallParticipantId();
             hubRaw->pushRgbaFrame(localId, true, w, h, stride, rgba, len, /*isBgra=*/false);
             backendRaw->pushCallScreenFrameRgba(w, h, stride, rgba, len);
         });

@@ -9,6 +9,8 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
+#include <mutex>
 
 #if defined(Q_OS_LINUX)
 #include <QDBusArgument>
@@ -18,6 +20,19 @@
 #include <QDBusReply>
 #include <QDBusUnixFileDescriptor>
 #include <unistd.h>
+#endif
+
+#if defined(ALKEMIO_HAS_PIPEWIRE)
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wpedantic"
+#pragma GCC diagnostic ignored "-Wunused-parameter"
+#endif
+#include <pipewire/pipewire.h>
+#include <spa/param/video/format-utils.h>
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC diagnostic pop
+#endif
 #endif
 
 #if defined(Q_OS_WIN)
@@ -72,6 +87,28 @@ quint32 queryAvailableSourceTypes(QDBusConnection &bus) {
 #endif
 } // namespace
 
+struct ScreenCaptureShim::PipeWireState {
+#if defined(ALKEMIO_HAS_PIPEWIRE)
+    pw_thread_loop *loop = nullptr;
+    pw_context *context = nullptr;
+    pw_core *core = nullptr;
+    pw_stream *stream = nullptr;
+    spa_hook streamListener{};
+    spa_video_info_raw videoInfo{};
+    bool hasVideoFormat = false;
+    std::atomic<bool> stopping{false};
+    ScreenCaptureShim::FrameCallback callback;
+#endif
+};
+
+bool ScreenCaptureShim::hasPipeWireSupport() {
+#if defined(ALKEMIO_HAS_PIPEWIRE)
+    return true;
+#else
+    return false;
+#endif
+}
+
 ScreenCaptureShim::ScreenCaptureShim(QObject *parent) : QObject(parent) {
     m_convertPool.setMaxThreadCount(1);
     m_captureTimer.setTimerType(Qt::PreciseTimer);
@@ -114,7 +151,8 @@ QSize ScreenCaptureShim::computeClampedCaptureSize(int width, int height) {
 ScreenCaptureCapabilities ScreenCaptureShim::detectCapabilitiesFor(const QString &platformName,
                                                                    bool hasWaylandDisplayEnv,
                                                                    bool insideFlatpak,
-                                                                   bool isWindows) {
+                                                                   bool isWindows,
+                                                                   bool pipeWireSupported) {
     ScreenCaptureCapabilities caps;
     if (isWindows) {
         caps.usesSystemPickerPortal = false;
@@ -128,11 +166,13 @@ ScreenCaptureCapabilities ScreenCaptureShim::detectCapabilitiesFor(const QString
     const QString lower = platformName.toLower();
     const bool isWayland = lower.startsWith(QLatin1String("wayland")) || hasWaylandDisplayEnv;
     if (isWayland || insideFlatpak) {
-        caps.usesSystemPickerPortal = true;
+        caps.usesSystemPickerPortal = pipeWireSupported;
         caps.canEnumerateDisplays = false;
         caps.canEnumerateWindows = false;
-        caps.supportsSystemAudio = true;
-        caps.backendLabel = QStringLiteral("PipeWire ScreenCast Portal");
+        caps.supportsSystemAudio = pipeWireSupported;
+        caps.backendLabel = pipeWireSupported
+            ? QStringLiteral("PipeWire ScreenCast Portal")
+            : QStringLiteral("Wayland (PipeWire unavailable)");
         return caps;
     }
 
@@ -234,6 +274,10 @@ QVector<alkemio::bridge::ScreenShareSourceDto> ScreenCaptureShim::enumerateSourc
 void ScreenCaptureShim::startPortalCapture(bool showCursor, bool includeSystemAudio) {
 #if defined(Q_OS_LINUX)
     stopCapture();
+    if (!hasPipeWireSupport()) {
+        emit captureFailed(QStringLiteral("Screen sharing on Wayland requires PipeWire support."));
+        return;
+    }
     auto bus = QDBusConnection::sessionBus();
     if (!bus.isConnected()) {
         emit captureFailed(QStringLiteral("Screen sharing requires an active desktop session."));
@@ -508,6 +552,245 @@ void ScreenCaptureShim::onStartResponse(quint32 response, const QVariantMap &res
 }
 #endif
 
+bool ScreenCaptureShim::startPipeWireCapture(int pipeWireFd,
+                                             quint32 nodeId,
+                                             int targetFps,
+                                             FrameCallback onFrame) {
+#if defined(ALKEMIO_HAS_PIPEWIRE)
+    stopPipeWireStream();
+    if (pipeWireFd < 0 || nodeId == 0 || !onFrame) {
+        return false;
+    }
+
+    static std::once_flag s_pwInitOnce;
+    std::call_once(s_pwInitOnce, []() { pw_init(nullptr, nullptr); });
+
+    const int dupFd = ::dup(pipeWireFd);
+    if (dupFd < 0) {
+        return false;
+    }
+
+    auto state = std::make_unique<PipeWireState>();
+    state->callback = std::move(onFrame);
+    state->loop = pw_thread_loop_new("alkemio-pw-capture", nullptr);
+    if (!state->loop) {
+        ::close(dupFd);
+        return false;
+    }
+
+    pw_thread_loop_lock(state->loop);
+    state->context = pw_context_new(pw_thread_loop_get_loop(state->loop), nullptr, 0);
+    if (!state->context) {
+        pw_thread_loop_unlock(state->loop);
+        ::close(dupFd);
+        pw_thread_loop_destroy(state->loop);
+        return false;
+    }
+
+    // `pw_context_connect_fd` takes ownership of `dupFd`.
+    state->core = pw_context_connect_fd(state->context, dupFd, nullptr, 0);
+    if (!state->core) {
+        pw_thread_loop_unlock(state->loop);
+        pw_context_destroy(state->context);
+        pw_thread_loop_destroy(state->loop);
+        return false;
+    }
+
+    pw_properties *props = pw_properties_new(
+        PW_KEY_MEDIA_TYPE, "Video",
+        PW_KEY_MEDIA_CATEGORY, "Capture",
+        PW_KEY_MEDIA_ROLE, "Screen",
+        nullptr);
+    state->stream = pw_stream_new(state->core, "alkemio-screen-share", props);
+    if (!state->stream) {
+        pw_thread_loop_unlock(state->loop);
+        pw_core_disconnect(state->core);
+        pw_context_destroy(state->context);
+        pw_thread_loop_destroy(state->loop);
+        return false;
+    }
+
+    static const pw_stream_events kStreamEvents = []() {
+        pw_stream_events ev{};
+        ev.version = PW_VERSION_STREAM_EVENTS;
+        ev.param_changed = [](void *userdata, uint32_t id, const struct spa_pod *param) {
+            auto *st = static_cast<PipeWireState *>(userdata);
+            if (!st || !param || id != SPA_PARAM_Format) {
+                return;
+            }
+            if (spa_format_video_raw_parse(param, &st->videoInfo) >= 0 &&
+                st->videoInfo.size.width > 0 && st->videoInfo.size.height > 0) {
+                st->hasVideoFormat = true;
+            }
+        };
+        ev.process = [](void *userdata) {
+            auto *st = static_cast<PipeWireState *>(userdata);
+            if (!st || st->stopping.load(std::memory_order_acquire) || !st->stream) {
+                return;
+            }
+            // Drain stale buffers and process only the newest frame.
+            pw_buffer *latest = nullptr;
+            while (pw_buffer *next = pw_stream_dequeue_buffer(st->stream)) {
+                if (latest) {
+                    pw_stream_queue_buffer(st->stream, latest);
+                }
+                latest = next;
+            }
+            if (!latest) {
+                return;
+            }
+
+            if (st->hasVideoFormat && latest->buffer && latest->buffer->n_datas > 0) {
+                const spa_data &d = latest->buffer->datas[0];
+                if (d.data && d.chunk && d.chunk->size > 0) {
+                    const int w = static_cast<int>(st->videoInfo.size.width);
+                    const int h = static_cast<int>(st->videoInfo.size.height);
+                    const int stride = d.chunk->stride > 0 ? d.chunk->stride : (w * 4);
+                    const std::uint8_t *base = static_cast<const std::uint8_t *>(d.data) + d.chunk->offset;
+                    const std::size_t avail = static_cast<std::size_t>(d.chunk->size);
+                    const std::size_t needed = static_cast<std::size_t>(h - 1) * static_cast<std::size_t>(stride) +
+                                               static_cast<std::size_t>(w) * 4u;
+                    if (w >= 2 && h >= 2 && stride >= w * 4 && avail >= needed) {
+                        QImage::Format srcFmt = QImage::Format_Invalid;
+                        switch (st->videoInfo.format) {
+                        case SPA_VIDEO_FORMAT_BGRA: srcFmt = QImage::Format_ARGB32; break;
+                        case SPA_VIDEO_FORMAT_BGRx: srcFmt = QImage::Format_RGB32; break;
+                        case SPA_VIDEO_FORMAT_RGBA: srcFmt = QImage::Format_RGBA8888; break;
+                        case SPA_VIDEO_FORMAT_RGBx: srcFmt = QImage::Format_RGBX8888; break;
+                        default: break;
+                        }
+                        if (srcFmt != QImage::Format_Invalid) {
+                            QImage view(base, w, h, stride, srcFmt);
+                            const QSize clamped = ScreenCaptureShim::computeClampedCaptureSize(w, h);
+                            if (clamped.isValid()) {
+                                QImage scaled = (view.size() == clamped)
+                                    ? view
+                                    : view.scaled(clamped, Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
+                                QImage rgba = (scaled.format() == QImage::Format_RGBA8888)
+                                    ? scaled.copy()
+                                    : scaled.convertToFormat(QImage::Format_RGBA8888);
+                                if (!rgba.isNull() && st->callback &&
+                                    !st->stopping.load(std::memory_order_acquire)) {
+                                    st->callback(rgba.width(),
+                                                 rgba.height(),
+                                                 static_cast<int>(rgba.bytesPerLine()),
+                                                 rgba.constBits(),
+                                                 static_cast<std::size_t>(rgba.sizeInBytes()));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            pw_stream_queue_buffer(st->stream, latest);
+        };
+        return ev;
+    }();
+
+    pw_stream_add_listener(state->stream, &state->streamListener, &kStreamEvents, state.get());
+
+    const uint32_t fps = static_cast<uint32_t>(qBound(kMinCaptureFps, targetFps, kMaxCaptureFps));
+    uint8_t podBuf[1024];
+    spa_pod_builder b = SPA_POD_BUILDER_INIT(podBuf, sizeof(podBuf));
+    spa_rectangle defRect{1920, 1080};
+    spa_rectangle minRect{160, 120};
+    spa_rectangle maxRect{7680, 4320};
+    spa_fraction defFps{fps, 1};
+    spa_fraction minFps{5, 1};
+    spa_fraction maxFps{60, 1};
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wpedantic"
+#endif
+    const spa_pod *params[1];
+    params[0] = static_cast<const spa_pod *>(spa_pod_builder_add_object(
+        &b,
+        SPA_TYPE_OBJECT_Format, SPA_PARAM_EnumFormat,
+        SPA_FORMAT_mediaType, SPA_POD_Id(SPA_MEDIA_TYPE_video),
+        SPA_FORMAT_mediaSubtype, SPA_POD_Id(SPA_MEDIA_SUBTYPE_raw),
+        SPA_FORMAT_VIDEO_format, SPA_POD_CHOICE_ENUM_Id(
+            5,
+            SPA_VIDEO_FORMAT_BGRA,
+            SPA_VIDEO_FORMAT_BGRA,
+            SPA_VIDEO_FORMAT_BGRx,
+            SPA_VIDEO_FORMAT_RGBA,
+            SPA_VIDEO_FORMAT_RGBx),
+        SPA_FORMAT_VIDEO_size, SPA_POD_CHOICE_RANGE_Rectangle(&defRect, &minRect, &maxRect),
+        SPA_FORMAT_VIDEO_framerate, SPA_POD_CHOICE_RANGE_Fraction(&defFps, &minFps, &maxFps)));
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC diagnostic pop
+#endif
+
+    const int rc = pw_stream_connect(
+        state->stream,
+        PW_DIRECTION_INPUT,
+        nodeId,
+        static_cast<pw_stream_flags>(PW_STREAM_FLAG_AUTOCONNECT | PW_STREAM_FLAG_MAP_BUFFERS),
+        params,
+        1);
+    if (rc < 0) {
+        pw_stream_destroy(state->stream);
+        pw_core_disconnect(state->core);
+        pw_context_destroy(state->context);
+        pw_thread_loop_unlock(state->loop);
+        pw_thread_loop_destroy(state->loop);
+        return false;
+    }
+
+    const int startRc = pw_thread_loop_start(state->loop);
+    pw_thread_loop_unlock(state->loop);
+    if (startRc < 0) {
+        pw_thread_loop_lock(state->loop);
+        pw_stream_destroy(state->stream);
+        pw_core_disconnect(state->core);
+        pw_context_destroy(state->context);
+        pw_thread_loop_unlock(state->loop);
+        pw_thread_loop_destroy(state->loop);
+        return false;
+    }
+
+    m_pwState = std::move(state);
+    m_capturing = true;
+    return true;
+#else
+    Q_UNUSED(pipeWireFd);
+    Q_UNUSED(nodeId);
+    Q_UNUSED(targetFps);
+    Q_UNUSED(onFrame);
+    return false;
+#endif
+}
+
+void ScreenCaptureShim::stopPipeWireStream() {
+#if defined(ALKEMIO_HAS_PIPEWIRE)
+    if (!m_pwState) {
+        return;
+    }
+    auto state = std::move(m_pwState);
+    state->stopping.store(true, std::memory_order_release);
+    if (state->loop) {
+        pw_thread_loop_stop(state->loop);
+    }
+    if (state->stream) {
+        pw_stream_destroy(state->stream);
+        state->stream = nullptr;
+    }
+    if (state->core) {
+        pw_core_disconnect(state->core);
+        state->core = nullptr;
+    }
+    if (state->context) {
+        pw_context_destroy(state->context);
+        state->context = nullptr;
+    }
+    if (state->loop) {
+        pw_thread_loop_destroy(state->loop);
+        state->loop = nullptr;
+    }
+#endif
+}
+
 bool ScreenCaptureShim::startDisplayCapture(const QString &sourceId, int targetFps, FrameCallback onFrame) {
     stopCapture();
     if (!onFrame) {
@@ -610,6 +893,7 @@ void ScreenCaptureShim::stopCapture() {
     const bool wasCapturing = m_capturing;
     ++m_captureGen;
     m_captureTimer.stop();
+    stopPipeWireStream();
     m_frameCallback = nullptr;
     m_activeSourceId.clear();
     closePortalSession();

@@ -606,6 +606,7 @@ LiveAlkemioBackend::LiveAlkemioBackend(QString dataRootDir,
       m_secureStoreFactory(std::move(secureStoreFactory)),
       m_activeServerUrl(std::move(initialServerUrl)) {
     m_workerPool.setMaxThreadCount(4);
+    m_callMediaPool.setMaxThreadCount(1);
 }
 
 LiveAlkemioBackend::~LiveAlkemioBackend() {
@@ -619,6 +620,7 @@ void LiveAlkemioBackend::shutdownSync() {
         QMutexLocker lifecycleLock(&m_lifecycleMutex);
         stopActiveClientLocked();
     }
+    m_callMediaPool.waitForDone();
     m_workerPool.waitForDone();
     {
         QMutexLocker lifecycleLock(&m_lifecycleMutex);
@@ -2490,8 +2492,8 @@ void LiveAlkemioBackend::connectCallMedia(const QString &livekitUrl,
         return;
     }
     QPointer<LiveAlkemioBackend> self(this);
-    m_workerPool.start([self, inst, livekitUrl, jwt, ownDisplayName, enableMic, enableCamera,
-                        cbFn = std::move(cbFn)]() mutable {
+    m_callMediaPool.start([self, inst, livekitUrl, jwt, ownDisplayName, enableMic, enableCamera,
+                           cbFn = std::move(cbFn)]() mutable {
         const auto res = inst->client->call_media_connect(
             livekitUrl.toStdString(), jwt.toStdString(), ownDisplayName.toStdString(), enableMic, enableCamera);
         if (res.error.has_error) {
@@ -2518,7 +2520,7 @@ void LiveAlkemioBackend::disconnectCallMedia(std::function<void(BackendResult<Un
         return;
     }
     QPointer<LiveAlkemioBackend> self(this);
-    m_workerPool.start([self, inst, cbFn = std::move(cbFn)]() mutable {
+    m_callMediaPool.start([self, inst, cbFn = std::move(cbFn)]() mutable {
         const auto res = inst->client->call_media_disconnect();
         if (res.error.has_error) {
             const auto err = mapError(res.error);
@@ -2544,7 +2546,7 @@ void LiveAlkemioBackend::setCallMediaMicEnabled(bool enabled, std::function<void
         return;
     }
     QPointer<LiveAlkemioBackend> self(this);
-    m_workerPool.start([self, inst, enabled, cbFn = std::move(cbFn)]() mutable {
+    m_callMediaPool.start([self, inst, enabled, cbFn = std::move(cbFn)]() mutable {
         const auto res = inst->client->call_media_set_mic_enabled(enabled);
         if (res.error.has_error) {
             const auto err = mapError(res.error);
@@ -2570,7 +2572,7 @@ void LiveAlkemioBackend::setCallMediaCameraEnabled(bool enabled, std::function<v
         return;
     }
     QPointer<LiveAlkemioBackend> self(this);
-    m_workerPool.start([self, inst, enabled, cbFn = std::move(cbFn)]() mutable {
+    m_callMediaPool.start([self, inst, enabled, cbFn = std::move(cbFn)]() mutable {
         const auto res = inst->client->call_media_set_camera_enabled(enabled);
         if (res.error.has_error) {
             const auto err = mapError(res.error);
@@ -2623,7 +2625,7 @@ void LiveAlkemioBackend::startCallMediaScreenShare(int width,
         return;
     }
     QPointer<LiveAlkemioBackend> self(this);
-    m_workerPool.start([self, inst, width, height, targetFps, cbFn = std::move(cbFn)]() mutable {
+    m_callMediaPool.start([self, inst, width, height, targetFps, cbFn = std::move(cbFn)]() mutable {
         const auto res = inst->client->call_media_start_screen_share(
             static_cast<std::uint32_t>(qMax(320, width)),
             static_cast<std::uint32_t>(qMax(240, height)),
@@ -2676,7 +2678,7 @@ void LiveAlkemioBackend::stopCallMediaScreenShare(std::function<void(BackendResu
         return;
     }
     QPointer<LiveAlkemioBackend> self(this);
-    m_workerPool.start([self, inst, cbFn = std::move(cbFn)]() mutable {
+    m_callMediaPool.start([self, inst, cbFn = std::move(cbFn)]() mutable {
         const auto res = inst->client->call_media_stop_screen_share();
         if (res.error.has_error) {
             const auto err = mapError(res.error);
@@ -2702,7 +2704,7 @@ void LiveAlkemioBackend::listCallMediaAudioDevices(std::function<void(BackendRes
         return;
     }
     QPointer<LiveAlkemioBackend> self(this);
-    m_workerPool.start([self, inst, cbFn = std::move(cbFn)]() mutable {
+    m_callMediaPool.start([self, inst, cbFn = std::move(cbFn)]() mutable {
         const auto res = inst->client->call_media_audio_devices();
         if (res.error.has_error) {
             const auto err = mapError(res.error);
@@ -2738,7 +2740,7 @@ void LiveAlkemioBackend::setCallMediaAudioInput(const QString &deviceId,
         return;
     }
     QPointer<LiveAlkemioBackend> self(this);
-    m_workerPool.start([self, inst, deviceId, cbFn = std::move(cbFn)]() mutable {
+    m_callMediaPool.start([self, inst, deviceId, cbFn = std::move(cbFn)]() mutable {
         const auto res = inst->client->call_media_set_audio_input(deviceId.toStdString());
         if (res.error.has_error) {
             const auto err = mapError(res.error);
@@ -2765,7 +2767,7 @@ void LiveAlkemioBackend::setCallMediaAudioOutput(const QString &deviceId,
         return;
     }
     QPointer<LiveAlkemioBackend> self(this);
-    m_workerPool.start([self, inst, deviceId, cbFn = std::move(cbFn)]() mutable {
+    m_callMediaPool.start([self, inst, deviceId, cbFn = std::move(cbFn)]() mutable {
         const auto res = inst->client->call_media_set_audio_output(deviceId.toStdString());
         if (res.error.has_error) {
             const auto err = mapError(res.error);

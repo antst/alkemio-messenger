@@ -16,6 +16,7 @@
 #include "platform/ScreenCaptureShim.h"
 
 #include <QHash>
+#include <QMutex>
 #include <QObject>
 #include <QThreadPool>
 #include <QTimer>
@@ -149,6 +150,9 @@ public:
     static QString stageSharedFileForOpen(const QString &cachedPath,
                                           const QString &filename,
                                           bool *outSafeToDirectOpen = nullptr);
+    /// Extracts the canonical actor UUID from Matrix (`@<uuid>:<server>`),
+    /// MatrixRTC (`<uuid>:<device>`), or plain `<uuid>` LiveKit participant identities.
+    static QString extractActorIdFromCallIdentity(const QString &identity);
 
     explicit AlkemioController(std::unique_ptr<AlkemioBackend> backend,
                                std::unique_ptr<alkemio::platform::PlatformShim> platform,
@@ -440,6 +444,7 @@ private:
     void stopLocalCameraForCall();
     void startLiveScreenCapture(const QString &sourceId, int targetFps);
     QString localCallParticipantId() const;
+    void setLocalCallParticipantId(const QString &participantId);
 
     std::unique_ptr<AlkemioBackend> m_backend;
     std::unique_ptr<alkemio::platform::PlatformShim> m_platform;
@@ -470,6 +475,11 @@ private:
     bool m_callMediaConnected = false;
     bool m_joiningFromIncomingCall = false;
     QString m_pendingIncomingCallId;
+    int m_pendingMicCommands = 0;
+    int m_pendingCameraCommands = 0;
+    std::atomic<bool> m_videoPollInFlight{false};
+    mutable QMutex m_localParticipantIdMutex;
+    QString m_localParticipantId;
 
     QString m_activeNavSection = QStringLiteral("chats");
     AppPreferencesDto m_preferences;

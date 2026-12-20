@@ -14,6 +14,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <memory>
 
 #if defined(Q_OS_LINUX)
 #include <QDBusObjectPath>
@@ -60,7 +61,8 @@ public:
     static ScreenCaptureCapabilities detectCapabilitiesFor(const QString &platformName,
                                                            bool hasWaylandDisplayEnv,
                                                            bool insideFlatpak,
-                                                           bool isWindows);
+                                                           bool isWindows,
+                                                           bool pipeWireSupported = hasPipeWireSupport());
 
     /// Deterministic XDG Desktop Portal request path builder:
     /// `/org/freedesktop/portal/desktop/request/<sanitized_sender>/<handle_token>`
@@ -78,6 +80,14 @@ public:
     /// Emits `portalStreamReady(...)` on success, `portalCancelled()` on cancel,
     /// or `captureFailed(...)` on error.
     void startPortalCapture(bool showCursor, bool includeSystemAudio);
+
+    /// True when this build has native PipeWire (`libpipewire-0.3`) video stream support
+    /// for consuming Linux Wayland/Flatpak XDG ScreenCast Portal fds.
+    static bool hasPipeWireSupport();
+
+    /// Start consuming frames from a PipeWire remote fd + node ID returned by `portalStreamReady`.
+    /// Returns false cleanly if `libpipewire-0.3` is not compiled in or connection fails.
+    bool startPipeWireCapture(int pipeWireFd, quint32 nodeId, int targetFps, FrameCallback onFrame);
 
     /// Start direct X11/Windows display frame capture at `targetFps` (clamped 5..60).
     bool startDisplayCapture(const QString &sourceId, int targetFps, FrameCallback onFrame);
@@ -106,6 +116,10 @@ private slots:
 private:
     void closePortalSession();
     void closePipeWireFd();
+    void stopPipeWireStream();
+
+    struct PipeWireState;
+    std::unique_ptr<PipeWireState> m_pwState;
 
     bool m_capturing = false;
     QString m_activeSourceId;

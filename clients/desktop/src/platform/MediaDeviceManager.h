@@ -51,10 +51,13 @@ public:
     void applyExternalAudioDevices(const QVector<alkemio::bridge::CallAudioDeviceDto> &inputs,
                                    const QVector<alkemio::bridge::CallAudioDeviceDto> &outputs);
     void clearExternalAudioDevices();
+    bool usingExternalAudioDevices() const { return m_usingExternalAudio; }
 
 signals:
     void devicesChanged();
     void selectedDevicesChanged();
+    void selectedAudioDevicesChanged();
+    void selectedVideoDeviceChanged();
 
 private:
     static QString findLabelFor(const QVariantList &list, const QString &deviceId, const QString &fallback);

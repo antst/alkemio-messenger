@@ -90,6 +90,7 @@ void MediaDeviceManager::selectAudioInput(const QString &deviceId) {
         return;
     }
     m_selectedAudioInputId = deviceId;
+    emit selectedAudioDevicesChanged();
     emit selectedDevicesChanged();
 }
 
@@ -101,6 +102,7 @@ void MediaDeviceManager::selectAudioOutput(const QString &deviceId) {
         return;
     }
     m_selectedAudioOutputId = deviceId;
+    emit selectedAudioDevicesChanged();
     emit selectedDevicesChanged();
 }
 
@@ -112,6 +114,7 @@ void MediaDeviceManager::selectVideoInput(const QString &deviceId) {
         return;
     }
     m_selectedVideoInputId = deviceId;
+    emit selectedVideoDeviceChanged();
     emit selectedDevicesChanged();
 }
 
