@@ -46,7 +46,7 @@ jobs:
   release-macos:
     name: macOS Universal DMG (arm64 + x86_64)
     needs: prepare
-    runs-on: macos-15
+    runs-on: macos-26
     env:
       VERSION: ${{ needs.prepare.outputs.version }}
       TAG: ${{ needs.prepare.outputs.tag }}

@@ -91,7 +91,7 @@ jobs:
 
   apple-macos-ios:
     name: Apple macOS & iOS Simulator
-    runs-on: macos-15
+    runs-on: macos-26
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.93.0
