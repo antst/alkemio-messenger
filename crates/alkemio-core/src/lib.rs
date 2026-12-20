@@ -10883,13 +10883,101 @@ fn build_notification_title(
     }
 }
 
+/// Converts Markdown links (`[label](https://...)`, `[label](http://...)`, `[label](/...)`)
+/// and inline Markdown images (`![alt](...)`) in Alkemio platform notification previews into
+/// plain human-readable text (`@Anthony van der Kroft`, `Space Alpha`, etc.) in O(N) time.
+fn humanize_notification_markdown(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let len = bytes.len();
+    let mut out = String::with_capacity(len);
+    let mut i = 0;
+
+    while i < len {
+        let is_image = bytes[i] == b'!' && i + 1 < len && bytes[i + 1] == b'[';
+        let bracket_start = if is_image { i + 1 } else { i };
+
+        if bytes[bracket_start] == b'[' {
+            // Find matching `]` without crossing another `[` or newline.
+            let mut j = bracket_start + 1;
+            let mut found_close = None;
+            while j < len {
+                match bytes[j] {
+                    b']' => {
+                        found_close = Some(j);
+                        break;
+                    }
+                    b'[' | b'\n' | b'\r' => break,
+                    _ => j += 1,
+                }
+            }
+
+            if let Some(close_bracket) = found_close
+                && close_bracket + 1 < len
+                && bytes[close_bracket + 1] == b'('
+            {
+                // Find matching `)` supporting balanced parentheses inside URLs.
+                let url_start = close_bracket + 2;
+                let mut k = url_start;
+                let mut depth = 1usize;
+                let mut found_paren = None;
+                while k < len {
+                    match bytes[k] {
+                        b'(' => depth += 1,
+                        b')' => {
+                            depth -= 1;
+                            if depth == 0 {
+                                found_paren = Some(k);
+                                break;
+                            }
+                        }
+                        b'\n' | b'\r' => break,
+                        _ => {}
+                    }
+                    k += 1;
+                }
+
+                if let Some(close_paren) = found_paren {
+                    let label = &input[bracket_start + 1..close_bracket];
+                    let raw_url = input[url_start..close_paren].trim();
+                    let is_url = (raw_url.starts_with("https://")
+                        || raw_url.starts_with("http://")
+                        || raw_url.starts_with('/'))
+                        && !raw_url.chars().any(char::is_whitespace);
+                    if is_url {
+                        let trimmed_label = label.trim();
+                        if !trimmed_label.is_empty() {
+                            out.push_str(trimmed_label);
+                            i = close_paren + 1;
+                            continue;
+                        } else if is_image {
+                            out.push_str("Image");
+                            i = close_paren + 1;
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
+
+        let ch = input[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+
+    out
+}
+
 fn build_notification_body(
     message_text: Option<&str>,
     message_media_kind: Option<&str>,
     target_name: Option<&str>,
 ) -> String {
     if let Some(text) = message_text.map(str::trim).filter(|s| !s.is_empty()) {
-        return text.to_string();
+        let humanized = humanize_notification_markdown(text);
+        let trimmed = humanized.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
     }
     match message_media_kind {
         Some("IMAGE") => "Shared an image".to_string(),
@@ -14867,5 +14955,46 @@ mod tests {
 
         engine.force_shutdown().await;
         srv.abort();
+    }
+
+    #[test]
+    fn build_notification_body_humanizes_markdown_links_and_preserves_plain_text() {
+        assert_eq!(
+            build_notification_body(
+                Some(
+                    "Hi [@Anthony van der Kroft](https://alkem.io/user/anthony-vanderkroft) and [@Bruce Lam](https://alkem.io/user/bruce-lam)!"
+                ),
+                None,
+                None,
+            ),
+            "Hi @Anthony van der Kroft and @Bruce Lam!"
+        );
+        assert_eq!(
+            build_notification_body(
+                Some(
+                    "Updated [Space Alpha](/spaces/alpha) and [Rust](https://en.wikipedia.org/wiki/Rust_(programming_language))"
+                ),
+                None,
+                None,
+            ),
+            "Updated Space Alpha and Rust"
+        );
+        assert_eq!(
+            build_notification_body(
+                Some("![Roadmap](https://alkem.io/img.png) + ![](https://alkem.io/empty.png)"),
+                None,
+                None,
+            ),
+            "Roadmap + Image"
+        );
+        // Non-URL parenthesized text and malformed brackets stay intact.
+        assert_eq!(
+            build_notification_body(Some("[TODO](check later) and [unclosed 🚀"), None, None,),
+            "[TODO](check later) and [unclosed 🚀"
+        );
+        assert_eq!(
+            build_notification_body(None, Some("IMAGE"), Some("Design")),
+            "Shared an image"
+        );
     }
 }
