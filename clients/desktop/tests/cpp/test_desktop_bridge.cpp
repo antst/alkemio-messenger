@@ -2025,13 +2025,17 @@ private slots:
         QVERIFY(!readers.at(0).toMap().value(QStringLiteral("timeText")).toString().isEmpty());
 
         // 2. Single Unified Quote & Reply Card (displayBodyPlain stripped, bodyPlain preserved for Edit/Copy!)
-        //    Plus own-turn burst grouping: msg-core-4 (start, !end) -> msg-core-5 (!start, end).
+        //    Plus 3-message own-turn burst grouping: msg-core-4 (start, !end) -> msg-core-4b (!start, !end) -> msg-core-5 (!start, end).
         const int idx4 = ctrl.timeline()->indexOfMessage(QStringLiteral("msg-core-4"));
+        const int idx4b = ctrl.timeline()->indexOfMessage(QStringLiteral("msg-core-4b"));
         const int idx = ctrl.timeline()->indexOfMessage(QStringLiteral("msg-core-5"));
         QVERIFY(idx4 >= 0);
-        QVERIFY(idx == idx4 + 1);
+        QCOMPARE(idx4b, idx4 + 1);
+        QCOMPARE(idx, idx4 + 2);
         QCOMPARE(ctrl.timeline()->data(ctrl.timeline()->index(idx4, 0), TimelineModel::IsGroupStartRole).toBool(), true);
         QCOMPARE(ctrl.timeline()->data(ctrl.timeline()->index(idx4, 0), TimelineModel::IsGroupEndRole).toBool(), false);
+        QCOMPARE(ctrl.timeline()->data(ctrl.timeline()->index(idx4b, 0), TimelineModel::IsGroupStartRole).toBool(), false);
+        QCOMPARE(ctrl.timeline()->data(ctrl.timeline()->index(idx4b, 0), TimelineModel::IsGroupEndRole).toBool(), false);
         QCOMPARE(ctrl.timeline()->data(ctrl.timeline()->index(idx, 0), TimelineModel::IsGroupStartRole).toBool(), false);
         QCOMPARE(ctrl.timeline()->data(ctrl.timeline()->index(idx, 0), TimelineModel::IsGroupEndRole).toBool(), true);
         const QModelIndex mi = ctrl.timeline()->index(idx, 0);

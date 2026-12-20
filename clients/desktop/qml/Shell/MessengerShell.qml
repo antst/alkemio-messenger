@@ -1047,10 +1047,11 @@ Item {
                                 }
                                 function measuredContentTrailingX() {
                                     let maxBodyW = 0
-                                    for (let i = 0; i < paragraphRepeater.count; ++i) {
-                                        const item = paragraphRepeater.itemAt(i)
-                                        if (item && item.paintedWidth > maxBodyW) {
-                                            maxBodyW = item.paintedWidth
+                                    for (let i = 0; i < bodyBlockRepeater.count; ++i) {
+                                        const item = bodyBlockRepeater.itemAt(i)
+                                        const w = item ? (item.measuredWidth !== undefined ? item.measuredWidth : item.width) : 0
+                                        if (w > maxBodyW) {
+                                            maxBodyW = w
                                         }
                                     }
                                     const contentW = Math.max(msgHeaderRow.implicitWidth, maxBodyW)
@@ -1123,7 +1124,7 @@ Item {
                                     : (msgDelegate.sendState === "sent" && msgDelegate.isReadByPeer
                                        ? ClarityTokens.accent
                                        : ClarityTokens.textSecondary)
-                                readonly property var bodyParagraphs: {
+                                readonly property var bodyBlocks: {
                                     const shown = msgDelegate.displayBodyPlain.length > 0
                                                   ? msgDelegate.displayBodyPlain
                                                   : msgDelegate.bodyPlain
@@ -1134,12 +1135,44 @@ Item {
                                         return []
                                     }
                                     if (shown.length === 0) return []
-                                    const parts = shown.split(/\r?\n[ \t]*\r?\n/).filter(function(p) { return p.length > 0 })
-                                    if (parts.length === 0) return []
-                                    if (msgDelegate.isEdited) {
-                                        parts[parts.length - 1] = parts[parts.length - 1] + " " + ClarityStrings.timelineEdited
+
+                                    const blocks = []
+                                    const fenceRe = /```[^\n]*\n([\s\S]*?)```/g
+                                    let lastIdx = 0
+                                    let m
+                                    while ((m = fenceRe.exec(shown)) !== null) {
+                                        const before = shown.slice(lastIdx, m.index).trim()
+                                        if (before.length > 0) {
+                                            const paras = before.split(/\r?\n[ \t]*\r?\n/)
+                                            for (let i = 0; i < paras.length; ++i) {
+                                                const p = paras[i].trim()
+                                                if (p.length > 0) blocks.push({ kind: "text", text: p })
+                                            }
+                                        }
+                                        const codeText = (m[1] || "").replace(/\r?\n$/, "")
+                                        if (codeText.length > 0) {
+                                            blocks.push({ kind: "code", text: codeText })
+                                        }
+                                        lastIdx = fenceRe.lastIndex
                                     }
-                                    return parts
+                                    const tail = shown.slice(lastIdx).trim()
+                                    if (tail.length > 0) {
+                                        const paras = tail.split(/\r?\n[ \t]*\r?\n/)
+                                        for (let i = 0; i < paras.length; ++i) {
+                                            const p = paras[i].trim()
+                                            if (p.length > 0) blocks.push({ kind: "text", text: p })
+                                        }
+                                    }
+                                    if (blocks.length === 0) return []
+                                    if (msgDelegate.isEdited) {
+                                        if (blocks[blocks.length - 1].kind === "text") {
+                                            blocks[blocks.length - 1].text =
+                                                blocks[blocks.length - 1].text + " " + ClarityStrings.timelineEdited
+                                        } else {
+                                            blocks.push({ kind: "text", text: ClarityStrings.timelineEdited })
+                                        }
+                                    }
+                                    return blocks
                                 }
 
                                 width: ListView.view.width
@@ -1150,13 +1183,18 @@ Item {
                                     id: msgCol
                                     width: parent.width
 
+                                    // Date pill with exact 16 px breathing room above (mid-timeline) & below
                                     Item {
                                         visible: msgDelegate.showDateSeparator
                                         width: parent.width
-                                        height: 36
+                                        readonly property real topGap: msgDelegate.index > 0
+                                            ? ClarityTokens.layout_timelineTurnGapDesktop
+                                            : ClarityTokens.space_s8
+                                        height: topGap + 22 + ClarityTokens.layout_timelineTurnGapDesktop
 
                                         Rectangle {
-                                            anchors.centerIn: parent
+                                            anchors.horizontalCenter: parent.horizontalCenter
+                                            y: parent.topGap
                                             radius: height / 2
                                             color: ClarityTokens.surfaceRaised
                                             implicitHeight: 22
@@ -1176,10 +1214,12 @@ Item {
                                     Item {
                                         visible: msgDelegate.showUnreadDivider
                                         width: parent.width
-                                        height: 28
+                                        height: ClarityTokens.layout_timelineTurnGapDesktop + 18 + ClarityTokens.layout_timelineTurnGapDesktop
 
                                         RowLayout {
-                                            anchors.fill: parent
+                                            anchors.left: parent.left
+                                            anchors.right: parent.right
+                                            anchors.verticalCenter: parent.verticalCenter
                                             anchors.leftMargin: ClarityTokens.layout_timelineHorizontalPadding
                                             anchors.rightMargin: ClarityTokens.layout_timelineHorizontalPadding
                                             spacing: ClarityTokens.space_s8
@@ -1467,26 +1507,66 @@ Item {
                                                     }
                                                 }
 
-                                                // Multi-paragraph message body (`layout_timelineParagraphGap` = 4 px between paragraphs)
+                                                // Multi-paragraph & fenced code-block body (`4 px` paragraph gap;
+                                                // code blocks flip to `surfaceCanvas` inside own turns and `surfaceRaised` on peer turns)
                                                 Column {
-                                                    id: msgBodyParagraphsCol
-                                                    visible: msgDelegate.bodyParagraphs.length > 0
+                                                    id: msgBodyBlocksCol
+                                                    visible: msgDelegate.bodyBlocks.length > 0
                                                     width: parent.width
                                                     spacing: ClarityTokens.layout_timelineParagraphGap
 
                                                     Repeater {
-                                                        id: paragraphRepeater
-                                                        model: msgDelegate.bodyParagraphs
+                                                        id: bodyBlockRepeater
+                                                        model: msgDelegate.bodyBlocks
 
-                                                        Text {
-                                                            required property string modelData
-                                                            width: msgBodyParagraphsCol.width
-                                                            text: modelData
-                                                            color: ClarityTokens.textPrimary
-                                                            font.pixelSize: ClarityTokens.fontSize_body
-                                                            lineHeight: ClarityTokens.lineHeight_body
-                                                            lineHeightMode: Text.FixedHeight
-                                                            wrapMode: Text.Wrap
+                                                        Item {
+                                                            required property var modelData
+                                                            readonly property bool isCode: modelData.kind === "code"
+                                                            readonly property real measuredWidth: isCode ? codeBlockCard.width : paraText.paintedWidth
+                                                            width: msgBodyBlocksCol.width
+                                                            implicitHeight: isCode ? codeBlockCard.implicitHeight : paraText.implicitHeight
+                                                            height: implicitHeight
+
+                                                            Text {
+                                                                id: paraText
+                                                                visible: !parent.isCode
+                                                                width: parent.width
+                                                                text: parent.isCode ? "" : parent.modelData.text
+                                                                color: ClarityTokens.textPrimary
+                                                                font.pixelSize: ClarityTokens.fontSize_body
+                                                                lineHeight: ClarityTokens.lineHeight_body
+                                                                lineHeightMode: Text.FixedHeight
+                                                                wrapMode: Text.Wrap
+                                                            }
+
+                                                            Rectangle {
+                                                                id: codeBlockCard
+                                                                objectName: "messageCodeBlockCard"
+                                                                visible: parent.isCode
+                                                                width: Math.min(parent.width, Math.max(220, codeBlockText.implicitWidth + ClarityTokens.space_s24))
+                                                                implicitHeight: codeBlockText.implicitHeight + ClarityTokens.space_s16
+                                                                height: implicitHeight
+                                                                radius: ClarityTokens.radius_r6
+                                                                color: msgDelegate.isSelf ? ClarityTokens.surfaceCanvas : ClarityTokens.surfaceRaised
+                                                                border.width: Clarity.hairline(Screen.devicePixelRatio)
+                                                                border.color: ClarityTokens.separator
+
+                                                                Text {
+                                                                    id: codeBlockText
+                                                                    anchors.left: parent.left
+                                                                    anchors.right: parent.right
+                                                                    anchors.verticalCenter: parent.verticalCenter
+                                                                    anchors.leftMargin: ClarityTokens.space_s12
+                                                                    anchors.rightMargin: ClarityTokens.space_s12
+                                                                    text: parent.parent.isCode ? parent.parent.modelData.text : ""
+                                                                    color: ClarityTokens.textPrimary
+                                                                    font.family: "monospace"
+                                                                    font.pixelSize: ClarityTokens.fontSize_mono
+                                                                    lineHeight: ClarityTokens.lineHeight_mono
+                                                                    lineHeightMode: Text.FixedHeight
+                                                                    wrapMode: Text.WrapAnywhere
+                                                                }
+                                                            }
                                                         }
                                                     }
                                                 }
