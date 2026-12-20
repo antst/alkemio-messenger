@@ -4,22 +4,23 @@ use std::sync::{Arc, Mutex, Once};
 use std::time::Duration;
 
 use alkemio_auth::{LoopbackCallbackServer, OidcConfig, SecureStore};
+use alkemio_calls::{CallMediaEngine, CallMediaError};
 use alkemio_core::{CoreEvent, CoreEventReceiver, EngineConfig, MessengerEngine};
 use alkemio_domain::{
     AccountPrivacySettings, ActorId, ActorKind, ActorLink, ActorProfile, AlkemioNotificationItem,
     AlkemioNotificationsPage, AppBadgeMode, AppPreferences, AppearancePreference, BadgeSummary,
-    CallLayoutMode, CallSurfaceMode, ChatFilter, ChatFolder, ChatFolderId, ChatFolderKind,
-    ChatFolderSummary, DomainError, DomainResult, Draft, MediaKind, MediaVariant, MessageBody,
-    MessageContent, MessageId, NotificationDecision, NotificationPolicyInput, NotificationScope,
-    NotificationSound, PresenceState, ProfileVisibility, PushRouteTarget, QuickSwitcherItem,
-    QuickSwitcherKind, ReactionGroup, ReactionSender, RoomId, RoomKind, RoomMember, RoomMemberRole,
-    RoomSummary, ScreenShareOptimization, SendKeyBehavior, SendState, SharedContentCounts,
-    SharedContentItem, SharedContentKind, SyncStatus, TimelineItem, UpdateActorProfileInput,
-    UserContactPolicy, UserDirectoryEntry, can_start_call_in_room as domain_can_start_call_in_room,
-    classify_push_url, compute_call_grid_columns as domain_compute_call_grid_columns,
-    compute_effective_badge_count, compute_timeline_presentation,
-    emoji_categories as domain_emoji_categories, emojis_in_category as domain_emojis_in_category,
-    evaluate_message_notification,
+    CallConnectionState, CallLayoutMode, CallSurfaceMode, ChatFilter, ChatFolder, ChatFolderId,
+    ChatFolderKind, ChatFolderSummary, DomainError, DomainResult, Draft, MediaKind, MediaVariant,
+    MessageBody, MessageContent, MessageId, NotificationDecision, NotificationPolicyInput,
+    NotificationScope, NotificationSound, PresenceState, ProfileVisibility, PushRouteTarget,
+    QuickSwitcherItem, QuickSwitcherKind, ReactionGroup, ReactionSender, RoomId, RoomKind,
+    RoomMember, RoomMemberRole, RoomSummary, ScreenShareOptimization, SendKeyBehavior, SendState,
+    SharedContentCounts, SharedContentItem, SharedContentKind, SyncStatus, TimelineItem,
+    UpdateActorProfileInput, UserContactPolicy, UserDirectoryEntry,
+    can_start_call_in_room as domain_can_start_call_in_room, classify_push_url,
+    compute_call_grid_columns as domain_compute_call_grid_columns, compute_effective_badge_count,
+    compute_timeline_presentation, emoji_categories as domain_emoji_categories,
+    emojis_in_category as domain_emojis_in_category, evaluate_message_notification,
     format_call_elapsed_duration as domain_format_call_elapsed_duration,
     format_file_size_label as domain_format_file_size_label,
     infer_mime_type_from_filename as domain_infer_mime_type,
@@ -485,6 +486,9 @@ pub mod ffi {
         TimelineUpdated,
         OutboxUpdated,
         CallStateChanged,
+        IncomingCall,
+        CallDeclined,
+        CallMediaChanged,
         Error,
     }
 
@@ -496,6 +500,14 @@ pub mod ffi {
         pub rooms: Vec<CppRoomSummary>,
         pub room_id: String,
         pub call_active: bool,
+        pub call_id: String,
+        pub caller_id: String,
+        pub caller_name: String,
+        pub event_id: String,
+        pub member_event_id: String,
+        pub call_is_video: bool,
+        pub timestamp_ms: i64,
+        pub expires_at_ms: i64,
         pub message: String,
         pub preferences: CppAppPreferences,
     }
@@ -838,6 +850,70 @@ pub mod ffi {
         pub capabilities: CppScreenShareCapabilities,
     }
 
+    #[derive(Debug, Clone)]
+    pub struct CppLiveKitJoin {
+        pub room_id: String,
+        pub call_id: String,
+        pub livekit_url: String,
+        pub jwt: String,
+        pub member_event_id: String,
+        pub join_token: String,
+    }
+
+    #[derive(Debug, Clone)]
+    pub struct CppLiveKitJoinResult {
+        pub join: CppLiveKitJoin,
+        pub error: CppError,
+    }
+
+    #[derive(Debug, Clone)]
+    pub struct CppCallAudioDevice {
+        pub id: String,
+        pub name: String,
+        pub is_default: bool,
+    }
+
+    #[derive(Debug, Clone)]
+    pub struct CppCallAudioDevicesResult {
+        pub inputs: Vec<CppCallAudioDevice>,
+        pub outputs: Vec<CppCallAudioDevice>,
+        pub error: CppError,
+    }
+
+    #[derive(Debug, Clone)]
+    pub struct CppCallMediaParticipant {
+        pub id: String,
+        pub identity: String,
+        pub display_name: String,
+        pub avatar_monogram: String,
+        pub avatar_color_index: u8,
+        pub is_local: bool,
+        pub is_speaking: bool,
+        pub is_muted: bool,
+        pub has_camera: bool,
+        pub has_screen_share: bool,
+    }
+
+    #[derive(Debug, Clone)]
+    pub struct CppCallMediaSnapshot {
+        pub connection_state: CppCallConnectionState,
+        pub error_message: String,
+        pub is_mic_enabled: bool,
+        pub is_camera_enabled: bool,
+        pub is_screen_sharing: bool,
+        pub participants: Vec<CppCallMediaParticipant>,
+    }
+
+    #[derive(Debug, Clone)]
+    pub struct CppCallVideoFrame {
+        pub participant_id: String,
+        pub is_screen_share: bool,
+        pub width: u32,
+        pub height: u32,
+        pub stride: u32,
+        pub rgba: Vec<u8>,
+    }
+
     unsafe extern "C++" {
         include!("alkemio_cpp_bridge_host.h");
 
@@ -1049,6 +1125,68 @@ pub mod ffi {
             limit: u32,
         ) -> CppSharedContentResult;
 
+        // WP-M6: MatrixRTC call signaling
+        fn join_call(self: &CppAlkemioClient, room_id: &str, call_id: &str)
+        -> CppLiveKitJoinResult;
+        fn leave_call(self: &CppAlkemioClient, room_id: &str) -> CppUnitResult;
+        fn leave_call_attempt(
+            self: &CppAlkemioClient,
+            room_id: &str,
+            join_token: &str,
+        ) -> CppUnitResult;
+        fn send_call_notify(
+            self: &CppAlkemioClient,
+            room_id: &str,
+            call_id: &str,
+            join_token: &str,
+            is_video: bool,
+        ) -> CppStringResult;
+        fn decline_call(
+            self: &CppAlkemioClient,
+            room_id: &str,
+            notification_event_id: &str,
+            call_id: &str,
+        ) -> CppStringResult;
+
+        // WP-M6: LiveKit WebRTC media transport (alkemio-calls)
+        fn call_media_connect(
+            self: &CppAlkemioClient,
+            livekit_url: &str,
+            jwt: &str,
+            own_display_name: &str,
+            enable_mic: bool,
+            enable_camera: bool,
+        ) -> CppUnitResult;
+        fn call_media_disconnect(self: &CppAlkemioClient) -> CppUnitResult;
+        fn call_media_set_mic_enabled(self: &CppAlkemioClient, enabled: bool) -> CppUnitResult;
+        fn call_media_set_camera_enabled(self: &CppAlkemioClient, enabled: bool) -> CppUnitResult;
+        fn call_media_push_camera_frame_rgba(
+            self: &CppAlkemioClient,
+            width: u32,
+            height: u32,
+            stride: u32,
+            rgba: &[u8],
+        ) -> CppUnitResult;
+        fn call_media_start_screen_share(
+            self: &CppAlkemioClient,
+            width: u32,
+            height: u32,
+            target_fps: u32,
+        ) -> CppUnitResult;
+        fn call_media_push_screen_frame_rgba(
+            self: &CppAlkemioClient,
+            width: u32,
+            height: u32,
+            stride: u32,
+            rgba: &[u8],
+        ) -> CppUnitResult;
+        fn call_media_stop_screen_share(self: &CppAlkemioClient) -> CppUnitResult;
+        fn call_media_audio_devices(self: &CppAlkemioClient) -> CppCallAudioDevicesResult;
+        fn call_media_set_audio_input(self: &CppAlkemioClient, device_id: &str) -> CppUnitResult;
+        fn call_media_set_audio_output(self: &CppAlkemioClient, device_id: &str) -> CppUnitResult;
+        fn call_media_snapshot(self: &CppAlkemioClient) -> CppCallMediaSnapshot;
+        fn call_media_poll_video_frames(self: &CppAlkemioClient) -> Vec<CppCallVideoFrame>;
+
         fn evaluate_desktop_notification(
             prefs: &CppAppPreferences,
             room_kind: CppRoomKind,
@@ -1181,15 +1319,18 @@ struct PendingLoopbackLogin {
 }
 
 pub struct CppAlkemioClient {
-    // Declare `engine` and async channels BEFORE `rt` so Rust's declaration drop order
-    // tears down engine state before shutting down the Tokio runtime even if C++ drops
-    // the handle without calling `shutdown()`.
+    // Declare `engine`, `call_media`, and async channels BEFORE `rt` so Rust's declaration drop
+    // order tears down live call/engine state before shutting down the Tokio runtime even if C++
+    // drops the handle without calling `shutdown()`.
     events_rx: tokio::sync::Mutex<CoreEventReceiver>,
+    call_media_rx: tokio::sync::Mutex<watch::Receiver<u64>>,
+    _call_media_tx: watch::Sender<u64>,
     pending_loopback: Mutex<Option<PendingLoopbackLogin>>,
     active_loopback_cancel: Mutex<Option<(u64, watch::Sender<bool>)>>,
     shutdown_tx: watch::Sender<bool>,
     _shutdown_rx: watch::Receiver<bool>,
     next_loopback_id: AtomicU64,
+    call_media: Arc<CallMediaEngine>,
     engine: Arc<MessengerEngine>,
     rt: tokio::runtime::Runtime,
 }
@@ -1198,6 +1339,9 @@ impl Drop for CppAlkemioClient {
     fn drop(&mut self) {
         self.cancel_active_loopback_locked();
         let _ = self.shutdown_tx.send_replace(true);
+        self.call_media.set_change_listener(None);
+        let call_media = Arc::clone(&self.call_media);
+        self.rt.block_on(call_media.disconnect());
     }
 }
 
@@ -2358,9 +2502,9 @@ pub fn format_file_size_label(bytes: u64) -> String {
     domain_format_file_size_label(bytes)
 }
 
-fn map_core_event(ev: CoreEvent) -> Option<ffi::CppCoreEvent> {
-    let base = ffi::CppCoreEvent {
-        kind: ffi::CppCoreEventKind::Error,
+fn base_cpp_core_event(kind: ffi::CppCoreEventKind) -> ffi::CppCoreEvent {
+    ffi::CppCoreEvent {
+        kind,
         authenticated: false,
         sync_status: ffi::CppSyncStatus {
             kind: ffi::CppSyncStatusKind::Idle,
@@ -2369,9 +2513,21 @@ fn map_core_event(ev: CoreEvent) -> Option<ffi::CppCoreEvent> {
         rooms: Vec::new(),
         room_id: String::new(),
         call_active: false,
+        call_id: String::new(),
+        caller_id: String::new(),
+        caller_name: String::new(),
+        event_id: String::new(),
+        member_event_id: String::new(),
+        call_is_video: false,
+        timestamp_ms: 0,
+        expires_at_ms: 0,
         message: String::new(),
         preferences: map_app_preferences(AppPreferences::default()),
-    };
+    }
+}
+
+fn map_core_event(ev: CoreEvent) -> Option<ffi::CppCoreEvent> {
+    let base = base_cpp_core_event(ffi::CppCoreEventKind::Error);
     match ev {
         CoreEvent::SessionChanged { authenticated } => Some(ffi::CppCoreEvent {
             kind: ffi::CppCoreEventKind::SessionChanged,
@@ -2413,15 +2569,80 @@ fn map_core_event(ev: CoreEvent) -> Option<ffi::CppCoreEvent> {
             call_active: active,
             ..base
         }),
+        CoreEvent::IncomingCall(call) => Some(ffi::CppCoreEvent {
+            kind: ffi::CppCoreEventKind::IncomingCall,
+            room_id: call.room_id.0.to_string(),
+            call_id: call.call_id,
+            caller_id: call.caller_id.0.to_string(),
+            caller_name: call.caller_name.unwrap_or_default(),
+            event_id: call.event_id.0.to_string(),
+            member_event_id: call.member_event_id.unwrap_or_default(),
+            call_is_video: call.is_video,
+            timestamp_ms: call.timestamp_ms,
+            expires_at_ms: call.expires_at_ms,
+            ..base
+        }),
+        CoreEvent::CallDeclined {
+            room_id,
+            call_id,
+            notification_event_id,
+            decliner_id,
+            ..
+        } => Some(ffi::CppCoreEvent {
+            kind: ffi::CppCoreEventKind::CallDeclined,
+            room_id: room_id.0.to_string(),
+            call_id,
+            caller_id: decliner_id.0.to_string(),
+            event_id: notification_event_id
+                .map(|id| id.0.to_string())
+                .unwrap_or_default(),
+            ..base
+        }),
         CoreEvent::Error { message } => Some(ffi::CppCoreEvent {
             kind: ffi::CppCoreEventKind::Error,
             message,
             ..base
         }),
-        CoreEvent::HierarchyUpdated(_)
-        | CoreEvent::IncomingCall(_)
-        | CoreEvent::CallDeclined { .. }
-        | CoreEvent::MediaTransferProgress { .. } => None,
+        CoreEvent::HierarchyUpdated(_) | CoreEvent::MediaTransferProgress { .. } => None,
+    }
+}
+
+fn map_call_media_error(err: CallMediaError) -> ffi::CppError {
+    match err {
+        CallMediaError::InvalidArgument(message) => ffi::CppError {
+            has_error: true,
+            kind: ffi::CppErrorKind::InvalidArgument,
+            message,
+            retry_after_ms: 0,
+        },
+        CallMediaError::NotConnected => ffi::CppError {
+            has_error: true,
+            kind: ffi::CppErrorKind::Unavailable,
+            message: "not connected to a call".into(),
+            retry_after_ms: 0,
+        },
+        CallMediaError::Room(message) => ffi::CppError {
+            has_error: true,
+            kind: ffi::CppErrorKind::Network,
+            message,
+            retry_after_ms: 0,
+        },
+        CallMediaError::Audio(message) => ffi::CppError {
+            has_error: true,
+            kind: ffi::CppErrorKind::Unavailable,
+            message,
+            retry_after_ms: 0,
+        },
+    }
+}
+
+fn map_call_connection_state(state: CallConnectionState) -> ffi::CppCallConnectionState {
+    match state {
+        CallConnectionState::Disconnected => ffi::CppCallConnectionState::Disconnected,
+        CallConnectionState::Connecting => ffi::CppCallConnectionState::Connecting,
+        CallConnectionState::Connected => ffi::CppCallConnectionState::Connected,
+        CallConnectionState::Reconnecting => ffi::CppCallConnectionState::Reconnecting,
+        CallConnectionState::Failed => ffi::CppCallConnectionState::Failed,
     }
 }
 
@@ -2467,11 +2688,20 @@ pub fn create_client(
     let engine = Arc::new(MessengerEngine::new(engine_config, store_bridge)?);
     let events_rx = tokio::sync::Mutex::new(engine.subscribe());
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let (call_media_tx, call_media_rx) = watch::channel(0u64);
+    let call_media = Arc::new(CallMediaEngine::new());
+    let media_tx_cb = call_media_tx.clone();
+    call_media.set_change_listener(Some(Arc::new(move || {
+        media_tx_cb.send_modify(|seq| *seq = seq.wrapping_add(1));
+    })));
 
     Ok(Box::new(CppAlkemioClient {
         rt,
         engine,
+        call_media,
         events_rx,
+        call_media_rx: tokio::sync::Mutex::new(call_media_rx),
+        _call_media_tx: call_media_tx,
         shutdown_tx,
         _shutdown_rx: shutdown_rx,
         next_loopback_id: AtomicU64::new(1),
@@ -2633,6 +2863,7 @@ impl CppAlkemioClient {
 
     pub fn logout(&self) -> ffi::CppUnitResult {
         self.cancel_active_loopback_locked();
+        self.rt.block_on(self.call_media.disconnect());
         match self.rt.block_on(self.engine.logout()) {
             Ok(()) => ffi::CppUnitResult { error: no_error() },
             Err(err) => ffi::CppUnitResult {
@@ -2644,6 +2875,8 @@ impl CppAlkemioClient {
     pub fn shutdown(&self) -> ffi::CppUnitResult {
         self.cancel_active_loopback_locked();
         let _ = self.shutdown_tx.send_replace(true);
+        self.call_media.set_change_listener(None);
+        self.rt.block_on(self.call_media.disconnect());
         match self.rt.block_on(self.engine.shutdown()) {
             Ok(()) => ffi::CppUnitResult { error: no_error() },
             Err(err) => ffi::CppUnitResult {
@@ -2675,33 +2908,59 @@ impl CppAlkemioClient {
         let timeout = Duration::from_millis(u64::from(timeout_ms.max(1)));
         self.rt.block_on(async {
             let mut rx = self.events_rx.lock().await;
+            let mut media_rx = self.call_media_rx.lock().await;
             let mut batch = Vec::new();
 
-            let first = tokio::select! {
-                biased;
-                _ = async {
-                    loop {
-                        if *shutdown_rx.borrow() {
-                            break;
-                        }
-                        if shutdown_rx.changed().await.is_err() {
-                            break;
-                        }
-                    }
-                } => return batch,
-                res = tokio::time::timeout(timeout, rx.recv()) => res,
-            };
+            if media_rx.has_changed().unwrap_or(false) {
+                let _ = media_rx.borrow_and_update();
+                batch.push(base_cpp_core_event(ffi::CppCoreEventKind::CallMediaChanged));
+            }
 
-            match first {
-                Ok(Ok(ev)) => {
-                    if let Some(mapped) = map_core_event(ev) {
-                        batch.push(mapped);
+            if batch.is_empty() {
+                enum Wakeup {
+                    Shutdown,
+                    Core(Result<CoreEvent, RecvError>),
+                    CallMedia,
+                    TimedOut,
+                }
+                let wake = tokio::select! {
+                    biased;
+                    _ = async {
+                        loop {
+                            if *shutdown_rx.borrow() {
+                                break;
+                            }
+                            if shutdown_rx.changed().await.is_err() {
+                                break;
+                            }
+                        }
+                    } => Wakeup::Shutdown,
+                    res = media_rx.changed() => {
+                        if res.is_ok() {
+                            Wakeup::CallMedia
+                        } else {
+                            Wakeup::Shutdown
+                        }
                     }
+                    res = tokio::time::timeout(timeout, rx.recv()) => match res {
+                        Ok(core_res) => Wakeup::Core(core_res),
+                        Err(_) => Wakeup::TimedOut,
+                    },
+                };
+
+                match wake {
+                    Wakeup::Shutdown | Wakeup::TimedOut => return batch,
+                    Wakeup::CallMedia => {
+                        batch.push(base_cpp_core_event(ffi::CppCoreEventKind::CallMediaChanged));
+                    }
+                    Wakeup::Core(Ok(ev)) => {
+                        if let Some(mapped) = map_core_event(ev) {
+                            batch.push(mapped);
+                        }
+                    }
+                    Wakeup::Core(Err(RecvError::Lagged(_))) => {}
+                    Wakeup::Core(Err(RecvError::Closed)) => return batch,
                 }
-                Ok(Err(RecvError::Lagged(_))) => {
-                    // Caller will reconcile on next rooms/timeline update; continue draining.
-                }
-                Ok(Err(RecvError::Closed)) | Err(_) => return batch,
             }
 
             while batch.len() < 64 {
@@ -2714,6 +2973,10 @@ impl CppAlkemioClient {
                     Err(TryRecvError::Lagged(_)) => continue,
                     Err(TryRecvError::Empty) | Err(TryRecvError::Closed) => break,
                 }
+            }
+            if batch.len() < 64 && media_rx.has_changed().unwrap_or(false) {
+                let _ = media_rx.borrow_and_update();
+                batch.push(base_cpp_core_event(ffi::CppCoreEventKind::CallMediaChanged));
             }
             batch
         })
@@ -3906,6 +4169,348 @@ impl CppAlkemioClient {
                 error: map_error(err),
             },
         }
+    }
+
+    // ---- WP-M6: MatrixRTC Call Signaling ----
+
+    pub fn join_call(&self, room_id: &str, call_id: &str) -> ffi::CppLiveKitJoinResult {
+        let empty = ffi::CppLiveKitJoin {
+            room_id: String::new(),
+            call_id: String::new(),
+            livekit_url: String::new(),
+            jwt: String::new(),
+            member_event_id: String::new(),
+            join_token: String::new(),
+        };
+        let room_uuid = match parse_uuid(room_id, "room_id") {
+            Ok(u) => RoomId(u),
+            Err(err) => {
+                return ffi::CppLiveKitJoinResult {
+                    join: empty,
+                    error: map_error(err),
+                };
+            }
+        };
+        match self.rt.block_on(self.engine.join_call(room_uuid, call_id)) {
+            Ok(creds) => ffi::CppLiveKitJoinResult {
+                join: ffi::CppLiveKitJoin {
+                    room_id: creds.room_id.0.to_string(),
+                    call_id: creds.call_id,
+                    livekit_url: creds.livekit_url,
+                    jwt: creds.jwt,
+                    member_event_id: creds.member_event_id.unwrap_or_default(),
+                    join_token: creds.join_token,
+                },
+                error: no_error(),
+            },
+            Err(err) => ffi::CppLiveKitJoinResult {
+                join: empty,
+                error: map_error(err),
+            },
+        }
+    }
+
+    pub fn leave_call(&self, room_id: &str) -> ffi::CppUnitResult {
+        let room_uuid = match parse_uuid(room_id, "room_id") {
+            Ok(u) => RoomId(u),
+            Err(err) => {
+                return ffi::CppUnitResult {
+                    error: map_error(err),
+                };
+            }
+        };
+        match self.rt.block_on(self.engine.leave_call(room_uuid)) {
+            Ok(()) => ffi::CppUnitResult { error: no_error() },
+            Err(err) => ffi::CppUnitResult {
+                error: map_error(err),
+            },
+        }
+    }
+
+    pub fn leave_call_attempt(&self, room_id: &str, join_token: &str) -> ffi::CppUnitResult {
+        let room_uuid = match parse_uuid(room_id, "room_id") {
+            Ok(u) => RoomId(u),
+            Err(err) => {
+                return ffi::CppUnitResult {
+                    error: map_error(err),
+                };
+            }
+        };
+        match self
+            .rt
+            .block_on(self.engine.leave_call_attempt(room_uuid, join_token))
+        {
+            Ok(()) => ffi::CppUnitResult { error: no_error() },
+            Err(err) => ffi::CppUnitResult {
+                error: map_error(err),
+            },
+        }
+    }
+
+    pub fn send_call_notify(
+        &self,
+        room_id: &str,
+        call_id: &str,
+        join_token: &str,
+        is_video: bool,
+    ) -> ffi::CppStringResult {
+        let room_uuid = match parse_uuid(room_id, "room_id") {
+            Ok(u) => RoomId(u),
+            Err(err) => {
+                return ffi::CppStringResult {
+                    value: String::new(),
+                    error: map_error(err),
+                };
+            }
+        };
+        match self.rt.block_on(
+            self.engine
+                .send_call_notify(room_uuid, call_id, join_token, is_video),
+        ) {
+            Ok(msg_id) => ffi::CppStringResult {
+                value: msg_id.0.to_string(),
+                error: no_error(),
+            },
+            Err(err) => ffi::CppStringResult {
+                value: String::new(),
+                error: map_error(err),
+            },
+        }
+    }
+
+    pub fn decline_call(
+        &self,
+        room_id: &str,
+        notification_event_id: &str,
+        call_id: &str,
+    ) -> ffi::CppStringResult {
+        let parsed = (|| -> DomainResult<(RoomId, MessageId)> {
+            Ok((
+                RoomId(parse_uuid(room_id, "room_id")?),
+                MessageId(parse_uuid(notification_event_id, "notification_event_id")?),
+            ))
+        })();
+        let (room_uuid, notif_uuid) = match parsed {
+            Ok(v) => v,
+            Err(err) => {
+                return ffi::CppStringResult {
+                    value: String::new(),
+                    error: map_error(err),
+                };
+            }
+        };
+        let call_opt = (!call_id.trim().is_empty()).then_some(call_id.trim());
+        match self
+            .rt
+            .block_on(self.engine.decline_call(room_uuid, notif_uuid, call_opt))
+        {
+            Ok(msg_id) => ffi::CppStringResult {
+                value: msg_id.0.to_string(),
+                error: no_error(),
+            },
+            Err(err) => ffi::CppStringResult {
+                value: String::new(),
+                error: map_error(err),
+            },
+        }
+    }
+
+    // ---- WP-M6: LiveKit WebRTC Media Transport (`alkemio-calls`) ----
+
+    pub fn call_media_connect(
+        &self,
+        livekit_url: &str,
+        jwt: &str,
+        own_display_name: &str,
+        enable_mic: bool,
+        enable_camera: bool,
+    ) -> ffi::CppUnitResult {
+        match self.rt.block_on(self.call_media.connect(
+            livekit_url,
+            jwt,
+            own_display_name,
+            enable_mic,
+            enable_camera,
+        )) {
+            Ok(()) => ffi::CppUnitResult { error: no_error() },
+            Err(err) => ffi::CppUnitResult {
+                error: map_call_media_error(err),
+            },
+        }
+    }
+
+    pub fn call_media_disconnect(&self) -> ffi::CppUnitResult {
+        self.rt.block_on(self.call_media.disconnect());
+        ffi::CppUnitResult { error: no_error() }
+    }
+
+    pub fn call_media_set_mic_enabled(&self, enabled: bool) -> ffi::CppUnitResult {
+        match self.rt.block_on(self.call_media.set_mic_enabled(enabled)) {
+            Ok(()) => ffi::CppUnitResult { error: no_error() },
+            Err(err) => ffi::CppUnitResult {
+                error: map_call_media_error(err),
+            },
+        }
+    }
+
+    pub fn call_media_set_camera_enabled(&self, enabled: bool) -> ffi::CppUnitResult {
+        match self
+            .rt
+            .block_on(self.call_media.set_camera_enabled(enabled))
+        {
+            Ok(()) => ffi::CppUnitResult { error: no_error() },
+            Err(err) => ffi::CppUnitResult {
+                error: map_call_media_error(err),
+            },
+        }
+    }
+
+    pub fn call_media_push_camera_frame_rgba(
+        &self,
+        width: u32,
+        height: u32,
+        stride: u32,
+        rgba: &[u8],
+    ) -> ffi::CppUnitResult {
+        match self.rt.block_on(
+            self.call_media
+                .push_camera_frame_rgba(width, height, stride, rgba),
+        ) {
+            Ok(()) => ffi::CppUnitResult { error: no_error() },
+            Err(err) => ffi::CppUnitResult {
+                error: map_call_media_error(err),
+            },
+        }
+    }
+
+    pub fn call_media_start_screen_share(
+        &self,
+        width: u32,
+        height: u32,
+        target_fps: u32,
+    ) -> ffi::CppUnitResult {
+        match self.rt.block_on(
+            self.call_media
+                .start_screen_share(width, height, target_fps),
+        ) {
+            Ok(()) => ffi::CppUnitResult { error: no_error() },
+            Err(err) => ffi::CppUnitResult {
+                error: map_call_media_error(err),
+            },
+        }
+    }
+
+    pub fn call_media_push_screen_frame_rgba(
+        &self,
+        width: u32,
+        height: u32,
+        stride: u32,
+        rgba: &[u8],
+    ) -> ffi::CppUnitResult {
+        match self.rt.block_on(
+            self.call_media
+                .push_screen_frame_rgba(width, height, stride, rgba),
+        ) {
+            Ok(()) => ffi::CppUnitResult { error: no_error() },
+            Err(err) => ffi::CppUnitResult {
+                error: map_call_media_error(err),
+            },
+        }
+    }
+
+    pub fn call_media_stop_screen_share(&self) -> ffi::CppUnitResult {
+        match self.rt.block_on(self.call_media.stop_screen_share()) {
+            Ok(()) => ffi::CppUnitResult { error: no_error() },
+            Err(err) => ffi::CppUnitResult {
+                error: map_call_media_error(err),
+            },
+        }
+    }
+
+    pub fn call_media_audio_devices(&self) -> ffi::CppCallAudioDevicesResult {
+        let (inputs, outputs) = self.rt.block_on(self.call_media.list_audio_devices());
+        ffi::CppCallAudioDevicesResult {
+            inputs: inputs
+                .into_iter()
+                .map(|d| ffi::CppCallAudioDevice {
+                    id: d.id,
+                    name: d.name,
+                    is_default: d.is_default,
+                })
+                .collect(),
+            outputs: outputs
+                .into_iter()
+                .map(|d| ffi::CppCallAudioDevice {
+                    id: d.id,
+                    name: d.name,
+                    is_default: d.is_default,
+                })
+                .collect(),
+            error: no_error(),
+        }
+    }
+
+    pub fn call_media_set_audio_input(&self, device_id: &str) -> ffi::CppUnitResult {
+        match self.rt.block_on(self.call_media.set_audio_input(device_id)) {
+            Ok(()) => ffi::CppUnitResult { error: no_error() },
+            Err(err) => ffi::CppUnitResult {
+                error: map_call_media_error(err),
+            },
+        }
+    }
+
+    pub fn call_media_set_audio_output(&self, device_id: &str) -> ffi::CppUnitResult {
+        match self
+            .rt
+            .block_on(self.call_media.set_audio_output(device_id))
+        {
+            Ok(()) => ffi::CppUnitResult { error: no_error() },
+            Err(err) => ffi::CppUnitResult {
+                error: map_call_media_error(err),
+            },
+        }
+    }
+
+    pub fn call_media_snapshot(&self) -> ffi::CppCallMediaSnapshot {
+        let snap = self.call_media.snapshot();
+        ffi::CppCallMediaSnapshot {
+            connection_state: map_call_connection_state(snap.connection_state),
+            error_message: snap.error_message.unwrap_or_default(),
+            is_mic_enabled: snap.is_mic_enabled,
+            is_camera_enabled: snap.is_camera_enabled,
+            is_screen_sharing: snap.is_screen_sharing,
+            participants: snap
+                .participants
+                .into_iter()
+                .map(|p| ffi::CppCallMediaParticipant {
+                    id: p.id,
+                    identity: p.identity,
+                    display_name: p.display_name,
+                    avatar_monogram: p.avatar_monogram,
+                    avatar_color_index: p.avatar_color_index,
+                    is_local: p.is_local,
+                    is_speaking: p.is_speaking,
+                    is_muted: p.is_muted,
+                    has_camera: p.has_camera,
+                    has_screen_share: p.has_screen_share,
+                })
+                .collect(),
+        }
+    }
+
+    pub fn call_media_poll_video_frames(&self) -> Vec<ffi::CppCallVideoFrame> {
+        self.call_media
+            .drain_video_frames()
+            .into_iter()
+            .map(|f| ffi::CppCallVideoFrame {
+                participant_id: f.participant_id,
+                is_screen_share: f.is_screen_share,
+                width: f.width,
+                height: f.height,
+                stride: f.stride,
+                rgba: f.rgba,
+            })
+            .collect()
     }
 }
 

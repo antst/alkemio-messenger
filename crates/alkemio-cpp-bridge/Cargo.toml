@@ -11,6 +11,7 @@ name = "alkemio_cpp_bridge"
 
 [dependencies]
 alkemio-auth.workspace = true
+alkemio-calls.workspace = true
 alkemio-core.workspace = true
 alkemio-domain.workspace = true
 cxx.workspace = true

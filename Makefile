@@ -33,9 +33,10 @@ bindings-kotlin:
 
 UNAME_S := $(shell uname -s)
 ifeq ($(UNAME_S),Darwin)
-CPP_BRIDGE_LIBS := -framework Security -framework CoreFoundation -framework SystemConfiguration -lpthread -lm
+CPP_BRIDGE_LIBS := -framework Security -framework CoreFoundation -framework SystemConfiguration -framework Foundation -framework AVFoundation -framework CoreAudio -framework AudioToolbox -framework AppKit -framework CoreMedia -framework CoreGraphics -framework VideoToolbox -framework CoreVideo -framework OpenGL -framework Metal -framework MetalKit -framework QuartzCore -framework IOKit -framework IOSurface -framework ScreenCaptureKit -lpthread -lm
 else
-CPP_BRIDGE_LIBS := -lpthread -ldl -lm
+CPP_BRIDGE_XTST := $(shell pkg-config --libs xtst 2>/dev/null || echo -l:libXtst.so.6)
+CPP_BRIDGE_LIBS := $(shell pkg-config --libs gio-2.0 gobject-2.0 glib-2.0) $(CPP_BRIDGE_XTST) -lpthread -ldl -lm -lrt
 endif
 
 bindings-cpp:

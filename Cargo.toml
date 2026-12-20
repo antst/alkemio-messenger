@@ -7,6 +7,7 @@ members = [
     "crates/alkemio-matrix",
     "crates/alkemio-graphql",
     "crates/alkemio-core",
+    "crates/alkemio-calls",
     "crates/alkemio-ffi",
     "crates/alkemio-cpp-bridge",
     "crates/alkemio-cli",
@@ -25,6 +26,7 @@ alkemio-auth = { path = "crates/alkemio-auth" }
 alkemio-matrix = { path = "crates/alkemio-matrix" }
 alkemio-graphql = { path = "crates/alkemio-graphql" }
 alkemio-core = { path = "crates/alkemio-core" }
+alkemio-calls = { path = "crates/alkemio-calls" }
 
 async-trait = "0.1"
 base64 = "0.22"

@@ -65,6 +65,18 @@ int main() {
     assert(alkemio::cpp_bridge::format_call_elapsed_duration(65) == "01:05");
     assert(alkemio::cpp_bridge::infer_mime_type_from_filename("spec.pdf") == "application/pdf");
 
+    // WP-M6: MatrixRTC signaling + LiveKit WebRTC media bridge smoke checks
+    auto badJoin = client->join_call("invalid-uuid", "call-1");
+    assert(badJoin.error.has_error);
+    assert(badJoin.error.kind == alkemio::cpp_bridge::CppErrorKind::InvalidArgument);
+    auto snap = client->call_media_snapshot();
+    assert(snap.connection_state == alkemio::cpp_bridge::CppCallConnectionState::Disconnected);
+    assert(snap.participants.empty());
+    auto frames = client->call_media_poll_video_frames();
+    assert(frames.empty());
+    auto disc = client->call_media_disconnect();
+    assert(!disc.error.has_error);
+
     fs::remove_all(tempDir);
     std::cout << "alkemio-cpp-bridge C++20 smoke PASS\n";
     return 0;
