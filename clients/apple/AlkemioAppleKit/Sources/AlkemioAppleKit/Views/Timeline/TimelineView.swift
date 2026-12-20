@@ -1485,6 +1485,7 @@ struct MessageRowView: View {
     let onMobileLongPress: ((FfiTimelineItem) -> Void)?
 
     @State private var isHovered: Bool = false
+    @State private var isLongPressing: Bool = false
     @State private var rowAnchorBox = TimelineRectAnchorBox()
     @State private var fallbackRowRect: CGRect = .zero
     @State private var checkmarkAnchorBox = TimelineRectAnchorBox()
@@ -1839,11 +1840,21 @@ struct MessageRowView: View {
             }
         }
         #else
+        .background(
+            ClarityTokens.Colors.surfaceSelected.opacity(isLongPressing ? 0.6 : 0),
+            in: RoundedRectangle(cornerRadius: ClarityTokens.Radius.r10, style: .continuous)
+        )
+        .scaleEffect(isLongPressing ? 0.975 : 1.0)
+        .animation(.easeInOut(duration: 0.16), value: isLongPressing)
         .contentShape(Rectangle())
-        .onLongPressGesture(minimumDuration: 0.32) {
+        .onLongPressGesture(minimumDuration: 0.24, maximumDistance: 14) {
             guard !item.isRedacted else { return }
+            isLongPressing = false
             MobileHaptics.medium()
             onMobileLongPress?(item)
+        } onPressingChanged: { pressing in
+            guard !item.isRedacted else { return }
+            isLongPressing = pressing
         }
         #endif
     }
