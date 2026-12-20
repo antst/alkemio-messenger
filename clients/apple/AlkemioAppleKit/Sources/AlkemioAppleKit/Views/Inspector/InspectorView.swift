@@ -1882,10 +1882,6 @@ public struct InspectorView: View {
                         .italic()
                         .foregroundStyle(ClarityTokens.Colors.textSecondary)
                 } else {
-                    if let mxc = item.mediaMxcUri {
-                        threadMediaAttachmentView(item: item, mxcUri: mxc)
-                    }
-
                     let showText = !item.bodyPlain.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                         && (item.mediaMxcUri == nil || item.bodyPlain != item.mediaFilename)
                     if showText {
@@ -1894,6 +1890,10 @@ public struct InspectorView: View {
                             fallbackPlain: item.bodyPlain,
                             fontSize: ClarityTokens.Typography.bodySmall.size
                         )
+                    }
+
+                    if let mxc = item.mediaMxcUri {
+                        threadMediaAttachmentView(item: item, mxcUri: mxc)
                     }
 
                     if !item.reactions.isEmpty {

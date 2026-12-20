@@ -137,7 +137,10 @@ public enum MentionParser {
             allowRoomMention: allowRoomMention,
             limit: UInt32(limit)
         )
-        let membersById = Dictionary(uniqueKeysWithValues: members.map { ($0.actorId, $0) })
+        let membersById = Dictionary(
+            members.map { ($0.actorId, $0) },
+            uniquingKeysWith: { _, latest in latest }
+        )
         return ranked.compactMap { entry in
             if entry.isRoom {
                 return .room

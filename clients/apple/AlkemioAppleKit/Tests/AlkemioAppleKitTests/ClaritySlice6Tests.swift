@@ -169,4 +169,37 @@ final class ClaritySlice6Tests: XCTestCase {
         XCTAssertEqual(mediaKindForMime(mime: "image/png"), .image)
         XCTAssertFalse(formatFileSizeLabel(bytes: 2_400_000).isEmpty)
     }
+
+    func testMentionParserCandidatesHandlesDuplicateActorIdsWithoutCrashing() {
+        let duplicatedMembers = [
+            FfiRoomMember(
+                actorId: "actor-dup",
+                matrixUserId: "@marcus:alkem.io",
+                displayName: "Marcus Old",
+                avatarMxc: nil,
+                avatarMonogram: "MO",
+                avatarColorIndex: 1,
+                role: .member,
+                presence: .offline
+            ),
+            FfiRoomMember(
+                actorId: "actor-dup",
+                matrixUserId: "@marcus:alkem.io",
+                displayName: "Marcus Chen",
+                avatarMxc: nil,
+                avatarMonogram: "MC",
+                avatarColorIndex: 1,
+                role: .member,
+                presence: .online
+            ),
+        ]
+        let hits = MentionParser.candidates(
+            for: "Mar",
+            members: duplicatedMembers,
+            myActorId: "actor-me",
+            allowRoomMention: false
+        )
+        XCTAssertFalse(hits.isEmpty)
+        XCTAssertEqual(hits.first?.insertLabel, "Marcus Chen")
+    }
 }

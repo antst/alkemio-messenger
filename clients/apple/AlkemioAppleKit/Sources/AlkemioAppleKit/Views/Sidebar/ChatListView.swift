@@ -365,7 +365,7 @@ public struct ChatListRowView: View {
                             Text("Live")
                                 .font(ClarityTokens.Typography.badge.font)
                         }
-                        .foregroundStyle(.white)
+                        .foregroundStyle(ClarityTokens.Colors.textOnAccent)
                         .padding(.horizontal, 6)
                         .frame(height: 18)
                         .background(ClarityTokens.Colors.success, in: Capsule(style: .circular))

@@ -566,6 +566,37 @@ final class VisualQAScreenshotTests: XCTestCase {
             oauthAuthorizer: VisualQANoopOAuthAuthorizer()
         )
         store.sessionState = .signedIn
+        store.myProfile = FfiActorProfile(
+            id: "actor-me",
+            isSelf: true,
+            actorType: "User",
+            kind: .user,
+            handle: "elena",
+            displayName: "Elena Vance",
+            tagline: "Design Systems Lead",
+            description: nil,
+            avatarFileId: nil,
+            avatarMxcUri: nil,
+            avatarMonogram: "EV",
+            avatarColorIndex: 0,
+            locationCity: nil,
+            locationCountry: nil,
+            locationDisplay: nil,
+            firstName: "Elena",
+            lastName: "Vance",
+            email: nil,
+            phone: nil,
+            skills: [],
+            keywords: [],
+            agentKind: nil,
+            knowledgeDescription: nil,
+            legalName: nil,
+            domain: nil,
+            website: nil,
+            contactEmail: nil,
+            links: [],
+            can: FfiActorCapabilities(read: true, update: true, delete: false, message: true, invite: true)
+        )
         store.syncStatus = .syncing
         // Unmuted unread sum: Sofia (2) + Release Sync (4) = 6 (matches rail badge 1:1!)
         store.badgeSummary = FfiBadgeSummary(unreadChats: 2, unreadMessages: 6, mentions: 1)
@@ -1338,6 +1369,37 @@ final class VisualQAScreenshotTests: XCTestCase {
             oauthAuthorizer: VisualQANoopOAuthAuthorizer()
         )
         store.sessionState = .signedIn
+        store.myProfile = FfiActorProfile(
+            id: "actor-me",
+            isSelf: true,
+            actorType: "User",
+            kind: .user,
+            handle: "elena",
+            displayName: "Elena Vance",
+            tagline: "Design Systems Lead",
+            description: nil,
+            avatarFileId: nil,
+            avatarMxcUri: nil,
+            avatarMonogram: "EV",
+            avatarColorIndex: 0,
+            locationCity: nil,
+            locationCountry: nil,
+            locationDisplay: nil,
+            firstName: "Elena",
+            lastName: "Vance",
+            email: nil,
+            phone: nil,
+            skills: [],
+            keywords: [],
+            agentKind: nil,
+            knowledgeDescription: nil,
+            legalName: nil,
+            domain: nil,
+            website: nil,
+            contactEmail: nil,
+            links: [],
+            can: FfiActorCapabilities(read: true, update: true, delete: false, message: true, invite: true)
+        )
 
         // 19: Full Clarity Calls Stage (Grid & Share Focus, Dark)
         let callRoom = FfiRoomSummary(

@@ -36,10 +36,14 @@ public struct IncomingCallOverlayCard: View {
                     .foregroundStyle(ClarityTokens.Colors.textPrimary)
                     .lineLimit(1)
 
-                    Text(ring.roomTitle)
-                        .font(ClarityTokens.Typography.caption.font)
-                        .foregroundStyle(ClarityTokens.Colors.textSecondary)
-                        .lineLimit(1)
+                    if ring.roomTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+                        != ring.callerName.trimmingCharacters(in: .whitespacesAndNewlines)
+                    {
+                        Text(ring.roomTitle)
+                            .font(ClarityTokens.Typography.caption.font)
+                            .foregroundStyle(ClarityTokens.Colors.textSecondary)
+                            .lineLimit(1)
+                    }
                 }
 
                 Spacer(minLength: 4)
@@ -54,7 +58,7 @@ public struct IncomingCallOverlayCard: View {
                         Text(ClarityStrings.callsAccept)
                             .font(ClarityTokens.Typography.caption.font.weight(.semibold))
                     }
-                    .foregroundStyle(.white)
+                    .foregroundStyle(ClarityTokens.Colors.textOnAccent)
                     .frame(maxWidth: .infinity)
                     .padding(.vertical, 7)
                     .background(
@@ -238,7 +242,7 @@ public struct MinimizedCallSidebarCard: View {
                         Text(ClarityStrings.callsLeave)
                             .font(ClarityTokens.Typography.badge.font.weight(.semibold))
                     }
-                    .foregroundStyle(.white)
+                    .foregroundStyle(ClarityTokens.Colors.textOnAccent)
                     .padding(.horizontal, 12)
                     .padding(.vertical, 5)
                     .background(
@@ -298,12 +302,14 @@ public struct MinimizedCallSidebarCard: View {
 public struct CallStageView: View {
     @Bindable var store: MessengerStore
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.accessibilityVoiceOverEnabled) private var voiceOverEnabled
 
     @State private var screenShareFillMode: Bool = false
     @State private var showParticipantsPopover: Bool = false
     @State private var isHudVisible: Bool = true
     @State private var isHudHovered: Bool = false
     @State private var hudAutoHideTask: Task<Void, Never>?
+    @FocusState private var isHudFocused: Bool
 
     private let fixedElapsedSeconds: UInt64?
 
@@ -339,7 +345,7 @@ public struct CallStageView: View {
             // Main participant stage (Grid / Speaker / Share Focus)
             stageContent
                 .padding(.top, 64)
-                .padding(.bottom, 86)
+                .padding(.bottom, 98)
                 .padding(.horizontal, 20)
 
             // Top overlay bar: left room+timer chip, right "Back to chat"
@@ -354,14 +360,32 @@ public struct CallStageView: View {
             VStack {
                 Spacer()
                 floatingControlHud
+                    .focused($isHudFocused)
                     .padding(.bottom, 22)
                     .opacity(isHudVisible ? 1 : 0)
                     .allowsHitTesting(isHudVisible)
                     .animation(reduceMotion ? nil : .easeInOut(duration: 0.2), value: isHudVisible)
             }
         }
-        .onHover { hovering in
-            if hovering {
+        .onContinuousHover { phase in
+            if case .active = phase {
+                revealHudAndScheduleAutoHide()
+            }
+        }
+        .onTapGesture {
+            revealHudAndScheduleAutoHide()
+        }
+        .onChange(of: voiceOverEnabled) { _, enabled in
+            if enabled {
+                hudAutoHideTask?.cancel()
+                isHudVisible = true
+            }
+        }
+        .onChange(of: isHudFocused) { _, focused in
+            if focused {
+                hudAutoHideTask?.cancel()
+                isHudVisible = true
+            } else {
                 revealHudAndScheduleAutoHide()
             }
         }
@@ -564,32 +588,40 @@ public struct CallStageView: View {
             let bannerLabel = ClarityStrings.callsYouAreSharing.replacingOccurrences(of: "{title}", with: source.title)
             return AnyView(
                 VStack(spacing: 14) {
-                    ZStack(alignment: .topLeading) {
-                        RoundedRectangle(cornerRadius: 12, style: .continuous)
-                            .fill(Color.white.opacity(0.06))
-                            .overlay {
-                                VStack(spacing: ClarityTokens.Space.s12) {
-                                    ClarityIconView(.callScreenShare, size: 42, lineWidth: 1.5)
-                                        .foregroundStyle(ClarityTokens.Colors.accent)
-                                    Text(bannerLabel)
-                                        .font(ClarityTokens.Typography.title.font)
-                                        .foregroundStyle(.white)
-                                    Button(ClarityStrings.callsStopSharing, role: .destructive) {
-                                        Task { await store.stopScreenShare() }
-                                    }
-                                    .buttonStyle(.borderedProminent)
-                                    .tint(ClarityTokens.Colors.danger)
-                                    .controlSize(.small)
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .fill(Color.white.opacity(0.06))
+                        .overlay {
+                            VStack(spacing: ClarityTokens.Space.s12) {
+                                ClarityIconView(.callScreenShare, size: 42, lineWidth: 1.5)
+                                    .foregroundStyle(ClarityTokens.Colors.accent)
+                                Text(bannerLabel)
+                                    .font(ClarityTokens.Typography.title.font)
+                                    .foregroundStyle(.white)
+                                Button(role: .destructive) {
+                                    Task { await store.stopScreenShare() }
+                                } label: {
+                                    Text(ClarityStrings.callsStopSharing)
+                                        .font(ClarityTokens.Typography.caption.font.weight(.semibold))
+                                        .foregroundStyle(ClarityTokens.Colors.danger)
+                                        .padding(.horizontal, 14)
+                                        .padding(.vertical, 7)
+                                        .background(
+                                            ClarityTokens.Colors.danger.opacity(0.16),
+                                            in: Capsule(style: .circular)
+                                        )
+                                        .overlay(
+                                            Capsule(style: .circular)
+                                                .strokeBorder(ClarityTokens.Colors.danger.opacity(0.4), lineWidth: 1)
+                                        )
                                 }
+                                .buttonStyle(.plain)
                             }
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                    .strokeBorder(ClarityTokens.Colors.accent.opacity(0.45), lineWidth: 1.5)
-                            )
-                            .frame(maxWidth: .infinity, maxHeight: .infinity)
-
-                        shareOverlayHeader(bannerLabel: bannerLabel, showFitToggle: false)
-                    }
+                        }
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                .strokeBorder(ClarityTokens.Colors.accent.opacity(0.45), lineWidth: 1.5)
+                        )
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
 
                     participantFilmstrip(store.callParticipants)
                 }
@@ -645,6 +677,7 @@ public struct CallStageView: View {
                         .frame(width: 176, height: 99)
                 }
             }
+            .frame(minWidth: 0, maxWidth: .infinity, alignment: .center)
             .padding(.horizontal, 2)
         }
         .frame(height: 104)
@@ -652,12 +685,27 @@ public struct CallStageView: View {
 
     // MARK: - Participant Tile (16:9, radius 12, 72 pt avatar, speaking ring)
 
+    private func avatarMonogramAndMxc(for participant: CallParticipantState) -> (monogram: String, mxc: String?, colorIndex: UInt8) {
+        if participant.isLocal, let profile = store.myProfile {
+            return (
+                monogram: profile.avatarMonogram,
+                mxc: profile.avatarMxcUri,
+                colorIndex: profile.avatarColorIndex
+            )
+        }
+        return (
+            monogram: UserFacingError.participantInitials(for: participant.name),
+            mxc: nil,
+            colorIndex: UInt8(abs(participant.id.hashValue) % 8)
+        )
+    }
+
     private func participantTile(_ participant: CallParticipantState, compact: Bool) -> some View {
         let displayName = normalizeCallParticipantName(
             rawName: participant.name,
             isLocal: participant.isLocal
         )
-        let avatarColorIdx = UInt8(abs(participant.id.hashValue) % 8)
+        let avatarInfo = avatarMonogramAndMxc(for: participant)
         let ringColor = participant.isSpeaking
             ? ClarityTokens.Colors.success
             : Color.white.opacity(0.12)
@@ -674,12 +722,13 @@ public struct CallStageView: View {
                     RoundedRectangle(cornerRadius: 12, style: .continuous)
                         .fill(ClarityTokens.Colors.accent.opacity(0.10))
                     AvatarView(
-                        monogram: UserFacingError.participantInitials(for: displayName),
-                        colorIndex: avatarColorIdx,
-                        avatarMxc: nil,
-                        size: compact ? 44 : 72,
+                        monogram: avatarInfo.monogram,
+                        colorIndex: avatarInfo.colorIndex,
+                        avatarMxc: avatarInfo.mxc,
+                        size: compact ? 36 : 72,
                         store: store
                     )
+                    .padding(.bottom, compact ? 18 : 0)
                 }
             }
 
@@ -844,11 +893,11 @@ public struct CallStageView: View {
                     .font(.system(size: 15, weight: .medium))
                     .foregroundStyle(.white)
                     .frame(width: 44, height: 44)
-                    .background(Color.white.opacity(0.12), in: Circle())
             }
             .menuStyle(.borderlessButton)
             .menuIndicator(.hidden)
-            .fixedSize()
+            .frame(width: 44, height: 44)
+            .background(Color.white.opacity(0.12), in: Circle())
             .help(layoutMenuLabel)
             .accessibilityLabel(layoutMenuLabel)
 
@@ -866,7 +915,7 @@ public struct CallStageView: View {
                     Text(ClarityStrings.callsLeave)
                         .font(ClarityTokens.Typography.bodySmall.font.weight(.semibold))
                 }
-                .foregroundStyle(.white)
+                .foregroundStyle(ClarityTokens.Colors.textOnAccent)
                 .padding(.horizontal, 18)
                 .frame(height: 44)
                 .background(ClarityTokens.Colors.danger, in: Capsule(style: .circular))
@@ -951,11 +1000,12 @@ public struct CallStageView: View {
                     rawName: participant.name,
                     isLocal: participant.isLocal
                 )
+                let avatarInfo = avatarMonogramAndMxc(for: participant)
                 HStack(spacing: ClarityTokens.Space.s8) {
                     AvatarView(
-                        monogram: UserFacingError.participantInitials(for: name),
-                        colorIndex: UInt8(abs(participant.id.hashValue) % 8),
-                        avatarMxc: nil,
+                        monogram: avatarInfo.monogram,
+                        colorIndex: avatarInfo.colorIndex,
+                        avatarMxc: avatarInfo.mxc,
                         size: 26,
                         store: store
                     )
@@ -984,11 +1034,16 @@ public struct CallStageView: View {
     private func revealHudAndScheduleAutoHide() {
         isHudVisible = true
         hudAutoHideTask?.cancel()
-        guard isAnyVideoShowing, !isHudHovered, !showParticipantsPopover else { return }
+        guard isAnyVideoShowing,
+              !isHudHovered,
+              !isHudFocused,
+              !voiceOverEnabled,
+              !showParticipantsPopover
+        else { return }
         hudAutoHideTask = Task {
             try? await Task.sleep(for: .seconds(3))
             guard !Task.isCancelled else { return }
-            if isAnyVideoShowing && !isHudHovered && !showParticipantsPopover {
+            if isAnyVideoShowing && !isHudHovered && !isHudFocused && !voiceOverEnabled && !showParticipantsPopover {
                 isHudVisible = false
             }
         }
