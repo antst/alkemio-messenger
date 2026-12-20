@@ -47,14 +47,11 @@ public struct MobileSwipeToReplyRow<Content: View>: View {
 
             content()
                 .offset(x: dragOffset)
-                .gesture(
-                    DragGesture(minimumDistance: 16, coordinateSpace: .local)
-                        .onChanged { value in
-                            // Strictly left-ward horizontal drag (never fight vertical scroll or left-edge back)
-                            guard value.translation.width < 0,
-                                  abs(value.translation.width) > abs(value.translation.height) * 1.4
-                            else { return }
-                            let clamped = max(-Self.maxDragOffset, value.translation.width * 0.72)
+                #if os(iOS)
+                .background(
+                    HorizontalLeftSwipeInstaller(
+                        onChanged: { translationX in
+                            let clamped = max(-Self.maxDragOffset, min(0, translationX * 0.72))
                             dragOffset = clamped
                             let nowArmed = abs(clamped) >= Self.armThreshold
                             if nowArmed && !armed {
@@ -63,8 +60,8 @@ public struct MobileSwipeToReplyRow<Content: View>: View {
                             } else if !nowArmed && armed {
                                 armed = false
                             }
-                        }
-                        .onEnded { _ in
+                        },
+                        onEnded: {
                             let shouldTrigger = armed
                             withAnimation(.spring(response: 0.25, dampingFraction: 0.78)) {
                                 dragOffset = 0
@@ -74,10 +71,109 @@ public struct MobileSwipeToReplyRow<Content: View>: View {
                                 onReply()
                             }
                         }
+                    )
                 )
+                #endif
         }
     }
 }
+
+#if os(iOS)
+/// Attaches a `UIPanGestureRecognizer` to the row's hosting container whose
+/// `gestureRecognizerShouldBegin` strictly requires a leftward horizontal velocity
+/// (`v.x < 0 && abs(v.x) > abs(v.y) * 1.5`). Unlike SwiftUI's `DragGesture`, this NEVER claims
+/// vertical drags from the parent `UIScrollView`/`UITableView`, eliminating frozen chat scrolling.
+private struct HorizontalLeftSwipeInstaller: UIViewRepresentable {
+    let onChanged: (CGFloat) -> Void
+    let onEnded: () -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(onChanged: onChanged, onEnded: onEnded)
+    }
+
+    func makeUIView(context: Context) -> AnchorView {
+        let view = AnchorView()
+        view.isUserInteractionEnabled = false
+        view.backgroundColor = .clear
+        view.onSuperviewChanged = { [weak coordinator = context.coordinator] host in
+            coordinator?.attach(to: host)
+        }
+        return view
+    }
+
+    func updateUIView(_ uiView: AnchorView, context: Context) {
+        context.coordinator.onChanged = onChanged
+        context.coordinator.onEnded = onEnded
+        context.coordinator.attach(to: uiView.superview)
+    }
+
+    static func dismantleUIView(_ uiView: AnchorView, coordinator: Coordinator) {
+        coordinator.detach()
+    }
+
+    final class AnchorView: UIView {
+        var onSuperviewChanged: ((UIView?) -> Void)?
+
+        override func didMoveToSuperview() {
+            super.didMoveToSuperview()
+            onSuperviewChanged?(superview)
+        }
+    }
+
+    final class Coordinator: NSObject, UIGestureRecognizerDelegate {
+        var onChanged: (CGFloat) -> Void
+        var onEnded: () -> Void
+        private weak var attachedView: UIView?
+        private var panGesture: UIPanGestureRecognizer?
+
+        init(onChanged: @escaping (CGFloat) -> Void, onEnded: @escaping () -> Void) {
+            self.onChanged = onChanged
+            self.onEnded = onEnded
+        }
+
+        func attach(to view: UIView?) {
+            guard attachedView !== view else { return }
+            detach()
+            guard let view else { return }
+            let pan = UIPanGestureRecognizer(target: self, action: #selector(handlePan(_:)))
+            pan.delegate = self
+            pan.cancelsTouchesInView = true
+            view.addGestureRecognizer(pan)
+            attachedView = view
+            panGesture = pan
+        }
+
+        func detach() {
+            if let view = attachedView, let pan = panGesture {
+                view.removeGestureRecognizer(pan)
+            }
+            attachedView = nil
+            panGesture = nil
+        }
+
+        func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+            guard let pan = gestureRecognizer as? UIPanGestureRecognizer,
+                  let view = pan.view
+            else { return false }
+            let velocity = pan.velocity(in: view)
+            return velocity.x < -20 && abs(velocity.x) > abs(velocity.y) * 1.5
+        }
+
+        @objc private func handlePan(_ pan: UIPanGestureRecognizer) {
+            guard let view = pan.view else { return }
+            switch pan.state {
+            case .began, .changed:
+                let tx = pan.translation(in: view).x
+                onChanged(tx)
+            case .ended, .cancelled, .failed:
+                onEnded()
+            default:
+                break
+            }
+        }
+    }
+}
+#endif
 
 // MARK: - Telegram-Style Long-Press Message Overlay (§8.5)
 
