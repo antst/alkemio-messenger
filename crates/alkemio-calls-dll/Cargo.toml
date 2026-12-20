@@ -1,0 +1,17 @@
+[package]
+name = "alkemio-calls-dll"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+name = "alkemio_calls_dll"
+
+[dependencies]
+alkemio-calls.workspace = true
+alkemio-domain.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true

@@ -11,15 +11,19 @@ name = "alkemio_cpp_bridge"
 
 [dependencies]
 alkemio-auth.workspace = true
-alkemio-calls.workspace = true
 alkemio-core.workspace = true
 alkemio-domain.workspace = true
 cxx.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 url.workspace = true
 uuid.workspace = true
+
+[target.'cfg(not(target_os = "windows"))'.dependencies]
+alkemio-calls.workspace = true
 
 [build-dependencies]
 cxx-build.workspace = true

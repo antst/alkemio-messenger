@@ -40,11 +40,25 @@ if (-not $QtRoot) {
 $env:PATH = "$(Join-Path $QtRoot 'bin');$env:PATH"
 $env:CMAKE_PREFIX_PATH = $QtRoot
 
-Write-Host "==> Building Release Rust alkemio-cpp-bridge (v$CleanVersion)"
+Write-Host "==> Building Release Rust alkemio-cpp-bridge (/MD, matching Qt 6.8) (v$CleanVersion)"
 Push-Location $RepoRoot
 try {
     cargo build --release -p alkemio-cpp-bridge
-    if ($LASTEXITCODE -ne 0) { throw "cargo build failed" }
+    if ($LASTEXITCODE -ne 0) { throw "cargo build alkemio-cpp-bridge failed" }
+
+    Write-Host "==> Building Release Rust alkemio_calls_dll.dll (/MT, isolating LiveKit WebRTC)"
+    $PrevRustFlags = $env:RUSTFLAGS
+    $env:RUSTFLAGS = if ($PrevRustFlags) { "$PrevRustFlags -C target-feature=+crt-static" } else { "-C target-feature=+crt-static" }
+    try {
+        cargo build --release -p alkemio-calls-dll
+        if ($LASTEXITCODE -ne 0) { throw "cargo build alkemio-calls-dll failed" }
+    } finally {
+        if ($null -eq $PrevRustFlags) {
+            Remove-Item Env:RUSTFLAGS -ErrorAction SilentlyContinue
+        } else {
+            $env:RUSTFLAGS = $PrevRustFlags
+        }
+    }
 
     $IncludeDir = Join-Path $RepoRoot "target\cpp-bridge\include"
     New-Item -ItemType Directory -Force -Path (Join-Path $IncludeDir "rust") | Out-Null
@@ -53,6 +67,11 @@ try {
     Copy-Item -Force (Join-Path $RepoRoot "crates\alkemio-cpp-bridge\include\alkemio_cpp_bridge_host.h") (Join-Path $IncludeDir "alkemio_cpp_bridge_host.h")
 } finally {
     Pop-Location
+}
+
+$CallsDllPath = Join-Path $RepoRoot "target\release\alkemio_calls_dll.dll"
+if (-not (Test-Path $CallsDllPath)) {
+    throw "Expected alkemio_calls_dll.dll at $CallsDllPath"
 }
 
 Write-Host "==> Configuring & building Qt 6.8 MSVC Release (v$CleanVersion)"
@@ -71,6 +90,8 @@ try {
     cmake --build --preset windows-msvc-release --parallel
     if ($LASTEXITCODE -ne 0) { throw "cmake build failed" }
 
+    Copy-Item -Force $CallsDllPath (Join-Path $BuildDir "alkemio_calls_dll.dll")
+
     if (-not $SkipTests) {
         ctest --preset windows-msvc-release --output-on-failure
         if ($LASTEXITCODE -ne 0) { throw "ctest failed" }
@@ -86,6 +107,7 @@ New-Item -ItemType Directory -Force -Path $DistDir | Out-Null
 
 $ExePath = Join-Path $BuildDir "alkemio-desktop.exe"
 Copy-Item -Force $ExePath (Join-Path $StageDir "alkemio-desktop.exe")
+Copy-Item -Force $CallsDllPath (Join-Path $StageDir "alkemio_calls_dll.dll")
 
 $LicenseFile = Join-Path $RepoRoot "LICENSE"
 if (Test-Path $LicenseFile) {

@@ -8,6 +8,7 @@ members = [
     "crates/alkemio-graphql",
     "crates/alkemio-core",
     "crates/alkemio-calls",
+    "crates/alkemio-calls-dll",
     "crates/alkemio-ffi",
     "crates/alkemio-cpp-bridge",
     "crates/alkemio-cli",

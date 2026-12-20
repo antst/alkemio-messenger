@@ -178,9 +178,10 @@ if(EXISTS "${ALKEMIO_CPP_BRIDGE_INCLUDE_DIR}/alkemio_cpp_bridge.h" AND EXISTS "$
             target_link_libraries(alkemio_desktop_core PUBLIC "-l:libXtst.so.6")
         endif()
     elseif(WIN32)
+        # LiveKit WebRTC (`/MT`) lives isolated inside `alkemio_calls.dll`, so `alkemio_cpp_bridge.lib`
+        # stays 100% `/MD` (matching Qt 6.8) and only needs Rust std / TLS Windows system libraries.
         target_link_libraries(alkemio_desktop_core PUBLIC
-            msdmo wmcodecdspuuid dmoguids crypt32 iphlpapi ole32 secur32 winmm
-            strmiids d3d11 gdi32 dxgi dwmapi shcore ws2_32 userenv bcrypt ntdll
+            crypt32 secur32 ws2_32 userenv bcrypt ntdll
         )
     endif()
 else()

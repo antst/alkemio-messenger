@@ -3,8 +3,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Once};
 use std::time::Duration;
 
+mod call_media;
+
 use alkemio_auth::{LoopbackCallbackServer, OidcConfig, SecureStore};
-use alkemio_calls::{CallMediaEngine, CallMediaError};
 use alkemio_core::{CoreEvent, CoreEventReceiver, EngineConfig, MessengerEngine};
 use alkemio_domain::{
     AccountPrivacySettings, ActorId, ActorKind, ActorLink, ActorProfile, AlkemioNotificationItem,
@@ -33,6 +34,7 @@ use alkemio_domain::{
     trailing_emoji_shortcode_query as domain_trailing_emoji_shortcode_query,
     trailing_mention_query as domain_trailing_mention_query,
 };
+use call_media::{BridgeCallError, CallMediaBackend};
 use cxx::UniquePtr;
 use tokio::sync::broadcast::error::{RecvError, TryRecvError};
 use tokio::sync::watch;
@@ -1356,7 +1358,7 @@ pub struct CppAlkemioClient {
     shutdown_tx: watch::Sender<bool>,
     _shutdown_rx: watch::Receiver<bool>,
     next_loopback_id: AtomicU64,
-    call_media: Arc<CallMediaEngine>,
+    call_media: Arc<CallMediaBackend>,
     engine: Arc<MessengerEngine>,
     rt: tokio::runtime::Runtime,
 }
@@ -1367,7 +1369,7 @@ impl Drop for CppAlkemioClient {
         let _ = self.shutdown_tx.send_replace(true);
         self.call_media.set_change_listener(None);
         let call_media = Arc::clone(&self.call_media);
-        self.rt.block_on(call_media.disconnect());
+        call_media.disconnect(&self.rt);
     }
 }
 
@@ -2660,33 +2662,33 @@ fn map_core_event(ev: CoreEvent) -> Option<ffi::CppCoreEvent> {
     }
 }
 
-fn map_call_media_error(err: CallMediaError) -> ffi::CppError {
+fn map_call_media_error(err: BridgeCallError) -> ffi::CppError {
     match err {
-        CallMediaError::InvalidArgument(message) => ffi::CppError {
+        BridgeCallError::InvalidArgument(message) => ffi::CppError {
             has_error: true,
             kind: ffi::CppErrorKind::InvalidArgument,
             message,
             retry_after_ms: 0,
         },
-        CallMediaError::NotConnected => ffi::CppError {
+        BridgeCallError::NotConnected => ffi::CppError {
             has_error: true,
             kind: ffi::CppErrorKind::Unavailable,
             message: "not connected to a call".into(),
             retry_after_ms: 0,
         },
-        CallMediaError::Cancelled => ffi::CppError {
+        BridgeCallError::Cancelled => ffi::CppError {
             has_error: true,
             kind: ffi::CppErrorKind::Unavailable,
             message: "call connection cancelled".into(),
             retry_after_ms: 0,
         },
-        CallMediaError::Room(message) => ffi::CppError {
+        BridgeCallError::Room(message) => ffi::CppError {
             has_error: true,
             kind: ffi::CppErrorKind::Network,
             message,
             retry_after_ms: 0,
         },
-        CallMediaError::Audio(message) => ffi::CppError {
+        BridgeCallError::Audio(message) => ffi::CppError {
             has_error: true,
             kind: ffi::CppErrorKind::Unavailable,
             message,
@@ -2748,7 +2750,7 @@ pub fn create_client(
     let events_rx = tokio::sync::Mutex::new(engine.subscribe());
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let (call_media_tx, call_media_rx) = watch::channel(0u64);
-    let call_media = Arc::new(CallMediaEngine::new());
+    let call_media = Arc::new(CallMediaBackend::new());
     let media_tx_cb = call_media_tx.clone();
     call_media.set_change_listener(Some(Arc::new(move || {
         media_tx_cb.send_modify(|seq| *seq = seq.wrapping_add(1));
@@ -2922,7 +2924,7 @@ impl CppAlkemioClient {
 
     pub fn logout(&self) -> ffi::CppUnitResult {
         self.cancel_active_loopback_locked();
-        self.rt.block_on(self.call_media.disconnect());
+        self.call_media.disconnect(&self.rt);
         match self.rt.block_on(self.engine.logout()) {
             Ok(()) => ffi::CppUnitResult { error: no_error() },
             Err(err) => ffi::CppUnitResult {
@@ -2935,7 +2937,7 @@ impl CppAlkemioClient {
         self.cancel_active_loopback_locked();
         let _ = self.shutdown_tx.send_replace(true);
         self.call_media.set_change_listener(None);
-        self.rt.block_on(self.call_media.disconnect());
+        self.call_media.disconnect(&self.rt);
         match self.rt.block_on(self.engine.shutdown()) {
             Ok(()) => ffi::CppUnitResult { error: no_error() },
             Err(err) => ffi::CppUnitResult {
@@ -4419,13 +4421,14 @@ impl CppAlkemioClient {
         enable_mic: bool,
         enable_camera: bool,
     ) -> ffi::CppUnitResult {
-        match self.rt.block_on(self.call_media.connect(
+        match self.call_media.connect(
+            &self.rt,
             livekit_url,
             jwt,
             own_display_name,
             enable_mic,
             enable_camera,
-        )) {
+        ) {
             Ok(()) => ffi::CppUnitResult { error: no_error() },
             Err(err) => ffi::CppUnitResult {
                 error: map_call_media_error(err),
@@ -4434,12 +4437,12 @@ impl CppAlkemioClient {
     }
 
     pub fn call_media_disconnect(&self) -> ffi::CppUnitResult {
-        self.rt.block_on(self.call_media.disconnect());
+        self.call_media.disconnect(&self.rt);
         ffi::CppUnitResult { error: no_error() }
     }
 
     pub fn call_media_set_mic_enabled(&self, enabled: bool) -> ffi::CppUnitResult {
-        match self.rt.block_on(self.call_media.set_mic_enabled(enabled)) {
+        match self.call_media.set_mic_enabled(&self.rt, enabled) {
             Ok(()) => ffi::CppUnitResult { error: no_error() },
             Err(err) => ffi::CppUnitResult {
                 error: map_call_media_error(err),
@@ -4448,10 +4451,7 @@ impl CppAlkemioClient {
     }
 
     pub fn call_media_set_camera_enabled(&self, enabled: bool) -> ffi::CppUnitResult {
-        match self
-            .rt
-            .block_on(self.call_media.set_camera_enabled(enabled))
-        {
+        match self.call_media.set_camera_enabled(&self.rt, enabled) {
             Ok(()) => ffi::CppUnitResult { error: no_error() },
             Err(err) => ffi::CppUnitResult {
                 error: map_call_media_error(err),
@@ -4466,10 +4466,10 @@ impl CppAlkemioClient {
         stride: u32,
         rgba: &[u8],
     ) -> ffi::CppUnitResult {
-        match self.rt.block_on(
-            self.call_media
-                .push_camera_frame_rgba(width, height, stride, rgba),
-        ) {
+        match self
+            .call_media
+            .push_camera_frame_rgba(&self.rt, width, height, stride, rgba)
+        {
             Ok(()) => ffi::CppUnitResult { error: no_error() },
             Err(err) => ffi::CppUnitResult {
                 error: map_call_media_error(err),
@@ -4483,10 +4483,10 @@ impl CppAlkemioClient {
         height: u32,
         target_fps: u32,
     ) -> ffi::CppUnitResult {
-        match self.rt.block_on(
-            self.call_media
-                .start_screen_share(width, height, target_fps),
-        ) {
+        match self
+            .call_media
+            .start_screen_share(&self.rt, width, height, target_fps)
+        {
             Ok(()) => ffi::CppUnitResult { error: no_error() },
             Err(err) => ffi::CppUnitResult {
                 error: map_call_media_error(err),
@@ -4501,10 +4501,10 @@ impl CppAlkemioClient {
         stride: u32,
         rgba: &[u8],
     ) -> ffi::CppUnitResult {
-        match self.rt.block_on(
-            self.call_media
-                .push_screen_frame_rgba(width, height, stride, rgba),
-        ) {
+        match self
+            .call_media
+            .push_screen_frame_rgba(&self.rt, width, height, stride, rgba)
+        {
             Ok(()) => ffi::CppUnitResult { error: no_error() },
             Err(err) => ffi::CppUnitResult {
                 error: map_call_media_error(err),
@@ -4513,7 +4513,7 @@ impl CppAlkemioClient {
     }
 
     pub fn call_media_stop_screen_share(&self) -> ffi::CppUnitResult {
-        match self.rt.block_on(self.call_media.stop_screen_share()) {
+        match self.call_media.stop_screen_share(&self.rt) {
             Ok(()) => ffi::CppUnitResult { error: no_error() },
             Err(err) => ffi::CppUnitResult {
                 error: map_call_media_error(err),
@@ -4522,7 +4522,7 @@ impl CppAlkemioClient {
     }
 
     pub fn call_media_audio_devices(&self) -> ffi::CppCallAudioDevicesResult {
-        let (inputs, outputs) = self.rt.block_on(self.call_media.list_audio_devices());
+        let (inputs, outputs) = self.call_media.list_audio_devices(&self.rt);
         ffi::CppCallAudioDevicesResult {
             inputs: inputs
                 .into_iter()
@@ -4545,7 +4545,7 @@ impl CppAlkemioClient {
     }
 
     pub fn call_media_set_audio_input(&self, device_id: &str) -> ffi::CppUnitResult {
-        match self.rt.block_on(self.call_media.set_audio_input(device_id)) {
+        match self.call_media.set_audio_input(&self.rt, device_id) {
             Ok(()) => ffi::CppUnitResult { error: no_error() },
             Err(err) => ffi::CppUnitResult {
                 error: map_call_media_error(err),
@@ -4554,10 +4554,7 @@ impl CppAlkemioClient {
     }
 
     pub fn call_media_set_audio_output(&self, device_id: &str) -> ffi::CppUnitResult {
-        match self
-            .rt
-            .block_on(self.call_media.set_audio_output(device_id))
-        {
+        match self.call_media.set_audio_output(&self.rt, device_id) {
             Ok(()) => ffi::CppUnitResult { error: no_error() },
             Err(err) => ffi::CppUnitResult {
                 error: map_call_media_error(err),
