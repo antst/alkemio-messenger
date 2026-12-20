@@ -100,6 +100,7 @@ public struct MessengerShellView: View {
         .task(id: store.sessionState) {
             if store.sessionState == .signedIn {
                 store.refreshAppPreferences()
+                store.refreshTopReactionEmojis()
                 if store.myProfile == nil {
                     await store.loadMyProfile(silent: true)
                 }

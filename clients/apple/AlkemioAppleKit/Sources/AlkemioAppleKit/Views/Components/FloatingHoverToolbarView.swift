@@ -12,6 +12,7 @@ public struct FloatingHoverToolbarView: View {
 
     public let item: FfiTimelineItem
     public let isOutgoing: Bool
+    public let quickEmojis: [String]
     public let onQuickReact: (String) -> Void
     public let onOpenEmojiPicker: () -> Void
     public let onReply: () -> Void
@@ -26,6 +27,7 @@ public struct FloatingHoverToolbarView: View {
     public init(
         item: FfiTimelineItem,
         isOutgoing: Bool,
+        quickEmojis: [String] = FloatingHoverToolbarView.quickEmojis,
         onQuickReact: @escaping (String) -> Void,
         onOpenEmojiPicker: @escaping () -> Void,
         onReply: @escaping () -> Void,
@@ -39,6 +41,7 @@ public struct FloatingHoverToolbarView: View {
     ) {
         self.item = item
         self.isOutgoing = isOutgoing
+        self.quickEmojis = quickEmojis.isEmpty ? Self.quickEmojis : Array(quickEmojis.prefix(3))
         self.onQuickReact = onQuickReact
         self.onOpenEmojiPicker = onOpenEmojiPicker
         self.onReply = onReply
@@ -53,7 +56,7 @@ public struct FloatingHoverToolbarView: View {
 
     public var body: some View {
         HStack(spacing: 2) {
-            ForEach(Self.quickEmojis, id: \.self) { emoji in
+            ForEach(quickEmojis, id: \.self) { emoji in
                 QuickEmojiButton(emoji: emoji) {
                     onQuickReact(emoji)
                 }

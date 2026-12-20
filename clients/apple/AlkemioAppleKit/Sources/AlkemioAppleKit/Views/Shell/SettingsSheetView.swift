@@ -612,10 +612,15 @@ public struct SettingsSheetView: View {
     #if os(macOS)
     private func syncLaunchAtLogin(enabled: Bool) {
         guard Bundle.main.bundleURL.pathExtension == "app" else { return }
-        if enabled {
-            try? SMAppService.mainApp.register()
-        } else {
-            try? SMAppService.mainApp.unregister()
+        do {
+            if enabled {
+                try SMAppService.mainApp.register()
+            } else {
+                try SMAppService.mainApp.unregister()
+            }
+        } catch {
+            updatePref { $0.launchAtLogin = !enabled }
+            store.errorBanner = "Couldn't update Launch at Login: \(error.localizedDescription)"
         }
     }
     #endif

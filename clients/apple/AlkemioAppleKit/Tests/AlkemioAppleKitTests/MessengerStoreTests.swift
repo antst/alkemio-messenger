@@ -266,6 +266,9 @@ private final class MockAlkemioClient: AlkemioClientProtocol, @unchecked Sendabl
     func markAlkemioNotificationsRead(notificationUuids: [String]) async throws -> UInt32 {
         UInt32(notificationUuids.count)
     }
+    func topReactionEmojis(limit: UInt32) throws -> [String] {
+        Array(["👍", "❤️", "😂", "🎉", "👀", "🔥"].prefix(Int(limit)))
+    }
     func quickSwitcherSearch(query: String, limit: UInt32) throws -> [FfiQuickSwitcherItem] {
         let q = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let matchedRooms = rooms.filter { !$0.isArchived && (q.isEmpty || $0.title.lowercased().contains(q)) }.prefix(Int(limit)).map { room in

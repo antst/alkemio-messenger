@@ -350,6 +350,19 @@ public final class MessengerStore {
 
     /// App-local preferences persisted in SQLite (`app_preferences`, distinct from Alkemio web settings).
     public var appPreferences: FfiAppPreferences = .defaultPreferences
+    private var lastCommittedAppPreferences: FfiAppPreferences = .defaultPreferences
+    private var isWritingAppPreferences: Bool = false
+    private var pendingAppPreferencesWrite: FfiAppPreferences?
+    private var appPreferencesWriteEpoch: UInt64 = 0
+    /// Optional test override for serialized `updateAppPreferences` writes.
+    var appPreferencesWriterOverride: ((FfiAppPreferences) async throws -> FfiAppPreferences)?
+    /// Callback provided by the host app reporting whether `roomId` is actively visible & focused
+    /// in the frontmost window so `evaluateDesktopNotification` honors `playSoundInOpenChat`.
+    public var isRoomActivelyFocused: ((String) -> Bool)?
+
+    /// Personal most-used reaction emojis tracked in Rust SQLite (`top_reaction_emojis`),
+    /// backfilled with defaults without duplicates.
+    public var topReactionEmojis: [String] = ["👍", "❤️", "😂", "🎉", "👀", "🔥"]
 
     /// Non-chat Alkemio notifications feed (already deduplicated against synced Matrix rooms in Rust).
     public var alkemioNotifications: [FfiAlkemioNotificationItem] = []
@@ -485,7 +498,7 @@ public final class MessengerStore {
     /// incoming-call ring validation independent of the active sidebar filter.
     private var allJoinedRoomsById: [String: FfiRoomSummary] = [:]
     private var hasPrimedNotificationSnapshot: Bool = false
-    private var lastRoomNotificationSnapshot: [String: (unreadCount: UInt32, lastMessageTsMs: Int64?)] = [:]
+    private var lastRoomNotificationSnapshot: [String: (unreadCount: UInt32, lastMessageTsMs: Int64?, highlightCount: UInt32)] = [:]
     private var lastPublishedDockBadge: String?
     private var notificationSessionToken: String = UUID().uuidString
     /// Per-(room, threadRoot) in-memory reply drafts so switching threads or rooms can never
@@ -1473,6 +1486,10 @@ public final class MessengerStore {
         isLoadingAlkemioNotifications = false
         alkemioNotificationsError = nil
         alkemioNotificationsRequestEpoch &+= 1
+        topReactionEmojis = ["👍", "❤️", "😂", "🎉", "👀", "🔥"]
+        isWritingAppPreferences = false
+        pendingAppPreferencesWrite = nil
+        appPreferencesWriteEpoch &+= 1
         isLoadingProfile = false
         isSavingProfile = false
         profileError = nil
@@ -1504,7 +1521,7 @@ public final class MessengerStore {
             refreshChatFolders()
             refreshCachedRooms()
         case .appPreferencesChanged(let preferences):
-            applyLoadedAppPreferences(preferences)
+            applyLoadedAppPreferences(preferences, fromRemoteEvent: true)
         case .timelineUpdated(let roomId):
             invalidateReactionSendersCache(forRoom: roomId)
             if roomId == selectedRoomId {
@@ -2210,19 +2227,19 @@ public final class MessengerStore {
             hasPrimedNotificationSnapshot = true
             lastRoomNotificationSnapshot = Dictionary(
                 uniqueKeysWithValues: latestRooms.map {
-                    ($0.id, (unreadCount: $0.unreadCount, lastMessageTsMs: $0.lastMessageTsMs))
+                    ($0.id, (unreadCount: $0.unreadCount, lastMessageTsMs: $0.lastMessageTsMs, highlightCount: $0.highlightCount))
                 }
             )
             return
         }
 
-        var nextSnapshot: [String: (unreadCount: UInt32, lastMessageTsMs: Int64?)] = authoritative
+        var nextSnapshot: [String: (unreadCount: UInt32, lastMessageTsMs: Int64?, highlightCount: UInt32)] = authoritative
             ? [:]
             : lastRoomNotificationSnapshot
         nextSnapshot.reserveCapacity(latestRooms.count)
         for room in latestRooms {
             let prev = lastRoomNotificationSnapshot[room.id]
-            nextSnapshot[room.id] = (unreadCount: room.unreadCount, lastMessageTsMs: room.lastMessageTsMs)
+            nextSnapshot[room.id] = (unreadCount: room.unreadCount, lastMessageTsMs: room.lastMessageTsMs, highlightCount: room.highlightCount)
 
             guard !room.isMuted, room.unreadCount > 0 else { continue }
             let unreadIncreased: Bool
@@ -2235,17 +2252,19 @@ public final class MessengerStore {
             if unreadIncreased, let accountId = activeNotificationAccountId {
                 let rawBody = room.lastMessagePreview?.trimmingCharacters(in: .whitespacesAndNewlines)
                 let preview = (rawBody?.isEmpty == false ? rawBody! : "New message")
+                let highlightIncreased = room.highlightCount > (prev?.highlightCount ?? 0)
+                let isFocused = isRoomActivelyFocused?(room.id) ?? false
                 let decision = evaluateDesktopNotification(
                     prefs: appPreferences,
                     roomKind: room.kind,
                     roomTitle: room.title,
                     roomIsMuted: room.isMuted,
                     roomIsArchived: room.isArchived,
-                    senderName: room.title,
+                    senderName: room.kind == .direct ? room.title : "",
                     messagePreview: preview,
-                    mentionsMe: room.highlightCount > 0,
+                    mentionsMe: highlightIncreased,
                     isSelf: false,
-                    isOpenFocusedRoom: false,
+                    isOpenFocusedRoom: isFocused,
                     isInActiveCall: activeCall != nil
                 )
                 guard decision.showBanner || decision.playSound else { continue }
@@ -3797,6 +3816,7 @@ public final class MessengerStore {
                 return
             }
             reactionSendersCacheByEventId.removeValue(forKey: item.id)
+            refreshTopReactionEmojis()
             refreshCachedTimeline(for: item.roomId)
             if case .thread(let rootId) = inspectorMode {
                 refreshCachedThread(roomId: item.roomId, rootId: rootId)
@@ -3829,6 +3849,7 @@ public final class MessengerStore {
                 return
             }
             reactionSendersCacheByEventId.removeValue(forKey: item.id)
+            refreshTopReactionEmojis()
             refreshCachedTimeline(for: item.roomId)
         } catch {
             errorBanner = describeError(error)
@@ -6385,8 +6406,18 @@ public final class MessengerStore {
 
     // MARK: - Slice 4: App-Local Preferences & Alkemio Notifications Feed
 
-    private func applyLoadedAppPreferences(_ prefs: FfiAppPreferences) {
+    private func applyLoadedAppPreferences(
+        _ prefs: FfiAppPreferences,
+        fromRemoteEvent: Bool = false,
+        commitAsAuthoritative: Bool = true
+    ) {
+        if fromRemoteEvent && (isWritingAppPreferences || pendingAppPreferencesWrite != nil) {
+            return
+        }
         appPreferences = prefs
+        if commitAsAuthoritative {
+            lastCommittedAppPreferences = prefs
+        }
         let mappedSendKey: SendKeyBehavior = prefs.sendKey == .enter ? .enter : .commandOrControlEnter
         if sendKeyBehavior != mappedSendKey {
             sendKeyBehavior = mappedSendKey
@@ -6407,29 +6438,73 @@ public final class MessengerStore {
     public func refreshAppPreferences() {
         guard let client else { return }
         if let prefs = try? client.appPreferences() {
-            applyLoadedAppPreferences(prefs)
+            applyLoadedAppPreferences(prefs, fromRemoteEvent: false, commitAsAuthoritative: true)
         }
     }
 
-    public func updateAppPreferences(_ updated: FfiAppPreferences) async {
-        applyLoadedAppPreferences(updated)
+    public func refreshTopReactionEmojis() {
         guard let client else { return }
+        if let emojis = try? client.topReactionEmojis(limit: 6), !emojis.isEmpty {
+            topReactionEmojis = emojis
+        }
+    }
+
+    /// Single-flight coalesced preference writer: rapid toggles apply optimistically in order,
+    /// serialize writes to Rust/SQLite without out-of-order overwrites, ignore stale remote
+    /// `.appPreferencesChanged` echoes while writing, and roll back to `lastCommittedAppPreferences`
+    /// if the final write fails.
+    public func updateAppPreferences(_ updated: FfiAppPreferences) async {
+        applyLoadedAppPreferences(updated, fromRemoteEvent: false, commitAsAuthoritative: false)
+        guard appPreferencesWriterOverride != nil || client != nil else {
+            lastCommittedAppPreferences = updated
+            return
+        }
+        pendingAppPreferencesWrite = updated
+        guard !isWritingAppPreferences else { return }
+
+        isWritingAppPreferences = true
         let capturedSession = sessionEpoch
+        let capturedWriteEpoch = appPreferencesWriteEpoch
         let clientBox = ClientBox(client)
         let opId = beginProfileOperation()
         defer {
             clientBox.client = nil
             endProfileOperation(opId)
-        }
-        do {
-            if let saved = try await clientBox.client?.updateAppPreferences(preferences: updated),
-               sessionEpoch == capturedSession
-            {
-                applyLoadedAppPreferences(saved)
+            if sessionEpoch == capturedSession && appPreferencesWriteEpoch == capturedWriteEpoch {
+                isWritingAppPreferences = false
             }
-        } catch {
-            if sessionEpoch == capturedSession {
-                errorBanner = describeError(error)
+        }
+
+        while let next = pendingAppPreferencesWrite {
+            pendingAppPreferencesWrite = nil
+            do {
+                let saved: FfiAppPreferences?
+                if let override = appPreferencesWriterOverride {
+                    saved = try await override(next)
+                } else {
+                    saved = try await clientBox.client?.updateAppPreferences(preferences: next)
+                }
+                guard sessionEpoch == capturedSession,
+                      appPreferencesWriteEpoch == capturedWriteEpoch
+                else { return }
+                if let saved {
+                    lastCommittedAppPreferences = saved
+                    if pendingAppPreferencesWrite == nil {
+                        applyLoadedAppPreferences(saved, fromRemoteEvent: false, commitAsAuthoritative: true)
+                    }
+                }
+            } catch {
+                guard sessionEpoch == capturedSession,
+                      appPreferencesWriteEpoch == capturedWriteEpoch
+                else { return }
+                if pendingAppPreferencesWrite == nil {
+                    applyLoadedAppPreferences(
+                        lastCommittedAppPreferences,
+                        fromRemoteEvent: false,
+                        commitAsAuthoritative: true
+                    )
+                    errorBanner = describeError(error)
+                }
             }
         }
     }

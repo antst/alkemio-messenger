@@ -226,6 +226,125 @@ final class ClaritySlice4Tests: XCTestCase {
         await t1.value
         XCTAssertEqual(store.inspectorDirectPeerProfile?.id, "actor-sofia")
     }
+
+    func testUpdateAppPreferencesCoalescesRapidWritesIgnoresStaleEchoAndRollsBackOnFailure() async {
+        let store = MessengerStore(
+            dataDir: NSTemporaryDirectory() + "alkemio-slice4-coalesce-prefs-\(UUID().uuidString)",
+            secureStore: Slice4SecureStore(),
+            oauthAuthorizer: Slice4OAuthAuthorizer()
+        )
+        var writtenSnapshots: [FfiAppPreferences] = []
+        var firstContinuation: CheckedContinuation<FfiAppPreferences, Error>?
+        var shouldFailNext = false
+
+        store.appPreferencesWriterOverride = { prefs in
+            writtenSnapshots.append(prefs)
+            if writtenSnapshots.count == 1 {
+                return try await withCheckedThrowingContinuation { cont in
+                    firstContinuation = cont
+                }
+            }
+            if shouldFailNext {
+                throw NSError(domain: "Slice4Test", code: 500, userInfo: [NSLocalizedDescriptionKey: "Disk full"])
+            }
+            return prefs
+        }
+
+        var pref1 = FfiAppPreferences.defaultPreferences
+        pref1.playSound = false
+        var pref2 = pref1
+        pref2.showMessagePreview = false
+        var pref3 = pref2
+        pref3.badgeMode = .unreadChats
+
+        // Fire 3 rapid overlapping writes: #1 starts in flight; #2 and #3 coalesce so only #3 runs next.
+        let t1 = Task { await store.updateAppPreferences(pref1) }
+        await Task.yield()
+        let t2 = Task { await store.updateAppPreferences(pref2) }
+        let t3 = Task { await store.updateAppPreferences(pref3) }
+        await t2.value
+        await t3.value
+
+        // Stale remote echo while write #1 is in flight must be ignored.
+        var staleEcho = FfiAppPreferences.defaultPreferences
+        staleEcho.playSound = true
+        store.handleCoreEvent(.appPreferencesChanged(preferences: staleEcho))
+        XCTAssertEqual(store.appPreferences.badgeMode, .unreadChats)
+        XCTAssertFalse(store.appPreferences.playSound)
+
+        // Release write #1 -> loop automatically drains coalesced write #3!
+        firstContinuation?.resume(returning: pref1)
+        await t1.value
+
+        XCTAssertEqual(writtenSnapshots.count, 2, "Write #2 must coalesce into write #3")
+        XCTAssertEqual(writtenSnapshots[0], pref1)
+        XCTAssertEqual(writtenSnapshots[1], pref3)
+        XCTAssertEqual(store.appPreferences, pref3)
+
+        // Final write failure rolls back to lastCommittedAppPreferences (pref3).
+        shouldFailNext = true
+        var pref4 = pref3
+        pref4.sendReadReceipts = false
+        await store.updateAppPreferences(pref4)
+        XCTAssertEqual(store.appPreferences, pref3)
+        XCTAssertNotNil(store.errorBanner)
+    }
+
+    func testGroupNotificationBannerAndFocusedOpenRoomHonorPreferences() {
+        // 1. Group message with empty senderName must NOT duplicate room title in bannerBody.
+        let groupDecision = evaluateDesktopNotification(
+            prefs: .defaultPreferences,
+            roomKind: .group,
+            roomTitle: "Product Design",
+            roomIsMuted: false,
+            roomIsArchived: false,
+            senderName: "",
+            messagePreview: "Deadline: Friday",
+            mentionsMe: false,
+            isSelf: false,
+            isOpenFocusedRoom: false,
+            isInActiveCall: false
+        )
+        XCTAssertTrue(groupDecision.showBanner)
+        XCTAssertEqual(groupDecision.bannerTitle, "Product Design")
+        XCTAssertEqual(groupDecision.bannerBody, "Deadline: Friday")
+
+        // 2. Open focused room with playSoundInOpenChat == false (default) is completely silent.
+        let focusedSilent = evaluateDesktopNotification(
+            prefs: .defaultPreferences,
+            roomKind: .direct,
+            roomTitle: "Sofia Lind",
+            roomIsMuted: false,
+            roomIsArchived: false,
+            senderName: "Sofia Lind",
+            messagePreview: "Ping",
+            mentionsMe: false,
+            isSelf: false,
+            isOpenFocusedRoom: true,
+            isInActiveCall: false
+        )
+        XCTAssertFalse(focusedSilent.showBanner)
+        XCTAssertFalse(focusedSilent.playSound)
+
+        // 3. Open focused room with playSoundInOpenChat == true plays sound without banner.
+        var soundInOpen = FfiAppPreferences.defaultPreferences
+        soundInOpen.playSoundInOpenChat = true
+        let focusedChime = evaluateDesktopNotification(
+            prefs: soundInOpen,
+            roomKind: .direct,
+            roomTitle: "Sofia Lind",
+            roomIsMuted: false,
+            roomIsArchived: false,
+            senderName: "Sofia Lind",
+            messagePreview: "Ping",
+            mentionsMe: false,
+            isSelf: false,
+            isOpenFocusedRoom: true,
+            isInActiveCall: false
+        )
+        XCTAssertFalse(focusedChime.showBanner)
+        XCTAssertTrue(focusedChime.playSound)
+    }
 }
 
 private final class Slice4SecureStore: FfiSecureStore, @unchecked Sendable {

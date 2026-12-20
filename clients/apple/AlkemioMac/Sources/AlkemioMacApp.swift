@@ -155,6 +155,9 @@ struct AlkemioMacApp: App {
         store.onClearAllNotifications = {
             MacNotificationCoordinator.shared.clearAllNotifications()
         }
+        store.isRoomActivelyFocused = { roomId in
+            AlkemioMacAppDelegate.isMainWindowActivelyShowing(roomId: roomId)
+        }
         MacNotificationCoordinator.shared.isRoomActivelyVisible = { roomId in
             AlkemioMacAppDelegate.isMainWindowActivelyShowing(roomId: roomId)
         }

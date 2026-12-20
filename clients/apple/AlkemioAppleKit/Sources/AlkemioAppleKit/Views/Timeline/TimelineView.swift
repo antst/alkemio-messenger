@@ -1016,6 +1016,7 @@ private extension TimelineView {
             FloatingHoverToolbarView(
                 item: liveHoveredItem,
                 isOutgoing: hovered.isOutgoing,
+                quickEmojis: Array(store.topReactionEmojis.prefix(3)),
                 onQuickReact: { emoji in
                     guard let current = store.timeline.first(where: { $0.id == hovered.messageId }), !current.isRedacted else { return }
                     RecentEmojiStore.shared.record(emoji)
@@ -1344,7 +1345,9 @@ struct MessageRowView: View {
     @State private var rowAnchorBox = TimelineRectAnchorBox()
     @State private var fallbackRowRect: CGRect = .zero
 
-    private let quickEmojis = EmojiCatalog.defaultQuickEmojis
+    private var quickEmojis: [String] {
+        store.topReactionEmojis
+    }
 
     private var resolvedRowRect: CGRect {
         if let bridge = overlayBridge, let view = rowAnchorBox.view, let r = bridge.rectInOverlay(for: view) {
@@ -1911,41 +1914,40 @@ private struct MacMessageContextMenuOverlay: NSViewRepresentable {
             let menu = NSMenu(title: "Message")
             menu.autoenablesItems = false
 
-            // Telegram-style quick-reaction strip right at the cursor (zero mouse travel)
+            // Telegram-style quick-reaction strip right at the cursor (native NSButton targets
+            // guarantee clicks fire reliably during AppKit NSMenu tracking on every macOS version).
             let stripEmojis = quickEmojis.isEmpty
-                ? ["👍", "❤️", "😂", "🎉", "👀"]
-                : Array(quickEmojis.prefix(5))
+                ? ["👍", "❤️", "😂", "🎉", "👀", "🔥"]
+                : Array(quickEmojis.prefix(6))
             let stripItem = NSMenuItem()
-            let stripHost = NSHostingView(
-                rootView: HStack(spacing: 4) {
-                    ForEach(stripEmojis, id: \.self) { emoji in
-                        Button {
-                            menu.cancelTracking()
-                            self.onReact?(emoji)
-                        } label: {
-                            Text(emoji)
-                                .font(.system(size: 16))
-                                .frame(width: 30, height: 28)
-                                .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
-                        }
-                        .buttonStyle(.plain)
-                    }
-                    Button {
-                        menu.cancelTracking()
-                        self.onMoreEmojis?()
-                    } label: {
-                        ClarityIconView(.actionPlus, size: 13, lineWidth: 2)
-                            .foregroundStyle(ClarityTokens.Colors.textSecondary)
-                            .frame(width: 28, height: 28)
-                            .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
-                    }
-                    .buttonStyle(.plain)
-                }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 4)
-            )
-            stripHost.frame = NSRect(x: 0, y: 0, width: 220, height: 36)
-            stripItem.view = stripHost
+            let stack = NSStackView()
+            stack.orientation = .horizontal
+            stack.alignment = .centerY
+            stack.spacing = 4
+            stack.edgeInsets = NSEdgeInsets(top: 4, left: 10, bottom: 4, right: 10)
+            for emoji in stripEmojis {
+                let button = NSButton(title: emoji, target: self, action: #selector(triggerQuickStripEmoji(_:)))
+                button.isBordered = false
+                button.font = NSFont.systemFont(ofSize: 16)
+                button.translatesAutoresizingMaskIntoConstraints = false
+                NSLayoutConstraint.activate([
+                    button.widthAnchor.constraint(equalToConstant: 30),
+                    button.heightAnchor.constraint(equalToConstant: 28),
+                ])
+                stack.addArrangedSubview(button)
+            }
+            let moreButton = NSButton(title: "+", target: self, action: #selector(triggerQuickStripMore(_:)))
+            moreButton.isBordered = false
+            moreButton.font = NSFont.systemFont(ofSize: 15, weight: .semibold)
+            moreButton.contentTintColor = NSColor.secondaryLabelColor
+            moreButton.translatesAutoresizingMaskIntoConstraints = false
+            NSLayoutConstraint.activate([
+                moreButton.widthAnchor.constraint(equalToConstant: 28),
+                moreButton.heightAnchor.constraint(equalToConstant: 28),
+            ])
+            stack.addArrangedSubview(moreButton)
+            stack.frame = NSRect(x: 0, y: 0, width: 256, height: 36)
+            stripItem.view = stack
             menu.addItem(stripItem)
             menu.addItem(.separator())
 
@@ -2136,6 +2138,18 @@ private struct MacMessageContextMenuOverlay: NSViewRepresentable {
         @objc private func reactWithEmoji(_ sender: NSMenuItem) {
             guard let emoji = sender.representedObject as? String else { return }
             onReact?(emoji)
+        }
+
+        @objc private func triggerQuickStripEmoji(_ sender: NSButton) {
+            sender.enclosingMenuItem?.menu?.cancelTracking()
+            let emoji = sender.title
+            guard !emoji.isEmpty else { return }
+            onReact?(emoji)
+        }
+
+        @objc private func triggerQuickStripMore(_ sender: NSButton) {
+            sender.enclosingMenuItem?.menu?.cancelTracking()
+            onMoreEmojis?()
         }
 
         @objc private func triggerQuoteReply(_ sender: NSMenuItem) {
