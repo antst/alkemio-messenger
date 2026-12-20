@@ -53,8 +53,10 @@ AlkemioController::AlkemioController(std::unique_ptr<AlkemioBackend> backend,
                     const bool started = m_screenCapture.startPipeWireCapture(
                         pipeWireFd, nodeId, fps,
                         [this, backendRaw, hubRaw](int w, int h, int stride, const std::uint8_t *rgba, std::size_t len) {
-                            const QString localId = localCallParticipantId();
-                            hubRaw->pushRgbaFrame(localId, true, w, h, stride, rgba, len, /*isBgra=*/false);
+                            const QString localId = localCallParticipantIdThreadSafe();
+                            if (!localId.isEmpty()) {
+                                hubRaw->pushRgbaFrame(localId, true, w, h, stride, rgba, len, /*isBgra=*/false);
+                            }
                             backendRaw->pushCallScreenFrameRgba(w, h, stride, rgba, len);
                         });
                     if (!started) {
@@ -368,7 +370,9 @@ AlkemioController::~AlkemioController() {
     ++m_callGen;
     m_videoPollTimer.stop();
     m_localCamera.stop();
+    m_localCamera.waitForWorkers();
     m_screenCapture.stopCapture();
+    m_screenCapture.waitForWorkers();
     m_ioPool.waitForDone();
 }
 
@@ -2512,6 +2516,46 @@ void AlkemioController::joinRoomCall(const QString &roomId, bool withVideo) {
                     self->m_callElapsedTimer.start();
                     self->m_videoPollTimer.start();
 
+                    // Reconcile any mic/camera toggles the user made while Room::connect was in flight
+                    // BEFORE applying the initial LiveKit snapshot so user clicks are never reverted.
+                    const CallMediaSnapshotDto initialSnap = self->m_backend->callMediaSnapshot();
+                    const bool desiredMic = self->m_callSession.isMicEnabled;
+                    const bool desiredCam = self->m_callSession.isCameraEnabled;
+                    if (desiredMic != initialSnap.isMicEnabled) {
+                        ++self->m_pendingMicCommands;
+                        self->m_backend->setCallMediaMicEnabled(
+                            desiredMic,
+                            [self, callGen](BackendResult<Unit> res) {
+                                if (!self || callGen != self->m_callGen) {
+                                    return;
+                                }
+                                self->m_pendingMicCommands = qMax(0, self->m_pendingMicCommands - 1);
+                                if (!res.isOk()) {
+                                    self->showErrorToast(*res.error);
+                                }
+                                if (self->m_pendingMicCommands == 0) {
+                                    self->syncLiveCallSnapshot();
+                                }
+                            });
+                    }
+                    if (desiredCam != initialSnap.isCameraEnabled) {
+                        ++self->m_pendingCameraCommands;
+                        self->m_backend->setCallMediaCameraEnabled(
+                            desiredCam,
+                            [self, callGen](BackendResult<Unit> res) {
+                                if (!self || callGen != self->m_callGen) {
+                                    return;
+                                }
+                                self->m_pendingCameraCommands = qMax(0, self->m_pendingCameraCommands - 1);
+                                if (!res.isOk()) {
+                                    self->showErrorToast(*res.error);
+                                }
+                                if (self->m_pendingCameraCommands == 0) {
+                                    self->syncLiveCallSnapshot();
+                                }
+                            });
+                    }
+
                     self->m_backend->listCallMediaAudioDevices(
                         [self, callGen](BackendResult<CallAudioDevicesDto> devRes) {
                             if (!self || callGen != self->m_callGen || !devRes.isOk()) {
@@ -2522,8 +2566,10 @@ void AlkemioController::joinRoomCall(const QString &roomId, bool withVideo) {
                         });
 
                     self->syncLiveCallSnapshot();
-                    if (withVideo && self->m_callSession.isCameraEnabled) {
+                    if (desiredCam) {
                         self->startLocalCameraForCall();
+                    } else {
+                        self->stopLocalCameraForCall();
                     }
                     self->pumpLiveCallVideoFrames();
                     emit self->callStateChanged();
@@ -2847,6 +2893,11 @@ QString AlkemioController::extractActorIdFromCallIdentity(const QString &identit
     return s;
 }
 
+QString AlkemioController::localCallParticipantIdThreadSafe() const {
+    QMutexLocker locker(&m_localParticipantIdMutex);
+    return m_localParticipantId;
+}
+
 QString AlkemioController::localCallParticipantId() const {
     {
         QMutexLocker locker(&m_localParticipantIdMutex);
@@ -3019,8 +3070,10 @@ void AlkemioController::startLocalCameraForCall() {
     m_localCamera.start(
         m_mediaDevices.selectedVideoInputId(),
         [this, backendRaw, hubRaw](int w, int h, int stride, const std::uint8_t *rgba, std::size_t len) {
-            const QString localId = localCallParticipantId();
-            hubRaw->pushRgbaFrame(localId, false, w, h, stride, rgba, len, /*isBgra=*/false);
+            const QString localId = localCallParticipantIdThreadSafe();
+            if (!localId.isEmpty()) {
+                hubRaw->pushRgbaFrame(localId, false, w, h, stride, rgba, len, /*isBgra=*/false);
+            }
             backendRaw->pushCallCameraFrameRgba(w, h, stride, rgba, len);
         });
 }
@@ -3050,8 +3103,10 @@ void AlkemioController::startLiveScreenCapture(const QString &sourceId, int targ
     m_screenCapture.startDisplayCapture(
         sourceId, targetFps,
         [this, backendRaw, hubRaw](int w, int h, int stride, const std::uint8_t *rgba, std::size_t len) {
-            const QString localId = localCallParticipantId();
-            hubRaw->pushRgbaFrame(localId, true, w, h, stride, rgba, len, /*isBgra=*/false);
+            const QString localId = localCallParticipantIdThreadSafe();
+            if (!localId.isEmpty()) {
+                hubRaw->pushRgbaFrame(localId, true, w, h, stride, rgba, len, /*isBgra=*/false);
+            }
             backendRaw->pushCallScreenFrameRgba(w, h, stride, rgba, len);
         });
 }

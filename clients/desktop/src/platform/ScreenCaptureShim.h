@@ -94,6 +94,8 @@ public:
 
     /// Stop any active portal session or direct capture timer and release resources.
     void stopCapture();
+    /// Block briefly until any in-flight conversion worker completes (used on teardown).
+    void waitForWorkers(int timeoutMs = 1500) { m_convertPool.waitForDone(timeoutMs); }
 
     bool isCapturing() const { return m_capturing; }
     int pipeWireFd() const { return m_pipeWireFd; }

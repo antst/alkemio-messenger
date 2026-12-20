@@ -44,6 +44,8 @@ public:
 
     /// Stop capture and release hardware camera immediately.
     void stop();
+    /// Block briefly until any in-flight conversion worker completes (used on teardown).
+    void waitForWorkers(int timeoutMs = 1500) { m_convertPool.waitForDone(timeoutMs); }
 
     bool isActive() const { return m_active; }
 

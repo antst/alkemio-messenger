@@ -642,40 +642,46 @@ bool ScreenCaptureShim::startPipeWireCapture(int pipeWireFd,
 
             if (st->hasVideoFormat && latest->buffer && latest->buffer->n_datas > 0) {
                 const spa_data &d = latest->buffer->datas[0];
-                if (d.data && d.chunk && d.chunk->size > 0) {
+                if (d.data && d.chunk && d.chunk->size > 0 && d.chunk->stride >= 0 &&
+                    d.chunk->offset <= d.maxsize) {
                     const int w = static_cast<int>(st->videoInfo.size.width);
                     const int h = static_cast<int>(st->videoInfo.size.height);
                     const int stride = d.chunk->stride > 0 ? d.chunk->stride : (w * 4);
-                    const std::uint8_t *base = static_cast<const std::uint8_t *>(d.data) + d.chunk->offset;
-                    const std::size_t avail = static_cast<std::size_t>(d.chunk->size);
-                    const std::size_t needed = static_cast<std::size_t>(h - 1) * static_cast<std::size_t>(stride) +
-                                               static_cast<std::size_t>(w) * 4u;
-                    if (w >= 2 && h >= 2 && stride >= w * 4 && avail >= needed) {
-                        QImage::Format srcFmt = QImage::Format_Invalid;
-                        switch (st->videoInfo.format) {
-                        case SPA_VIDEO_FORMAT_BGRA: srcFmt = QImage::Format_ARGB32; break;
-                        case SPA_VIDEO_FORMAT_BGRx: srcFmt = QImage::Format_RGB32; break;
-                        case SPA_VIDEO_FORMAT_RGBA: srcFmt = QImage::Format_RGBA8888; break;
-                        case SPA_VIDEO_FORMAT_RGBx: srcFmt = QImage::Format_RGBX8888; break;
-                        default: break;
-                        }
-                        if (srcFmt != QImage::Format_Invalid) {
-                            QImage view(base, w, h, stride, srcFmt);
-                            const QSize clamped = ScreenCaptureShim::computeClampedCaptureSize(w, h);
-                            if (clamped.isValid()) {
-                                QImage scaled = (view.size() == clamped)
-                                    ? view
-                                    : view.scaled(clamped, Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
-                                QImage rgba = (scaled.format() == QImage::Format_RGBA8888)
-                                    ? scaled.copy()
-                                    : scaled.convertToFormat(QImage::Format_RGBA8888);
-                                if (!rgba.isNull() && st->callback &&
-                                    !st->stopping.load(std::memory_order_acquire)) {
-                                    st->callback(rgba.width(),
-                                                 rgba.height(),
-                                                 static_cast<int>(rgba.bytesPerLine()),
-                                                 rgba.constBits(),
-                                                 static_cast<std::size_t>(rgba.sizeInBytes()));
+                    const std::size_t maxAvail = static_cast<std::size_t>(d.maxsize - d.chunk->offset);
+                    const std::size_t avail = std::min(static_cast<std::size_t>(d.chunk->size), maxAvail);
+                    if (w >= 2 && h >= 2 && w <= 7680 && h <= 7680 && stride >= w * 4) {
+                        const std::size_t needed =
+                            static_cast<std::size_t>(h - 1) * static_cast<std::size_t>(stride) +
+                            static_cast<std::size_t>(w) * 4u;
+                        const std::uint8_t *base =
+                            static_cast<const std::uint8_t *>(d.data) + d.chunk->offset;
+                        if (needed <= avail) {
+                            QImage::Format srcFmt = QImage::Format_Invalid;
+                            switch (st->videoInfo.format) {
+                            case SPA_VIDEO_FORMAT_BGRA: srcFmt = QImage::Format_ARGB32; break;
+                            case SPA_VIDEO_FORMAT_BGRx: srcFmt = QImage::Format_RGB32; break;
+                            case SPA_VIDEO_FORMAT_RGBA: srcFmt = QImage::Format_RGBA8888; break;
+                            case SPA_VIDEO_FORMAT_RGBx: srcFmt = QImage::Format_RGBX8888; break;
+                            default: break;
+                            }
+                            if (srcFmt != QImage::Format_Invalid) {
+                                QImage view(base, w, h, stride, srcFmt);
+                                const QSize clamped = ScreenCaptureShim::computeClampedCaptureSize(w, h);
+                                if (clamped.isValid()) {
+                                    QImage scaled = (view.size() == clamped)
+                                        ? view
+                                        : view.scaled(clamped, Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
+                                    QImage rgba = (scaled.format() == QImage::Format_RGBA8888)
+                                        ? scaled.copy()
+                                        : scaled.convertToFormat(QImage::Format_RGBA8888);
+                                    if (!rgba.isNull() && st->callback &&
+                                        !st->stopping.load(std::memory_order_acquire)) {
+                                        st->callback(rgba.width(),
+                                                     rgba.height(),
+                                                     static_cast<int>(rgba.bytesPerLine()),
+                                                     rgba.constBits(),
+                                                     static_cast<std::size_t>(rgba.sizeInBytes()));
+                                    }
                                 }
                             }
                         }

@@ -444,6 +444,7 @@ private:
     void stopLocalCameraForCall();
     void startLiveScreenCapture(const QString &sourceId, int targetFps);
     QString localCallParticipantId() const;
+    QString localCallParticipantIdThreadSafe() const;
     void setLocalCallParticipantId(const QString &participantId);
 
     std::unique_ptr<AlkemioBackend> m_backend;

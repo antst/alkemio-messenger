@@ -1571,7 +1571,9 @@ private slots:
 
             QStringList eventsLog;
             QVector<bool> micCommands;
+            QVector<bool> camCommands;
             QVector<std::function<void()>> pendingMicCallbacks;
+            QVector<std::function<void()>> pendingCamCallbacks;
             QVector<std::function<void(BackendResult<Unit>)>> pendingConnectCallbacks;
             QStringList leftAttempts;
             QStringList leftRooms;
@@ -1649,6 +1651,13 @@ private slots:
                     cb(BackendResult<Unit>::ok(Unit{}));
                 });
             }
+            void setCallMediaCameraEnabled(bool enabled, std::function<void(BackendResult<Unit>)> cb) override {
+                camCommands.append(enabled);
+                pendingCamCallbacks.append([this, enabled, cb = std::move(cb)]() mutable {
+                    snapshot.isCameraEnabled = enabled;
+                    cb(BackendResult<Unit>::ok(Unit{}));
+                });
+            }
             CallMediaSnapshotDto callMediaSnapshot() const override { return snapshot; }
         };
 
@@ -1723,15 +1732,43 @@ private slots:
         // -----------------------------------------------------------------
         // 3. Joining Call C (`room-maya`) while already in Call B (`room-core-team`)
         //    MUST cleanly leave Call B FIRST!
+        //    Also verify mic/camera toggles made DURING Connecting are reconciled on connect!
         // -----------------------------------------------------------------
         raw->eventsLog.clear();
+        raw->micCommands.clear();
+        raw->camCommands.clear();
         ctrl.joinRoomCall(QStringLiteral("room-maya"), false);
         const int idxLeaveB = raw->eventsLog.indexOf(QStringLiteral("leave:room-core-team"));
         const int idxJoinC = raw->eventsLog.indexOf(QStringLiteral("join:room-maya"));
         QVERIFY2(idxLeaveB >= 0 && idxJoinC > idxLeaveB, "Must leave Call B before joining Call C");
+
+        // User mutes mic and turns ON camera BEFORE Room::connect completes!
+        ctrl.toggleCallMic();    // -> false
+        ctrl.toggleCallCamera(); // -> true
+        QCOMPARE(ctrl.callMicEnabled(), false);
+        QCOMPARE(ctrl.callCameraEnabled(), true);
+
         auto callCConnectCb = std::move(raw->pendingConnectCallbacks.first());
         raw->pendingConnectCallbacks.removeFirst();
         callCConnectCb(BackendResult<Unit>::ok(Unit{}));
+
+        // Connect reconciliation MUST dispatch false/true to Rust & preserve UI toggles!
+        QCOMPARE(raw->micCommands, QVector<bool>({false}));
+        QCOMPARE(raw->camCommands, QVector<bool>({true}));
+        QCOMPARE(ctrl.callMicEnabled(), false);
+        QCOMPARE(ctrl.callCameraEnabled(), true);
+        while (!raw->pendingMicCallbacks.isEmpty()) {
+            auto fn = std::move(raw->pendingMicCallbacks.first());
+            raw->pendingMicCallbacks.removeFirst();
+            fn();
+        }
+        while (!raw->pendingCamCallbacks.isEmpty()) {
+            auto fn = std::move(raw->pendingCamCallbacks.first());
+            raw->pendingCamCallbacks.removeFirst();
+            fn();
+        }
+        QCOMPARE(ctrl.callMicEnabled(), false);
+        QCOMPARE(ctrl.callCameraEnabled(), true);
 
         // 4. Server-side Disconnected snapshot triggers leaveCallSignaling automatically.
         raw->leftRooms.clear();

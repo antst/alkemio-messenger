@@ -2519,8 +2519,10 @@ void LiveAlkemioBackend::disconnectCallMedia(std::function<void(BackendResult<Un
         cbFn(BackendResult<Unit>::ok(Unit{}));
         return;
     }
+    // Dispatch disconnect on `m_workerPool` (outside the 1-thread FIFO `m_callMediaPool`)
+    // so hanging up during a slow Room::connect cancels immediately via Rust's generation fence.
     QPointer<LiveAlkemioBackend> self(this);
-    m_callMediaPool.start([self, inst, cbFn = std::move(cbFn)]() mutable {
+    m_workerPool.start([self, inst, cbFn = std::move(cbFn)]() mutable {
         const auto res = inst->client->call_media_disconnect();
         if (res.error.has_error) {
             const auto err = mapError(res.error);
