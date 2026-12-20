@@ -44,18 +44,14 @@ public struct RichMessageView: View {
                     case .quote(let spans):
                         HStack(alignment: .top, spacing: 8) {
                             RoundedRectangle(cornerRadius: 1.5)
-                                .fill(ClarityTokens.Colors.accent.opacity(0.75))
+                                .fill(ClarityTokens.Colors.textTertiary)
                                 .frame(width: 3)
                             richSpanLine(spans: spans, muted: true)
-                                .padding(.vertical, 2)
+                                .foregroundStyle(ClarityTokens.Colors.textSecondary)
+                                .padding(.vertical, 1)
                         }
                         .fixedSize(horizontal: false, vertical: true)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 4)
-                        .background(
-                            isInOwnSurface ? ClarityTokens.Colors.surfaceCanvas : ClarityTokens.Colors.accent.opacity(0.08),
-                            in: RoundedRectangle(cornerRadius: 6)
-                        )
+                        .padding(.vertical, 2)
                     case .codeBlock(let language, let code):
                         CodeBlockCardView(language: language, code: code, isInOwnSurface: isInOwnSurface)
                     }

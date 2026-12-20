@@ -1668,7 +1668,7 @@ struct MessageRowView: View {
                         HStack(alignment: .top, spacing: 8) {
                             Capsule()
                                 .fill(ClarityTokens.Colors.accent)
-                                .frame(width: 2.5)
+                                .frame(width: 3)
                             VStack(alignment: .leading, spacing: 2) {
                                 HStack(spacing: 6) {
                                     Text(resolvedSender)
@@ -1691,11 +1691,18 @@ struct MessageRowView: View {
                                 }
                             }
                         }
-                        .padding(.vertical, 5)
-                        .padding(.horizontal, 8)
+                        #if os(macOS)
+                        .frame(maxWidth: 520, alignment: .leading)
+                        #endif
+                        .padding(.vertical, 6)
+                        .padding(.horizontal, 9)
                         .background(
-                            isOutgoing ? ClarityTokens.Colors.surfaceCanvas : ClarityTokens.Colors.accent.opacity(0.08),
-                            in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            ClarityTokens.Colors.surfaceCanvas,
+                            in: RoundedRectangle(cornerRadius: ClarityTokens.Radius.r6, style: .continuous)
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: ClarityTokens.Radius.r6, style: .continuous)
+                                .strokeBorder(ClarityTokens.Colors.separator, lineWidth: 1)
                         )
                     }
                     .buttonStyle(.plain)
@@ -1836,6 +1843,8 @@ struct MessageRowView: View {
                 if isOutgoing {
                     ownTurnShape
                         .fill(ClarityTokens.Colors.surfaceOwn)
+                        .padding(.top, showSenderHeader ? 0 : -1)
+                        .padding(.bottom, isLastInTurn ? 0 : -1)
                     if colorSchemeContrast == .increased {
                         OwnTurnOuterBorderShape(
                             roundTop: showSenderHeader,
@@ -2471,7 +2480,11 @@ private struct OwnTurnOuterBorderShape: Shape {
     let radius: CGFloat
 
     func path(in rect: CGRect) -> Path {
-        let insetRect = rect.insetBy(dx: 0.5, dy: 0.5)
+        let minX = rect.minX + 0.5
+        let maxX = rect.maxX - 0.5
+        let minY = roundTop ? rect.minY + 0.5 : rect.minY
+        let maxY = roundBottom ? rect.maxY - 0.5 : rect.maxY
+        let insetRect = CGRect(x: minX, y: minY, width: max(0, maxX - minX), height: max(0, maxY - minY))
         let r = min(radius, min(insetRect.width, insetRect.height) / 2)
         let topR = roundTop ? r : 0
         let botR = roundBottom ? r : 0

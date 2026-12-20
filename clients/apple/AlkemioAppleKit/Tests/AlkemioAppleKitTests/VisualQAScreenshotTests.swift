@@ -1899,6 +1899,10 @@ final class VisualQAScreenshotTests: XCTestCase {
             FfiMessageReader(actorId: "actor-priya", displayName: "Priya Patel", avatarMxc: nil, avatarMonogram: "PP", avatarColorIndex: 2, readAtMs: msgTsMs + 60_000), // 4:03
         ]
         store.messageReadersOverride["ux-m2"] = readers
+        store.messageReadersOverride["ux-m4"] = readers
+        if let idx = store.rooms.firstIndex(where: { $0.id == "room-design" }) {
+            store.rooms[idx].peerReadUpToTsMs = msgTsMs + 180_000
+        }
 
         // Unified Quote & Reply message: `displayRichBlocks` has redundant leading quote stripped!
         let quotedMsg = FfiTimelineItem(

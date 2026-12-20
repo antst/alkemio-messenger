@@ -1292,7 +1292,7 @@ struct NativeTimelineListView<RowContent: View>: NSViewRepresentable {
             let rawHeight = controller.sizeThatFits(
                 in: CGSize(width: safeWidth, height: CGFloat.greatestFiniteMagnitude)
             ).height
-            let measured = TimelineViewportPlanner.sanitizedRowHeight(rawHeight)
+            let measured = ceil(TimelineViewportPlanner.sanitizedRowHeight(rawHeight))
             heightCache[entry.id] = measured
             heightMeasurementEntryById[entry.id] = entry
             return measured
