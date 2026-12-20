@@ -128,6 +128,9 @@ public enum ClarityStrings {
     public static let inspectorSharedMedia = "Media"
     public static let inspectorSharedFiles = "Files"
     public static let inspectorSharedLinks = "Links"
+    public static let inspectorSharedEmptyMedia = "No photos or videos shared yet"
+    public static let inspectorSharedEmptyFiles = "No files or voice notes shared yet"
+    public static let inspectorSharedEmptyLinks = "No links shared yet"
     public static let profileAiAssistant = "AI assistant"
     public static let profileOrganization = "Organization"
     public static let profileMessage = "Message"
@@ -135,6 +138,7 @@ public enum ClarityStrings {
     public static let profileChangePhoto = "Change"
     public static let profileChoosePhoto = "Choose Photo…"
     public static let profileRemovePhoto = "Remove Photo"
+    public static let profileUploadingPhoto = "Uploading photo…"
     public static let profileEdit = "Edit Profile…"
     public static let quickSwitcherPlaceholder = "Jump to a chat or search"
     public static let quickSwitcherRecent = "Recent"
@@ -210,6 +214,17 @@ public enum ClarityStrings {
     public static let settingsBadgeModeOff = "Off"
     public static let settingsPrivacyReadReceipts = "Send read receipts"
     public static let settingsPrivacyTypingIndicators = "Show when I'm typing"
+    public static let settingsAccountContactabilityHeader = "Alkemio Account Privacy"
+    public static let settingsAccountContactabilityNote = "These settings sync with your Alkemio account across web and apps."
+    public static let settingsAccountWhoCanMessage = "Who can start a chat with me"
+    public static let settingsAccountContactAnyone = "Anyone on Alkemio"
+    public static let settingsAccountContactNobody = "Nobody"
+    public static let settingsAccountAllowEmailContact = "Allow others to contact me by email"
+    public static let settingsAccountProfileVisibility = "Profile visibility"
+    public static let settingsAccountVisibilityPublic = "Public"
+    public static let settingsAccountVisibilityRegistered = "Signed-in members"
+    public static let settingsAccountVisibilityMembers = "Shared spaces only"
+    public static let settingsAccountShowRoles = "Show contribution roles publicly"
     public static let feedTitle = "Notifications"
     public static let feedTabAll = "All"
     public static let feedTabUnread = "Unread"
@@ -362,6 +377,9 @@ public enum ClarityStrings {
         "inspector.shared_media": "Media",
         "inspector.shared_files": "Files",
         "inspector.shared_links": "Links",
+        "inspector.shared_empty_media": "No photos or videos shared yet",
+        "inspector.shared_empty_files": "No files or voice notes shared yet",
+        "inspector.shared_empty_links": "No links shared yet",
         "profile.ai_assistant": "AI assistant",
         "profile.organization": "Organization",
         "profile.message": "Message",
@@ -369,6 +387,7 @@ public enum ClarityStrings {
         "profile.change_photo": "Change",
         "profile.choose_photo": "Choose Photo…",
         "profile.remove_photo": "Remove Photo",
+        "profile.uploading_photo": "Uploading photo…",
         "profile.edit": "Edit Profile…",
         "quick_switcher.placeholder": "Jump to a chat or search",
         "quick_switcher.recent": "Recent",
@@ -444,6 +463,17 @@ public enum ClarityStrings {
         "settings.badge_mode_off": "Off",
         "settings.privacy_read_receipts": "Send read receipts",
         "settings.privacy_typing_indicators": "Show when I'm typing",
+        "settings.account_contactability_header": "Alkemio Account Privacy",
+        "settings.account_contactability_note": "These settings sync with your Alkemio account across web and apps.",
+        "settings.account_who_can_message": "Who can start a chat with me",
+        "settings.account_contact_anyone": "Anyone on Alkemio",
+        "settings.account_contact_nobody": "Nobody",
+        "settings.account_allow_email_contact": "Allow others to contact me by email",
+        "settings.account_profile_visibility": "Profile visibility",
+        "settings.account_visibility_public": "Public",
+        "settings.account_visibility_registered": "Signed-in members",
+        "settings.account_visibility_members": "Shared spaces only",
+        "settings.account_show_roles": "Show contribution roles publicly",
         "feed.title": "Notifications",
         "feed.tab_all": "All",
         "feed.tab_unread": "Unread",

@@ -46,8 +46,9 @@ pub use ops::{
     UserDirectoryEntry,
 };
 pub use profile::{
-    ActorCapabilities, ActorKind, ActorLink, ActorLocation, ActorProfile, AgentKind,
-    ObservedActorProfile, UpdateActorProfileInput,
+    AccountPrivacySettings, ActorCapabilities, ActorKind, ActorLink, ActorLocation, ActorProfile,
+    AgentKind, ObservedActorProfile, ProfileVisibility, SharedContentCounts, SharedContentItem,
+    SharedContentKind, UpdateActorProfileInput, UserContactPolicy, extract_shared_links,
 };
 pub use room::{ActiveCallMembership, PresenceState, RoomCapabilities, RoomKind, RoomSummary};
 pub use session::{AuthSession, PushSubscriptionInfo, PushTransport, ViewerProfile};

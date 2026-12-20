@@ -12,19 +12,19 @@ use alkemio_auth::{
     TokenProvider,
 };
 use alkemio_domain::{
-    ActorId, ActorKind, ActorProfile, AgentKind, AlkemioNotificationItem, AlkemioNotificationsPage,
-    AppPreferences, AuthSession, BadgeSummary, ChatFilter, ChatFolder, ChatFolderId,
-    ChatFolderSummary, DeviceId, DomainError, DomainResult, Draft, HierarchyNode, HierarchyScope,
-    IncomingCall, LiveKitJoinCredentials, MATRIX_CHAT_FOLDERS_ACCOUNT_DATA_TYPE, MatrixIdCodec,
-    MediaAttachment, MediaVariant, MentionRangeTarget, MentionSpan, Mentions, MessageBody,
-    MessageContent, MessageId, ObservedActorProfile, ObservedReactionSender, OutboxItem,
-    OutboxPayload, OutboxState, PresenceState, PreservedLinkSpan, PushSubscriptionInfo,
+    AccountPrivacySettings, ActorId, ActorKind, ActorProfile, AgentKind, AlkemioNotificationItem,
+    AlkemioNotificationsPage, AppPreferences, AuthSession, BadgeSummary, ChatFilter, ChatFolder,
+    ChatFolderId, ChatFolderSummary, DeviceId, DomainError, DomainResult, Draft, HierarchyNode,
+    HierarchyScope, IncomingCall, LiveKitJoinCredentials, MATRIX_CHAT_FOLDERS_ACCOUNT_DATA_TYPE,
+    MatrixIdCodec, MediaAttachment, MediaVariant, MentionRangeTarget, MentionSpan, Mentions,
+    MessageBody, MessageContent, MessageId, ObservedActorProfile, ObservedReactionSender,
+    OutboxItem, OutboxPayload, OutboxState, PresenceState, PreservedLinkSpan, PushSubscriptionInfo,
     PushTransport, QuickSwitcherItem, ReactionSender, RoomId, RoomKind, RoomMember, RoomMemberRole,
-    RoomSummary, SearchResults, SendState, SyncStatus, TimelineItem, TimelinePage,
-    UpdateActorProfileInput, UrlPreview, UserDirectoryEntry, ViewerProfile,
-    compute_avatar_color_index, compute_avatar_monogram, compute_effective_badge_count,
-    format_message_markdown, format_message_markdown_with_mention_ranges,
-    rank_quick_switcher_items,
+    RoomSummary, SearchResults, SendState, SharedContentCounts, SharedContentItem,
+    SharedContentKind, SyncStatus, TimelineItem, TimelinePage, UpdateActorProfileInput, UrlPreview,
+    UserDirectoryEntry, ViewerProfile, compute_avatar_color_index, compute_avatar_monogram,
+    compute_effective_badge_count, format_message_markdown,
+    format_message_markdown_with_mention_ranges, rank_quick_switcher_items,
 };
 
 mod url_preview;
@@ -4243,6 +4243,21 @@ impl MessengerEngine {
             .list_thread(room_id, thread_root_id, limit)
     }
 
+    pub fn room_shared_content_counts(&self, room_id: RoomId) -> DomainResult<SharedContentCounts> {
+        self.require_store()?.room_shared_content_counts(room_id)
+    }
+
+    pub fn list_room_shared_content(
+        &self,
+        room_id: RoomId,
+        kind: SharedContentKind,
+        before_ts_ms: Option<i64>,
+        limit: usize,
+    ) -> DomainResult<Vec<SharedContentItem>> {
+        self.require_store()?
+            .list_room_shared_content(room_id, kind, before_ts_ms, limit)
+    }
+
     pub fn load_hierarchy_scope(&self, scope_id: Option<Uuid>) -> DomainResult<HierarchyScope> {
         self.require_store()?.load_hierarchy_scope(scope_id)
     }
@@ -7255,6 +7270,178 @@ impl MessengerEngine {
                     "profile update interrupted by shutdown; server state may already reflect your changes".into(),
                 ))
             }
+        }
+    }
+
+    /// Uploads a new profile avatar photo for the signed-in user via `Mutation.requestUpload`
+    /// (`CREATE_AND_ATTACH` -> `"avatar"`) + single raw `PUT`, then refreshes `my_profile` +
+    /// Matrix `avatar_url` and updates local `actor_profiles` cache.
+    pub async fn upload_my_avatar(
+        &self,
+        bytes: Vec<u8>,
+        mime_type: &str,
+        filename: &str,
+        aspect_ratio: Option<f64>,
+    ) -> DomainResult<ActorProfile> {
+        if bytes.is_empty() {
+            return Err(DomainError::InvalidConfig(
+                "avatar image cannot be empty".into(),
+            ));
+        }
+        let rt = self.require_runtime().await?;
+        let mut rt_cancel = rt.cancel_tx.subscribe();
+        let mut engine_cancel = self.shutdown_tx.subscribe();
+        let homeserver_url = self.config.homeserver_url.clone();
+
+        let op = async {
+            let grant = rt
+                .graphql
+                .request_avatar_upload(
+                    rt.actor_id,
+                    mime_type,
+                    bytes.len() as u64,
+                    filename,
+                    aspect_ratio,
+                )
+                .await?;
+            let _file_id = rt
+                .graphql
+                .upload_file_with_grant(&grant, &homeserver_url, mime_type, filename, bytes)
+                .await?;
+            let mut profile = rt.graphql.actor_profile(rt.actor_id).await?;
+            profile.is_self = true;
+            if let Ok((_, avatar_mxc)) = rt.matrix.get_profile(rt.actor_id).await {
+                profile.avatar_mxc_uri = avatar_mxc;
+            }
+            let _ = rt.store.upsert_actor_profiles(&[ObservedActorProfile {
+                actor_id: profile.id,
+                display_name: profile.display_name.clone(),
+                avatar_mxc: profile.avatar_mxc_uri.clone(),
+            }]);
+            Ok::<ActorProfile, DomainError>(profile)
+        };
+
+        tokio::select! {
+            res = op => res,
+            _ = rt_cancel.wait_for(|&cancelled| cancelled) => Err(DomainError::Unavailable(
+                "avatar upload interrupted by session change".into(),
+            )),
+            _ = engine_cancel.wait_for(|&cancelled| cancelled) => Err(DomainError::Unavailable(
+                "avatar upload interrupted by shutdown".into(),
+            )),
+        }
+    }
+
+    /// Removes the signed-in user's profile avatar via `Mutation.detachFile` (`destination: "avatar"`),
+    /// then refreshes `my_profile` and clears the cached avatar in `actor_profiles`.
+    pub async fn remove_my_avatar(&self) -> DomainResult<ActorProfile> {
+        let rt = self.require_runtime().await?;
+        let mut rt_cancel = rt.cancel_tx.subscribe();
+        let mut engine_cancel = self.shutdown_tx.subscribe();
+
+        let op = async {
+            let current = rt.graphql.actor_profile(rt.actor_id).await?;
+            if let Some(file_id) = current.avatar_file_id {
+                rt.graphql.detach_avatar_file(rt.actor_id, file_id).await?;
+            }
+            let mut refreshed = rt.graphql.actor_profile(rt.actor_id).await?;
+            refreshed.is_self = true;
+            refreshed.avatar_mxc_uri = None;
+            let _ = rt.store.upsert_actor_profiles(&[ObservedActorProfile {
+                actor_id: refreshed.id,
+                display_name: refreshed.display_name.clone(),
+                avatar_mxc: None,
+            }]);
+            Ok::<ActorProfile, DomainError>(refreshed)
+        };
+
+        tokio::select! {
+            res = op => res,
+            _ = rt_cancel.wait_for(|&cancelled| cancelled) => Err(DomainError::Unavailable(
+                "avatar removal interrupted by session change".into(),
+            )),
+            _ = engine_cancel.wait_for(|&cancelled| cancelled) => Err(DomainError::Unavailable(
+                "avatar removal interrupted by shutdown".into(),
+            )),
+        }
+    }
+
+    /// Reads the signed-in user's server-backed Alkemio privacy & contactability settings
+    /// (`core.user_contact`, `core.email_contact`, and visibility fields in `core.user_settings`).
+    pub async fn account_privacy_settings(&self) -> DomainResult<AccountPrivacySettings> {
+        let rt = self.require_runtime().await?;
+        let mut rt_cancel = rt.cancel_tx.subscribe();
+        let mut engine_cancel = self.shutdown_tx.subscribe();
+
+        tokio::select! {
+            res = rt.graphql.get_account_privacy_settings() => Ok(res?.0),
+            _ = rt_cancel.wait_for(|&cancelled| cancelled) => Err(DomainError::Unavailable(
+                "account settings lookup interrupted by session change".into(),
+            )),
+            _ = engine_cancel.wait_for(|&cancelled| cancelled) => Err(DomainError::Unavailable(
+                "account settings lookup interrupted by shutdown".into(),
+            )),
+        }
+    }
+
+    /// Updates the signed-in user's Alkemio privacy & contactability settings, mutating only
+    /// changed namespaces (`core.user_contact`, `core.email_contact`, `core.user_settings`)
+    /// while preserving all sibling `core.user_settings` keys (such as `language` and `dashboard`).
+    pub async fn update_account_privacy_settings(
+        &self,
+        settings: AccountPrivacySettings,
+    ) -> DomainResult<AccountPrivacySettings> {
+        let rt = self.require_runtime().await?;
+        let mut rt_cancel = rt.cancel_tx.subscribe();
+        let mut engine_cancel = self.shutdown_tx.subscribe();
+
+        let op = async {
+            let (current, mut raw_map) = rt.graphql.get_account_privacy_settings().await?;
+            if settings.chat_contact != current.chat_contact {
+                raw_map = rt
+                    .graphql
+                    .set_actor_setting(
+                        rt.actor_id,
+                        "core",
+                        "user_contact",
+                        serde_json::json!(settings.chat_contact.as_wire_str()),
+                    )
+                    .await?;
+            }
+            if settings.allow_email_contact != current.allow_email_contact {
+                raw_map = rt
+                    .graphql
+                    .set_actor_setting(
+                        rt.actor_id,
+                        "core",
+                        "email_contact",
+                        serde_json::json!(settings.allow_email_contact),
+                    )
+                    .await?;
+            }
+            if settings.profile_visibility != current.profile_visibility
+                || settings.show_contribution_roles_publicly
+                    != current.show_contribution_roles_publicly
+            {
+                let payload = alkemio_graphql::build_user_settings_object(&raw_map, settings);
+                raw_map = rt
+                    .graphql
+                    .set_actor_setting(rt.actor_id, "core", "user_settings", payload)
+                    .await?;
+            }
+            Ok::<AccountPrivacySettings, DomainError>(
+                alkemio_graphql::parse_account_privacy_settings(&raw_map),
+            )
+        };
+
+        tokio::select! {
+            res = op => res,
+            _ = rt_cancel.wait_for(|&cancelled| cancelled) => Err(DomainError::Unavailable(
+                "account settings update interrupted by session change".into(),
+            )),
+            _ = engine_cancel.wait_for(|&cancelled| cancelled) => Err(DomainError::Unavailable(
+                "account settings update interrupted by shutdown".into(),
+            )),
         }
     }
 

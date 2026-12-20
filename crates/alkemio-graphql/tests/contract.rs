@@ -694,3 +694,213 @@ async fn graphql_notifications_accepts_null_total_count_matching_prod_alkemio() 
     assert_eq!(page.items[0].id, notif_id);
     assert!(page.items[0].payload.is_null());
 }
+
+#[tokio::test]
+async fn graphql_avatar_upload_detach_and_account_privacy_settings_contracts() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let me = ActorId(Uuid::new_v4());
+    let uploaded_file_id = Uuid::new_v4();
+
+    type PutRecord = (Option<String>, Option<String>, Option<String>, Vec<u8>);
+    let put_reqs: Arc<Mutex<Vec<PutRecord>>> = Arc::new(Mutex::new(Vec::new()));
+    let put_reqs_srv = put_reqs.clone();
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            let put_c = put_reqs_srv.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 32768];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let raw = &buf[..n];
+                let sep = raw.windows(4).position(|w| w == b"\r\n\r\n").unwrap_or(n);
+                let head_str = String::from_utf8_lossy(&raw[..sep]);
+                let body_bytes = if sep + 4 <= n { &raw[sep + 4..] } else { &[] };
+
+                let first_line = head_str.lines().next().unwrap_or("");
+                let mut parts = first_line.split_whitespace();
+                let method = parts.next().unwrap_or("");
+                let path = parts.next().unwrap_or("");
+
+                let find_hdr = |name: &str| -> Option<String> {
+                    head_str.lines().skip(1).find_map(|line| {
+                        let (k, v) = line.split_once(':')?;
+                        if k.trim().eq_ignore_ascii_case(name) {
+                            Some(v.trim().to_string())
+                        } else {
+                            None
+                        }
+                    })
+                };
+
+                let (status, resp_json) = if method == "PUT" && path.starts_with("/api/storage/") {
+                    put_c.lock().unwrap().push((
+                        find_hdr("authorization"),
+                        find_hdr("content-type"),
+                        find_hdr("content-disposition"),
+                        body_bytes.to_vec(),
+                    ));
+                    (
+                        "201 Created",
+                        json!({
+                            "id": uploaded_file_id.to_string(),
+                            "mime": "image/png",
+                            "size": body_bytes.len(),
+                            "reused": false
+                        }),
+                    )
+                } else {
+                    let json_body: Value = serde_json::from_slice(body_bytes).unwrap_or_default();
+                    let q = json_body["query"].as_str().unwrap_or("");
+                    let body = if q.contains("AlkemioRequestAvatarUpload") {
+                        json!({
+                            "data": {
+                                "requestUpload": {
+                                    "token": "signed-upload-jws-123",
+                                    "url": format!("/api/storage/{}/files", me.0),
+                                    "expiresAt": "2026-12-20T14:00:00Z",
+                                    "maxSize": 1048576,
+                                    "allowedMime": ["image/png", "image/jpeg"]
+                                }
+                            }
+                        })
+                    } else if q.contains("AlkemioDetachAvatar") {
+                        json!({
+                            "data": { "detachFile": { "id": me.0.to_string() } }
+                        })
+                    } else if q.contains("AlkemioAccountPrivacySettings") {
+                        json!({
+                            "data": {
+                                "viewer": {
+                                    "actor": {
+                                        "id": me.0.to_string(),
+                                        "settings": {
+                                            "user_contact": "nobody",
+                                            "email_contact": true,
+                                            "profile_visibility": "members",
+                                            "contribution_roles_publicly_visible": false,
+                                            "language": "nl"
+                                        }
+                                    }
+                                }
+                            }
+                        })
+                    } else if q.contains("AlkemioSetActorSetting") {
+                        json!({
+                            "data": {
+                                "setSettings": {
+                                    "id": me.0.to_string(),
+                                    "settings": {
+                                        "user_contact": "any_registered",
+                                        "email_contact": false,
+                                        "profile_visibility": "public",
+                                        "contribution_roles_publicly_visible": true,
+                                        "language": "nl"
+                                    }
+                                }
+                            }
+                        })
+                    } else {
+                        json!({ "errors": [{ "message": "unexpected query" }] })
+                    };
+                    ("200 OK", body)
+                };
+
+                let resp_body = resp_json.to_string();
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                    resp_body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let base = Url::parse(&format!("http://{addr}")).unwrap();
+    let client = AlkemioGraphqlClient::new(
+        reqwest::Client::new(),
+        base.join("/graphql").unwrap(),
+        Arc::new(StaticToken("gql-jwt-slice5".into())),
+    );
+
+    // 1. Avatar upload grant + PUT with upload token bearer + Content-Disposition.
+    let grant = client
+        .request_avatar_upload(me, "image/png", 4, "my avatar.png", Some(1.0))
+        .await
+        .unwrap();
+    assert_eq!(grant.token, "signed-upload-jws-123");
+    let file_id = client
+        .upload_file_with_grant(
+            &grant,
+            &base,
+            "image/png",
+            "my avatar.png",
+            vec![1, 2, 3, 4],
+        )
+        .await
+        .unwrap();
+    assert_eq!(file_id, uploaded_file_id);
+
+    // Cross-origin grant URL MUST be rejected before sending upload token or bytes.
+    let mut bad_grant = grant.clone();
+    bad_grant.url = "https://evil.example/upload".into();
+    assert!(
+        client
+            .upload_file_with_grant(&bad_grant, &base, "image/png", "a.png", vec![1, 2])
+            .await
+            .is_err()
+    );
+
+    // 2. Detach avatar.
+    client.detach_avatar_file(me, file_id).await.unwrap();
+
+    // 3. Read & update account privacy settings preserving sibling `language`.
+    let (privacy, raw_map) = client.get_account_privacy_settings().await.unwrap();
+    assert_eq!(
+        privacy.chat_contact,
+        alkemio_domain::UserContactPolicy::Nobody
+    );
+    assert!(privacy.allow_email_contact);
+    assert_eq!(
+        privacy.profile_visibility,
+        alkemio_domain::ProfileVisibility::Members
+    );
+    assert!(!privacy.show_contribution_roles_publicly);
+
+    let updated_settings = alkemio_domain::AccountPrivacySettings {
+        chat_contact: alkemio_domain::UserContactPolicy::AnyRegistered,
+        allow_email_contact: false,
+        profile_visibility: alkemio_domain::ProfileVisibility::Public,
+        show_contribution_roles_publicly: true,
+    };
+    let user_settings_val = alkemio_graphql::build_user_settings_object(&raw_map, updated_settings);
+    assert_eq!(user_settings_val["language"], "nl");
+    assert_eq!(user_settings_val["profile_visibility"], "public");
+    assert_eq!(
+        user_settings_val["contribution_roles_publicly_visible"],
+        true
+    );
+    assert!(user_settings_val.get("user_contact").is_none());
+    assert!(user_settings_val.get("email_contact").is_none());
+
+    client
+        .set_actor_setting(me, "core", "user_contact", json!("any_registered"))
+        .await
+        .unwrap();
+
+    let puts = put_reqs.lock().unwrap();
+    assert_eq!(puts.len(), 1);
+    assert_eq!(puts[0].0.as_deref(), Some("Bearer signed-upload-jws-123"));
+    assert_eq!(puts[0].1.as_deref(), Some("image/png"));
+    assert_eq!(
+        puts[0].2.as_deref(),
+        Some("attachment; filename=\"my avatar.png\"")
+    );
+    assert_eq!(puts[0].3, vec![1, 2, 3, 4]);
+    srv.abort();
+}

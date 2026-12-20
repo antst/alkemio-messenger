@@ -3,9 +3,10 @@ use std::sync::Arc;
 
 use alkemio_auth::TokenProvider;
 use alkemio_domain::{
-    ActorCapabilities, ActorId, ActorKind, ActorLink, ActorLocation, ActorProfile, AgentKind,
-    DomainError, DomainResult, PushSubscriptionInfo, PushTransport, RoomCapabilities, RoomId,
-    UpdateActorProfileInput, ViewerProfile, compute_avatar_color_index, compute_avatar_monogram,
+    AccountPrivacySettings, ActorCapabilities, ActorId, ActorKind, ActorLink, ActorLocation,
+    ActorProfile, AgentKind, DomainError, DomainResult, ProfileVisibility, PushSubscriptionInfo,
+    PushTransport, RoomCapabilities, RoomId, UpdateActorProfileInput, UserContactPolicy,
+    ViewerProfile, compute_avatar_color_index, compute_avatar_monogram, resolve_same_origin_url,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -38,6 +39,16 @@ pub struct ResolvedNotificationRef {
     pub display_name: Option<String>,
     pub url: Option<String>,
     pub type_name: Option<String>,
+}
+
+/// Signed 5-minute file upload grant returned by `Mutation.requestUpload` (`files.graphql`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UploadGrant {
+    pub token: String,
+    pub url: String,
+    pub expires_at: String,
+    pub max_size: u64,
+    pub allowed_mime: Vec<String>,
 }
 
 /// Typed Alkemio GraphQL client sharing the same Bearer `TokenProvider` as `alkemio-matrix`.
@@ -829,6 +840,292 @@ impl AlkemioGraphqlClient {
         Ok(out)
     }
 
+    // ---- Slice 5: Own Profile Avatar Upload/Detach & Account Privacy Settings ----
+
+    /// Requests a 5-minute Ed25519 upload grant for `CREATE_AND_ATTACH` onto the actor's
+    /// `"avatar"` slot (`files.graphql` / `cmd/core/upload_test.go`).
+    pub async fn request_avatar_upload(
+        &self,
+        owner: ActorId,
+        mime: &str,
+        size: u64,
+        display_name: &str,
+        aspect_ratio: Option<f64>,
+    ) -> DomainResult<UploadGrant> {
+        let mime_trimmed = mime.trim();
+        if mime_trimmed.is_empty() || !mime_trimmed.starts_with("image/") {
+            return Err(DomainError::InvalidConfig(
+                "avatar mime type must be an image/* type".into(),
+            ));
+        }
+        if size == 0 {
+            return Err(DomainError::InvalidConfig(
+                "avatar file cannot be empty".into(),
+            ));
+        }
+        const MUTATION: &str = r#"
+            mutation AlkemioRequestAvatarUpload(
+                $owner: UUID!,
+                $mime: String!,
+                $size: Long!,
+                $displayName: String,
+                $aspectRatio: Float
+            ) {
+                requestUpload(
+                    owner: $owner,
+                    mime: $mime,
+                    size: $size,
+                    action: "CREATE_AND_ATTACH",
+                    destination: "avatar",
+                    displayName: $displayName,
+                    aspectRatio: $aspectRatio
+                ) {
+                    token
+                    url
+                    expiresAt
+                    maxSize
+                    allowedMime
+                }
+            }
+        "#;
+
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Data {
+            request_upload: WireUploadToken,
+        }
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct WireUploadToken {
+            token: String,
+            url: String,
+            #[serde(default)]
+            expires_at: String,
+            max_size: i64,
+            #[serde(default)]
+            allowed_mime: Vec<String>,
+        }
+
+        let clean_name = sanitize_upload_filename(display_name);
+        let data: Data = self
+            .execute(
+                MUTATION,
+                json!({
+                    "owner": owner.0.to_string(),
+                    "mime": mime_trimmed,
+                    "size": size,
+                    "displayName": clean_name,
+                    "aspectRatio": aspect_ratio,
+                }),
+            )
+            .await?;
+
+        Ok(UploadGrant {
+            token: data.request_upload.token,
+            url: data.request_upload.url,
+            expires_at: data.request_upload.expires_at,
+            max_size: data.request_upload.max_size.max(0) as u64,
+            allowed_mime: data.request_upload.allowed_mime,
+        })
+    }
+
+    /// Completes a signed `UploadGrant` with one raw HTTP `PUT` to `homeserver_url.join(grant.url)`,
+    /// matching `cmd/file/upload.go` (`Authorization: Bearer <grant.token>`, `Content-Type`,
+    /// `Content-Disposition: attachment; filename="..."`), and returns the published file UUID.
+    pub async fn upload_file_with_grant(
+        &self,
+        grant: &UploadGrant,
+        homeserver_url: &Url,
+        mime: &str,
+        filename: &str,
+        bytes: Vec<u8>,
+    ) -> DomainResult<Uuid> {
+        if bytes.is_empty() {
+            return Err(DomainError::InvalidConfig(
+                "upload bytes cannot be empty".into(),
+            ));
+        }
+        if grant.max_size > 0 && (bytes.len() as u64) > grant.max_size {
+            return Err(DomainError::InvalidConfig(format!(
+                "file exceeds maximum upload size ({} bytes)",
+                grant.max_size
+            )));
+        }
+        let Some(target_str) = resolve_same_origin_url(&grant.url, homeserver_url.as_str()) else {
+            return Err(DomainError::Protocol(
+                "upload grant URL failed same-origin validation".into(),
+            ));
+        };
+        let target_url = Url::parse(&target_str)
+            .map_err(|e| DomainError::Protocol(format!("invalid upload target URL: {e}")))?;
+        let clean_name = sanitize_upload_filename(filename);
+        let disposition = format!("attachment; filename=\"{clean_name}\"");
+
+        let resp = self
+            .http
+            .put(target_url)
+            .bearer_auth(&grant.token)
+            .header(reqwest::header::CONTENT_TYPE, mime.trim())
+            .header(reqwest::header::CONTENT_DISPOSITION, disposition)
+            .body(bytes)
+            .send()
+            .await
+            .map_err(|e| DomainError::Network(format!("avatar upload PUT failed: {e}")))?;
+
+        match resp.status().as_u16() {
+            200 | 201 => {
+                #[derive(Deserialize)]
+                struct UploadResp {
+                    id: Uuid,
+                }
+                let parsed: UploadResp = resp.json().await.map_err(|e| {
+                    DomainError::Protocol(format!("invalid avatar upload response JSON: {e}"))
+                })?;
+                Ok(parsed.id)
+            }
+            401 => Err(DomainError::Unauthenticated(
+                "upload grant token rejected".into(),
+            )),
+            403 => Err(DomainError::Forbidden(
+                "not authorized to upload avatar".into(),
+            )),
+            413 => Err(DomainError::InvalidConfig(
+                "avatar file is too large".into(),
+            )),
+            502..=504 => Err(DomainError::Unavailable(format!(
+                "file server temporarily unavailable (HTTP {})",
+                resp.status().as_u16()
+            ))),
+            code => Err(DomainError::Protocol(format!(
+                "avatar upload failed with HTTP {code}"
+            ))),
+        }
+    }
+
+    /// Detaches an existing avatar file from the actor's `"avatar"` slot (`files.graphql`).
+    pub async fn detach_avatar_file(&self, owner: ActorId, file_id: Uuid) -> DomainResult<()> {
+        const MUTATION: &str = r#"
+            mutation AlkemioDetachAvatar($owner: UUID!, $file: UUID!) {
+                detachFile(owner: $owner, file: $file, destination: "avatar") {
+                    ... on Actor {
+                        id
+                    }
+                }
+            }
+        "#;
+
+        let _: serde_json::Value = self
+            .execute(
+                MUTATION,
+                json!({
+                    "owner": owner.0.to_string(),
+                    "file": file_id.to_string(),
+                }),
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// Reads the signed-in user's Alkemio account privacy & contactability settings from
+    /// `viewer.actor.settings`, returning both the typed DTO and the raw JSON map so updates to
+    /// `core.user_settings` preserve unrelated web-client keys (`additionalProperties: false`).
+    pub async fn get_account_privacy_settings(
+        &self,
+    ) -> DomainResult<(
+        AccountPrivacySettings,
+        serde_json::Map<String, serde_json::Value>,
+    )> {
+        const QUERY: &str = r#"
+            query AlkemioAccountPrivacySettings {
+                viewer {
+                    actor {
+                        id
+                        ... on User {
+                            settings
+                        }
+                    }
+                }
+            }
+        "#;
+
+        #[derive(Deserialize)]
+        struct Data {
+            viewer: Option<ViewerWrap>,
+        }
+        #[derive(Deserialize)]
+        struct ViewerWrap {
+            actor: Option<ActorWrap>,
+        }
+        #[derive(Deserialize)]
+        struct ActorWrap {
+            settings: Option<serde_json::Value>,
+        }
+
+        let data: Data = self.execute(QUERY, json!({})).await?;
+        let raw_map = data
+            .viewer
+            .and_then(|v| v.actor)
+            .and_then(|a| a.settings)
+            .and_then(|v| v.as_object().cloned())
+            .unwrap_or_default();
+        let parsed = parse_account_privacy_settings(&raw_map);
+        Ok((parsed, raw_map))
+    }
+
+    /// Writes a single declared actor setting (`Mutation.setSettings` in `notifications.graphql`),
+    /// returning the server's refreshed `actor.settings` map.
+    pub async fn set_actor_setting(
+        &self,
+        actor_id: ActorId,
+        namespace: &str,
+        name: &str,
+        value: serde_json::Value,
+    ) -> DomainResult<serde_json::Map<String, serde_json::Value>> {
+        const MUTATION: &str = r#"
+            mutation AlkemioSetActorSetting(
+                $id: UUID!,
+                $namespace: String!,
+                $name: String!,
+                $value: JSON!
+            ) {
+                setSettings(id: $id, namespace: $namespace, name: $name, value: $value) {
+                    id
+                    ... on User {
+                        settings
+                    }
+                }
+            }
+        "#;
+
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Data {
+            set_settings: Option<ActorWrap>,
+        }
+        #[derive(Deserialize)]
+        struct ActorWrap {
+            settings: Option<serde_json::Value>,
+        }
+
+        let data: Data = self
+            .execute(
+                MUTATION,
+                json!({
+                    "id": actor_id.0.to_string(),
+                    "namespace": namespace,
+                    "name": name,
+                    "value": value,
+                }),
+            )
+            .await?;
+
+        Ok(data
+            .set_settings
+            .and_then(|a| a.settings)
+            .and_then(|v| v.as_object().cloned())
+            .unwrap_or_default())
+    }
+
     async fn execute<T: for<'de> Deserialize<'de>>(
         &self,
         query: &str,
@@ -1224,4 +1521,83 @@ fn extract_avatar_file_id(facets: &[WireAboutFacet]) -> Option<Uuid> {
         .or_else(|| obj.get("id"))
         .and_then(|v| v.as_str())?;
     Uuid::parse_str(raw).ok()
+}
+
+fn sanitize_upload_filename(raw: &str) -> String {
+    let cleaned: String = raw
+        .trim()
+        .chars()
+        .filter(|&c| !c.is_control() && c != '"' && c != '\\' && c != '/' && c != ';')
+        .take(128)
+        .collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        "avatar.png".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+pub fn parse_account_privacy_settings(
+    raw: &serde_json::Map<String, serde_json::Value>,
+) -> AccountPrivacySettings {
+    let defaults = AccountPrivacySettings::default();
+    let chat_contact = raw
+        .get("user_contact")
+        .and_then(|v| v.as_str())
+        .and_then(UserContactPolicy::from_wire_str)
+        .unwrap_or(defaults.chat_contact);
+    let allow_email_contact = raw
+        .get("email_contact")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(defaults.allow_email_contact);
+    let profile_visibility = raw
+        .get("profile_visibility")
+        .and_then(|v| v.as_str())
+        .and_then(ProfileVisibility::from_wire_str)
+        .unwrap_or(defaults.profile_visibility);
+    let show_contribution_roles_publicly = raw
+        .get("contribution_roles_publicly_visible")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(defaults.show_contribution_roles_publicly);
+    AccountPrivacySettings {
+        chat_contact,
+        allow_email_contact,
+        profile_visibility,
+        show_contribution_roles_publicly,
+    }
+}
+
+/// Builds a strict `core.user_settings` JSON object (`additionalProperties: false`) preserving
+/// existing unrelated web-client keys (`language`, `dashboard`, `home_space`,
+/// `notification_sounds`, `language_offer_answered`) while updating `profile_visibility` and
+/// `contribution_roles_publicly_visible`.
+pub fn build_user_settings_object(
+    existing_raw: &serde_json::Map<String, serde_json::Value>,
+    settings: AccountPrivacySettings,
+) -> serde_json::Value {
+    const ALLOWED_SIBLING_KEYS: &[&str] = &[
+        "language",
+        "dashboard",
+        "home_space",
+        "notification_sounds",
+        "language_offer_answered",
+    ];
+    let mut out = serde_json::Map::new();
+    for &key in ALLOWED_SIBLING_KEYS {
+        if let Some(val) = existing_raw.get(key)
+            && !val.is_null()
+        {
+            out.insert(key.to_string(), val.clone());
+        }
+    }
+    out.insert(
+        "profile_visibility".to_string(),
+        json!(settings.profile_visibility.as_wire_str()),
+    );
+    out.insert(
+        "contribution_roles_publicly_visible".to_string(),
+        json!(settings.show_contribution_roles_publicly),
+    );
+    serde_json::Value::Object(out)
 }

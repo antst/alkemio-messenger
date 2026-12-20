@@ -10,11 +10,12 @@ use alkemio_domain::{
     ActorId, AppPreferences, BUILTIN_FOLDER_ALL, BUILTIN_FOLDER_GROUPS, BUILTIN_FOLDER_PEOPLE,
     BUILTIN_FOLDER_UNREAD, BadgeSummary, BreadcrumbItem, ChatFilter, ChatFolder, ChatFolderId,
     ChatFolderKind, ChatFolderSummary, ContainerKind, DomainError, DomainResult, Draft,
-    HierarchyNode, HierarchyScope, MediaVariant, MessageBody, MessageContent, MessageId,
+    HierarchyNode, HierarchyScope, MediaKind, MediaVariant, MessageBody, MessageContent, MessageId,
     ObservedActorProfile, ObservedReactionSender, OutboxItem, OutboxPayload, OutboxState,
-    PresenceState, ReactionGroup, RoomId, RoomKind, RoomSummary, SendState, TimelineItem,
-    UrlPreview, compute_avatar_color_index, compute_avatar_monogram, compute_badge_summary,
-    compute_group_avatar_monogram, format_preview_text,
+    PresenceState, ReactionGroup, RoomId, RoomKind, RoomSummary, SendState, SharedContentCounts,
+    SharedContentItem, SharedContentKind, TimelineItem, UrlPreview, compute_avatar_color_index,
+    compute_avatar_monogram, compute_badge_summary, compute_group_avatar_monogram,
+    extract_shared_links, format_preview_text,
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use sha2::{Digest, Sha256};
@@ -6174,6 +6175,259 @@ impl LocalStore {
         hydrate_timeline_items_on(&tx, &mut items)?;
         let _ = tx.finish();
         Ok(items)
+    }
+
+    // ---- Room Shared Media / Files / Links Index (Slice 5) ----
+
+    /// Counts cached shared Media (images/videos), Files (files/audio), and external Links in a
+    /// room using the lock-free WAL read connection inside a single deferred read transaction.
+    pub fn room_shared_content_counts(&self, room_id: RoomId) -> DomainResult<SharedContentCounts> {
+        let mut conn = self.lock_read()?;
+        let tx = conn.transaction().map_err(sql_err)?;
+        let mut counts = SharedContentCounts::default();
+        {
+            let mut stmt = tx
+                .prepare_cached(
+                    "SELECT item_json FROM messages WHERE room_id = ?1 ORDER BY timestamp_ms DESC",
+                )
+                .map_err(sql_err)?;
+            let rows = stmt
+                .query_map(params![room_id.0.to_string()], |r| r.get::<_, String>(0))
+                .map_err(sql_err)?;
+            for row in rows {
+                let raw = row.map_err(sql_err)?;
+                let Ok(item) = serde_json::from_str::<TimelineItem>(&raw) else {
+                    continue;
+                };
+                match &item.content {
+                    MessageContent::Image { caption, .. }
+                    | MessageContent::Video { caption, .. } => {
+                        counts.media_count = counts.media_count.saturating_add(1);
+                        if let Some(c) = caption {
+                            counts.links_count = counts
+                                .links_count
+                                .saturating_add(extract_shared_links(c).len() as u32);
+                        }
+                    }
+                    MessageContent::File { caption, .. }
+                    | MessageContent::Audio { caption, .. } => {
+                        counts.files_count = counts.files_count.saturating_add(1);
+                        if let Some(c) = caption {
+                            counts.links_count = counts
+                                .links_count
+                                .saturating_add(extract_shared_links(c).len() as u32);
+                        }
+                    }
+                    MessageContent::Text(body) => {
+                        counts.links_count = counts
+                            .links_count
+                            .saturating_add(extract_shared_links(body).len() as u32);
+                    }
+                    MessageContent::Call(_) | MessageContent::Redacted => {}
+                }
+            }
+        }
+        let _ = tx.finish();
+        Ok(counts)
+    }
+
+    /// Returns newest-first paged shared Media, Files, or Links for a room using the lock-free
+    /// WAL read connection inside a single deferred read transaction.
+    pub fn list_room_shared_content(
+        &self,
+        room_id: RoomId,
+        kind: SharedContentKind,
+        before_ts_ms: Option<i64>,
+        limit: usize,
+    ) -> DomainResult<Vec<SharedContentItem>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let mut conn = self.lock_read()?;
+        let tx = conn.transaction().map_err(sql_err)?;
+        let mut results: Vec<SharedContentItem> = Vec::with_capacity(limit.min(64));
+        let mut sender_ids: Vec<ActorId> = Vec::new();
+        {
+            let mut stmt = tx
+                .prepare_cached(
+                    "SELECT item_json FROM messages \
+                     WHERE room_id = ?1 AND (?2 IS NULL OR timestamp_ms < ?2) \
+                     ORDER BY timestamp_ms DESC, id DESC",
+                )
+                .map_err(sql_err)?;
+            let rows = stmt
+                .query_map(params![room_id.0.to_string(), before_ts_ms], |r| {
+                    r.get::<_, String>(0)
+                })
+                .map_err(sql_err)?;
+            for row in rows {
+                if results.len() >= limit {
+                    break;
+                }
+                let raw = row.map_err(sql_err)?;
+                let Ok(item) = serde_json::from_str::<TimelineItem>(&raw) else {
+                    continue;
+                };
+                match (kind, &item.content) {
+                    (SharedContentKind::Media, MessageContent::Image { caption, media }) => {
+                        sender_ids.push(item.sender_id);
+                        results.push(SharedContentItem {
+                            message_id: item.id,
+                            room_id: item.room_id,
+                            sender_id: item.sender_id,
+                            sender_name: item.sender_name,
+                            timestamp_ms: item.timestamp_ms,
+                            kind: SharedContentKind::Media,
+                            media_kind: MediaKind::Image,
+                            mxc_uri: Some(media.mxc_uri.clone()),
+                            mime_type: media.mime_type.clone(),
+                            filename: media.filename.clone(),
+                            width: media.width,
+                            height: media.height,
+                            size_bytes: media.size_bytes,
+                            duration_ms: None,
+                            is_voice_note: false,
+                            url: None,
+                            url_domain: None,
+                            text_snippet: caption.as_ref().map(|c| c.plain.clone()),
+                        });
+                    }
+                    (SharedContentKind::Media, MessageContent::Video { caption, media }) => {
+                        sender_ids.push(item.sender_id);
+                        results.push(SharedContentItem {
+                            message_id: item.id,
+                            room_id: item.room_id,
+                            sender_id: item.sender_id,
+                            sender_name: item.sender_name,
+                            timestamp_ms: item.timestamp_ms,
+                            kind: SharedContentKind::Media,
+                            media_kind: MediaKind::Video,
+                            mxc_uri: Some(media.mxc_uri.clone()),
+                            mime_type: media.mime_type.clone(),
+                            filename: media.filename.clone(),
+                            width: media.width,
+                            height: media.height,
+                            size_bytes: media.size_bytes,
+                            duration_ms: media.duration_ms,
+                            is_voice_note: false,
+                            url: None,
+                            url_domain: None,
+                            text_snippet: caption.as_ref().map(|c| c.plain.clone()),
+                        });
+                    }
+                    (SharedContentKind::Files, MessageContent::File { caption, media }) => {
+                        sender_ids.push(item.sender_id);
+                        results.push(SharedContentItem {
+                            message_id: item.id,
+                            room_id: item.room_id,
+                            sender_id: item.sender_id,
+                            sender_name: item.sender_name,
+                            timestamp_ms: item.timestamp_ms,
+                            kind: SharedContentKind::Files,
+                            media_kind: MediaKind::File,
+                            mxc_uri: Some(media.mxc_uri.clone()),
+                            mime_type: media.mime_type.clone(),
+                            filename: media.filename.clone(),
+                            width: None,
+                            height: None,
+                            size_bytes: media.size_bytes,
+                            duration_ms: None,
+                            is_voice_note: false,
+                            url: None,
+                            url_domain: None,
+                            text_snippet: caption.as_ref().map(|c| c.plain.clone()),
+                        });
+                    }
+                    (
+                        SharedContentKind::Files,
+                        MessageContent::Audio {
+                            caption,
+                            media,
+                            is_voice_note,
+                        },
+                    ) => {
+                        sender_ids.push(item.sender_id);
+                        results.push(SharedContentItem {
+                            message_id: item.id,
+                            room_id: item.room_id,
+                            sender_id: item.sender_id,
+                            sender_name: item.sender_name,
+                            timestamp_ms: item.timestamp_ms,
+                            kind: SharedContentKind::Files,
+                            media_kind: if *is_voice_note {
+                                MediaKind::VoiceNote
+                            } else {
+                                MediaKind::Audio
+                            },
+                            mxc_uri: Some(media.mxc_uri.clone()),
+                            mime_type: media.mime_type.clone(),
+                            filename: media.filename.clone(),
+                            width: None,
+                            height: None,
+                            size_bytes: media.size_bytes,
+                            duration_ms: media.duration_ms,
+                            is_voice_note: *is_voice_note,
+                            url: None,
+                            url_domain: None,
+                            text_snippet: caption.as_ref().map(|c| c.plain.clone()),
+                        });
+                    }
+                    (SharedContentKind::Links, content) => {
+                        let maybe_body = match content {
+                            MessageContent::Text(b) => Some(b),
+                            MessageContent::Image { caption, .. }
+                            | MessageContent::Video { caption, .. }
+                            | MessageContent::File { caption, .. }
+                            | MessageContent::Audio { caption, .. } => caption.as_ref(),
+                            MessageContent::Call(_) | MessageContent::Redacted => None,
+                        };
+                        if let Some(body) = maybe_body {
+                            for (url, domain) in extract_shared_links(body) {
+                                if results.len() >= limit {
+                                    break;
+                                }
+                                sender_ids.push(item.sender_id);
+                                results.push(SharedContentItem {
+                                    message_id: item.id,
+                                    room_id: item.room_id,
+                                    sender_id: item.sender_id,
+                                    sender_name: item.sender_name.clone(),
+                                    timestamp_ms: item.timestamp_ms,
+                                    kind: SharedContentKind::Links,
+                                    media_kind: MediaKind::None,
+                                    mxc_uri: None,
+                                    mime_type: None,
+                                    filename: None,
+                                    width: None,
+                                    height: None,
+                                    size_bytes: None,
+                                    duration_ms: None,
+                                    is_voice_note: false,
+                                    url: Some(url),
+                                    url_domain: Some(domain),
+                                    text_snippet: format_preview_text(
+                                        &body.plain,
+                                        body.html.as_deref(),
+                                    ),
+                                });
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let profiles = load_actor_profiles_on(&tx, &sender_ids)?;
+        for entry in &mut results {
+            if let Some(name) = profiles
+                .get(&entry.sender_id)
+                .and_then(|p| p.display_name.clone())
+            {
+                entry.sender_name = Some(name);
+            }
+        }
+        let _ = tx.finish();
+        Ok(results)
     }
 
     // ---- Drafts ----
@@ -16285,5 +16539,99 @@ mod tests {
         store.record_emoji_reaction_use("🔥").unwrap();
         let top = store.top_reaction_emojis(6).unwrap();
         assert_eq!(top, vec!["🙌", "🔥", "👍", "❤️", "😂", "🎉"]);
+    }
+
+    #[test]
+    fn room_shared_content_counts_and_paged_listing_cover_media_files_and_links() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = LocalStore::open(dir.path(), 1024 * 1024).unwrap();
+        let room_id = RoomId(Uuid::new_v4());
+        let alice = ActorId(Uuid::new_v4());
+        store
+            .upsert_actor_profiles(&[ObservedActorProfile {
+                actor_id: alice,
+                display_name: Some("Alice".into()),
+                avatar_mxc: None,
+            }])
+            .unwrap();
+
+        let mut img = sample_sent(room_id, MessageId(Uuid::new_v4()), "");
+        img.sender_id = alice;
+        img.timestamp_ms = 1_000;
+        img.content = MessageContent::Image {
+            caption: None,
+            media: alkemio_domain::MediaAttachment {
+                mxc_uri: "mxc://alkem.io/img1".into(),
+                mime_type: Some("image/png".into()),
+                filename: Some("diagram.png".into()),
+                size_bytes: Some(2048),
+                width: Some(800),
+                height: Some(600),
+                duration_ms: None,
+                thumbnail_mxc_uri: None,
+            },
+        };
+        store.upsert_message(&img).unwrap();
+
+        let mut file = sample_sent(room_id, MessageId(Uuid::new_v4()), "");
+        file.sender_id = alice;
+        file.timestamp_ms = 2_000;
+        file.content = MessageContent::File {
+            caption: None,
+            media: alkemio_domain::MediaAttachment {
+                mxc_uri: "mxc://alkem.io/doc1".into(),
+                mime_type: Some("application/pdf".into()),
+                filename: Some("roadmap.pdf".into()),
+                size_bytes: Some(9000),
+                width: None,
+                height: None,
+                duration_ms: None,
+                thumbnail_mxc_uri: None,
+            },
+        };
+        store.upsert_message(&file).unwrap();
+
+        let mut link_msg = sample_sent(
+            room_id,
+            MessageId(Uuid::new_v4()),
+            "Check https://alkem.io/hub/climate for details",
+        );
+        link_msg.sender_id = alice;
+        link_msg.timestamp_ms = 3_000;
+        store.upsert_message(&link_msg).unwrap();
+
+        let counts = store.room_shared_content_counts(room_id).unwrap();
+        assert_eq!(counts.media_count, 1);
+        assert_eq!(counts.files_count, 1);
+        assert_eq!(counts.links_count, 1);
+
+        let media = store
+            .list_room_shared_content(room_id, SharedContentKind::Media, None, 20)
+            .unwrap();
+        assert_eq!(media.len(), 1);
+        assert_eq!(media[0].sender_name.as_deref(), Some("Alice"));
+        assert_eq!(media[0].filename.as_deref(), Some("diagram.png"));
+
+        let files = store
+            .list_room_shared_content(room_id, SharedContentKind::Files, None, 20)
+            .unwrap();
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].filename.as_deref(), Some("roadmap.pdf"));
+
+        let links = store
+            .list_room_shared_content(room_id, SharedContentKind::Links, None, 20)
+            .unwrap();
+        assert_eq!(links.len(), 1);
+        assert_eq!(
+            links[0].url.as_deref(),
+            Some("https://alkem.io/hub/climate")
+        );
+        assert_eq!(links[0].url_domain.as_deref(), Some("alkem.io"));
+
+        // `before_ts_ms` pagination respects strict `<` bound.
+        let older_media = store
+            .list_room_shared_content(room_id, SharedContentKind::Media, Some(1_000), 20)
+            .unwrap();
+        assert!(older_media.is_empty());
     }
 }

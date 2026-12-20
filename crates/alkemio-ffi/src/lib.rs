@@ -5,17 +5,18 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use alkemio_auth::{OidcConfig, SecureStore};
 use alkemio_core::{CoreEvent, EngineConfig, EnqueueMediaRequest, MessengerEngine};
 use alkemio_domain::{
-    ActorCapabilities, ActorId, ActorKind, ActorLink, ActorProfile, AgentKind,
-    AlkemioNotificationItem, AlkemioNotificationsPage, AppBadgeMode, AppPreferences,
+    AccountPrivacySettings, ActorCapabilities, ActorId, ActorKind, ActorLink, ActorProfile,
+    AgentKind, AlkemioNotificationItem, AlkemioNotificationsPage, AppBadgeMode, AppPreferences,
     AppearancePreference, BadgeSummary, BreadcrumbItem, ChatFilter, ChatFolder, ChatFolderId,
     ChatFolderKind, ChatFolderSummary, ContainerKind, DomainError, DomainResult, Draft,
     HierarchyNode, HierarchyScope, InlineSpan, LiveKitJoinCredentials, MediaKind, MediaVariant,
     MentionSpan, Mentions, MessageBody, MessageContent, MessageId, NotificationDecision,
     NotificationPolicyInput, NotificationScope, NotificationSound, OutboxItem, PresenceState,
-    PreservedLinkSpan, PushRouteTarget, PushTransport, QuickSwitcherItem, QuickSwitcherKind,
-    ReactionGroup, ReactionSender, RichBlock, RoomId, RoomKind, RoomMember, RoomMemberRole,
-    RoomSummary, SearchHit, SendKeyBehavior, SendState, SyncStatus, TimelineItem,
-    UpdateActorProfileInput, UrlPreview, UserDirectoryEntry,
+    PreservedLinkSpan, ProfileVisibility, PushRouteTarget, PushTransport, QuickSwitcherItem,
+    QuickSwitcherKind, ReactionGroup, ReactionSender, RichBlock, RoomId, RoomKind, RoomMember,
+    RoomMemberRole, RoomSummary, SearchHit, SendKeyBehavior, SendState, SharedContentCounts,
+    SharedContentItem, SharedContentKind, SyncStatus, TimelineItem, UpdateActorProfileInput,
+    UrlPreview, UserContactPolicy, UserDirectoryEntry,
     check_markdown_link_ranges as domain_check_link_ranges,
     check_markdown_prose_ranges as domain_check_prose_ranges, classify_push_url,
     compute_effective_badge_count, compute_timeline_presentation, evaluate_message_notification,
@@ -1136,6 +1137,178 @@ impl From<ActorCapabilities> for FfiActorCapabilities {
             delete: c.delete,
             message: c.message,
             invite: c.invite,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiUserContactPolicy {
+    AnyRegistered,
+    Nobody,
+}
+
+impl From<UserContactPolicy> for FfiUserContactPolicy {
+    fn from(v: UserContactPolicy) -> Self {
+        match v {
+            UserContactPolicy::AnyRegistered => Self::AnyRegistered,
+            UserContactPolicy::Nobody => Self::Nobody,
+        }
+    }
+}
+
+impl From<FfiUserContactPolicy> for UserContactPolicy {
+    fn from(v: FfiUserContactPolicy) -> Self {
+        match v {
+            FfiUserContactPolicy::AnyRegistered => Self::AnyRegistered,
+            FfiUserContactPolicy::Nobody => Self::Nobody,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiProfileVisibility {
+    Public,
+    Registered,
+    Members,
+}
+
+impl From<ProfileVisibility> for FfiProfileVisibility {
+    fn from(v: ProfileVisibility) -> Self {
+        match v {
+            ProfileVisibility::Public => Self::Public,
+            ProfileVisibility::Registered => Self::Registered,
+            ProfileVisibility::Members => Self::Members,
+        }
+    }
+}
+
+impl From<FfiProfileVisibility> for ProfileVisibility {
+    fn from(v: FfiProfileVisibility) -> Self {
+        match v {
+            FfiProfileVisibility::Public => Self::Public,
+            FfiProfileVisibility::Registered => Self::Registered,
+            FfiProfileVisibility::Members => Self::Members,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiAccountPrivacySettings {
+    pub chat_contact: FfiUserContactPolicy,
+    pub allow_email_contact: bool,
+    pub profile_visibility: FfiProfileVisibility,
+    pub show_contribution_roles_publicly: bool,
+}
+
+impl From<AccountPrivacySettings> for FfiAccountPrivacySettings {
+    fn from(s: AccountPrivacySettings) -> Self {
+        Self {
+            chat_contact: s.chat_contact.into(),
+            allow_email_contact: s.allow_email_contact,
+            profile_visibility: s.profile_visibility.into(),
+            show_contribution_roles_publicly: s.show_contribution_roles_publicly,
+        }
+    }
+}
+
+impl From<FfiAccountPrivacySettings> for AccountPrivacySettings {
+    fn from(s: FfiAccountPrivacySettings) -> Self {
+        Self {
+            chat_contact: s.chat_contact.into(),
+            allow_email_contact: s.allow_email_contact,
+            profile_visibility: s.profile_visibility.into(),
+            show_contribution_roles_publicly: s.show_contribution_roles_publicly,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiSharedContentKind {
+    Media,
+    Files,
+    Links,
+}
+
+impl From<SharedContentKind> for FfiSharedContentKind {
+    fn from(k: SharedContentKind) -> Self {
+        match k {
+            SharedContentKind::Media => Self::Media,
+            SharedContentKind::Files => Self::Files,
+            SharedContentKind::Links => Self::Links,
+        }
+    }
+}
+
+impl From<FfiSharedContentKind> for SharedContentKind {
+    fn from(k: FfiSharedContentKind) -> Self {
+        match k {
+            FfiSharedContentKind::Media => Self::Media,
+            FfiSharedContentKind::Files => Self::Files,
+            FfiSharedContentKind::Links => Self::Links,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiSharedContentCounts {
+    pub media_count: u32,
+    pub files_count: u32,
+    pub links_count: u32,
+}
+
+impl From<SharedContentCounts> for FfiSharedContentCounts {
+    fn from(c: SharedContentCounts) -> Self {
+        Self {
+            media_count: c.media_count,
+            files_count: c.files_count,
+            links_count: c.links_count,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiSharedContentItem {
+    pub message_id: String,
+    pub room_id: String,
+    pub sender_id: String,
+    pub sender_name: Option<String>,
+    pub timestamp_ms: i64,
+    pub kind: FfiSharedContentKind,
+    pub media_kind: Option<FfiMediaKind>,
+    pub mxc_uri: Option<String>,
+    pub mime_type: Option<String>,
+    pub filename: Option<String>,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    pub size_bytes: Option<u64>,
+    pub duration_ms: Option<u64>,
+    pub is_voice_note: bool,
+    pub url: Option<String>,
+    pub url_domain: Option<String>,
+    pub text_snippet: Option<String>,
+}
+
+impl From<SharedContentItem> for FfiSharedContentItem {
+    fn from(i: SharedContentItem) -> Self {
+        Self {
+            message_id: i.message_id.0.to_string(),
+            room_id: i.room_id.0.to_string(),
+            sender_id: i.sender_id.0.to_string(),
+            sender_name: i.sender_name,
+            timestamp_ms: i.timestamp_ms,
+            kind: i.kind.into(),
+            media_kind: FfiMediaKind::from_domain(i.media_kind),
+            mxc_uri: i.mxc_uri,
+            mime_type: i.mime_type,
+            filename: i.filename,
+            width: i.width,
+            height: i.height,
+            size_bytes: i.size_bytes,
+            duration_ms: i.duration_ms,
+            is_voice_note: i.is_voice_note,
+            url: i.url,
+            url_domain: i.url_domain,
+            text_snippet: i.text_snippet,
         }
     }
 }
@@ -2943,6 +3116,67 @@ impl AlkemioClient {
         let actor_id = ActorId(parse_uuid(&actor_uuid, "actor_uuid")?);
         let mxc = self.engine.actor_avatar_mxc(actor_id).await?;
         Ok(mxc)
+    }
+
+    pub async fn upload_my_avatar(
+        &self,
+        bytes: Vec<u8>,
+        mime_type: String,
+        filename: String,
+        aspect_ratio: Option<f64>,
+    ) -> Result<FfiActorProfile, FfiError> {
+        let profile = self
+            .engine
+            .upload_my_avatar(bytes, &mime_type, &filename, aspect_ratio)
+            .await?;
+        Ok(profile.into())
+    }
+
+    pub async fn remove_my_avatar(&self) -> Result<FfiActorProfile, FfiError> {
+        let profile = self.engine.remove_my_avatar().await?;
+        Ok(profile.into())
+    }
+
+    pub async fn get_account_privacy_settings(
+        &self,
+    ) -> Result<FfiAccountPrivacySettings, FfiError> {
+        Ok(self.engine.account_privacy_settings().await?.into())
+    }
+
+    pub async fn update_account_privacy_settings(
+        &self,
+        settings: FfiAccountPrivacySettings,
+    ) -> Result<FfiAccountPrivacySettings, FfiError> {
+        Ok(self
+            .engine
+            .update_account_privacy_settings(settings.into())
+            .await?
+            .into())
+    }
+
+    pub fn room_shared_content_counts(
+        &self,
+        room_uuid: String,
+    ) -> Result<FfiSharedContentCounts, FfiError> {
+        let room_id = RoomId(parse_uuid(&room_uuid, "room_uuid")?);
+        Ok(self.engine.room_shared_content_counts(room_id)?.into())
+    }
+
+    pub fn list_room_shared_content(
+        &self,
+        room_uuid: String,
+        kind: FfiSharedContentKind,
+        before_ts_ms: Option<i64>,
+        limit: u32,
+    ) -> Result<Vec<FfiSharedContentItem>, FfiError> {
+        let room_id = RoomId(parse_uuid(&room_uuid, "room_uuid")?);
+        let items = self.engine.list_room_shared_content(
+            room_id,
+            kind.into(),
+            before_ts_ms,
+            limit as usize,
+        )?;
+        Ok(items.into_iter().map(Into::into).collect())
     }
 
     // ---- Calls & Push ----

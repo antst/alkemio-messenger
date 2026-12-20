@@ -6,15 +6,17 @@ use std::time::Duration;
 use alkemio_auth::{LoopbackCallbackServer, OidcConfig, SecureStore};
 use alkemio_core::{CoreEvent, CoreEventReceiver, EngineConfig, MessengerEngine};
 use alkemio_domain::{
-    ActorId, ActorKind, ActorLink, ActorProfile, AlkemioNotificationItem, AlkemioNotificationsPage,
-    AppBadgeMode, AppPreferences, AppearancePreference, BadgeSummary, ChatFilter, ChatFolder,
-    ChatFolderId, ChatFolderKind, ChatFolderSummary, DomainError, DomainResult, Draft,
-    MediaVariant, MessageBody, MessageContent, MessageId, NotificationDecision,
-    NotificationPolicyInput, NotificationScope, NotificationSound, PresenceState, PushRouteTarget,
-    QuickSwitcherItem, QuickSwitcherKind, ReactionGroup, ReactionSender, RoomId, RoomKind,
-    RoomMember, RoomMemberRole, RoomSummary, SendKeyBehavior, SendState, SyncStatus, TimelineItem,
-    UserDirectoryEntry, classify_push_url, compute_effective_badge_count,
-    compute_timeline_presentation, evaluate_message_notification,
+    AccountPrivacySettings, ActorId, ActorKind, ActorLink, ActorProfile, AlkemioNotificationItem,
+    AlkemioNotificationsPage, AppBadgeMode, AppPreferences, AppearancePreference, BadgeSummary,
+    ChatFilter, ChatFolder, ChatFolderId, ChatFolderKind, ChatFolderSummary, DomainError,
+    DomainResult, Draft, MediaKind, MediaVariant, MessageBody, MessageContent, MessageId,
+    NotificationDecision, NotificationPolicyInput, NotificationScope, NotificationSound,
+    PresenceState, ProfileVisibility, PushRouteTarget, QuickSwitcherItem, QuickSwitcherKind,
+    ReactionGroup, ReactionSender, RoomId, RoomKind, RoomMember, RoomMemberRole, RoomSummary,
+    SendKeyBehavior, SendState, SharedContentCounts, SharedContentItem, SharedContentKind,
+    SyncStatus, TimelineItem, UpdateActorProfileInput, UserContactPolicy, UserDirectoryEntry,
+    classify_push_url, compute_effective_badge_count, compute_timeline_presentation,
+    evaluate_message_notification,
 };
 use cxx::UniquePtr;
 use tokio::sync::broadcast::error::{RecvError, TryRecvError};
@@ -612,6 +614,99 @@ pub mod ffi {
         pub error: CppError,
     }
 
+    #[derive(Debug, Clone)]
+    pub struct CppUpdateActorProfileInput {
+        pub update_display_name: bool,
+        pub display_name: String,
+        pub update_tagline: bool,
+        pub tagline: String,
+        pub update_description: bool,
+        pub description: String,
+        pub update_handle: bool,
+        pub handle: String,
+        pub update_first_name: bool,
+        pub first_name: String,
+        pub update_last_name: bool,
+        pub last_name: String,
+        pub update_phone: bool,
+        pub phone: String,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum CppUserContactPolicy {
+        AnyRegistered,
+        Nobody,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum CppProfileVisibility {
+        Public,
+        Registered,
+        Members,
+    }
+
+    #[derive(Debug, Clone)]
+    pub struct CppAccountPrivacySettings {
+        pub chat_contact: CppUserContactPolicy,
+        pub allow_email_contact: bool,
+        pub profile_visibility: CppProfileVisibility,
+        pub show_contribution_roles_publicly: bool,
+    }
+
+    #[derive(Debug, Clone)]
+    pub struct CppAccountPrivacySettingsResult {
+        pub settings: CppAccountPrivacySettings,
+        pub error: CppError,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum CppSharedContentKind {
+        Media,
+        Files,
+        Links,
+    }
+
+    #[derive(Debug, Clone)]
+    pub struct CppSharedContentCounts {
+        pub media_count: u32,
+        pub files_count: u32,
+        pub links_count: u32,
+    }
+
+    #[derive(Debug, Clone)]
+    pub struct CppSharedContentCountsResult {
+        pub counts: CppSharedContentCounts,
+        pub error: CppError,
+    }
+
+    #[derive(Debug, Clone)]
+    pub struct CppSharedContentItem {
+        pub message_id: String,
+        pub room_id: String,
+        pub sender_id: String,
+        pub sender_name: String,
+        pub timestamp_ms: i64,
+        pub kind: CppSharedContentKind,
+        pub media_kind: String,
+        pub mxc_uri: String,
+        pub mime_type: String,
+        pub filename: String,
+        pub width: u32,
+        pub height: u32,
+        pub size_bytes: u64,
+        pub duration_ms: u64,
+        pub is_voice_note: bool,
+        pub url: String,
+        pub url_domain: String,
+        pub text_snippet: String,
+    }
+
+    #[derive(Debug, Clone)]
+    pub struct CppSharedContentResult {
+        pub items: Vec<CppSharedContentItem>,
+        pub error: CppError,
+    }
+
     unsafe extern "C++" {
         include!("alkemio_cpp_bridge_host.h");
 
@@ -779,6 +874,36 @@ pub mod ffi {
         -> CppU32Result;
         fn get_actor_profile(self: &CppAlkemioClient, actor_id: &str) -> CppActorProfileResult;
         fn get_my_profile(self: &CppAlkemioClient) -> CppActorProfileResult;
+        fn update_my_profile(
+            self: &CppAlkemioClient,
+            input: &CppUpdateActorProfileInput,
+        ) -> CppActorProfileResult;
+        fn upload_my_avatar(
+            self: &CppAlkemioClient,
+            bytes: &[u8],
+            mime_type: &str,
+            filename: &str,
+            aspect_ratio: f64,
+        ) -> CppActorProfileResult;
+        fn remove_my_avatar(self: &CppAlkemioClient) -> CppActorProfileResult;
+        fn get_account_privacy_settings(self: &CppAlkemioClient)
+        -> CppAccountPrivacySettingsResult;
+        fn update_account_privacy_settings(
+            self: &CppAlkemioClient,
+            settings: &CppAccountPrivacySettings,
+        ) -> CppAccountPrivacySettingsResult;
+        fn room_shared_content_counts(
+            self: &CppAlkemioClient,
+            room_id: &str,
+        ) -> CppSharedContentCountsResult;
+        fn list_room_shared_content(
+            self: &CppAlkemioClient,
+            room_id: &str,
+            kind: CppSharedContentKind,
+            has_before_ts: bool,
+            before_ts_ms: i64,
+            limit: u32,
+        ) -> CppSharedContentResult;
 
         fn evaluate_desktop_notification(
             prefs: &CppAppPreferences,
@@ -1686,6 +1811,80 @@ fn empty_actor_profile() -> ffi::CppActorProfile {
         skills: Vec::new(),
         keywords: Vec::new(),
         links: Vec::new(),
+    }
+}
+
+fn map_account_privacy_settings(s: AccountPrivacySettings) -> ffi::CppAccountPrivacySettings {
+    ffi::CppAccountPrivacySettings {
+        chat_contact: match s.chat_contact {
+            UserContactPolicy::AnyRegistered => ffi::CppUserContactPolicy::AnyRegistered,
+            UserContactPolicy::Nobody => ffi::CppUserContactPolicy::Nobody,
+        },
+        allow_email_contact: s.allow_email_contact,
+        profile_visibility: match s.profile_visibility {
+            ProfileVisibility::Public => ffi::CppProfileVisibility::Public,
+            ProfileVisibility::Registered => ffi::CppProfileVisibility::Registered,
+            ProfileVisibility::Members => ffi::CppProfileVisibility::Members,
+        },
+        show_contribution_roles_publicly: s.show_contribution_roles_publicly,
+    }
+}
+
+fn unmap_account_privacy_settings(s: &ffi::CppAccountPrivacySettings) -> AccountPrivacySettings {
+    AccountPrivacySettings {
+        chat_contact: match s.chat_contact {
+            ffi::CppUserContactPolicy::Nobody => UserContactPolicy::Nobody,
+            _ => UserContactPolicy::AnyRegistered,
+        },
+        allow_email_contact: s.allow_email_contact,
+        profile_visibility: match s.profile_visibility {
+            ffi::CppProfileVisibility::Public => ProfileVisibility::Public,
+            ffi::CppProfileVisibility::Members => ProfileVisibility::Members,
+            _ => ProfileVisibility::Registered,
+        },
+        show_contribution_roles_publicly: s.show_contribution_roles_publicly,
+    }
+}
+
+fn map_shared_content_counts(c: SharedContentCounts) -> ffi::CppSharedContentCounts {
+    ffi::CppSharedContentCounts {
+        media_count: c.media_count,
+        files_count: c.files_count,
+        links_count: c.links_count,
+    }
+}
+
+fn map_shared_content_item(i: SharedContentItem) -> ffi::CppSharedContentItem {
+    ffi::CppSharedContentItem {
+        message_id: i.message_id.0.to_string(),
+        room_id: i.room_id.0.to_string(),
+        sender_id: i.sender_id.0.to_string(),
+        sender_name: i.sender_name.unwrap_or_default(),
+        timestamp_ms: i.timestamp_ms,
+        kind: match i.kind {
+            SharedContentKind::Media => ffi::CppSharedContentKind::Media,
+            SharedContentKind::Files => ffi::CppSharedContentKind::Files,
+            SharedContentKind::Links => ffi::CppSharedContentKind::Links,
+        },
+        media_kind: match i.media_kind {
+            MediaKind::Image => "image".into(),
+            MediaKind::Video => "video".into(),
+            MediaKind::Audio => "audio".into(),
+            MediaKind::VoiceNote => "voice_note".into(),
+            MediaKind::File => "file".into(),
+            MediaKind::None => String::new(),
+        },
+        mxc_uri: i.mxc_uri.unwrap_or_default(),
+        mime_type: i.mime_type.unwrap_or_default(),
+        filename: i.filename.unwrap_or_default(),
+        width: i.width.unwrap_or(0),
+        height: i.height.unwrap_or(0),
+        size_bytes: i.size_bytes.unwrap_or(0),
+        duration_ms: i.duration_ms.unwrap_or(0),
+        is_voice_note: i.is_voice_note,
+        url: i.url.unwrap_or_default(),
+        url_domain: i.url_domain.unwrap_or_default(),
+        text_snippet: i.text_snippet.unwrap_or_default(),
     }
 }
 
@@ -3067,6 +3266,167 @@ impl CppAlkemioClient {
             },
             Err(err) => ffi::CppActorProfileResult {
                 profile: empty_actor_profile(),
+                error: map_error(err),
+            },
+        }
+    }
+
+    pub fn update_my_profile(
+        &self,
+        input: &ffi::CppUpdateActorProfileInput,
+    ) -> ffi::CppActorProfileResult {
+        let domain_input = UpdateActorProfileInput {
+            display_name: input
+                .update_display_name
+                .then(|| input.display_name.clone()),
+            tagline: input.update_tagline.then(|| input.tagline.clone()),
+            description: input.update_description.then(|| input.description.clone()),
+            handle: input.update_handle.then(|| input.handle.clone()),
+            first_name: input.update_first_name.then(|| input.first_name.clone()),
+            last_name: input.update_last_name.then(|| input.last_name.clone()),
+            phone: input.update_phone.then(|| input.phone.clone()),
+        };
+        match self
+            .rt
+            .block_on(self.engine.update_my_profile(domain_input))
+        {
+            Ok(profile) => ffi::CppActorProfileResult {
+                profile: map_actor_profile(profile),
+                error: no_error(),
+            },
+            Err(err) => ffi::CppActorProfileResult {
+                profile: empty_actor_profile(),
+                error: map_error(err),
+            },
+        }
+    }
+
+    pub fn upload_my_avatar(
+        &self,
+        bytes: &[u8],
+        mime_type: &str,
+        filename: &str,
+        aspect_ratio: f64,
+    ) -> ffi::CppActorProfileResult {
+        let aspect = (aspect_ratio.is_finite() && aspect_ratio > 0.0).then_some(aspect_ratio);
+        match self.rt.block_on(self.engine.upload_my_avatar(
+            bytes.to_vec(),
+            mime_type,
+            filename,
+            aspect,
+        )) {
+            Ok(profile) => ffi::CppActorProfileResult {
+                profile: map_actor_profile(profile),
+                error: no_error(),
+            },
+            Err(err) => ffi::CppActorProfileResult {
+                profile: empty_actor_profile(),
+                error: map_error(err),
+            },
+        }
+    }
+
+    pub fn remove_my_avatar(&self) -> ffi::CppActorProfileResult {
+        match self.rt.block_on(self.engine.remove_my_avatar()) {
+            Ok(profile) => ffi::CppActorProfileResult {
+                profile: map_actor_profile(profile),
+                error: no_error(),
+            },
+            Err(err) => ffi::CppActorProfileResult {
+                profile: empty_actor_profile(),
+                error: map_error(err),
+            },
+        }
+    }
+
+    pub fn get_account_privacy_settings(&self) -> ffi::CppAccountPrivacySettingsResult {
+        match self.rt.block_on(self.engine.account_privacy_settings()) {
+            Ok(settings) => ffi::CppAccountPrivacySettingsResult {
+                settings: map_account_privacy_settings(settings),
+                error: no_error(),
+            },
+            Err(err) => ffi::CppAccountPrivacySettingsResult {
+                settings: map_account_privacy_settings(AccountPrivacySettings::default()),
+                error: map_error(err),
+            },
+        }
+    }
+
+    pub fn update_account_privacy_settings(
+        &self,
+        settings: &ffi::CppAccountPrivacySettings,
+    ) -> ffi::CppAccountPrivacySettingsResult {
+        let domain_settings = unmap_account_privacy_settings(settings);
+        match self
+            .rt
+            .block_on(self.engine.update_account_privacy_settings(domain_settings))
+        {
+            Ok(saved) => ffi::CppAccountPrivacySettingsResult {
+                settings: map_account_privacy_settings(saved),
+                error: no_error(),
+            },
+            Err(err) => ffi::CppAccountPrivacySettingsResult {
+                settings: map_account_privacy_settings(AccountPrivacySettings::default()),
+                error: map_error(err),
+            },
+        }
+    }
+
+    pub fn room_shared_content_counts(&self, room_id: &str) -> ffi::CppSharedContentCountsResult {
+        let room_uuid = match parse_uuid(room_id, "room_id") {
+            Ok(u) => RoomId(u),
+            Err(err) => {
+                return ffi::CppSharedContentCountsResult {
+                    counts: map_shared_content_counts(SharedContentCounts::default()),
+                    error: map_error(err),
+                };
+            }
+        };
+        match self.engine.room_shared_content_counts(room_uuid) {
+            Ok(counts) => ffi::CppSharedContentCountsResult {
+                counts: map_shared_content_counts(counts),
+                error: no_error(),
+            },
+            Err(err) => ffi::CppSharedContentCountsResult {
+                counts: map_shared_content_counts(SharedContentCounts::default()),
+                error: map_error(err),
+            },
+        }
+    }
+
+    pub fn list_room_shared_content(
+        &self,
+        room_id: &str,
+        kind: ffi::CppSharedContentKind,
+        has_before_ts: bool,
+        before_ts_ms: i64,
+        limit: u32,
+    ) -> ffi::CppSharedContentResult {
+        let room_uuid = match parse_uuid(room_id, "room_id") {
+            Ok(u) => RoomId(u),
+            Err(err) => {
+                return ffi::CppSharedContentResult {
+                    items: Vec::new(),
+                    error: map_error(err),
+                };
+            }
+        };
+        let domain_kind = match kind {
+            ffi::CppSharedContentKind::Files => SharedContentKind::Files,
+            ffi::CppSharedContentKind::Links => SharedContentKind::Links,
+            _ => SharedContentKind::Media,
+        };
+        let before = has_before_ts.then_some(before_ts_ms);
+        match self
+            .engine
+            .list_room_shared_content(room_uuid, domain_kind, before, limit as usize)
+        {
+            Ok(items) => ffi::CppSharedContentResult {
+                items: items.into_iter().map(map_shared_content_item).collect(),
+                error: no_error(),
+            },
+            Err(err) => ffi::CppSharedContentResult {
+                items: Vec::new(),
                 error: map_error(err),
             },
         }
