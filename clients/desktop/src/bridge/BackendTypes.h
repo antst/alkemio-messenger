@@ -520,11 +520,51 @@ struct IncomingCallDto {
     QString roomId;
     QString roomTitle;
     QString callId;
+    QString notificationEventId;
+    QString callerId;
     QString callerName;
     QString callerAvatarMxc;
     QString callerMonogram;
     std::uint8_t callerColorIndex = 0;
     bool isVideo = false;
+};
+
+struct LiveKitJoinDto {
+    QString roomId;
+    QString callId;
+    QString livekitUrl;
+    QString jwt;
+    QString memberEventId;
+    QString joinToken;
+};
+
+struct CallAudioDeviceDto {
+    QString id;
+    QString name;
+    bool isDefault = false;
+};
+
+struct CallAudioDevicesDto {
+    QVector<CallAudioDeviceDto> inputs;
+    QVector<CallAudioDeviceDto> outputs;
+};
+
+struct CallMediaSnapshotDto {
+    CallConnectionState connectionState = CallConnectionState::Disconnected;
+    QString errorMessage;
+    bool isMicEnabled = true;
+    bool isCameraEnabled = false;
+    bool isScreenSharing = false;
+    QVector<CallParticipantDto> participants;
+};
+
+struct CallVideoFrameDto {
+    QString participantId;
+    bool isScreenShare = false;
+    int width = 0;
+    int height = 0;
+    int stride = 0;
+    QByteArray rgba;
 };
 
 struct CallSessionDto {

@@ -2,11 +2,15 @@
 
 #include "bridge/BackendTypes.h"
 
+#include <QImage>
 #include <QObject>
+#include <QSize>
 #include <QString>
+#include <QThreadPool>
 #include <QTimer>
 #include <QVector>
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -28,16 +32,21 @@ struct ScreenCaptureCapabilities {
 
 /// Cross-platform screen capture shim:
 /// - Linux Wayland / Flatpak: `org.freedesktop.portal.ScreenCast` D-Bus flow
-///   (`CreateSession` -> `SelectSources` -> `Start` -> `OpenPipeWireRemote`)
-///   returning a PipeWire remote file descriptor + stream node ID.
+///   (`CreateSession` -> `SelectSources` -> `Start` -> `OpenPipeWireRemote`) with
+///   race-free deterministic request path subscription BEFORE every portal call
+///   and `AvailableSourceTypes` masking.
 /// - Linux X11: display enumeration via `QGuiApplication::screens()` and
-///   throttled RGBA8888 frame capture at `screen_share_target_fps(...)`.
+///   worker-offloaded RGBA8888 conversion + 4K downscaling at `screen_share_target_fps(...)`.
 /// - Windows 11 (`#ifdef Q_OS_WIN`): display + top-level window enumeration
 ///   (`QGuiApplication::screens()` + Win32 `EnumWindows`) with DXGI/WGC capture hook.
 class ScreenCaptureShim : public QObject {
     Q_OBJECT
 
 public:
+    /// Soft cap for local screen-share capture frames (4K 16:9, even dimensions for I420).
+    static constexpr int kMaxShareWidth = 3840;
+    static constexpr int kMaxShareHeight = 2160;
+
     using FrameCallback = std::function<void(int width,
                                              int height,
                                              int strideBytes,
@@ -52,6 +61,15 @@ public:
                                                            bool hasWaylandDisplayEnv,
                                                            bool insideFlatpak,
                                                            bool isWindows);
+
+    /// Deterministic XDG Desktop Portal request path builder:
+    /// `/org/freedesktop/portal/desktop/request/<sanitized_sender>/<handle_token>`
+    /// (strips leading `:`, replaces `.` with `_`).
+    static QString buildPortalRequestPath(const QString &dbusUniqueName, const QString &handleToken);
+
+    /// Computes a clamped, aspect-preserving, even-dimension target size <= `kMaxShareWidth x kMaxShareHeight`
+    /// so multi-monitor captures never exceed `alkemio-calls` frame limits.
+    static QSize computeClampedCaptureSize(int width, int height);
 
     /// Enumerate live OS displays (and capturable windows on Windows).
     QVector<alkemio::bridge::ScreenShareSourceDto> enumerateSources() const;
@@ -93,6 +111,9 @@ private:
     QString m_activeSourceId;
     QTimer m_captureTimer;
     FrameCallback m_frameCallback;
+    QThreadPool m_convertPool;
+    std::atomic<bool> m_convertBusy{false};
+    std::atomic<quint64> m_captureGen{0};
 
     int m_pipeWireFd = -1;
     quint32 m_pipeWireNodeId = 0;

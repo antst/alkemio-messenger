@@ -7,6 +7,9 @@
 #include <QScreen>
 #include <QUuid>
 
+#include <algorithm>
+#include <cmath>
+
 #if defined(Q_OS_LINUX)
 #include <QDBusArgument>
 #include <QDBusConnection>
@@ -36,21 +39,76 @@ constexpr const char *kPortalPath = "/org/freedesktop/portal/desktop";
 constexpr const char *kScreenCastIface = "org.freedesktop.portal.ScreenCast";
 constexpr const char *kRequestIface = "org.freedesktop.portal.Request";
 constexpr const char *kSessionIface = "org.freedesktop.portal.Session";
+constexpr const char *kPropsIface = "org.freedesktop.DBus.Properties";
 
 QString makePortalToken(const QString &prefix) {
     QString token = QUuid::createUuid().toString(QUuid::Id128);
     return prefix + QLatin1Char('_') + token.left(16);
 }
+
+quint32 queryAvailableSourceTypes(QDBusConnection &bus) {
+    QDBusInterface props(
+        QString::fromLatin1(kPortalService),
+        QString::fromLatin1(kPortalPath),
+        QString::fromLatin1(kPropsIface),
+        bus);
+    if (!props.isValid()) {
+        return 1u | 2u;
+    }
+    QDBusReply<QDBusVariant> reply = props.call(
+        QStringLiteral("Get"),
+        QString::fromLatin1(kScreenCastIface),
+        QStringLiteral("AvailableSourceTypes"));
+    if (!reply.isValid()) {
+        return 1u | 2u;
+    }
+    const quint32 available = reply.value().variant().toUInt();
+    if (available == 0) {
+        return 1u;
+    }
+    const quint32 masked = (1u | 2u) & available;
+    return masked != 0 ? masked : available;
+}
 #endif
 } // namespace
 
 ScreenCaptureShim::ScreenCaptureShim(QObject *parent) : QObject(parent) {
+    m_convertPool.setMaxThreadCount(1);
     m_captureTimer.setTimerType(Qt::PreciseTimer);
     connect(&m_captureTimer, &QTimer::timeout, this, &ScreenCaptureShim::captureNextDisplayFrame);
 }
 
 ScreenCaptureShim::~ScreenCaptureShim() {
     stopCapture();
+    m_convertPool.waitForDone(1500);
+}
+
+QString ScreenCaptureShim::buildPortalRequestPath(const QString &dbusUniqueName, const QString &handleToken) {
+    QString sender = dbusUniqueName.trimmed();
+    if (sender.startsWith(QLatin1Char(':'))) {
+        sender.remove(0, 1);
+    }
+    sender.replace(QLatin1Char('.'), QLatin1Char('_'));
+    return QStringLiteral("/org/freedesktop/portal/desktop/request/%1/%2").arg(sender, handleToken);
+}
+
+QSize ScreenCaptureShim::computeClampedCaptureSize(int width, int height) {
+    if (width <= 0 || height <= 0) {
+        return {};
+    }
+    double scale = 1.0;
+    if (width > kMaxShareWidth) {
+        scale = std::min(scale, static_cast<double>(kMaxShareWidth) / static_cast<double>(width));
+    }
+    if (height > kMaxShareHeight) {
+        scale = std::min(scale, static_cast<double>(kMaxShareHeight) / static_cast<double>(height));
+    }
+    int outW = std::max(2, static_cast<int>(std::floor(static_cast<double>(width) * scale)));
+    int outH = std::max(2, static_cast<int>(std::floor(static_cast<double>(height) * scale)));
+    // Keep even dimensions for I420 4:2:0 chroma alignment.
+    outW &= ~1;
+    outH &= ~1;
+    return QSize(std::max(2, outW), std::max(2, outH));
 }
 
 ScreenCaptureCapabilities ScreenCaptureShim::detectCapabilitiesFor(const QString &platformName,
@@ -198,25 +256,40 @@ void ScreenCaptureShim::startPortalCapture(bool showCursor, bool includeSystemAu
 
     const QString handleToken = makePortalToken(QStringLiteral("alkemio_req"));
     const QString sessionToken = makePortalToken(QStringLiteral("alkemio_sess"));
+    const QString expectedPath = buildPortalRequestPath(bus.baseService(), handleToken);
+
+    // Subscribe BEFORE invoking CreateSession to eliminate any Response signal race.
+    m_pendingRequestPath = expectedPath;
+    m_capturing = true;
+    bus.connect(
+        QString::fromLatin1(kPortalService),
+        expectedPath,
+        QString::fromLatin1(kRequestIface),
+        QStringLiteral("Response"),
+        this,
+        SLOT(onCreateSessionResponse(quint32, QVariantMap)));
+
     QVariantMap options;
     options.insert(QStringLiteral("handle_token"), handleToken);
     options.insert(QStringLiteral("session_handle_token"), sessionToken);
 
     QDBusReply<QDBusObjectPath> reply = portal.call(QStringLiteral("CreateSession"), options);
     if (!reply.isValid()) {
+        stopCapture();
         emit captureFailed(QStringLiteral("Could not open the system screen picker."));
         return;
     }
 
-    m_pendingRequestPath = reply.value().path();
-    m_capturing = true;
-    bus.connect(
-        QString::fromLatin1(kPortalService),
-        m_pendingRequestPath,
-        QString::fromLatin1(kRequestIface),
-        QStringLiteral("Response"),
-        this,
-        SLOT(onCreateSessionResponse(quint32, QVariantMap)));
+    const QString actualPath = reply.value().path();
+    if (!actualPath.isEmpty() && actualPath != expectedPath) {
+        bus.disconnect(QString::fromLatin1(kPortalService), expectedPath,
+                       QString::fromLatin1(kRequestIface), QStringLiteral("Response"),
+                       this, SLOT(onCreateSessionResponse(quint32, QVariantMap)));
+        m_pendingRequestPath = actualPath;
+        bus.connect(QString::fromLatin1(kPortalService), actualPath,
+                    QString::fromLatin1(kRequestIface), QStringLiteral("Response"),
+                    this, SLOT(onCreateSessionResponse(quint32, QVariantMap)));
+    }
 #else
     Q_UNUSED(showCursor);
     Q_UNUSED(includeSystemAudio);
@@ -258,9 +331,21 @@ void ScreenCaptureShim::onCreateSessionResponse(quint32 response, const QVariant
         QString::fromLatin1(kScreenCastIface),
         bus);
 
+    const QString handleToken = makePortalToken(QStringLiteral("alkemio_sel"));
+    const QString expectedPath = buildPortalRequestPath(bus.baseService(), handleToken);
+    m_pendingRequestPath = expectedPath;
+    bus.connect(
+        QString::fromLatin1(kPortalService),
+        expectedPath,
+        QString::fromLatin1(kRequestIface),
+        QStringLiteral("Response"),
+        this,
+        SLOT(onSelectSourcesResponse(quint32, QVariantMap)));
+
+    const quint32 sourceTypes = queryAvailableSourceTypes(bus);
     QVariantMap options;
-    options.insert(QStringLiteral("handle_token"), makePortalToken(QStringLiteral("alkemio_sel")));
-    options.insert(QStringLiteral("types"), static_cast<quint32>(1u | 2u)); // Monitor | Window
+    options.insert(QStringLiteral("handle_token"), handleToken);
+    options.insert(QStringLiteral("types"), sourceTypes);
     options.insert(QStringLiteral("multiple"), false);
     options.insert(QStringLiteral("cursor_mode"), static_cast<quint32>(m_pendingShowCursor ? 2u : 1u));
     options.insert(QStringLiteral("persist_mode"), static_cast<quint32>(0u));
@@ -275,14 +360,16 @@ void ScreenCaptureShim::onCreateSessionResponse(quint32 response, const QVariant
         return;
     }
 
-    m_pendingRequestPath = reply.value().path();
-    bus.connect(
-        QString::fromLatin1(kPortalService),
-        m_pendingRequestPath,
-        QString::fromLatin1(kRequestIface),
-        QStringLiteral("Response"),
-        this,
-        SLOT(onSelectSourcesResponse(quint32, QVariantMap)));
+    const QString actualPath = reply.value().path();
+    if (!actualPath.isEmpty() && actualPath != expectedPath) {
+        bus.disconnect(QString::fromLatin1(kPortalService), expectedPath,
+                       QString::fromLatin1(kRequestIface), QStringLiteral("Response"),
+                       this, SLOT(onSelectSourcesResponse(quint32, QVariantMap)));
+        m_pendingRequestPath = actualPath;
+        bus.connect(QString::fromLatin1(kPortalService), actualPath,
+                    QString::fromLatin1(kRequestIface), QStringLiteral("Response"),
+                    this, SLOT(onSelectSourcesResponse(quint32, QVariantMap)));
+    }
 }
 
 void ScreenCaptureShim::onSelectSourcesResponse(quint32 response, const QVariantMap &results) {
@@ -312,8 +399,19 @@ void ScreenCaptureShim::onSelectSourcesResponse(quint32 response, const QVariant
         QString::fromLatin1(kScreenCastIface),
         bus);
 
+    const QString handleToken = makePortalToken(QStringLiteral("alkemio_start"));
+    const QString expectedPath = buildPortalRequestPath(bus.baseService(), handleToken);
+    m_pendingRequestPath = expectedPath;
+    bus.connect(
+        QString::fromLatin1(kPortalService),
+        expectedPath,
+        QString::fromLatin1(kRequestIface),
+        QStringLiteral("Response"),
+        this,
+        SLOT(onStartResponse(quint32, QVariantMap)));
+
     QVariantMap options;
-    options.insert(QStringLiteral("handle_token"), makePortalToken(QStringLiteral("alkemio_start")));
+    options.insert(QStringLiteral("handle_token"), handleToken);
     QDBusReply<QDBusObjectPath> reply = portal.call(
         QStringLiteral("Start"),
         QVariant::fromValue(QDBusObjectPath(m_portalSessionPath)),
@@ -325,14 +423,16 @@ void ScreenCaptureShim::onSelectSourcesResponse(quint32 response, const QVariant
         return;
     }
 
-    m_pendingRequestPath = reply.value().path();
-    bus.connect(
-        QString::fromLatin1(kPortalService),
-        m_pendingRequestPath,
-        QString::fromLatin1(kRequestIface),
-        QStringLiteral("Response"),
-        this,
-        SLOT(onStartResponse(quint32, QVariantMap)));
+    const QString actualPath = reply.value().path();
+    if (!actualPath.isEmpty() && actualPath != expectedPath) {
+        bus.disconnect(QString::fromLatin1(kPortalService), expectedPath,
+                       QString::fromLatin1(kRequestIface), QStringLiteral("Response"),
+                       this, SLOT(onStartResponse(quint32, QVariantMap)));
+        m_pendingRequestPath = actualPath;
+        bus.connect(QString::fromLatin1(kPortalService), actualPath,
+                    QString::fromLatin1(kRequestIface), QStringLiteral("Response"),
+                    this, SLOT(onStartResponse(quint32, QVariantMap)));
+    }
 }
 
 void ScreenCaptureShim::onStartResponse(quint32 response, const QVariantMap &results) {
@@ -422,6 +522,7 @@ bool ScreenCaptureShim::startDisplayCapture(const QString &sourceId, int targetF
     m_activeSourceId = sourceId;
     m_frameCallback = std::move(onFrame);
     m_capturing = true;
+    ++m_captureGen;
 
     const int fps = qBound(kMinCaptureFps, targetFps, kMaxCaptureFps);
     const int intervalMs = qMax(16, 1000 / fps);
@@ -434,8 +535,15 @@ void ScreenCaptureShim::captureNextDisplayFrame() {
     if (!m_capturing || !m_frameCallback) {
         return;
     }
+    // Drop frame if worker is still converting/pushing previous capture so GUI never backs up.
+    bool expected = false;
+    if (!m_convertBusy.compare_exchange_strong(expected, true)) {
+        return;
+    }
+
     const auto screens = QGuiApplication::screens();
     if (screens.isEmpty()) {
+        m_convertBusy.store(false);
         return;
     }
 
@@ -454,23 +562,53 @@ void ScreenCaptureShim::captureNextDisplayFrame() {
         target = screens.first();
     }
 
+    // Minimal GUI-thread snapshot; format conversion + 4K downscaling run off the GUI thread.
     const QPixmap pixmap = target->grabWindow(0);
     if (pixmap.isNull()) {
+        m_convertBusy.store(false);
         return;
     }
-    QImage rgba = pixmap.toImage().convertToFormat(QImage::Format_RGBA8888);
-    if (rgba.isNull() || rgba.width() <= 0 || rgba.height() <= 0) {
+    QImage raw = pixmap.toImage();
+    if (raw.isNull() || raw.width() <= 0 || raw.height() <= 0) {
+        m_convertBusy.store(false);
         return;
     }
-    m_frameCallback(rgba.width(),
-                    rgba.height(),
-                    static_cast<int>(rgba.bytesPerLine()),
-                    rgba.constBits(),
-                    static_cast<std::size_t>(rgba.sizeInBytes()));
+
+    const quint64 gen = m_captureGen.load();
+    FrameCallback cb = m_frameCallback;
+    m_convertPool.start([this, raw = std::move(raw), gen, cb = std::move(cb)]() mutable {
+        struct BusyReset {
+            std::atomic<bool> &flag;
+            ~BusyReset() { flag.store(false); }
+        } reset{m_convertBusy};
+
+        if (m_captureGen.load() != gen) {
+            return;
+        }
+        const QSize targetSize = computeClampedCaptureSize(raw.width(), raw.height());
+        if (!targetSize.isValid()) {
+            return;
+        }
+        QImage scaled = (raw.size() == targetSize)
+            ? std::move(raw)
+            : raw.scaled(targetSize, Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
+        QImage rgba = (scaled.format() == QImage::Format_RGBA8888)
+            ? std::move(scaled)
+            : scaled.convertToFormat(QImage::Format_RGBA8888);
+        if (rgba.isNull() || rgba.width() < 2 || rgba.height() < 2 || m_captureGen.load() != gen) {
+            return;
+        }
+        cb(rgba.width(),
+           rgba.height(),
+           static_cast<int>(rgba.bytesPerLine()),
+           rgba.constBits(),
+           static_cast<std::size_t>(rgba.sizeInBytes()));
+    });
 }
 
 void ScreenCaptureShim::stopCapture() {
     const bool wasCapturing = m_capturing;
+    ++m_captureGen;
     m_captureTimer.stop();
     m_frameCallback = nullptr;
     m_activeSourceId.clear();

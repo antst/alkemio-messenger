@@ -95,6 +95,7 @@ public:
     int effectiveBadgeCount() const override;
     QStringList topReactionEmojis(int limit = 6) const override;
     bool supportsLiveCalls() const override { return true; }
+    bool isSimulatedCallsBackend() const override { return true; }
     QVector<ScreenShareSourceDto> screenShareSources() const override;
 
     void listAlkemioNotifications(int first,

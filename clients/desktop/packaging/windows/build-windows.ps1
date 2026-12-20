@@ -54,6 +54,7 @@ try {
     $BuildTestsOpt = if ($SkipTests) { "OFF" } else { "ON" }
     cmake --preset windows-msvc-release `
         "-DCMAKE_PREFIX_PATH=$QtRoot" `
+        "-DALKEMIO_DESKTOP_REQUIRE_CPP_BRIDGE=ON" `
         "-DALKEMIO_CPP_BRIDGE_LIB=$BridgeLib" `
         "-DALKEMIO_DESKTOP_BUILD_TESTS=$BuildTestsOpt"
     if ($LASTEXITCODE -ne 0) { throw "cmake configure failed" }

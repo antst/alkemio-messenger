@@ -1425,8 +1425,14 @@ private slots:
         QCOMPARE(hub.pushRgbaFrame(QString(), false, 16, 16, 64, tiny.data(), tiny.size()), false);
         QCOMPARE(hub.pushRgbaFrame(QStringLiteral("actor-maya"), false, 0, 16, 64, tiny.data(), tiny.size()), false);
         QCOMPARE(hub.pushRgbaFrame(QStringLiteral("actor-maya"), false, 8000, 16, 32000, tiny.data(), tiny.size()), false);
+        // 7680x4322 exceeds 8K 16:9 pixel cap (7680x4320) matching alkemio-calls.
+        QCOMPARE(hub.pushRgbaFrame(QStringLiteral("actor-maya"), false, 7680, 4322, 7680 * 4, tiny.data(), tiny.size()), false);
         QCOMPARE(hub.pushRgbaFrame(QStringLiteral("actor-maya"), false, 16, 16, 64, tiny.data(), tiny.size()), false);
-        QCOMPARE(hub.pushI420Frame(QStringLiteral("actor-maya"), false, 16, 16, nullptr, 16, tiny.data(), 8, tiny.data(), 8), false);
+        QCOMPARE(hub.pushI420Frame(QStringLiteral("actor-maya"), false, 16, 16,
+                                   nullptr, 16, 256, tiny.data(), 8, 64, tiny.data(), 8, 64), false);
+        // Truncated plane byte lengths rejected safely.
+        QCOMPARE(hub.pushI420Frame(QStringLiteral("actor-maya"), false, 16, 16,
+                                   tiny.data(), 16, tiny.size(), tiny.data(), 8, tiny.size(), tiny.data(), 8, tiny.size()), false);
         QCOMPARE(hub.hasActiveFrame(QStringLiteral("actor-maya"), false), false);
 
         // Push a strided BGRA frame from a worker thread (simulating Rust LiveKit callback).
@@ -1458,7 +1464,9 @@ private slots:
         std::vector<std::uint8_t> uPlane(static_cast<std::size_t>((sw / 2) * (sh / 2)), 128);
         std::vector<std::uint8_t> vPlane(static_cast<std::size_t>((sw / 2) * (sh / 2)), 128);
         QVERIFY(hub.pushI420Frame(QStringLiteral("actor-maya"), true, sw, sh,
-                                  yPlane.data(), sw, uPlane.data(), sw / 2, vPlane.data(), sw / 2));
+                                  yPlane.data(), sw, yPlane.size(),
+                                  uPlane.data(), sw / 2, uPlane.size(),
+                                  vPlane.data(), sw / 2, vPlane.size()));
         QTRY_VERIFY_WITH_TIMEOUT(shareFrameSpy.count() >= 1, 2000);
         QCOMPARE(hub.hasActiveFrame(QStringLiteral("actor-maya"), true), true);
         QCOMPARE(shareSink.videoFrame().pixelFormat(), QVideoFrameFormat::Format_YUV420P);
@@ -1495,7 +1503,15 @@ private slots:
         QCOMPARE(win11.canEnumerateWindows, true);
         QCOMPARE(win11.supportsSystemAudio, true);
 
-        // 2. Display enumeration returns valid "screen" sources matching ScreenSharePickerDialog tabs.
+        // 2. Deterministic race-free XDG Portal request path & multi-monitor 4K downscaling.
+        QCOMPARE(ScreenCaptureShim::buildPortalRequestPath(QStringLiteral(":1.234"), QStringLiteral("alkemio_req_1")),
+                 QStringLiteral("/org/freedesktop/portal/desktop/request/1_234/alkemio_req_1"));
+        const QSize clamped = ScreenCaptureShim::computeClampedCaptureSize(7680, 2160);
+        QCOMPARE(clamped, QSize(3840, 1080));
+        QCOMPARE(clamped.width() % 2, 0);
+        QCOMPARE(clamped.height() % 2, 0);
+
+        // 3. Display enumeration returns valid "screen" sources matching ScreenSharePickerDialog tabs.
         ScreenCaptureShim shim;
         const auto sources = shim.enumerateSources();
         for (const auto &s : sources) {
@@ -1504,7 +1520,7 @@ private slots:
             QVERIFY(s.width > 0 && s.height > 0);
         }
 
-        // 3. MediaDeviceManager safe defaults & unknown device rejection.
+        // 4. MediaDeviceManager safe defaults, unknown device rejection, and WebRTC GUID override.
         MediaDeviceManager devices;
         devices.refreshDevices();
         const QString initialIn = devices.selectedAudioInputId();
@@ -1513,6 +1529,14 @@ private slots:
         QVERIFY(!devices.selectedAudioInputLabel().isEmpty());
         QVERIFY(!devices.selectedAudioOutputLabel().isEmpty());
         QVERIFY(!devices.selectedVideoInputLabel().isEmpty());
+
+        devices.applyExternalAudioDevices(
+            {CallAudioDeviceDto{QStringLiteral("lk-mic-1"), QStringLiteral("USB Studio Mic"), true}},
+            {CallAudioDeviceDto{QStringLiteral("lk-spk-1"), QStringLiteral("Headphones"), true}});
+        QCOMPARE(devices.selectedAudioInputId(), QStringLiteral("lk-mic-1"));
+        QCOMPARE(devices.selectedAudioInputLabel(), QStringLiteral("USB Studio Mic"));
+        QCOMPARE(devices.selectedAudioOutputId(), QStringLiteral("lk-spk-1"));
+        devices.clearExternalAudioDevices();
 
         // 4. AlkemioController exposes callVideoHub, mediaDevices, supportsLiveCalls, and clears video on leaveCall.
         auto backend = std::make_unique<MockAlkemioBackend>(true);
@@ -1683,13 +1707,51 @@ private slots:
         QCOMPARE(sendThreadOk, false);
         QCOMPARE(sendThreadErr, ErrorKind::Unauthenticated);
 
-        // LiveAlkemioBackend MUST NOT simulate fake calls until Rust LiveKit transport lands in WP-M6.
-        QCOMPARE(liveRaw->supportsLiveCalls(), false);
+        // WP-M6b: LiveAlkemioBackend enables real LiveKit calls (non-simulated) via alkemio-calls!
+        QCOMPARE(liveRaw->supportsLiveCalls(), true);
+        QCOMPARE(liveRaw->isSimulatedCallsBackend(), false);
         QVERIFY(liveRaw->screenShareSources().isEmpty());
-        QCOMPARE(ctrl.selectedRoomCanStartCall(), false);
+        QCOMPARE(ctrl.selectedRoomCanStartCall(), false); // No room selected when signed out
         ctrl.joinRoomCall(QStringLiteral("00000000-0000-0000-0000-000000000000"), false);
         QCOMPARE(ctrl.hasActiveCall(), false);
         QCOMPARE(ctrl.callSurfaceMode(), QStringLiteral("hidden"));
+
+        // Exercise real Rust MatrixRTC signaling & LiveKit media snapshot/frame/device methods cleanly when signed out.
+        const CallMediaSnapshotDto snap = liveRaw->callMediaSnapshot();
+        QCOMPARE(snap.connectionState, CallConnectionState::Disconnected);
+        QVERIFY(snap.participants.isEmpty());
+        QVERIFY(liveRaw->pollCallVideoFrames().isEmpty());
+
+        bool joinDone = false;
+        bool joinOk = true;
+        ErrorKind joinErr = ErrorKind::Internal;
+        liveRaw->joinCallSignaling(
+            dummyRoomId, QString(),
+            [&](BackendResult<LiveKitJoinDto> res) {
+                joinOk = res.isOk();
+                if (!res.isOk()) {
+                    joinErr = res.error->kind;
+                }
+                joinDone = true;
+            });
+        QTRY_VERIFY_WITH_TIMEOUT(joinDone, 3000);
+        QCOMPARE(joinOk, false);
+        QCOMPARE(joinErr, ErrorKind::Unauthenticated);
+
+        bool discDone = false;
+        bool discOk = false;
+        liveRaw->disconnectCallMedia([&](BackendResult<Unit> res) {
+            discOk = res.isOk();
+            discDone = true;
+        });
+        QTRY_VERIFY_WITH_TIMEOUT(discDone, 3000);
+        QCOMPARE(discOk, true);
+
+        bool audioDevDone = false;
+        liveRaw->listCallMediaAudioDevices([&](BackendResult<CallAudioDevicesDto>) {
+            audioDevDone = true;
+        });
+        QTRY_VERIFY_WITH_TIMEOUT(audioDevDone, 3000);
 
         // cancelLogin + shutdownSync must complete cleanly with zero hangs.
         liveRaw->cancelLogin();

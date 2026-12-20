@@ -529,17 +529,48 @@ Item {
                 { source: "", width: 1200, height: 800, senderName: "Liam Patel", dateText: "Yesterday" }
             ], 0)
             compare(lightbox.open, true)
+            compare(lightbox.clip, true)
             compare(lightbox.currentIndex, 0)
             verify(lightbox.zoomScale < 1.0)
 
+            // Controls stay pinned to window & above mediaFrame from fit through 100%-400% zoom
+            const mediaFrame = findChild(lightbox, "lightboxMediaFrame")
+            const controlsHud = findChild(lightbox, "lightboxControlsHud")
+            const senderHud = findChild(lightbox, "lightboxSenderHud")
+            const bottomHud = findChild(lightbox, "lightboxBottomHud")
+            verify(mediaFrame !== null && controlsHud !== null && senderHud !== null && bottomHud !== null)
+            verify(controlsHud.z > mediaFrame.z)
+            verify(senderHud.z > mediaFrame.z)
+            verify(bottomHud.z > mediaFrame.z)
+            const fitControlsX = controlsHud.x
+            const fitControlsY = controlsHud.y
+            const fitBottomY = bottomHud.y
+
             lightbox.toggleFitAndActual()
             compare(lightbox.zoomScale, 1.0)
+            compare(controlsHud.x, fitControlsX)
+            compare(controlsHud.y, fitControlsY)
+            compare(bottomHud.y, fitBottomY)
+
+            lightbox.setZoom(4.0)
+            compare(lightbox.zoomScale, 4.0)
+            compare(controlsHud.x, fitControlsX)
+            compare(controlsHud.y, fitControlsY)
+            compare(bottomHud.y, fitBottomY)
+
+            lightbox.toggleFitAndActual()
+            verify(lightbox.zoomScale < 1.0)
 
             lightbox.stepCarousel(1)
             compare(lightbox.currentIndex, 1)
             verify(lightbox.zoomScale <= 1.0)
 
-            lightbox.close()
+            // Esc closes Lightbox even when background composer TextArea holds focus (WindowShortcut)
+            const composerField = findChild(composerProbe, "composerTextArea")
+            verify(composerField !== null)
+            composerField.forceActiveFocus()
+            waitForRendering(lightbox)
+            keyClick(Qt.Key_Escape)
             compare(lightbox.open, false)
         }
 

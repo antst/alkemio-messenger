@@ -33,7 +33,8 @@
       "binaryDir": "${sourceDir}/build/linux-release",
       "cacheVariables": {
         "CMAKE_BUILD_TYPE": "Release",
-        "ALKEMIO_DESKTOP_BUILD_TESTS": "OFF"
+        "ALKEMIO_DESKTOP_BUILD_TESTS": "OFF",
+        "ALKEMIO_DESKTOP_REQUIRE_CPP_BRIDGE": "ON"
       }
     },
     {
@@ -58,7 +59,8 @@
       "binaryDir": "${sourceDir}/build/windows-release",
       "cacheVariables": {
         "CMAKE_BUILD_TYPE": "Release",
-        "ALKEMIO_DESKTOP_BUILD_TESTS": "ON"
+        "ALKEMIO_DESKTOP_BUILD_TESTS": "ON",
+        "ALKEMIO_DESKTOP_REQUIRE_CPP_BRIDGE": "ON"
       },
       "condition": {
         "type": "equals",

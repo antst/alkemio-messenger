@@ -20,6 +20,7 @@ echo "==> Configuring & building Release Qt 6.8 desktop binary"
 cmake -S "${DESKTOP_DIR}" -B "${BUILD_DIR}" -G Ninja \
   -DCMAKE_BUILD_TYPE=Release \
   -DALKEMIO_DESKTOP_BUILD_TESTS=OFF \
+  -DALKEMIO_DESKTOP_REQUIRE_CPP_BRIDGE=ON \
   -DALKEMIO_CPP_BRIDGE_LIB="${REPO_ROOT}/target/release/libalkemio_cpp_bridge.a"
 cmake --build "${BUILD_DIR}" --parallel
 

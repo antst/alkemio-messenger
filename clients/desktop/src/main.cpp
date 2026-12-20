@@ -47,6 +47,7 @@ int main(int argc, char *argv[]) {
     const bool startAuth = useDemo &&
                            (scene == QLatin1String("shell") ||
                             scene == QLatin1String("lightbox") ||
+                            scene == QLatin1String("lightbox-zoom") ||
                             scene == QLatin1String("media") ||
                             scene == QLatin1String("reactor") ||
                             scene == QLatin1String("folders") ||

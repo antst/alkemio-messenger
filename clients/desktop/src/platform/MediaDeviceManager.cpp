@@ -14,26 +14,31 @@ MediaDeviceManager::MediaDeviceManager(QObject *parent) : QObject(parent) {
 }
 
 void MediaDeviceManager::refreshDevices() {
-    QVariantList inputs;
-    const auto audioIns = QMediaDevices::audioInputs();
-    for (const QAudioDevice &dev : audioIns) {
-        QVariantMap m;
-        m.insert(QStringLiteral("id"), QString::fromUtf8(dev.id().toBase64()));
-        m.insert(QStringLiteral("rawId"), QString::fromUtf8(dev.id()));
-        m.insert(QStringLiteral("description"), dev.description());
-        m.insert(QStringLiteral("isDefault"), dev.isDefault());
-        inputs.append(m);
-    }
+    if (!m_usingExternalAudio) {
+        QVariantList inputs;
+        const auto audioIns = QMediaDevices::audioInputs();
+        for (const QAudioDevice &dev : audioIns) {
+            QVariantMap m;
+            m.insert(QStringLiteral("id"), QString::fromUtf8(dev.id().toBase64()));
+            m.insert(QStringLiteral("rawId"), QString::fromUtf8(dev.id()));
+            m.insert(QStringLiteral("description"), dev.description());
+            m.insert(QStringLiteral("isDefault"), dev.isDefault());
+            inputs.append(m);
+        }
 
-    QVariantList outputs;
-    const auto audioOuts = QMediaDevices::audioOutputs();
-    for (const QAudioDevice &dev : audioOuts) {
-        QVariantMap m;
-        m.insert(QStringLiteral("id"), QString::fromUtf8(dev.id().toBase64()));
-        m.insert(QStringLiteral("rawId"), QString::fromUtf8(dev.id()));
-        m.insert(QStringLiteral("description"), dev.description());
-        m.insert(QStringLiteral("isDefault"), dev.isDefault());
-        outputs.append(m);
+        QVariantList outputs;
+        const auto audioOuts = QMediaDevices::audioOutputs();
+        for (const QAudioDevice &dev : audioOuts) {
+            QVariantMap m;
+            m.insert(QStringLiteral("id"), QString::fromUtf8(dev.id().toBase64()));
+            m.insert(QStringLiteral("rawId"), QString::fromUtf8(dev.id()));
+            m.insert(QStringLiteral("description"), dev.description());
+            m.insert(QStringLiteral("isDefault"), dev.isDefault());
+            outputs.append(m);
+        }
+
+        m_audioInputs = std::move(inputs);
+        m_audioOutputs = std::move(outputs);
     }
 
     QVariantList cameras;
@@ -46,9 +51,6 @@ void MediaDeviceManager::refreshDevices() {
         m.insert(QStringLiteral("isDefault"), cam.isDefault());
         cameras.append(m);
     }
-
-    m_audioInputs = std::move(inputs);
-    m_audioOutputs = std::move(outputs);
     m_videoInputs = std::move(cameras);
 
     bool selectionChanged = false;
@@ -111,6 +113,58 @@ void MediaDeviceManager::selectVideoInput(const QString &deviceId) {
     }
     m_selectedVideoInputId = deviceId;
     emit selectedDevicesChanged();
+}
+
+void MediaDeviceManager::applyExternalAudioDevices(const QVector<alkemio::bridge::CallAudioDeviceDto> &inputs,
+                                                   const QVector<alkemio::bridge::CallAudioDeviceDto> &outputs) {
+    if (inputs.isEmpty() && outputs.isEmpty()) {
+        return;
+    }
+    m_usingExternalAudio = true;
+    QVariantList inList;
+    inList.reserve(inputs.size());
+    for (const auto &d : inputs) {
+        QVariantMap m;
+        m.insert(QStringLiteral("id"), d.id);
+        m.insert(QStringLiteral("rawId"), d.id);
+        m.insert(QStringLiteral("description"), d.name);
+        m.insert(QStringLiteral("isDefault"), d.isDefault);
+        inList.append(m);
+    }
+    QVariantList outList;
+    outList.reserve(outputs.size());
+    for (const auto &d : outputs) {
+        QVariantMap m;
+        m.insert(QStringLiteral("id"), d.id);
+        m.insert(QStringLiteral("rawId"), d.id);
+        m.insert(QStringLiteral("description"), d.name);
+        m.insert(QStringLiteral("isDefault"), d.isDefault);
+        outList.append(m);
+    }
+    m_audioInputs = std::move(inList);
+    m_audioOutputs = std::move(outList);
+
+    bool selectionChanged = false;
+    if (m_selectedAudioInputId.isEmpty() || !containsDevice(m_audioInputs, m_selectedAudioInputId)) {
+        m_selectedAudioInputId = defaultDeviceId(m_audioInputs);
+        selectionChanged = true;
+    }
+    if (m_selectedAudioOutputId.isEmpty() || !containsDevice(m_audioOutputs, m_selectedAudioOutputId)) {
+        m_selectedAudioOutputId = defaultDeviceId(m_audioOutputs);
+        selectionChanged = true;
+    }
+    emit devicesChanged();
+    if (selectionChanged) {
+        emit selectedDevicesChanged();
+    }
+}
+
+void MediaDeviceManager::clearExternalAudioDevices() {
+    if (!m_usingExternalAudio) {
+        return;
+    }
+    m_usingExternalAudio = false;
+    refreshDevices();
 }
 
 QString MediaDeviceManager::selectedAudioInputLabel() const {

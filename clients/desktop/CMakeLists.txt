@@ -24,6 +24,7 @@ if(UNIX AND NOT APPLE)
 endif()
 
 option(ALKEMIO_DESKTOP_BUILD_TESTS "Build C++ and QML automated tests" ON)
+option(ALKEMIO_DESKTOP_REQUIRE_CPP_BRIDGE "Fail configure if Rust alkemio-cpp-bridge is missing (fail-closed for Release packaging)" OFF)
 if(ALKEMIO_DESKTOP_BUILD_TESTS)
     find_package(Qt6 6.8 REQUIRED COMPONENTS Test QuickTest)
     enable_testing()
@@ -41,6 +42,8 @@ set(ALKEMIO_PLATFORM_SOURCES
     src/platform/MediaDeviceManager.cpp
     src/calls/CallVideoSurface.h
     src/calls/CallVideoSurface.cpp
+    src/calls/LocalCameraCapture.h
+    src/calls/LocalCameraCapture.cpp
 )
 if(UNIX AND NOT APPLE)
     list(APPEND ALKEMIO_PLATFORM_SOURCES
@@ -160,6 +163,12 @@ if(EXISTS "${ALKEMIO_CPP_BRIDGE_INCLUDE_DIR}/alkemio_cpp_bridge.h" AND EXISTS "$
         )
     endif()
 else()
+    if(ALKEMIO_DESKTOP_REQUIRE_CPP_BRIDGE)
+        message(FATAL_ERROR
+            "ALKEMIO_DESKTOP_REQUIRE_CPP_BRIDGE=ON but Rust C++ bridge was not found "
+            "(header: ${ALKEMIO_CPP_BRIDGE_INCLUDE_DIR}/alkemio_cpp_bridge.h, lib: ${ALKEMIO_CPP_BRIDGE_LIB}). "
+            "Run `make bindings-cpp` or `cargo build --release -p alkemio-cpp-bridge` first.")
+    endif()
     message(STATUS "Rust C++ bridge not found (run `make bindings-cpp` at repo root to enable live core); building mock-only shell.")
 endif()
 

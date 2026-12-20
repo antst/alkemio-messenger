@@ -99,6 +99,10 @@ bool CallVideoHub::pushRgbaFrame(const QString &participantId,
         width > kMaxFrameDimension || height > kMaxFrameDimension) {
         return false;
     }
+    const std::uint64_t pixelCount = static_cast<std::uint64_t>(width) * static_cast<std::uint64_t>(height);
+    if (pixelCount > kMaxFramePixels) {
+        return false;
+    }
     const std::size_t minRowBytes = static_cast<std::size_t>(width) * 4u;
     const std::size_t srcStride = strideBytes > 0 ? static_cast<std::size_t>(strideBytes) : minRowBytes;
     if (srcStride < minRowBytes || srcStride > kMaxFrameBytes) {
@@ -144,23 +148,37 @@ bool CallVideoHub::pushI420Frame(const QString &participantId,
                                  int height,
                                  const std::uint8_t *yPlane,
                                  int yStride,
+                                 std::size_t yByteLength,
                                  const std::uint8_t *uPlane,
                                  int uStride,
+                                 std::size_t uByteLength,
                                  const std::uint8_t *vPlane,
-                                 int vStride) {
+                                 int vStride,
+                                 std::size_t vByteLength) {
     if (participantId.trimmed().isEmpty() || !yPlane || !uPlane || !vPlane ||
         width <= 0 || height <= 0 || width > kMaxFrameDimension || height > kMaxFrameDimension) {
+        return false;
+    }
+    const std::uint64_t pixelCount = static_cast<std::uint64_t>(width) * static_cast<std::uint64_t>(height);
+    if (pixelCount > kMaxFramePixels) {
         return false;
     }
     // YUV420P requires even dimensions or ceiling-halved chroma planes.
     const int chromaW = (width + 1) / 2;
     const int chromaH = (height + 1) / 2;
-    if (yStride < width || uStride < chromaW || vStride < chromaW) {
+    if (yStride < width || uStride < chromaW || vStride < chromaW ||
+        static_cast<std::size_t>(yStride) > kMaxFrameBytes ||
+        static_cast<std::size_t>(uStride) > kMaxFrameBytes ||
+        static_cast<std::size_t>(vStride) > kMaxFrameBytes) {
         return false;
     }
-    const std::size_t totalBytes =
-        static_cast<std::size_t>(width) * static_cast<std::size_t>(height) +
-        2u * static_cast<std::size_t>(chromaW) * static_cast<std::size_t>(chromaH);
+    const std::size_t reqY = static_cast<std::size_t>(height - 1) * static_cast<std::size_t>(yStride) + static_cast<std::size_t>(width);
+    const std::size_t reqU = static_cast<std::size_t>(chromaH - 1) * static_cast<std::size_t>(uStride) + static_cast<std::size_t>(chromaW);
+    const std::size_t reqV = static_cast<std::size_t>(chromaH - 1) * static_cast<std::size_t>(vStride) + static_cast<std::size_t>(chromaW);
+    if (yByteLength < reqY || uByteLength < reqU || vByteLength < reqV) {
+        return false;
+    }
+    const std::size_t totalBytes = reqY + reqU + reqV;
     if (totalBytes > kMaxFrameBytes) {
         return false;
     }

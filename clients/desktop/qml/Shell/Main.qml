@@ -196,7 +196,7 @@ ApplicationWindow {
 
     Component.onCompleted: {
         if (typeof AlkemioInitialScene === "undefined") return
-        if (AlkemioInitialScene === "lightbox") {
+        if (AlkemioInitialScene === "lightbox" || AlkemioInitialScene === "lightbox-zoom") {
             rootLightbox.openAt([
                 {
                     mediaKind: "image",
@@ -221,6 +221,9 @@ ApplicationWindow {
                     caption: "Design preview"
                 }
             ], 0)
+            if (AlkemioInitialScene === "lightbox-zoom") {
+                rootLightbox.setZoom(2.5)
+            }
         } else if (AlkemioInitialScene === "reactor") {
             shellView.showVisualQaReactorAndHover()
         } else if (AlkemioInitialScene === "folders") {

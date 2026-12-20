@@ -10,6 +10,7 @@
 #include "bridge/SoundPlayer.h"
 #include "bridge/TimelineModel.h"
 #include "calls/CallVideoSurface.h"
+#include "calls/LocalCameraCapture.h"
 #include "platform/MediaDeviceManager.h"
 #include "platform/PlatformShim.h"
 #include "platform/ScreenCaptureShim.h"
@@ -433,6 +434,13 @@ private:
     void showToastInternal(const QString &message, const QString &details = QString());
     static QVariantMap profileToVariantMap(const ActorProfileDto &p);
 
+    void syncLiveCallSnapshot();
+    void pumpLiveCallVideoFrames();
+    void startLocalCameraForCall();
+    void stopLocalCameraForCall();
+    void startLiveScreenCapture(const QString &sourceId, int targetFps);
+    QString localCallParticipantId() const;
+
     std::unique_ptr<AlkemioBackend> m_backend;
     std::unique_ptr<alkemio::platform::PlatformShim> m_platform;
 
@@ -446,6 +454,7 @@ private:
     MemberListModel m_members;
     SoundPlayer m_soundPlayer;
     alkemio::calls::CallVideoHub m_callVideoHub;
+    alkemio::calls::LocalCameraCapture m_localCamera;
     alkemio::platform::MediaDeviceManager m_mediaDevices;
     alkemio::platform::ScreenCaptureShim m_screenCapture;
 
@@ -455,6 +464,12 @@ private:
     IncomingCallDto m_incomingCall;
     QVector<ScreenShareSourceDto> m_screenShareSources;
     QTimer m_callElapsedTimer;
+    QTimer m_videoPollTimer;
+    std::uint64_t m_callGen = 0;
+    QString m_activeCallJoinToken;
+    bool m_callMediaConnected = false;
+    bool m_joiningFromIncomingCall = false;
+    QString m_pendingIncomingCallId;
 
     QString m_activeNavSection = QStringLiteral("chats");
     AppPreferencesDto m_preferences;

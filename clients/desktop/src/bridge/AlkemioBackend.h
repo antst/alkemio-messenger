@@ -160,12 +160,6 @@ public:
         return limit <= 0 ? QStringList{} : kDefaults.mid(0, qMin(limit, static_cast<int>(kDefaults.size())));
     }
 
-    /// True ONLY when this backend actually supports live call media transport (or demo simulation).
-    /// LiveAlkemioBackend returns false until Rust LiveKit transport lands in WP-M6 so real users
-    /// never enter a simulated fake "Connected" call.
-    virtual bool supportsLiveCalls() const { return false; }
-    virtual QVector<ScreenShareSourceDto> screenShareSources() const { return {}; }
-
     virtual void listAlkemioNotifications(int /*first*/,
                                           const QString & /*after*/,
                                           std::function<void(BackendResult<AlkemioNotificationsPageDto>)> cb) {
@@ -233,6 +227,99 @@ public:
         return {};
     }
 
+    /// True when this backend can run real LiveKit calls (or demo mock calls).
+    virtual bool supportsLiveCalls() const { return false; }
+
+    /// True ONLY for the in-memory mock/demo backend (skips MatrixRTC + LiveKit transport).
+    virtual bool isSimulatedCallsBackend() const { return false; }
+
+    /// Screen share sources offered by this backend (demo sources on mock, empty on live so OS capture enumerates).
+    virtual QVector<ScreenShareSourceDto> screenShareSources() const { return {}; }
+
+    // WP-M6: MatrixRTC Call Signaling
+    virtual void joinCallSignaling(const QString & /*roomId*/,
+                                   const QString & /*callId*/,
+                                   std::function<void(BackendResult<LiveKitJoinDto>)> cb) {
+        cb(BackendResult<LiveKitJoinDto>::err(BackendError{ErrorKind::Unavailable, QStringLiteral("calls unavailable"), 0}));
+    }
+    virtual void leaveCallSignaling(const QString & /*roomId*/,
+                                    std::function<void(BackendResult<Unit>)> cb) {
+        cb(BackendResult<Unit>::ok(Unit{}));
+    }
+    virtual void leaveCallAttempt(const QString & /*roomId*/,
+                                  const QString & /*joinToken*/,
+                                  std::function<void(BackendResult<Unit>)> cb) {
+        cb(BackendResult<Unit>::ok(Unit{}));
+    }
+    virtual void sendCallNotify(const QString & /*roomId*/,
+                                const QString & /*callId*/,
+                                const QString & /*joinToken*/,
+                                bool /*isVideo*/,
+                                std::function<void(BackendResult<QString>)> cb) {
+        cb(BackendResult<QString>::ok(QString()));
+    }
+    virtual void declineCallSignaling(const QString & /*roomId*/,
+                                      const QString & /*notificationEventId*/,
+                                      const QString & /*callId*/,
+                                      std::function<void(BackendResult<QString>)> cb) {
+        cb(BackendResult<QString>::ok(QString()));
+    }
+
+    // WP-M6: LiveKit WebRTC Media (`alkemio-calls`)
+    virtual void connectCallMedia(const QString & /*livekitUrl*/,
+                                  const QString & /*jwt*/,
+                                  const QString & /*ownDisplayName*/,
+                                  bool /*enableMic*/,
+                                  bool /*enableCamera*/,
+                                  std::function<void(BackendResult<Unit>)> cb) {
+        cb(BackendResult<Unit>::err(BackendError{ErrorKind::Unavailable, QStringLiteral("call media unavailable"), 0}));
+    }
+    virtual void disconnectCallMedia(std::function<void(BackendResult<Unit>)> cb) {
+        cb(BackendResult<Unit>::ok(Unit{}));
+    }
+    virtual void setCallMediaMicEnabled(bool /*enabled*/, std::function<void(BackendResult<Unit>)> cb) {
+        cb(BackendResult<Unit>::ok(Unit{}));
+    }
+    virtual void setCallMediaCameraEnabled(bool /*enabled*/, std::function<void(BackendResult<Unit>)> cb) {
+        cb(BackendResult<Unit>::ok(Unit{}));
+    }
+    virtual bool pushCallCameraFrameRgba(int /*width*/,
+                                         int /*height*/,
+                                         int /*stride*/,
+                                         const std::uint8_t * /*rgba*/,
+                                         std::size_t /*byteLength*/) {
+        return false;
+    }
+    virtual void startCallMediaScreenShare(int /*width*/,
+                                           int /*height*/,
+                                           int /*targetFps*/,
+                                           std::function<void(BackendResult<Unit>)> cb) {
+        cb(BackendResult<Unit>::ok(Unit{}));
+    }
+    virtual bool pushCallScreenFrameRgba(int /*width*/,
+                                         int /*height*/,
+                                         int /*stride*/,
+                                         const std::uint8_t * /*rgba*/,
+                                         std::size_t /*byteLength*/) {
+        return false;
+    }
+    virtual void stopCallMediaScreenShare(std::function<void(BackendResult<Unit>)> cb) {
+        cb(BackendResult<Unit>::ok(Unit{}));
+    }
+    virtual void listCallMediaAudioDevices(std::function<void(BackendResult<CallAudioDevicesDto>)> cb) {
+        cb(BackendResult<CallAudioDevicesDto>::ok(CallAudioDevicesDto{}));
+    }
+    virtual void setCallMediaAudioInput(const QString & /*deviceId*/,
+                                        std::function<void(BackendResult<Unit>)> cb) {
+        cb(BackendResult<Unit>::ok(Unit{}));
+    }
+    virtual void setCallMediaAudioOutput(const QString & /*deviceId*/,
+                                         std::function<void(BackendResult<Unit>)> cb) {
+        cb(BackendResult<Unit>::ok(Unit{}));
+    }
+    virtual CallMediaSnapshotDto callMediaSnapshot() const { return {}; }
+    virtual QVector<CallVideoFrameDto> pollCallVideoFrames() { return {}; }
+
     virtual PushRouteTargetDto routePushUrl(const QString &rawUrl, const QString & /*homeserverUrl*/) const {
         if (rawUrl.startsWith(QLatin1String("https://")) || rawUrl.startsWith(QLatin1String("http://"))) {
             return {PushRouteKind::OpenExternalUrl, {}, rawUrl};
@@ -249,6 +336,10 @@ signals:
     void membersUpdated(const QString &roomId);
     void sessionChanged(bool authenticated);
     void loginFailed(BackendError error);
+    void callStateChanged(const QString &roomId, bool callActive);
+    void incomingCallReceived(const alkemio::bridge::IncomingCallDto &incoming);
+    void callDeclinedReceived(const QString &roomId, const QString &callId, const QString &declinerId);
+    void callMediaChanged();
 };
 
 } // namespace alkemio::bridge

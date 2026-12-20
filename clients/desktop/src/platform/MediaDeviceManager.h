@@ -1,9 +1,12 @@
 #pragma once
 
+#include "bridge/BackendTypes.h"
+
 #include <QMediaDevices>
 #include <QObject>
 #include <QString>
 #include <QVariantList>
+#include <QVector>
 
 namespace alkemio::platform {
 
@@ -43,6 +46,12 @@ public:
     Q_INVOKABLE void selectAudioOutput(const QString &deviceId);
     Q_INVOKABLE void selectVideoInput(const QString &deviceId);
 
+    /// Override audio input/output lists with authoritative WebRTC device GUIDs from
+    /// `call_media_audio_devices()` so `call_media_set_audio_input/output` receives exact GUIDs.
+    void applyExternalAudioDevices(const QVector<alkemio::bridge::CallAudioDeviceDto> &inputs,
+                                   const QVector<alkemio::bridge::CallAudioDeviceDto> &outputs);
+    void clearExternalAudioDevices();
+
 signals:
     void devicesChanged();
     void selectedDevicesChanged();
@@ -60,6 +69,7 @@ private:
     QString m_selectedAudioInputId;
     QString m_selectedAudioOutputId;
     QString m_selectedVideoInputId;
+    bool m_usingExternalAudio = false;
 };
 
 } // namespace alkemio::platform

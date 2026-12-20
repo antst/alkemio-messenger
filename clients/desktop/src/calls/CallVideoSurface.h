@@ -34,8 +34,9 @@ public:
     explicit CallVideoHub(QObject *parent = nullptr);
     ~CallVideoHub() override;
 
-    static constexpr int kMaxFrameDimension = 7680; // 8K safety ceiling
-    static constexpr std::size_t kMaxFrameBytes = 32u * 1024u * 1024u;
+    static constexpr int kMaxFrameDimension = 7680; // 8K width ceiling (matches alkemio-calls)
+    static constexpr std::uint64_t kMaxFramePixels = 7680ull * 4320ull; // 8K 16:9 pixel ceiling
+    static constexpr std::size_t kMaxFrameBytes = static_cast<std::size_t>(kMaxFramePixels * 4ull);
 
     static QString makeStreamKey(const QString &participantId, bool isScreenShare);
 
@@ -67,17 +68,21 @@ public:
                        bool isBgra = false);
 
     /// Push a planar YUV 4:2:0 (I420) frame from any thread (zero CPU RGB conversion —
-    /// Qt 6 RHI decodes `Format_YUV420P` on the GPU).
+    /// Qt 6 RHI decodes `Format_YUV420P` on the GPU). Validates explicit plane byte lengths
+    /// so truncated or malformed buffers are rejected safely.
     bool pushI420Frame(const QString &participantId,
                        bool isScreenShare,
                        int width,
                        int height,
                        const std::uint8_t *yPlane,
                        int yStride,
+                       std::size_t yByteLength,
                        const std::uint8_t *uPlane,
                        int uStride,
+                       std::size_t uByteLength,
                        const std::uint8_t *vPlane,
-                       int vStride);
+                       int vStride,
+                       std::size_t vByteLength);
 
     /// Clear a single participant track (e.g., camera turned off or screen share stopped).
     Q_INVOKABLE void clearStream(const QString &participantId, bool isScreenShare);
