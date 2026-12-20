@@ -27,10 +27,13 @@
 			<string>io.alkem.messenger</string>
 			<key>CFBundleURLSchemes</key>
 			<array>
+				<string>io.alkem.messenger</string>
 				<string>alkemio</string>
 			</array>
 		</dict>
 	</array>
+	<key>ITSAppUsesNonExemptEncryption</key>
+	<false/>
 	<key>NSCameraUsageDescription</key>
 	<string>Alkemio uses your camera for video calls and capturing photos to share in chats.</string>
 	<key>NSMicrophoneUsageDescription</key>
