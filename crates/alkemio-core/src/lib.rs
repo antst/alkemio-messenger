@@ -3859,6 +3859,10 @@ impl MessengerEngine {
         Ok(compute_effective_badge_count(summary, prefs.badge_mode))
     }
 
+    pub fn top_reaction_emojis(&self, limit: u32) -> DomainResult<Vec<String>> {
+        self.require_store()?.top_reaction_emojis(limit as usize)
+    }
+
     /// Fetches Alkemio's non-chat In-App Notifications Feed, resolving `payload.refs` display
     /// names and server-owned web `url`s, and deduplicating out any notification referencing a
     /// Matrix room already synced in local Chats.
@@ -5185,6 +5189,7 @@ impl MessengerEngine {
             let _ = rt
                 .store
                 .record_my_reaction(room_id, target, trimmed, rxn_id);
+            let _ = rt.store.record_emoji_reaction_use(trimmed);
             let _ = rt
                 .store
                 .record_observed_reactions(&[ObservedReactionSender {

@@ -589,6 +589,12 @@ pub mod ffi {
     }
 
     #[derive(Debug, Clone)]
+    pub struct CppStringListResult {
+        pub values: Vec<String>,
+        pub error: CppError,
+    }
+
+    #[derive(Debug, Clone)]
     pub struct CppAppPreferencesResult {
         pub preferences: CppAppPreferences,
         pub error: CppError,
@@ -763,6 +769,7 @@ pub mod ffi {
             preferences: &CppAppPreferences,
         ) -> CppAppPreferencesResult;
         fn effective_badge_count(self: &CppAlkemioClient) -> CppU32Result;
+        fn top_reaction_emojis(self: &CppAlkemioClient, limit: u32) -> CppStringListResult;
         fn list_alkemio_notifications(
             self: &CppAlkemioClient,
             first: u32,
@@ -2959,6 +2966,19 @@ impl CppAlkemioClient {
             },
             Err(err) => ffi::CppU32Result {
                 value: 0,
+                error: map_error(err),
+            },
+        }
+    }
+
+    pub fn top_reaction_emojis(&self, limit: u32) -> ffi::CppStringListResult {
+        match self.engine.top_reaction_emojis(limit) {
+            Ok(values) => ffi::CppStringListResult {
+                values,
+                error: no_error(),
+            },
+            Err(err) => ffi::CppStringListResult {
+                values: Vec::new(),
                 error: map_error(err),
             },
         }

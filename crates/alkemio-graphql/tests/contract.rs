@@ -647,3 +647,50 @@ async fn graphql_resolve_notification_refs_tolerates_partial_errors_and_chunks_o
     );
     assert!(!resolved.contains_key(&forbidden_id));
 }
+
+#[tokio::test]
+async fn graphql_notifications_accepts_null_total_count_matching_prod_alkemio() {
+    let notif_id = Uuid::new_v4();
+    let (base, _recorded) = mock_gql(move |_req| {
+        (
+            200,
+            json!({
+                "data": {
+                    "notifications": {
+                        "totalCount": null,
+                        "pageInfo": { "hasNextPage": false, "endCursor": null },
+                        "edges": [
+                            {
+                                "cursor": "c1",
+                                "node": {
+                                    "id": notif_id.to_string(),
+                                    "type": "challenge_invite",
+                                    "category": "INVITATION",
+                                    "payload": null,
+                                    "state": "UNREAD",
+                                    "createdAt": "2026-12-20T09:00:00Z",
+                                    "readAt": null,
+                                    "messageText": null,
+                                    "messageMediaKind": null
+                                }
+                            }
+                        ]
+                    }
+                }
+            }),
+        )
+    })
+    .await;
+
+    let client = AlkemioGraphqlClient::new(
+        reqwest::Client::new(),
+        base,
+        Arc::new(StaticToken("gql-jwt-null-count".into())),
+    );
+    let page = client.list_notifications(20, None).await.unwrap();
+    assert_eq!(page.total_count, 0);
+    assert!(!page.has_next_page);
+    assert_eq!(page.items.len(), 1);
+    assert_eq!(page.items[0].id, notif_id);
+    assert!(page.items[0].payload.is_null());
+}

@@ -234,6 +234,12 @@ CREATE TABLE IF NOT EXISTS app_preferences (
     updated_at_ms INTEGER NOT NULL DEFAULT 0
 );
 
+CREATE TABLE IF NOT EXISTS emoji_reaction_usage (
+    emoji_key TEXT PRIMARY KEY,
+    use_count INTEGER NOT NULL DEFAULT 0,
+    last_used_ms INTEGER NOT NULL DEFAULT 0
+);
+
 CREATE TABLE IF NOT EXISTS room_event_write_revs (
     room_id TEXT NOT NULL,
     event_id TEXT NOT NULL,
@@ -4478,6 +4484,81 @@ impl LocalStore {
         )
         .map_err(sql_err)?;
         Ok(prefs.clone())
+    }
+
+    /// Increments local reaction-emoji usage frequency so quick-reaction toolbars and context
+    /// menus surface the user's most-used emojis first (matching Discord / Telegram).
+    pub fn record_emoji_reaction_use(&self, emoji_key: &str) -> DomainResult<()> {
+        let trimmed = emoji_key.trim();
+        if trimmed.is_empty() {
+            return Ok(());
+        }
+        let conn = self.lock()?;
+        let now = now_ms();
+        conn.execute(
+            r#"
+            INSERT INTO emoji_reaction_usage (emoji_key, use_count, last_used_ms)
+            VALUES (?1, 1, ?2)
+            ON CONFLICT(emoji_key) DO UPDATE SET
+                use_count = emoji_reaction_usage.use_count + 1,
+                last_used_ms = excluded.last_used_ms
+            "#,
+            params![trimmed, now],
+        )
+        .map_err(sql_err)?;
+        Ok(())
+    }
+
+    /// Returns up to `limit` quick-reaction emojis ordered by personal usage frequency
+    /// (falling back to historical `room_my_reactions` counts if `emoji_reaction_usage` is
+    /// empty, then filling remaining slots with standard defaults without duplicates).
+    pub fn top_reaction_emojis(&self, limit: usize) -> DomainResult<Vec<String>> {
+        const DEFAULTS: &[&str] = &["👍", "❤️", "😂", "🎉", "👀", "🔥"];
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let mut conn = self.lock_read()?;
+        let tx = conn.transaction().map_err(sql_err)?;
+        let mut out: Vec<String> = {
+            let mut stmt = tx
+                .prepare_cached(
+                    "SELECT emoji_key FROM emoji_reaction_usage \
+                     ORDER BY use_count DESC, last_used_ms DESC \
+                     LIMIT ?1",
+                )
+                .map_err(sql_err)?;
+            let rows = stmt
+                .query_map(params![limit as i64], |r| r.get::<_, String>(0))
+                .map_err(sql_err)?;
+            rows.collect::<Result<Vec<_>, _>>().map_err(sql_err)?
+        };
+        if out.is_empty() {
+            let mut stmt = tx
+                .prepare_cached(
+                    "SELECT emoji_key, COUNT(*) AS cnt \
+                     FROM room_my_reactions \
+                     GROUP BY emoji_key \
+                     ORDER BY cnt DESC, emoji_key ASC \
+                     LIMIT ?1",
+                )
+                .map_err(sql_err)?;
+            let rows = stmt
+                .query_map(params![limit as i64], |r| r.get::<_, String>(0))
+                .map_err(sql_err)?;
+            out = rows.collect::<Result<Vec<_>, _>>().map_err(sql_err)?;
+        }
+        let _ = tx.finish();
+
+        for &fallback in DEFAULTS {
+            if out.len() >= limit {
+                break;
+            }
+            if !out.iter().any(|e| e == fallback) {
+                out.push(fallback.to_string());
+            }
+        }
+        out.truncate(limit);
+        Ok(out)
     }
 
     pub fn list_chat_folders(&self) -> DomainResult<Vec<ChatFolderSummary>> {
@@ -16162,5 +16243,47 @@ mod tests {
             elapsed < std::time::Duration::from_millis(250),
             "WAL reader must never block behind active writer mutex/tx (took {elapsed:?})"
         );
+    }
+
+    #[test]
+    fn top_reaction_emojis_orders_by_frequency_and_fills_defaults() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = LocalStore::open(dir.path(), 1024 * 1024).unwrap();
+
+        // Cold start returns defaults without duplicates.
+        assert_eq!(
+            store.top_reaction_emojis(6).unwrap(),
+            vec!["👍", "❤️", "😂", "🎉", "👀", "🔥"]
+        );
+
+        // Existing `room_my_reactions` seeds frequency before explicit usage rows exist.
+        let room = RoomId(Uuid::new_v4());
+        store
+            .record_my_reaction(
+                room,
+                MessageId(Uuid::new_v4()),
+                "🚀",
+                MessageId(Uuid::new_v4()),
+            )
+            .unwrap();
+        store
+            .record_my_reaction(
+                room,
+                MessageId(Uuid::new_v4()),
+                "🚀",
+                MessageId(Uuid::new_v4()),
+            )
+            .unwrap();
+        let seeded = store.top_reaction_emojis(3).unwrap();
+        assert_eq!(seeded, vec!["🚀", "👍", "❤️"]);
+
+        // Explicit usage increments rank highest-frequency emojis first.
+        store.record_emoji_reaction_use("🙌").unwrap();
+        store.record_emoji_reaction_use("🙌").unwrap();
+        store.record_emoji_reaction_use("🙌").unwrap();
+        store.record_emoji_reaction_use("🔥").unwrap();
+        store.record_emoji_reaction_use("🔥").unwrap();
+        let top = store.top_reaction_emojis(6).unwrap();
+        assert_eq!(top, vec!["🙌", "🔥", "👍", "❤️", "😂", "🎉"]);
     }
 }

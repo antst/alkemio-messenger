@@ -608,27 +608,27 @@ impl AlkemioGraphqlClient {
 
         #[derive(Deserialize)]
         struct Data {
-            notifications: Connection,
+            notifications: Option<Connection>,
         }
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase")]
         struct Connection {
             #[serde(default)]
-            total_count: u32,
-            page_info: PageInfo,
+            total_count: Option<u32>,
+            page_info: Option<PageInfo>,
             #[serde(default)]
-            edges: Vec<Edge>,
+            edges: Option<Vec<Edge>>,
         }
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase")]
         struct PageInfo {
             #[serde(default)]
-            has_next_page: bool,
+            has_next_page: Option<bool>,
             end_cursor: Option<String>,
         }
         #[derive(Deserialize)]
         struct Edge {
-            node: WireNotification,
+            node: Option<WireNotification>,
         }
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase")]
@@ -638,10 +638,10 @@ impl AlkemioGraphqlClient {
             kind: String,
             category: String,
             #[serde(default)]
-            payload: serde_json::Value,
+            payload: Option<serde_json::Value>,
             state: String,
             #[serde(default)]
-            created_at: String,
+            created_at: Option<String>,
             read_at: Option<String>,
             message_text: Option<String>,
             message_media_kind: Option<String>,
@@ -657,26 +657,37 @@ impl AlkemioGraphqlClient {
             )
             .await?;
 
+        let Some(conn) = data.notifications else {
+            return Ok(RawNotificationsPage {
+                items: Vec::new(),
+                end_cursor: None,
+                has_next_page: false,
+                total_count: 0,
+            });
+        };
+
+        let page_info = conn.page_info;
         Ok(RawNotificationsPage {
-            items: data
-                .notifications
+            items: conn
                 .edges
+                .unwrap_or_default()
                 .into_iter()
-                .map(|e| RawNotificationNode {
-                    id: e.node.id,
-                    kind: e.node.kind,
-                    category: e.node.category,
-                    payload: e.node.payload,
-                    state: e.node.state,
-                    created_at: e.node.created_at,
-                    read_at: e.node.read_at,
-                    message_text: e.node.message_text,
-                    message_media_kind: e.node.message_media_kind,
+                .filter_map(|e| e.node)
+                .map(|n| RawNotificationNode {
+                    id: n.id,
+                    kind: n.kind,
+                    category: n.category,
+                    payload: n.payload.unwrap_or(serde_json::Value::Null),
+                    state: n.state,
+                    created_at: n.created_at.unwrap_or_default(),
+                    read_at: n.read_at,
+                    message_text: n.message_text,
+                    message_media_kind: n.message_media_kind,
                 })
                 .collect(),
-            end_cursor: data.notifications.page_info.end_cursor,
-            has_next_page: data.notifications.page_info.has_next_page,
-            total_count: data.notifications.total_count,
+            end_cursor: page_info.as_ref().and_then(|p| p.end_cursor.clone()),
+            has_next_page: page_info.and_then(|p| p.has_next_page).unwrap_or(false),
+            total_count: conn.total_count.unwrap_or(0),
         })
     }
 
@@ -699,7 +710,7 @@ impl AlkemioGraphqlClient {
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase")]
         struct Data {
-            mark_notifications: ViewerUnreadWrap,
+            mark_notifications: Option<ViewerUnreadWrap>,
         }
         #[derive(Deserialize)]
         struct ViewerUnreadWrap {
@@ -707,15 +718,15 @@ impl AlkemioGraphqlClient {
         }
         #[derive(Deserialize)]
         struct UnreadCount {
-            notifications: u32,
+            notifications: Option<u32>,
         }
 
         let id_strings: Vec<String> = ids.iter().map(Uuid::to_string).collect();
         let data: Data = self.execute(MUTATION, json!({ "ids": id_strings })).await?;
         Ok(data
             .mark_notifications
-            .unread
-            .map(|u| u.notifications)
+            .and_then(|v| v.unread)
+            .and_then(|u| u.notifications)
             .unwrap_or(0))
     }
 

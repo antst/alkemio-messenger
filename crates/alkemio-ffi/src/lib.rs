@@ -2078,6 +2078,10 @@ impl AlkemioClient {
         Ok(self.engine.effective_badge_count()?)
     }
 
+    pub fn top_reaction_emojis(&self, limit: u32) -> Result<Vec<String>, FfiError> {
+        Ok(self.engine.top_reaction_emojis(limit)?)
+    }
+
     pub async fn list_alkemio_notifications(
         &self,
         first: u32,
