@@ -99,6 +99,11 @@ public struct AdaptiveMessengerShellView: View {
                 syncCompactPathFromSelectedRoom(for: breakpoint)
                 reportActiveFocusedRoom(for: breakpoint)
             }
+            .task(id: store.sessionState) {
+                if store.sessionState == .signedIn, store.myProfile == nil {
+                    await store.loadMyProfile(silent: true)
+                }
+            }
             .onChange(of: compactNavigationPath) { _, nextPath in
                 if breakpoint == .compact, nextPath.isEmpty, store.selectedRoomId != nil {
                     store.deselectRoom()
