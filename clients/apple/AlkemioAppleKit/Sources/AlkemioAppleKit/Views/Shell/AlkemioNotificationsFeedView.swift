@@ -24,11 +24,24 @@ public enum AlkemioFeedFilter: String, CaseIterable, Identifiable, Sendable {
 public struct AlkemioNotificationsFeedView: View {
     @Bindable var store: MessengerStore
     @Environment(\.openURL) private var openURL
+    @Environment(\.dismiss) private var dismiss
+    #if os(iOS)
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    #endif
     @State private var filter: AlkemioFeedFilter = .all
+    private let showCloseButton: Bool
+    private let titleOverride: String?
 
-    public init(store: MessengerStore, initialFilter: AlkemioFeedFilter = .all) {
+    public init(
+        store: MessengerStore,
+        initialFilter: AlkemioFeedFilter = .all,
+        showCloseButton: Bool = true,
+        titleOverride: String? = nil
+    ) {
         self.store = store
         self._filter = State(initialValue: initialFilter)
+        self.showCloseButton = showCloseButton
+        self.titleOverride = titleOverride
     }
 
     public static func filteredItems(
@@ -62,8 +75,13 @@ public struct AlkemioNotificationsFeedView: View {
 
             feedBody
         }
-        .frame(width: 380)
-        .frame(maxHeight: .infinity)
+        .frame(maxWidth: {
+            #if os(iOS)
+            horizontalSizeClass == .compact ? .infinity : 380
+            #else
+            380
+            #endif
+        }(), maxHeight: .infinity)
         .background(ClarityTokens.Colors.surfaceSidebar)
         .task(id: store.sessionEpoch) {
             if store.alkemioNotifications.isEmpty && !store.isLoadingAlkemioNotifications {
@@ -74,7 +92,7 @@ public struct AlkemioNotificationsFeedView: View {
 
     private var feedHeader: some View {
         HStack(spacing: ClarityTokens.Space.s8) {
-            Text(ClarityStrings.feedTitle)
+            Text(titleOverride ?? ClarityStrings.feedTitle)
                 .font(ClarityTokens.Typography.title.font)
                 .foregroundStyle(ClarityTokens.Colors.textPrimary)
             Spacer()
@@ -86,13 +104,16 @@ public struct AlkemioNotificationsFeedView: View {
                 .font(ClarityTokens.Typography.caption.font.weight(.semibold))
                 .foregroundStyle(ClarityTokens.Colors.accent)
             }
-            ClarityIconButton(
-                icon: .actionClose,
-                size: 15,
-                buttonSize: 28,
-                helpText: "Close"
-            ) {
-                store.showAlkemioNotificationsFeed = false
+            if showCloseButton {
+                ClarityIconButton(
+                    icon: .actionClose,
+                    size: 15,
+                    buttonSize: 28,
+                    helpText: "Close"
+                ) {
+                    store.showAlkemioNotificationsFeed = false
+                    dismiss()
+                }
             }
         }
         .padding(.horizontal, ClarityTokens.Space.s16)

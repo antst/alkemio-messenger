@@ -440,7 +440,13 @@ public struct SettingsSheetView: View {
 
             settingsCard {
                 settingsToggleRow(
-                    title: ClarityStrings.settingsNotificationsEnabled,
+                    title: {
+                        #if os(iOS)
+                        return "Enable notifications"
+                        #else
+                        return ClarityStrings.settingsNotificationsEnabled
+                        #endif
+                    }(),
                     isOn: prefBinding(\.notificationsEnabled)
                 )
                 cardDivider
@@ -451,7 +457,8 @@ public struct SettingsSheetView: View {
                         Text(ClarityStrings.settingsNotificationsScopeOff).tag(FfiNotificationScope.nothing)
                     }
                     .labelsHidden()
-                    .frame(width: 175)
+                    .frame(width: isCompactLayout ? nil : 175)
+                    .fixedSize(horizontal: isCompactLayout, vertical: false)
                     .disabled(!store.appPreferences.notificationsEnabled)
                 }
                 cardDivider
@@ -468,7 +475,8 @@ public struct SettingsSheetView: View {
                         Text(ClarityStrings.settingsBadgeModeOff).tag(FfiAppBadgeMode.off)
                     }
                     .labelsHidden()
-                    .frame(width: 175)
+                    .frame(width: isCompactLayout ? nil : 175)
+                    .fixedSize(horizontal: isCompactLayout, vertical: false)
                 }
             }
 
@@ -488,7 +496,8 @@ public struct SettingsSheetView: View {
                             Text(ClarityStrings.settingsNotificationsSoundNone).tag(FfiNotificationSound.none)
                         }
                         .labelsHidden()
-                        .frame(width: 155)
+                        .frame(width: isCompactLayout ? nil : 155)
+                        .fixedSize(horizontal: isCompactLayout, vertical: false)
                         .disabled(!store.appPreferences.playSound)
 
                         #if os(macOS)

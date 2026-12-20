@@ -2,9 +2,10 @@ import AlkemioFFI
 import SwiftUI
 import UniformTypeIdentifiers
 
-/// Compact phone bottom navigation tabs (§8.4 locked user decision: 2 tabs — `Chats` + `Settings`).
+/// Compact phone bottom navigation tabs (`Chats`, `Activity`, `Settings`).
 public enum MobileRootTab: String, CaseIterable, Identifiable, Sendable {
     case chats
+    case activity
     case settings
 
     public var id: String { rawValue }
@@ -12,6 +13,7 @@ public enum MobileRootTab: String, CaseIterable, Identifiable, Sendable {
     public var title: String {
         switch self {
         case .chats: return ClarityStrings.navChats
+        case .activity: return "Activity"
         case .settings: return ClarityStrings.navSettings
         }
     }
@@ -19,6 +21,7 @@ public enum MobileRootTab: String, CaseIterable, Identifiable, Sendable {
     public var icon: ClarityIcon {
         switch self {
         case .chats: return .navChats
+        case .activity: return .navActivity
         case .settings: return .navSettings
         }
     }
@@ -50,7 +53,6 @@ public struct AdaptiveMessengerShellView: View {
     @State private var readBySheetReaders: [FfiMessageReader]?
     @State private var emojiPickerTargetItem: FfiTimelineItem?
     @State private var showMobileFileImporter: Bool = false
-    @State private var showNotificationsSheet: Bool = false
 
     public init(
         store: MessengerStore,
@@ -160,9 +162,6 @@ public struct AdaptiveMessengerShellView: View {
                 .presentationDragIndicator(.visible)
             }
         }
-        .sheet(isPresented: $showNotificationsSheet) {
-            AlkemioNotificationsFeedView(store: store)
-        }
         .fileImporter(
             isPresented: $showMobileFileImporter,
             allowedContentTypes: [.item],
@@ -240,20 +239,29 @@ public struct AdaptiveMessengerShellView: View {
             if store.callSurfaceMode == .stage {
                 MobileCallStageView(store: store, fixedElapsedSeconds: fixedCallElapsedSeconds)
             } else {
-                NavigationStack(path: $compactNavigationPath) {
-                    VStack(spacing: 0) {
-                        if selectedTab == .chats {
+                VStack(spacing: 0) {
+                    switch selectedTab {
+                    case .chats:
+                        NavigationStack(path: $compactNavigationPath) {
                             compactChatsTabView
-                        } else {
-                            compactSettingsTabView
+                                #if os(iOS)
+                                .toolbar(.hidden, for: .navigationBar)
+                                #endif
+                                .navigationDestination(for: String.self) { roomId in
+                                    compactPushedTimelineView(roomId: roomId)
+                                }
                         }
-                        compactBottomTabBar
+                    case .activity:
+                        AlkemioNotificationsFeedView(
+                            store: store,
+                            showCloseButton: false,
+                            titleOverride: "Alkemio Activity"
+                        )
+                    case .settings:
+                        compactSettingsTabView
                     }
-                    #if os(iOS)
-                    .toolbar(.hidden, for: .navigationBar)
-                    #endif
-                    .navigationDestination(for: String.self) { roomId in
-                        compactPushedTimelineView(roomId: roomId)
+                    if selectedTab != .chats || compactNavigationPath.isEmpty {
+                        compactBottomTabBar
                     }
                 }
             }
@@ -319,27 +327,6 @@ public struct AdaptiveMessengerShellView: View {
                     .foregroundStyle(ClarityTokens.Colors.textPrimary)
 
                 Spacer()
-
-                Button {
-                    showNotificationsSheet = true
-                    Task { await store.loadAlkemioNotifications(reset: true) }
-                } label: {
-                    ZStack(alignment: .topTrailing) {
-                        ClarityIconView(.navActivity, size: 19, lineWidth: 1.8)
-                            .foregroundStyle(ClarityTokens.Colors.textSecondary)
-                            .frame(width: 44, height: 44)
-                        if store.alkemioNotificationsUnreadCount > 0 {
-                            ClarityCountBadge(
-                                count: Int(store.alkemioNotificationsUnreadCount),
-                                isMuted: false
-                            )
-                            .offset(x: -2, y: 4)
-                        }
-                    }
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel(ClarityStrings.a11yOpenNotifications)
 
                 Button {
                     store.showNewChatSheet = true
@@ -666,6 +653,9 @@ public struct AdaptiveMessengerShellView: View {
                     Button {
                         MobileHaptics.selection()
                         selectedTab = tab
+                        if tab == .activity && store.alkemioNotifications.isEmpty && !store.isLoadingAlkemioNotifications {
+                            Task { await store.loadAlkemioNotifications(reset: true) }
+                        }
                     } label: {
                         VStack(spacing: 4) {
                             ZStack(alignment: .topTrailing) {
@@ -675,6 +665,9 @@ public struct AdaptiveMessengerShellView: View {
                                     )
                                 if tab == .chats && store.effectiveBadgeCount > 0 {
                                     ClarityCountBadge(count: Int(store.effectiveBadgeCount), isMuted: false)
+                                        .offset(x: 10, y: -5)
+                                } else if tab == .activity && store.alkemioNotificationsUnreadCount > 0 {
+                                    ClarityCountBadge(count: Int(store.alkemioNotificationsUnreadCount), isMuted: false)
                                         .offset(x: 10, y: -5)
                                 }
                             }

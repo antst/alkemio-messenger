@@ -60,9 +60,9 @@ final class WPM4aTests: XCTestCase {
         }
     }
 
-    func testMobileRootTabsAreStrictlyChatsAndSettings() {
-        XCTAssertEqual(MobileRootTab.allCases, [.chats, .settings])
-        XCTAssertEqual(MobileRootTab.allCases.count, 2)
+    func testMobileRootTabsAreChatsActivityAndSettings() {
+        XCTAssertEqual(MobileRootTab.allCases, [.chats, .activity, .settings])
+        XCTAssertEqual(MobileRootTab.allCases.count, 3)
     }
 
     func testReadByPopoverHeightFitsOneToEightRowsAndClampsAboveEight() {
