@@ -160,4 +160,28 @@ QVariantList FolderListModel::customFoldersList() const {
     return out;
 }
 
+QVariantList FolderListModel::allFoldersList() const {
+    QVariantList out;
+    out.reserve(m_visibleFolders.size());
+    for (const auto &f : m_visibleFolders) {
+        QVariantMap m;
+        m.insert(QStringLiteral("folderId"), f.id);
+        m.insert(QStringLiteral("kind"), kindToString(f.kind));
+        m.insert(QStringLiteral("title"), localizedTitleForFolder(f));
+        m.insert(QStringLiteral("iconEmoji"), f.iconEmoji);
+        m.insert(QStringLiteral("isCustom"), f.kind == ChatFolderKind::Custom);
+        out.append(m);
+    }
+    return out;
+}
+
+QStringList FolderListModel::orderedFolderIds() const {
+    QStringList ids;
+    ids.reserve(m_visibleFolders.size());
+    for (const auto &f : m_visibleFolders) {
+        ids.append(f.id);
+    }
+    return ids;
+}
+
 } // namespace alkemio::bridge

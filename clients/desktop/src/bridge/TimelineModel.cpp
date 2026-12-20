@@ -37,6 +37,8 @@ QVariant TimelineModel::data(const QModelIndex &index, int role) const {
     case TimestampMsRole: return static_cast<qint64>(item.timestampMs);
     case TimeTextRole: return formatTimeText(item.timestampMs);
     case BodyPlainRole: return item.bodyPlain;
+    case DisplayBodyPlainRole:
+        return item.displayBodyPlain.isEmpty() ? item.bodyPlain : item.displayBodyPlain;
     case MediaMxcUriRole: return item.mediaMxcUri;
     case MediaFriendlyLabelRole:
         return UserFacingError::friendlyMimeLabel(item.mediaMimeType, item.isVoiceNote);
@@ -61,6 +63,7 @@ QVariant TimelineModel::data(const QModelIndex &index, int role) const {
     case ReplyToIdRole: return item.replyToId;
     case ReplyPreviewSenderRole: return item.replyPreviewSender;
     case ReplyPreviewSnippetRole: return item.replyPreviewSnippet;
+    case ReplyQuoteExcerptRole: return item.replyQuoteExcerpt;
     case ThreadReplyCountRole: return static_cast<int>(item.threadReplyCount);
     case ReactionsRole: {
         QVariantList list;
@@ -82,6 +85,7 @@ QVariant TimelineModel::data(const QModelIndex &index, int role) const {
         case SendState::Failed: return QStringLiteral("failed");
         }
         return QStringLiteral("sent");
+    case IsReadByPeerRole: return item.isReadByPeer;
     case IsGroupStartRole: return flags.isGroupStart;
     case ShowDateSeparatorRole: return flags.showDateSeparator;
     case DateLabelRole: return flags.dateLabel;
@@ -102,6 +106,7 @@ QHash<int, QByteArray> TimelineModel::roleNames() const {
         {TimestampMsRole, "timestampMs"},
         {TimeTextRole, "timeText"},
         {BodyPlainRole, "bodyPlain"},
+        {DisplayBodyPlainRole, "displayBodyPlain"},
         {MediaMxcUriRole, "mediaMxcUri"},
         {MediaFriendlyLabelRole, "mediaFriendlyLabel"},
         {MediaFilenameRole, "mediaFilename"},
@@ -118,9 +123,11 @@ QHash<int, QByteArray> TimelineModel::roleNames() const {
         {ReplyToIdRole, "replyToId"},
         {ReplyPreviewSenderRole, "replyPreviewSender"},
         {ReplyPreviewSnippetRole, "replyPreviewSnippet"},
+        {ReplyQuoteExcerptRole, "replyQuoteExcerpt"},
         {ThreadReplyCountRole, "threadReplyCount"},
         {ReactionsRole, "reactions"},
         {SendStateRole, "sendState"},
+        {IsReadByPeerRole, "isReadByPeer"},
         {IsGroupStartRole, "isGroupStart"},
         {ShowDateSeparatorRole, "showDateSeparator"},
         {DateLabelRole, "dateLabel"},
@@ -199,7 +206,12 @@ QVariantMap TimelineModel::messageInfo(const QString &messageId) const {
         {QStringLiteral("messageId"), it.id},
         {QStringLiteral("senderName"), it.senderName},
         {QStringLiteral("bodyPlain"), it.bodyPlain},
+        {QStringLiteral("displayBodyPlain"), it.displayBodyPlain.isEmpty() ? it.bodyPlain : it.displayBodyPlain},
+        {QStringLiteral("replyPreviewSender"), it.replyPreviewSender},
+        {QStringLiteral("replyPreviewSnippet"), it.replyPreviewSnippet},
+        {QStringLiteral("replyQuoteExcerpt"), it.replyQuoteExcerpt},
         {QStringLiteral("isSelf"), it.isSelf},
+        {QStringLiteral("isReadByPeer"), it.isReadByPeer},
     };
 }
 

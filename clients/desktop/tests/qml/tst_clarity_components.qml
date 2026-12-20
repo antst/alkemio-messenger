@@ -128,6 +128,7 @@ Item {
         property string lastSubmittedText: ""
         property int activatedSwitcherIndex: -1
         property string lastSwitcherQuery: ""
+        property var lastReorderedFolderIds: []
         signal composerActionChanged()
 
         property var folders: [
@@ -141,6 +142,7 @@ Item {
         ]
 
         function selectFolder(fid) { selectedFolderId = fid }
+        function reorderChatFolders(ids) { lastReorderedFolderIds = ids }
         function searchQuickSwitcher(q) { lastSwitcherQuery = q }
         function activateQuickSwitcherIndex(idx) { activatedSwitcherIndex = idx }
         function updatePreference(k, v) {}
@@ -272,6 +274,10 @@ Item {
 
     ReactorFlyout {
         id: reactorFlyout
+    }
+
+    ReadByPopover {
+        id: readByPopoverProbe
     }
 
     MediaLightboxOverlay {
@@ -529,17 +535,48 @@ Item {
                 { source: "", width: 1200, height: 800, senderName: "Liam Patel", dateText: "Yesterday" }
             ], 0)
             compare(lightbox.open, true)
+            compare(lightbox.clip, true)
             compare(lightbox.currentIndex, 0)
             verify(lightbox.zoomScale < 1.0)
 
+            // Controls stay pinned to window & above mediaFrame from fit through 100%-400% zoom
+            const mediaFrame = findChild(lightbox, "lightboxMediaFrame")
+            const controlsHud = findChild(lightbox, "lightboxControlsHud")
+            const senderHud = findChild(lightbox, "lightboxSenderHud")
+            const bottomHud = findChild(lightbox, "lightboxBottomHud")
+            verify(mediaFrame !== null && controlsHud !== null && senderHud !== null && bottomHud !== null)
+            verify(controlsHud.z > mediaFrame.z)
+            verify(senderHud.z > mediaFrame.z)
+            verify(bottomHud.z > mediaFrame.z)
+            const fitControlsX = controlsHud.x
+            const fitControlsY = controlsHud.y
+            const fitBottomY = bottomHud.y
+
             lightbox.toggleFitAndActual()
             compare(lightbox.zoomScale, 1.0)
+            compare(controlsHud.x, fitControlsX)
+            compare(controlsHud.y, fitControlsY)
+            compare(bottomHud.y, fitBottomY)
+
+            lightbox.setZoom(4.0)
+            compare(lightbox.zoomScale, 4.0)
+            compare(controlsHud.x, fitControlsX)
+            compare(controlsHud.y, fitControlsY)
+            compare(bottomHud.y, fitBottomY)
+
+            lightbox.toggleFitAndActual()
+            verify(lightbox.zoomScale < 1.0)
 
             lightbox.stepCarousel(1)
             compare(lightbox.currentIndex, 1)
             verify(lightbox.zoomScale <= 1.0)
 
-            lightbox.close()
+            // Esc closes Lightbox even when background composer TextArea holds focus (WindowShortcut)
+            const composerField = findChild(composerProbe, "composerTextArea")
+            verify(composerField !== null)
+            composerField.forceActiveFocus()
+            waitForRendering(lightbox)
+            keyClick(Qt.Key_Escape)
             compare(lightbox.open, false)
         }
 
@@ -779,6 +816,14 @@ Item {
             compare(callStageProbe.visible, true)
             compare(minimizedCallProbe.visible, false)
 
+            // WP-M6a: Live VideoOutput surfaces & Audio/Video Device Switcher exist in CallStage
+            const shareVideo = findChild(callStageProbe, "callShareVideoOutput")
+            const devicesBtn = findChild(callStageProbe, "callHudDevicesBtn")
+            const deviceFlyout = findChild(callStageProbe, "callDeviceFlyout")
+            verify(shareVideo !== null)
+            verify(devicesBtn !== null)
+            verify(deviceFlyout !== null)
+
             mockApp.minimizeCallStage()
             compare(callStageProbe.visible, false)
             compare(minimizedCallProbe.visible, true)
@@ -801,6 +846,47 @@ Item {
             compare(title.text, ClarityStrings.inspectorThread)
             compare(sub.text, "in Product Design & Launch · 3 replies")
             threadInspectorProbe.visible = false
+        }
+
+        function test_read_by_popover_and_folder_reorder() {
+            // 1. ReadByPopover renders header count, 3 reader rows without scroll, and empty state
+            readByPopoverProbe.openForReaders(a11yBtn, "msg-core-5", [
+                { actorId: "a1", displayName: "Maya Lin", avatarMxc: "", avatarMonogram: "ML", avatarColorIndex: 1, timeText: "14:25" },
+                { actorId: "a2", displayName: "Liam Patel", avatarMxc: "", avatarMonogram: "LP", avatarColorIndex: 2, timeText: "14:22" },
+                { actorId: "a3", displayName: "Noah Kim", avatarMxc: "", avatarMonogram: "NK", avatarColorIndex: 4, timeText: "14:20" }
+            ])
+            compare(readByPopoverProbe.visible, true)
+            const hdr = findChild(readByPopoverProbe, "readByHeaderTitle")
+            const list = findChild(readByPopoverProbe, "readByListView")
+            compare(hdr.text, ClarityStrings.format(ClarityStrings.timelineReadByTitle, { count: 3 }))
+            compare(list.count, 3)
+            compare(list.interactive, false)
+
+            readByPopoverProbe.openForReaders(a11yBtn, "msg-empty", [])
+            const emptyLbl = findChild(readByPopoverProbe, "readByEmptyLabel")
+            compare(emptyLbl.visible, true)
+            compare(emptyLbl.text, ClarityStrings.timelineReadByEmpty)
+            readByPopoverProbe.close()
+
+            // 2. FolderStrip drag reorder moves custom folder ahead of built-in "All"
+            folderStripProbe.commitFolderDragReorder(2, 0)
+            compare(mockApp.lastReorderedFolderIds.length, 3)
+            compare(mockApp.lastReorderedFolderIds[0], "folder-launch")
+            compare(mockApp.lastReorderedFolderIds[1], "all")
+            compare(mockApp.lastReorderedFolderIds[2], "unread")
+
+            // 3. Mouse-wheel vertical delta scrolls FolderStrip horizontally & clamps cleanly
+            const savedW = folderStripProbe.width
+            folderStripProbe.width = 110
+            waitForRendering(folderStripProbe)
+            const flick = findChild(folderStripProbe, "folderStripFlickable")
+            verify(flick !== null)
+            compare(flick.contentX, 0)
+            folderStripProbe.scrollByWheelDelta(0, -120)
+            verify(flick.contentX > 0)
+            folderStripProbe.scrollByWheelDelta(0, 1200)
+            compare(flick.contentX, 0)
+            folderStripProbe.width = savedW
         }
     }
 }

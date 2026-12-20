@@ -1,6 +1,7 @@
 import QtQuick 6.8
 import QtQuick.Controls
 import QtQuick.Layouts
+import QtMultimedia
 import Alkemio.Clarity
 
 // Full-window Clarity Calls Stage (ADR-0013 / Slice 6 / WP-UI6):
@@ -19,6 +20,34 @@ Rectangle {
     readonly property int gridColumns: (appController && appController.callGridColumns > 0) ? appController.callGridColumns : 2
     readonly property bool isSharing: Boolean(appController && appController.callScreenSharing)
     readonly property string sharingTitle: (appController && appController.callSharingSourceTitle) ? appController.callSharingSourceTitle : ""
+    readonly property string sharingParticipantId: (appController && appController.callSharingParticipantId) ? appController.callSharingParticipantId : ""
+    readonly property var videoHub: (appController && appController.callVideoHub) ? appController.callVideoHub : null
+    readonly property var mediaDevices: (appController && appController.mediaDevices) ? appController.mediaDevices : null
+    property int videoStreamEpoch: 0
+
+    function openDeviceFlyout() {
+        const inCount = (root.mediaDevices && root.mediaDevices.audioInputs) ? root.mediaDevices.audioInputs.length : 0
+        const outCount = (root.mediaDevices && root.mediaDevices.audioOutputs) ? root.mediaDevices.audioOutputs.length : 0
+        const camCount = (root.mediaDevices && root.mediaDevices.videoInputs) ? root.mediaDevices.videoInputs.length : 0
+        const rowH = 34
+        const rowsH = (Math.max(1, inCount) + Math.max(1, outCount) + Math.max(1, camCount)) * rowH
+        const chromeH = 3 * 22 + 2 * 14 + ClarityTokens.space_s24 + ClarityTokens.space_s16
+        deviceFlyout.height = Math.min(440, rowsH + chromeH)
+        deviceFlyout.openAnchoredTo(deviceBtn, "top")
+    }
+
+    function openDeviceFlyoutForQa() {
+        openDeviceFlyout()
+    }
+
+    Connections {
+        target: root.videoHub
+        enabled: root.videoHub !== null
+        ignoreUnknownSignals: true
+        function onActiveStreamsChanged() {
+            root.videoStreamEpoch += 1
+        }
+    }
 
     visible: activeStage
     color: ClarityTokens.surfaceStage
@@ -30,17 +59,44 @@ Rectangle {
         property var participant: ({})
         property bool compact: false
 
+        readonly property string participantId: (participant && participant.id) ? String(participant.id) : ""
         readonly property bool speaking: Boolean(participant && participant.isSpeaking)
         readonly property bool muted: Boolean(participant && participant.isMuted)
         readonly property bool hasCamera: Boolean(participant && participant.hasCamera)
+        readonly property bool hasLiveVideo: {
+            void root.videoStreamEpoch
+            return Boolean(root.videoHub && participantId.length > 0 && root.videoHub.hasActiveFrame(participantId, false))
+        }
+        property string attachedParticipantId: ""
+
+        function syncVideoSink() {
+            if (attachedParticipantId === participantId) {
+                return
+            }
+            if (root.videoHub && attachedParticipantId.length > 0) {
+                root.videoHub.detachSink(attachedParticipantId, false, tileVideoOut.videoSink)
+            }
+            attachedParticipantId = participantId
+            if (root.videoHub && attachedParticipantId.length > 0) {
+                root.videoHub.attachSink(attachedParticipantId, false, tileVideoOut.videoSink)
+            }
+        }
+
+        Component.onCompleted: syncVideoSink()
+        onParticipantIdChanged: syncVideoSink()
+        Component.onDestruction: {
+            if (root.videoHub && attachedParticipantId.length > 0) {
+                root.videoHub.detachSink(attachedParticipantId, false, tileVideoOut.videoSink)
+            }
+        }
 
         radius: 12
         color: "#1A1D22"
         clip: true
 
-        // Subtle camera-on gradient backdrop when local/remote camera is active
+        // Subtle camera-on gradient backdrop when local/remote camera is active before first frame arrives
         Rectangle {
-            visible: tile.hasCamera
+            visible: tile.hasCamera && !tile.hasLiveVideo
             anchors.fill: parent
             radius: tile.radius
             gradient: Gradient {
@@ -49,8 +105,18 @@ Rectangle {
             }
         }
 
-        // Center 72 px (or 44 px in filmstrip) circular avatar
+        // Real Qt Multimedia live video tile surface fed by CallVideoHub (RGBA/BGRA/I420 at 30fps)
+        VideoOutput {
+            id: tileVideoOut
+            objectName: "callTileVideoOutput"
+            anchors.fill: parent
+            visible: tile.hasLiveVideo
+            fillMode: VideoOutput.PreserveAspectCrop
+        }
+
+        // Center 72 px (or 44 px in filmstrip) circular avatar (shown whenever no live video frame is active)
         ClarityAvatar {
+            visible: !tile.hasLiveVideo
             anchors.centerIn: parent
             size: tile.compact ? 44 : ClarityTokens.avatar_info
             mxcUri: (tile.participant && tile.participant.avatarMxc) ? tile.participant.avatarMxc : ""
@@ -341,6 +407,7 @@ Rectangle {
             spacing: ClarityTokens.space_s12
 
             Rectangle {
+                id: shareStageFrame
                 Layout.fillWidth: true
                 Layout.fillHeight: true
                 radius: 12
@@ -360,8 +427,53 @@ Rectangle {
                     }
                 }
 
-                // Clean macOS-parity local sharing stage status (ZERO hardcoded placeholder SVG!)
+                // Clean macOS-parity live Share Focus surface:
+                // - Renders real 30fps shared screen VideoOutput when frames arrive via CallVideoHub.
+                // - Falls back cleanly to a calm, non-repetitive status card (source title & Stop Sharing
+                //   live exclusively in the top-center sharing pill so nothing is duplicated).
+                readonly property bool hasLiveShareVideo: {
+                    void root.videoStreamEpoch
+                    return Boolean(root.videoHub && root.sharingParticipantId.length > 0 &&
+                                   root.videoHub.hasActiveFrame(root.sharingParticipantId, true))
+                }
+                property string attachedShareId: ""
+
+                function syncShareSink() {
+                    if (attachedShareId === root.sharingParticipantId) {
+                        return
+                    }
+                    if (root.videoHub && attachedShareId.length > 0) {
+                        root.videoHub.detachSink(attachedShareId, true, shareVideoOut.videoSink)
+                    }
+                    attachedShareId = root.sharingParticipantId
+                    if (root.videoHub && attachedShareId.length > 0) {
+                        root.videoHub.attachSink(attachedShareId, true, shareVideoOut.videoSink)
+                    }
+                }
+
+                Component.onCompleted: syncShareSink()
+                Connections {
+                    target: root
+                    function onSharingParticipantIdChanged() {
+                        shareStageFrame.syncShareSink()
+                    }
+                }
+                Component.onDestruction: {
+                    if (root.videoHub && attachedShareId.length > 0) {
+                        root.videoHub.detachSink(attachedShareId, true, shareVideoOut.videoSink)
+                    }
+                }
+
+                VideoOutput {
+                    id: shareVideoOut
+                    objectName: "callShareVideoOutput"
+                    anchors.fill: parent
+                    visible: shareStageFrame.hasLiveShareVideo
+                    fillMode: VideoOutput.PreserveAspectFit
+                }
+
                 ColumnLayout {
+                    visible: !shareStageFrame.hasLiveShareVideo
                     anchors.centerIn: parent
                     spacing: ClarityTokens.space_s12
 
@@ -384,9 +496,7 @@ Rectangle {
 
                     Text {
                         Layout.alignment: Qt.AlignHCenter
-                        text: ClarityStrings.format(ClarityStrings.callsYouAreSharing, {
-                            title: root.sharingTitle.length > 0 ? root.sharingTitle : "Screen"
-                        })
+                        text: qsTr("Screen share active")
                         color: "#F2F4F6"
                         font.pixelSize: ClarityTokens.fontSize_title + 2
                         font.weight: ClarityTokens.fontWeight_title
@@ -398,19 +508,11 @@ Rectangle {
                         color: "#A3ACB5"
                         font.pixelSize: ClarityTokens.fontSize_secondary
                     }
-
-                    ClarityButton {
-                        Layout.alignment: Qt.AlignHCenter
-                        Layout.topMargin: ClarityTokens.space_s4
-                        variant: "secondary"
-                        implicitHeight: 34
-                        iconSource: ClarityIcons.callScreenShareOff
-                        text: ClarityStrings.callsStopSharing
-                        onClicked: if (root.appController) root.appController.stopScreenShare()
-                    }
                 }
 
+                // Bottom-left presenter badge shown ONLY when viewing a live remote share stream
                 Rectangle {
+                    visible: shareStageFrame.hasLiveShareVideo && !root.isSharing
                     anchors.left: parent.left
                     anchors.bottom: parent.bottom
                     anchors.margins: ClarityTokens.space_s12
@@ -538,6 +640,41 @@ Rectangle {
                     Accessible.role: Accessible.Button
                     Accessible.name: parent.camOn ? ClarityStrings.callsCameraOff : ClarityStrings.callsCameraOn
                     onClicked: if (root.appController) root.appController.toggleCallCamera()
+                }
+            }
+
+            // Audio & Camera device switcher 44 px circle (live QMediaDevices picker)
+            Rectangle {
+                id: deviceBtn
+                width: 44
+                height: 44
+                radius: 22
+                color: deviceFlyout.visible ? Qt.rgba(0.18, 0.77, 0.85, 0.28)
+                                            : (deviceArea.containsMouse ? Qt.rgba(1, 1, 1, 0.18) : Qt.rgba(1, 1, 1, 0.10))
+
+                ClarityIcon {
+                    anchors.centerIn: parent
+                    iconUrl: ClarityIcons.navSettings
+                    size: 17
+                    color: deviceFlyout.visible ? "#2EC4DA" : "#F2F4F6"
+                }
+
+                MouseArea {
+                    id: deviceArea
+                    objectName: "callHudDevicesBtn"
+                    anchors.fill: parent
+                    hoverEnabled: true
+                    cursorShape: Qt.PointingHandCursor
+                    Accessible.role: Accessible.Button
+                    Accessible.name: qsTr("Audio and video devices")
+                    onClicked: {
+                        if (deviceFlyout.visible) {
+                            deviceFlyout.close()
+                        } else {
+                            if (root.mediaDevices) root.mediaDevices.refreshDevices()
+                            root.openDeviceFlyout()
+                        }
+                    }
                 }
             }
 
@@ -687,6 +824,140 @@ Rectangle {
                     Accessible.role: Accessible.Button
                     Accessible.name: ClarityStrings.callsLeave
                     onClicked: if (root.appController) root.appController.leaveCall()
+                }
+            }
+        }
+    }
+
+    // Live QMediaDevices Audio & Camera Device Switcher Flyout
+    ClarityFlyout {
+        id: deviceFlyout
+        objectName: "callDeviceFlyout"
+        width: 300
+        z: 220
+
+        Flickable {
+            anchors.fill: parent
+            clip: true
+            contentWidth: width
+            contentHeight: deviceFlyoutCol.implicitHeight
+            interactive: contentHeight > height
+
+            ColumnLayout {
+                id: deviceFlyoutCol
+                width: parent.width
+                spacing: ClarityTokens.space_s4
+
+                Text {
+                    text: qsTr("Microphone")
+                    color: ClarityTokens.textSecondary
+                    font.pixelSize: ClarityTokens.fontSize_caption
+                    font.weight: Font.DemiBold
+                }
+
+                Repeater {
+                    model: (root.mediaDevices && root.mediaDevices.audioInputs) ? root.mediaDevices.audioInputs : []
+                    ClarityButton {
+                        required property var modelData
+                        readonly property bool isSel: Boolean(root.mediaDevices && root.mediaDevices.selectedAudioInputId === modelData.id)
+                        Layout.fillWidth: true
+                        variant: "ghost"
+                        implicitHeight: 30
+                        active: isSel
+                        iconSource: isSel ? ClarityIcons.actionCheck : ClarityIcons.composerMic
+                        text: modelData.description || qsTr("Default microphone")
+                        onClicked: {
+                            if (root.mediaDevices) root.mediaDevices.selectAudioInput(modelData.id)
+                            deviceFlyout.close()
+                        }
+                    }
+                }
+
+                Text {
+                    visible: Boolean(!root.mediaDevices || !root.mediaDevices.audioInputs || root.mediaDevices.audioInputs.length === 0)
+                    text: qsTr("No microphones detected")
+                    color: ClarityTokens.textTertiary
+                    font.pixelSize: ClarityTokens.fontSize_secondary
+                }
+
+                Rectangle {
+                    Layout.fillWidth: true
+                    Layout.topMargin: ClarityTokens.space_s4
+                    Layout.bottomMargin: ClarityTokens.space_s4
+                    height: Clarity.hairline(Screen.devicePixelRatio)
+                    color: ClarityTokens.separator
+                }
+
+                Text {
+                    text: qsTr("Speaker")
+                    color: ClarityTokens.textSecondary
+                    font.pixelSize: ClarityTokens.fontSize_caption
+                    font.weight: Font.DemiBold
+                }
+
+                Repeater {
+                    model: (root.mediaDevices && root.mediaDevices.audioOutputs) ? root.mediaDevices.audioOutputs : []
+                    ClarityButton {
+                        required property var modelData
+                        readonly property bool isSel: Boolean(root.mediaDevices && root.mediaDevices.selectedAudioOutputId === modelData.id)
+                        Layout.fillWidth: true
+                        variant: "ghost"
+                        implicitHeight: 30
+                        active: isSel
+                        iconSource: isSel ? ClarityIcons.actionCheck : ClarityIcons.callSpeaker
+                        text: modelData.description || qsTr("Default speaker")
+                        onClicked: {
+                            if (root.mediaDevices) root.mediaDevices.selectAudioOutput(modelData.id)
+                            deviceFlyout.close()
+                        }
+                    }
+                }
+
+                Text {
+                    visible: Boolean(!root.mediaDevices || !root.mediaDevices.audioOutputs || root.mediaDevices.audioOutputs.length === 0)
+                    text: qsTr("No speakers detected")
+                    color: ClarityTokens.textTertiary
+                    font.pixelSize: ClarityTokens.fontSize_secondary
+                }
+
+                Rectangle {
+                    Layout.fillWidth: true
+                    Layout.topMargin: ClarityTokens.space_s4
+                    Layout.bottomMargin: ClarityTokens.space_s4
+                    height: Clarity.hairline(Screen.devicePixelRatio)
+                    color: ClarityTokens.separator
+                }
+
+                Text {
+                    text: qsTr("Camera")
+                    color: ClarityTokens.textSecondary
+                    font.pixelSize: ClarityTokens.fontSize_caption
+                    font.weight: Font.DemiBold
+                }
+
+                Repeater {
+                    model: (root.mediaDevices && root.mediaDevices.videoInputs) ? root.mediaDevices.videoInputs : []
+                    ClarityButton {
+                        required property var modelData
+                        readonly property bool isSel: Boolean(root.mediaDevices && root.mediaDevices.selectedVideoInputId === modelData.id)
+                        Layout.fillWidth: true
+                        variant: "ghost"
+                        implicitHeight: 30
+                        active: isSel
+                        iconSource: isSel ? ClarityIcons.actionCheck : ClarityIcons.callVideo
+                        text: modelData.description || qsTr("Default camera")
+                        onClicked: {
+                            if (root.mediaDevices) root.mediaDevices.selectVideoInput(modelData.id)
+                            deviceFlyout.close()
+                        }
+                    }
+                }
+
+                Text {
+                    visible: Boolean(!root.mediaDevices || !root.mediaDevices.videoInputs || root.mediaDevices.videoInputs.length === 0)
+                    text: qsTr("No cameras detected")
+                    color: ClarityTokens.textTertiary
+                    font.pixelSize: ClarityTokens.fontSize_secondary
                 }
             }
         }

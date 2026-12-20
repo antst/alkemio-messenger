@@ -44,6 +44,8 @@ public:
     Q_INVOKABLE int indexOfFolder(const QString &folderId) const;
     Q_INVOKABLE QVariantMap folderInfo(const QString &folderId) const;
     Q_INVOKABLE QVariantList customFoldersList() const;
+    Q_INVOKABLE QVariantList allFoldersList() const;
+    Q_INVOKABLE QStringList orderedFolderIds() const;
 
 signals:
     void countChanged();

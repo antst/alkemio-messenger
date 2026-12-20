@@ -18,8 +18,67 @@ Item {
     readonly property string selectedFolderId: appController ? appController.selectedFolderId : "all"
     readonly property bool isOverflowing: stripFlick.contentWidth > stripFlick.width + 2
 
+    // Horizontal drag-and-drop reorder state across ALL folder chips (built-in + custom)
+    property int dragFromIndex: -1
+    property int dragTargetIndex: -1
+    property real dragIndicatorX: -1
+
+    function computeDropIndexForContentX(contentXPos) {
+        const count = folderRepeater.count
+        if (count <= 1) return 0
+        for (let i = 0; i < count; ++i) {
+            const item = folderRepeater.itemAt(i)
+            if (!item) continue
+            const mid = item.x + item.width * 0.5
+            if (contentXPos < mid) return i
+        }
+        return count - 1
+    }
+
+    function updateDropIndicator(targetIdx) {
+        const count = folderRepeater.count
+        if (targetIdx < 0 || count === 0) {
+            dragIndicatorX = -1
+            return
+        }
+        if (targetIdx >= count) {
+            const last = folderRepeater.itemAt(count - 1)
+            dragIndicatorX = last ? (last.x + last.width + 1) : -1
+            return
+        }
+        const item = folderRepeater.itemAt(targetIdx)
+        dragIndicatorX = item ? (item.x - 2) : -1
+    }
+
+    function commitFolderDragReorder(fromIdx, toIdx) {
+        if (!root.appController || !root.appController.folders || fromIdx < 0 || toIdx < 0 || fromIdx === toIdx) {
+            return
+        }
+        const f = root.appController.folders
+        const ids = (typeof f.orderedFolderIds === "function")
+            ? f.orderedFolderIds()
+            : (Array.isArray(f) ? f.map(item => item.folderId) : [])
+        if (!ids || fromIdx >= ids.length || toIdx >= ids.length) {
+            return
+        }
+        const copy = ids.slice()
+        const moved = copy.splice(fromIdx, 1)[0]
+        copy.splice(toIdx, 0, moved)
+        root.appController.reorderChatFolders(copy)
+    }
+
     function scrollToEnd() {
         stripFlick.contentX = Math.max(0, stripFlick.contentWidth - stripFlick.width)
+    }
+
+    // Smoothly translates vertical mouse wheel (angleDelta.y) into horizontal folder strip scroll
+    // while preserving native horizontal trackpad scrolling (angleDelta.x).
+    function scrollByWheelDelta(deltaX, deltaY) {
+        const maxX = Math.max(0, stripFlick.contentWidth - stripFlick.width)
+        if (maxX <= 0) return
+        const rawDelta = Math.abs(deltaY) > Math.abs(deltaX) ? deltaY : deltaX
+        const step = -(rawDelta / 120.0) * 64.0
+        stripFlick.contentX = Math.max(0, Math.min(maxX, stripFlick.contentX + step))
     }
 
     function ensureSelectedVisible() {
@@ -55,10 +114,21 @@ Item {
 
             Flickable {
                 id: stripFlick
+                objectName: "folderStripFlickable"
                 anchors.fill: parent
                 contentWidth: folderRow.implicitWidth + ClarityTokens.space_s16
                 clip: true
                 flickableDirection: Flickable.HorizontalFlick
+
+                WheelHandler {
+                    acceptedDevices: PointerDevice.Mouse | PointerDevice.TouchPad
+                    onWheel: (event) => {
+                        if (stripFlick.contentWidth > stripFlick.width) {
+                            root.scrollByWheelDelta(event.angleDelta.x, event.angleDelta.y)
+                            event.accepted = true
+                        }
+                    }
+                }
 
                 Row {
                     id: folderRow
@@ -70,42 +140,79 @@ Item {
                         id: folderRepeater
                         model: root.appController ? root.appController.folders : null
 
-                    ClarityPill {
-                        id: folderChip
-                        required property string folderId
-                        required property string kind
-                        required property string title
-                        required property string iconEmoji
-                        required property bool isCustom
-                        required property bool showsUnreadCount
-                        required property int unreadChatCount
-                        required property int mutedUnreadChatCount
+                        ClarityPill {
+                            id: folderChip
+                            required property int index
+                            required property string folderId
+                            required property string kind
+                            required property string title
+                            required property string iconEmoji
+                            required property bool isCustom
+                            required property bool showsUnreadCount
+                            required property int unreadChatCount
+                            required property int mutedUnreadChatCount
 
-                        text: title
-                        emoji: iconEmoji
-                        selected: root.selectedFolderId === folderId
-                        // "All" carries no badge (rail already shows total); built-ins & custom show unread counts.
-                        badgeCount: (kind === "all" || !showsUnreadCount)
-                                    ? 0
-                                    : (unreadChatCount > 0 ? unreadChatCount : mutedUnreadChatCount)
-                        mutedBadge: unreadChatCount === 0 && mutedUnreadChatCount > 0
-                        accessibleLabel: title + (badgeCount > 0 ? (" " + badgeCount) : "")
+                            readonly property bool isDraggingThis: root.dragFromIndex === index
 
-                        onClicked: {
-                            if (root.appController) root.appController.selectFolder(folderId)
-                        }
+                            text: title
+                            emoji: iconEmoji
+                            opacity: isDraggingThis ? 0.65 : 1.0
+                            scale: isDraggingThis ? 1.03 : 1.0
+                            selected: root.selectedFolderId === folderId
+                            // "All" carries no badge (rail already shows total); built-ins & custom show unread counts.
+                            badgeCount: (kind === "all" || !showsUnreadCount)
+                                        ? 0
+                                        : (unreadChatCount > 0 ? unreadChatCount : mutedUnreadChatCount)
+                            mutedBadge: unreadChatCount === 0 && mutedUnreadChatCount > 0
+                            accessibleLabel: title + (badgeCount > 0 ? (" " + badgeCount) : "")
 
-                        TapHandler {
-                            acceptedButtons: Qt.RightButton
-                            onTapped: {
-                                chipMenu.targetFolderId = folderChip.folderId
-                                chipMenu.targetIsCustom = folderChip.isCustom
-                                chipMenu.targetTitle = folderChip.title
-                                chipMenu.openAnchoredTo(folderChip)
+                            onClicked: {
+                                if (root.dragFromIndex === -1 && root.appController) {
+                                    root.appController.selectFolder(folderId)
+                                }
+                            }
+
+                            DragHandler {
+                                id: chipDrag
+                                target: null
+                                yAxis.enabled: false
+                                dragThreshold: 8
+                                onActiveChanged: {
+                                    if (active) {
+                                        root.dragFromIndex = folderChip.index
+                                        root.dragTargetIndex = folderChip.index
+                                        root.updateDropIndicator(folderChip.index)
+                                    } else if (root.dragFromIndex >= 0) {
+                                        const fromIdx = root.dragFromIndex
+                                        const toIdx = root.dragTargetIndex
+                                        root.dragFromIndex = -1
+                                        root.dragTargetIndex = -1
+                                        root.dragIndicatorX = -1
+                                        if (fromIdx !== toIdx && toIdx >= 0) {
+                                            root.commitFolderDragReorder(fromIdx, toIdx)
+                                        }
+                                    }
+                                }
+                                onCentroidChanged: {
+                                    if (!active) return
+                                    const pt = folderChip.mapToItem(folderRow, centroid.position.x, 0)
+                                    const nextTarget = root.computeDropIndexForContentX(pt.x)
+                                    root.dragTargetIndex = nextTarget
+                                    root.updateDropIndicator(nextTarget)
+                                }
+                            }
+
+                            TapHandler {
+                                acceptedButtons: Qt.RightButton
+                                onTapped: {
+                                    chipMenu.targetFolderId = folderChip.folderId
+                                    chipMenu.targetIsCustom = folderChip.isCustom
+                                    chipMenu.targetTitle = folderChip.title
+                                    chipMenu.openAnchoredTo(folderChip)
+                                }
                             }
                         }
                     }
-                }
 
                 // Inline "+" chip when strip fits without overflow
                 ClarityButton {
@@ -118,6 +225,18 @@ Item {
                     accessibleLabel: ClarityStrings.foldersNewFolder
                     onClicked: root.newFolderRequested()
                 }
+            }
+
+            // Crisp 2 px accent drop-target bar while dragging a folder chip
+            Rectangle {
+                visible: root.dragFromIndex >= 0 && root.dragIndicatorX >= 0
+                x: folderRow.x + root.dragIndicatorX
+                anchors.verticalCenter: parent.verticalCenter
+                width: 2
+                height: 22
+                radius: 1
+                color: ClarityTokens.accent
+                z: 15
             }
         }
 

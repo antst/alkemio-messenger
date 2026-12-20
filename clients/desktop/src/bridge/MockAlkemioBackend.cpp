@@ -325,7 +325,52 @@ void MockAlkemioBackend::seedDemoData() {
                 .mediaHeight = 360,
                 .mediaSizeBytes = 42'100,
             },
+            TimelineItemDto{
+                .id = QStringLiteral("msg-core-5"),
+                .roomId = QStringLiteral("room-core-team"),
+                .senderId = QStringLiteral("actor-self"),
+                .senderName = QStringLiteral("Alex Mercer"),
+                .senderAvatarMonogram = QStringLiteral("AM"),
+                .senderAvatarColorIndex = 0,
+                .isSelf = true,
+                .timestampMs = now - 6 * min,
+                .bodyPlain = QStringLiteral("> <Maya Lin> Let's finalize the Clarity layout card rendering across Linux Wayland, Windows 11, and macOS.\n\nAgreed — unified quote cards, group Read by, and folder drag-and-drop are ready across every desktop port!"),
+                .displayBodyPlain = QStringLiteral("Agreed — unified quote cards, group Read by, and folder drag-and-drop are ready across every desktop port!"),
+                .replyToId = QStringLiteral("msg-core-2"),
+                .replyPreviewSender = QStringLiteral("Maya Lin"),
+                .replyPreviewSnippet = QStringLiteral("Let's finalize the Clarity layout card rendering across Linux Wayland, Windows 11, and macOS."),
+                .replyQuoteExcerpt = QStringLiteral("Let's finalize the Clarity layout card rendering across Linux Wayland, Windows 11, and macOS."),
+            },
         });
+
+    const QVector<MessageReaderDto> coreReaders = {
+        MessageReaderDto{
+            .actorId = QStringLiteral("actor-maya"),
+            .displayName = QStringLiteral("Maya Lin"),
+            .avatarMxc = QString(),
+            .avatarMonogram = QStringLiteral("ML"),
+            .avatarColorIndex = 1,
+            .readAtMs = now - 2 * min,
+        },
+        MessageReaderDto{
+            .actorId = QStringLiteral("actor-liam"),
+            .displayName = QStringLiteral("Liam Patel"),
+            .avatarMxc = QString(),
+            .avatarMonogram = QStringLiteral("LP"),
+            .avatarColorIndex = 2,
+            .readAtMs = now - 4 * min,
+        },
+        MessageReaderDto{
+            .actorId = QStringLiteral("actor-noah"),
+            .displayName = QStringLiteral("Noah Kim"),
+            .avatarMxc = QString(),
+            .avatarMonogram = QStringLiteral("NK"),
+            .avatarColorIndex = 4,
+            .readAtMs = now - 5 * min,
+        },
+    };
+    m_messageReaders.insert(QStringLiteral("msg-core-4"), coreReaders);
+    m_messageReaders.insert(QStringLiteral("msg-core-5"), coreReaders);
 
     m_members.insert(
         QStringLiteral("room-core-team"),
@@ -897,7 +942,33 @@ QVector<ChatFolderSummaryDto> MockAlkemioBackend::listChatFolders() const {
     for (const auto &custom : m_customFolders) {
         out.append(summarize(custom));
     }
+    if (!m_folderOrder.isEmpty()) {
+        QHash<QString, int> rank;
+        for (int i = 0; i < m_folderOrder.size(); ++i) {
+            rank.insert(m_folderOrder.at(i), i);
+        }
+        std::stable_sort(out.begin(), out.end(), [&rank](const ChatFolderSummaryDto &a, const ChatFolderSummaryDto &b) {
+            const int ra = rank.value(a.id, 10000);
+            const int rb = rank.value(b.id, 10000);
+            return ra < rb;
+        });
+        for (int i = 0; i < out.size(); ++i) {
+            out[i].position = i;
+        }
+    }
     return out;
+}
+
+QVector<MessageReaderDto> MockAlkemioBackend::listMessageReaders(const QString & /*roomId*/,
+                                                                 const QString &messageId) const {
+    return m_messageReaders.value(messageId);
+}
+
+void MockAlkemioBackend::reorderChatFolders(const QStringList &orderedIds,
+                                            std::function<void(BackendResult<Unit>)> cb) {
+    m_folderOrder = orderedIds;
+    emit chatFoldersChanged();
+    cb(BackendResult<Unit>::ok(Unit{}));
 }
 
 QVector<QuickSwitcherItemDto> MockAlkemioBackend::quickSwitcherSearch(const QString &query,
@@ -1100,7 +1171,13 @@ void MockAlkemioBackend::clearDraft(const QString &roomId) {
 }
 
 QVector<TimelineItemDto> MockAlkemioBackend::cachedTimeline(const QString &roomId) const {
-    return m_timelines.value(roomId);
+    auto items = m_timelines.value(roomId);
+    for (auto &it : items) {
+        if (it.isSelf && it.sendState == SendState::Sent && !m_messageReaders.value(it.id).isEmpty()) {
+            it.isReadByPeer = true;
+        }
+    }
+    return items;
 }
 
 QVector<TimelineItemDto> MockAlkemioBackend::cachedThreadReplies(const QString & /*roomId*/,
@@ -1160,6 +1237,18 @@ void MockAlkemioBackend::sendTextMessage(const QString &roomId,
         return;
     }
     const qint64 now = QDateTime::currentMSecsSinceEpoch();
+    QString replySender;
+    QString replySnippet;
+    if (!replyToId.isEmpty()) {
+        const auto &roomMsgs = m_timelines.value(roomId);
+        for (const auto &parent : roomMsgs) {
+            if (parent.id == replyToId) {
+                replySender = parent.senderName;
+                replySnippet = parent.bodyPlain.isEmpty() ? parent.mediaFilename : parent.bodyPlain;
+                break;
+            }
+        }
+    }
     TimelineItemDto item{
         .id = QStringLiteral("msg-local-%1").arg(++m_nextMsgSeq),
         .roomId = roomId,
@@ -1171,6 +1260,8 @@ void MockAlkemioBackend::sendTextMessage(const QString &roomId,
         .timestampMs = now,
         .bodyPlain = plainText,
         .replyToId = replyToId,
+        .replyPreviewSender = replySender,
+        .replyPreviewSnippet = replySnippet,
         .sendState = SendState::Sent,
     };
     m_timelines[roomId].append(item);

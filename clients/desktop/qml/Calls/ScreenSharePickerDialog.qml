@@ -37,6 +37,9 @@ ClarityDialog {
 
     function openPicker() {
         activeTab = "screen"
+        if (appController) {
+            appController.refreshScreenShareSources()
+        }
         if (allSources.length > 0) {
             selectedSourceId = allSources[0].id
             selectedSourceTitle = allSources[0].title
@@ -46,8 +49,13 @@ ClarityDialog {
 
     function commitShare() {
         if (!appController) return
-        const sid = usesPortal ? "portal" : selectedSourceId
-        const title = usesPortal ? "Display (System Picker)" : (selectedSourceTitle || "Screen")
+        if (usesPortal) {
+            appController.requestSystemPortalScreenShare(includeAudio, showCursor, optimization)
+            close()
+            return
+        }
+        const sid = selectedSourceId
+        const title = selectedSourceTitle || "Screen"
         appController.startScreenShare(sid, title, includeAudio, showCursor, optimization)
         close()
     }
@@ -80,7 +88,7 @@ ClarityDialog {
 
                 Text {
                     Layout.fillWidth: true
-                    text: ClarityStrings.callsScreenPermission
+                    text: root.shareError.length > 0 ? root.shareError : ClarityStrings.callsScreenPermission
                     color: ClarityTokens.textPrimary
                     font.pixelSize: ClarityTokens.fontSize_bodySmall
                     wrapMode: Text.Wrap

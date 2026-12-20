@@ -141,6 +141,7 @@ struct TimelineItemDto {
     bool isSelf = false;
     std::int64_t timestampMs = 0;
     QString bodyPlain;
+    QString displayBodyPlain;
     QString mediaMxcUri;
     QString mediaMimeType;
     QString mediaFilename;
@@ -157,10 +158,12 @@ struct TimelineItemDto {
     QString replyToId;
     QString replyPreviewSender;
     QString replyPreviewSnippet;
+    QString replyQuoteExcerpt;
     QString threadRootId;
     std::uint32_t threadReplyCount = 0;
     QVector<ReactionGroupDto> reactions;
     SendState sendState = SendState::Sent;
+    bool isReadByPeer = false;
     bool isGroupedWithPrevious = false;
     bool startsNewDayUtc = false;
     bool hasServerGrouping = false;
@@ -174,6 +177,15 @@ struct RoomMemberDto {
     std::uint8_t avatarColorIndex = 0;
     MemberRole role = MemberRole::Member;
     PresenceState presence = PresenceState::Offline;
+};
+
+struct MessageReaderDto {
+    QString actorId;
+    QString displayName;
+    QString avatarMxc;
+    QString avatarMonogram;
+    std::uint8_t avatarColorIndex = 0;
+    std::optional<std::int64_t> readAtMs;
 };
 
 struct LoginRequestDto {
@@ -497,6 +509,9 @@ struct ScreenShareSourceDto {
     QString kind; // "screen" | "window"
     QString subtitle;
     int accentIndex = 0;
+    int width = 0;
+    int height = 0;
+    bool isPrimary = false;
 };
 
 struct CallParticipantDto {
@@ -517,11 +532,51 @@ struct IncomingCallDto {
     QString roomId;
     QString roomTitle;
     QString callId;
+    QString notificationEventId;
+    QString callerId;
     QString callerName;
     QString callerAvatarMxc;
     QString callerMonogram;
     std::uint8_t callerColorIndex = 0;
     bool isVideo = false;
+};
+
+struct LiveKitJoinDto {
+    QString roomId;
+    QString callId;
+    QString livekitUrl;
+    QString jwt;
+    QString memberEventId;
+    QString joinToken;
+};
+
+struct CallAudioDeviceDto {
+    QString id;
+    QString name;
+    bool isDefault = false;
+};
+
+struct CallAudioDevicesDto {
+    QVector<CallAudioDeviceDto> inputs;
+    QVector<CallAudioDeviceDto> outputs;
+};
+
+struct CallMediaSnapshotDto {
+    CallConnectionState connectionState = CallConnectionState::Disconnected;
+    QString errorMessage;
+    bool isMicEnabled = true;
+    bool isCameraEnabled = false;
+    bool isScreenSharing = false;
+    QVector<CallParticipantDto> participants;
+};
+
+struct CallVideoFrameDto {
+    QString participantId;
+    bool isScreenShare = false;
+    int width = 0;
+    int height = 0;
+    int stride = 0;
+    QByteArray rgba;
 };
 
 struct CallSessionDto {

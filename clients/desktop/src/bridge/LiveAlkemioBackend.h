@@ -51,6 +51,8 @@ public:
     QVector<QuickSwitcherItemDto> quickSwitcherSearch(const QString &query,
                                                       int limit = 20) const override;
     QVector<TimelineItemDto> cachedTimeline(const QString &roomId) const override;
+    QVector<MessageReaderDto> listMessageReaders(const QString &roomId,
+                                                 const QString &messageId) const override;
     QVector<TimelineItemDto> cachedThreadReplies(const QString &roomId,
                                                  const QString &rootMessageId) const override;
     void fetchThreadReplies(const QString &roomId,
@@ -82,6 +84,8 @@ public:
                                  std::function<void(BackendResult<Unit>)> cb) override;
     void markFolderRead(const QString &folderId,
                         std::function<void(BackendResult<Unit>)> cb) override;
+    void reorderChatFolders(const QStringList &orderedIds,
+                            std::function<void(BackendResult<Unit>)> cb) override;
     void editMessage(const QString &roomId,
                      const QString &messageId,
                      const QString &newBodyPlain,
@@ -165,6 +169,58 @@ public:
                                                         bool isInActiveCall) const override;
     PushRouteTargetDto routePushUrl(const QString &rawUrl, const QString &homeserverUrl) const override;
 
+    // WP-M6b: Real MatrixRTC signaling & LiveKit WebRTC media transport via `alkemio-cpp-bridge`
+    bool supportsLiveCalls() const override;
+    void joinCallSignaling(const QString &roomId,
+                           const QString &callId,
+                           std::function<void(BackendResult<LiveKitJoinDto>)> cb) override;
+    void leaveCallSignaling(const QString &roomId,
+                            std::function<void(BackendResult<Unit>)> cb) override;
+    void leaveCallAttempt(const QString &roomId,
+                          const QString &joinToken,
+                          std::function<void(BackendResult<Unit>)> cb) override;
+    void sendCallNotify(const QString &roomId,
+                        const QString &callId,
+                        const QString &joinToken,
+                        bool isVideo,
+                        std::function<void(BackendResult<QString>)> cb) override;
+    void declineCallSignaling(const QString &roomId,
+                              const QString &notificationEventId,
+                              const QString &callId,
+                              std::function<void(BackendResult<QString>)> cb) override;
+
+    void connectCallMedia(const QString &livekitUrl,
+                          const QString &jwt,
+                          const QString &ownDisplayName,
+                          bool enableMic,
+                          bool enableCamera,
+                          std::function<void(BackendResult<Unit>)> cb) override;
+    void disconnectCallMedia(std::function<void(BackendResult<Unit>)> cb) override;
+    void setCallMediaMicEnabled(bool enabled, std::function<void(BackendResult<Unit>)> cb) override;
+    void setCallMediaCameraEnabled(bool enabled, std::function<void(BackendResult<Unit>)> cb) override;
+    bool pushCallCameraFrameRgba(int width,
+                                 int height,
+                                 int stride,
+                                 const std::uint8_t *rgba,
+                                 std::size_t byteLength) override;
+    void startCallMediaScreenShare(int width,
+                                   int height,
+                                   int targetFps,
+                                   std::function<void(BackendResult<Unit>)> cb) override;
+    bool pushCallScreenFrameRgba(int width,
+                                 int height,
+                                 int stride,
+                                 const std::uint8_t *rgba,
+                                 std::size_t byteLength) override;
+    void stopCallMediaScreenShare(std::function<void(BackendResult<Unit>)> cb) override;
+    void listCallMediaAudioDevices(std::function<void(BackendResult<CallAudioDevicesDto>)> cb) override;
+    void setCallMediaAudioInput(const QString &deviceId,
+                                std::function<void(BackendResult<Unit>)> cb) override;
+    void setCallMediaAudioOutput(const QString &deviceId,
+                                 std::function<void(BackendResult<Unit>)> cb) override;
+    CallMediaSnapshotDto callMediaSnapshot() const override;
+    QVector<CallVideoFrameDto> pollCallVideoFrames() override;
+
     /// Cleanly drains worker tasks, signals Rust shutdown, and joins the event pump thread.
     void shutdownSync();
 
@@ -192,6 +248,7 @@ private:
     std::atomic<bool> m_stopEventPump{false};
     std::unique_ptr<QThread> m_eventThread;
     QThreadPool m_workerPool;
+    QThreadPool m_callMediaPool; // Single-threaded FIFO queue for all LiveKit media commands
 
     mutable QMutex m_cacheMutex;
     QHash<QString, QString> m_nextBatchByRoom;

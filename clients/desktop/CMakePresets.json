@@ -27,13 +27,40 @@
       }
     },
     {
+      "name": "linux-release",
+      "displayName": "Linux Ninja Release (Qt 6.8 LTS)",
+      "inherits": "linux-ninja-debug",
+      "binaryDir": "${sourceDir}/build/linux-release",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "ALKEMIO_DESKTOP_BUILD_TESTS": "OFF",
+        "ALKEMIO_DESKTOP_REQUIRE_CPP_BRIDGE": "ON"
+      }
+    },
+    {
+      "name": "windows-msvc-debug",
+      "displayName": "Windows 11 MSVC Debug (Qt 6.8 LTS)",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/windows-debug",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Debug",
+        "ALKEMIO_DESKTOP_BUILD_TESTS": "ON"
+      },
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Windows"
+      }
+    },
+    {
       "name": "windows-msvc-release",
       "displayName": "Windows 11 MSVC Release (Qt 6.8 LTS)",
       "generator": "Ninja",
       "binaryDir": "${sourceDir}/build/windows-release",
       "cacheVariables": {
         "CMAKE_BUILD_TYPE": "Release",
-        "ALKEMIO_DESKTOP_BUILD_TESTS": "ON"
+        "ALKEMIO_DESKTOP_BUILD_TESTS": "ON",
+        "ALKEMIO_DESKTOP_REQUIRE_CPP_BRIDGE": "ON"
       },
       "condition": {
         "type": "equals",
@@ -52,6 +79,14 @@
       "configurePreset": "linux-offscreen-test"
     },
     {
+      "name": "linux-release",
+      "configurePreset": "linux-release"
+    },
+    {
+      "name": "windows-msvc-debug",
+      "configurePreset": "windows-msvc-debug"
+    },
+    {
       "name": "windows-msvc-release",
       "configurePreset": "windows-msvc-release"
     }
@@ -66,6 +101,16 @@
       "environment": {
         "QT_QPA_PLATFORM": "offscreen",
         "LIBGL_ALWAYS_SOFTWARE": "1"
+      }
+    },
+    {
+      "name": "windows-msvc-release",
+      "configurePreset": "windows-msvc-release",
+      "output": {
+        "outputOnFailure": true
+      },
+      "environment": {
+        "QT_QPA_PLATFORM": "offscreen"
       }
     }
   ]

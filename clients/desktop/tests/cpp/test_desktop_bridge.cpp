@@ -4,8 +4,11 @@
 #include "bridge/RoomListModel.h"
 #include "bridge/TimelineModel.h"
 #include "bridge/UserFacingError.h"
+#include "calls/CallVideoSurface.h"
 #include "platform/DesktopCliOptions.h"
+#include "platform/MediaDeviceManager.h"
 #include "platform/PlatformShim.h"
+#include "platform/ScreenCaptureShim.h"
 #ifdef Q_OS_LINUX
 #include "platform/linux/LinuxPlatformShim.h"
 #include "platform/linux/LinuxSecureStore.h"
@@ -15,10 +18,15 @@
 #include <QFileInfo>
 #include <QImage>
 #include <QRegularExpression>
+#include <QSettings>
 #include <QTemporaryDir>
+#include <QThread>
+#include <QVideoFrame>
+#include <QVideoSink>
 #include <QtTest>
 
 using namespace alkemio::bridge;
+using namespace alkemio::calls;
 using namespace alkemio::platform;
 
 namespace {
@@ -178,7 +186,15 @@ public:
 class DesktopBridgeTest : public QObject {
     Q_OBJECT
 
+private:
+    QTemporaryDir m_settingsIsolationDir;
+
 private slots:
+    void initTestCase() {
+        QVERIFY(m_settingsIsolationDir.isValid());
+        QSettings::setPath(QSettings::NativeFormat, QSettings::UserScope, m_settingsIsolationDir.path());
+    }
+
     void userFacingErrorHasZeroJargonAcrossAllKinds() {
         const QVector<ErrorKind> allKinds = {
             ErrorKind::InvalidArgument,
@@ -1400,6 +1416,570 @@ private slots:
         QVERIFY(!QDir(AlkemioController::sharedOpenStagingRoot()).exists());
     }
 
+    void m6aCallVideoHubRgbaI420ThreadSafetyAndBounds() {
+        CallVideoHub hub;
+        QVideoSink cameraSink;
+        QVideoSink shareSink;
+        QSignalSpy streamsSpy(&hub, &CallVideoHub::activeStreamsChanged);
+        QSignalSpy camFrameSpy(&cameraSink, &QVideoSink::videoFrameChanged);
+        QSignalSpy shareFrameSpy(&shareSink, &QVideoSink::videoFrameChanged);
+
+        hub.attachSink(QStringLiteral("actor-maya"), false, &cameraSink);
+        hub.attachSink(QStringLiteral("actor-maya"), true, &shareSink);
+        QCOMPARE(hub.hasActiveFrame(QStringLiteral("actor-maya"), false), false);
+        QCOMPARE(hub.hasActiveFrame(QStringLiteral("actor-maya"), true), false);
+
+        // Bounds & invalid argument rejections must return false without mutating state.
+        std::vector<std::uint8_t> tiny(16, 0x7f);
+        QCOMPARE(hub.pushRgbaFrame(QString(), false, 16, 16, 64, tiny.data(), tiny.size()), false);
+        QCOMPARE(hub.pushRgbaFrame(QStringLiteral("actor-maya"), false, 0, 16, 64, tiny.data(), tiny.size()), false);
+        QCOMPARE(hub.pushRgbaFrame(QStringLiteral("actor-maya"), false, 8000, 16, 32000, tiny.data(), tiny.size()), false);
+        // 7680x4322 exceeds 8K 16:9 pixel cap (7680x4320) matching alkemio-calls.
+        QCOMPARE(hub.pushRgbaFrame(QStringLiteral("actor-maya"), false, 7680, 4322, 7680 * 4, tiny.data(), tiny.size()), false);
+        QCOMPARE(hub.pushRgbaFrame(QStringLiteral("actor-maya"), false, 16, 16, 64, tiny.data(), tiny.size()), false);
+        QCOMPARE(hub.pushI420Frame(QStringLiteral("actor-maya"), false, 16, 16,
+                                   nullptr, 16, 256, tiny.data(), 8, 64, tiny.data(), 8, 64), false);
+        // Truncated plane byte lengths rejected safely.
+        QCOMPARE(hub.pushI420Frame(QStringLiteral("actor-maya"), false, 16, 16,
+                                   tiny.data(), 16, tiny.size(), tiny.data(), 8, tiny.size(), tiny.data(), 8, tiny.size()), false);
+        QCOMPARE(hub.hasActiveFrame(QStringLiteral("actor-maya"), false), false);
+
+        // Push a strided BGRA frame from a worker thread (simulating Rust LiveKit callback).
+        const int w = 64;
+        const int h = 36;
+        const int stride = w * 4 + 16; // padded stride
+        std::vector<std::uint8_t> bgra(static_cast<std::size_t>(stride * h), 0xAB);
+        bool pushedBg = false;
+        QThread *worker = QThread::create([&]() {
+            pushedBg = hub.pushRgbaFrame(
+                QStringLiteral("actor-maya"), false, w, h, stride, bgra.data(), bgra.size(), /*isBgra=*/true);
+        });
+        worker->start();
+        QVERIFY(worker->wait(3000));
+        delete worker;
+        QCOMPARE(pushedBg, true);
+
+        QTRY_VERIFY_WITH_TIMEOUT(camFrameSpy.count() >= 1, 2000);
+        QCOMPARE(hub.hasActiveFrame(QStringLiteral("actor-maya"), false), true);
+        QCOMPARE(hub.streamResolution(QStringLiteral("actor-maya"), false), QSize(w, h));
+        QCOMPARE(hub.streamFrameCount(QStringLiteral("actor-maya"), false), quint64(1));
+        QVERIFY(cameraSink.videoFrame().isValid());
+        QCOMPARE(cameraSink.videoFrame().size(), QSize(w, h));
+
+        // Push planar I420 (YUV420P) frame onto the screen-share stream.
+        const int sw = 160;
+        const int sh = 90;
+        std::vector<std::uint8_t> yPlane(static_cast<std::size_t>(sw * sh), 128);
+        std::vector<std::uint8_t> uPlane(static_cast<std::size_t>((sw / 2) * (sh / 2)), 128);
+        std::vector<std::uint8_t> vPlane(static_cast<std::size_t>((sw / 2) * (sh / 2)), 128);
+        QVERIFY(hub.pushI420Frame(QStringLiteral("actor-maya"), true, sw, sh,
+                                  yPlane.data(), sw, yPlane.size(),
+                                  uPlane.data(), sw / 2, uPlane.size(),
+                                  vPlane.data(), sw / 2, vPlane.size()));
+        QTRY_VERIFY_WITH_TIMEOUT(shareFrameSpy.count() >= 1, 2000);
+        QCOMPARE(hub.hasActiveFrame(QStringLiteral("actor-maya"), true), true);
+        QCOMPARE(shareSink.videoFrame().pixelFormat(), QVideoFrameFormat::Format_YUV420P);
+        QCOMPARE(shareSink.videoFrame().size(), QSize(sw, sh));
+
+        // clearStream clears only the targeted stream; clearAll flushes everything.
+        hub.clearStream(QStringLiteral("actor-maya"), false);
+        QTRY_COMPARE_WITH_TIMEOUT(hub.hasActiveFrame(QStringLiteral("actor-maya"), false), false, 2000);
+        QCOMPARE(hub.hasActiveFrame(QStringLiteral("actor-maya"), true), true);
+
+        hub.clearAll();
+        QTRY_COMPARE_WITH_TIMEOUT(hub.hasActiveFrame(QStringLiteral("actor-maya"), true), false, 2000);
+        QVERIFY(streamsSpy.count() >= 2);
+    }
+
+    void m6aScreenCaptureCapabilitiesEnumerationAndMediaDevices() {
+        // 1. Runtime capability matrix across Linux Wayland, Flatpak, X11, and Windows 11
+        const auto wayland = ScreenCaptureShim::detectCapabilitiesFor(QStringLiteral("wayland"), true, false, false, true);
+        QCOMPARE(wayland.usesSystemPickerPortal, true);
+        QCOMPARE(wayland.canEnumerateDisplays, false);
+        QCOMPARE(wayland.supportsSystemAudio, true);
+
+        const auto waylandNoPw = ScreenCaptureShim::detectCapabilitiesFor(QStringLiteral("wayland"), true, false, false, false);
+        QCOMPARE(waylandNoPw.usesSystemPickerPortal, false);
+        QCOMPARE(waylandNoPw.supportsSystemAudio, false);
+
+        const auto flatpak = ScreenCaptureShim::detectCapabilitiesFor(QStringLiteral("xcb"), false, true, false, true);
+        QCOMPARE(flatpak.usesSystemPickerPortal, true);
+
+        const auto x11 = ScreenCaptureShim::detectCapabilitiesFor(QStringLiteral("xcb"), false, false, false);
+        QCOMPARE(x11.usesSystemPickerPortal, false);
+        QCOMPARE(x11.canEnumerateDisplays, true);
+        QCOMPARE(x11.canEnumerateWindows, false);
+
+        const auto win11 = ScreenCaptureShim::detectCapabilitiesFor(QStringLiteral("windows"), false, false, true);
+        QCOMPARE(win11.usesSystemPickerPortal, false);
+        QCOMPARE(win11.canEnumerateDisplays, true);
+        QCOMPARE(win11.canEnumerateWindows, true);
+        QCOMPARE(win11.supportsSystemAudio, true);
+
+        // 2. Deterministic race-free XDG Portal request path & multi-monitor 4K downscaling.
+        QCOMPARE(ScreenCaptureShim::buildPortalRequestPath(QStringLiteral(":1.234"), QStringLiteral("alkemio_req_1")),
+                 QStringLiteral("/org/freedesktop/portal/desktop/request/1_234/alkemio_req_1"));
+        const QSize clamped = ScreenCaptureShim::computeClampedCaptureSize(7680, 2160);
+        QCOMPARE(clamped, QSize(3840, 1080));
+        QCOMPARE(clamped.width() % 2, 0);
+        QCOMPARE(clamped.height() % 2, 0);
+
+        // 3. Display enumeration returns valid "screen" sources matching ScreenSharePickerDialog tabs.
+        ScreenCaptureShim shim;
+        const auto sources = shim.enumerateSources();
+        for (const auto &s : sources) {
+            QCOMPARE(s.kind, QStringLiteral("screen"));
+            QVERIFY(!s.id.isEmpty());
+            QVERIFY(s.width > 0 && s.height > 0);
+        }
+
+        // 4. MediaDeviceManager safe defaults, unknown device rejection, and WebRTC GUID override.
+        MediaDeviceManager devices;
+        devices.refreshDevices();
+        const QString initialIn = devices.selectedAudioInputId();
+        devices.selectAudioInput(QStringLiteral("non-existent-device-id"));
+        QCOMPARE(devices.selectedAudioInputId(), initialIn);
+        QVERIFY(!devices.selectedAudioInputLabel().isEmpty());
+        QVERIFY(!devices.selectedAudioOutputLabel().isEmpty());
+        QVERIFY(!devices.selectedVideoInputLabel().isEmpty());
+
+        devices.applyExternalAudioDevices(
+            {CallAudioDeviceDto{QStringLiteral("lk-mic-1"), QStringLiteral("USB Studio Mic"), true}},
+            {CallAudioDeviceDto{QStringLiteral("lk-spk-1"), QStringLiteral("Headphones"), true}});
+        QCOMPARE(devices.selectedAudioInputId(), QStringLiteral("lk-mic-1"));
+        QCOMPARE(devices.selectedAudioInputLabel(), QStringLiteral("USB Studio Mic"));
+        QCOMPARE(devices.selectedAudioOutputId(), QStringLiteral("lk-spk-1"));
+        devices.clearExternalAudioDevices();
+
+        // 4. AlkemioController exposes callVideoHub, mediaDevices, supportsLiveCalls, and clears video on leaveCall.
+        auto backend = std::make_unique<MockAlkemioBackend>(true);
+        auto platform = std::make_unique<StubPlatformShim>();
+        AlkemioController ctrl(std::move(backend), std::move(platform));
+        ctrl.bootstrap();
+        ctrl.selectRoom(QStringLiteral("room-core-team"));
+        QCOMPARE(ctrl.supportsLiveCalls(), true);
+        QVERIFY(ctrl.callVideoHub() != nullptr);
+        QVERIFY(ctrl.mediaDevices() != nullptr);
+
+        ctrl.joinRoomCall(QStringLiteral("room-core-team"), true);
+        std::vector<std::uint8_t> rgba(32 * 18 * 4, 0xFF);
+        QVERIFY(ctrl.videoHub()->pushRgbaFrame(QStringLiteral("actor-maya"), false, 32, 18, 32 * 4, rgba.data(), rgba.size()));
+        QCOMPARE(ctrl.videoHub()->hasActiveFrame(QStringLiteral("actor-maya"), false), true);
+
+        ctrl.leaveCall();
+        QTRY_COMPARE_WITH_TIMEOUT(ctrl.videoHub()->hasActiveFrame(QStringLiteral("actor-maya"), false), false, 2000);
+    }
+
+    void m6bLiveCallOrderingStaleConnectAndSwitchRoomTests() {
+        // Controllable fake live-call backend exercising the REAL non-simulated AlkemioController pipeline.
+        class FakeLiveCallBackend final : public MockAlkemioBackend {
+        public:
+            explicit FakeLiveCallBackend() : MockAlkemioBackend(true) {}
+            bool supportsLiveCalls() const override { return true; }
+            bool isSimulatedCallsBackend() const override { return false; }
+
+            QStringList eventsLog;
+            QVector<bool> micCommands;
+            QVector<bool> camCommands;
+            QVector<std::function<void()>> pendingMicCallbacks;
+            QVector<std::function<void()>> pendingCamCallbacks;
+            QVector<std::function<void(BackendResult<Unit>)>> pendingConnectCallbacks;
+            QStringList leftAttempts;
+            QStringList leftRooms;
+            QStringList notifyCalls;
+            QStringList declineCalls;
+            QStringList joinRequestedCallIds;
+            int disconnectCount = 0;
+            CallMediaSnapshotDto snapshot;
+            int joinSeq = 0;
+
+            void joinCallSignaling(const QString &roomId,
+                                   const QString &callId,
+                                   std::function<void(BackendResult<LiveKitJoinDto>)> cb) override {
+                eventsLog.append(QStringLiteral("join:%1").arg(roomId));
+                joinRequestedCallIds.append(callId);
+                const int seq = ++joinSeq;
+                cb(BackendResult<LiveKitJoinDto>::ok(LiveKitJoinDto{
+                    .roomId = roomId,
+                    .callId = callId.isEmpty() ? QStringLiteral("call-gen-%1").arg(seq) : callId,
+                    .livekitUrl = QStringLiteral("wss://lk.example"),
+                    .jwt = QStringLiteral("jwt-%1").arg(seq),
+                    .memberEventId = QStringLiteral("ev-%1").arg(seq),
+                    .joinToken = QStringLiteral("tok-%1").arg(seq),
+                }));
+            }
+            void leaveCallSignaling(const QString &roomId,
+                                    std::function<void(BackendResult<Unit>)> cb) override {
+                eventsLog.append(QStringLiteral("leave:%1").arg(roomId));
+                leftRooms.append(roomId);
+                cb(BackendResult<Unit>::ok(Unit{}));
+            }
+            void leaveCallAttempt(const QString &roomId,
+                                  const QString &joinToken,
+                                  std::function<void(BackendResult<Unit>)> cb) override {
+                eventsLog.append(QStringLiteral("leaveAttempt:%1:%2").arg(roomId, joinToken));
+                leftAttempts.append(QStringLiteral("%1:%2").arg(roomId, joinToken));
+                cb(BackendResult<Unit>::ok(Unit{}));
+            }
+            void sendCallNotify(const QString &roomId,
+                                const QString &callId,
+                                const QString & /*joinToken*/,
+                                bool /*isVideo*/,
+                                std::function<void(BackendResult<QString>)> cb) override {
+                notifyCalls.append(QStringLiteral("%1:%2").arg(roomId, callId));
+                cb(BackendResult<QString>::ok(QStringLiteral("notify-ev")));
+            }
+            void declineCallSignaling(const QString &roomId,
+                                      const QString &notificationEventId,
+                                      const QString & /*callId*/,
+                                      std::function<void(BackendResult<QString>)> cb) override {
+                declineCalls.append(QStringLiteral("%1:%2").arg(roomId, notificationEventId));
+                cb(BackendResult<QString>::ok(QStringLiteral("decline-ev")));
+            }
+            void connectCallMedia(const QString & /*livekitUrl*/,
+                                  const QString & /*jwt*/,
+                                  const QString & /*ownDisplayName*/,
+                                  bool enableMic,
+                                  bool enableCamera,
+                                  std::function<void(BackendResult<Unit>)> cb) override {
+                eventsLog.append(QStringLiteral("connectMedia"));
+                snapshot.connectionState = CallConnectionState::Connected;
+                snapshot.isMicEnabled = enableMic;
+                snapshot.isCameraEnabled = enableCamera;
+                pendingConnectCallbacks.append(std::move(cb));
+            }
+            void disconnectCallMedia(std::function<void(BackendResult<Unit>)> cb) override {
+                eventsLog.append(QStringLiteral("disconnectMedia"));
+                ++disconnectCount;
+                cb(BackendResult<Unit>::ok(Unit{}));
+            }
+            void setCallMediaMicEnabled(bool enabled, std::function<void(BackendResult<Unit>)> cb) override {
+                micCommands.append(enabled);
+                pendingMicCallbacks.append([this, enabled, cb = std::move(cb)]() mutable {
+                    snapshot.isMicEnabled = enabled;
+                    cb(BackendResult<Unit>::ok(Unit{}));
+                });
+            }
+            void setCallMediaCameraEnabled(bool enabled, std::function<void(BackendResult<Unit>)> cb) override {
+                camCommands.append(enabled);
+                pendingCamCallbacks.append([this, enabled, cb = std::move(cb)]() mutable {
+                    snapshot.isCameraEnabled = enabled;
+                    cb(BackendResult<Unit>::ok(Unit{}));
+                });
+            }
+            CallMediaSnapshotDto callMediaSnapshot() const override { return snapshot; }
+        };
+
+        auto fake = std::make_unique<FakeLiveCallBackend>();
+        auto *raw = fake.get();
+        auto platform = std::make_unique<StubPlatformShim>();
+        AlkemioController ctrl(std::move(fake), std::move(platform));
+        ctrl.bootstrap();
+
+        // Identity extraction helper (Matrix ID, MatrixRTC identity, plain UUID)
+        QCOMPARE(AlkemioController::extractActorIdFromCallIdentity(QStringLiteral("@actor-maya:alkem.io")),
+                 QStringLiteral("actor-maya"));
+        QCOMPARE(AlkemioController::extractActorIdFromCallIdentity(QStringLiteral("actor-maya:DEV01")),
+                 QStringLiteral("actor-maya"));
+        QCOMPARE(AlkemioController::extractActorIdFromCallIdentity(QStringLiteral("actor-maya")),
+                 QStringLiteral("actor-maya"));
+
+        // -----------------------------------------------------------------
+        // 1. Stale connect callback after hang-up + redial MUST NOT kill Call B!
+        // -----------------------------------------------------------------
+        ctrl.joinRoomCall(QStringLiteral("room-maya"), false);
+        QCOMPARE(raw->pendingConnectCallbacks.size(), 1);
+        auto staleConnectCb = std::move(raw->pendingConnectCallbacks.first());
+        raw->pendingConnectCallbacks.removeFirst();
+
+        // Hang up Call A before its connect settles, then immediately dial Call B (`room-core-team`).
+        ctrl.leaveCall();
+        const int disconnectsAfterLeaveA = raw->disconnectCount;
+
+        ctrl.joinRoomCall(QStringLiteral("room-core-team"), false);
+        QCOMPARE(raw->pendingConnectCallbacks.size(), 1);
+        auto callBConnectCb = std::move(raw->pendingConnectCallbacks.first());
+        raw->pendingConnectCallbacks.removeFirst();
+        callBConnectCb(BackendResult<Unit>::ok(Unit{}));
+        QCOMPARE(ctrl.hasActiveCall(), true);
+        QCOMPARE(ctrl.callRoomId(), QStringLiteral("room-core-team"));
+
+        // Room `room-core-team` already has an active call -> MUST NOT re-ring (`sendCallNotify`).
+        QCOMPARE(raw->notifyCalls.size(), 1); // Only room-maya rang; room-core-team did NOT re-ring!
+        QVERIFY(raw->notifyCalls.first().startsWith(QStringLiteral("room-maya:")));
+
+        // Now fire Call A's stale connect callback -> MUST NOT disconnect Call B!
+        staleConnectCb(BackendResult<Unit>::ok(Unit{}));
+        QCOMPARE(ctrl.hasActiveCall(), true);
+        QCOMPARE(ctrl.callRoomId(), QStringLiteral("room-core-team"));
+        QCOMPARE(raw->disconnectCount, disconnectsAfterLeaveA);
+        QVERIFY(raw->leftAttempts.contains(QStringLiteral("room-maya:tok-1")));
+
+        // -----------------------------------------------------------------
+        // 2. Rapid mute -> unmute -> mute ordering & optimistic UI stability!
+        // -----------------------------------------------------------------
+        QCOMPARE(ctrl.callMicEnabled(), true);
+        ctrl.toggleCallMic(); // -> false
+        ctrl.toggleCallMic(); // -> true
+        ctrl.toggleCallMic(); // -> false
+        QCOMPARE(raw->micCommands, QVector<bool>({false, true, false}));
+        QCOMPARE(ctrl.callMicEnabled(), false);
+
+        // Stale intermediate snapshot reporting mic=true while commands are in flight MUST NOT clobber UI!
+        raw->snapshot.isMicEnabled = true;
+        emit raw->callMediaChanged();
+        QCOMPARE(ctrl.callMicEnabled(), false);
+
+        // Drain all 3 pending callbacks in FIFO order -> settles cleanly to false.
+        while (!raw->pendingMicCallbacks.isEmpty()) {
+            auto fn = std::move(raw->pendingMicCallbacks.first());
+            raw->pendingMicCallbacks.removeFirst();
+            fn();
+        }
+        QCOMPARE(ctrl.callMicEnabled(), false);
+
+        // -----------------------------------------------------------------
+        // 3. Joining Call C (`room-maya`) while already in Call B (`room-core-team`)
+        //    MUST cleanly leave Call B FIRST!
+        //    Also verify mic/camera toggles made DURING Connecting are reconciled on connect!
+        // -----------------------------------------------------------------
+        raw->eventsLog.clear();
+        raw->micCommands.clear();
+        raw->camCommands.clear();
+        ctrl.joinRoomCall(QStringLiteral("room-maya"), false);
+        const int idxLeaveB = raw->eventsLog.indexOf(QStringLiteral("leave:room-core-team"));
+        const int idxJoinC = raw->eventsLog.indexOf(QStringLiteral("join:room-maya"));
+        QVERIFY2(idxLeaveB >= 0 && idxJoinC > idxLeaveB, "Must leave Call B before joining Call C");
+
+        // User mutes mic and turns ON camera BEFORE Room::connect completes!
+        ctrl.toggleCallMic();    // -> false
+        ctrl.toggleCallCamera(); // -> true
+        QCOMPARE(ctrl.callMicEnabled(), false);
+        QCOMPARE(ctrl.callCameraEnabled(), true);
+
+        auto callCConnectCb = std::move(raw->pendingConnectCallbacks.first());
+        raw->pendingConnectCallbacks.removeFirst();
+        callCConnectCb(BackendResult<Unit>::ok(Unit{}));
+
+        // Connect reconciliation MUST dispatch false/true to Rust & preserve UI toggles!
+        QCOMPARE(raw->micCommands, QVector<bool>({false}));
+        QCOMPARE(raw->camCommands, QVector<bool>({true}));
+        QCOMPARE(ctrl.callMicEnabled(), false);
+        QCOMPARE(ctrl.callCameraEnabled(), true);
+        while (!raw->pendingMicCallbacks.isEmpty()) {
+            auto fn = std::move(raw->pendingMicCallbacks.first());
+            raw->pendingMicCallbacks.removeFirst();
+            fn();
+        }
+        while (!raw->pendingCamCallbacks.isEmpty()) {
+            auto fn = std::move(raw->pendingCamCallbacks.first());
+            raw->pendingCamCallbacks.removeFirst();
+            fn();
+        }
+        QCOMPARE(ctrl.callMicEnabled(), false);
+        QCOMPARE(ctrl.callCameraEnabled(), true);
+
+        // 4. Server-side Disconnected snapshot triggers leaveCallSignaling automatically.
+        raw->leftRooms.clear();
+        raw->snapshot.connectionState = CallConnectionState::Disconnected;
+        emit raw->callMediaChanged();
+        QCOMPARE(ctrl.hasActiveCall(), false);
+        QVERIFY(raw->leftRooms.contains(QStringLiteral("room-maya")));
+
+        // 5. Sign-out clears active incoming ring UI WITHOUT sending m.call.decline to the caller!
+        raw->declineCalls.clear();
+        emit raw->incomingCallReceived(IncomingCallDto{
+            .active = true,
+            .roomId = QStringLiteral("room-maya"),
+            .roomTitle = QStringLiteral("Maya Lin"),
+            .callId = QStringLiteral("call-ring-99"),
+            .notificationEventId = QStringLiteral("ev-ring-99"),
+            .callerId = QStringLiteral("actor-maya"),
+            .callerName = QStringLiteral("Maya Lin"),
+            .callerMonogram = QStringLiteral("ML"),
+            .callerColorIndex = 1,
+            .isVideo = false,
+        });
+        QCOMPARE(ctrl.hasIncomingCall(), true);
+        ctrl.signOut();
+        QTRY_COMPARE_WITH_TIMEOUT(ctrl.hasIncomingCall(), false, 2000);
+        QVERIFY(raw->declineCalls.isEmpty());
+    }
+
+    void allPortsUxPolishReadByUnifiedQuoteSidebarWidthAndFolderReorder() {
+        QTemporaryDir tempDir;
+        QVERIFY(tempDir.isValid());
+        const QString iniPath = tempDir.filePath(QStringLiteral("layout.ini"));
+
+        // 1. Group "Read by" (100% local, sorted newest-first with HH:mm timestamps)
+        auto backend = std::make_unique<MockAlkemioBackend>(true);
+        auto platform = std::make_unique<StubPlatformShim>();
+        AlkemioController ctrl(std::move(backend), std::move(platform));
+        ctrl.setPersistLayoutEnabled(true);
+        ctrl.loadLayoutSettings(iniPath);
+        ctrl.bootstrap();
+        ctrl.selectRoom(QStringLiteral("room-core-team"));
+        QCOMPARE(ctrl.selectedRoomIsGroup(), true);
+
+        const QVariantList readers = ctrl.listMessageReaders(QStringLiteral("room-core-team"), QStringLiteral("msg-core-5"));
+        QCOMPARE(readers.size(), 3);
+        QCOMPARE(readers.at(0).toMap().value(QStringLiteral("displayName")).toString(), QStringLiteral("Maya Lin"));
+        QCOMPARE(readers.at(1).toMap().value(QStringLiteral("displayName")).toString(), QStringLiteral("Liam Patel"));
+        QCOMPARE(readers.at(2).toMap().value(QStringLiteral("displayName")).toString(), QStringLiteral("Noah Kim"));
+        QVERIFY(!readers.at(0).toMap().value(QStringLiteral("timeText")).toString().isEmpty());
+
+        // 2. Single Unified Quote & Reply Card (displayBodyPlain stripped, bodyPlain preserved for Edit/Copy!)
+        const int idx = ctrl.timeline()->indexOfMessage(QStringLiteral("msg-core-5"));
+        QVERIFY(idx >= 0);
+        const QModelIndex mi = ctrl.timeline()->index(idx, 0);
+        const QString rawBody = ctrl.timeline()->data(mi, TimelineModel::BodyPlainRole).toString();
+        const QString dispBody = ctrl.timeline()->data(mi, TimelineModel::DisplayBodyPlainRole).toString();
+        const QString quoteExcerpt = ctrl.timeline()->data(mi, TimelineModel::ReplyQuoteExcerptRole).toString();
+        const QString quoteSender = ctrl.timeline()->data(mi, TimelineModel::ReplyPreviewSenderRole).toString();
+        QVERIFY(rawBody.startsWith(QStringLiteral("> <Maya Lin>")));
+        QVERIFY(!dispBody.startsWith(QStringLiteral(">")));
+        QVERIFY(dispBody.contains(QStringLiteral("unified quote cards")));
+        QVERIFY(quoteExcerpt.contains(QStringLiteral("Clarity layout card rendering")));
+        QCOMPARE(quoteSender, QStringLiteral("Maya Lin"));
+        // msg-core-5 has 3 readers -> teal ✓✓ (`isReadByPeer == true`)
+        QCOMPARE(ctrl.timeline()->data(mi, TimelineModel::IsReadByPeerRole).toBool(), true);
+
+        // Freshly sent plain non-quote reply: 0 readers -> subtle grey ✓ (`isReadByPeer == false`)
+        // AND empty `replyQuoteExcerpt` (so no `❞` quote badge) while `replyPreviewSnippet` is set!
+        ctrl.sendMessage(QStringLiteral("Plain reply without quote"), QStringLiteral("msg-core-1"));
+        const int plainIdx = ctrl.timeline()->rowCount() - 1;
+        QVERIFY(plainIdx > idx);
+        const QModelIndex plainMi = ctrl.timeline()->index(plainIdx, 0);
+        QCOMPARE(ctrl.timeline()->data(plainMi, TimelineModel::IsReadByPeerRole).toBool(), false);
+        QCOMPARE(ctrl.timeline()->data(plainMi, TimelineModel::ReplyQuoteExcerptRole).toString(), QString());
+        QVERIFY(!ctrl.timeline()->data(plainMi, TimelineModel::ReplyPreviewSnippetRole).toString().isEmpty());
+
+        // 3. Persisted Sidebar Width across restarts (clamped cleanly to [280, 360])
+        ctrl.setSidebarWidth(100);
+        QCOMPARE(ctrl.sidebarWidth(), AlkemioController::kSidebarMinWidth);
+        ctrl.setSidebarWidth(900);
+        QCOMPARE(ctrl.sidebarWidth(), AlkemioController::kSidebarMaxWidth);
+        ctrl.setSidebarWidth(342);
+        QCOMPARE(ctrl.sidebarWidth(), 342);
+
+        AlkemioController ctrl2(std::make_unique<MockAlkemioBackend>(true), std::make_unique<StubPlatformShim>());
+        ctrl2.setPersistLayoutEnabled(true);
+        ctrl2.loadLayoutSettings(iniPath);
+        QCOMPARE(ctrl2.sidebarWidth(), 342);
+
+        // 4. Reorder ALL Folder Chips (Built-in + Custom interleaved!)
+        const QStringList desiredOrder = {
+            QStringLiteral("folder-launch"),
+            QStringLiteral("all"),
+            QStringLiteral("groups"),
+            QStringLiteral("unread"),
+            QStringLiteral("people"),
+            QStringLiteral("folder-clients"),
+        };
+        ctrl.reorderChatFolders(desiredOrder);
+        QCOMPARE(ctrl.folders()->orderedFolderIds(), desiredOrder);
+        QCOMPARE(ctrl.folders()->allFoldersList().size(), 6);
+        QCOMPARE(ctrl.folders()->allFoldersList().first().toMap().value(QStringLiteral("folderId")).toString(),
+                 QStringLiteral("folder-launch"));
+    }
+
+    void lastSelectedFolderPersistsAndFallsBackCleanly() {
+        QTemporaryDir tempDir;
+        QVERIFY(tempDir.isValid());
+        const QString iniPath = tempDir.filePath(QStringLiteral("folder_layout.ini"));
+
+        // 1. Built-in folder ("groups") persists and restores across restart.
+        {
+            AlkemioController ctrl(std::make_unique<MockAlkemioBackend>(true),
+                                   std::make_unique<StubPlatformShim>());
+            ctrl.setPersistLayoutEnabled(true);
+            ctrl.loadLayoutSettings(iniPath);
+            ctrl.bootstrap();
+            QCOMPARE(ctrl.selectedFolderId(), QStringLiteral("all"));
+
+            ctrl.selectFolder(QStringLiteral("groups"));
+            QCOMPARE(ctrl.selectedFolderId(), QStringLiteral("groups"));
+        }
+        {
+            QSettings check(iniPath, QSettings::IniFormat);
+            QCOMPARE(check.value(QStringLiteral("layout/lastSelectedFolderId")).toString(),
+                     QStringLiteral("groups"));
+        }
+        {
+            AlkemioController restored(std::make_unique<MockAlkemioBackend>(true),
+                                       std::make_unique<StubPlatformShim>());
+            restored.setPersistLayoutEnabled(true);
+            restored.loadLayoutSettings(iniPath);
+            restored.bootstrap();
+            QCOMPARE(restored.selectedFolderId(), QStringLiteral("groups"));
+
+            // 2. Custom folder ("folder-launch") persists and restores across restart + sign-out/sign-in.
+            restored.selectFolder(QStringLiteral("folder-launch"));
+            QCOMPARE(restored.selectedFolderId(), QStringLiteral("folder-launch"));
+
+            restored.signOut();
+            QCOMPARE(restored.selectedFolderId(), QStringLiteral("all"));
+            // Sign-out MUST NOT clobber the persisted folder ID in QSettings.
+            QSettings checkAfterSignOut(iniPath, QSettings::IniFormat);
+            QCOMPARE(checkAfterSignOut.value(QStringLiteral("layout/lastSelectedFolderId")).toString(),
+                     QStringLiteral("folder-launch"));
+
+            // Re-signing in restores "folder-launch" cleanly once folders load.
+            restored.beginSignIn();
+            restored.completePendingSignIn(QStringLiteral("code-1"), QString());
+            QCOMPARE(restored.authState(), QStringLiteral("ready"));
+            QCOMPARE(restored.selectedFolderId(), QStringLiteral("folder-launch"));
+        }
+        {
+            AlkemioController restoredCustom(std::make_unique<MockAlkemioBackend>(true),
+                                             std::make_unique<StubPlatformShim>());
+            restoredCustom.setPersistLayoutEnabled(true);
+            restoredCustom.loadLayoutSettings(iniPath);
+            restoredCustom.bootstrap();
+            QCOMPARE(restoredCustom.selectedFolderId(), QStringLiteral("folder-launch"));
+            QVERIFY(restoredCustom.rooms()->rowCount() > 0);
+        }
+
+        // 3. Demo mode (persistLayout=false) ignores persisted folder and does not overwrite QSettings.
+        {
+            AlkemioController demoCtrl(std::make_unique<MockAlkemioBackend>(true),
+                                       std::make_unique<StubPlatformShim>());
+            demoCtrl.loadLayoutSettings(iniPath);
+            demoCtrl.setPersistLayoutEnabled(false);
+            demoCtrl.bootstrap();
+            QCOMPARE(demoCtrl.selectedFolderId(), QStringLiteral("all"));
+            demoCtrl.selectFolder(QStringLiteral("unread"));
+            QCOMPARE(demoCtrl.selectedFolderId(), QStringLiteral("unread"));
+            QSettings checkDemo(iniPath, QSettings::IniFormat);
+            QCOMPARE(checkDemo.value(QStringLiteral("layout/lastSelectedFolderId")).toString(),
+                     QStringLiteral("folder-launch"));
+        }
+
+        // 4. Unsynced / deleted folder ID falls back cleanly to "all" in-memory WITHOUT
+        //    clobbering QSettings (so a custom folder still restores once account data syncs).
+        {
+            QSettings stale(iniPath, QSettings::IniFormat);
+            stale.setValue(QStringLiteral("layout/lastSelectedFolderId"),
+                           QStringLiteral("folder-deleted-uuid"));
+            stale.sync();
+        }
+        {
+            AlkemioController fallbackCtrl(std::make_unique<MockAlkemioBackend>(true),
+                                           std::make_unique<StubPlatformShim>());
+            // Before loadLayoutSettings(), defaults are strictly deterministic (never reads host QSettings).
+            QCOMPARE(fallbackCtrl.sidebarWidth(), AlkemioController::kSidebarDefaultWidth);
+            QCOMPARE(fallbackCtrl.selectedFolderId(), QStringLiteral("all"));
+
+            fallbackCtrl.setPersistLayoutEnabled(true);
+            fallbackCtrl.loadLayoutSettings(iniPath);
+            fallbackCtrl.bootstrap();
+            QCOMPARE(fallbackCtrl.selectedFolderId(), QStringLiteral("all"));
+            QSettings checkFallback(iniPath, QSettings::IniFormat);
+            QCOMPARE(checkFallback.value(QStringLiteral("layout/lastSelectedFolderId")).toString(),
+                     QStringLiteral("folder-deleted-uuid"));
+        }
+    }
+
 #ifdef Q_OS_LINUX
     void linuxSecureStoreFallbackAndAutostartRoundTrip() {
         QTemporaryDir tempDir;
@@ -1517,6 +2097,7 @@ private slots:
         const QString dummyRootId = QStringLiteral("00000000-0000-0000-0000-000000000002");
         QVERIFY(liveRaw->cachedThreadReplies(QStringLiteral("not-a-uuid"), dummyRootId).isEmpty());
         QVERIFY(liveRaw->cachedThreadReplies(dummyRoomId, dummyRootId).isEmpty());
+        QVERIFY(liveRaw->listMessageReaders(dummyRoomId, dummyRootId).isEmpty());
 
         bool fetchThreadDone = false;
         bool fetchThreadOk = true;
@@ -1550,13 +2131,51 @@ private slots:
         QCOMPARE(sendThreadOk, false);
         QCOMPARE(sendThreadErr, ErrorKind::Unauthenticated);
 
-        // LiveAlkemioBackend MUST NOT simulate fake calls until Rust LiveKit transport lands in WP-M6.
-        QCOMPARE(liveRaw->supportsLiveCalls(), false);
+        // WP-M6b: LiveAlkemioBackend enables real LiveKit calls (non-simulated) via alkemio-calls!
+        QCOMPARE(liveRaw->supportsLiveCalls(), true);
+        QCOMPARE(liveRaw->isSimulatedCallsBackend(), false);
         QVERIFY(liveRaw->screenShareSources().isEmpty());
-        QCOMPARE(ctrl.selectedRoomCanStartCall(), false);
+        QCOMPARE(ctrl.selectedRoomCanStartCall(), false); // No room selected when signed out
         ctrl.joinRoomCall(QStringLiteral("00000000-0000-0000-0000-000000000000"), false);
         QCOMPARE(ctrl.hasActiveCall(), false);
         QCOMPARE(ctrl.callSurfaceMode(), QStringLiteral("hidden"));
+
+        // Exercise real Rust MatrixRTC signaling & LiveKit media snapshot/frame/device methods cleanly when signed out.
+        const CallMediaSnapshotDto snap = liveRaw->callMediaSnapshot();
+        QCOMPARE(snap.connectionState, CallConnectionState::Disconnected);
+        QVERIFY(snap.participants.isEmpty());
+        QVERIFY(liveRaw->pollCallVideoFrames().isEmpty());
+
+        bool joinDone = false;
+        bool joinOk = true;
+        ErrorKind joinErr = ErrorKind::Internal;
+        liveRaw->joinCallSignaling(
+            dummyRoomId, QString(),
+            [&](BackendResult<LiveKitJoinDto> res) {
+                joinOk = res.isOk();
+                if (!res.isOk()) {
+                    joinErr = res.error->kind;
+                }
+                joinDone = true;
+            });
+        QTRY_VERIFY_WITH_TIMEOUT(joinDone, 3000);
+        QCOMPARE(joinOk, false);
+        QCOMPARE(joinErr, ErrorKind::Unauthenticated);
+
+        bool discDone = false;
+        bool discOk = false;
+        liveRaw->disconnectCallMedia([&](BackendResult<Unit> res) {
+            discOk = res.isOk();
+            discDone = true;
+        });
+        QTRY_VERIFY_WITH_TIMEOUT(discDone, 3000);
+        QCOMPARE(discOk, true);
+
+        bool audioDevDone = false;
+        liveRaw->listCallMediaAudioDevices([&](BackendResult<CallAudioDevicesDto>) {
+            audioDevDone = true;
+        });
+        QTRY_VERIFY_WITH_TIMEOUT(audioDevDone, 3000);
 
         // cancelLogin + shutdownSync must complete cleanly with zero hangs.
         liveRaw->cancelLogin();

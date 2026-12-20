@@ -9,9 +9,14 @@
 #include "bridge/SharedContentModel.h"
 #include "bridge/SoundPlayer.h"
 #include "bridge/TimelineModel.h"
+#include "calls/CallVideoSurface.h"
+#include "calls/LocalCameraCapture.h"
+#include "platform/MediaDeviceManager.h"
 #include "platform/PlatformShim.h"
+#include "platform/ScreenCaptureShim.h"
 
 #include <QHash>
+#include <QMutex>
 #include <QObject>
 #include <QThreadPool>
 #include <QTimer>
@@ -102,7 +107,10 @@ class AlkemioController final : public QObject {
     Q_PROPERTY(QString activeThreadMessageId READ activeThreadMessageId NOTIFY activeThreadChanged)
     Q_PROPERTY(QVariantMap activeThreadRoot READ activeThreadRoot NOTIFY activeThreadChanged)
 
-    // Slice 6: Single Call Surface & Screen Share State Machine
+    // Slice 6 / WP-M6: Single Call Surface, Live Video Hub, Capture & Device Shims
+    Q_PROPERTY(bool supportsLiveCalls READ supportsLiveCalls CONSTANT)
+    Q_PROPERTY(QObject *callVideoHub READ callVideoHub CONSTANT)
+    Q_PROPERTY(QObject *mediaDevices READ mediaDevices CONSTANT)
     Q_PROPERTY(bool hasActiveCall READ hasActiveCall NOTIFY callStateChanged)
     Q_PROPERTY(QString callSurfaceMode READ callSurfaceMode NOTIFY callStateChanged)
     Q_PROPERTY(QString callLayoutMode READ callLayoutMode NOTIFY callStateChanged)
@@ -114,6 +122,7 @@ class AlkemioController final : public QObject {
     Q_PROPERTY(bool callCameraEnabled READ callCameraEnabled NOTIFY callStateChanged)
     Q_PROPERTY(bool callScreenSharing READ callScreenSharing NOTIFY callStateChanged)
     Q_PROPERTY(QString callSharingSourceTitle READ callSharingSourceTitle NOTIFY callStateChanged)
+    Q_PROPERTY(QString callSharingParticipantId READ callSharingParticipantId NOTIFY callStateChanged)
     Q_PROPERTY(QVariantList callParticipants READ callParticipantsVariant NOTIFY callStateChanged)
     Q_PROPERTY(QVariantMap screenShareCapabilities READ screenShareCapabilitiesMap NOTIFY callStateChanged)
     Q_PROPERTY(QVariantList screenShareSources READ screenShareSourcesVariant NOTIFY callStateChanged)
@@ -122,6 +131,7 @@ class AlkemioController final : public QObject {
     Q_PROPERTY(QVariantMap incomingCall READ incomingCallMap NOTIFY incomingCallChanged)
 
     Q_PROPERTY(QString inspectorMode READ inspectorMode WRITE setInspectorMode NOTIFY inspectorModeChanged)
+    Q_PROPERTY(int sidebarWidth READ sidebarWidth WRITE setSidebarWidth NOTIFY sidebarWidthChanged)
     Q_PROPERTY(QString windowTitle READ windowTitle NOTIFY windowTitleChanged)
 
     Q_PROPERTY(QString toastMessage READ toastMessage NOTIFY toastChanged)
@@ -141,6 +151,9 @@ public:
     static QString stageSharedFileForOpen(const QString &cachedPath,
                                           const QString &filename,
                                           bool *outSafeToDirectOpen = nullptr);
+    /// Extracts the canonical actor UUID from Matrix (`@<uuid>:<server>`),
+    /// MatrixRTC (`<uuid>:<device>`), or plain `<uuid>` LiveKit participant identities.
+    static QString extractActorIdFromCallIdentity(const QString &identity);
 
     explicit AlkemioController(std::unique_ptr<AlkemioBackend> backend,
                                std::unique_ptr<alkemio::platform::PlatformShim> platform,
@@ -247,9 +260,25 @@ public:
     QVariantList callParticipantsVariant() const;
     QVariantMap screenShareCapabilitiesMap() const;
     QVariantList screenShareSourcesVariant() const;
+    bool supportsLiveCalls() const { return m_backend && m_backend->supportsLiveCalls(); }
+    QObject *callVideoHub() { return &m_callVideoHub; }
+    alkemio::calls::CallVideoHub *videoHub() { return &m_callVideoHub; }
+    QObject *mediaDevices() { return &m_mediaDevices; }
+    alkemio::platform::ScreenCaptureShim *screenCaptureShim() { return &m_screenCapture; }
+    QString callSharingParticipantId() const;
+
     QString screenShareError() const { return m_callSession.errorMessage; }
     bool hasIncomingCall() const { return m_incomingCall.active; }
     QVariantMap incomingCallMap() const;
+
+    static constexpr int kSidebarMinWidth = 280;
+    static constexpr int kSidebarDefaultWidth = 300;
+    static constexpr int kSidebarMaxWidth = 360;
+
+    int sidebarWidth() const { return m_sidebarWidth; }
+    void setSidebarWidth(int width);
+    void setPersistLayoutEnabled(bool enabled);
+    void loadLayoutSettings(const QString &overrideIniPath = QString());
 
     QString inspectorMode() const { return m_inspectorMode; }
     void setInspectorMode(const QString &mode);
@@ -279,6 +308,9 @@ public:
     Q_INVOKABLE void deleteFolder(const QString &folderId);
     Q_INVOKABLE void toggleRoomInFolder(const QString &folderId, const QString &roomId, bool isMember);
     Q_INVOKABLE void markFolderRead(const QString &folderId);
+    Q_INVOKABLE void reorderChatFolders(const QStringList &orderedIds);
+    Q_INVOKABLE QVariantList listMessageReaders(const QString &roomId, const QString &messageId) const;
+    Q_INVOKABLE void seedDemoCallDevices();
     Q_INVOKABLE void searchQuickSwitcher(const QString &query);
     Q_INVOKABLE void activateQuickSwitcherIndex(int index);
 
@@ -334,6 +366,10 @@ public:
                                       bool includeSystemAudio,
                                       bool showCursor,
                                       const QString &optimization);
+    Q_INVOKABLE void requestSystemPortalScreenShare(bool includeSystemAudio,
+                                                    bool showCursor,
+                                                    const QString &optimization);
+    Q_INVOKABLE void refreshScreenShareSources();
     Q_INVOKABLE void stopScreenShare();
     Q_INVOKABLE void setScreenShareError(const QString &errorMsg);
     Q_INVOKABLE void triggerIncomingCall(const QString &roomId,
@@ -392,6 +428,7 @@ signals:
     void composerTextChanged();
     void composerActionChanged();
     void inspectorModeChanged();
+    void sidebarWidthChanged();
     void windowTitleChanged();
     void toastChanged();
     void topReactionEmojisChanged();
@@ -406,6 +443,8 @@ private:
     void setAuthState(const QString &state);
     void refreshRoomsAndSelection();
     void refreshFoldersAndBadges();
+    void persistLastSelectedFolderId(const QString &folderId);
+    void applyRestoredFolderOrFallback();
     void applyLoadedPreferences(const AppPreferencesDto &prefs);
     void flushPendingPreferencesWrite();
     void flushPendingAccountPrivacyWrite();
@@ -414,6 +453,15 @@ private:
     void updateAppBadge();
     void showToastInternal(const QString &message, const QString &details = QString());
     static QVariantMap profileToVariantMap(const ActorProfileDto &p);
+
+    void syncLiveCallSnapshot();
+    void pumpLiveCallVideoFrames();
+    void startLocalCameraForCall();
+    void stopLocalCameraForCall();
+    void startLiveScreenCapture(const QString &sourceId, int targetFps);
+    QString localCallParticipantId() const;
+    QString localCallParticipantIdThreadSafe() const;
+    void setLocalCallParticipantId(const QString &participantId);
 
     std::unique_ptr<AlkemioBackend> m_backend;
     std::unique_ptr<alkemio::platform::PlatformShim> m_platform;
@@ -427,6 +475,10 @@ private:
     TimelineModel m_threadReplies;
     MemberListModel m_members;
     SoundPlayer m_soundPlayer;
+    alkemio::calls::CallVideoHub m_callVideoHub;
+    alkemio::calls::LocalCameraCapture m_localCamera;
+    alkemio::platform::MediaDeviceManager m_mediaDevices;
+    alkemio::platform::ScreenCaptureShim m_screenCapture;
 
     QString m_activeThreadMessageId;
     QVariantMap m_activeThreadRoot;
@@ -434,6 +486,17 @@ private:
     IncomingCallDto m_incomingCall;
     QVector<ScreenShareSourceDto> m_screenShareSources;
     QTimer m_callElapsedTimer;
+    QTimer m_videoPollTimer;
+    std::uint64_t m_callGen = 0;
+    QString m_activeCallJoinToken;
+    bool m_callMediaConnected = false;
+    bool m_joiningFromIncomingCall = false;
+    QString m_pendingIncomingCallId;
+    int m_pendingMicCommands = 0;
+    int m_pendingCameraCommands = 0;
+    std::atomic<bool> m_videoPollInFlight{false};
+    mutable QMutex m_localParticipantIdMutex;
+    QString m_localParticipantId;
 
     QString m_activeNavSection = QStringLiteral("chats");
     AppPreferencesDto m_preferences;
@@ -468,6 +531,7 @@ private:
     QString m_selectedContactProfileActorId;
 
     QString m_selectedFolderId = QStringLiteral("all");
+    QString m_pendingRestoredFolderId;
     QString m_composerText;
     QHash<QString, QString> m_localDrafts;
     QString m_replyingToMessageId;
@@ -485,6 +549,9 @@ private:
     QString m_themePreference = QStringLiteral("system");
     QString m_selectedRoomId;
     QString m_inspectorMode;
+    int m_sidebarWidth = kSidebarDefaultWidth;
+    bool m_persistLayout = true;
+    QString m_layoutSettingsIniPath;
 
     QString m_toastMessage;
     QString m_toastDetails;

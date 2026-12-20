@@ -196,7 +196,7 @@ ApplicationWindow {
 
     Component.onCompleted: {
         if (typeof AlkemioInitialScene === "undefined") return
-        if (AlkemioInitialScene === "lightbox") {
+        if (AlkemioInitialScene === "lightbox" || AlkemioInitialScene === "lightbox-zoom") {
             rootLightbox.openAt([
                 {
                     mediaKind: "image",
@@ -221,6 +221,9 @@ ApplicationWindow {
                     caption: "Design preview"
                 }
             ], 0)
+            if (AlkemioInitialScene === "lightbox-zoom") {
+                rootLightbox.setZoom(2.5)
+            }
         } else if (AlkemioInitialScene === "reactor") {
             shellView.showVisualQaReactorAndHover()
         } else if (AlkemioInitialScene === "folders") {
@@ -243,6 +246,8 @@ ApplicationWindow {
             shellView.showVisualQaInspectorShared("links")
         } else if (AlkemioInitialScene === "call-stage-grid") {
             shellView.showVisualQaCallStageGrid()
+        } else if (AlkemioInitialScene === "call-stage-devices") {
+            shellView.showVisualQaCallStageDevices()
         } else if (AlkemioInitialScene === "call-stage-share-focus") {
             shellView.showVisualQaCallStageShareFocus()
         } else if (AlkemioInitialScene === "call-minimized-incoming") {
@@ -251,6 +256,14 @@ ApplicationWindow {
             shellView.showVisualQaRichThread()
         } else if (AlkemioInitialScene === "composer-emoji-mentions") {
             shellView.showVisualQaComposerEmojiMentions()
+        } else if (AlkemioInitialScene === "read-by-popover") {
+            shellView.showVisualQaReadByPopover()
+        } else if (AlkemioInitialScene === "read-by-context-menu") {
+            shellView.showVisualQaReadByContextMenu()
+        } else if (AlkemioInitialScene === "unified-quote-reply") {
+            shellView.showVisualQaUnifiedQuoteReply()
+        } else if (AlkemioInitialScene === "reordered-folders") {
+            shellView.showVisualQaReorderedFolders()
         } else if (AlkemioInitialScene === "notifications-feed") {
             shellView.showVisualQaNotificationsFeed()
         } else if (AlkemioInitialScene === "contact-info") {

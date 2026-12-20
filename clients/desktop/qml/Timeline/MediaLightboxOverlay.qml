@@ -102,6 +102,16 @@ Item {
     z: 200
     visible: open
     focus: open
+    clip: true
+
+    // Window-scoped Escape shortcut so Esc ALWAYS closes Lightbox even if a HUD button
+    // or background composer TextArea held focus.
+    Shortcut {
+        sequence: StandardKey.Cancel
+        enabled: root.open
+        context: Qt.WindowShortcut
+        onActivated: root.close()
+    }
 
     onWidthChanged: if (open && !isZoomed) resetToFit()
     onHeightChanged: if (open && !isZoomed) resetToFit()
@@ -202,6 +212,8 @@ Item {
 
     Item {
         id: mediaFrame
+        objectName: "lightboxMediaFrame"
+        z: 1
         width: root.intrinsicWidth * root.zoomScale
         height: root.intrinsicHeight * root.zoomScale
         x: (root.width - width) / 2 + root.panX
@@ -255,39 +267,61 @@ Item {
         }
     }
 
-    // Edge carousel chevrons
-    ClarityButton {
+    // Edge carousel chevrons (with circular surfaceHud pill so they remain legible over bright zoomed images)
+    Rectangle {
+        objectName: "lightboxPrevBtn"
+        z: 10
         visible: root.hudVisible && root.currentIndex > 0
         anchors.left: parent.left
         anchors.verticalCenter: parent.verticalCenter
         anchors.leftMargin: ClarityTokens.space_s16
-        variant: "icon"
-        onDarkSurface: true
-        implicitWidth: 40
-        implicitHeight: 40
-        cornerRadius: 20
-        iconSource: ClarityIcons.actionChevronLeft
-        accessibleLabel: ClarityStrings.mediaPrevious
-        onClicked: root.stepCarousel(-1)
+        width: 40
+        height: 40
+        radius: 20
+        color: ClarityTokens.surfaceHud
+
+        ClarityButton {
+            anchors.fill: parent
+            variant: "icon"
+            onDarkSurface: true
+            implicitWidth: 40
+            implicitHeight: 40
+            cornerRadius: 20
+            iconSource: ClarityIcons.actionChevronLeft
+            accessibleLabel: ClarityStrings.mediaPrevious
+            onClicked: root.stepCarousel(-1)
+        }
     }
 
-    ClarityButton {
+    Rectangle {
+        objectName: "lightboxNextBtn"
+        z: 10
         visible: root.hudVisible && root.currentIndex + 1 < root.items.length
         anchors.right: parent.right
         anchors.verticalCenter: parent.verticalCenter
         anchors.rightMargin: ClarityTokens.space_s16
-        variant: "icon"
-        onDarkSurface: true
-        implicitWidth: 40
-        implicitHeight: 40
-        cornerRadius: 20
-        iconSource: ClarityIcons.actionChevronRight
-        accessibleLabel: ClarityStrings.mediaNext
-        onClicked: root.stepCarousel(1)
+        width: 40
+        height: 40
+        radius: 20
+        color: ClarityTokens.surfaceHud
+
+        ClarityButton {
+            anchors.fill: parent
+            variant: "icon"
+            onDarkSurface: true
+            implicitWidth: 40
+            implicitHeight: 40
+            cornerRadius: 20
+            iconSource: ClarityIcons.actionChevronRight
+            accessibleLabel: ClarityStrings.mediaNext
+            onClicked: root.stepCarousel(1)
+        }
     }
 
     // Top-left HUD capsule
     Rectangle {
+        objectName: "lightboxSenderHud"
+        z: 10
         visible: root.hudVisible && root.currentItem !== null
         anchors.top: parent.top
         anchors.left: parent.left
@@ -329,6 +363,8 @@ Item {
 
     // Top-right HUD capsule with real Lucide SVGs
     Rectangle {
+        objectName: "lightboxControlsHud"
+        z: 10
         visible: root.hudVisible
         anchors.top: parent.top
         anchors.right: parent.right
@@ -412,6 +448,8 @@ Item {
 
     // Bottom-center video playback controls + position counter pill
     Column {
+        objectName: "lightboxBottomHud"
+        z: 10
         anchors.bottom: parent.bottom
         anchors.horizontalCenter: parent.horizontalCenter
         anchors.bottomMargin: ClarityTokens.space_s20

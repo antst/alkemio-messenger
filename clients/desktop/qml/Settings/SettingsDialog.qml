@@ -599,13 +599,50 @@ Window {
                         id: foldersTab
                         visible: root.activeTab === "folders"
                         width: parent.width
-                        spacing: ClarityTokens.space_s12
+                        spacing: ClarityTokens.space_s8
+
+                        property int folderRefreshEpoch: 0
+
+                        Connections {
+                            target: (root.appController && root.appController.folders &&
+                                     !Array.isArray(root.appController.folders))
+                                    ? root.appController.folders : null
+                            enabled: target !== null
+                            ignoreUnknownSignals: true
+                            function onCountChanged() { foldersTab.folderRefreshEpoch += 1 }
+                            function onModelReset() { foldersTab.folderRefreshEpoch += 1 }
+                        }
+
+                        function moveFolderRow(fromIdx, delta) {
+                            if (!root.appController || !root.appController.folders) return
+                            const ids = root.appController.folders.orderedFolderIds()
+                            const toIdx = fromIdx + delta
+                            if (!ids || fromIdx < 0 || toIdx < 0 || fromIdx >= ids.length || toIdx >= ids.length) return
+                            const copy = ids.slice()
+                            const item = copy.splice(fromIdx, 1)[0]
+                            copy.splice(toIdx, 0, item)
+                            root.appController.reorderChatFolders(copy)
+                        }
+
+                        Text {
+                            Layout.fillWidth: true
+                            text: qsTr("Reorder built-in and custom folders. Drag chips in the sidebar or move them here.")
+                            color: ClarityTokens.textSecondary
+                            font.pixelSize: ClarityTokens.fontSize_secondary
+                            wrapMode: Text.Wrap
+                        }
 
                         Repeater {
-                            model: (root.appController && root.appController.folders && typeof root.appController.folders.customFoldersList === "function")
-                                   ? root.appController.folders.customFoldersList() : []
+                            id: allFoldersRepeater
+                            model: {
+                                void foldersTab.folderRefreshEpoch
+                                return (root.appController && root.appController.folders &&
+                                        typeof root.appController.folders.allFoldersList === "function")
+                                       ? root.appController.folders.allFoldersList() : []
+                            }
 
                             Rectangle {
+                                required property int index
                                 required property var modelData
                                 Layout.fillWidth: true
                                 Layout.preferredHeight: 46
@@ -619,9 +656,17 @@ Window {
                                     spacing: ClarityTokens.space_s8
 
                                     Text {
-                                        text: modelData.iconEmoji || "📁"
+                                        visible: Boolean(modelData.iconEmoji && modelData.iconEmoji.length > 0)
+                                        text: modelData.iconEmoji || ""
                                         font.family: "Noto Color Emoji"
                                         font.pixelSize: 16
+                                    }
+
+                                    ClarityIcon {
+                                        visible: !modelData.iconEmoji || modelData.iconEmoji.length === 0
+                                        iconUrl: ClarityIcons.actionFolder
+                                        size: 16
+                                        color: ClarityTokens.textSecondary
                                     }
 
                                     Text {
@@ -630,9 +675,36 @@ Window {
                                         color: ClarityTokens.textPrimary
                                         font.pixelSize: ClarityTokens.fontSize_rowTitle
                                         font.weight: ClarityTokens.fontWeight_rowTitle
+                                        elide: Text.ElideRight
+                                    }
+
+                                    ClarityPill {
+                                        visible: !Boolean(modelData.isCustom)
+                                        text: qsTr("Built-in")
                                     }
 
                                     ClarityButton {
+                                        variant: "ghost"
+                                        implicitWidth: 28
+                                        implicitHeight: 28
+                                        enabled: index > 0
+                                        text: "↑"
+                                        accessibleLabel: qsTr("Move folder up")
+                                        onClicked: foldersTab.moveFolderRow(index, -1)
+                                    }
+
+                                    ClarityButton {
+                                        variant: "ghost"
+                                        implicitWidth: 28
+                                        implicitHeight: 28
+                                        enabled: index + 1 < allFoldersRepeater.count
+                                        text: "↓"
+                                        accessibleLabel: qsTr("Move folder down")
+                                        onClicked: foldersTab.moveFolderRow(index, 1)
+                                    }
+
+                                    ClarityButton {
+                                        visible: Boolean(modelData.isCustom)
                                         variant: "ghost"
                                         implicitHeight: 30
                                         text: ClarityStrings.foldersEditFolder
@@ -643,6 +715,7 @@ Window {
                                     }
 
                                     ClarityButton {
+                                        visible: Boolean(modelData.isCustom)
                                         variant: "icon"
                                         iconSource: ClarityIcons.messageDelete
                                         accessibleLabel: ClarityStrings.foldersDeleteFolder
