@@ -903,21 +903,21 @@ Item {
             // Opaque surfaceOwn across all 4 themes
             ClarityTokens.dark = false
             ClarityTokens.highContrast = false
-            compare(ClarityTokens.surfaceOwn.toString(), "#eef5f6")
+            compare(ClarityTokens.surfaceOwn.toString(), "#f6f9fa")
             compare(ClarityTokens.surfaceOwn.a, 1.0)
 
             ClarityTokens.dark = true
             ClarityTokens.highContrast = false
-            compare(ClarityTokens.surfaceOwn.toString(), "#21262a")
+            compare(ClarityTokens.surfaceOwn.toString(), "#1f2327")
             compare(ClarityTokens.surfaceOwn.a, 1.0)
 
             ClarityTokens.dark = false
             ClarityTokens.highContrast = true
-            compare(ClarityTokens.surfaceOwn.toString(), "#e6eef0")
+            compare(ClarityTokens.surfaceOwn.toString(), "#f1f6f7")
 
             ClarityTokens.dark = true
             ClarityTokens.highContrast = true
-            compare(ClarityTokens.surfaceOwn.toString(), "#1a2125")
+            compare(ClarityTokens.surfaceOwn.toString(), "#191d21")
 
             ClarityTokens.dark = savedDark
             ClarityTokens.highContrast = savedHc

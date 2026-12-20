@@ -107,10 +107,10 @@ public enum ClarityTokens {
             highContrastDark: (0.1804, 0.7686, 0.8549, 0.3200)
         )
         public static let surfaceOwn: Color = ClarityTokens.adaptiveColor(
-            light: (0.9333, 0.9608, 0.9647, 1.0000),
-            dark: (0.1294, 0.1490, 0.1647, 1.0000),
-            highContrastLight: (0.9020, 0.9333, 0.9412, 1.0000),
-            highContrastDark: (0.1020, 0.1294, 0.1451, 1.0000)
+            light: (0.9647, 0.9765, 0.9804, 1.0000),
+            dark: (0.1216, 0.1373, 0.1529, 1.0000),
+            highContrastLight: (0.9451, 0.9647, 0.9686, 1.0000),
+            highContrastDark: (0.0980, 0.1137, 0.1294, 1.0000)
         )
         public static let surfaceStage: Color = ClarityTokens.adaptiveColor(
             light: (0.0549, 0.0588, 0.0667, 1.0000),

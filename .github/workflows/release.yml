@@ -1,0 +1,235 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag (e.g. v0.0.1)'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  prepare:
+    name: Prepare Release Metadata
+    runs-on: ubuntu-24.04
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+      prerelease: ${{ steps.meta.outputs.prerelease }}
+    steps:
+      - name: Validate tag & resolve version
+        id: meta
+        run: |
+          TAG="${{ github.event.inputs.tag || github.ref_name }}"
+          if [[ ! "${TAG}" =~ ^v([0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?)$ ]]; then
+            echo "error: release tag '${TAG}' must match vX.Y.Z (e.g. v0.0.1)" >&2
+            exit 1
+          fi
+          VERSION="${BASH_REMATCH[1]}"
+          PRERELEASE="false"
+          if [[ "${VERSION}" == *-* ]]; then
+            PRERELEASE="true"
+          fi
+          echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
+          echo "version=${VERSION}" >> "${GITHUB_OUTPUT}"
+          echo "prerelease=${PRERELEASE}" >> "${GITHUB_OUTPUT}"
+
+  release-macos:
+    name: macOS Universal DMG (arm64 + x86_64)
+    needs: prepare
+    runs-on: macos-15
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
+      TAG: ${{ needs.prepare.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.93.0
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+      - name: Build Universal macOS XCFramework (arm64 + x86_64)
+        run: ./scripts/build-apple-xcframework.sh --universal-macos
+      - name: Import Developer ID signing certificate & provisioning profile (when configured)
+        id: signing
+        env:
+          CERT_P12_B64: ${{ secrets.APPLE_DEVELOPER_ID_CERT_P12_BASE64 }}
+          CERT_PASS: ${{ secrets.APPLE_DEVELOPER_ID_CERT_PASSWORD }}
+          PROFILE_B64: ${{ secrets.APPLE_PROVISIONING_PROFILE_BASE64 }}
+          NOTARY_APPLE_ID: ${{ secrets.APPLE_NOTARY_APPLE_ID }}
+          NOTARY_TEAM_ID: ${{ secrets.APPLE_NOTARY_TEAM_ID }}
+          NOTARY_APP_PASSWORD: ${{ secrets.APPLE_NOTARY_APP_PASSWORD }}
+        run: |
+          if [[ -n "${CERT_P12_B64}" && -n "${CERT_PASS}" ]]; then
+            KEYCHAIN_PATH="${RUNNER_TEMP}/alkemio-signing.keychain-db"
+            KEYCHAIN_PASS="$(uuidgen)"
+            security create-keychain -p "${KEYCHAIN_PASS}" "${KEYCHAIN_PATH}"
+            security set-keychain-settings -lut 21600 "${KEYCHAIN_PATH}"
+            security unlock-keychain -p "${KEYCHAIN_PASS}" "${KEYCHAIN_PATH}"
+
+            P12_PATH="${RUNNER_TEMP}/dev-id.p12"
+            printf '%s' "${CERT_P12_B64}" | base64 --decode > "${P12_PATH}"
+            security import "${P12_PATH}" -P "${CERT_PASS}" -A -t cert -f pkcs12 -k "${KEYCHAIN_PATH}"
+            security list-keychain -d user -s "${KEYCHAIN_PATH}"
+            security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "${KEYCHAIN_PASS}" "${KEYCHAIN_PATH}"
+            rm -f "${P12_PATH}"
+
+            SIGN_IDENTITY="$(security find-identity -v -p codesigning "${KEYCHAIN_PATH}" | awk -F'"' '/Developer ID Application/ {print $2; exit}')"
+            if [[ -z "${SIGN_IDENTITY}" ]]; then
+              echo "error: no Developer ID Application identity found in imported certificate" >&2
+              exit 1
+            fi
+            echo "sign_identity=${SIGN_IDENTITY}" >> "${GITHUB_OUTPUT}"
+            echo "signed=true" >> "${GITHUB_OUTPUT}"
+
+            if [[ -n "${PROFILE_B64}" ]]; then
+              PROFILE_PATH="${RUNNER_TEMP}/alkemio-macos.provisionprofile"
+              printf '%s' "${PROFILE_B64}" | base64 --decode > "${PROFILE_PATH}"
+              echo "provisioning_profile=${PROFILE_PATH}" >> "${GITHUB_OUTPUT}"
+            fi
+
+            if [[ -n "${NOTARY_APPLE_ID}" && -n "${NOTARY_TEAM_ID}" && -n "${NOTARY_APP_PASSWORD}" ]]; then
+              echo "notarize=true" >> "${GITHUB_OUTPUT}"
+            else
+              echo "notarize=false" >> "${GITHUB_OUTPUT}"
+            fi
+          else
+            echo "signed=false" >> "${GITHUB_OUTPUT}"
+            echo "notarize=false" >> "${GITHUB_OUTPUT}"
+          fi
+      - name: Build & package macOS Universal DMG
+        env:
+          MARKETING_VERSION: ${{ needs.prepare.outputs.version }}
+          BUILD_NUMBER: ${{ github.run_number }}
+          BUNDLE_ID: ${{ secrets.APPLE_BUNDLE_ID || 'io.alkem.messenger' }}
+          SIGN_IDENTITY: ${{ steps.signing.outputs.sign_identity }}
+          PROVISIONING_PROFILE: ${{ steps.signing.outputs.provisioning_profile }}
+          NOTARY_APPLE_ID: ${{ secrets.APPLE_NOTARY_APPLE_ID }}
+          NOTARY_TEAM_ID: ${{ secrets.APPLE_NOTARY_TEAM_ID }}
+          NOTARY_APP_PASSWORD: ${{ secrets.APPLE_NOTARY_APP_PASSWORD }}
+          DMG_NAME: Alkemio-Messenger-${{ needs.prepare.outputs.tag }}-macos-universal.dmg
+        run: |
+          ARGS=(--release --universal --dmg)
+          if [[ "${{ steps.signing.outputs.notarize }}" == "true" ]]; then
+            ARGS+=(--notarize)
+          fi
+          ./scripts/build-macos-app.sh "${ARGS[@]}"
+          mkdir -p release-artifacts
+          cp "clients/apple/dist/${DMG_NAME}" "release-artifacts/${DMG_NAME}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-macos
+          path: release-artifacts/*.dmg
+          if-no-files-found: error
+
+  release-linux:
+    name: Linux Flatpak Bundle (x86_64)
+    needs: prepare
+    runs-on: ubuntu-24.04
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
+      TAG: ${{ needs.prepare.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Flatpak & native Rust build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            flatpak flatpak-builder ca-certificates \
+            cmake ninja-build pkg-config libglib2.0-dev libxtst-dev
+          flatpak remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
+          flatpak install --user -y flathub \
+            org.kde.Platform//6.8 \
+            org.kde.Sdk//6.8
+      - uses: dtolnay/rust-toolchain@1.93.0
+      - uses: Swatinem/rust-cache@v2
+      - name: Build Release Rust C++20 bridge
+        run: |
+          cargo build --release -p alkemio-cpp-bridge
+          mkdir -p clients/desktop/packaging/flatpak/prebuilt/include/rust
+          cp target/release/libalkemio_cpp_bridge.a clients/desktop/packaging/flatpak/prebuilt/libalkemio_cpp_bridge.a
+          cp target/cxxbridge/alkemio-cpp-bridge/src/lib.rs.h clients/desktop/packaging/flatpak/prebuilt/include/alkemio_cpp_bridge.h
+          cp target/cxxbridge/rust/cxx.h clients/desktop/packaging/flatpak/prebuilt/include/rust/cxx.h
+          cp crates/alkemio-cpp-bridge/include/alkemio_cpp_bridge_host.h clients/desktop/packaging/flatpak/prebuilt/include/alkemio_cpp_bridge_host.h
+      - name: Build single-file Flatpak bundle
+        run: |
+          ./clients/desktop/packaging/flatpak/build-flatpak.sh \
+            --version "${VERSION}" \
+            --prebuilt clients/desktop/packaging/flatpak/prebuilt
+          mkdir -p release-artifacts
+          cp "clients/desktop/build/dist/Alkemio-Messenger-${TAG}-linux-x86_64.flatpak" \
+            "release-artifacts/Alkemio-Messenger-${TAG}-linux-x86_64.flatpak"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-linux
+          path: release-artifacts/*.flatpak
+          if-no-files-found: error
+
+  release-windows:
+    name: Windows Installer (Inno Setup .exe + Portable .zip)
+    needs: prepare
+    runs-on: windows-2022
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
+      TAG: ${{ needs.prepare.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ilammy/msvc-dev-cmd@v1
+      - uses: jurplel/install-qt-action@v4
+        with:
+          version: '6.8.3'
+          arch: 'win64_msvc2022_64'
+          modules: 'qtmultimedia qtshadertools'
+          cache: true
+      - uses: dtolnay/rust-toolchain@1.93.0
+      - uses: Swatinem/rust-cache@v2
+      - name: Build & package Windows Inno Setup installer + portable ZIP
+        shell: pwsh
+        run: |
+          .\clients\desktop\packaging\windows\build-windows.ps1 `
+            -QtRoot "$env:Qt6_DIR" `
+            -Version "$env:VERSION" `
+            -PackageFormat "INNO_AND_ZIP"
+          New-Item -ItemType Directory -Force -Path release-artifacts | Out-Null
+          Copy-Item "clients\desktop\build\dist\Alkemio-Messenger-$env:TAG-win64-setup.exe" release-artifacts\
+          Copy-Item "clients\desktop\build\dist\Alkemio-Messenger-$env:TAG-win64-portable.zip" release-artifacts\
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-windows
+          path: |
+            release-artifacts/*.exe
+            release-artifacts/*.zip
+          if-no-files-found: error
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: [prepare, release-macos, release-linux, release-windows]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-artifacts
+          merge-multiple: true
+      - name: Generate SHA256SUMS.txt
+        working-directory: release-artifacts
+        run: |
+          sha256sum Alkemio-Messenger-* > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+      - name: Create GitHub Release ${{ needs.prepare.outputs.tag }}
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.prepare.outputs.tag }}
+          name: Alkemio Messenger ${{ needs.prepare.outputs.tag }}
+          prerelease: ${{ needs.prepare.outputs.prerelease }}
+          generate_release_notes: true
+          files: |
+            release-artifacts/Alkemio-Messenger-*
+            release-artifacts/SHA256SUMS.txt

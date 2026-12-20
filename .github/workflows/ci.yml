@@ -2,32 +2,108 @@ name: CI
 
 on:
   push:
-    branches: [main, master, develop]
+    branches: [master, main]
   pull_request:
+    branches: [master, main]
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
 
 jobs:
   rust-workspace:
-    runs-on: ubuntu-latest
+    name: Rust Workspace, Bindings & Design Catalogues
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
+      - name: Install native link dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cmake ninja-build pkg-config libglib2.0-dev libxtst-dev
       - uses: dtolnay/rust-toolchain@1.93.0
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
-      - name: Format check
-        run: cargo fmt --all -- --check
-      - name: Clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
-      - name: Workspace tests
-        run: cargo test --workspace
-      - name: Verify UniFFI Swift & Kotlin bindings
+      - name: Run full Rust CI gate (fmt, clippy, tests, UniFFI Swift/Kotlin, C++20 smoke, design checks)
         run: |
-          cargo build -p amsg-ffi
-          cargo run -p amsg-ffi --bin uniffi-bindgen -- generate \
-            --library target/debug/libamsg_ffi.so \
-            --language swift \
-            --out-dir target/ci-swift
-          cargo run -p amsg-ffi --bin uniffi-bindgen -- generate \
-            --library target/debug/libamsg_ffi.so \
-            --language kotlin \
-            --out-dir target/ci-kotlin
+          ulimit -n 8192
+          make ci
+
+  linux-qt:
+    name: Linux Qt 6.8 Desktop
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Linux Qt/PipeWire/libsecret dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cmake ninja-build pkg-config \
+            libglib2.0-dev libxtst-dev \
+            libsecret-1-dev libpipewire-0.3-dev \
+            libgl1-mesa-dev libegl1 libxkbcommon-dev libxcb-cursor0 \
+            libxcb-icccm4 libxcb-image0 libxcb-keysyms1 libxcb-randr0 \
+            libxcb-render-util0 libxcb-shape0 libxcb-xfixes0 libxcb-xinerama0 \
+            libfontconfig1
+      - uses: jurplel/install-qt-action@v4
+        with:
+          version: '6.8.3'
+          modules: 'qtmultimedia qtshadertools'
+          cache: true
+      - uses: dtolnay/rust-toolchain@1.93.0
+      - uses: Swatinem/rust-cache@v2
+      - name: Build Rust C++20 bridge
+        run: make bindings-cpp
+      - name: Configure, build & test Qt 6.8 desktop (offscreen)
+        working-directory: clients/desktop
+        run: |
+          cmake --preset linux-offscreen-test \
+            -DCMAKE_PREFIX_PATH="${Qt6_DIR}" \
+            -DALKEMIO_DESKTOP_REQUIRE_CPP_BRIDGE=ON
+          cmake --build --preset linux-offscreen-test --parallel
+          ctest --preset linux-offscreen-test --output-on-failure
+
+  windows-qt:
+    name: Windows Qt 6.8 Desktop (MSVC)
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ilammy/msvc-dev-cmd@v1
+      - uses: jurplel/install-qt-action@v4
+        with:
+          version: '6.8.3'
+          arch: 'win64_msvc2022_64'
+          modules: 'qtmultimedia qtshadertools'
+          cache: true
+      - uses: dtolnay/rust-toolchain@1.93.0
+      - uses: Swatinem/rust-cache@v2
+      - name: Build & test Windows Qt 6.8 desktop (MSVC)
+        shell: pwsh
+        run: |
+          .\clients\desktop\packaging\windows\build-windows.ps1 `
+            -QtRoot "$env:Qt6_DIR" `
+            -PackageFormat "ZIP"
+
+  apple-macos-ios:
+    name: Apple macOS & iOS Simulator
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.93.0
+        with:
+          targets: aarch64-apple-darwin,aarch64-apple-ios-sim
+      - uses: Swatinem/rust-cache@v2
+      - name: Install XcodeGen
+        run: brew install xcodegen
+      - name: Build Apple XCFramework (macOS arm64 + iOS Simulator)
+        run: ./scripts/build-apple-xcframework.sh --ios-sim-only
+      - name: Run AlkemioAppleKit Swift tests
+        working-directory: clients/apple
+        run: swift test
+      - name: Build iOS Simulator target (-warnings-as-errors)
+        run: ./scripts/build-ios-app.sh --simulator
