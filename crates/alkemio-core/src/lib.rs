@@ -6996,6 +6996,9 @@ impl MessengerEngine {
         // Phase 3: publish replacement membership + schedule new delayed leave.
         // If this fails after cancelling the previous timer, attempt to clear the
         // now-unguarded remote membership (keeping the stored handle if cleanup also fails).
+        let livekit_room_alias = prepared.livekit_room_alias.clone();
+        let livekit_service_url = prepared.livekit_service_url.clone();
+        let member_created_ts = prepared.created_ts;
         let creds = match rt.matrix.publish_call_membership(prepared, call_id).await {
             Ok(c) => c,
             Err(err) => {
@@ -7019,7 +7022,13 @@ impl MessengerEngine {
             let (stop_tx, mut stop_rx) = watch::channel(false);
             let matrix = rt.matrix.clone();
             let interval = self.config.call_heartbeat_interval;
+            let refresh_interval = Duration::from_millis(
+                alkemio_matrix::calls::CALL_MEMBER_REFRESH_INTERVAL_MS as u64,
+            );
+            let member_state_key = creds.member_state_key.clone();
+            let call_id_owned = creds.call_id.clone();
             let join = tokio::spawn(async move {
+                let mut next_membership_refresh_at = tokio::time::Instant::now() + refresh_interval;
                 loop {
                     tokio::select! {
                         _ = tokio::time::sleep(interval) => {
@@ -7031,6 +7040,41 @@ impl MessengerEngine {
                                 }
                                 _ = wait_for_shutdown(&mut stop_rx) => {
                                     break;
+                                }
+                            }
+                            if tokio::time::Instant::now() >= next_membership_refresh_at {
+                                let now_ms = std::time::SystemTime::now()
+                                    .duration_since(std::time::UNIX_EPOCH)
+                                    .map(|d| d.as_millis() as i64)
+                                    .unwrap_or(member_created_ts);
+                                let elapsed_ms = now_ms.saturating_sub(member_created_ts).max(0);
+                                let next_expires_ms = elapsed_ms.saturating_add(
+                                    alkemio_matrix::calls::DEFAULT_CALL_MEMBER_EXPIRES_MS,
+                                );
+                                let refresh_req = alkemio_matrix::calls::CallMembershipRefresh {
+                                    room_id,
+                                    member_state_key: &member_state_key,
+                                    call_id: &call_id_owned,
+                                    livekit_room_alias: &livekit_room_alias,
+                                    livekit_service_url: &livekit_service_url,
+                                    created_ts: member_created_ts,
+                                    expires_ms: next_expires_ms,
+                                };
+                                tokio::select! {
+                                    res = matrix.refresh_call_membership(&refresh_req) => {
+                                        match res {
+                                            Ok(()) => {
+                                                next_membership_refresh_at =
+                                                    tokio::time::Instant::now() + refresh_interval;
+                                            }
+                                            Err(err) => {
+                                                warn!(error = %err, ?room_id, "MSC4143 call.member refresh failed; will retry on next heartbeat");
+                                            }
+                                        }
+                                    }
+                                    _ = wait_for_shutdown(&mut stop_rx) => {
+                                        break;
+                                    }
                                 }
                             }
                         }

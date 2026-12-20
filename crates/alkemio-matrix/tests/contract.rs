@@ -580,6 +580,7 @@ async fn matrix_rtc_livekit_call_strict_routes_uuid_delay_and_rollback_on_delay_
             if !body_json.as_object().unwrap().is_empty() {
                 assert_eq!(body_json["application"], "m.call");
                 assert_eq!(body_json["scope"], "m.room");
+                assert!(body_json["created_ts"].as_i64().unwrap_or(0) > 0);
                 assert_eq!(body_json["expires"], 14_400_000);
                 assert_eq!(body_json["focus_active"]["type"], "livekit");
                 assert_eq!(
@@ -587,6 +588,11 @@ async fn matrix_rtc_livekit_call_strict_routes_uuid_delay_and_rollback_on_delay_
                     "oldest_membership"
                 );
                 assert_eq!(body_json["foci_preferred"][0]["type"], "livekit");
+                assert!(
+                    body_json["foci_preferred"][0]["livekit_alias"]
+                        .as_str()
+                        .is_some_and(|s| !s.is_empty())
+                );
             }
             (
                 200,
@@ -765,8 +771,8 @@ async fn call_discovery_well_known_fallback_and_focus_reuse_origin_guard() {
     };
 
     // `/rtc/transports` returns 404 -> falls back cleanly to `/.well-known/matrix/client`.
-    // Cross-origin `preferred_service_url` MUST be ignored so OpenID tokens are never exfiltrated,
-    // while `preferred_alias` IS reused for LiveKit room parity.
+    // Cross-origin `preferred_service_url` AND bogus same-origin path are ignored in favor of the
+    // homeserver's discovered LiveKit URL, while `preferred_alias` IS reused for LiveKit room parity.
     let prepared = calls
         .prepare_join_with_focus(
             room_id,
@@ -784,6 +790,140 @@ async fn call_discovery_well_known_fallback_and_focus_reuse_origin_guard() {
             .iter()
             .any(|r| r.method == "GET" && r.path == "/.well-known/matrix/client")
     );
+
+    // Same-origin bogus path on peer `foci_preferred` must NOT override discovered URL.
+    let bogus_same_origin = format!("{}bogus/path", http.base_url());
+    let prepared_safe = calls
+        .prepare_join_with_focus(
+            room_id,
+            Some("#custom-alias:alkem.io"),
+            Some(&bogus_same_origin),
+        )
+        .await
+        .unwrap();
+    assert_eq!(prepared_safe.livekit_room_alias, "#custom-alias:alkem.io");
+    assert_eq!(prepared_safe.jwt, "lk-jwt-alias");
+
+    // Verify `select_active_call_focus` sorts oldest-first by `created_ts`, enforces expiry,
+    // and strictly matches `call_id` (never mixing rooms across distinct call IDs).
+    let older_refreshed = alkemio_matrix::calls::ParsedCallMember {
+        actor_id: ActorId(Uuid::new_v4()),
+        call_id: String::new(),
+        event_id: Some("$ev-refreshed".into()),
+        origin_server_ts: 50_000, // newer event_ts after refresh
+        created_ts: 10_000,       // older created_ts -> MUST win!
+        expires_at_ms: Some(100_000),
+        livekit_alias: Some("!oldest-alias:alkem.io".into()),
+        livekit_service_url: Some("https://alkem.io/livekit/jwt".into()),
+    };
+    let newer_member = alkemio_matrix::calls::ParsedCallMember {
+        actor_id: ActorId(Uuid::new_v4()),
+        call_id: String::new(),
+        event_id: Some("$ev-newer".into()),
+        origin_server_ts: 20_000,
+        created_ts: 20_000,
+        expires_at_ms: Some(100_000),
+        livekit_alias: Some("!newer-alias:alkem.io".into()),
+        livekit_service_url: Some("https://alkem.io/livekit/jwt".into()),
+    };
+    let expired_oldest = alkemio_matrix::calls::ParsedCallMember {
+        actor_id: ActorId(Uuid::new_v4()),
+        call_id: String::new(),
+        event_id: Some("$ev-expired".into()),
+        origin_server_ts: 5_000,
+        created_ts: 5_000,
+        expires_at_ms: Some(30_000),
+        livekit_alias: Some("!expired-alias:alkem.io".into()),
+        livekit_service_url: Some("https://alkem.io/livekit/jwt".into()),
+    };
+    let other_call_member = alkemio_matrix::calls::ParsedCallMember {
+        actor_id: ActorId(Uuid::new_v4()),
+        call_id: "other-call".into(),
+        event_id: Some("$ev-other".into()),
+        origin_server_ts: 1_000,
+        created_ts: 1_000,
+        expires_at_ms: Some(100_000),
+        livekit_alias: Some("!other-call:alkem.io".into()),
+        livekit_service_url: Some("https://alkem.io/livekit/jwt".into()),
+    };
+    let members = vec![
+        newer_member,
+        older_refreshed,
+        expired_oldest,
+        other_call_member.clone(),
+    ];
+    let (picked_alias, _) = alkemio_matrix::select_active_call_focus(&members, "", 40_000);
+    assert_eq!(picked_alias.as_deref(), Some("!oldest-alias:alkem.io"));
+
+    // When no `""` members remain live, `select_active_call_focus("", ...)` MUST NOT leak into
+    // `"other-call"`'s LiveKit room.
+    let (none_alias, _) =
+        alkemio_matrix::select_active_call_focus(&[other_call_member], "", 40_000);
+    assert_eq!(none_alias, None);
+}
+
+#[tokio::test]
+async fn call_membership_refresh_preserves_created_ts_and_extends_expires() {
+    let codec = MatrixIdCodec::new("alkem.io").unwrap();
+    let actor = ActorId(Uuid::new_v4());
+    let room_id = RoomId(Uuid::new_v4());
+    let device = DeviceId("DEV-REFRESH".into());
+    let state_key = format!("_{}_{}_m.call", codec.format_user(actor), device.as_str());
+    let expected_state_path = format!(
+        "/_matrix/client/v3/rooms/{}/state/org.matrix.msc3401.call.member/{}",
+        url::form_urlencoded::byte_serialize(codec.format_room(room_id).as_bytes())
+            .collect::<String>(),
+        url::form_urlencoded::byte_serialize(state_key.as_bytes()).collect::<String>()
+    );
+    let expected_for_handler = expected_state_path.clone();
+
+    let (base, recorded) = spawn_mock_server(move |req| {
+        if req.method == "PUT" && req.path == expected_for_handler {
+            return (
+                200,
+                "application/json",
+                b"{\"event_id\":\"$refreshed-ev\"}".to_vec(),
+            );
+        }
+        (404, "application/json", b"{}".to_vec())
+    })
+    .await;
+
+    let http = MatrixHttp::new(
+        reqwest::Client::new(),
+        base,
+        Arc::new(StaticToken("tok-ref".into())),
+    );
+    let calls = CallOps {
+        http: &http,
+        codec: &codec,
+        my_actor_id: actor,
+        device_id: &device,
+    };
+    calls
+        .refresh_membership(&alkemio_matrix::calls::CallMembershipRefresh {
+            room_id,
+            member_state_key: &state_key,
+            call_id: "",
+            livekit_room_alias: "#custom-alias:alkem.io",
+            livekit_service_url: "https://alkem.io/livekit/jwt",
+            created_ts: 1_700_000_000_000,
+            expires_ms: 21_600_000,
+        })
+        .await
+        .unwrap();
+
+    let reqs = recorded.lock().unwrap();
+    assert_eq!(reqs.len(), 1);
+    let body: Value = serde_json::from_str(&reqs[0].body).unwrap();
+    assert_eq!(body["call_id"], "");
+    assert_eq!(body["created_ts"], 1_700_000_000_000_i64);
+    assert_eq!(body["expires"], 21_600_000);
+    assert_eq!(
+        body["foci_preferred"][0]["livekit_alias"],
+        "#custom-alias:alkem.io"
+    );
+    assert_eq!(body["focus_active"]["type"], "livekit");
 }
 
 #[tokio::test]
@@ -1845,16 +1985,17 @@ async fn call_notify_decline_and_member_state_parsing_match_server_go() {
         Some((peer, "legacy-1".into(), Some("$legacy-ev-1".into())))
     );
 
-    // Verify `parse_call_member_event` parses relative `expires`, `origin_server_ts`, and `foci_preferred`.
+    // Verify `parse_call_member_event` parses `created_ts`, relative `expires`, and `foci_preferred`.
     let rel_expiry = json!({
         "type": "org.matrix.msc3401.call.member",
         "event_id": "$rel-ev-1",
-        "origin_server_ts": 10_000,
+        "origin_server_ts": 14_000,
         "sender": codec.format_user(peer),
         "state_key": format!("_{}_dev2_m.call", codec.format_user(peer)),
         "content": {
             "application": "m.call",
             "call_id": "",
+            "created_ts": 10_000,
             "expires": 5_000,
             "foci_preferred": [{
                 "type": "livekit",
@@ -1864,10 +2005,11 @@ async fn call_notify_decline_and_member_state_parsing_match_server_go() {
         }
     });
     let parsed_rel = alkemio_matrix::calls::parse_call_member_event(&codec, &rel_expiry, 12_000)
-        .expect("relative expiry member should be active before origin_server_ts + expires");
+        .expect("relative expiry member should be active before created_ts + expires");
     assert_eq!(parsed_rel.actor_id, peer);
     assert_eq!(parsed_rel.call_id, "");
-    assert_eq!(parsed_rel.origin_server_ts, 10_000);
+    assert_eq!(parsed_rel.origin_server_ts, 14_000);
+    assert_eq!(parsed_rel.created_ts, 10_000);
     assert_eq!(parsed_rel.livekit_alias.as_deref(), Some("!room:alkem.io"));
     assert_eq!(
         parsed_rel.livekit_service_url.as_deref(),
@@ -1875,7 +2017,7 @@ async fn call_notify_decline_and_member_state_parsing_match_server_go() {
     );
     assert!(
         alkemio_matrix::calls::parse_call_member_event(&codec, &rel_expiry, 15_000).is_none(),
-        "relative expiry member must expire at origin_server_ts + expires"
+        "relative expiry member must expire at created_ts + expires (NOT origin_server_ts + expires)"
     );
 
     let empty_leave = json!({

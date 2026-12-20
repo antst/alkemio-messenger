@@ -16,9 +16,13 @@ pub const RTC_NOTIFICATION_EVENT: &str = "org.matrix.msc4075.rtc.notification";
 pub const RTC_DECLINE_EVENT: &str = "org.matrix.msc4310.rtc.decline";
 const DEFAULT_DELAYED_LEAVE_MS: i64 = 15_000;
 const DEFAULT_RING_LIFETIME_MS: i64 = 60_000;
-/// Standard MSC4143 relative expiry (4 hours) published on `org.matrix.msc3401.call.member`
-/// so Element Call / `matrix-js-sdk` / Element X treat the membership as active.
-const DEFAULT_CALL_MEMBER_EXPIRES_MS: i64 = 14_400_000;
+/// Standard MSC4143 relative expiry window (4 hours) published on `org.matrix.msc3401.call.member`
+/// and refreshed before expiry (matching `matrix-js-sdk` `MembershipManager`) so Element Call /
+/// Element X / Alkemio Messenger keep long calls alive indefinitely without dropping membership.
+pub const DEFAULT_CALL_MEMBER_EXPIRES_MS: i64 = 14_400_000;
+/// Refresh interval (half of `DEFAULT_CALL_MEMBER_EXPIRES_MS` = 2 hours) for renewing
+/// `org.matrix.msc3401.call.member` with the original `created_ts` and extended `expires`.
+pub const CALL_MEMBER_REFRESH_INTERVAL_MS: i64 = DEFAULT_CALL_MEMBER_EXPIRES_MS / 2;
 
 #[derive(Deserialize)]
 struct SendEventResp {
@@ -39,6 +43,21 @@ pub struct PreparedCallJoin {
     pub livekit_service_url: String,
     pub livekit_url: String,
     pub jwt: String,
+    /// Millisecond Unix timestamp recorded at preparation and preserved verbatim across
+    /// `publish_membership` and subsequent `refresh_membership` renewals.
+    pub created_ts: i64,
+}
+
+/// Parameters for refreshing an active `org.matrix.msc3401.call.member` state event before expiry.
+#[derive(Debug, Clone)]
+pub struct CallMembershipRefresh<'a> {
+    pub room_id: RoomId,
+    pub member_state_key: &'a str,
+    pub call_id: &'a str,
+    pub livekit_room_alias: &'a str,
+    pub livekit_service_url: &'a str,
+    pub created_ts: i64,
+    pub expires_ms: i64,
 }
 
 /// Parsed active `org.matrix.msc3401.call.member` state event including MatrixRTC focus metadata.
@@ -48,6 +67,9 @@ pub struct ParsedCallMember {
     pub call_id: String,
     pub event_id: Option<String>,
     pub origin_server_ts: i64,
+    /// Effective creation timestamp (`content.created_ts` if present, else `origin_server_ts`),
+    /// matching `matrix-js-sdk`'s `CallMembership` expiry and `oldest_membership` ordering.
+    pub created_ts: i64,
     pub expires_at_ms: Option<i64>,
     pub livekit_alias: Option<String>,
     pub livekit_service_url: Option<String>,
@@ -143,18 +165,20 @@ impl<'a> CallOps<'a> {
         let raw = match transports_res {
             Ok(resp) => match extract_livekit_url(resp.rtc_transports) {
                 Some(url) => url,
-                None => self.discover_livekit_from_well_known().await?,
-            },
-            Err(primary_err) => {
-                warn!(
-                    error = %primary_err,
-                    "MSC4143 /rtc/transports discovery failed; falling back to /.well-known/matrix/client"
-                );
-                match self.discover_livekit_from_well_known().await {
+                None => match self.discover_livekit_from_well_known().await {
                     Ok(url) => url,
-                    Err(_) => return Err(annotate_call_error("rtc/transports", primary_err)),
-                }
-            }
+                    Err(_) => {
+                        return Err(annotate_call_error(
+                            "rtc/transports",
+                            DomainError::Unavailable("no livekit RTC transport advertised".into()),
+                        ));
+                    }
+                },
+            },
+            Err(primary_err) => match self.discover_livekit_from_well_known().await {
+                Ok(url) => url,
+                Err(_) => return Err(annotate_call_error("rtc/transports", primary_err)),
+            },
         };
 
         Url::parse(&raw).map_err(|e| {
@@ -169,14 +193,9 @@ impl<'a> CallOps<'a> {
         let wk: WellKnownClientResp = self
             .http
             .get_public_json("/.well-known/matrix/client")
-            .await
-            .map_err(|e| annotate_call_error("rtc/transports", e))?;
-        extract_livekit_url(wk.rtc_foci).ok_or_else(|| {
-            annotate_call_error(
-                "rtc/transports",
-                DomainError::Unavailable("no livekit RTC transport advertised".into()),
-            )
-        })
+            .await?;
+        extract_livekit_url(wk.rtc_foci)
+            .ok_or_else(|| DomainError::Unavailable("no livekit RTC transport advertised".into()))
     }
 
     /// Phase 1 (pure / non-mutating): discovers `livekit_service_url`, fetches OpenID token,
@@ -188,28 +207,27 @@ impl<'a> CallOps<'a> {
     /// Phase 1 (pure / non-mutating) with optional active-call MatrixRTC focus overrides from
     /// the oldest active `org.matrix.msc3401.call.member` event in the room.
     ///
-    /// Security: a peer-advertised `preferred_service_url` is ONLY adopted if its origin
-    /// (`scheme + host + port`) matches the homeserver's discovered `livekit_service_url`
-    /// (or the homeserver `base_url`), preventing untrusted room state from exfiltrating our
-    /// OpenID token to a third-party host.
+    /// Security & reliability:
+    /// - Always prefers the homeserver's own discovered `livekit_service_url` so a peer cannot
+    ///   redirect our OpenID token or inject a bogus same-origin path causing a 404.
+    /// - Only falls back to a peer-advertised `preferred_service_url` if discovery failed AND
+    ///   its origin (`scheme + host + port`) matches the homeserver `base_url`.
+    /// - Reuses the oldest active peer's `livekit_alias` so all participants join the same SFU room.
     pub async fn prepare_join_with_focus(
         &self,
         room_id: RoomId,
         preferred_alias: Option<&str>,
         preferred_service_url: Option<&str>,
     ) -> DomainResult<PreparedCallJoin> {
-        let discovered_url = self.discover_livekit_service_url().await;
-        let lk_service_url = match (discovered_url, preferred_service_url) {
-            (Ok(discovered), Some(raw_peer)) => match Url::parse(raw_peer.trim()) {
-                Ok(peer_url) if same_origin(&peer_url, &discovered) => peer_url,
-                _ => discovered,
+        let lk_service_url = match self.discover_livekit_service_url().await {
+            Ok(discovered) => discovered,
+            Err(err) => match preferred_service_url
+                .and_then(|raw| Url::parse(raw.trim()).ok())
+                .filter(|peer_url| same_origin(peer_url, self.http.base_url()))
+            {
+                Some(peer_url) => peer_url,
+                None => return Err(err),
             },
-            (Ok(discovered), None) => discovered,
-            (Err(err), Some(raw_peer)) => match Url::parse(raw_peer.trim()) {
-                Ok(peer_url) if same_origin(&peer_url, self.http.base_url()) => peer_url,
-                _ => return Err(err),
-            },
-            (Err(err), None) => return Err(err),
         };
 
         let openid = self
@@ -252,6 +270,11 @@ impl<'a> CallOps<'a> {
             .await
             .map_err(|e| annotate_call_error("livekit/sfu/get", e))?;
 
+        let created_ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+
         Ok(PreparedCallJoin {
             room_id,
             matrix_room_id,
@@ -259,6 +282,7 @@ impl<'a> CallOps<'a> {
             livekit_service_url: lk_service_url.to_string(),
             livekit_url: lk.url,
             jwt: lk.jwt,
+            created_ts,
         })
     }
 
@@ -280,22 +304,13 @@ impl<'a> CallOps<'a> {
             encode_seg(CALL_MEMBER_EVENT),
             encode_seg(&state_key)
         );
-        let member_content = json!({
-            "application": "m.call",
-            "call_id": call_id,
-            "scope": "m.room",
-            "device_id": self.device_id.as_str(),
-            "expires": DEFAULT_CALL_MEMBER_EXPIRES_MS,
-            "focus_active": {
-                "type": "livekit",
-                "focus_selection": "oldest_membership",
-            },
-            "foci_preferred": [{
-                "type": "livekit",
-                "livekit_alias": prepared.livekit_room_alias,
-                "livekit_service_url": prepared.livekit_service_url,
-            }]
-        });
+        let member_content = self.build_member_content(
+            call_id,
+            &prepared.livekit_room_alias,
+            &prepared.livekit_service_url,
+            prepared.created_ts,
+            DEFAULT_CALL_MEMBER_EXPIRES_MS,
+        );
         let member_resp: Value = self
             .http
             .put_json(&state_path, &member_content)
@@ -347,6 +362,59 @@ impl<'a> CallOps<'a> {
             member_event_id,
             join_token: Uuid::new_v4().to_string(),
         })
+    }
+
+    fn build_member_content(
+        &self,
+        call_id: &str,
+        livekit_room_alias: &str,
+        livekit_service_url: &str,
+        created_ts: i64,
+        expires_ms: i64,
+    ) -> Value {
+        json!({
+            "application": "m.call",
+            "call_id": call_id,
+            "scope": "m.room",
+            "device_id": self.device_id.as_str(),
+            "created_ts": created_ts,
+            "expires": expires_ms,
+            "focus_active": {
+                "type": "livekit",
+                "focus_selection": "oldest_membership",
+            },
+            "foci_preferred": [{
+                "type": "livekit",
+                "livekit_alias": livekit_room_alias,
+                "livekit_service_url": livekit_service_url,
+            }]
+        })
+    }
+
+    /// Re-publishes the active device's `org.matrix.msc3401.call.member` event preserving the
+    /// original `created_ts` and extending `expires` (matching `matrix-js-sdk` `MembershipManager`)
+    /// so long calls (> 4 hours) never lose active membership.
+    pub async fn refresh_membership(&self, req: &CallMembershipRefresh<'_>) -> DomainResult<()> {
+        let matrix_room_id = self.codec.format_room(req.room_id);
+        let state_path = format!(
+            "/_matrix/client/v3/rooms/{}/state/{}/{}",
+            encode_seg(&matrix_room_id),
+            encode_seg(CALL_MEMBER_EVENT),
+            encode_seg(req.member_state_key)
+        );
+        let content = self.build_member_content(
+            req.call_id,
+            req.livekit_room_alias,
+            req.livekit_service_url,
+            req.created_ts,
+            req.expires_ms,
+        );
+        let _: Value = self
+            .http
+            .put_json(&state_path, &content)
+            .await
+            .map_err(|e| annotate_call_error("state/call.member", e))?;
+        Ok(())
     }
 
     pub async fn join_call(
@@ -487,29 +555,36 @@ impl<'a> CallOps<'a> {
     }
 }
 
+fn effective_created_ts(entry: &serde_json::Map<String, Value>, origin_server_ts: i64) -> i64 {
+    entry
+        .get("created_ts")
+        .and_then(Value::as_i64)
+        .filter(|&ts| ts > 0)
+        .unwrap_or(origin_server_ts)
+}
+
 fn compute_call_member_expires_at_ms(
     entry: &serde_json::Map<String, Value>,
-    origin_server_ts: i64,
+    created_ts: i64,
 ) -> Option<i64> {
     if let Some(exp_ts) = entry.get("expires_ts").and_then(Value::as_i64) {
         return Some(exp_ts);
     }
-    if origin_server_ts > 0
+    if created_ts > 0
         && let Some(rel_exp) = entry.get("expires").and_then(Value::as_i64)
         && rel_exp > 0
     {
-        return Some(origin_server_ts.saturating_add(rel_exp));
+        return Some(created_ts.saturating_add(rel_exp));
     }
     None
 }
 
 fn is_call_member_expired(
     entry: &serde_json::Map<String, Value>,
-    origin_server_ts: i64,
+    created_ts: i64,
     now_ms: i64,
 ) -> bool {
-    compute_call_member_expires_at_ms(entry, origin_server_ts)
-        .is_some_and(|exp_at| exp_at <= now_ms)
+    compute_call_member_expires_at_ms(entry, created_ts).is_some_and(|exp_at| exp_at <= now_ms)
 }
 
 fn extract_livekit_focus(
@@ -580,7 +655,8 @@ pub fn parse_call_member_event(
 
     // Flat MSC4143 format: `{ "application": "m.call", "call_id": "...", ... }`
     if obj.get("application").and_then(Value::as_str) == Some("m.call") {
-        if is_call_member_expired(obj, origin_server_ts, now_ms) {
+        let created_ts = effective_created_ts(obj, origin_server_ts);
+        if is_call_member_expired(obj, created_ts, now_ms) {
             return None;
         }
         let call_id = obj
@@ -589,12 +665,13 @@ pub fn parse_call_member_event(
             .unwrap_or_default()
             .to_string();
         let (livekit_alias, livekit_service_url) = extract_livekit_focus(obj);
-        let expires_at_ms = compute_call_member_expires_at_ms(obj, origin_server_ts);
+        let expires_at_ms = compute_call_member_expires_at_ms(obj, created_ts);
         return Some(ParsedCallMember {
             actor_id,
             call_id,
             event_id,
             origin_server_ts,
+            created_ts,
             expires_at_ms,
             livekit_alias,
             livekit_service_url,
@@ -610,7 +687,8 @@ pub fn parse_call_member_event(
             if entry_obj.get("application").and_then(Value::as_str) != Some("m.call") {
                 continue;
             }
-            if is_call_member_expired(entry_obj, origin_server_ts, now_ms) {
+            let created_ts = effective_created_ts(entry_obj, origin_server_ts);
+            if is_call_member_expired(entry_obj, created_ts, now_ms) {
                 continue;
             }
             let call_id = entry_obj
@@ -619,12 +697,13 @@ pub fn parse_call_member_event(
                 .unwrap_or_default()
                 .to_string();
             let (livekit_alias, livekit_service_url) = extract_livekit_focus(entry_obj);
-            let expires_at_ms = compute_call_member_expires_at_ms(entry_obj, origin_server_ts);
+            let expires_at_ms = compute_call_member_expires_at_ms(entry_obj, created_ts);
             return Some(ParsedCallMember {
                 actor_id,
                 call_id,
                 event_id,
                 origin_server_ts,
+                created_ts,
                 expires_at_ms,
                 livekit_alias,
                 livekit_service_url,

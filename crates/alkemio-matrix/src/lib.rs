@@ -1493,12 +1493,14 @@ impl MatrixAdapter {
         }
         parsed_members.sort_by(|a, b| {
             (
+                a.created_ts,
                 a.origin_server_ts,
                 a.event_id.as_deref(),
                 a.actor_id.0,
                 a.call_id.as_str(),
             )
                 .cmp(&(
+                    b.created_ts,
                     b.origin_server_ts,
                     b.event_id.as_deref(),
                     b.actor_id.0,
@@ -1982,25 +1984,14 @@ impl MatrixAdapter {
         let Some(members) = guard.get(&room_id) else {
             return (None, None);
         };
-        let live = |m: &&calls::ParsedCallMember| {
-            m.expires_at_ms.is_none_or(|exp| exp > now_ms)
-                && (m.livekit_alias.is_some() || m.livekit_service_url.is_some())
-        };
-        let selected = members
-            .iter()
-            .filter(live)
-            .find(|m| m.call_id == call_id)
-            .or_else(|| {
-                if call_id.is_empty() {
-                    members.iter().find(live)
-                } else {
-                    None
-                }
-            });
-        match selected {
-            Some(m) => (m.livekit_alias.clone(), m.livekit_service_url.clone()),
-            None => (None, None),
-        }
+        select_active_call_focus(members, call_id, now_ms)
+    }
+
+    pub async fn refresh_call_membership(
+        &self,
+        req: &calls::CallMembershipRefresh<'_>,
+    ) -> DomainResult<()> {
+        self.calls().refresh_membership(req).await
     }
 
     pub async fn prepare_call_join(
@@ -2259,6 +2250,40 @@ pub fn parse_incoming_call_ring(
         expires_at_ms,
         member_event_id,
     })
+}
+
+/// Selects the oldest non-expired member matching `call_id` (exact match so calls with
+/// distinct IDs never mix media rooms) that carries LiveKit focus metadata.
+pub fn select_active_call_focus(
+    members: &[calls::ParsedCallMember],
+    call_id: &str,
+    now_ms: i64,
+) -> (Option<String>, Option<String>) {
+    let selected = members
+        .iter()
+        .filter(|m| {
+            m.call_id == call_id
+                && m.expires_at_ms.is_none_or(|exp| exp > now_ms)
+                && (m.livekit_alias.is_some() || m.livekit_service_url.is_some())
+        })
+        .min_by(|a, b| {
+            (
+                a.created_ts,
+                a.origin_server_ts,
+                a.event_id.as_deref(),
+                a.actor_id.0,
+            )
+                .cmp(&(
+                    b.created_ts,
+                    b.origin_server_ts,
+                    b.event_id.as_deref(),
+                    b.actor_id.0,
+                ))
+        });
+    match selected {
+        Some(m) => (m.livekit_alias.clone(), m.livekit_service_url.clone()),
+        None => (None, None),
+    }
 }
 
 fn unix_now_ms() -> i64 {
