@@ -182,6 +182,6 @@ fn apply_profile(
     let key = codec.format_user(item.sender_id);
     if let Some(p) = profiles.get(&key) {
         item.sender_name = p.displayname.clone();
-        item.sender_avatar_mxc = p.avatar_url.clone();
+        item.sender_avatar_mxc = p.avatar_url.as_deref().and_then(crate::sanitize_mxc_uri);
     }
 }

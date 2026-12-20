@@ -403,9 +403,7 @@ impl MatrixAdapter {
                     let avatar_mxc = content
                         .get("avatar_url")
                         .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(ToOwned::to_owned);
+                        .and_then(sanitize_mxc_uri);
                     if display_name.is_some() || avatar_mxc.is_some() {
                         pending_observed_profiles
                             .lock()
@@ -1194,9 +1192,7 @@ impl MatrixAdapter {
                 let avatar_mxc = hero
                     .avatar_url
                     .as_ref()
-                    .map(|u| u.as_str().trim())
-                    .filter(|s| !s.is_empty())
-                    .map(ToOwned::to_owned);
+                    .and_then(|u| sanitize_mxc_uri(u.as_str()));
                 if display_name.is_some() || avatar_mxc.is_some() {
                     observed_profiles.push(ObservedActorProfile {
                         actor_id,
@@ -1210,13 +1206,26 @@ impl MatrixAdapter {
         // For direct conversations, `alkem-io/server-go` has no `m.room.avatar` state event;
         // instead Sliding Sync populates `heroes[].avatar_url` with the peer's Matrix profile
         // avatar. Fall back to the peer hero's avatar so DMs show real photos on launch.
-        let mut avatar_mxc = room.avatar_url().map(|u| u.to_string());
+        let mut avatar_mxc = room.avatar_url().and_then(|u| sanitize_mxc_uri(u.as_str()));
         if avatar_mxc.is_none() && kind == RoomKind::Direct {
             avatar_mxc = heroes
                 .iter()
-                .find(|h| h.user_id.as_str() != self.matrix_user_id && h.avatar_url.is_some())
-                .or_else(|| heroes.iter().find(|h| h.avatar_url.is_some()))
-                .and_then(|h| h.avatar_url.as_ref().map(|u| u.to_string()));
+                .filter_map(|h| {
+                    let uri = h
+                        .avatar_url
+                        .as_ref()
+                        .and_then(|u| sanitize_mxc_uri(u.as_str()))?;
+                    Some((h.user_id.as_str() != self.matrix_user_id, uri))
+                })
+                .find(|(is_peer, _)| *is_peer)
+                .map(|(_, uri)| uri)
+                .or_else(|| {
+                    heroes.iter().find_map(|h| {
+                        h.avatar_url
+                            .as_ref()
+                            .and_then(|u| sanitize_mxc_uri(u.as_str()))
+                    })
+                });
         }
 
         // Unnamed dynamic groups compute their monogram from the first letter of each hero's
@@ -2135,5 +2144,41 @@ async fn wait_or_shutdown(shutdown: &mut watch::Receiver<bool>, delay_ms: u64) -
     tokio::select! {
         _ = tokio::time::sleep(Duration::from_millis(delay_ms)) => false,
         changed = shutdown.changed() => changed.is_err() || *shutdown.borrow(),
+    }
+}
+
+/// Validates and normalizes an untrusted Matrix avatar/media URI so only genuine `mxc://`
+/// locators cross the protocol boundary into SQLite or UI shells (preventing tracking pixels
+/// or unauthenticated `http(s)://`/`file://` fetches).
+pub(crate) fn sanitize_mxc_uri(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let rest = trimmed.strip_prefix("mxc://")?;
+    if rest.is_empty() || !rest.contains('/') || trimmed.chars().any(char::is_whitespace) {
+        return None;
+    }
+    let (server, media_id) = rest.split_once('/')?;
+    if server.is_empty() || media_id.is_empty() {
+        return None;
+    }
+    Some(trimmed.to_owned())
+}
+
+#[cfg(test)]
+mod mxc_tests {
+    use super::sanitize_mxc_uri;
+
+    #[test]
+    fn sanitize_mxc_uri_accepts_only_valid_mxc_locators() {
+        assert_eq!(
+            sanitize_mxc_uri(" mxc://alkem.io/abc-123 "),
+            Some("mxc://alkem.io/abc-123".to_owned())
+        );
+        assert_eq!(sanitize_mxc_uri("https://attacker.example/pixel.png"), None);
+        assert_eq!(sanitize_mxc_uri("http://127.0.0.1/avatar.png"), None);
+        assert_eq!(sanitize_mxc_uri("file:///etc/passwd"), None);
+        assert_eq!(sanitize_mxc_uri("mxc://alkem.io/"), None);
+        assert_eq!(sanitize_mxc_uri("mxc:///abc"), None);
+        assert_eq!(sanitize_mxc_uri("mxc://alkem.io/bad id"), None);
+        assert_eq!(sanitize_mxc_uri(""), None);
     }
 }

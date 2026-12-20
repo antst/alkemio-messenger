@@ -7,20 +7,35 @@ use alkemio_core::{CoreEvent, EngineConfig, EnqueueMediaRequest, MessengerEngine
 use alkemio_domain::{
     AccountPrivacySettings, ActorCapabilities, ActorId, ActorKind, ActorLink, ActorProfile,
     AgentKind, AlkemioNotificationItem, AlkemioNotificationsPage, AppBadgeMode, AppPreferences,
-    AppearancePreference, BadgeSummary, BreadcrumbItem, ChatFilter, ChatFolder, ChatFolderId,
-    ChatFolderKind, ChatFolderSummary, ContainerKind, DomainError, DomainResult, Draft,
-    HierarchyNode, HierarchyScope, InlineSpan, LiveKitJoinCredentials, MediaKind, MediaVariant,
-    MentionSpan, Mentions, MessageBody, MessageContent, MessageId, NotificationDecision,
-    NotificationPolicyInput, NotificationScope, NotificationSound, OutboxItem, PresenceState,
-    PreservedLinkSpan, ProfileVisibility, PushRouteTarget, PushTransport, QuickSwitcherItem,
-    QuickSwitcherKind, ReactionGroup, ReactionSender, RichBlock, RoomId, RoomKind, RoomMember,
-    RoomMemberRole, RoomSummary, SearchHit, SendKeyBehavior, SendState, SharedContentCounts,
-    SharedContentItem, SharedContentKind, SyncStatus, TimelineItem, UpdateActorProfileInput,
-    UrlPreview, UserContactPolicy, UserDirectoryEntry,
+    AppearancePreference, BadgeSummary, BreadcrumbItem, CallConnectionState, CallLayoutMode,
+    CallParticipantView, CallSessionView, CallSurfaceMode, ChatFilter, ChatFolder, ChatFolderId,
+    ChatFolderKind, ChatFolderSummary, ContainerKind, DomainError, DomainResult, Draft, EmojiEntry,
+    EmojiShortcodeQuery, HierarchyNode, HierarchyScope, InlineSpan, LiveKitJoinCredentials,
+    MediaKind, MediaVariant, MentionCandidate, MentionQuery, MentionSpan, Mentions, MessageBody,
+    MessageContent, MessageId, NotificationDecision, NotificationPolicyInput, NotificationScope,
+    NotificationSound, OutboxItem, PresenceState, PreservedLinkSpan, ProfileVisibility,
+    PushRouteTarget, PushTransport, QuickSwitcherItem, QuickSwitcherKind, ReactionGroup,
+    ReactionSender, RichBlock, RoomId, RoomKind, RoomMember, RoomMemberRole, RoomSummary,
+    ScreenShareCapabilities, ScreenShareOptimization, ScreenShareOptions, SearchHit,
+    SendKeyBehavior, SendState, SharedContentCounts, SharedContentItem, SharedContentKind,
+    SyncStatus, TimelineItem, UpdateActorProfileInput, UrlPreview, UserContactPolicy,
+    UserDirectoryEntry, can_start_call_in_room as domain_can_start_call_in_room,
     check_markdown_link_ranges as domain_check_link_ranges,
     check_markdown_prose_ranges as domain_check_prose_ranges, classify_push_url,
-    compute_effective_badge_count, compute_timeline_presentation, evaluate_message_notification,
+    compute_call_grid_columns as domain_compute_call_grid_columns, compute_effective_badge_count,
+    compute_timeline_presentation, emoji_categories as domain_emoji_categories,
+    emojis_in_category as domain_emojis_in_category, evaluate_message_notification,
+    format_call_elapsed_duration as domain_format_call_elapsed_duration,
+    format_file_size_label as domain_format_file_size_label,
+    infer_mime_type_from_filename as domain_infer_mime_type,
+    media_kind_for_mime as domain_media_kind_for_mime,
+    mention_replacement_text as domain_mention_replacement_text,
+    normalize_call_participant_name as domain_normalize_call_participant_name,
     parse_message_blocks, parse_message_blocks_for_edit as domain_parse_blocks_for_edit,
+    rank_mention_candidates as domain_rank_mention_candidates,
+    resolve_call_surface as domain_resolve_call_surface, search_emojis as domain_search_emojis,
+    trailing_emoji_shortcode_query as domain_trailing_emoji_shortcode_query,
+    trailing_mention_query as domain_trailing_mention_query,
 };
 use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::watch;
@@ -689,6 +704,450 @@ pub fn compute_badge_count_for_mode(summary: FfiBadgeSummary, mode: FfiAppBadgeM
 #[uniffi::export]
 pub fn route_alkemio_push_url(raw_url: String, homeserver_url: String) -> FfiPushRouteTarget {
     classify_push_url(&raw_url, &homeserver_url).into()
+}
+
+// ---------------------------------------------------------------------------
+// Slice 6 (`WP-UI6`): Shared Emoji Catalog, Mention Parser, Call State & Media
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiEmojiEntry {
+    pub emoji: String,
+    pub category: String,
+    pub name: String,
+    pub shortcode: String,
+    pub keywords: Vec<String>,
+}
+
+impl From<EmojiEntry> for FfiEmojiEntry {
+    fn from(e: EmojiEntry) -> Self {
+        Self {
+            emoji: e.emoji,
+            category: e.category,
+            name: e.name,
+            shortcode: e.shortcode,
+            keywords: e.keywords,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiEmojiShortcodeQuery {
+    pub query: String,
+    pub start_byte: u32,
+    pub end_byte: u32,
+    pub start_utf16: u32,
+    pub end_utf16: u32,
+}
+
+impl From<EmojiShortcodeQuery> for FfiEmojiShortcodeQuery {
+    fn from(q: EmojiShortcodeQuery) -> Self {
+        Self {
+            query: q.query,
+            start_byte: q.start_byte,
+            end_byte: q.end_byte,
+            start_utf16: q.start_utf16,
+            end_utf16: q.end_utf16,
+        }
+    }
+}
+
+#[uniffi::export]
+pub fn emoji_categories() -> Vec<String> {
+    domain_emoji_categories()
+}
+
+#[uniffi::export]
+pub fn emojis_in_category(category: String) -> Vec<FfiEmojiEntry> {
+    domain_emojis_in_category(&category)
+        .into_iter()
+        .map(FfiEmojiEntry::from)
+        .collect()
+}
+
+#[uniffi::export]
+pub fn search_emojis(query: String, limit: u32) -> Vec<FfiEmojiEntry> {
+    domain_search_emojis(&query, limit as usize)
+        .into_iter()
+        .map(FfiEmojiEntry::from)
+        .collect()
+}
+
+#[uniffi::export]
+pub fn trailing_emoji_shortcode_query(text: String) -> Option<FfiEmojiShortcodeQuery> {
+    domain_trailing_emoji_shortcode_query(&text).map(FfiEmojiShortcodeQuery::from)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiMentionQuery {
+    pub query: String,
+    pub start_byte: u32,
+    pub end_byte: u32,
+    pub start_utf16: u32,
+    pub end_utf16: u32,
+}
+
+impl From<MentionQuery> for FfiMentionQuery {
+    fn from(q: MentionQuery) -> Self {
+        Self {
+            query: q.query,
+            start_byte: q.start_byte,
+            end_byte: q.end_byte,
+            start_utf16: q.start_utf16,
+            end_utf16: q.end_utf16,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiMentionCandidate {
+    pub is_room: bool,
+    pub actor_id: Option<String>,
+    pub matrix_user_id: Option<String>,
+    pub display_name: String,
+    pub insert_label: String,
+    pub avatar_mxc: Option<String>,
+    pub avatar_monogram: String,
+    pub avatar_color_index: u8,
+}
+
+fn stable_actor_id_from_str(raw: &str) -> ActorId {
+    if let Ok(uuid) = Uuid::parse_str(raw) {
+        return ActorId(uuid);
+    }
+    let mut h1: u64 = 0xcbf29ce484222325;
+    let mut h2: u64 = 0x84222325cbf29ce4;
+    for &b in raw.as_bytes() {
+        h1 ^= u64::from(b);
+        h1 = h1.wrapping_mul(0x100000001b3);
+        h2 = h2.wrapping_mul(0x100000001b3);
+        h2 ^= u64::from(b);
+    }
+    let mut bytes = [0u8; 16];
+    bytes[..8].copy_from_slice(&h1.to_be_bytes());
+    bytes[8..].copy_from_slice(&h2.to_be_bytes());
+    ActorId(Uuid::from_bytes(bytes))
+}
+
+#[uniffi::export]
+pub fn trailing_mention_query(text: String) -> Option<FfiMentionQuery> {
+    domain_trailing_mention_query(&text).map(FfiMentionQuery::from)
+}
+
+#[uniffi::export]
+pub fn rank_mention_candidates(
+    query: String,
+    members: Vec<FfiRoomMember>,
+    my_actor_id: Option<String>,
+    allow_room_mention: bool,
+    limit: u32,
+) -> Vec<FfiMentionCandidate> {
+    let mut raw_ids = std::collections::HashMap::with_capacity(members.len());
+    let domain_members: Vec<RoomMember> = members
+        .into_iter()
+        .map(|m| {
+            let aid = stable_actor_id_from_str(&m.actor_id);
+            raw_ids.insert(aid, m.actor_id);
+            RoomMember {
+                actor_id: aid,
+                matrix_user_id: m.matrix_user_id,
+                display_name: m.display_name,
+                avatar_mxc: m.avatar_mxc,
+                avatar_monogram: m.avatar_monogram,
+                avatar_color_index: m.avatar_color_index,
+                role: match m.role {
+                    FfiMemberRole::Admin => RoomMemberRole::Admin,
+                    FfiMemberRole::Moderator => RoomMemberRole::Moderator,
+                    FfiMemberRole::Member => RoomMemberRole::Member,
+                    FfiMemberRole::ReadOnly => RoomMemberRole::ReadOnly,
+                },
+                presence: match m.presence {
+                    FfiPresenceState::Online => PresenceState::Online,
+                    FfiPresenceState::Unavailable => PresenceState::Unavailable,
+                    FfiPresenceState::Offline => PresenceState::Offline,
+                },
+            }
+        })
+        .collect();
+    let me = my_actor_id.as_deref().map(stable_actor_id_from_str);
+    domain_rank_mention_candidates(
+        &query,
+        &domain_members,
+        me,
+        allow_room_mention,
+        limit as usize,
+    )
+    .into_iter()
+    .map(|c: MentionCandidate| FfiMentionCandidate {
+        is_room: c.is_room,
+        actor_id: c.actor_id.map(|id| {
+            raw_ids
+                .get(&id)
+                .cloned()
+                .unwrap_or_else(|| id.0.to_string())
+        }),
+        matrix_user_id: c.matrix_user_id,
+        display_name: c.display_name,
+        insert_label: c.insert_label,
+        avatar_mxc: c.avatar_mxc,
+        avatar_monogram: c.avatar_monogram,
+        avatar_color_index: c.avatar_color_index,
+    })
+    .collect()
+}
+
+#[uniffi::export]
+pub fn mention_replacement_text(insert_label: String, text: String, start_byte: u32) -> String {
+    domain_mention_replacement_text(&insert_label, &text, start_byte as usize)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiCallConnectionState {
+    Disconnected,
+    Connecting,
+    Connected,
+    Reconnecting,
+    Failed,
+}
+
+impl From<CallConnectionState> for FfiCallConnectionState {
+    fn from(s: CallConnectionState) -> Self {
+        match s {
+            CallConnectionState::Disconnected => Self::Disconnected,
+            CallConnectionState::Connecting => Self::Connecting,
+            CallConnectionState::Connected => Self::Connected,
+            CallConnectionState::Reconnecting => Self::Reconnecting,
+            CallConnectionState::Failed => Self::Failed,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiCallSurfaceMode {
+    Hidden,
+    Stage,
+    MinimizedCard,
+}
+
+impl From<CallSurfaceMode> for FfiCallSurfaceMode {
+    fn from(m: CallSurfaceMode) -> Self {
+        match m {
+            CallSurfaceMode::Hidden => Self::Hidden,
+            CallSurfaceMode::Stage => Self::Stage,
+            CallSurfaceMode::MinimizedCard => Self::MinimizedCard,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiCallLayoutMode {
+    Grid,
+    Speaker,
+    ShareFocus,
+}
+
+impl From<FfiCallLayoutMode> for CallLayoutMode {
+    fn from(m: FfiCallLayoutMode) -> Self {
+        match m {
+            FfiCallLayoutMode::Grid => Self::Grid,
+            FfiCallLayoutMode::Speaker => Self::Speaker,
+            FfiCallLayoutMode::ShareFocus => Self::ShareFocus,
+        }
+    }
+}
+
+impl From<CallLayoutMode> for FfiCallLayoutMode {
+    fn from(m: CallLayoutMode) -> Self {
+        match m {
+            CallLayoutMode::Grid => Self::Grid,
+            CallLayoutMode::Speaker => Self::Speaker,
+            CallLayoutMode::ShareFocus => Self::ShareFocus,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiScreenShareOptimization {
+    SharpText,
+    SmoothVideo,
+}
+
+impl From<FfiScreenShareOptimization> for ScreenShareOptimization {
+    fn from(o: FfiScreenShareOptimization) -> Self {
+        match o {
+            FfiScreenShareOptimization::SharpText => Self::SharpText,
+            FfiScreenShareOptimization::SmoothVideo => Self::SmoothVideo,
+        }
+    }
+}
+
+impl From<ScreenShareOptimization> for FfiScreenShareOptimization {
+    fn from(o: ScreenShareOptimization) -> Self {
+        match o {
+            ScreenShareOptimization::SharpText => Self::SharpText,
+            ScreenShareOptimization::SmoothVideo => Self::SmoothVideo,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Record)]
+pub struct FfiScreenShareCapabilities {
+    pub can_enumerate_displays: bool,
+    pub can_enumerate_windows: bool,
+    pub can_capture_system_audio: bool,
+    pub can_toggle_cursor: bool,
+    pub uses_system_picker_portal: bool,
+}
+
+impl From<ScreenShareCapabilities> for FfiScreenShareCapabilities {
+    fn from(c: ScreenShareCapabilities) -> Self {
+        Self {
+            can_enumerate_displays: c.can_enumerate_displays,
+            can_enumerate_windows: c.can_enumerate_windows,
+            can_capture_system_audio: c.can_capture_system_audio,
+            can_toggle_cursor: c.can_toggle_cursor,
+            uses_system_picker_portal: c.uses_system_picker_portal,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Record)]
+pub struct FfiScreenShareOptions {
+    pub include_system_audio: bool,
+    pub show_cursor: bool,
+    pub optimization: FfiScreenShareOptimization,
+}
+
+impl From<ScreenShareOptions> for FfiScreenShareOptions {
+    fn from(o: ScreenShareOptions) -> Self {
+        Self {
+            include_system_audio: o.include_system_audio,
+            show_cursor: o.show_cursor,
+            optimization: o.optimization.into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiCallParticipantView {
+    pub id: String,
+    pub display_name: String,
+    pub avatar_mxc: Option<String>,
+    pub avatar_monogram: String,
+    pub avatar_color_index: u8,
+    pub is_local: bool,
+    pub is_speaking: bool,
+    pub is_muted: bool,
+    pub has_camera: bool,
+    pub has_screen_share: bool,
+}
+
+impl From<CallParticipantView> for FfiCallParticipantView {
+    fn from(p: CallParticipantView) -> Self {
+        Self {
+            id: p.id,
+            display_name: p.display_name,
+            avatar_mxc: p.avatar_mxc,
+            avatar_monogram: p.avatar_monogram,
+            avatar_color_index: p.avatar_color_index,
+            is_local: p.is_local,
+            is_speaking: p.is_speaking,
+            is_muted: p.is_muted,
+            has_camera: p.has_camera,
+            has_screen_share: p.has_screen_share,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiCallSessionView {
+    pub room_id: String,
+    pub room_title: String,
+    pub call_id: String,
+    pub connection_state: FfiCallConnectionState,
+    pub error_message: Option<String>,
+    pub surface_mode: FfiCallSurfaceMode,
+    pub layout_mode: FfiCallLayoutMode,
+    pub started_at_ms: i64,
+    pub is_mic_enabled: bool,
+    pub is_camera_enabled: bool,
+    pub is_screen_sharing: bool,
+    pub sharing_source_title: Option<String>,
+    pub participants: Vec<FfiCallParticipantView>,
+    pub capabilities: FfiScreenShareCapabilities,
+}
+
+impl From<CallSessionView> for FfiCallSessionView {
+    fn from(s: CallSessionView) -> Self {
+        Self {
+            room_id: s.room_id.0.to_string(),
+            room_title: s.room_title,
+            call_id: s.call_id,
+            connection_state: s.connection_state.into(),
+            error_message: s.error_message,
+            surface_mode: s.surface_mode.into(),
+            layout_mode: s.layout_mode.into(),
+            started_at_ms: s.started_at_ms,
+            is_mic_enabled: s.is_mic_enabled,
+            is_camera_enabled: s.is_camera_enabled,
+            is_screen_sharing: s.is_screen_sharing,
+            sharing_source_title: s.sharing_source_title,
+            participants: s.participants.into_iter().map(Into::into).collect(),
+            capabilities: s.capabilities.into(),
+        }
+    }
+}
+
+#[uniffi::export]
+pub fn resolve_call_surface(has_active_call: bool, stage_expanded: bool) -> FfiCallSurfaceMode {
+    domain_resolve_call_surface(has_active_call, stage_expanded).into()
+}
+
+#[uniffi::export]
+pub fn normalize_call_participant_name(raw_name: String, is_local: bool) -> String {
+    domain_normalize_call_participant_name(&raw_name, is_local)
+}
+
+#[uniffi::export]
+pub fn compute_call_grid_columns(participant_count: u32, layout_mode: FfiCallLayoutMode) -> u32 {
+    domain_compute_call_grid_columns(participant_count as usize, layout_mode.into())
+}
+
+#[uniffi::export]
+pub fn can_start_call_in_room(room_kind: FfiRoomKind, peer_is_ai: bool) -> bool {
+    let domain_kind = match room_kind {
+        FfiRoomKind::Direct => RoomKind::Direct,
+        FfiRoomKind::Group => RoomKind::Group,
+        FfiRoomKind::Updates => RoomKind::Updates,
+        FfiRoomKind::Comments => RoomKind::Comments,
+        FfiRoomKind::Discussion => RoomKind::Discussion,
+    };
+    domain_can_start_call_in_room(domain_kind, peer_is_ai)
+}
+
+#[uniffi::export]
+pub fn format_call_elapsed_duration(elapsed_secs: u64) -> String {
+    domain_format_call_elapsed_duration(elapsed_secs)
+}
+
+#[uniffi::export]
+pub fn screen_share_target_fps(optimization: FfiScreenShareOptimization) -> u32 {
+    ScreenShareOptimization::from(optimization).target_fps()
+}
+
+#[uniffi::export]
+pub fn infer_mime_type_from_filename(filename: String) -> String {
+    domain_infer_mime_type(&filename).to_owned()
+}
+
+#[uniffi::export]
+pub fn media_kind_for_mime(mime: String) -> FfiMediaKind {
+    FfiMediaKind::from_domain(domain_media_kind_for_mime(&mime)).unwrap_or(FfiMediaKind::File)
+}
+
+#[uniffi::export]
+pub fn format_file_size_label(bytes: u64) -> String {
+    domain_format_file_size_label(bytes)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]

@@ -8,15 +8,28 @@ use alkemio_core::{CoreEvent, CoreEventReceiver, EngineConfig, MessengerEngine};
 use alkemio_domain::{
     AccountPrivacySettings, ActorId, ActorKind, ActorLink, ActorProfile, AlkemioNotificationItem,
     AlkemioNotificationsPage, AppBadgeMode, AppPreferences, AppearancePreference, BadgeSummary,
-    ChatFilter, ChatFolder, ChatFolderId, ChatFolderKind, ChatFolderSummary, DomainError,
-    DomainResult, Draft, MediaKind, MediaVariant, MessageBody, MessageContent, MessageId,
-    NotificationDecision, NotificationPolicyInput, NotificationScope, NotificationSound,
-    PresenceState, ProfileVisibility, PushRouteTarget, QuickSwitcherItem, QuickSwitcherKind,
-    ReactionGroup, ReactionSender, RoomId, RoomKind, RoomMember, RoomMemberRole, RoomSummary,
-    SendKeyBehavior, SendState, SharedContentCounts, SharedContentItem, SharedContentKind,
-    SyncStatus, TimelineItem, UpdateActorProfileInput, UserContactPolicy, UserDirectoryEntry,
-    classify_push_url, compute_effective_badge_count, compute_timeline_presentation,
+    CallLayoutMode, CallSurfaceMode, ChatFilter, ChatFolder, ChatFolderId, ChatFolderKind,
+    ChatFolderSummary, DomainError, DomainResult, Draft, MediaKind, MediaVariant, MessageBody,
+    MessageContent, MessageId, NotificationDecision, NotificationPolicyInput, NotificationScope,
+    NotificationSound, PresenceState, ProfileVisibility, PushRouteTarget, QuickSwitcherItem,
+    QuickSwitcherKind, ReactionGroup, ReactionSender, RoomId, RoomKind, RoomMember, RoomMemberRole,
+    RoomSummary, ScreenShareOptimization, SendKeyBehavior, SendState, SharedContentCounts,
+    SharedContentItem, SharedContentKind, SyncStatus, TimelineItem, UpdateActorProfileInput,
+    UserContactPolicy, UserDirectoryEntry, can_start_call_in_room as domain_can_start_call_in_room,
+    classify_push_url, compute_call_grid_columns as domain_compute_call_grid_columns,
+    compute_effective_badge_count, compute_timeline_presentation,
+    emoji_categories as domain_emoji_categories, emojis_in_category as domain_emojis_in_category,
     evaluate_message_notification,
+    format_call_elapsed_duration as domain_format_call_elapsed_duration,
+    format_file_size_label as domain_format_file_size_label,
+    infer_mime_type_from_filename as domain_infer_mime_type,
+    media_kind_for_mime as domain_media_kind_for_mime,
+    mention_replacement_text as domain_mention_replacement_text,
+    normalize_call_participant_name as domain_normalize_call_participant_name,
+    rank_mention_candidates as domain_rank_mention_candidates,
+    resolve_call_surface as domain_resolve_call_surface, search_emojis as domain_search_emojis,
+    trailing_emoji_shortcode_query as domain_trailing_emoji_shortcode_query,
+    trailing_mention_query as domain_trailing_mention_query,
 };
 use cxx::UniquePtr;
 use tokio::sync::broadcast::error::{RecvError, TryRecvError};
@@ -707,6 +720,124 @@ pub mod ffi {
         pub error: CppError,
     }
 
+    #[derive(Debug, Clone)]
+    pub struct CppEmojiEntry {
+        pub emoji: String,
+        pub category: String,
+        pub name: String,
+        pub shortcode: String,
+        pub keywords: Vec<String>,
+    }
+
+    #[derive(Debug, Clone)]
+    pub struct CppEmojiShortcodeQuery {
+        pub has_query: bool,
+        pub query: String,
+        pub start_byte: u32,
+        pub end_byte: u32,
+        pub start_utf16: u32,
+        pub end_utf16: u32,
+    }
+
+    #[derive(Debug, Clone)]
+    pub struct CppMentionQuery {
+        pub has_query: bool,
+        pub query: String,
+        pub start_byte: u32,
+        pub end_byte: u32,
+        pub start_utf16: u32,
+        pub end_utf16: u32,
+    }
+
+    #[derive(Debug, Clone)]
+    pub struct CppMentionCandidate {
+        pub is_room: bool,
+        pub actor_id: String,
+        pub matrix_user_id: String,
+        pub display_name: String,
+        pub insert_label: String,
+        pub avatar_mxc: String,
+        pub avatar_monogram: String,
+        pub avatar_color_index: u8,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum CppCallConnectionState {
+        Disconnected,
+        Connecting,
+        Connected,
+        Reconnecting,
+        Failed,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum CppCallSurfaceMode {
+        Hidden,
+        Stage,
+        MinimizedCard,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum CppCallLayoutMode {
+        Grid,
+        Speaker,
+        ShareFocus,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum CppScreenShareOptimization {
+        SharpText,
+        SmoothVideo,
+    }
+
+    #[derive(Debug, Clone, Copy)]
+    pub struct CppScreenShareCapabilities {
+        pub can_enumerate_displays: bool,
+        pub can_enumerate_windows: bool,
+        pub can_capture_system_audio: bool,
+        pub can_toggle_cursor: bool,
+        pub uses_system_picker_portal: bool,
+    }
+
+    #[derive(Debug, Clone, Copy)]
+    pub struct CppScreenShareOptions {
+        pub include_system_audio: bool,
+        pub show_cursor: bool,
+        pub optimization: CppScreenShareOptimization,
+    }
+
+    #[derive(Debug, Clone)]
+    pub struct CppCallParticipantView {
+        pub id: String,
+        pub display_name: String,
+        pub avatar_mxc: String,
+        pub avatar_monogram: String,
+        pub avatar_color_index: u8,
+        pub is_local: bool,
+        pub is_speaking: bool,
+        pub is_muted: bool,
+        pub has_camera: bool,
+        pub has_screen_share: bool,
+    }
+
+    #[derive(Debug, Clone)]
+    pub struct CppCallSessionView {
+        pub room_id: String,
+        pub room_title: String,
+        pub call_id: String,
+        pub connection_state: CppCallConnectionState,
+        pub error_message: String,
+        pub surface_mode: CppCallSurfaceMode,
+        pub layout_mode: CppCallLayoutMode,
+        pub started_at_ms: i64,
+        pub is_mic_enabled: bool,
+        pub is_camera_enabled: bool,
+        pub is_screen_sharing: bool,
+        pub sharing_source_title: String,
+        pub participants: Vec<CppCallParticipantView>,
+        pub capabilities: CppScreenShareCapabilities,
+    }
+
     unsafe extern "C++" {
         include!("alkemio_cpp_bridge_host.h");
 
@@ -920,6 +1051,33 @@ pub mod ffi {
         ) -> CppNotificationDecision;
         fn compute_badge_count_for_mode(summary: &CppBadgeSummary, mode: CppAppBadgeMode) -> u32;
         fn route_alkemio_push_url(raw_url: &str, homeserver_url: &str) -> CppPushRouteTarget;
+
+        fn emoji_categories() -> Vec<String>;
+        fn emojis_in_category(category: &str) -> Vec<CppEmojiEntry>;
+        fn search_emojis(query: &str, limit: u32) -> Vec<CppEmojiEntry>;
+        fn trailing_emoji_shortcode_query(text: &str) -> CppEmojiShortcodeQuery;
+
+        fn trailing_mention_query(text: &str) -> CppMentionQuery;
+        fn rank_mention_candidates(
+            query: &str,
+            members: &[CppRoomMember],
+            my_actor_id: &str,
+            allow_room_mention: bool,
+            limit: u32,
+        ) -> Vec<CppMentionCandidate>;
+        fn mention_replacement_text(insert_label: &str, text: &str, start_byte: u32) -> String;
+
+        fn resolve_call_surface(has_active_call: bool, stage_expanded: bool) -> CppCallSurfaceMode;
+        fn normalize_call_participant_name(raw_name: &str, is_local: bool) -> String;
+        fn compute_call_grid_columns(participant_count: u32, layout_mode: CppCallLayoutMode)
+        -> u32;
+        fn can_start_call_in_room(room_kind: CppRoomKind, peer_is_ai: bool) -> bool;
+        fn format_call_elapsed_duration(elapsed_secs: u64) -> String;
+        fn screen_share_target_fps(optimization: CppScreenShareOptimization) -> u32;
+
+        fn infer_mime_type_from_filename(filename: &str) -> String;
+        fn media_kind_for_mime(mime: &str) -> String;
+        fn format_file_size_label(bytes: u64) -> String;
     }
 }
 
@@ -1957,6 +2115,234 @@ pub fn route_alkemio_push_url(raw_url: &str, homeserver_url: &str) -> ffi::CppPu
             url: String::new(),
         },
     }
+}
+
+pub fn emoji_categories() -> Vec<String> {
+    domain_emoji_categories()
+}
+
+pub fn emojis_in_category(category: &str) -> Vec<ffi::CppEmojiEntry> {
+    domain_emojis_in_category(category)
+        .into_iter()
+        .map(|e| ffi::CppEmojiEntry {
+            emoji: e.emoji,
+            category: e.category,
+            name: e.name,
+            shortcode: e.shortcode,
+            keywords: e.keywords,
+        })
+        .collect()
+}
+
+pub fn search_emojis(query: &str, limit: u32) -> Vec<ffi::CppEmojiEntry> {
+    domain_search_emojis(query, limit as usize)
+        .into_iter()
+        .map(|e| ffi::CppEmojiEntry {
+            emoji: e.emoji,
+            category: e.category,
+            name: e.name,
+            shortcode: e.shortcode,
+            keywords: e.keywords,
+        })
+        .collect()
+}
+
+pub fn trailing_emoji_shortcode_query(text: &str) -> ffi::CppEmojiShortcodeQuery {
+    match domain_trailing_emoji_shortcode_query(text) {
+        Some(q) => ffi::CppEmojiShortcodeQuery {
+            has_query: true,
+            query: q.query,
+            start_byte: q.start_byte,
+            end_byte: q.end_byte,
+            start_utf16: q.start_utf16,
+            end_utf16: q.end_utf16,
+        },
+        None => ffi::CppEmojiShortcodeQuery {
+            has_query: false,
+            query: String::new(),
+            start_byte: 0,
+            end_byte: 0,
+            start_utf16: 0,
+            end_utf16: 0,
+        },
+    }
+}
+
+pub fn trailing_mention_query(text: &str) -> ffi::CppMentionQuery {
+    match domain_trailing_mention_query(text) {
+        Some(q) => ffi::CppMentionQuery {
+            has_query: true,
+            query: q.query,
+            start_byte: q.start_byte,
+            end_byte: q.end_byte,
+            start_utf16: q.start_utf16,
+            end_utf16: q.end_utf16,
+        },
+        None => ffi::CppMentionQuery {
+            has_query: false,
+            query: String::new(),
+            start_byte: 0,
+            end_byte: 0,
+            start_utf16: 0,
+            end_utf16: 0,
+        },
+    }
+}
+
+fn stable_actor_id_from_str(raw: &str) -> ActorId {
+    if let Ok(uuid) = Uuid::parse_str(raw) {
+        return ActorId(uuid);
+    }
+    let mut h1: u64 = 0xcbf29ce484222325;
+    let mut h2: u64 = 0x84222325cbf29ce4;
+    for &b in raw.as_bytes() {
+        h1 ^= u64::from(b);
+        h1 = h1.wrapping_mul(0x100000001b3);
+        h2 = h2.wrapping_mul(0x100000001b3);
+        h2 ^= u64::from(b);
+    }
+    let mut bytes = [0u8; 16];
+    bytes[..8].copy_from_slice(&h1.to_be_bytes());
+    bytes[8..].copy_from_slice(&h2.to_be_bytes());
+    ActorId(Uuid::from_bytes(bytes))
+}
+
+pub fn rank_mention_candidates(
+    query: &str,
+    members: &[ffi::CppRoomMember],
+    my_actor_id: &str,
+    allow_room_mention: bool,
+    limit: u32,
+) -> Vec<ffi::CppMentionCandidate> {
+    let mut raw_ids = std::collections::HashMap::with_capacity(members.len());
+    let domain_members: Vec<RoomMember> = members
+        .iter()
+        .map(|m| {
+            let aid = stable_actor_id_from_str(&m.actor_id);
+            raw_ids.insert(aid, m.actor_id.clone());
+            RoomMember {
+                actor_id: aid,
+                matrix_user_id: m.matrix_user_id.clone(),
+                display_name: (!m.display_name.is_empty()).then(|| m.display_name.clone()),
+                avatar_mxc: (!m.avatar_mxc.is_empty()).then(|| m.avatar_mxc.clone()),
+                avatar_monogram: m.avatar_monogram.clone(),
+                avatar_color_index: m.avatar_color_index,
+                role: match m.role {
+                    ffi::CppMemberRole::Admin => RoomMemberRole::Admin,
+                    ffi::CppMemberRole::Moderator => RoomMemberRole::Moderator,
+                    ffi::CppMemberRole::ReadOnly => RoomMemberRole::ReadOnly,
+                    _ => RoomMemberRole::Member,
+                },
+                presence: match m.presence {
+                    ffi::CppPresenceState::Online => PresenceState::Online,
+                    ffi::CppPresenceState::Unavailable => PresenceState::Unavailable,
+                    _ => PresenceState::Offline,
+                },
+            }
+        })
+        .collect();
+    let me = (!my_actor_id.trim().is_empty()).then(|| stable_actor_id_from_str(my_actor_id));
+    domain_rank_mention_candidates(
+        query,
+        &domain_members,
+        me,
+        allow_room_mention,
+        limit as usize,
+    )
+    .into_iter()
+    .map(|c| ffi::CppMentionCandidate {
+        is_room: c.is_room,
+        actor_id: c
+            .actor_id
+            .map(|id| {
+                raw_ids
+                    .get(&id)
+                    .cloned()
+                    .unwrap_or_else(|| id.0.to_string())
+            })
+            .unwrap_or_default(),
+        matrix_user_id: c.matrix_user_id.unwrap_or_default(),
+        display_name: c.display_name,
+        insert_label: c.insert_label,
+        avatar_mxc: c.avatar_mxc.unwrap_or_default(),
+        avatar_monogram: c.avatar_monogram,
+        avatar_color_index: c.avatar_color_index,
+    })
+    .collect()
+}
+
+pub fn mention_replacement_text(insert_label: &str, text: &str, start_byte: u32) -> String {
+    domain_mention_replacement_text(insert_label, text, start_byte as usize)
+}
+
+pub fn resolve_call_surface(
+    has_active_call: bool,
+    stage_expanded: bool,
+) -> ffi::CppCallSurfaceMode {
+    match domain_resolve_call_surface(has_active_call, stage_expanded) {
+        CallSurfaceMode::Hidden => ffi::CppCallSurfaceMode::Hidden,
+        CallSurfaceMode::Stage => ffi::CppCallSurfaceMode::Stage,
+        CallSurfaceMode::MinimizedCard => ffi::CppCallSurfaceMode::MinimizedCard,
+    }
+}
+
+pub fn normalize_call_participant_name(raw_name: &str, is_local: bool) -> String {
+    domain_normalize_call_participant_name(raw_name, is_local)
+}
+
+pub fn compute_call_grid_columns(
+    participant_count: u32,
+    layout_mode: ffi::CppCallLayoutMode,
+) -> u32 {
+    let mode = match layout_mode {
+        ffi::CppCallLayoutMode::Speaker => CallLayoutMode::Speaker,
+        ffi::CppCallLayoutMode::ShareFocus => CallLayoutMode::ShareFocus,
+        _ => CallLayoutMode::Grid,
+    };
+    domain_compute_call_grid_columns(participant_count as usize, mode)
+}
+
+pub fn can_start_call_in_room(room_kind: ffi::CppRoomKind, peer_is_ai: bool) -> bool {
+    let kind = match room_kind {
+        ffi::CppRoomKind::Direct => RoomKind::Direct,
+        ffi::CppRoomKind::Updates => RoomKind::Updates,
+        ffi::CppRoomKind::Comments => RoomKind::Comments,
+        ffi::CppRoomKind::Discussion => RoomKind::Discussion,
+        _ => RoomKind::Group,
+    };
+    domain_can_start_call_in_room(kind, peer_is_ai)
+}
+
+pub fn format_call_elapsed_duration(elapsed_secs: u64) -> String {
+    domain_format_call_elapsed_duration(elapsed_secs)
+}
+
+pub fn screen_share_target_fps(optimization: ffi::CppScreenShareOptimization) -> u32 {
+    match optimization {
+        ffi::CppScreenShareOptimization::SmoothVideo => {
+            ScreenShareOptimization::SmoothVideo.target_fps()
+        }
+        _ => ScreenShareOptimization::SharpText.target_fps(),
+    }
+}
+
+pub fn infer_mime_type_from_filename(filename: &str) -> String {
+    domain_infer_mime_type(filename).to_owned()
+}
+
+pub fn media_kind_for_mime(mime: &str) -> String {
+    match domain_media_kind_for_mime(mime) {
+        MediaKind::Image => "image".into(),
+        MediaKind::Video => "video".into(),
+        MediaKind::Audio => "audio".into(),
+        MediaKind::VoiceNote => "voice_note".into(),
+        MediaKind::File => "file".into(),
+        MediaKind::None => String::new(),
+    }
+}
+
+pub fn format_file_size_label(bytes: u64) -> String {
+    domain_format_file_size_label(bytes)
 }
 
 fn map_core_event(ev: CoreEvent) -> Option<ffi::CppCoreEvent> {

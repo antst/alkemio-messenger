@@ -79,7 +79,7 @@ impl<'a> RoomOps<'a> {
                     actor_id,
                     matrix_user_id: row.user_id,
                     display_name: row.display_name,
-                    avatar_mxc: row.avatar_url,
+                    avatar_mxc: row.avatar_url.as_deref().and_then(crate::sanitize_mxc_uri),
                     avatar_monogram,
                     avatar_color_index,
                 })
@@ -222,7 +222,10 @@ impl<'a> RoomOps<'a> {
                     actor_id,
                     matrix_user_id: user_id,
                     display_name: profile.display_name,
-                    avatar_mxc: profile.avatar_url,
+                    avatar_mxc: profile
+                        .avatar_url
+                        .as_deref()
+                        .and_then(crate::sanitize_mxc_uri),
                     avatar_monogram,
                     avatar_color_index,
                     role: RoomMemberRole::from_power_level(level),
@@ -362,9 +365,7 @@ impl<'a> RoomOps<'a> {
                 let avatar_mxc = content
                     .and_then(|c| c.get("avatar_url"))
                     .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(ToOwned::to_owned);
+                    .and_then(crate::sanitize_mxc_uri);
                 let label = display_name.as_deref().unwrap_or(state_key);
                 let avatar_monogram = compute_avatar_monogram(label);
                 let avatar_color_index = compute_avatar_color_index(&actor_id.0.to_string());
@@ -492,7 +493,10 @@ impl<'a> RoomOps<'a> {
             avatar_url: Option<String>,
         }
         let resp: Resp = self.http.get_json(&path).await?;
-        Ok((resp.displayname, resp.avatar_url))
+        Ok((
+            resp.displayname,
+            resp.avatar_url.as_deref().and_then(crate::sanitize_mxc_uri),
+        ))
     }
 
     async fn moderate(

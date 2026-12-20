@@ -43,6 +43,24 @@ int main() {
     auto evs = client->wait_next_events(2500);
     assert(evs.empty());
 
+    // Slice 6 shared Rust helpers over C++20 bridge
+    auto cats = alkemio::cpp_bridge::emoji_categories();
+    assert(cats.size() == 9);
+    auto joys = alkemio::cpp_bridge::search_emojis(":joy", 5);
+    assert(!joys.empty());
+    auto sc = alkemio::cpp_bridge::trailing_emoji_shortcode_query("hi :roc");
+    assert(sc.has_query && sc.query == "roc");
+    auto mq = alkemio::cpp_bridge::trailing_mention_query("Hello @May");
+    assert(mq.has_query && mq.query == "May");
+    assert(alkemio::cpp_bridge::normalize_call_participant_name("You (You)", true) == "You");
+    assert(alkemio::cpp_bridge::normalize_call_participant_name("Maya (You)", false) == "Maya");
+    assert(alkemio::cpp_bridge::resolve_call_surface(true, false) ==
+           alkemio::cpp_bridge::CppCallSurfaceMode::MinimizedCard);
+    assert(!alkemio::cpp_bridge::can_start_call_in_room(
+        alkemio::cpp_bridge::CppRoomKind::Direct, true));
+    assert(alkemio::cpp_bridge::format_call_elapsed_duration(65) == "01:05");
+    assert(alkemio::cpp_bridge::infer_mime_type_from_filename("spec.pdf") == "application/pdf");
+
     fs::remove_all(tempDir);
     std::cout << "alkemio-cpp-bridge C++20 smoke PASS\n";
     return 0;

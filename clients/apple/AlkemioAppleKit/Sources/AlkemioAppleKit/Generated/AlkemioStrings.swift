@@ -225,6 +225,22 @@ public enum ClarityStrings {
     public static let settingsAccountVisibilityRegistered = "Signed-in members"
     public static let settingsAccountVisibilityMembers = "Shared spaces only"
     public static let settingsAccountShowRoles = "Show contribution roles publicly"
+    public static let settingsAccountPrivacyLoading = "Loading account privacy…"
+    public static let settingsAccountPrivacyUnavailable = "Account privacy settings unavailable."
+    public static let profileAvatarReadError = "Couldn't read that photo."
+    public static let profileAvatarEmptyError = "That photo file is empty."
+    public static let profileAvatarTypeError = "Please choose a PNG, JPEG, or WebP photo."
+    public static let profileAvatarTooLarge = "Please choose an image smaller than 20 MB."
+    public static let profileDisplayNameEmptyError = "Display name can't be empty."
+    public static let inspectorSharedJump = "Jump"
+    public static let inspectorSharedLinkFallback = "Link"
+    public static let inspectorSharedOpenLink = "Open link in browser"
+    public static let filesBlockedExecutableToast = "For safety, Alkemio opened this file's folder instead of running it."
+    public static let actionTryAgain = "Try Again"
+    public static let actionRetry = "Retry"
+    public static let threadSubtitleOne = "in {chat} · 1 reply"
+    public static let threadSubtitleMany = "in {chat} · {count} replies"
+    public static let threadReplyPlaceholder = "Reply in thread"
     public static let feedTitle = "Notifications"
     public static let feedTabAll = "All"
     public static let feedTabUnread = "Unread"
@@ -236,12 +252,49 @@ public enum ClarityStrings {
     public static let feedErrorLoading = "Couldn't load notifications"
     public static let callsLocalYou = "You"
     public static let callsBackToChat = "Back to chat"
+    public static let callsExpandStage = "Return to call"
     public static let callsLeave = "Leave"
+    public static let callsAccept = "Accept"
+    public static let callsAcceptVideo = "Video"
+    public static let callsDecline = "Decline"
+    public static let callsMuteMic = "Mute microphone"
+    public static let callsUnmuteMic = "Unmute microphone"
+    public static let callsCameraOn = "Turn camera on"
+    public static let callsCameraOff = "Turn camera off"
+    public static let callsShareScreen = "Share screen"
+    public static let callsStopSharing = "Stop sharing"
+    public static let callsParticipants = "People"
+    public static let callsAudioDevices = "Audio devices"
+    public static let callsLayoutGrid = "Grid"
+    public static let callsLayoutSpeaker = "Speaker"
+    public static let callsLayoutShareFocus = "Share focus"
     public static let callsIncoming = "{name} is calling…"
     public static let callsInterrupted = "The call was interrupted. Reconnecting…"
     public static let callsJoinFailed = "Couldn't join the call. Try again."
     public static let callsScreenPermission = "Alkemio can't see your screens yet."
+    public static let callsScreenTabsScreens = "Screens"
+    public static let callsScreenTabsWindows = "Windows"
+    public static let callsScreenShareSound = "Share sound"
+    public static let callsScreenShowPointer = "Show pointer"
+    public static let callsScreenOptimizeFor = "Optimise for"
+    public static let callsScreenOptimizeText = "Text"
+    public static let callsScreenOptimizeMotion = "Motion"
     public static let callsSharingStatus = "Sharing: {title}"
+    public static let callsYouAreSharing = "You're sharing {title}"
+    public static let a11yChatList = "Chats list"
+    public static let a11yMessageTimeline = "Messages"
+    public static let a11yMessageComposer = "Message composer"
+    public static let a11ySendMessage = "Send message"
+    public static let a11yAttachFile = "Attach file"
+    public static let a11yChooseEmoji = "Choose emoji"
+    public static let a11yStartVoiceCall = "Start voice call"
+    public static let a11yStartVideoCall = "Start video call"
+    public static let a11yToggleInspector = "Toggle chat info"
+    public static let a11ySearchInChat = "Search in chat"
+    public static let a11yOpenNotifications = "Open notifications"
+    public static let a11yOpenSettings = "Open settings"
+    public static let a11yEditProfile = "Edit your profile"
+    public static let a11yMessageActions = "Message actions"
     public static let errorOffline = "You're offline. We'll keep trying."
     public static let errorUnavailable = "Alkemio is temporarily unavailable. Try again in a moment."
     public static let errorUnauthenticated = "You've been signed out. Sign in again to continue."
@@ -474,6 +527,22 @@ public enum ClarityStrings {
         "settings.account_visibility_registered": "Signed-in members",
         "settings.account_visibility_members": "Shared spaces only",
         "settings.account_show_roles": "Show contribution roles publicly",
+        "settings.account_privacy_loading": "Loading account privacy…",
+        "settings.account_privacy_unavailable": "Account privacy settings unavailable.",
+        "profile.avatar_read_error": "Couldn't read that photo.",
+        "profile.avatar_empty_error": "That photo file is empty.",
+        "profile.avatar_type_error": "Please choose a PNG, JPEG, or WebP photo.",
+        "profile.avatar_too_large": "Please choose an image smaller than 20 MB.",
+        "profile.display_name_empty_error": "Display name can't be empty.",
+        "inspector.shared_jump": "Jump",
+        "inspector.shared_link_fallback": "Link",
+        "inspector.shared_open_link": "Open link in browser",
+        "files.blocked_executable_toast": "For safety, Alkemio opened this file's folder instead of running it.",
+        "action.try_again": "Try Again",
+        "action.retry": "Retry",
+        "thread.subtitle_one": "in {chat} · 1 reply",
+        "thread.subtitle_many": "in {chat} · {count} replies",
+        "thread.reply_placeholder": "Reply in thread",
         "feed.title": "Notifications",
         "feed.tab_all": "All",
         "feed.tab_unread": "Unread",
@@ -485,12 +554,49 @@ public enum ClarityStrings {
         "feed.error_loading": "Couldn't load notifications",
         "calls.local_you": "You",
         "calls.back_to_chat": "Back to chat",
+        "calls.expand_stage": "Return to call",
         "calls.leave": "Leave",
+        "calls.accept": "Accept",
+        "calls.accept_video": "Video",
+        "calls.decline": "Decline",
+        "calls.mute_mic": "Mute microphone",
+        "calls.unmute_mic": "Unmute microphone",
+        "calls.camera_on": "Turn camera on",
+        "calls.camera_off": "Turn camera off",
+        "calls.share_screen": "Share screen",
+        "calls.stop_sharing": "Stop sharing",
+        "calls.participants": "People",
+        "calls.audio_devices": "Audio devices",
+        "calls.layout_grid": "Grid",
+        "calls.layout_speaker": "Speaker",
+        "calls.layout_share_focus": "Share focus",
         "calls.incoming": "{name} is calling…",
         "calls.interrupted": "The call was interrupted. Reconnecting…",
         "calls.join_failed": "Couldn't join the call. Try again.",
         "calls.screen_permission": "Alkemio can't see your screens yet.",
+        "calls.screen_tabs_screens": "Screens",
+        "calls.screen_tabs_windows": "Windows",
+        "calls.screen_share_sound": "Share sound",
+        "calls.screen_show_pointer": "Show pointer",
+        "calls.screen_optimize_for": "Optimise for",
+        "calls.screen_optimize_text": "Text",
+        "calls.screen_optimize_motion": "Motion",
         "calls.sharing_status": "Sharing: {title}",
+        "calls.you_are_sharing": "You're sharing {title}",
+        "a11y.chat_list": "Chats list",
+        "a11y.message_timeline": "Messages",
+        "a11y.message_composer": "Message composer",
+        "a11y.send_message": "Send message",
+        "a11y.attach_file": "Attach file",
+        "a11y.choose_emoji": "Choose emoji",
+        "a11y.start_voice_call": "Start voice call",
+        "a11y.start_video_call": "Start video call",
+        "a11y.toggle_inspector": "Toggle chat info",
+        "a11y.search_in_chat": "Search in chat",
+        "a11y.open_notifications": "Open notifications",
+        "a11y.open_settings": "Open settings",
+        "a11y.edit_profile": "Edit your profile",
+        "a11y.message_actions": "Message actions",
         "error.offline": "You're offline. We'll keep trying.",
         "error.unavailable": "Alkemio is temporarily unavailable. Try again in a moment.",
         "error.unauthenticated": "You've been signed out. Sign in again to continue.",

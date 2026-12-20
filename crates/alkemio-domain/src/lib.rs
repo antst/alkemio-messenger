@@ -1,9 +1,13 @@
 pub mod avatar;
+pub mod calls;
+pub mod emoji;
 pub mod error;
 pub mod folders;
 pub mod formatting;
 pub mod hierarchy;
 pub mod ids;
+pub mod media;
+pub mod mentions;
 pub mod message;
 pub mod ops;
 pub mod profile;
@@ -15,6 +19,16 @@ pub mod url_preview;
 pub use avatar::{
     AVATAR_PALETTE_SIZE, compute_avatar_color_index, compute_avatar_monogram,
     compute_group_avatar_monogram,
+};
+pub use calls::{
+    CallConnectionState, CallLayoutMode, CallParticipantView, CallSessionView, CallSurfaceMode,
+    ScreenShareCapabilities, ScreenShareOptimization, ScreenShareOptions, can_start_call_in_room,
+    compute_call_grid_columns, format_call_elapsed_duration, normalize_call_participant_name,
+    resolve_call_surface,
+};
+pub use emoji::{
+    EmojiEntry, EmojiShortcodeQuery, emoji_categories, emojis_in_category, search_emojis,
+    trailing_emoji_shortcode_query,
 };
 pub use error::{DomainError, DomainResult};
 pub use folders::{
@@ -35,6 +49,11 @@ pub use hierarchy::{
     BreadcrumbItem, ChatFilter, ContainerKind, HierarchyNode, NavSection, RoomContext,
 };
 pub use ids::{ActorId, DeviceId, MatrixIdCodec, MediaId, MessageId, RoomId};
+pub use media::{format_file_size_label, infer_mime_type_from_filename, media_kind_for_mime};
+pub use mentions::{
+    MentionCandidate, MentionQuery, mention_replacement_text, rank_mention_candidates,
+    trailing_mention_query,
+};
 pub use message::{
     CallSummary, MediaAttachment, MentionSpan, Mentions, MessageBody, MessageContent,
     ObservedReactionSender, PreservedLinkSpan, ReactionGroup, ReactionSender, ReplyPreview,
