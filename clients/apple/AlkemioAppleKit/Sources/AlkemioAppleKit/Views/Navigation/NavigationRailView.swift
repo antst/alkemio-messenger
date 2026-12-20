@@ -61,8 +61,8 @@ public struct NavigationRailView: View {
             } label: {
                 if let me = store.myProfile {
                     AvatarView(
-                        monogram: String((me.displayName ?? "?").prefix(2)).uppercased(),
-                        colorIndex: 0,
+                        monogram: me.avatarMonogram,
+                        colorIndex: me.avatarColorIndex,
                         avatarMxc: me.avatarMxcUri,
                         size: 32,
                         store: store
@@ -71,10 +71,12 @@ public struct NavigationRailView: View {
                         Circle()
                             .strokeBorder(ClarityTokens.Colors.separator, lineWidth: 1)
                     )
+                    .contentShape(Circle())
                 } else {
                     ClarityIconView(.navSettings, size: 18, lineWidth: 1.75)
                         .foregroundStyle(ClarityTokens.Colors.textSecondary)
                         .frame(width: 38, height: 38)
+                        .contentShape(Circle())
                 }
             }
             .buttonStyle(.plain)
@@ -150,6 +152,7 @@ public struct NavigationRailView: View {
                         .offset(x: 4, y: -3)
                 }
             }
+            .contentShape(RoundedRectangle(cornerRadius: ClarityTokens.Radius.r10, style: .continuous))
         }
         .buttonStyle(.plain)
         .help(title)
