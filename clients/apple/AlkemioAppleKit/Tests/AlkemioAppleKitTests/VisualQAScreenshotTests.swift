@@ -1788,6 +1788,162 @@ final class VisualQAScreenshotTests: XCTestCase {
         }
     }
 
+    func testCaptureWPM4aVisualQABundle() async throws {
+        guard ProcessInfo.processInfo.environment["ALKEMIO_CAPTURE_WPM4A_QA"] == "1" else {
+            throw XCTSkip("Set ALKEMIO_CAPTURE_WPM4A_QA=1 to capture WP-M4a iOS & iPadOS Visual QA PNGs.")
+        }
+
+        let outputDir = URL(fileURLWithPath: "/tmp/alkemio-wpm4a-visual-qa", isDirectory: true)
+        try FileManager.default.createDirectory(at: outputDir, withIntermediateDirectories: true)
+
+        let phoneSize = CGSize(width: 393, height: 852)
+        let iPadSize = CGSize(width: 1194, height: 834)
+
+        let dummyVideoURL = outputDir.appendingPathComponent("tmp-unused.mp4")
+
+        // 1 & 2: iPhone Compact Chats list (2-tab bottom bar: Chats + Settings, folder strip, bell badge)
+        let phoneStore = makeFullShellSyntheticStore(cachedVideoURL: dummyVideoURL)
+        phoneStore.selectedRoomId = nil
+        phoneStore.alkemioNotificationsUnreadCount = 3
+        let phoneShell = AdaptiveMessengerShellView(store: phoneStore, overrideWidth: phoneSize.width)
+        try capture(phoneShell, name: "ios-phone-chats-light.png", appearance: .aqua, to: outputDir, size: phoneSize)
+        try capture(phoneShell, name: "ios-phone-chats-dark.png", appearance: .darkAqua, to: outputDir, size: phoneSize)
+
+        // 3 & 4: iPhone Chat Timeline + Telegram Long-Press Overlay (6 quick emojis + action list)
+        let longPressStore = makeFullShellSyntheticStore(cachedVideoURL: dummyVideoURL)
+        longPressStore.selectedRoomId = "room-selected"
+        let focusItem = longPressStore.timeline.first(where: { $0.id == "shell-m2" }) ?? longPressStore.timeline[0]
+        let longPressFixture = ZStack {
+            VStack(spacing: 0) {
+                VisualQAChrome.header(title: "Product Design", subtitle: "7 people")
+                Divider()
+                VStack(alignment: .leading, spacing: 14) {
+                    VisualQAChrome.messageBlock(
+                        name: "Priya Patel",
+                        monogram: "PP",
+                        colorIndex: 2,
+                        time: "14:12",
+                        text: "Morning team! Here's the quick walkthrough clip of the new Lightbox & Folder Strip."
+                    )
+                    VisualQAChrome.messageBlock(
+                        name: "Marcus Chen",
+                        monogram: "MC",
+                        colorIndex: 1,
+                        time: "14:18",
+                        text: focusItem.bodyPlain
+                    )
+                    VisualQAChrome.messageBlock(
+                        name: "Sofia Lind",
+                        monogram: "SL",
+                        colorIndex: 4,
+                        time: "14:19",
+                        text: "Looks crisp on both iPhone and iPad!"
+                    )
+                }
+                .padding(.horizontal, 16)
+                .padding(.top, 20)
+                Spacer()
+                MobileComposerBar(
+                    store: longPressStore,
+                    onAttachFile: {},
+                    onOpenEmojiPicker: {},
+                    onSubmit: {}
+                )
+            }
+            .background(ClarityTokens.Colors.surfaceCanvas)
+
+            TelegramLongPressOverlay(
+                item: focusItem,
+                store: longPressStore,
+                onDismiss: {},
+                onOpenEmojiPicker: {},
+                onOpenReactionsSheet: {}
+            )
+        }
+        try capture(longPressFixture, name: "ios-phone-timeline-longpress-light.png", appearance: .aqua, to: outputDir, size: phoneSize)
+        try capture(longPressFixture, name: "ios-phone-timeline-longpress-dark.png", appearance: .darkAqua, to: outputDir, size: phoneSize)
+
+        // 5: iPhone Mobile Composer with staged attachment chip & draft text
+        let composerStore = makeFullShellSyntheticStore(cachedVideoURL: dummyVideoURL)
+        composerStore.selectedRoomId = "room-selected"
+        composerStore.composerText = "Uploading the updated Clarity icon pack for @Marcus"
+        let tempImageURL = outputDir.appendingPathComponent("tmp-clarity-preview.png")
+        let sampleImg = makeSyntheticLandscapeImage(width: 480, height: 320)
+        if let tiff = sampleImg.tiffRepresentation,
+           let rep = NSBitmapImageRep(data: tiff),
+           let png = rep.representation(using: .png, properties: [:]) {
+            try png.write(to: tempImageURL)
+        }
+        defer { try? FileManager.default.removeItem(at: tempImageURL) }
+        composerStore.stageAttachments(urls: [tempImageURL])
+
+        let composerFixture = VStack(spacing: 0) {
+            VisualQAChrome.header(title: "Product Design", subtitle: "7 people")
+            Divider()
+            VStack(alignment: .leading, spacing: 14) {
+                VisualQAChrome.messageBlock(
+                    name: "Priya Patel",
+                    monogram: "PP",
+                    colorIndex: 2,
+                    time: "14:12",
+                    text: "Can you drop the final iOS adaptive layout spec here?"
+                )
+                VisualQAChrome.messageBlock(
+                    name: "Marcus Chen",
+                    monogram: "MC",
+                    colorIndex: 1,
+                    time: "14:18",
+                    text: "Updated the 60 pt chat rows, subtle surfaceSelected highlight, and custom folders strip."
+                )
+            }
+            .padding(.horizontal, 16)
+            .padding(.top, 20)
+            Spacer()
+            MobileComposerBar(
+                store: composerStore,
+                onAttachFile: {},
+                onOpenEmojiPicker: {},
+                onSubmit: {}
+            )
+        }
+        .background(ClarityTokens.Colors.surfaceCanvas)
+        try capture(composerFixture, name: "ios-phone-composer-attachments-light.png", appearance: .aqua, to: outputDir, size: phoneSize)
+
+        // 6: iPhone Mobile Call Stage (2-person full remote tile + local corner PiP + mobile HUD)
+        let callStore = makeFullShellSyntheticStore(cachedVideoURL: dummyVideoURL)
+        callStore.activeCall = ActiveCallSession(
+            roomId: "room-selected",
+            roomTitle: "Sofia Lind",
+            callId: "call-mobile-1",
+            joinToken: "tok-mobile",
+            isVideoInitial: true
+        )
+        callStore.callConnectionState = .connected
+        callStore.isCallMicEnabled = true
+        callStore.isCallCameraEnabled = true
+        callStore.callParticipants = [
+            CallParticipantState(id: "actor-sofia", name: "Sofia Lind", isLocal: false, isSpeaking: true, isMuted: false, hasCamera: false, hasScreenShare: false),
+            CallParticipantState(id: "actor-me", name: "You", isLocal: true, isSpeaking: false, isMuted: false, hasCamera: true, hasScreenShare: false),
+        ]
+        let callFixture = MobileCallStageView(store: callStore, fixedElapsedSeconds: 265)
+        try capture(callFixture, name: "ios-phone-call-stage-dark.png", appearance: .darkAqua, to: outputDir, size: phoneSize)
+
+        // 7 & 8: iPad Expanded/Wide Shell (1194×834: 64 pt rail + chat list + timeline + 3rd-column Inspector)
+        let iPadStore = makeFullShellSyntheticStore(cachedVideoURL: dummyVideoURL)
+        iPadStore.selectedRoomId = "room-selected"
+        iPadStore.inspectorMode = .roomInfo
+        iPadStore.alkemioNotificationsUnreadCount = 2
+        iPadStore.roomMembers = [
+            FfiRoomMember(actorId: "actor-elena", matrixUserId: "@elena:alkem.io", displayName: "Elena Vance", avatarMxc: nil, avatarMonogram: "EV", avatarColorIndex: 0, role: .admin, presence: .online),
+            FfiRoomMember(actorId: "actor-marcus", matrixUserId: "@marcus:alkem.io", displayName: "Marcus Chen", avatarMxc: nil, avatarMonogram: "MC", avatarColorIndex: 1, role: .moderator, presence: .online),
+            FfiRoomMember(actorId: "actor-priya", matrixUserId: "@priya:alkem.io", displayName: "Priya Patel", avatarMxc: nil, avatarMonogram: "PP", avatarColorIndex: 2, role: .member, presence: .unavailable),
+            FfiRoomMember(actorId: "actor-sofia", matrixUserId: "@sofia:alkem.io", displayName: "Sofia Lind", avatarMxc: nil, avatarMonogram: "SL", avatarColorIndex: 4, role: .member, presence: .online),
+        ]
+        let iPadShell = AdaptiveMessengerShellView(store: iPadStore, overrideWidth: iPadSize.width)
+        try capture(iPadShell, name: "ipad-expanded-shell-light.png", appearance: .aqua, to: outputDir, size: iPadSize)
+        try capture(iPadShell, name: "ipad-expanded-shell-dark.png", appearance: .darkAqua, to: outputDir, size: iPadSize)
+    }
+
     private func capture<V: View>(
         _ view: V,
         name: String,

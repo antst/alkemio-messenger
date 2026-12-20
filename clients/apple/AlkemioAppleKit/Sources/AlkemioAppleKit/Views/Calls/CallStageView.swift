@@ -304,12 +304,18 @@ public struct CallStageView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.accessibilityVoiceOverEnabled) private var voiceOverEnabled
 
+    private enum HudFocusControl: Hashable {
+        case mic, camera, screenShare, participants, layout, leave
+    }
+
     @State private var screenShareFillMode: Bool = false
     @State private var showParticipantsPopover: Bool = false
     @State private var isHudVisible: Bool = true
     @State private var isHudHovered: Bool = false
     @State private var hudAutoHideTask: Task<Void, Never>?
-    @FocusState private var isHudFocused: Bool
+    @FocusState private var focusedHudControl: HudFocusControl?
+
+    private var isHudFocused: Bool { focusedHudControl != nil }
 
     private let fixedElapsedSeconds: UInt64?
 
@@ -360,7 +366,6 @@ public struct CallStageView: View {
             VStack {
                 Spacer()
                 floatingControlHud
-                    .focused($isHudFocused)
                     .padding(.bottom, 22)
                     .opacity(isHudVisible ? 1 : 0)
                     .allowsHitTesting(isHudVisible)
@@ -381,8 +386,8 @@ public struct CallStageView: View {
                 isHudVisible = true
             }
         }
-        .onChange(of: isHudFocused) { _, focused in
-            if focused {
+        .onChange(of: focusedHudControl) { _, focused in
+            if focused != nil {
                 hudAutoHideTask?.cancel()
                 isHudVisible = true
             } else {
@@ -670,15 +675,28 @@ public struct CallStageView: View {
     }
 
     private func participantFilmstrip(_ participants: [CallParticipantState]) -> some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 10) {
-                ForEach(participants) { participant in
-                    participantTile(participant, compact: true)
-                        .frame(width: 176, height: 99)
+        GeometryReader { geo in
+            let totalWidth = CGFloat(participants.count) * 176 + CGFloat(max(0, participants.count - 1)) * 10
+            if totalWidth <= geo.size.width {
+                HStack(spacing: 10) {
+                    ForEach(participants) { participant in
+                        participantTile(participant, compact: true)
+                            .frame(width: 176, height: 99)
+                    }
                 }
+                .frame(width: geo.size.width, height: 104, alignment: .center)
+            } else {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 10) {
+                        ForEach(participants) { participant in
+                            participantTile(participant, compact: true)
+                                .frame(width: 176, height: 99)
+                        }
+                    }
+                    .padding(.horizontal, 2)
+                }
+                .frame(height: 104)
             }
-            .frame(minWidth: 0, maxWidth: .infinity, alignment: .center)
-            .padding(.horizontal, 2)
         }
         .frame(height: 104)
     }
@@ -696,7 +714,7 @@ public struct CallStageView: View {
         return (
             monogram: UserFacingError.participantInitials(for: participant.name),
             mxc: nil,
-            colorIndex: UInt8(abs(participant.id.hashValue) % 8)
+            colorIndex: ClarityAvatarPalette.colorIndex(for: participant.id)
         )
     }
 
@@ -776,6 +794,7 @@ public struct CallStageView: View {
                 ) {
                     Task { await store.toggleCallMic() }
                 }
+                .focused($focusedHudControl, equals: .mic)
 
                 #if os(macOS)
                 Menu {
@@ -832,6 +851,7 @@ public struct CallStageView: View {
             ) {
                 Task { await store.toggleCallCamera() }
             }
+            .focused($focusedHudControl, equals: .camera)
 
             // Screen share toggle
             hudCircleButton(
@@ -847,6 +867,7 @@ public struct CallStageView: View {
                     store.showScreenSharePicker = true
                 }
             }
+            .focused($focusedHudControl, equals: .screenShare)
 
             // Participants popover
             hudCircleButton(
@@ -856,6 +877,7 @@ public struct CallStageView: View {
             ) {
                 showParticipantsPopover.toggle()
             }
+            .focused($focusedHudControl, equals: .participants)
             .popover(isPresented: $showParticipantsPopover, arrowEdge: .top) {
                 participantsListPopover
             }
@@ -921,6 +943,7 @@ public struct CallStageView: View {
                 .background(ClarityTokens.Colors.danger, in: Capsule(style: .circular))
             }
             .buttonStyle(.plain)
+            .focused($focusedHudControl, equals: .leave)
             .help(ClarityStrings.callsLeave)
             .accessibilityLabel(ClarityStrings.callsLeave)
         }

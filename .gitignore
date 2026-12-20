@@ -6,4 +6,5 @@ clients/apple/.build
 clients/apple/dist
 clients/apple/Generated
 clients/apple/AlkemioAppleKit/Sources/AlkemioFFI/alkemio_ffi.swift
+clients/apple/AlkemioIOS/AlkemioIOS.xcodeproj
 *.xcframework
