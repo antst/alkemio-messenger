@@ -212,9 +212,15 @@ public enum ClarityAnchoredPlacement {
         return CGPoint(x: clampedX, y: clampedY)
     }
 
-    /// Computes a non-colliding top-left origin for the Floating Hover Toolbar anchored above
-    /// the top-right edge of `rowRect` (flipping cleanly below/inside when near the top of the
-    /// viewport) so it never overlaps short message text or reaction pills.
+    /// Maximum horizontal distance from the row's leading edge for the hover toolbar's trailing
+    /// edge on wide desktop monitors, keeping the pill ergonomically close to the reading column.
+    public static let hoverToolbarErgonomicMaxTrailingOffset: CGFloat = 760
+
+    /// Computes an ergonomic, non-stealing top-left origin for the Floating Hover Toolbar:
+    /// - Vertically placed **inside** `rowRect` (`rowRect.minY + 2` for tall rows, vertically
+    ///   centered for compact rows) so moving horizontally never crosses into the row above.
+    /// - Horizontally capped around `rowRect.minX + 760` on wide monitors so users don't have
+    ///   to travel to the far-right edge of a 1600+ pt window.
     public static func hoverToolbarOrigin(
         rowRect: CGRect,
         toolbarSize: CGSize = CGSize(
@@ -224,20 +230,19 @@ public enum ClarityAnchoredPlacement {
         containerSize: CGSize,
         margin: CGFloat = 8
     ) -> CGPoint {
-        let desiredX = rowRect.maxX - toolbarSize.width - 12
-        let aboveY = rowRect.minY - toolbarSize.height / 2
+        let trailingAnchor = min(
+            rowRect.maxX - 12,
+            rowRect.minX + hoverToolbarErgonomicMaxTrailingOffset
+        )
+        let desiredX = trailingAnchor - toolbarSize.width
+
         let rawY: CGFloat
-        if aboveY >= margin {
-            rawY = aboveY
+        if rowRect.height >= toolbarSize.height + 4 {
+            rawY = rowRect.minY + 2
         } else {
-            // Near the very top of the viewport: place cleanly below the row if there is room.
-            let belowRowY = rowRect.maxY + 4
-            if belowRowY + toolbarSize.height + margin <= containerSize.height {
-                rawY = belowRowY
-            } else {
-                rawY = margin
-            }
+            rawY = rowRect.midY - toolbarSize.height / 2
         }
+
         let maxX = max(margin, containerSize.width - toolbarSize.width - margin)
         let maxY = max(margin, containerSize.height - toolbarSize.height - margin)
         return CGPoint(

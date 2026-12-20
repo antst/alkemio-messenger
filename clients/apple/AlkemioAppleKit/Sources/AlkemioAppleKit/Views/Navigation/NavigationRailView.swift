@@ -13,9 +13,7 @@ public struct NavigationRailView: View {
     }
 
     private var railUnreadCount: UInt32 {
-        store.badgeSummary.unreadMessages > 0
-            ? store.badgeSummary.unreadMessages
-            : store.totalUnmutedUnreadCount
+        store.effectiveBadgeCount
     }
 
     public var body: some View {
@@ -27,13 +25,27 @@ public struct NavigationRailView: View {
             ForEach(store.featureFlags.visibleSections) { section in
                 railSectionButton(
                     section: section,
-                    isSelected: store.selectedNavSection == section,
+                    isSelected: !store.showAlkemioNotificationsFeed && store.selectedNavSection == section,
                     badgeCount: section == .chats ? railUnreadCount : 0
                 ) {
+                    store.showAlkemioNotificationsFeed = false
                     store.selectedNavSection = section
                     if section == .spaces {
                         store.loadHierarchyScope(scopeId: nil)
                     }
+                }
+            }
+
+            // Alkemio In-App Notifications Feed trigger (`WP-UI4`)
+            railIconButton(
+                icon: .navActivity,
+                title: ClarityStrings.feedTitle,
+                isSelected: store.showAlkemioNotificationsFeed,
+                badgeCount: store.alkemioNotificationsUnreadCount
+            ) {
+                store.showAlkemioNotificationsFeed.toggle()
+                if store.showAlkemioNotificationsFeed {
+                    Task { await store.loadAlkemioNotifications(reset: true) }
                 }
             }
 
@@ -107,9 +119,25 @@ public struct NavigationRailView: View {
         badgeCount: UInt32,
         action: @escaping () -> Void
     ) -> some View {
+        railIconButton(
+            icon: clarityIcon(for: section),
+            title: section.title,
+            isSelected: isSelected,
+            badgeCount: badgeCount,
+            action: action
+        )
+    }
+
+    private func railIconButton(
+        icon: ClarityIcon,
+        title: String,
+        isSelected: Bool,
+        badgeCount: UInt32,
+        action: @escaping () -> Void
+    ) -> some View {
         Button(action: action) {
             ZStack(alignment: .topTrailing) {
-                ClarityIconView(clarityIcon(for: section), size: 19, lineWidth: isSelected ? 2.0 : 1.75)
+                ClarityIconView(icon, size: 19, lineWidth: isSelected ? 2.0 : 1.75)
                     .foregroundStyle(isSelected ? ClarityTokens.Colors.accent : ClarityTokens.Colors.textSecondary)
                     .frame(width: 38, height: 36)
                     .background(
@@ -124,7 +152,7 @@ public struct NavigationRailView: View {
             }
         }
         .buttonStyle(.plain)
-        .help(section.title)
-        .accessibilityLabel(section.title)
+        .help(title)
+        .accessibilityLabel(title)
     }
 }

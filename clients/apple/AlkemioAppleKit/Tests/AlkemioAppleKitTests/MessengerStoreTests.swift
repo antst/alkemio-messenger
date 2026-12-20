@@ -253,6 +253,19 @@ private final class MockAlkemioClient: AlkemioClientProtocol, @unchecked Sendabl
     }
     func markFolderRead(folderId: String) async throws -> UInt32 { 0 }
     func syncChatFoldersFromServer() async throws -> Bool { false }
+    var storedAppPreferences: FfiAppPreferences = .defaultPreferences
+    func appPreferences() throws -> FfiAppPreferences { storedAppPreferences }
+    func updateAppPreferences(preferences: FfiAppPreferences) async throws -> FfiAppPreferences {
+        storedAppPreferences = preferences
+        return preferences
+    }
+    func effectiveBadgeCount() throws -> UInt32 { 0 }
+    func listAlkemioNotifications(first: UInt32, after: String?) async throws -> FfiAlkemioNotificationsPage {
+        FfiAlkemioNotificationsPage(items: [], unreadCount: 0, endCursor: nil, hasNextPage: false)
+    }
+    func markAlkemioNotificationsRead(notificationUuids: [String]) async throws -> UInt32 {
+        UInt32(notificationUuids.count)
+    }
     func quickSwitcherSearch(query: String, limit: UInt32) throws -> [FfiQuickSwitcherItem] {
         let q = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let matchedRooms = rooms.filter { !$0.isArchived && (q.isEmpty || $0.title.lowercased().contains(q)) }.prefix(Int(limit)).map { room in

@@ -1,10 +1,11 @@
+import AlkemioFFI
 import Foundation
 
 #if os(macOS)
 import AppKit
 @preconcurrency import UserNotifications
 
-/// Coordinates macOS native `UNUserNotificationCenter` banners and Dock badge updates.
+/// Coordinates macOS native `UNUserNotificationCenter` banners, app-local sounds, and Dock badge updates.
 ///
 /// Guards every `UNUserNotificationCenter.current()` access behind an `.app` bundle check so
 /// `swift test` (which executes inside an unbundled `xctest` runner) never crashes with
@@ -31,6 +32,48 @@ public final class MacNotificationCoordinator: NSObject {
         center.requestAuthorization(options: [.alert, .sound, .badge]) { _, _ in }
     }
 
+    public func isSystemNotificationAuthorized() async -> Bool {
+        guard Self.isRunningInsideAppBundle else { return true }
+        let settings = await UNUserNotificationCenter.current().notificationSettings()
+        switch settings.authorizationStatus {
+        case .authorized, .provisional, .ephemeral, .notDetermined:
+            return true
+        case .denied:
+            return false
+        @unknown default:
+            return true
+        }
+    }
+
+    public func openSystemNotificationSettings() {
+        if let url = URL(string: "x-apple.systempreferences:com.apple.Notifications-Settings.extension") {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
+    /// Plays the selected app-local notification sound (used both for incoming alerts and
+    /// the Settings "Preview" button).
+    public func playNotificationSound(_ sound: FfiNotificationSound) {
+        let name: NSSound.Name?
+        switch sound {
+        case .default:
+            name = NSSound.Name("Glass")
+        case .pop:
+            name = NSSound.Name("Pop")
+        case .bell:
+            name = NSSound.Name("Tink")
+        case .soft:
+            name = NSSound.Name("Submarine")
+        case .none:
+            name = nil
+        }
+        guard let name else { return }
+        if let nsSound = NSSound(named: name) ?? NSSound(named: NSSound.Name("Ping")) {
+            nsSound.stop()
+            nsSound.play()
+        }
+    }
+
     public func updateDockBadge(_ label: String?) {
         guard Self.isRunningInsideAppBundle else { return }
         NSApplication.shared.dockTile.badgeLabel = label
@@ -38,13 +81,30 @@ public final class MacNotificationCoordinator: NSObject {
 
     public func postIncomingMessage(_ notification: IncomingMessageNotification) {
         guard Self.isRunningInsideAppBundle else { return }
-        if isRoomActivelyVisible?(notification.roomId) == true {
+        let isVisible = isRoomActivelyVisible?(notification.roomId) == true
+        if isVisible {
+            if notification.playSound && notification.sound != .none {
+                playNotificationSound(notification.sound)
+            }
+            return
+        }
+        guard notification.showBanner else {
+            if notification.playSound && notification.sound != .none {
+                playNotificationSound(notification.sound)
+            }
             return
         }
         let content = UNMutableNotificationContent()
         content.title = notification.roomTitle
         content.body = notification.body
-        content.sound = .default
+        if notification.playSound && notification.sound == .default {
+            content.sound = .default
+        } else {
+            content.sound = nil
+            if notification.playSound && notification.sound != .none {
+                playNotificationSound(notification.sound)
+            }
+        }
         content.threadIdentifier = notification.roomId
         content.userInfo = [
             "roomId": notification.roomId,

@@ -99,10 +99,12 @@ public struct MessengerShellView: View {
         .tint(ClarityTokens.Colors.accent)
         .task(id: store.sessionState) {
             if store.sessionState == .signedIn {
+                store.refreshAppPreferences()
                 if store.myProfile == nil {
                     await store.loadMyProfile(silent: true)
                 }
                 await store.syncChatFoldersFromServer()
+                await store.loadAlkemioNotifications(reset: true)
             }
         }
     }
@@ -147,14 +149,19 @@ public struct MessengerShellView: View {
                 NavigationRailView(store: store)
                 Rectangle().fill(ClarityTokens.Colors.separator).frame(width: 1)
 
-                sidebarForCurrentSection
-                    .frame(width: sidebarWidth)
+                if store.showAlkemioNotificationsFeed {
+                    AlkemioNotificationsFeedView(store: store)
+                    Rectangle().fill(ClarityTokens.Colors.separator).frame(width: 1)
+                } else {
+                    sidebarForCurrentSection
+                        .frame(width: sidebarWidth)
 
-                ClarityPaneResizeHandle(
-                    width: $sidebarWidth,
-                    range: 240...360,
-                    direction: 1
-                )
+                    ClarityPaneResizeHandle(
+                        width: $sidebarWidth,
+                        range: 240...360,
+                        direction: 1
+                    )
+                }
 
                 if store.showCallStage && store.activeCall != nil {
                     CallStageView(store: store)

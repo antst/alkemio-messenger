@@ -837,6 +837,7 @@ struct NativeTimelineListView<RowContent: View>: NSViewRepresentable {
         }
 
         private let maxCachedHeightRooms: Int = 24
+        private let maxCachedHeightEntriesPerRoom: Int = 80
         private var lastMeasuredWidth: CGFloat = 0
         private var lastTableLayoutWidth: CGFloat = 0
         private var lastKnownViewportHeight: CGFloat = 0
@@ -852,10 +853,20 @@ struct NativeTimelineListView<RowContent: View>: NSViewRepresentable {
 
         private func saveCurrentRoomHeightCache(forRoomId roomId: String) {
             guard !roomId.isEmpty, !heightCache.isEmpty, lastMeasuredWidth > 1 else { return }
+            let boundedHeights: [String: CGFloat]
+            let boundedEntries: [String: TimelineListEntry]
+            if heightCache.count > maxCachedHeightEntriesPerRoom {
+                let keepIds = Set(entries.suffix(maxCachedHeightEntriesPerRoom).map(\.id))
+                boundedHeights = heightCache.filter { keepIds.contains($0.key) }
+                boundedEntries = heightMeasurementEntryById.filter { keepIds.contains($0.key) }
+            } else {
+                boundedHeights = heightCache
+                boundedEntries = heightMeasurementEntryById
+            }
             heightCacheByRoom[roomId] = RoomHeightCacheBucket(
                 width: lastMeasuredWidth,
-                heights: heightCache,
-                entries: heightMeasurementEntryById
+                heights: boundedHeights,
+                entries: boundedEntries
             )
             heightCacheRoomOrder.removeAll(where: { $0 == roomId })
             heightCacheRoomOrder.append(roomId)

@@ -73,19 +73,35 @@ final class ClaritySlice2Tests: XCTestCase {
             containerSize: container
         )
 
-        // Positioned above the top-right edge of the row
-        XCTAssertLessThan(origin.y, midRow.minY)
+        // Positioned strictly INSIDE the row (never protruding into the row above)
+        XCTAssertGreaterThanOrEqual(origin.y, midRow.minY)
+        XCTAssertLessThanOrEqual(origin.y + toolbarSize.height, midRow.maxY)
         XCTAssertGreaterThanOrEqual(origin.x, 8)
         XCTAssertLessThanOrEqual(origin.x + toolbarSize.width, container.width - 8)
 
-        // Near the very top of the viewport -> flips cleanly below the row
+        // Wide desktop window (1600 pt): toolbar stays ergonomically near the reading column
+        // (<= rowRect.minX + 760) instead of stranded at the far-right edge
+        let wideContainer = CGSize(width: 1600, height: 900)
+        let wideRow = CGRect(x: 20, y: 260, width: 1560, height: 48)
+        let wideOrigin = ClarityAnchoredPlacement.hoverToolbarOrigin(
+            rowRect: wideRow,
+            toolbarSize: toolbarSize,
+            containerSize: wideContainer
+        )
+        XCTAssertLessThanOrEqual(
+            wideOrigin.x + toolbarSize.width,
+            wideRow.minX + ClarityAnchoredPlacement.hoverToolbarErgonomicMaxTrailingOffset + 0.5
+        )
+        XCTAssertGreaterThanOrEqual(wideOrigin.y, wideRow.minY)
+
+        // Near the very top of the viewport -> stays clamped inside viewport margin
         let topRow = CGRect(x: 16, y: 10, width: 868, height: 44)
         let topOrigin = ClarityAnchoredPlacement.hoverToolbarOrigin(
             rowRect: topRow,
             toolbarSize: toolbarSize,
             containerSize: container
         )
-        XCTAssertGreaterThanOrEqual(topOrigin.y, topRow.maxY)
+        XCTAssertGreaterThanOrEqual(topOrigin.y, 8)
         XCTAssertLessThanOrEqual(topOrigin.y + toolbarSize.height, container.height - 8)
     }
 

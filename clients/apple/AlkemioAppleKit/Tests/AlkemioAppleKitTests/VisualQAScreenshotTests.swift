@@ -282,6 +282,116 @@ final class VisualQAScreenshotTests: XCTestCase {
             to: outputDir,
             settleSeconds: 0.25
         )
+
+        // 13a. Dedicated Clarity Settings Window — General tab (Light)
+        let settingsSize = CGSize(width: 780, height: 640)
+        try capture(
+            SettingsSheetView(store: shellStore, initialTab: .general, isEmbeddedWindow: true)
+                .frame(width: settingsSize.width, height: settingsSize.height),
+            name: "13-settings-general-light.png",
+            appearance: .aqua,
+            to: outputDir,
+            size: settingsSize
+        )
+
+        // 13b. Dedicated Clarity Settings Window — Notifications & Sounds tab (Dark, with OS disabled warning banner)
+        try capture(
+            SettingsSheetView(
+                store: shellStore,
+                initialTab: .notifications,
+                isEmbeddedWindow: true,
+                initialOsNotificationsDisabled: true
+            )
+            .frame(width: settingsSize.width, height: settingsSize.height),
+            name: "13-settings-notifications-dark.png",
+            appearance: .darkAqua,
+            to: outputDir,
+            size: settingsSize
+        )
+
+        // 14. Alkemio In-App Notifications Feed inside real MessengerShellView (Light & Dark)
+        let feedStore = makeFullShellSyntheticStore(cachedVideoURL: videoFileURL)
+        feedStore.showAlkemioNotificationsFeed = true
+        feedStore.alkemioNotificationsUnreadCount = 2
+        feedStore.alkemioNotificationsHasMore = true
+        feedStore.alkemioNotifications = [
+            FfiAlkemioNotificationItem(
+                id: "fn-1",
+                category: "CHALLENGE",
+                kind: "POST_CREATED",
+                title: "New milestone in Circular Cities",
+                body: "Elena Vance posted the Q1 pilot findings and asked for feedback before Friday.",
+                actorName: "Elena Vance",
+                actorAvatarMxc: nil,
+                actorAvatarMonogram: "EV",
+                actorAvatarColorIndex: 0,
+                isRead: false,
+                createdAtMs: 1_766_150_400_000,
+                browserUrl: "https://alkem.io/hub/circular-cities/posts/1"
+            ),
+            FfiAlkemioNotificationItem(
+                id: "fn-2",
+                category: "SPACE",
+                kind: "OPPORTUNITY_CREATED",
+                title: "Design Review Call for Contributors",
+                body: "Sofia Lind shared a new collaboration opportunity in Clarity Design System.",
+                actorName: "Sofia Lind",
+                actorAvatarMxc: nil,
+                actorAvatarMonogram: "SL",
+                actorAvatarColorIndex: 4,
+                isRead: false,
+                createdAtMs: 1_766_146_800_000,
+                browserUrl: "https://alkem.io/hub/clarity-design/opportunities/2"
+            ),
+            FfiAlkemioNotificationItem(
+                id: "fn-3",
+                category: "SPACE",
+                kind: "MEMBER_JOINED",
+                title: "Marcus Chen joined Sustainability Hub",
+                body: "Say hello or browse the shared workspace.",
+                actorName: "Marcus Chen",
+                actorAvatarMxc: nil,
+                actorAvatarMonogram: "MC",
+                actorAvatarColorIndex: 1,
+                isRead: true,
+                createdAtMs: 1_766_120_000_000,
+                browserUrl: "https://alkem.io/hub/sustainability"
+            ),
+        ]
+        try capture(
+            MessengerShellView(store: feedStore)
+                .frame(width: Self.canvasSize.width, height: Self.canvasSize.height),
+            name: "14-alkemio-notifications-feed-light.png",
+            appearance: .aqua,
+            to: outputDir,
+            settleSeconds: 0.25
+        )
+        try capture(
+            MessengerShellView(store: feedStore)
+                .frame(width: Self.canvasSize.width, height: Self.canvasSize.height),
+            name: "14-alkemio-notifications-feed-dark.png",
+            appearance: .darkAqua,
+            to: outputDir,
+            settleSeconds: 0.25
+        )
+
+        // 15. Dark Contact Info & Light Group Info (completing light/dark matrix)
+        try capture(
+            MessengerShellView(store: contactStore)
+                .frame(width: Self.canvasSize.width, height: Self.canvasSize.height),
+            name: "15-inspector-direct-contact-dark.png",
+            appearance: .darkAqua,
+            to: outputDir,
+            settleSeconds: 0.25
+        )
+        try capture(
+            MessengerShellView(store: groupInfoStore)
+                .frame(width: Self.canvasSize.width, height: Self.canvasSize.height),
+            name: "15-inspector-group-info-light.png",
+            appearance: .aqua,
+            to: outputDir,
+            settleSeconds: 0.25
+        )
     }
 
     // MARK: - Lightbox & Inline Fixtures

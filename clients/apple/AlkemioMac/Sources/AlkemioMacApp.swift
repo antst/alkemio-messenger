@@ -45,10 +45,11 @@ final class AlkemioMacAppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    /// Standard macOS behavior: closing the main window keeps Alkemio running in the Dock
-    /// (with Sliding Sync connected) until the user explicitly quits (`⌘Q`).
+    /// Respects user's `closeToTray` preference (default `true`: keep running in Dock with
+    /// Sliding Sync connected until explicit `⌘Q`; if `false`, quit when last window closes).
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
-        false
+        guard let store = Self.sharedStore else { return false }
+        return !store.appPreferences.closeToTray
     }
 
     /// Reopens (or un-minimizes) the main window when the user clicks the Dock icon.
@@ -174,6 +175,7 @@ struct AlkemioMacApp: App {
         Window("Alkemio", id: "main") {
             MessengerShellView(store: store)
                 .frame(minWidth: 820, minHeight: 540)
+                .preferredColorScheme(Self.colorScheme(for: store.appPreferences.appearance))
                 .onAppear {
                     AlkemioMacAppDelegate.reopenMainWindow = {
                         openWindow(id: "main")
@@ -214,6 +216,19 @@ struct AlkemioMacApp: App {
                 .keyboardShortcut("i", modifiers: [.command, .shift])
                 .disabled(store.selectedRoomId == nil)
             }
+        }
+
+        Settings {
+            SettingsSheetView(store: store, isEmbeddedWindow: true)
+                .preferredColorScheme(Self.colorScheme(for: store.appPreferences.appearance))
+        }
+    }
+
+    private static func colorScheme(for pref: FfiAppearancePreference) -> ColorScheme? {
+        switch pref {
+        case .system: return nil
+        case .light: return .light
+        case .dark: return .dark
         }
     }
 

@@ -325,7 +325,10 @@ public struct TimelineView: View {
                     icon: .actionSearch,
                     size: 16,
                     buttonSize: 32,
-                    helpText: "\(ClarityStrings.headerSearchInChat) (⌘F)"
+                    helpText: "\(ClarityStrings.headerSearchInChat) (⌘F)",
+                    foreground: store.inspectorMode == .search
+                        ? ClarityTokens.Colors.accent
+                        : ClarityTokens.Colors.textSecondary
                 ) {
                     store.toggleInspector(.search)
                 }
@@ -334,7 +337,10 @@ public struct TimelineView: View {
                     icon: .composerImage,
                     size: 16,
                     buttonSize: 32,
-                    helpText: ClarityStrings.inspectorSharedMedia
+                    helpText: ClarityStrings.inspectorSharedMedia,
+                    foreground: store.inspectorMode == .sharedMedia
+                        ? ClarityTokens.Colors.accent
+                        : ClarityTokens.Colors.textSecondary
                 ) {
                     store.toggleInspector(.sharedMedia)
                 }
@@ -343,7 +349,10 @@ public struct TimelineView: View {
                     icon: .messageInfo,
                     size: 16,
                     buttonSize: 32,
-                    helpText: "\(ClarityStrings.headerChatInfo) (⌘⇧I)"
+                    helpText: "\(ClarityStrings.headerChatInfo) (⌘⇧I)",
+                    foreground: store.inspectorMode == .roomInfo
+                        ? ClarityTokens.Colors.accent
+                        : ClarityTokens.Colors.textSecondary
                 ) {
                     store.toggleInspector(.roomInfo)
                 }
@@ -1180,6 +1189,11 @@ private extension TimelineView {
 
     private func handleRowHover(item: FfiTimelineItem, isOutgoing: Bool, hovering: Bool, rect: CGRect) {
         if hovering {
+            // Hover-lock: never let an adjacent row steal the active toolbar while the pointer
+            // is inside the floating toolbar pill.
+            if isPointerInHoverToolbar, hoveredRow?.messageId != item.id {
+                return
+            }
             hoverHideTask?.cancel()
             hoverHideTask = nil
             if hoveredRow?.messageId == item.id {
@@ -1188,9 +1202,15 @@ private extension TimelineView {
             }
             hoverShowTask?.cancel()
             let targetMessageId = item.id
+            // Safe-corridor delay (160 ms) when switching from an already-active toolbar to a
+            // different row so a brief diagonal graze while heading toward the pill never steals
+            // focus; normal show delay when opening from idle.
+            let switchDelayMs = hoveredRow != nil
+                ? max(160, ClarityTokens.Motion.hoverToolbarShowMs)
+                : ClarityTokens.Motion.hoverToolbarShowMs
             hoverShowTask = Task { @MainActor in
-                try? await Task.sleep(for: .milliseconds(ClarityTokens.Motion.hoverToolbarShowMs))
-                guard !Task.isCancelled else { return }
+                try? await Task.sleep(for: .milliseconds(switchDelayMs))
+                guard !Task.isCancelled, !isPointerInHoverToolbar else { return }
                 withAnimation(ClarityTokens.Motion.fast) {
                     hoveredRow = (messageId: targetMessageId, isOutgoing: isOutgoing, rect: rect)
                 }
@@ -1540,7 +1560,7 @@ struct MessageRowView: View {
                 }
             }
 
-            Spacer(minLength: 24)
+            Spacer(minLength: 0)
         }
         .padding(.vertical, showSenderHeader ? 4 : 1)
         .padding(.horizontal, 4)
@@ -1890,6 +1910,44 @@ private struct MacMessageContextMenuOverlay: NSViewRepresentable {
         override func menu(for event: NSEvent) -> NSMenu? {
             let menu = NSMenu(title: "Message")
             menu.autoenablesItems = false
+
+            // Telegram-style quick-reaction strip right at the cursor (zero mouse travel)
+            let stripEmojis = quickEmojis.isEmpty
+                ? ["👍", "❤️", "😂", "🎉", "👀"]
+                : Array(quickEmojis.prefix(5))
+            let stripItem = NSMenuItem()
+            let stripHost = NSHostingView(
+                rootView: HStack(spacing: 4) {
+                    ForEach(stripEmojis, id: \.self) { emoji in
+                        Button {
+                            menu.cancelTracking()
+                            self.onReact?(emoji)
+                        } label: {
+                            Text(emoji)
+                                .font(.system(size: 16))
+                                .frame(width: 30, height: 28)
+                                .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    Button {
+                        menu.cancelTracking()
+                        self.onMoreEmojis?()
+                    } label: {
+                        ClarityIconView(.actionPlus, size: 13, lineWidth: 2)
+                            .foregroundStyle(ClarityTokens.Colors.textSecondary)
+                            .frame(width: 28, height: 28)
+                            .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 4)
+            )
+            stripHost.frame = NSRect(x: 0, y: 0, width: 220, height: 36)
+            stripItem.view = stripHost
+            menu.addItem(stripItem)
+            menu.addItem(.separator())
 
             if let textView = window?.firstResponder as? NSTextView {
                 let range = textView.selectedRange()

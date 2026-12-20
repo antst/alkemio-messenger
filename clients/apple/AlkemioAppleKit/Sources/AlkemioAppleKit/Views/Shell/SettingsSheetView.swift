@@ -1,120 +1,635 @@
 import AlkemioFFI
 import SwiftUI
+#if os(macOS)
+import ServiceManagement
+#endif
 
-/// Account, preferences, and clean sign-out settings modal aligned with `design/strings.json`.
+/// Clarity Settings sidebar sections (`WP-UI4` Slice 4).
+public enum ClaritySettingsTab: String, CaseIterable, Identifiable, Sendable {
+    case general
+    case notifications
+    case folders
+    case privacy
+    case advanced
+
+    public var id: String { rawValue }
+
+    public var title: String {
+        switch self {
+        case .general: return ClarityStrings.settingsTabGeneral
+        case .notifications: return ClarityStrings.settingsTabNotifications
+        case .folders: return ClarityStrings.settingsTabFolders
+        case .privacy: return ClarityStrings.settingsTabPrivacy
+        case .advanced: return ClarityStrings.settingsTabAdvanced
+        }
+    }
+
+    public var icon: ClarityIcon {
+        switch self {
+        case .general: return .navSettings
+        case .notifications: return .navActivity
+        case .folders: return .actionFolder
+        case .privacy: return .statusLock
+        case .advanced: return .actionFilter
+        }
+    }
+}
+
+/// Dedicated 2-column Alkemio Clarity Settings window (`⌘,`) and modal sheet (`WP-UI4`).
+///
+/// Uses generated `ClarityStrings` and `ClarityTokens`, persists app-local preferences via
+/// `store.updateAppPreferences(_:)` (distinct from Alkemio web-client notification settings),
+/// and tucks developer/server diagnostics cleanly inside the `Advanced` tab.
 public struct SettingsSheetView: View {
     @Bindable var store: MessengerStore
     @Environment(\.dismiss) private var dismiss
-    @State private var showAdvanced: Bool = false
+    @State private var selectedTab: ClaritySettingsTab
     @State private var showSignOutConfirmation: Bool = false
+    @State private var osNotificationsDisabled: Bool = false
+    private let isEmbeddedWindow: Bool
 
-    public init(store: MessengerStore) {
+    public init(
+        store: MessengerStore,
+        initialTab: ClaritySettingsTab = .general,
+        isEmbeddedWindow: Bool = false,
+        initialOsNotificationsDisabled: Bool = false
+    ) {
         self.store = store
+        self._selectedTab = State(initialValue: initialTab)
+        self.isEmbeddedWindow = isEmbeddedWindow
+        self._osNotificationsDisabled = State(initialValue: initialOsNotificationsDisabled)
     }
 
     public var body: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            HStack {
-                Text("Settings")
-                    .font(.headline)
-                Spacer()
-                Button("Done") { dismiss() }
-                    .keyboardShortcut(.cancelAction)
-            }
-
-            Form {
-                Section("General") {
-                    #if os(macOS)
-                    Picker(
-                        "Send messages with",
-                        selection: Binding(
-                            get: { store.sendKeyBehavior },
-                            set: { store.setSendKeyBehavior($0) }
-                        )
-                    ) {
-                        ForEach(SendKeyBehavior.allCases) { behavior in
-                            Text(behavior.title).tag(behavior)
-                        }
-                    }
-                    Text(sendShortcutHint)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                    #endif
-                    Toggle(
-                        "Show link previews",
-                        isOn: Binding(
-                            get: { store.linkPreviewsEnabled },
-                            set: { store.setLinkPreviewsEnabled($0) }
-                        )
-                    )
-                    Toggle(
-                        "Show archived chats",
-                        isOn: Binding(
-                            get: { store.showArchivedRooms },
-                            set: { store.setShowArchivedRooms($0) }
-                        )
-                    )
-                }
-
-                Section("Account") {
-                    Button("Edit Profile…") {
-                        dismiss()
-                        Task { await store.openMyProfile() }
-                    }
-                    Button("Sign out", role: .destructive) {
-                        showSignOutConfirmation = true
-                    }
-                }
-
-                Section {
-                    DisclosureGroup("Advanced", isExpanded: $showAdvanced) {
-                        LabeledContent("Alkemio server", value: serverHostLabel)
-                        LabeledContent("Status", value: connectionStatusLabel)
-                    }
-                }
-            }
-            .formStyle(.grouped)
+        HStack(spacing: 0) {
+            settingsSidebar
+            Rectangle()
+                .fill(ClarityTokens.Colors.separator)
+                .frame(width: 1)
+            settingsContent
         }
-        .padding(20)
-        .frame(minWidth: 460, minHeight: 420, idealHeight: 520)
+        .frame(minWidth: 680, idealWidth: 780, minHeight: 540, idealHeight: 640)
+        .background(ClarityTokens.Colors.surfaceCanvas)
+        .task {
+            store.refreshAppPreferences()
+            #if os(macOS)
+            if !osNotificationsDisabled {
+                let authorized = await MacNotificationCoordinator.shared.isSystemNotificationAuthorized()
+                osNotificationsDisabled = !authorized
+            }
+            #endif
+        }
         .confirmationDialog(
-            "Sign out of Alkemio?",
+            ClarityStrings.settingsSignOutTitle,
             isPresented: $showSignOutConfirmation,
             titleVisibility: .visible
         ) {
-            Button("Sign out", role: .destructive) {
+            Button(ClarityStrings.signinSignOut, role: .destructive) {
                 Task {
                     await store.signOut()
-                    dismiss()
+                    if !isEmbeddedWindow { dismiss() }
                 }
             }
-            Button("Cancel", role: .cancel) {}
+            Button(ClarityStrings.signinCancel, role: .cancel) {}
         } message: {
-            Text("You'll need to sign in again to see your chats on this device.")
+            Text(ClarityStrings.settingsSignOutMessage)
         }
     }
+
+    // MARK: - Left Sidebar
+
+    private var settingsSidebar: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(ClarityStrings.settingsTitle)
+                .font(ClarityTokens.Typography.title.font)
+                .foregroundStyle(ClarityTokens.Colors.textPrimary)
+                .padding(.horizontal, 12)
+                .padding(.top, 16)
+                .padding(.bottom, 10)
+
+            ForEach(ClaritySettingsTab.allCases) { tab in
+                let isSelected = (selectedTab == tab)
+                Button {
+                    selectedTab = tab
+                } label: {
+                    HStack(spacing: 10) {
+                        ClarityIconView(tab.icon, size: 15, lineWidth: isSelected ? 2.0 : 1.75)
+                            .foregroundStyle(
+                                isSelected ? ClarityTokens.Colors.accent : ClarityTokens.Colors.textSecondary
+                            )
+                            .frame(width: 18)
+                        Text(tab.title)
+                            .font(ClarityTokens.Typography.bodySmall.font.weight(isSelected ? .semibold : .regular))
+                            .foregroundStyle(ClarityTokens.Colors.textPrimary)
+                            .lineLimit(1)
+                        Spacer()
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 8)
+                    .background(
+                        isSelected ? ClarityTokens.Colors.surfaceSelected : Color.clear,
+                        in: RoundedRectangle(cornerRadius: ClarityTokens.Radius.r10, style: .continuous)
+                    )
+                    .contentShape(RoundedRectangle(cornerRadius: ClarityTokens.Radius.r10, style: .continuous))
+                }
+                .buttonStyle(.plain)
+            }
+
+            Spacer()
+
+            if !isEmbeddedWindow {
+                Button {
+                    dismiss()
+                } label: {
+                    Text("Done")
+                        .font(ClarityTokens.Typography.bodySmall.font.weight(.medium))
+                        .foregroundStyle(ClarityTokens.Colors.textPrimary)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 7)
+                        .background(
+                            ClarityTokens.Colors.surfaceRaised,
+                            in: RoundedRectangle(cornerRadius: ClarityTokens.Radius.r10, style: .continuous)
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: ClarityTokens.Radius.r10, style: .continuous)
+                                .strokeBorder(ClarityTokens.Colors.separator, lineWidth: 1)
+                        )
+                }
+                .buttonStyle(.plain)
+                .keyboardShortcut(.cancelAction)
+                .padding(.horizontal, 8)
+                .padding(.bottom, 12)
+            }
+        }
+        .padding(.horizontal, 8)
+        .frame(width: 236)
+        .frame(maxHeight: .infinity)
+        .background(ClarityTokens.Colors.surfaceSidebar)
+    }
+
+    // MARK: - Right Content Pane
+
+    private var settingsContent: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: ClarityTokens.Space.s16) {
+                Text(selectedTab.title)
+                    .font(ClarityTokens.Typography.display.font)
+                    .foregroundStyle(ClarityTokens.Colors.textPrimary)
+
+                switch selectedTab {
+                case .general:
+                    generalTab
+                case .notifications:
+                    notificationsTab
+                case .folders:
+                    foldersTab
+                case .privacy:
+                    privacyTab
+                case .advanced:
+                    advancedTab
+                }
+            }
+            .padding(ClarityTokens.Space.s24)
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    // MARK: - General Tab
+
+    private var generalTab: some View {
+        VStack(alignment: .leading, spacing: ClarityTokens.Space.s16) {
+            settingsCard {
+                settingsPickerRow(title: ClarityStrings.settingsAppearance) {
+                    Picker(
+                        "",
+                        selection: prefBinding(\.appearance)
+                    ) {
+                        Text(ClarityStrings.settingsAppearanceSystem).tag(FfiAppearancePreference.system)
+                        Text(ClarityStrings.settingsAppearanceLight).tag(FfiAppearancePreference.light)
+                        Text(ClarityStrings.settingsAppearanceDark).tag(FfiAppearancePreference.dark)
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.segmented)
+                    .frame(width: 210)
+                }
+
+                #if os(macOS)
+                cardDivider
+                settingsPickerRow(title: ClarityStrings.settingsSendKey) {
+                    Picker(
+                        "",
+                        selection: prefBinding(\.sendKey)
+                    ) {
+                        Text(ClarityStrings.settingsSendKeyEnter).tag(FfiSendKeyBehavior.enter)
+                        Text(ClarityStrings.settingsSendKeyModifier).tag(FfiSendKeyBehavior.modifierEnter)
+                    }
+                    .labelsHidden()
+                    .frame(width: 170)
+                }
+                #endif
+            }
+
+            settingsCard {
+                settingsToggleRow(
+                    title: ClarityStrings.settingsShowLinkPreviews,
+                    isOn: prefBinding(\.showLinkPreviews)
+                )
+                cardDivider
+                settingsToggleRow(
+                    title: ClarityStrings.settingsShowArchivedChats,
+                    isOn: prefBinding(\.showArchivedChats)
+                )
+                #if os(macOS)
+                cardDivider
+                settingsToggleRow(
+                    title: "Keep running in menu bar",
+                    isOn: prefBinding(\.closeToTray)
+                )
+                cardDivider
+                settingsToggleRow(
+                    title: ClarityStrings.settingsLaunchAtLogin,
+                    isOn: Binding(
+                        get: { store.appPreferences.launchAtLogin },
+                        set: { enabled in
+                            updatePref { $0.launchAtLogin = enabled }
+                            syncLaunchAtLogin(enabled: enabled)
+                        }
+                    )
+                )
+                #endif
+            }
+        }
+    }
+
+    // MARK: - Notifications & Sounds Tab
+
+    private var notificationsTab: some View {
+        VStack(alignment: .leading, spacing: ClarityTokens.Space.s16) {
+            // App-local scope notice (distinct from Alkemio web settings)
+            HStack(alignment: .top, spacing: 10) {
+                ClarityIconView(.messageInfo, size: 15, lineWidth: 1.75)
+                    .foregroundStyle(ClarityTokens.Colors.accent)
+                    .padding(.top, 1)
+                Text(ClarityStrings.settingsNotificationsLocalNote)
+                    .font(ClarityTokens.Typography.secondary.font)
+                    .foregroundStyle(ClarityTokens.Colors.textSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .padding(ClarityTokens.Space.s12)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(
+                ClarityTokens.Colors.surfaceSelected,
+                in: RoundedRectangle(cornerRadius: ClarityTokens.Radius.r10, style: .continuous)
+            )
+
+            if osNotificationsDisabled {
+                HStack(spacing: 10) {
+                    ClarityIconView(.statusAlert, size: 16, lineWidth: 1.75)
+                        .foregroundStyle(ClarityTokens.Colors.warning)
+                    Text(ClarityStrings.settingsNotificationsOsDisabled)
+                        .font(ClarityTokens.Typography.secondary.font)
+                        .foregroundStyle(ClarityTokens.Colors.textPrimary)
+                    Spacer()
+                    #if os(macOS)
+                    Button(ClarityStrings.settingsNotificationsOpenSystemSettings) {
+                        MacNotificationCoordinator.shared.openSystemNotificationSettings()
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    #endif
+                }
+                .padding(ClarityTokens.Space.s12)
+                .background(
+                    ClarityTokens.Colors.warning.opacity(0.12),
+                    in: RoundedRectangle(cornerRadius: ClarityTokens.Radius.r10, style: .continuous)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: ClarityTokens.Radius.r10, style: .continuous)
+                        .strokeBorder(ClarityTokens.Colors.warning.opacity(0.35), lineWidth: 1)
+                )
+            }
+
+            settingsCard {
+                settingsToggleRow(
+                    title: ClarityStrings.settingsNotificationsEnabled,
+                    isOn: prefBinding(\.notificationsEnabled)
+                )
+                cardDivider
+                settingsPickerRow(title: ClarityStrings.settingsNotificationsScope) {
+                    Picker("", selection: prefBinding(\.notificationScope)) {
+                        Text(ClarityStrings.settingsNotificationsScopeAll).tag(FfiNotificationScope.allMessages)
+                        Text(ClarityStrings.settingsNotificationsScopeMentions).tag(FfiNotificationScope.mentionsAndPeople)
+                        Text(ClarityStrings.settingsNotificationsScopeOff).tag(FfiNotificationScope.nothing)
+                    }
+                    .labelsHidden()
+                    .frame(width: 175)
+                    .disabled(!store.appPreferences.notificationsEnabled)
+                }
+                cardDivider
+                settingsToggleRow(
+                    title: ClarityStrings.settingsNotificationsShowPreview,
+                    isOn: prefBinding(\.showMessagePreview)
+                )
+                .disabled(!store.appPreferences.notificationsEnabled)
+                cardDivider
+                settingsPickerRow(title: ClarityStrings.settingsBadgeMode) {
+                    Picker("", selection: prefBinding(\.badgeMode)) {
+                        Text(ClarityStrings.settingsBadgeModeMessages).tag(FfiAppBadgeMode.unreadMessages)
+                        Text(ClarityStrings.settingsBadgeModeChats).tag(FfiAppBadgeMode.unreadChats)
+                        Text(ClarityStrings.settingsBadgeModeOff).tag(FfiAppBadgeMode.off)
+                    }
+                    .labelsHidden()
+                    .frame(width: 175)
+                }
+            }
+
+            settingsCard {
+                settingsToggleRow(
+                    title: ClarityStrings.settingsNotificationsPlaySound,
+                    isOn: prefBinding(\.playSound)
+                )
+                cardDivider
+                settingsPickerRow(title: ClarityStrings.settingsNotificationsSound) {
+                    HStack(spacing: ClarityTokens.Space.s8) {
+                        Picker("", selection: prefBinding(\.sound)) {
+                            Text(ClarityStrings.settingsNotificationsSoundDefault).tag(FfiNotificationSound.default)
+                            Text(ClarityStrings.settingsNotificationsSoundPop).tag(FfiNotificationSound.pop)
+                            Text(ClarityStrings.settingsNotificationsSoundBell).tag(FfiNotificationSound.bell)
+                            Text(ClarityStrings.settingsNotificationsSoundSoft).tag(FfiNotificationSound.soft)
+                            Text(ClarityStrings.settingsNotificationsSoundNone).tag(FfiNotificationSound.none)
+                        }
+                        .labelsHidden()
+                        .frame(width: 155)
+                        .disabled(!store.appPreferences.playSound)
+
+                        #if os(macOS)
+                        Button(ClarityStrings.settingsNotificationsPreviewSound) {
+                            MacNotificationCoordinator.shared.playNotificationSound(store.appPreferences.sound)
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .fixedSize()
+                        .disabled(!store.appPreferences.playSound || store.appPreferences.sound == .none)
+                        #endif
+                    }
+                }
+                cardDivider
+                settingsToggleRow(
+                    title: ClarityStrings.settingsNotificationsSoundOpenChat,
+                    isOn: prefBinding(\.playSoundInOpenChat)
+                )
+                .disabled(!store.appPreferences.playSound)
+                cardDivider
+                settingsToggleRow(
+                    title: ClarityStrings.settingsNotificationsMuteInCall,
+                    isOn: prefBinding(\.muteSoundsInCall)
+                )
+                .disabled(!store.appPreferences.playSound)
+            }
+        }
+    }
+
+    // MARK: - Folders Tab
+
+    private var foldersTab: some View {
+        let customFolders = store.chatFolders.filter { $0.folder.kind == .custom }
+        return VStack(alignment: .leading, spacing: ClarityTokens.Space.s16) {
+            settingsCard {
+                if customFolders.isEmpty {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text(ClarityStrings.foldersEmptyTitle)
+                            .font(ClarityTokens.Typography.rowTitle.font)
+                            .foregroundStyle(ClarityTokens.Colors.textPrimary)
+                        Text(ClarityStrings.foldersEmptyBody)
+                            .font(ClarityTokens.Typography.secondary.font)
+                            .foregroundStyle(ClarityTokens.Colors.textSecondary)
+                    }
+                    .padding(.vertical, 4)
+                } else {
+                    ForEach(Array(customFolders.enumerated()), id: \.element.folder.id) { index, summary in
+                        if index > 0 { cardDivider }
+                        HStack(spacing: 10) {
+                            if let emoji = summary.folder.iconEmoji, !emoji.isEmpty {
+                                Text(emoji).font(.system(size: 16))
+                            } else {
+                                ClarityIconView(.actionFolder, size: 15, lineWidth: 1.75)
+                                    .foregroundStyle(ClarityTokens.Colors.textSecondary)
+                            }
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text(FolderStripView.displayTitle(for: summary.folder))
+                                    .font(ClarityTokens.Typography.rowTitle.font)
+                                    .foregroundStyle(ClarityTokens.Colors.textPrimary)
+                                Text("\(summary.chatCount) chats")
+                                    .font(ClarityTokens.Typography.caption.font)
+                                    .foregroundStyle(ClarityTokens.Colors.textSecondary)
+                            }
+                            Spacer()
+                            Button(ClarityStrings.foldersEditFolder) {
+                                store.folderEditorTarget = .edit(summary)
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                        }
+                    }
+                }
+            }
+
+            Button {
+                store.folderEditorTarget = .create
+            } label: {
+                HStack(spacing: 6) {
+                    ClarityIconView(.actionFolderPlus, size: 14, lineWidth: 1.8)
+                    Text(ClarityStrings.foldersNewFolder)
+                        .font(ClarityTokens.Typography.bodySmall.font.weight(.medium))
+                }
+                .foregroundStyle(ClarityTokens.Colors.textOnAccent)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 8)
+                .background(
+                    ClarityTokens.Colors.accent,
+                    in: RoundedRectangle(cornerRadius: ClarityTokens.Radius.r10, style: .continuous)
+                )
+            }
+            .buttonStyle(.plain)
+        }
+    }
+
+    // MARK: - Privacy & Account Tab
+
+    private var privacyTab: some View {
+        VStack(alignment: .leading, spacing: ClarityTokens.Space.s16) {
+            settingsCard {
+                settingsToggleRow(
+                    title: ClarityStrings.settingsPrivacyReadReceipts,
+                    isOn: prefBinding(\.sendReadReceipts)
+                )
+                cardDivider
+                settingsToggleRow(
+                    title: ClarityStrings.settingsPrivacyTypingIndicators,
+                    isOn: prefBinding(\.sendTypingIndicators)
+                )
+            }
+
+            settingsCard {
+                HStack(spacing: ClarityTokens.Space.s12) {
+                    AvatarView(
+                        monogram: store.myProfile?.avatarMonogram ?? "ME",
+                        colorIndex: store.myProfile?.avatarColorIndex ?? 0,
+                        avatarMxc: store.myProfile?.avatarMxcUri,
+                        size: 44,
+                        store: store
+                    )
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(store.myProfile?.displayName ?? ClarityStrings.appName)
+                            .font(ClarityTokens.Typography.rowTitle.font)
+                            .foregroundStyle(ClarityTokens.Colors.textPrimary)
+                        if let handle = store.myProfile?.handle, !handle.isEmpty {
+                            Text(handle.hasPrefix("@") ? handle : "@\(handle)")
+                                .font(ClarityTokens.Typography.caption.font)
+                                .foregroundStyle(ClarityTokens.Colors.textSecondary)
+                        }
+                    }
+                    Spacer()
+                    Button(ClarityStrings.profileEdit) {
+                        if !isEmbeddedWindow { dismiss() }
+                        Task { await store.openMyProfile() }
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                }
+
+                cardDivider
+
+                Button(role: .destructive) {
+                    showSignOutConfirmation = true
+                } label: {
+                    HStack(spacing: 8) {
+                        ClarityIconView(.statusLogOut, size: 15, lineWidth: 1.75)
+                        Text(ClarityStrings.signinSignOut)
+                            .font(ClarityTokens.Typography.bodySmall.font.weight(.medium))
+                    }
+                    .foregroundStyle(ClarityTokens.Colors.danger)
+                    .padding(.vertical, 2)
+                }
+                .buttonStyle(.plain)
+            }
+        }
+    }
+
+    // MARK: - Advanced Tab
+
+    private var advancedTab: some View {
+        VStack(alignment: .leading, spacing: ClarityTokens.Space.s16) {
+            settingsCard {
+                HStack {
+                    Text(ClarityStrings.settingsAlkemioServer)
+                        .font(ClarityTokens.Typography.bodySmall.font)
+                        .foregroundStyle(ClarityTokens.Colors.textPrimary)
+                    Spacer()
+                    Text(serverHostLabel)
+                        .font(ClarityTokens.Typography.mono.font)
+                        .foregroundStyle(ClarityTokens.Colors.textSecondary)
+                }
+                cardDivider
+                HStack {
+                    Text("Status")
+                        .font(ClarityTokens.Typography.bodySmall.font)
+                        .foregroundStyle(ClarityTokens.Colors.textPrimary)
+                    Spacer()
+                    Text(connectionStatusLabel)
+                        .font(ClarityTokens.Typography.secondary.font)
+                        .foregroundStyle(ClarityTokens.Colors.textSecondary)
+                }
+            }
+        }
+    }
+
+    // MARK: - Helpers
+
+    private func settingsCard<Content: View>(@ViewBuilder content: () -> Content) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            content()
+        }
+        .padding(ClarityTokens.Space.s16)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            ClarityTokens.Colors.surfaceRaised,
+            in: RoundedRectangle(cornerRadius: ClarityTokens.Radius.r10, style: .continuous)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: ClarityTokens.Radius.r10, style: .continuous)
+                .strokeBorder(ClarityTokens.Colors.separator, lineWidth: 1)
+        )
+    }
+
+    private var cardDivider: some View {
+        Rectangle()
+            .fill(ClarityTokens.Colors.separator)
+            .frame(height: 1)
+    }
+
+    private func settingsToggleRow(title: String, isOn: Binding<Bool>) -> some View {
+        HStack(spacing: ClarityTokens.Space.s12) {
+            Text(title)
+                .font(ClarityTokens.Typography.bodySmall.font)
+                .foregroundStyle(ClarityTokens.Colors.textPrimary)
+            Spacer()
+            Toggle("", isOn: isOn)
+                .labelsHidden()
+                .toggleStyle(.switch)
+        }
+    }
+
+    private func settingsPickerRow<Control: View>(
+        title: String,
+        @ViewBuilder control: () -> Control
+    ) -> some View {
+        HStack(spacing: ClarityTokens.Space.s12) {
+            Text(title)
+                .font(ClarityTokens.Typography.bodySmall.font)
+                .foregroundStyle(ClarityTokens.Colors.textPrimary)
+            Spacer()
+            control()
+        }
+    }
+
+    private func prefBinding<Value>(_ keyPath: WritableKeyPath<FfiAppPreferences, Value>) -> Binding<Value> {
+        Binding(
+            get: { store.appPreferences[keyPath: keyPath] },
+            set: { newValue in
+                updatePref { $0[keyPath: keyPath] = newValue }
+            }
+        )
+    }
+
+    private func updatePref(_ mutate: (inout FfiAppPreferences) -> Void) {
+        var next = store.appPreferences
+        mutate(&next)
+        Task { await store.updateAppPreferences(next) }
+    }
+
+    #if os(macOS)
+    private func syncLaunchAtLogin(enabled: Bool) {
+        guard Bundle.main.bundleURL.pathExtension == "app" else { return }
+        if enabled {
+            try? SMAppService.mainApp.register()
+        } else {
+            try? SMAppService.mainApp.unregister()
+        }
+    }
+    #endif
 
     private var serverHostLabel: String {
         URL(string: store.connectionConfig.homeserverURL)?.host ?? store.connectionConfig.serverName
     }
 
-    #if os(macOS)
-    private var sendShortcutHint: String {
-        switch store.sendKeyBehavior {
-        case .enter:
-            return "Press Enter to send. Shift+Enter always inserts a new line."
-        case .commandOrControlEnter:
-            return "Press ⌘+Enter to send. Enter and Shift+Enter insert a new line."
-        }
-    }
-    #endif
-
     private var connectionStatusLabel: String {
         switch store.syncStatus {
-        case .syncing: return "Connected"
-        case .connecting, .idle: return "Connecting…"
-        case .backoff: return "Reconnecting…"
-        case .disconnected: return "Offline"
+        case .syncing: return ClarityStrings.settingsConnectionConnected
+        case .connecting, .idle: return ClarityStrings.settingsConnectionConnecting
+        case .backoff: return ClarityStrings.settingsConnectionReconnecting
+        case .disconnected: return ClarityStrings.settingsConnectionOffline
         }
     }
 }

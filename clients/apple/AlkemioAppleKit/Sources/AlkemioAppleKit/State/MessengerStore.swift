@@ -167,25 +167,58 @@ public struct MediaTransferProgress: Equatable, Sendable {
 }
 
 /// Notification payload emitted when a new unread message arrives in an unmuted room.
+public extension FfiAppPreferences {
+    /// Default app-local preferences matching Rust `AppPreferences::default()`.
+    static var defaultPreferences: FfiAppPreferences {
+        FfiAppPreferences(
+            sendKey: .enter,
+            showLinkPreviews: true,
+            showArchivedChats: false,
+            appearance: .system,
+            closeToTray: true,
+            launchAtLogin: false,
+            sendReadReceipts: true,
+            sendTypingIndicators: true,
+            notificationsEnabled: true,
+            notificationScope: .allMessages,
+            showMessagePreview: true,
+            playSound: true,
+            sound: .default,
+            playSoundInOpenChat: false,
+            muteSoundsInCall: true,
+            badgeMode: .unreadMessages
+        )
+    }
+}
+
 public struct IncomingMessageNotification: Equatable, Sendable {
     public let accountId: String
     public let roomId: String
     public let roomTitle: String
     public let body: String
     public let timestampMs: Int64?
+    public let showBanner: Bool
+    public let playSound: Bool
+    public let sound: FfiNotificationSound
 
     public init(
         accountId: String,
         roomId: String,
         roomTitle: String,
         body: String,
-        timestampMs: Int64?
+        timestampMs: Int64?,
+        showBanner: Bool = true,
+        playSound: Bool = true,
+        sound: FfiNotificationSound = .default
     ) {
         self.accountId = accountId
         self.roomId = roomId
         self.roomTitle = roomTitle
         self.body = body
         self.timestampMs = timestampMs
+        self.showBanner = showBanner
+        self.playSound = playSound
+        self.sound = sound
     }
 }
 
@@ -313,6 +346,21 @@ public final class MessengerStore {
     }
     public var showSettingsSheet: Bool = false
     public var showActorProfileSheet: Bool = false
+    public var showAlkemioNotificationsFeed: Bool = false
+
+    /// App-local preferences persisted in SQLite (`app_preferences`, distinct from Alkemio web settings).
+    public var appPreferences: FfiAppPreferences = .defaultPreferences
+
+    /// Non-chat Alkemio notifications feed (already deduplicated against synced Matrix rooms in Rust).
+    public var alkemioNotifications: [FfiAlkemioNotificationItem] = []
+    public var alkemioNotificationsUnreadCount: UInt32 = 0
+    public var alkemioNotificationsEndCursor: String?
+    public var alkemioNotificationsHasMore: Bool = false
+    public var isLoadingAlkemioNotifications: Bool = false
+    public var alkemioNotificationsError: String?
+    private var alkemioNotificationsRequestEpoch: UInt64 = 0
+    var alkemioNotificationsLoaderOverride: ((UInt32, String?) async throws -> FfiAlkemioNotificationsPage)?
+    var alkemioNotificationsMarkReadOverride: (([String]) async throws -> UInt32)?
 
     public var myProfile: FfiActorProfile?
     public var inspectedProfile: FfiActorProfile?
@@ -325,6 +373,7 @@ public final class MessengerStore {
     private var inspectorDirectPeerProfileCache: [String: FfiActorProfile] = [:]
     private var inspectorDirectPeerProfileRequestEpoch: UInt64 = 0
     private var inspectorDirectPeerProfileTask: Task<Void, Never>?
+    private var inFlightInspectorDirectPeerTarget: (roomId: String, peerId: String)?
     /// Optional test override for loading direct-peer inspector profiles without a live FFI client.
     var inspectorDirectPeerProfileLoaderOverride: ((String) async throws -> FfiActorProfile)?
 
@@ -566,9 +615,27 @@ public final class MessengerStore {
         )
     }
 
+    public var effectiveBadgeCount: UInt32 {
+        let effectiveMessages = badgeSummary.unreadMessages > 0
+            ? badgeSummary.unreadMessages
+            : totalUnmutedUnreadCount
+        let effectiveChats: UInt32 = badgeSummary.unreadChats > 0
+            ? badgeSummary.unreadChats
+            : UInt32(
+                (allNonArchivedRooms.isEmpty ? rooms : allNonArchivedRooms)
+                    .filter { !$0.isMuted && ($0.unreadCount > 0 || $0.isMarkedUnread) }
+                    .count
+            )
+        let summary = FfiBadgeSummary(
+            unreadChats: effectiveChats,
+            unreadMessages: effectiveMessages,
+            mentions: badgeSummary.mentions
+        )
+        return computeBadgeCountForMode(summary: summary, mode: appPreferences.badgeMode)
+    }
+
     public var dockBadgeLabel: String? {
-        let count = badgeSummary.unreadMessages > 0 ? badgeSummary.unreadMessages : totalUnmutedUnreadCount
-        return Self.formatDockBadgeLabel(unreadCount: count)
+        Self.formatDockBadgeLabel(unreadCount: effectiveBadgeCount)
     }
 
     public var activeThreadRootItem: FfiTimelineItem? {
@@ -1392,11 +1459,20 @@ public final class MessengerStore {
         inspectedProfile = nil
         inspectorDirectPeerProfileTask?.cancel()
         inspectorDirectPeerProfileTask = nil
+        inFlightInspectorDirectPeerTarget = nil
         inspectorDirectPeerProfile = nil
         inspectorDirectPeerProfileRoomId = nil
         isLoadingInspectorDirectPeerProfile = false
         inspectorDirectPeerProfileCache = [:]
         inspectorDirectPeerProfileRequestEpoch &+= 1
+        showAlkemioNotificationsFeed = false
+        alkemioNotifications = []
+        alkemioNotificationsUnreadCount = 0
+        alkemioNotificationsEndCursor = nil
+        alkemioNotificationsHasMore = false
+        isLoadingAlkemioNotifications = false
+        alkemioNotificationsError = nil
+        alkemioNotificationsRequestEpoch &+= 1
         isLoadingProfile = false
         isSavingProfile = false
         profileError = nil
@@ -1427,6 +1503,8 @@ public final class MessengerStore {
         case .chatFoldersChanged:
             refreshChatFolders()
             refreshCachedRooms()
+        case .appPreferencesChanged(let preferences):
+            applyLoadedAppPreferences(preferences)
         case .timelineUpdated(let roomId):
             invalidateReactionSendersCache(forRoom: roomId)
             if roomId == selectedRoomId {
@@ -2155,13 +2233,31 @@ public final class MessengerStore {
                 unreadIncreased = true
             }
             if unreadIncreased, let accountId = activeNotificationAccountId {
-                let body = room.lastMessagePreview?.trimmingCharacters(in: .whitespacesAndNewlines)
+                let rawBody = room.lastMessagePreview?.trimmingCharacters(in: .whitespacesAndNewlines)
+                let preview = (rawBody?.isEmpty == false ? rawBody! : "New message")
+                let decision = evaluateDesktopNotification(
+                    prefs: appPreferences,
+                    roomKind: room.kind,
+                    roomTitle: room.title,
+                    roomIsMuted: room.isMuted,
+                    roomIsArchived: room.isArchived,
+                    senderName: room.title,
+                    messagePreview: preview,
+                    mentionsMe: room.highlightCount > 0,
+                    isSelf: false,
+                    isOpenFocusedRoom: false,
+                    isInActiveCall: activeCall != nil
+                )
+                guard decision.showBanner || decision.playSound else { continue }
                 let notification = IncomingMessageNotification(
                     accountId: accountId,
                     roomId: room.id,
-                    roomTitle: room.title,
-                    body: (body?.isEmpty == false ? body! : "New message"),
-                    timestampMs: room.lastMessageTsMs
+                    roomTitle: decision.bannerTitle.isEmpty ? room.title : decision.bannerTitle,
+                    body: decision.bannerBody.isEmpty ? preview : decision.bannerBody,
+                    timestampMs: room.lastMessageTsMs,
+                    showBanner: decision.showBanner,
+                    playSound: decision.playSound,
+                    sound: decision.sound
                 )
                 onIncomingUnreadNotification?(notification)
             }
@@ -6177,6 +6273,7 @@ public final class MessengerStore {
     private func invalidateInspectorDirectPeerProfileForRoomSwitch(to roomId: String) {
         inspectorDirectPeerProfileTask?.cancel()
         inspectorDirectPeerProfileTask = nil
+        inFlightInspectorDirectPeerTarget = nil
         inspectorDirectPeerProfileRequestEpoch &+= 1
         isLoadingInspectorDirectPeerProfile = false
         if inspectorDirectPeerProfileRoomId != roomId {
@@ -6194,18 +6291,16 @@ public final class MessengerStore {
     }
 
     /// Loads the 1-on-1 direct peer's Alkemio profile for the Contact Info inspector,
-    /// fenced by `(roomId, sessionEpoch, requestEpoch)` so room switches or sign-out
-    /// never overwrite the active room's contact details with a stale response.
+    /// fenced by `(roomId, sessionEpoch, requestEpoch)` and registered with
+    /// `beginProfileOperation()`/`endProfileOperation(_:)` so client retirement drains it cleanly.
     public func loadInspectorDirectPeerProfile(for roomId: String, forceRefresh: Bool = false) async {
-        inspectorDirectPeerProfileRequestEpoch &+= 1
-        let capturedRequest = inspectorDirectPeerProfileRequestEpoch
-        let capturedSession = sessionEpoch
-
         let room = allJoinedRoomsById[roomId]
             ?? allNonArchivedRooms.first(where: { $0.id == roomId })
             ?? rooms.first(where: { $0.id == roomId })
 
         guard let room, room.kind == .direct, let peerId = room.directPeerId, !peerId.isEmpty else {
+            inspectorDirectPeerProfileRequestEpoch &+= 1
+            inFlightInspectorDirectPeerTarget = nil
             inspectorDirectPeerProfile = nil
             inspectorDirectPeerProfileRoomId = nil
             isLoadingInspectorDirectPeerProfile = false
@@ -6218,6 +6313,18 @@ public final class MessengerStore {
             isLoadingInspectorDirectPeerProfile = false
             return
         }
+
+        // Coalesce duplicate in-flight loads (e.g. `selectRoom` + InspectorView `.task`).
+        if !forceRefresh,
+           let inFlight = inFlightInspectorDirectPeerTarget,
+           inFlight.roomId == roomId && inFlight.peerId == peerId
+        {
+            return
+        }
+
+        inspectorDirectPeerProfileRequestEpoch &+= 1
+        let capturedRequest = inspectorDirectPeerProfileRequestEpoch
+        let capturedSession = sessionEpoch
 
         if inspectorDirectPeerProfileRoomId != roomId {
             inspectorDirectPeerProfile = nil
@@ -6232,8 +6339,18 @@ public final class MessengerStore {
         }
 
         isLoadingInspectorDirectPeerProfile = (inspectorDirectPeerProfile == nil)
+        inFlightInspectorDirectPeerTarget = (roomId: roomId, peerId: peerId)
         let clientBox = ClientBox(client)
-        defer { clientBox.client = nil }
+        let opId = beginProfileOperation()
+        defer {
+            clientBox.client = nil
+            endProfileOperation(opId)
+            if inFlightInspectorDirectPeerTarget?.roomId == roomId
+                && inFlightInspectorDirectPeerTarget?.peerId == peerId
+            {
+                inFlightInspectorDirectPeerTarget = nil
+            }
+        }
 
         do {
             let fetched: FfiActorProfile?
@@ -6264,6 +6381,177 @@ public final class MessengerStore {
             else { return }
             isLoadingInspectorDirectPeerProfile = false
         }
+    }
+
+    // MARK: - Slice 4: App-Local Preferences & Alkemio Notifications Feed
+
+    private func applyLoadedAppPreferences(_ prefs: FfiAppPreferences) {
+        appPreferences = prefs
+        let mappedSendKey: SendKeyBehavior = prefs.sendKey == .enter ? .enter : .commandOrControlEnter
+        if sendKeyBehavior != mappedSendKey {
+            sendKeyBehavior = mappedSendKey
+            onSendKeyBehaviorChanged?(mappedSendKey)
+        }
+        if linkPreviewsEnabled != prefs.showLinkPreviews {
+            linkPreviewsEnabled = prefs.showLinkPreviews
+            onLinkPreviewsEnabledChanged?(prefs.showLinkPreviews)
+        }
+        if showArchivedRooms != prefs.showArchivedChats {
+            showArchivedRooms = prefs.showArchivedChats
+            onShowArchivedRoomsChanged?(prefs.showArchivedChats)
+            refreshCachedRooms()
+        }
+        publishDockBadgeIfChanged()
+    }
+
+    public func refreshAppPreferences() {
+        guard let client else { return }
+        if let prefs = try? client.appPreferences() {
+            applyLoadedAppPreferences(prefs)
+        }
+    }
+
+    public func updateAppPreferences(_ updated: FfiAppPreferences) async {
+        applyLoadedAppPreferences(updated)
+        guard let client else { return }
+        let capturedSession = sessionEpoch
+        let clientBox = ClientBox(client)
+        let opId = beginProfileOperation()
+        defer {
+            clientBox.client = nil
+            endProfileOperation(opId)
+        }
+        do {
+            if let saved = try await clientBox.client?.updateAppPreferences(preferences: updated),
+               sessionEpoch == capturedSession
+            {
+                applyLoadedAppPreferences(saved)
+            }
+        } catch {
+            if sessionEpoch == capturedSession {
+                errorBanner = describeError(error)
+            }
+        }
+    }
+
+    public func loadAlkemioNotifications(reset: Bool = true) async {
+        guard alkemioNotificationsLoaderOverride != nil || (sessionState == .signedIn && client != nil) else {
+            return
+        }
+        alkemioNotificationsRequestEpoch &+= 1
+        let capturedRequest = alkemioNotificationsRequestEpoch
+        let capturedSession = sessionEpoch
+        let cursor = reset ? nil : alkemioNotificationsEndCursor
+        isLoadingAlkemioNotifications = true
+        alkemioNotificationsError = nil
+
+        let clientBox = ClientBox(client)
+        let opId = beginProfileOperation()
+        defer {
+            clientBox.client = nil
+            endProfileOperation(opId)
+        }
+
+        do {
+            let page: FfiAlkemioNotificationsPage?
+            if let override = alkemioNotificationsLoaderOverride {
+                page = try await override(30, cursor)
+            } else {
+                page = try await clientBox.client?.listAlkemioNotifications(first: 30, after: cursor)
+            }
+            guard !Task.isCancelled,
+                  sessionEpoch == capturedSession,
+                  alkemioNotificationsRequestEpoch == capturedRequest
+            else { return }
+            if let page {
+                if reset {
+                    alkemioNotifications = page.items
+                } else {
+                    var seen = Set(alkemioNotifications.map(\.id))
+                    for item in page.items where seen.insert(item.id).inserted {
+                        alkemioNotifications.append(item)
+                    }
+                }
+                alkemioNotificationsUnreadCount = page.unreadCount
+                alkemioNotificationsEndCursor = page.endCursor
+                alkemioNotificationsHasMore = page.hasNextPage
+            }
+            isLoadingAlkemioNotifications = false
+        } catch {
+            guard sessionEpoch == capturedSession,
+                  alkemioNotificationsRequestEpoch == capturedRequest
+            else { return }
+            alkemioNotificationsError = describeError(error)
+            isLoadingAlkemioNotifications = false
+        }
+    }
+
+    public func markAlkemioNotificationRead(id: String) async {
+        guard let idx = alkemioNotifications.firstIndex(where: { $0.id == id }),
+              !alkemioNotifications[idx].isRead
+        else { return }
+        alkemioNotifications[idx].isRead = true
+        if alkemioNotificationsUnreadCount > 0 {
+            alkemioNotificationsUnreadCount -= 1
+        }
+        let capturedSession = sessionEpoch
+        let clientBox = ClientBox(client)
+        let opId = beginProfileOperation()
+        defer {
+            clientBox.client = nil
+            endProfileOperation(opId)
+        }
+        do {
+            if let override = alkemioNotificationsMarkReadOverride {
+                _ = try await override([id])
+            } else {
+                _ = try await clientBox.client?.markAlkemioNotificationsRead(notificationUuids: [id])
+            }
+        } catch {
+            if sessionEpoch == capturedSession {
+                errorBanner = describeError(error)
+            }
+        }
+    }
+
+    public func markAllAlkemioNotificationsRead() async {
+        let unreadIds = alkemioNotifications.filter { !$0.isRead }.map(\.id)
+        guard !unreadIds.isEmpty else { return }
+        for idx in alkemioNotifications.indices {
+            alkemioNotifications[idx].isRead = true
+        }
+        alkemioNotificationsUnreadCount = 0
+        let capturedSession = sessionEpoch
+        let clientBox = ClientBox(client)
+        let opId = beginProfileOperation()
+        defer {
+            clientBox.client = nil
+            endProfileOperation(opId)
+        }
+        do {
+            if let override = alkemioNotificationsMarkReadOverride {
+                _ = try await override(unreadIds)
+            } else {
+                _ = try await clientBox.client?.markAlkemioNotificationsRead(notificationUuids: unreadIds)
+            }
+        } catch {
+            if sessionEpoch == capturedSession {
+                errorBanner = describeError(error)
+            }
+        }
+    }
+
+    /// Routes an incoming push / deep-link URL using Rust's shared `routeAlkemioPushUrl` policy.
+    @discardableResult
+    public func handlePushDeepLink(rawUrl: String) -> FfiPushRouteTarget {
+        let target = routeAlkemioPushUrl(
+            rawUrl: rawUrl,
+            homeserverUrl: connectionConfig.homeserverURL
+        )
+        if case .openChat(let roomUuid) = target {
+            selectRoom(roomUuid)
+        }
+        return target
     }
 
     public func openActorProfile(actorId: String) async {
