@@ -277,7 +277,7 @@ public:
 
     int sidebarWidth() const { return m_sidebarWidth; }
     void setSidebarWidth(int width);
-    void setPersistLayoutEnabled(bool enabled) { m_persistLayout = enabled; }
+    void setPersistLayoutEnabled(bool enabled);
     void loadLayoutSettings(const QString &overrideIniPath = QString());
 
     QString inspectorMode() const { return m_inspectorMode; }
@@ -443,6 +443,8 @@ private:
     void setAuthState(const QString &state);
     void refreshRoomsAndSelection();
     void refreshFoldersAndBadges();
+    void persistLastSelectedFolderId(const QString &folderId);
+    void applyRestoredFolderOrFallback();
     void applyLoadedPreferences(const AppPreferencesDto &prefs);
     void flushPendingPreferencesWrite();
     void flushPendingAccountPrivacyWrite();
@@ -529,6 +531,7 @@ private:
     QString m_selectedContactProfileActorId;
 
     QString m_selectedFolderId = QStringLiteral("all");
+    QString m_pendingRestoredFolderId;
     QString m_composerText;
     QHash<QString, QString> m_localDrafts;
     QString m_replyingToMessageId;

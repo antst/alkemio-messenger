@@ -18,6 +18,7 @@
 #include <QFileInfo>
 #include <QImage>
 #include <QRegularExpression>
+#include <QSettings>
 #include <QTemporaryDir>
 #include <QThread>
 #include <QVideoFrame>
@@ -185,7 +186,15 @@ public:
 class DesktopBridgeTest : public QObject {
     Q_OBJECT
 
+private:
+    QTemporaryDir m_settingsIsolationDir;
+
 private slots:
+    void initTestCase() {
+        QVERIFY(m_settingsIsolationDir.isValid());
+        QSettings::setPath(QSettings::NativeFormat, QSettings::UserScope, m_settingsIsolationDir.path());
+    }
+
     void userFacingErrorHasZeroJargonAcrossAllKinds() {
         const QVector<ErrorKind> allKinds = {
             ErrorKind::InvalidArgument,
@@ -1860,6 +1869,98 @@ private slots:
         QCOMPARE(ctrl.folders()->allFoldersList().size(), 6);
         QCOMPARE(ctrl.folders()->allFoldersList().first().toMap().value(QStringLiteral("folderId")).toString(),
                  QStringLiteral("folder-launch"));
+    }
+
+    void lastSelectedFolderPersistsAndFallsBackCleanly() {
+        QTemporaryDir tempDir;
+        QVERIFY(tempDir.isValid());
+        const QString iniPath = tempDir.filePath(QStringLiteral("folder_layout.ini"));
+
+        // 1. Built-in folder ("groups") persists and restores across restart.
+        {
+            AlkemioController ctrl(std::make_unique<MockAlkemioBackend>(true),
+                                   std::make_unique<StubPlatformShim>());
+            ctrl.setPersistLayoutEnabled(true);
+            ctrl.loadLayoutSettings(iniPath);
+            ctrl.bootstrap();
+            QCOMPARE(ctrl.selectedFolderId(), QStringLiteral("all"));
+
+            ctrl.selectFolder(QStringLiteral("groups"));
+            QCOMPARE(ctrl.selectedFolderId(), QStringLiteral("groups"));
+        }
+        {
+            QSettings check(iniPath, QSettings::IniFormat);
+            QCOMPARE(check.value(QStringLiteral("layout/lastSelectedFolderId")).toString(),
+                     QStringLiteral("groups"));
+        }
+        {
+            AlkemioController restored(std::make_unique<MockAlkemioBackend>(true),
+                                       std::make_unique<StubPlatformShim>());
+            restored.setPersistLayoutEnabled(true);
+            restored.loadLayoutSettings(iniPath);
+            restored.bootstrap();
+            QCOMPARE(restored.selectedFolderId(), QStringLiteral("groups"));
+
+            // 2. Custom folder ("folder-launch") persists and restores across restart + sign-out/sign-in.
+            restored.selectFolder(QStringLiteral("folder-launch"));
+            QCOMPARE(restored.selectedFolderId(), QStringLiteral("folder-launch"));
+
+            restored.signOut();
+            QCOMPARE(restored.selectedFolderId(), QStringLiteral("all"));
+            // Sign-out MUST NOT clobber the persisted folder ID in QSettings.
+            QSettings checkAfterSignOut(iniPath, QSettings::IniFormat);
+            QCOMPARE(checkAfterSignOut.value(QStringLiteral("layout/lastSelectedFolderId")).toString(),
+                     QStringLiteral("folder-launch"));
+
+            // Re-signing in restores "folder-launch" cleanly once folders load.
+            restored.beginSignIn();
+            restored.completePendingSignIn(QStringLiteral("code-1"), QString());
+            QCOMPARE(restored.authState(), QStringLiteral("ready"));
+            QCOMPARE(restored.selectedFolderId(), QStringLiteral("folder-launch"));
+        }
+        {
+            AlkemioController restoredCustom(std::make_unique<MockAlkemioBackend>(true),
+                                             std::make_unique<StubPlatformShim>());
+            restoredCustom.setPersistLayoutEnabled(true);
+            restoredCustom.loadLayoutSettings(iniPath);
+            restoredCustom.bootstrap();
+            QCOMPARE(restoredCustom.selectedFolderId(), QStringLiteral("folder-launch"));
+            QVERIFY(restoredCustom.rooms()->rowCount() > 0);
+        }
+
+        // 3. Demo mode (persistLayout=false) ignores persisted folder and does not overwrite QSettings.
+        {
+            AlkemioController demoCtrl(std::make_unique<MockAlkemioBackend>(true),
+                                       std::make_unique<StubPlatformShim>());
+            demoCtrl.loadLayoutSettings(iniPath);
+            demoCtrl.setPersistLayoutEnabled(false);
+            demoCtrl.bootstrap();
+            QCOMPARE(demoCtrl.selectedFolderId(), QStringLiteral("all"));
+            demoCtrl.selectFolder(QStringLiteral("unread"));
+            QCOMPARE(demoCtrl.selectedFolderId(), QStringLiteral("unread"));
+            QSettings checkDemo(iniPath, QSettings::IniFormat);
+            QCOMPARE(checkDemo.value(QStringLiteral("layout/lastSelectedFolderId")).toString(),
+                     QStringLiteral("folder-launch"));
+        }
+
+        // 4. Deleted / nonexistent folder ID falls back cleanly to "all".
+        {
+            QSettings stale(iniPath, QSettings::IniFormat);
+            stale.setValue(QStringLiteral("layout/lastSelectedFolderId"),
+                           QStringLiteral("folder-deleted-uuid"));
+            stale.sync();
+        }
+        {
+            AlkemioController fallbackCtrl(std::make_unique<MockAlkemioBackend>(true),
+                                           std::make_unique<StubPlatformShim>());
+            fallbackCtrl.setPersistLayoutEnabled(true);
+            fallbackCtrl.loadLayoutSettings(iniPath);
+            fallbackCtrl.bootstrap();
+            QCOMPARE(fallbackCtrl.selectedFolderId(), QStringLiteral("all"));
+            QSettings checkFallback(iniPath, QSettings::IniFormat);
+            QCOMPARE(checkFallback.value(QStringLiteral("layout/lastSelectedFolderId")).toString(),
+                     QStringLiteral("all"));
+        }
     }
 
 #ifdef Q_OS_LINUX

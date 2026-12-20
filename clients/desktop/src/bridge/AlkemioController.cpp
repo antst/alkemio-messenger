@@ -282,6 +282,16 @@ AlkemioController::AlkemioController(std::unique_ptr<AlkemioBackend> backend,
                         m_activeNavSection = QStringLiteral("chats");
                         m_rooms.setRooms({});
                         m_rooms.setAuthoritativeBadgeSummary(BadgeSummary{});
+                        m_folders.setFolders({});
+                        const bool folderChanged = (m_selectedFolderId != QLatin1String("all"));
+                        m_selectedFolderId = QStringLiteral("all");
+                        m_rooms.setFilter(m_selectedFolderId);
+                        if (m_persistLayout) {
+                            // Re-arm persisted folder restore for the next sign-in without overwriting QSettings.
+                            loadLayoutSettings();
+                        } else {
+                            m_pendingRestoredFolderId.clear();
+                        }
                         m_timeline.setItems({});
                         m_members.setMembers({});
                         m_notifications.clear();
@@ -297,6 +307,9 @@ AlkemioController::AlkemioController(std::unique_ptr<AlkemioBackend> backend,
                         setAuthState(QStringLiteral("signed_out"));
                         updateAppBadge();
                         emit activeNavSectionChanged();
+                        if (folderChanged) {
+                            emit selectedFolderChanged();
+                        }
                         emit selectedContactProfileChanged();
                         emit myProfileChanged();
                         emit accountPrivacyChanged();
@@ -871,12 +884,16 @@ void AlkemioController::selectNextRoom(int delta) {
 }
 
 void AlkemioController::selectFolder(const QString &folderId) {
-    const QString target = folderId.isEmpty() ? QStringLiteral("all") : folderId;
+    const QString trimmed = folderId.trimmed();
+    const QString target = trimmed.isEmpty() ? QStringLiteral("all") : trimmed;
+    m_pendingRestoredFolderId.clear();
     if (target == m_selectedFolderId) {
+        persistLastSelectedFolderId(target);
         return;
     }
     m_selectedFolderId = target;
     m_rooms.setFilter(target);
+    persistLastSelectedFolderId(target);
     emit selectedFolderChanged();
 }
 
@@ -3122,22 +3139,92 @@ void AlkemioController::setCallElapsedSecondsForDemo(quint64 elapsedSecs) {
     emit callElapsedChanged();
 }
 
+void AlkemioController::setPersistLayoutEnabled(bool enabled) {
+    m_persistLayout = enabled;
+    if (!enabled) {
+        m_pendingRestoredFolderId.clear();
+    }
+}
+
 void AlkemioController::loadLayoutSettings(const QString &overrideIniPath) {
     if (!overrideIniPath.isEmpty()) {
         m_layoutSettingsIniPath = overrideIniPath;
     }
     int savedWidth = kSidebarDefaultWidth;
+    QString savedFolderId = QStringLiteral("all");
     if (!m_layoutSettingsIniPath.isEmpty()) {
         QSettings settings(m_layoutSettingsIniPath, QSettings::IniFormat);
         savedWidth = settings.value(QStringLiteral("layout/sidebarWidth"), kSidebarDefaultWidth).toInt();
+        savedFolderId = settings.value(QStringLiteral("layout/lastSelectedFolderId"), QStringLiteral("all"))
+                            .toString()
+                            .trimmed();
     } else {
         QSettings settings(QStringLiteral("Alkemio"), QStringLiteral("Messenger"));
         savedWidth = settings.value(QStringLiteral("layout/sidebarWidth"), kSidebarDefaultWidth).toInt();
+        savedFolderId = settings.value(QStringLiteral("layout/lastSelectedFolderId"), QStringLiteral("all"))
+                            .toString()
+                            .trimmed();
     }
     const int clamped = qBound(kSidebarMinWidth, savedWidth, kSidebarMaxWidth);
     if (m_sidebarWidth != clamped) {
         m_sidebarWidth = clamped;
         emit sidebarWidthChanged();
+    }
+    if (m_persistLayout) {
+        m_pendingRestoredFolderId = savedFolderId.isEmpty() ? QStringLiteral("all") : savedFolderId;
+        if (m_folders.rowCount() > 0) {
+            applyRestoredFolderOrFallback();
+        }
+    }
+}
+
+void AlkemioController::persistLastSelectedFolderId(const QString &folderId) {
+    if (!m_persistLayout) {
+        return;
+    }
+    const QString trimmed = folderId.trimmed();
+    const QString normalized = trimmed.isEmpty() ? QStringLiteral("all") : trimmed;
+    if (!m_layoutSettingsIniPath.isEmpty()) {
+        QSettings settings(m_layoutSettingsIniPath, QSettings::IniFormat);
+        settings.setValue(QStringLiteral("layout/lastSelectedFolderId"), normalized);
+        settings.sync();
+    } else {
+        QSettings settings(QStringLiteral("Alkemio"), QStringLiteral("Messenger"));
+        settings.setValue(QStringLiteral("layout/lastSelectedFolderId"), normalized);
+    }
+}
+
+void AlkemioController::applyRestoredFolderOrFallback() {
+    if (m_folders.rowCount() <= 0) {
+        return;
+    }
+    if (!m_pendingRestoredFolderId.isEmpty()) {
+        const QString desired = m_pendingRestoredFolderId;
+        m_pendingRestoredFolderId.clear();
+        if (m_folders.indexOfFolder(desired) >= 0) {
+            if (desired != m_selectedFolderId) {
+                m_selectedFolderId = desired;
+                m_rooms.setFilter(desired);
+                emit selectedFolderChanged();
+            }
+            return;
+        }
+        // Persisted folder no longer exists or is hidden -> fall back cleanly to "all".
+        if (m_selectedFolderId != QLatin1String("all")) {
+            m_selectedFolderId = QStringLiteral("all");
+            m_rooms.setFilter(m_selectedFolderId);
+            emit selectedFolderChanged();
+        }
+        persistLastSelectedFolderId(QStringLiteral("all"));
+        return;
+    }
+
+    if (m_selectedFolderId != QLatin1String("all") &&
+        m_folders.indexOfFolder(m_selectedFolderId) < 0) {
+        m_selectedFolderId = QStringLiteral("all");
+        m_rooms.setFilter(m_selectedFolderId);
+        persistLastSelectedFolderId(m_selectedFolderId);
+        emit selectedFolderChanged();
     }
 }
 
@@ -3402,6 +3489,7 @@ void AlkemioController::refreshFoldersAndBadges() {
         return;
     }
     m_folders.setFolders(m_backend->listChatFolders());
+    applyRestoredFolderOrFallback();
     m_rooms.setAuthoritativeBadgeSummary(m_backend->badgeSummary());
     updateAppBadge();
 }
