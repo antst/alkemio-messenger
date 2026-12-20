@@ -218,7 +218,7 @@ public struct TelegramLongPressOverlay: View {
             Rectangle()
                 .fill(.ultraThinMaterial)
                 .overlay(Color.black.opacity(0.28))
-                .ignoresSafeArea()
+                .ignoresSafeArea(edges: .vertical)
                 .onTapGesture { onDismiss() }
 
             VStack(alignment: .leading, spacing: ClarityTokens.Space.s12) {
@@ -484,6 +484,7 @@ public struct TelegramLongPressOverlay: View {
                     y: ClarityTokens.Elevation.e2.y
                 )
             }
+            .frame(maxWidth: 560, alignment: .leading)
             .padding(.horizontal, ClarityTokens.Space.s16)
         }
         .accessibilityElement(children: .contain)

@@ -724,6 +724,20 @@ public struct AdaptiveMessengerShellView: View {
                     )
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                         .background(ClarityTokens.Colors.surfaceCanvas)
+                        .overlay {
+                            if let target = longPressedMessage {
+                                TelegramLongPressOverlay(
+                                    item: target,
+                                    store: store,
+                                    onDismiss: { longPressedMessage = nil },
+                                    onOpenEmojiPicker: { emojiPickerTargetItem = target },
+                                    onOpenReactionsSheet: { reactionsSheetItem = target },
+                                    onOpenReadBySheet: { readers in readBySheetReaders = readers },
+                                    onRequestDelete: { item in confirmDeleteItem = item }
+                                )
+                            }
+                        }
+                        .clipped()
 
                     // Wide iPad (>= 1100 pt): persistent 3rd-column Inspector
                     if !breakpoint.usesSlideOverInspector && store.inspectorMode != .none {
@@ -752,18 +766,6 @@ public struct AdaptiveMessengerShellView: View {
                 IncomingCallOverlayCard(ring: ring, store: store)
                     .padding(.top, 14)
                     .padding(.trailing, 16)
-            }
-
-            if let target = longPressedMessage {
-                TelegramLongPressOverlay(
-                    item: target,
-                    store: store,
-                    onDismiss: { longPressedMessage = nil },
-                    onOpenEmojiPicker: { emojiPickerTargetItem = target },
-                    onOpenReactionsSheet: { reactionsSheetItem = target },
-                    onOpenReadBySheet: { readers in readBySheetReaders = readers },
-                    onRequestDelete: { item in confirmDeleteItem = item }
-                )
             }
         }
         .background(ClarityTokens.Colors.surfaceCanvas)
