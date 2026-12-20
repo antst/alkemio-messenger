@@ -9,7 +9,10 @@
 #include "bridge/SharedContentModel.h"
 #include "bridge/SoundPlayer.h"
 #include "bridge/TimelineModel.h"
+#include "calls/CallVideoSurface.h"
+#include "platform/MediaDeviceManager.h"
 #include "platform/PlatformShim.h"
+#include "platform/ScreenCaptureShim.h"
 
 #include <QHash>
 #include <QObject>
@@ -102,7 +105,10 @@ class AlkemioController final : public QObject {
     Q_PROPERTY(QString activeThreadMessageId READ activeThreadMessageId NOTIFY activeThreadChanged)
     Q_PROPERTY(QVariantMap activeThreadRoot READ activeThreadRoot NOTIFY activeThreadChanged)
 
-    // Slice 6: Single Call Surface & Screen Share State Machine
+    // Slice 6 / WP-M6: Single Call Surface, Live Video Hub, Capture & Device Shims
+    Q_PROPERTY(bool supportsLiveCalls READ supportsLiveCalls CONSTANT)
+    Q_PROPERTY(QObject *callVideoHub READ callVideoHub CONSTANT)
+    Q_PROPERTY(QObject *mediaDevices READ mediaDevices CONSTANT)
     Q_PROPERTY(bool hasActiveCall READ hasActiveCall NOTIFY callStateChanged)
     Q_PROPERTY(QString callSurfaceMode READ callSurfaceMode NOTIFY callStateChanged)
     Q_PROPERTY(QString callLayoutMode READ callLayoutMode NOTIFY callStateChanged)
@@ -114,6 +120,7 @@ class AlkemioController final : public QObject {
     Q_PROPERTY(bool callCameraEnabled READ callCameraEnabled NOTIFY callStateChanged)
     Q_PROPERTY(bool callScreenSharing READ callScreenSharing NOTIFY callStateChanged)
     Q_PROPERTY(QString callSharingSourceTitle READ callSharingSourceTitle NOTIFY callStateChanged)
+    Q_PROPERTY(QString callSharingParticipantId READ callSharingParticipantId NOTIFY callStateChanged)
     Q_PROPERTY(QVariantList callParticipants READ callParticipantsVariant NOTIFY callStateChanged)
     Q_PROPERTY(QVariantMap screenShareCapabilities READ screenShareCapabilitiesMap NOTIFY callStateChanged)
     Q_PROPERTY(QVariantList screenShareSources READ screenShareSourcesVariant NOTIFY callStateChanged)
@@ -247,6 +254,13 @@ public:
     QVariantList callParticipantsVariant() const;
     QVariantMap screenShareCapabilitiesMap() const;
     QVariantList screenShareSourcesVariant() const;
+    bool supportsLiveCalls() const { return m_backend && m_backend->supportsLiveCalls(); }
+    QObject *callVideoHub() { return &m_callVideoHub; }
+    alkemio::calls::CallVideoHub *videoHub() { return &m_callVideoHub; }
+    QObject *mediaDevices() { return &m_mediaDevices; }
+    alkemio::platform::ScreenCaptureShim *screenCaptureShim() { return &m_screenCapture; }
+    QString callSharingParticipantId() const;
+
     QString screenShareError() const { return m_callSession.errorMessage; }
     bool hasIncomingCall() const { return m_incomingCall.active; }
     QVariantMap incomingCallMap() const;
@@ -334,6 +348,10 @@ public:
                                       bool includeSystemAudio,
                                       bool showCursor,
                                       const QString &optimization);
+    Q_INVOKABLE void requestSystemPortalScreenShare(bool includeSystemAudio,
+                                                    bool showCursor,
+                                                    const QString &optimization);
+    Q_INVOKABLE void refreshScreenShareSources();
     Q_INVOKABLE void stopScreenShare();
     Q_INVOKABLE void setScreenShareError(const QString &errorMsg);
     Q_INVOKABLE void triggerIncomingCall(const QString &roomId,
@@ -427,6 +445,9 @@ private:
     TimelineModel m_threadReplies;
     MemberListModel m_members;
     SoundPlayer m_soundPlayer;
+    alkemio::calls::CallVideoHub m_callVideoHub;
+    alkemio::platform::MediaDeviceManager m_mediaDevices;
+    alkemio::platform::ScreenCaptureShim m_screenCapture;
 
     QString m_activeThreadMessageId;
     QVariantMap m_activeThreadRoot;

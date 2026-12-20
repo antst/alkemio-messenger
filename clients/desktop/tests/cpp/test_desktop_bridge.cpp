@@ -4,8 +4,11 @@
 #include "bridge/RoomListModel.h"
 #include "bridge/TimelineModel.h"
 #include "bridge/UserFacingError.h"
+#include "calls/CallVideoSurface.h"
 #include "platform/DesktopCliOptions.h"
+#include "platform/MediaDeviceManager.h"
 #include "platform/PlatformShim.h"
+#include "platform/ScreenCaptureShim.h"
 #ifdef Q_OS_LINUX
 #include "platform/linux/LinuxPlatformShim.h"
 #include "platform/linux/LinuxSecureStore.h"
@@ -16,9 +19,13 @@
 #include <QImage>
 #include <QRegularExpression>
 #include <QTemporaryDir>
+#include <QThread>
+#include <QVideoFrame>
+#include <QVideoSink>
 #include <QtTest>
 
 using namespace alkemio::bridge;
+using namespace alkemio::calls;
 using namespace alkemio::platform;
 
 namespace {
@@ -1398,6 +1405,132 @@ private slots:
         QVERIFY(QFile::exists(postLaunch));
         AlkemioController::pruneSharedOpenStagingDir(std::nullopt);
         QVERIFY(!QDir(AlkemioController::sharedOpenStagingRoot()).exists());
+    }
+
+    void m6aCallVideoHubRgbaI420ThreadSafetyAndBounds() {
+        CallVideoHub hub;
+        QVideoSink cameraSink;
+        QVideoSink shareSink;
+        QSignalSpy streamsSpy(&hub, &CallVideoHub::activeStreamsChanged);
+        QSignalSpy camFrameSpy(&cameraSink, &QVideoSink::videoFrameChanged);
+        QSignalSpy shareFrameSpy(&shareSink, &QVideoSink::videoFrameChanged);
+
+        hub.attachSink(QStringLiteral("actor-maya"), false, &cameraSink);
+        hub.attachSink(QStringLiteral("actor-maya"), true, &shareSink);
+        QCOMPARE(hub.hasActiveFrame(QStringLiteral("actor-maya"), false), false);
+        QCOMPARE(hub.hasActiveFrame(QStringLiteral("actor-maya"), true), false);
+
+        // Bounds & invalid argument rejections must return false without mutating state.
+        std::vector<std::uint8_t> tiny(16, 0x7f);
+        QCOMPARE(hub.pushRgbaFrame(QString(), false, 16, 16, 64, tiny.data(), tiny.size()), false);
+        QCOMPARE(hub.pushRgbaFrame(QStringLiteral("actor-maya"), false, 0, 16, 64, tiny.data(), tiny.size()), false);
+        QCOMPARE(hub.pushRgbaFrame(QStringLiteral("actor-maya"), false, 8000, 16, 32000, tiny.data(), tiny.size()), false);
+        QCOMPARE(hub.pushRgbaFrame(QStringLiteral("actor-maya"), false, 16, 16, 64, tiny.data(), tiny.size()), false);
+        QCOMPARE(hub.pushI420Frame(QStringLiteral("actor-maya"), false, 16, 16, nullptr, 16, tiny.data(), 8, tiny.data(), 8), false);
+        QCOMPARE(hub.hasActiveFrame(QStringLiteral("actor-maya"), false), false);
+
+        // Push a strided BGRA frame from a worker thread (simulating Rust LiveKit callback).
+        const int w = 64;
+        const int h = 36;
+        const int stride = w * 4 + 16; // padded stride
+        std::vector<std::uint8_t> bgra(static_cast<std::size_t>(stride * h), 0xAB);
+        bool pushedBg = false;
+        QThread *worker = QThread::create([&]() {
+            pushedBg = hub.pushRgbaFrame(
+                QStringLiteral("actor-maya"), false, w, h, stride, bgra.data(), bgra.size(), /*isBgra=*/true);
+        });
+        worker->start();
+        QVERIFY(worker->wait(3000));
+        delete worker;
+        QCOMPARE(pushedBg, true);
+
+        QTRY_VERIFY_WITH_TIMEOUT(camFrameSpy.count() >= 1, 2000);
+        QCOMPARE(hub.hasActiveFrame(QStringLiteral("actor-maya"), false), true);
+        QCOMPARE(hub.streamResolution(QStringLiteral("actor-maya"), false), QSize(w, h));
+        QCOMPARE(hub.streamFrameCount(QStringLiteral("actor-maya"), false), quint64(1));
+        QVERIFY(cameraSink.videoFrame().isValid());
+        QCOMPARE(cameraSink.videoFrame().size(), QSize(w, h));
+
+        // Push planar I420 (YUV420P) frame onto the screen-share stream.
+        const int sw = 160;
+        const int sh = 90;
+        std::vector<std::uint8_t> yPlane(static_cast<std::size_t>(sw * sh), 128);
+        std::vector<std::uint8_t> uPlane(static_cast<std::size_t>((sw / 2) * (sh / 2)), 128);
+        std::vector<std::uint8_t> vPlane(static_cast<std::size_t>((sw / 2) * (sh / 2)), 128);
+        QVERIFY(hub.pushI420Frame(QStringLiteral("actor-maya"), true, sw, sh,
+                                  yPlane.data(), sw, uPlane.data(), sw / 2, vPlane.data(), sw / 2));
+        QTRY_VERIFY_WITH_TIMEOUT(shareFrameSpy.count() >= 1, 2000);
+        QCOMPARE(hub.hasActiveFrame(QStringLiteral("actor-maya"), true), true);
+        QCOMPARE(shareSink.videoFrame().pixelFormat(), QVideoFrameFormat::Format_YUV420P);
+        QCOMPARE(shareSink.videoFrame().size(), QSize(sw, sh));
+
+        // clearStream clears only the targeted stream; clearAll flushes everything.
+        hub.clearStream(QStringLiteral("actor-maya"), false);
+        QTRY_COMPARE_WITH_TIMEOUT(hub.hasActiveFrame(QStringLiteral("actor-maya"), false), false, 2000);
+        QCOMPARE(hub.hasActiveFrame(QStringLiteral("actor-maya"), true), true);
+
+        hub.clearAll();
+        QTRY_COMPARE_WITH_TIMEOUT(hub.hasActiveFrame(QStringLiteral("actor-maya"), true), false, 2000);
+        QVERIFY(streamsSpy.count() >= 2);
+    }
+
+    void m6aScreenCaptureCapabilitiesEnumerationAndMediaDevices() {
+        // 1. Runtime capability matrix across Linux Wayland, Flatpak, X11, and Windows 11
+        const auto wayland = ScreenCaptureShim::detectCapabilitiesFor(QStringLiteral("wayland"), true, false, false);
+        QCOMPARE(wayland.usesSystemPickerPortal, true);
+        QCOMPARE(wayland.canEnumerateDisplays, false);
+        QCOMPARE(wayland.supportsSystemAudio, true);
+
+        const auto flatpak = ScreenCaptureShim::detectCapabilitiesFor(QStringLiteral("xcb"), false, true, false);
+        QCOMPARE(flatpak.usesSystemPickerPortal, true);
+
+        const auto x11 = ScreenCaptureShim::detectCapabilitiesFor(QStringLiteral("xcb"), false, false, false);
+        QCOMPARE(x11.usesSystemPickerPortal, false);
+        QCOMPARE(x11.canEnumerateDisplays, true);
+        QCOMPARE(x11.canEnumerateWindows, false);
+
+        const auto win11 = ScreenCaptureShim::detectCapabilitiesFor(QStringLiteral("windows"), false, false, true);
+        QCOMPARE(win11.usesSystemPickerPortal, false);
+        QCOMPARE(win11.canEnumerateDisplays, true);
+        QCOMPARE(win11.canEnumerateWindows, true);
+        QCOMPARE(win11.supportsSystemAudio, true);
+
+        // 2. Display enumeration returns valid "screen" sources matching ScreenSharePickerDialog tabs.
+        ScreenCaptureShim shim;
+        const auto sources = shim.enumerateSources();
+        for (const auto &s : sources) {
+            QCOMPARE(s.kind, QStringLiteral("screen"));
+            QVERIFY(!s.id.isEmpty());
+            QVERIFY(s.width > 0 && s.height > 0);
+        }
+
+        // 3. MediaDeviceManager safe defaults & unknown device rejection.
+        MediaDeviceManager devices;
+        devices.refreshDevices();
+        const QString initialIn = devices.selectedAudioInputId();
+        devices.selectAudioInput(QStringLiteral("non-existent-device-id"));
+        QCOMPARE(devices.selectedAudioInputId(), initialIn);
+        QVERIFY(!devices.selectedAudioInputLabel().isEmpty());
+        QVERIFY(!devices.selectedAudioOutputLabel().isEmpty());
+        QVERIFY(!devices.selectedVideoInputLabel().isEmpty());
+
+        // 4. AlkemioController exposes callVideoHub, mediaDevices, supportsLiveCalls, and clears video on leaveCall.
+        auto backend = std::make_unique<MockAlkemioBackend>(true);
+        auto platform = std::make_unique<StubPlatformShim>();
+        AlkemioController ctrl(std::move(backend), std::move(platform));
+        ctrl.bootstrap();
+        ctrl.selectRoom(QStringLiteral("room-core-team"));
+        QCOMPARE(ctrl.supportsLiveCalls(), true);
+        QVERIFY(ctrl.callVideoHub() != nullptr);
+        QVERIFY(ctrl.mediaDevices() != nullptr);
+
+        ctrl.joinRoomCall(QStringLiteral("room-core-team"), true);
+        std::vector<std::uint8_t> rgba(32 * 18 * 4, 0xFF);
+        QVERIFY(ctrl.videoHub()->pushRgbaFrame(QStringLiteral("actor-maya"), false, 32, 18, 32 * 4, rgba.data(), rgba.size()));
+        QCOMPARE(ctrl.videoHub()->hasActiveFrame(QStringLiteral("actor-maya"), false), true);
+
+        ctrl.leaveCall();
+        QTRY_COMPARE_WITH_TIMEOUT(ctrl.videoHub()->hasActiveFrame(QStringLiteral("actor-maya"), false), false, 2000);
     }
 
 #ifdef Q_OS_LINUX

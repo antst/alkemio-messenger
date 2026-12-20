@@ -779,6 +779,14 @@ Item {
             compare(callStageProbe.visible, true)
             compare(minimizedCallProbe.visible, false)
 
+            // WP-M6a: Live VideoOutput surfaces & Audio/Video Device Switcher exist in CallStage
+            const shareVideo = findChild(callStageProbe, "callShareVideoOutput")
+            const devicesBtn = findChild(callStageProbe, "callHudDevicesBtn")
+            const deviceFlyout = findChild(callStageProbe, "callDeviceFlyout")
+            verify(shareVideo !== null)
+            verify(devicesBtn !== null)
+            verify(deviceFlyout !== null)
+
             mockApp.minimizeCallStage()
             compare(callStageProbe.visible, false)
             compare(minimizedCallProbe.visible, true)

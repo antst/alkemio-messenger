@@ -30,8 +30,39 @@ AlkemioController::AlkemioController(std::unique_ptr<AlkemioBackend> backend,
     const std::int64_t startupCutoffMs = QDateTime::currentMSecsSinceEpoch();
     m_ioPool.start([startupCutoffMs]() { pruneSharedOpenStagingDir(startupCutoffMs); });
 
-    m_callSession.capabilities = RustCoreHelpers::detectPlatformScreenShareCapabilities();
+    const auto detectedCaps = m_screenCapture.capabilities();
+    m_callSession.capabilities = ScreenShareCapabilitiesDto{
+        .canEnumerateDisplays = detectedCaps.canEnumerateDisplays,
+        .canEnumerateWindows = detectedCaps.canEnumerateWindows,
+        .canCaptureSystemAudio = detectedCaps.supportsSystemAudio,
+        .canToggleCursor = true,
+        .usesSystemPickerPortal = detectedCaps.usesSystemPickerPortal,
+    };
     m_screenShareSources = m_backend ? m_backend->screenShareSources() : QVector<ScreenShareSourceDto>{};
+
+    connect(&m_screenCapture, &alkemio::platform::ScreenCaptureShim::portalStreamReady, this,
+            [this](int /*pipeWireFd*/, quint32 /*nodeId*/, const QString &sourceLabel) {
+                if (!m_callSession.active) {
+                    m_screenCapture.stopCapture();
+                    return;
+                }
+                m_callSession.isScreenSharing = true;
+                m_callSession.sharingSourceTitle = sourceLabel.isEmpty() ? QStringLiteral("Shared screen") : sourceLabel;
+                m_callSession.errorMessage.clear();
+                m_callSession.layoutMode = CallLayoutMode::ShareFocus;
+                for (auto &p : m_callSession.participants) {
+                    if (p.isLocal) {
+                        p.hasScreenShare = true;
+                    }
+                }
+                emit callStateChanged();
+            });
+    connect(&m_screenCapture, &alkemio::platform::ScreenCaptureShim::captureFailed, this,
+            [this](const QString &userMessage) { setScreenShareError(userMessage); });
+    connect(&m_screenCapture, &alkemio::platform::ScreenCaptureShim::portalCancelled, this, [this]() {
+        m_callSession.errorMessage.clear();
+        emit callStateChanged();
+    });
     m_callElapsedTimer.setInterval(1000);
     connect(&m_callElapsedTimer, &QTimer::timeout, this, [this]() {
         if (m_callSession.active) {
@@ -2286,6 +2317,8 @@ void AlkemioController::joinRoomCall(const QString &roomId, bool withVideo) {
 
 void AlkemioController::leaveCall() {
     m_callElapsedTimer.stop();
+    m_screenCapture.stopCapture();
+    m_callVideoHub.clearAll();
     const auto caps = m_callSession.capabilities;
     m_callSession = CallSessionDto{};
     m_callSession.capabilities = caps;
@@ -2377,19 +2410,60 @@ void AlkemioController::startScreenShare(const QString & /*sourceId*/,
     emit callStateChanged();
 }
 
+QString AlkemioController::callSharingParticipantId() const {
+    for (const auto &p : m_callSession.participants) {
+        if (p.hasScreenShare) {
+            return p.id;
+        }
+    }
+    return {};
+}
+
+void AlkemioController::requestSystemPortalScreenShare(bool includeSystemAudio,
+                                                       bool showCursor,
+                                                       const QString &optimization) {
+    if (!m_backend || !m_backend->supportsLiveCalls() || !m_callSession.active) {
+        return;
+    }
+    m_callSession.errorMessage.clear();
+    m_callSession.shareOptions.includeSystemAudio = includeSystemAudio;
+    m_callSession.shareOptions.showCursor = showCursor;
+    m_callSession.shareOptions.optimization = (optimization == QLatin1String("motion"))
+        ? ScreenShareOptimization::SmoothVideo
+        : ScreenShareOptimization::SharpText;
+    m_screenCapture.startPortalCapture(showCursor, includeSystemAudio);
+}
+
+void AlkemioController::refreshScreenShareSources() {
+    if (!m_backend || !m_backend->supportsLiveCalls()) {
+        m_screenShareSources.clear();
+        emit callStateChanged();
+        return;
+    }
+    const auto backendSources = m_backend->screenShareSources();
+    if (!backendSources.isEmpty()) {
+        m_screenShareSources = backendSources;
+    } else {
+        m_screenShareSources = m_screenCapture.enumerateSources();
+    }
+    emit callStateChanged();
+}
+
 void AlkemioController::stopScreenShare() {
     if (!m_callSession.active) {
         return;
+    }
+    m_screenCapture.stopCapture();
+    for (auto &p : m_callSession.participants) {
+        if (p.isLocal) {
+            m_callVideoHub.clearStream(p.id, true);
+            p.hasScreenShare = false;
+        }
     }
     m_callSession.isScreenSharing = false;
     m_callSession.sharingSourceTitle.clear();
     if (m_callSession.layoutMode == CallLayoutMode::ShareFocus) {
         m_callSession.layoutMode = CallLayoutMode::Grid;
-    }
-    for (auto &p : m_callSession.participants) {
-        if (p.isLocal) {
-            p.hasScreenShare = false;
-        }
     }
     emit callStateChanged();
 }

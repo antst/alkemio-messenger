@@ -497,6 +497,9 @@ struct ScreenShareSourceDto {
     QString kind; // "screen" | "window"
     QString subtitle;
     int accentIndex = 0;
+    int width = 0;
+    int height = 0;
+    bool isPrimary = false;
 };
 
 struct CallParticipantDto {

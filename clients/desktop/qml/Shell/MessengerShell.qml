@@ -814,6 +814,8 @@ Item {
                             }
 
                             ClarityButton {
+                                objectName: "roomHeaderCallJoinBtn"
+                                visible: Boolean(root.appController && root.appController.supportsLiveCalls)
                                 variant: "secondary"
                                 implicitHeight: 26
                                 text: "Join"

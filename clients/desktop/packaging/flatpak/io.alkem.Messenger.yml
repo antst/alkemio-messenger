@@ -14,31 +14,50 @@ finish-args:
   - --device=dri
   # Network access (Matrix sync, GraphQL, LiveKit calls, and 127.0.0.1 RFC 8252 loopback OAuth)
   - --share=network
-  # Audio playback & capture for calls/notifications
+  # Audio playback & microphone capture for calls/notifications
   - --socket=pulseaudio
   # System tray & optional launcher unread count (falls back cleanly to window title)
   - --talk-name=org.kde.StatusNotifierWatcher
   - --talk-name=com.canonical.Unity
   # Note: Secrets, Notifications, Autostart/Background, Appearance, File Pickers, OpenURI,
-  # and ScreenCast all route exclusively through XDG Desktop Portals (zero host D-Bus holes).
+  # Camera, and ScreenCast (PipeWire remote fd) all route exclusively through XDG Desktop Portals.
 
 build-options:
   append-path: /usr/lib/sdk/rust-stable/bin
+  env:
+    CARGO_HOME: /run/build/alkemio-cpp-bridge/cargo
 
 modules:
+  # 1. Build the shared Rust core (`alkemio-cpp-bridge`) and stage C++20 headers + static lib.
+  - name: alkemio-cpp-bridge
+    buildsystem: simple
+    build-commands:
+      - |
+        if [ -f .cargo/config.toml ]; then
+          cargo build --release --offline -p alkemio-cpp-bridge
+        else
+          cargo build --release -p alkemio-cpp-bridge
+        fi
+      - install -Dm644 target/release/libalkemio_cpp_bridge.a /app/lib/alkemio/libalkemio_cpp_bridge.a
+      - install -Dm644 target/cxxbridge/alkemio-cpp-bridge/src/lib.rs.h /app/include/alkemio/alkemio_cpp_bridge.h
+      - install -Dm644 target/cxxbridge/rust/cxx.h /app/include/alkemio/rust/cxx.h
+      - install -Dm644 crates/alkemio-cpp-bridge/include/alkemio_cpp_bridge_host.h /app/include/alkemio/alkemio_cpp_bridge_host.h
+    sources:
+      - type: dir
+        path: ../../..
+    cleanup:
+      - /include/alkemio
+      - /lib/alkemio
+
+  # 2. Build the native Qt 6.8 / QML Alkemio Clarity desktop shell linked against libalkemio_cpp_bridge.a.
   - name: alkemio-desktop
     buildsystem: cmake-ninja
     subdir: clients/desktop
     config-opts:
       - -DCMAKE_BUILD_TYPE=Release
       - -DALKEMIO_DESKTOP_BUILD_TESTS=OFF
+      - -DALKEMIO_CPP_BRIDGE_INCLUDE_DIR=/app/include/alkemio
+      - -DALKEMIO_CPP_BRIDGE_LIB=/app/lib/alkemio/libalkemio_cpp_bridge.a
     sources:
       - type: dir
         path: ../../..
-    post-install:
-      - install -Dm644 clients/desktop/packaging/flatpak/io.alkem.Messenger.desktop
-          /app/share/applications/io.alkem.Messenger.desktop
-      - install -Dm644 clients/desktop/packaging/flatpak/io.alkem.Messenger.metainfo.xml
-          /app/share/metainfo/io.alkem.Messenger.metainfo.xml
-      - install -Dm644 clients/desktop/resources/branding/alkemio-icon-512.png
-          /app/share/icons/hicolor/512x512/apps/io.alkem.Messenger.png

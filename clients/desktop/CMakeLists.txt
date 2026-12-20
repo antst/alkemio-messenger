@@ -35,6 +35,12 @@ qt_standard_project_setup(REQUIRES 6.8)
 set(ALKEMIO_PLATFORM_SOURCES
     src/platform/DesktopCliOptions.h
     src/platform/PlatformShim.h
+    src/platform/ScreenCaptureShim.h
+    src/platform/ScreenCaptureShim.cpp
+    src/platform/MediaDeviceManager.h
+    src/platform/MediaDeviceManager.cpp
+    src/calls/CallVideoSurface.h
+    src/calls/CallVideoSurface.cpp
 )
 if(UNIX AND NOT APPLE)
     list(APPEND ALKEMIO_PLATFORM_SOURCES
@@ -116,13 +122,18 @@ endif()
 set(ALKEMIO_WORKSPACE_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../..")
 set(ALKEMIO_CPP_BRIDGE_INCLUDE_DIR "${ALKEMIO_WORKSPACE_ROOT}/target/cpp-bridge/include"
     CACHE PATH "Path to generated alkemio-cpp-bridge C++ headers")
-if(CMAKE_BUILD_TYPE STREQUAL "Release" AND EXISTS "${ALKEMIO_WORKSPACE_ROOT}/target/release/libalkemio_cpp_bridge.a")
-    set(_default_bridge_lib "${ALKEMIO_WORKSPACE_ROOT}/target/release/libalkemio_cpp_bridge.a")
+if(WIN32)
+    set(_bridge_lib_name "alkemio_cpp_bridge.lib")
 else()
-    set(_default_bridge_lib "${ALKEMIO_WORKSPACE_ROOT}/target/debug/libalkemio_cpp_bridge.a")
+    set(_bridge_lib_name "libalkemio_cpp_bridge.a")
+endif()
+if(CMAKE_BUILD_TYPE STREQUAL "Release" AND EXISTS "${ALKEMIO_WORKSPACE_ROOT}/target/release/${_bridge_lib_name}")
+    set(_default_bridge_lib "${ALKEMIO_WORKSPACE_ROOT}/target/release/${_bridge_lib_name}")
+else()
+    set(_default_bridge_lib "${ALKEMIO_WORKSPACE_ROOT}/target/debug/${_bridge_lib_name}")
 endif()
 set(ALKEMIO_CPP_BRIDGE_LIB "${_default_bridge_lib}"
-    CACHE FILEPATH "Path to compiled libalkemio_cpp_bridge static library")
+    CACHE FILEPATH "Path to compiled alkemio-cpp-bridge static library")
 
 if(EXISTS "${ALKEMIO_CPP_BRIDGE_INCLUDE_DIR}/alkemio_cpp_bridge.h" AND EXISTS "${ALKEMIO_CPP_BRIDGE_LIB}")
     message(STATUS "Linking Alkemio Rust C++ bridge: ${ALKEMIO_CPP_BRIDGE_LIB}")
@@ -266,8 +277,13 @@ target_link_libraries(alkemio_app_qml PRIVATE
     alkemio_clarity_qmlplugin
 )
 
+set(ALKEMIO_APP_SOURCES src/main.cpp)
+if(WIN32)
+    list(APPEND ALKEMIO_APP_SOURCES packaging/windows/alkemio-desktop.rc)
+endif()
+
 qt_add_executable(alkemio-desktop
-    src/main.cpp
+    ${ALKEMIO_APP_SOURCES}
 )
 
 target_link_libraries(alkemio-desktop PRIVATE
@@ -285,7 +301,31 @@ if(WIN32)
     set_target_properties(alkemio-desktop PROPERTIES WIN32_EXECUTABLE TRUE)
 endif()
 
-install(TARGETS alkemio-desktop RUNTIME DESTINATION bin)
+include(GNUInstallDirs)
+install(TARGETS alkemio-desktop RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}")
+if(UNIX AND NOT APPLE)
+    install(FILES packaging/flatpak/io.alkem.Messenger.desktop
+        DESTINATION "${CMAKE_INSTALL_DATADIR}/applications")
+    install(FILES packaging/flatpak/io.alkem.Messenger.metainfo.xml
+        DESTINATION "${CMAKE_INSTALL_DATADIR}/metainfo")
+    install(FILES resources/branding/alkemio-icon-512.png
+        DESTINATION "${CMAKE_INSTALL_DATADIR}/icons/hicolor/512x512/apps"
+        RENAME io.alkem.Messenger.png)
+endif()
+
+# CPack configuration (Linux DEB + Windows WiX/NSIS/ZIP)
+set(CPACK_PACKAGE_NAME "alkemio-desktop")
+set(CPACK_PACKAGE_VENDOR "Alkemio")
+set(CPACK_PACKAGE_DESCRIPTION_SUMMARY "Fast, calm native desktop messenger for Alkemio")
+set(CPACK_PACKAGE_VERSION "${PROJECT_VERSION}")
+set(CPACK_PACKAGE_HOMEPAGE_URL "https://alkem.io")
+set(CPACK_PACKAGE_CONTACT "Alkemio Engineering <dev@alkem.io>")
+set(CPACK_DEBIAN_PACKAGE_SECTION "net")
+set(CPACK_DEBIAN_PACKAGE_SHLIBDEPS ON)
+set(CPACK_WIX_UPGRADE_GUID "4D1A5F3E-8E94-4F6B-9B7C-A9F5C2D1E801")
+set(CPACK_NSIS_DISPLAY_NAME "Alkemio Messenger")
+set(CPACK_NSIS_ENABLE_UNINSTALL_BEFORE_INSTALL ON)
+include(CPack)
 
 if(ALKEMIO_DESKTOP_BUILD_TESTS)
     add_executable(alkemio_desktop_cpp_tests
