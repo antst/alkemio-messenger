@@ -544,7 +544,7 @@ public struct SettingsSheetView: View {
                             .foregroundStyle(ClarityTokens.Colors.textPrimary)
                             .lineLimit(3)
                         Spacer()
-                        Button("Retry") {
+                        Button(ClarityStrings.actionRetry) {
                             Task { await store.loadAccountPrivacySettings() }
                         }
                         .buttonStyle(.bordered)
@@ -597,18 +597,18 @@ public struct SettingsSheetView: View {
                     HStack(spacing: ClarityTokens.Space.s8) {
                         ProgressView()
                             .controlSize(.small)
-                        Text("Loading account privacy…")
+                        Text(ClarityStrings.settingsAccountPrivacyLoading)
                             .font(ClarityTokens.Typography.caption.font)
                             .foregroundStyle(ClarityTokens.Colors.textSecondary)
                     }
                     .padding(.vertical, 4)
                 } else {
                     HStack {
-                        Text("Account privacy settings unavailable.")
+                        Text(ClarityStrings.settingsAccountPrivacyUnavailable)
                             .font(ClarityTokens.Typography.caption.font)
                             .foregroundStyle(ClarityTokens.Colors.textSecondary)
                         Spacer()
-                        Button("Try Again") {
+                        Button(ClarityStrings.actionTryAgain) {
                             Task { await store.loadAccountPrivacySettings() }
                         }
                         .buttonStyle(.bordered)

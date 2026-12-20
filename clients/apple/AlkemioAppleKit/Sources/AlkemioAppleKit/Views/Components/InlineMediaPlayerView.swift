@@ -1355,7 +1355,9 @@ public enum AttachmentFileActions {
     #if os(macOS)
     /// Marks a staged attachment copy with macOS LaunchServices quarantine metadata so Gatekeeper
     /// and LaunchServices treat every downloaded file as untrusted external content.
-    private static func applyQuarantineAttributes(to fileURL: URL) {
+    /// Fails closed (returns `false`) if quarantine metadata cannot be written.
+    @discardableResult
+    private static func applyQuarantineAttributes(to fileURL: URL) -> Bool {
         var mutableURL = fileURL
         var values = URLResourceValues()
         values.quarantineProperties = [
@@ -1363,7 +1365,13 @@ public enum AttachmentFileActions {
             kLSQuarantineAgentNameKey as String: "Alkemio",
             kLSQuarantineTimeStampKey as String: Date(),
         ]
-        try? mutableURL.setResourceValues(values)
+        do {
+            try mutableURL.setResourceValues(values)
+            return true
+        } catch {
+            NSLog("Alkemio: Failed to apply quarantine attributes to staged file %@: %@", fileURL.lastPathComponent, error.localizedDescription)
+            return false
+        }
     }
     #endif
 
@@ -1373,7 +1381,13 @@ public enum AttachmentFileActions {
         do {
             try fm.copyItem(at: cachedURL, to: tmp)
             #if os(macOS)
-            applyQuarantineAttributes(to: tmp)
+            guard applyQuarantineAttributes(to: tmp) else {
+                throw NSError(
+                    domain: "AlkemioAttachmentQuarantine",
+                    code: 1,
+                    userInfo: [NSLocalizedDescriptionKey: "Couldn't quarantine downloaded attachment."]
+                )
+            }
             #endif
             try? fm.setAttributes([.posixPermissions: NSNumber(value: Int16(0o444))], ofItemAtPath: tmp.path)
             try fm.moveItem(at: tmp, to: dest)
@@ -1505,10 +1519,20 @@ public enum AttachmentFileActions {
     public static func openStagedFileOnMac(
         _ fileURL: URL,
         opener: (URL) -> Bool = { NSWorkspace.shared.open($0) },
-        revealer: (URL) -> Void = { NSWorkspace.shared.activateFileViewerSelecting([$0]) }
+        revealer: (URL) -> Void = { NSWorkspace.shared.activateFileViewerSelecting([$0]) },
+        onBlockedExecutable: (() -> Void)? = nil
     ) -> Bool {
         if shouldRevealInsteadOfOpen(fileURL) {
             revealer(fileURL)
+            onBlockedExecutable?()
+            return true
+        }
+        // Fail-closed: verify quarantine attribute exists before auto-opening.
+        let quarantine = (try? fileURL.resourceValues(forKeys: [.quarantinePropertiesKey]))?.quarantineProperties
+        if quarantine == nil {
+            NSLog("Alkemio: Refusing to auto-open unquarantined file %@; revealing in Finder instead.", fileURL.lastPathComponent)
+            revealer(fileURL)
+            onBlockedExecutable?()
             return true
         }
         if opener(fileURL) {

@@ -71,6 +71,16 @@ public struct InspectorView: View {
         .background(ClarityTokens.Colors.surfaceSidebar)
     }
 
+    /// Pure thread subtitle helper (`in <chat> · 1 reply` / `in <chat> · N replies`).
+    public static func threadSubtitle(chatTitle: String, replyCount: Int) -> String {
+        if replyCount == 1 {
+            return ClarityStrings.threadSubtitleOne.replacingOccurrences(of: "{chat}", with: chatTitle)
+        }
+        return ClarityStrings.threadSubtitleMany
+            .replacingOccurrences(of: "{chat}", with: chatTitle)
+            .replacingOccurrences(of: "{count}", with: "\(replyCount)")
+    }
+
     private var inspectorHeader: some View {
         HStack(spacing: ClarityTokens.Space.s8) {
             if store.inspectorMode == .sharedMedia {
@@ -85,78 +95,61 @@ public struct InspectorView: View {
                 }
                 .buttonStyle(.plain)
                 .help("Back to Info")
+                .accessibilityLabel("Back to Info")
             }
-            Text(Self.headerTitle(for: store.inspectorMode, roomKind: store.selectedRoom?.kind))
-                .font(ClarityTokens.Typography.title.font)
-                .foregroundStyle(ClarityTokens.Colors.textPrimary)
-                .lineLimit(1)
+            VStack(alignment: .leading, spacing: 1) {
+                Text(Self.headerTitle(for: store.inspectorMode, roomKind: store.selectedRoom?.kind))
+                    .font(ClarityTokens.Typography.title.font)
+                    .foregroundStyle(ClarityTokens.Colors.textPrimary)
+                    .lineLimit(1)
+                if case .thread(let rootId) = store.inspectorMode {
+                    let replyCount = store.threadItems.filter { $0.id != rootId }.count
+                    let chatTitle = store.selectedRoom?.title ?? ClarityStrings.navChats
+                    Text(Self.threadSubtitle(chatTitle: chatTitle, replyCount: replyCount))
+                        .font(ClarityTokens.Typography.caption.font)
+                        .foregroundStyle(ClarityTokens.Colors.textSecondary)
+                        .lineLimit(1)
+                }
+            }
             Spacer()
             ClarityIconButton(
                 icon: .actionClose,
                 size: 15,
                 buttonSize: 28,
-                helpText: "Close"
+                helpText: ClarityStrings.inspectorClose
             ) {
                 store.inspectorMode = .none
             }
+            .accessibilityLabel(ClarityStrings.inspectorClose)
         }
         .padding(.horizontal, ClarityTokens.Space.s16)
         .frame(height: ClarityTokens.Layout.headerHeight)
     }
 
-    // MARK: - Thread Panel
+    // MARK: - Thread Panel (Rich Replies: Avatars, Media, Reactions & Actions)
 
     private func threadInspector(rootId: String) -> some View {
-        VStack(spacing: 0) {
+        let replies = store.threadItems.filter { $0.id != rootId }
+        return VStack(spacing: 0) {
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: ClarityTokens.Space.s12) {
                     if let root = store.activeThreadRootItem {
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text(store.displayName(for: root.senderId, fallback: root.senderName))
-                                .font(ClarityTokens.Typography.rowTitle.font)
-                                .foregroundStyle(ClarityTokens.Colors.textPrimary)
-                            RichMessageView(
-                                blocks: root.richBlocks,
-                                fallbackPlain: root.bodyPlain,
-                                fontSize: ClarityTokens.Typography.body.size
+                        threadMessageRow(root, isRoot: true)
+                            .padding(ClarityTokens.Space.s12)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(
+                                ClarityTokens.Colors.surfaceSelected,
+                                in: RoundedRectangle(cornerRadius: ClarityTokens.Radius.r10, style: .continuous)
                             )
-                        }
-                        .padding(ClarityTokens.Space.s12)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(
-                            ClarityTokens.Colors.surfaceSelected,
-                            in: RoundedRectangle(cornerRadius: ClarityTokens.Radius.r10, style: .continuous)
-                        )
 
                         Rectangle()
                             .fill(ClarityTokens.Colors.separator)
                             .frame(height: 1)
                     }
 
-                    ForEach(store.threadItems.filter { $0.id != rootId }, id: \.id) { reply in
-                        VStack(alignment: .leading, spacing: 3) {
-                            HStack(spacing: 6) {
-                                Text(store.displayName(for: reply.senderId, fallback: reply.senderName))
-                                    .font(ClarityTokens.Typography.rowTitle.font)
-                                    .foregroundStyle(ClarityTokens.Colors.textPrimary)
-                                Text(formatMessageTime(reply.timestampMs))
-                                    .font(ClarityTokens.Typography.caption.font)
-                                    .foregroundStyle(ClarityTokens.Colors.textTertiary)
-                            }
-                            if reply.isRedacted {
-                                Text("Message deleted")
-                                    .font(ClarityTokens.Typography.body.font)
-                                    .italic()
-                                    .foregroundStyle(ClarityTokens.Colors.textSecondary)
-                            } else {
-                                RichMessageView(
-                                    blocks: reply.richBlocks,
-                                    fallbackPlain: reply.bodyPlain,
-                                    fontSize: ClarityTokens.Typography.body.size
-                                )
-                            }
-                        }
-                        .padding(.vertical, 4)
+                    ForEach(replies, id: \.id) { reply in
+                        threadMessageRow(reply, isRoot: false)
+                            .padding(.vertical, 4)
                     }
                 }
                 .padding(ClarityTokens.Space.s16)
@@ -236,7 +229,7 @@ public struct InspectorView: View {
             }
 
             ComposerBar(
-                placeholder: threadStaged.isEmpty ? "Reply in thread…" : ClarityStrings.composerPlaceholderCaption,
+                placeholder: threadStaged.isEmpty ? ClarityStrings.threadReplyPlaceholder : ClarityStrings.composerPlaceholderCaption,
                 text: Binding(
                     get: { store.threadComposerText },
                     set: { store.onThreadComposerTextChanged($0) }
@@ -617,19 +610,19 @@ public struct InspectorView: View {
 
         // 4-Button Clarity Quick Action Bar
         quickActionBar {
-            quickActionButton(
-                icon: .callPhone,
-                label: "Call",
-                disabled: room.isVirtualContributor
-            ) {
-                Task { await store.startOrJoinCall(roomId: room.id, isVideo: false) }
-            }
-            quickActionButton(
-                icon: .callVideo,
-                label: "Video",
-                disabled: room.isVirtualContributor
-            ) {
-                Task { await store.startOrJoinCall(roomId: room.id, isVideo: true) }
+            if MessengerStore.canStartCall(in: room) {
+                quickActionButton(
+                    icon: .callPhone,
+                    label: "Call"
+                ) {
+                    Task { await store.startOrJoinCall(roomId: room.id, isVideo: false) }
+                }
+                quickActionButton(
+                    icon: .callVideo,
+                    label: "Video"
+                ) {
+                    Task { await store.startOrJoinCall(roomId: room.id, isVideo: true) }
+                }
             }
             quickActionButton(
                 icon: room.isMuted ? .actionMute : .actionUnmute,
@@ -1675,7 +1668,12 @@ public struct InspectorView: View {
                                 store: store,
                                 reuseByContentKey: true
                             ) else { return }
-                            if !AttachmentFileActions.openStagedFileOnMac(openURL),
+                            if !AttachmentFileActions.openStagedFileOnMac(
+                                openURL,
+                                onBlockedExecutable: {
+                                    store.errorBanner = ClarityStrings.filesBlockedExecutableToast
+                                }
+                            ),
                                store.sessionEpoch == capturedEpoch
                             {
                                 store.errorBanner = "Unable to open attachment"
@@ -1754,7 +1752,7 @@ public struct InspectorView: View {
                         Image(systemName: "link")
                             .font(.system(size: 11, weight: .semibold))
                             .foregroundStyle(ClarityTokens.Colors.accent)
-                        Text(item.urlDomain ?? item.url ?? "Link")
+                        Text(item.urlDomain ?? item.url ?? ClarityStrings.inspectorSharedLinkFallback)
                             .font(ClarityTokens.Typography.caption.font.weight(.semibold))
                             .foregroundStyle(ClarityTokens.Colors.accent)
                             .lineLimit(1)
@@ -1770,12 +1768,13 @@ public struct InspectorView: View {
                                     .contentShape(Rectangle())
                             }
                             .buttonStyle(.plain)
-                            .help("Open link in browser")
+                            .help(ClarityStrings.inspectorSharedOpenLink)
+                            .accessibilityLabel(ClarityStrings.inspectorSharedOpenLink)
                         }
                         Button {
                             store.jumpToMessage(id: item.messageId)
                         } label: {
-                            Text("Jump")
+                            Text(ClarityStrings.inspectorSharedJump)
                                 .font(ClarityTokens.Typography.badge.font)
                                 .foregroundStyle(ClarityTokens.Colors.textSecondary)
                                 .padding(.horizontal, 7)
@@ -1790,7 +1789,8 @@ public struct InspectorView: View {
                                 )
                         }
                         .buttonStyle(.plain)
-                        .help("Jump to message")
+                        .help(ClarityStrings.inspectorSharedJump)
+                        .accessibilityLabel(ClarityStrings.inspectorSharedJump)
                     }
 
                     if let rawUrl = item.url, let parsedUrl = normalizedExternalURL(rawUrl) {
@@ -1842,7 +1842,276 @@ public struct InspectorView: View {
     }
 
     private func formatByteSize(_ bytes: UInt64) -> String {
-        ByteCountFormatter.string(fromByteCount: Int64(bytes), countStyle: .file)
+        formatFileSizeLabel(bytes: bytes)
+    }
+
+    // MARK: - Rich Thread Row (Avatar + Rich Text + Media + Reactions + Context Actions)
+
+    @ViewBuilder
+    private func threadMessageRow(_ item: FfiTimelineItem, isRoot: Bool) -> some View {
+        let senderDisplay = store.displayName(for: item.senderId, fallback: item.senderName)
+        HStack(alignment: .top, spacing: ClarityTokens.Space.s8) {
+            AvatarView(
+                monogram: item.senderAvatarMonogram,
+                colorIndex: item.senderAvatarColorIndex,
+                avatarMxc: item.senderAvatarMxc,
+                size: 28,
+                store: store
+            )
+
+            VStack(alignment: .leading, spacing: 5) {
+                HStack(spacing: 6) {
+                    Text(senderDisplay)
+                        .font(ClarityTokens.Typography.rowTitle.font)
+                        .foregroundStyle(ClarityTokens.Colors.textPrimary)
+                        .lineLimit(1)
+                    Text(formatMessageTime(item.timestampMs))
+                        .font(ClarityTokens.Typography.badge.font)
+                        .foregroundStyle(ClarityTokens.Colors.textTertiary)
+                    if item.isEdited && !item.isRedacted {
+                        Text("edited")
+                            .font(ClarityTokens.Typography.badge.font)
+                            .foregroundStyle(ClarityTokens.Colors.textTertiary)
+                    }
+                    Spacer(minLength: 0)
+                }
+
+                if item.isRedacted {
+                    Text("Message deleted")
+                        .font(ClarityTokens.Typography.bodySmall.font)
+                        .italic()
+                        .foregroundStyle(ClarityTokens.Colors.textSecondary)
+                } else {
+                    if let mxc = item.mediaMxcUri {
+                        threadMediaAttachmentView(item: item, mxcUri: mxc)
+                    }
+
+                    let showText = !item.bodyPlain.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                        && (item.mediaMxcUri == nil || item.bodyPlain != item.mediaFilename)
+                    if showText {
+                        RichMessageView(
+                            blocks: item.richBlocks,
+                            fallbackPlain: item.bodyPlain,
+                            fontSize: ClarityTokens.Typography.bodySmall.size
+                        )
+                    }
+
+                    if !item.reactions.isEmpty {
+                        ClarityFlowLayout(horizontalSpacing: 5, verticalSpacing: 5) {
+                            ForEach(item.reactions, id: \.key) { group in
+                                Button {
+                                    Task { await store.toggleReaction(on: item, emoji: group.key) }
+                                } label: {
+                                    HStack(spacing: 4) {
+                                        Text(group.key)
+                                            .font(.system(size: 12))
+                                        Text("\(group.count)")
+                                            .font(ClarityTokens.Typography.badge.font)
+                                            .foregroundStyle(
+                                                group.reactedByMe
+                                                    ? ClarityTokens.Colors.accent
+                                                    : ClarityTokens.Colors.textSecondary
+                                            )
+                                    }
+                                    .padding(.horizontal, 7)
+                                    .padding(.vertical, 3)
+                                    .background(
+                                        group.reactedByMe
+                                            ? ClarityTokens.Colors.surfaceSelected
+                                            : ClarityTokens.Colors.surfaceRaised,
+                                        in: Capsule(style: .circular)
+                                    )
+                                    .overlay(
+                                        Capsule(style: .circular)
+                                            .strokeBorder(
+                                                group.reactedByMe
+                                                    ? ClarityTokens.Colors.accent.opacity(0.45)
+                                                    : ClarityTokens.Colors.separator,
+                                                lineWidth: 1
+                                            )
+                                    )
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityLabel("\(group.key) \(group.count)")
+                            }
+                        }
+                        .padding(.top, 2)
+                    }
+                }
+            }
+        }
+        .contextMenu {
+            if !item.isRedacted {
+                Button("React 👍") {
+                    Task { await store.toggleReaction(on: item, emoji: "👍") }
+                }
+                Button(ClarityStrings.timelineCopyMessage) {
+                    #if os(macOS)
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(item.bodyPlain, forType: .string)
+                    #endif
+                }
+                if !isRoot && item.senderId == store.myActorId {
+                    Divider()
+                    Button(ClarityStrings.timelineDeleteMessage, role: .destructive) {
+                        Task { await store.redact(item: item) }
+                    }
+                }
+            }
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("\(senderDisplay): \(item.isRedacted ? "Message deleted" : item.bodyPlain)")
+    }
+
+    @ViewBuilder
+    private func threadMediaAttachmentView(item: FfiTimelineItem, mxcUri: String) -> some View {
+        let mime = item.mediaMimeType ?? ""
+        if mime.hasPrefix("image/") || item.mediaKind == .image {
+            Button {
+                store.lightboxMedia = LightboxMediaItem(
+                    mxcUri: mxcUri,
+                    filename: item.mediaFilename,
+                    mimeType: item.mediaMimeType,
+                    isVideo: false,
+                    messageId: item.id,
+                    senderName: item.senderName,
+                    timestampMs: item.timestampMs
+                )
+            } label: {
+                CachedMediaImageView(
+                    mxcUri: mxcUri,
+                    maxWidth: 220,
+                    maxHeight: 150,
+                    store: store
+                )
+                .clipShape(RoundedRectangle(cornerRadius: ClarityTokens.Radius.r10, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: ClarityTokens.Radius.r10, style: .continuous)
+                        .strokeBorder(ClarityTokens.Colors.separator, lineWidth: 0.75)
+                )
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(item.mediaFilename ?? "Image attachment")
+        } else if mime.hasPrefix("video/") || item.mediaKind == .video {
+            Button {
+                store.lightboxMedia = LightboxMediaItem(
+                    mxcUri: mxcUri,
+                    filename: item.mediaFilename,
+                    mimeType: item.mediaMimeType,
+                    isVideo: true,
+                    messageId: item.id,
+                    senderName: item.senderName,
+                    timestampMs: item.timestampMs
+                )
+            } label: {
+                HStack(spacing: 8) {
+                    ZStack {
+                        RoundedRectangle(cornerRadius: ClarityTokens.Radius.r6, style: .continuous)
+                            .fill(ClarityTokens.Colors.surfaceSelected)
+                            .frame(width: 34, height: 34)
+                        Image(systemName: "play.fill")
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(ClarityTokens.Colors.accent)
+                    }
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(item.mediaFilename ?? "Video")
+                            .font(ClarityTokens.Typography.caption.font.weight(.medium))
+                            .foregroundStyle(ClarityTokens.Colors.textPrimary)
+                            .lineLimit(1)
+                        if let bytes = item.mediaSizeBytes, bytes > 0 {
+                            Text(formatFileSizeLabel(bytes: bytes))
+                                .font(ClarityTokens.Typography.badge.font)
+                                .foregroundStyle(ClarityTokens.Colors.textTertiary)
+                        }
+                    }
+                    Spacer(minLength: 4)
+                }
+                .padding(8)
+                .background(
+                    ClarityTokens.Colors.surfaceRaised,
+                    in: RoundedRectangle(cornerRadius: ClarityTokens.Radius.r10, style: .continuous)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: ClarityTokens.Radius.r10, style: .continuous)
+                        .strokeBorder(ClarityTokens.Colors.separator, lineWidth: 1)
+                )
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(item.mediaFilename ?? "Video attachment")
+        } else {
+            Button {
+                let capturedEpoch = store.sessionEpoch
+                Task { @MainActor in
+                    do {
+                        #if os(macOS)
+                        guard let openURL = try await AttachmentFileActions.resolveAndStageCopy(
+                            mxcUri: mxcUri,
+                            filename: item.mediaFilename,
+                            mimeType: item.mediaMimeType,
+                            store: store,
+                            reuseByContentKey: true
+                        ) else { return }
+                        if !AttachmentFileActions.openStagedFileOnMac(
+                            openURL,
+                            onBlockedExecutable: {
+                                store.errorBanner = ClarityStrings.filesBlockedExecutableToast
+                            }
+                        ),
+                           store.sessionEpoch == capturedEpoch
+                        {
+                            store.errorBanner = "Unable to open attachment"
+                        }
+                        #elseif canImport(UIKit)
+                        guard let openURL = try await AttachmentFileActions.resolveAndStageCopy(
+                            mxcUri: mxcUri,
+                            filename: item.mediaFilename,
+                            mimeType: item.mediaMimeType,
+                            store: store,
+                            reuseByContentKey: false
+                        ) else { return }
+                        _ = AttachmentFileActions.presentFileOnIOS(openURL)
+                        #endif
+                    } catch {
+                        if store.sessionEpoch == capturedEpoch {
+                            store.errorBanner = "Couldn't open file. \(UserFacingError.message(for: error))"
+                        }
+                    }
+                }
+            } label: {
+                HStack(spacing: 8) {
+                    ZStack {
+                        RoundedRectangle(cornerRadius: ClarityTokens.Radius.r6, style: .continuous)
+                            .fill(ClarityTokens.Colors.surfaceSelected)
+                            .frame(width: 32, height: 32)
+                        ClarityIconView(.composerFile, size: 14, lineWidth: 1.75)
+                            .foregroundStyle(ClarityTokens.Colors.accent)
+                    }
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(item.mediaFilename ?? "File")
+                            .font(ClarityTokens.Typography.caption.font.weight(.medium))
+                            .foregroundStyle(ClarityTokens.Colors.textPrimary)
+                            .lineLimit(1)
+                        if let bytes = item.mediaSizeBytes, bytes > 0 {
+                            Text(formatFileSizeLabel(bytes: bytes))
+                                .font(ClarityTokens.Typography.badge.font)
+                                .foregroundStyle(ClarityTokens.Colors.textTertiary)
+                        }
+                    }
+                    Spacer(minLength: 4)
+                }
+                .padding(8)
+                .background(
+                    ClarityTokens.Colors.surfaceRaised,
+                    in: RoundedRectangle(cornerRadius: ClarityTokens.Radius.r10, style: .continuous)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: ClarityTokens.Radius.r10, style: .continuous)
+                        .strokeBorder(ClarityTokens.Colors.separator, lineWidth: 1)
+                )
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(item.mediaFilename ?? "File attachment")
+        }
     }
 
     // MARK: - Server-Side Search

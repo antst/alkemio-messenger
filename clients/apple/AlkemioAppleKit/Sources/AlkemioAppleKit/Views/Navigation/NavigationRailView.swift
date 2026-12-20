@@ -78,8 +78,8 @@ public struct NavigationRailView: View {
                 }
             }
             .buttonStyle(.plain)
-            .help(ClarityStrings.navSettings)
-            .accessibilityLabel(ClarityStrings.navSettings)
+            .help(ClarityStrings.a11yOpenSettings)
+            .accessibilityLabel(ClarityStrings.a11yOpenSettings)
         }
         .padding(.vertical, 14)
         .frame(width: ClarityTokens.Layout.railWidth)

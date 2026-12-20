@@ -2,8 +2,10 @@ import AlkemioFFI
 import LiveKit
 import SwiftUI
 
-/// Top workspace banner shown when a peer rings the current user (`FfiCoreEvent.incomingCall`).
-public struct IncomingCallBannerView: View {
+/// Floating top-right incoming call card (`WP-UI6` single call surface).
+///
+/// Shown ONLY when a peer rings the current user (`store.incomingCall != nil`).
+public struct IncomingCallOverlayCard: View {
     public let ring: IncomingCallRing
     public let store: MessengerStore
 
@@ -13,420 +15,720 @@ public struct IncomingCallBannerView: View {
     }
 
     public var body: some View {
-        HStack(spacing: 12) {
-            Image(systemName: ring.isVideo ? "video.fill" : "phone.fill")
-                .font(.system(size: 16, weight: .semibold))
-                .foregroundStyle(.white)
-                .frame(width: 34, height: 34)
-                .background(Color.green, in: Circle())
+        VStack(alignment: .leading, spacing: ClarityTokens.Space.s12) {
+            HStack(spacing: ClarityTokens.Space.s12) {
+                AvatarView(
+                    monogram: UserFacingError.participantInitials(for: ring.callerName),
+                    colorIndex: UInt8(abs(ring.callerId.hashValue) % 8),
+                    avatarMxc: nil,
+                    size: 44,
+                    store: store
+                )
 
-            VStack(alignment: .leading, spacing: 2) {
-                HStack(spacing: 6) {
-                    Text(ring.callerName)
-                        .font(.subheadline.weight(.semibold))
-                    Text(ring.isVideo ? "Video Call" : "Audio Call")
-                        .font(.caption2.weight(.semibold))
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 2)
-                        .background(Color.accentColor, in: Capsule())
-                }
-                Text("Incoming call in \(ring.roomTitle)")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(
+                        ClarityStrings.callsIncoming.replacingOccurrences(
+                            of: "{name}",
+                            with: ring.callerName
+                        )
+                    )
+                    .font(ClarityTokens.Typography.rowTitle.font)
+                    .foregroundStyle(ClarityTokens.Colors.textPrimary)
                     .lineLimit(1)
-            }
 
-            Spacer()
-
-            Button {
-                Task { await store.acceptIncomingCall(asVideo: false) }
-            } label: {
-                Label("Accept Audio", systemImage: "phone.fill")
-                    .font(.caption.weight(.semibold))
-            }
-            .buttonStyle(.borderedProminent)
-            .tint(.green)
-            .controlSize(.small)
-
-            if ring.isVideo {
-                Button {
-                    Task { await store.acceptIncomingCall(asVideo: true) }
-                } label: {
-                    Label("Accept Video", systemImage: "video.fill")
-                        .font(.caption.weight(.semibold))
+                    Text(ring.roomTitle)
+                        .font(ClarityTokens.Typography.caption.font)
+                        .foregroundStyle(ClarityTokens.Colors.textSecondary)
+                        .lineLimit(1)
                 }
-                .buttonStyle(.borderedProminent)
-                .tint(.accentColor)
-                .controlSize(.small)
+
+                Spacer(minLength: 4)
             }
 
-            Button(role: .destructive) {
-                Task { await store.declineIncomingCall() }
-            } label: {
-                Label("Decline", systemImage: "phone.down.fill")
-                    .font(.caption.weight(.semibold))
+            HStack(spacing: ClarityTokens.Space.s8) {
+                Button {
+                    Task { await store.acceptIncomingCall(asVideo: false) }
+                } label: {
+                    HStack(spacing: 5) {
+                        ClarityIconView(.callPhone, size: 13.5, lineWidth: 1.9)
+                        Text(ClarityStrings.callsAccept)
+                            .font(ClarityTokens.Typography.caption.font.weight(.semibold))
+                    }
+                    .foregroundStyle(.white)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 7)
+                    .background(
+                        ClarityTokens.Colors.success,
+                        in: RoundedRectangle(cornerRadius: ClarityTokens.Radius.r10, style: .continuous)
+                    )
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(ClarityStrings.callsAccept)
+
+                if ring.isVideo {
+                    Button {
+                        Task { await store.acceptIncomingCall(asVideo: true) }
+                    } label: {
+                        HStack(spacing: 5) {
+                            ClarityIconView(.callVideo, size: 13.5, lineWidth: 1.9)
+                            Text(ClarityStrings.callsAcceptVideo)
+                                .font(ClarityTokens.Typography.caption.font.weight(.semibold))
+                        }
+                        .foregroundStyle(ClarityTokens.Colors.textOnAccent)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 7)
+                        .background(
+                            ClarityTokens.Colors.accent,
+                            in: RoundedRectangle(cornerRadius: ClarityTokens.Radius.r10, style: .continuous)
+                        )
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(ClarityStrings.callsAcceptVideo)
+                }
+
+                Button(role: .destructive) {
+                    Task { await store.declineIncomingCall() }
+                } label: {
+                    HStack(spacing: 5) {
+                        ClarityIconView(.callPhoneOff, size: 13.5, lineWidth: 1.9)
+                        Text(ClarityStrings.callsDecline)
+                            .font(ClarityTokens.Typography.caption.font.weight(.semibold))
+                    }
+                    .foregroundStyle(ClarityTokens.Colors.danger)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 7)
+                    .background(
+                        ClarityTokens.Colors.danger.opacity(0.14),
+                        in: RoundedRectangle(cornerRadius: ClarityTokens.Radius.r10, style: .continuous)
+                    )
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(ClarityStrings.callsDecline)
             }
-            .buttonStyle(.bordered)
-            .controlSize(.small)
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 9)
-        .background(Color.green.opacity(0.14))
+        .padding(ClarityTokens.Space.s16)
+        .frame(width: 316)
+        .background(
+            ClarityTokens.Colors.surfaceOverlay,
+            in: RoundedRectangle(cornerRadius: ClarityTokens.Radius.r14, style: .continuous)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: ClarityTokens.Radius.r14, style: .continuous)
+                .strokeBorder(ClarityTokens.Colors.separator, lineWidth: 1)
+        )
+        .shadow(
+            color: ClarityTokens.Elevation.e2.color,
+            radius: ClarityTokens.Elevation.e2.radius,
+            x: ClarityTokens.Elevation.e2.x,
+            y: ClarityTokens.Elevation.e2.y
+        )
     }
 }
 
-/// Persistent compact bar shown at the top of the workspace while in a call when the Call Stage
-/// is minimized so the user can navigate other chats and jump right back in.
-public struct ActiveCallBannerBar: View {
-    public let session: ActiveCallSession
-    public let store: MessengerStore
+public typealias IncomingCallBannerView = IncomingCallOverlayCard
 
-    public init(session: ActiveCallSession, store: MessengerStore) {
+/// Compact minimized call card pinned to the bottom of the chat sidebar when
+/// `resolveCallSurface(hasActiveCall:stageExpanded:) == .minimizedCard`.
+///
+/// Survives room navigation and replaces the old full-width shell `ActiveCallBannerBar`.
+public struct MinimizedCallSidebarCard: View {
+    public let session: ActiveCallSession
+    @Bindable var store: MessengerStore
+    private let fixedElapsedSeconds: UInt64?
+
+    public init(
+        session: ActiveCallSession,
+        store: MessengerStore,
+        fixedElapsedSeconds: UInt64? = nil
+    ) {
         self.session = session
         self.store = store
+        self.fixedElapsedSeconds = fixedElapsedSeconds
     }
 
     public var body: some View {
-        HStack(spacing: 12) {
-            Circle()
-                .fill(statusColor)
-                .frame(width: 9, height: 9)
+        VStack(alignment: .leading, spacing: ClarityTokens.Space.s8) {
+            HStack(spacing: ClarityTokens.Space.s8) {
+                Circle()
+                    .fill(statusColor)
+                    .frame(width: 8, height: 8)
 
-            Text(statusText)
-                .font(.caption.weight(.semibold))
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(session.roomTitle)
+                        .font(ClarityTokens.Typography.rowTitle.font)
+                        .foregroundStyle(ClarityTokens.Colors.textPrimary)
+                        .lineLimit(1)
 
-            if let share = store.activeScreenShareSource {
-                Label("Sharing \(share.title)", systemImage: "rectangle.inset.filled.and.person.filled")
-                    .font(.caption)
-                    .foregroundStyle(.orange)
-                    .lineLimit(1)
+                    if let fixedElapsedSeconds {
+                        Text(statusSubtitle(elapsedSeconds: fixedElapsedSeconds))
+                            .font(ClarityTokens.Typography.caption.font.monospacedDigit())
+                            .foregroundStyle(ClarityTokens.Colors.textSecondary)
+                            .lineLimit(1)
+                    } else {
+                        SwiftUI.TimelineView(.periodic(from: .now, by: 1.0)) { context in
+                            let elapsed = UInt64(max(0, context.date.timeIntervalSince(session.startedAt)))
+                            Text(statusSubtitle(elapsedSeconds: elapsed))
+                                .font(ClarityTokens.Typography.caption.font.monospacedDigit())
+                                .foregroundStyle(ClarityTokens.Colors.textSecondary)
+                                .lineLimit(1)
+                        }
+                    }
+                }
+
+                Spacer(minLength: 4)
+
+                Button {
+                    store.showCallStage = true
+                } label: {
+                    Text(ClarityStrings.callsExpandStage)
+                        .font(ClarityTokens.Typography.badge.font.weight(.semibold))
+                        .foregroundStyle(ClarityTokens.Colors.accent)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(
+                            ClarityTokens.Colors.surfaceSelected,
+                            in: Capsule(style: .circular)
+                        )
+                }
+                .buttonStyle(.plain)
+                .help(ClarityStrings.callsExpandStage)
+                .accessibilityLabel(ClarityStrings.callsExpandStage)
             }
 
-            Spacer()
+            HStack(spacing: ClarityTokens.Space.s8) {
+                Button {
+                    Task { await store.toggleCallMic() }
+                } label: {
+                    HStack(spacing: 5) {
+                        ClarityIconView(
+                            store.isCallMicEnabled ? .composerMic : .composerMicOff,
+                            size: 13.5,
+                            lineWidth: 1.8
+                        )
+                        Text(store.isCallMicEnabled ? ClarityStrings.callsMuteMic : ClarityStrings.callsUnmuteMic)
+                            .font(ClarityTokens.Typography.badge.font)
+                            .lineLimit(1)
+                    }
+                    .foregroundStyle(
+                        store.isCallMicEnabled
+                            ? ClarityTokens.Colors.textPrimary
+                            : ClarityTokens.Colors.danger
+                    )
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 5)
+                    .background(
+                        ClarityTokens.Colors.surfaceCanvas,
+                        in: RoundedRectangle(cornerRadius: ClarityTokens.Radius.r6, style: .continuous)
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: ClarityTokens.Radius.r6, style: .continuous)
+                            .strokeBorder(ClarityTokens.Colors.separator, lineWidth: 1)
+                    )
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(
+                    store.isCallMicEnabled ? ClarityStrings.callsMuteMic : ClarityStrings.callsUnmuteMic
+                )
 
-            Button {
-                Task { await store.toggleCallMic() }
-            } label: {
-                Image(systemName: store.isCallMicEnabled ? "mic.fill" : "mic.slash.fill")
-                    .font(.caption)
-                    .foregroundStyle(store.isCallMicEnabled ? Color.primary : Color.red)
+                Button(role: .destructive) {
+                    Task { await store.leaveActiveCall() }
+                } label: {
+                    HStack(spacing: 5) {
+                        ClarityIconView(.callPhoneOff, size: 13.5, lineWidth: 1.8)
+                        Text(ClarityStrings.callsLeave)
+                            .font(ClarityTokens.Typography.badge.font.weight(.semibold))
+                    }
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 5)
+                    .background(
+                        ClarityTokens.Colors.danger,
+                        in: RoundedRectangle(cornerRadius: ClarityTokens.Radius.r6, style: .continuous)
+                    )
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(ClarityStrings.callsLeave)
             }
-            .buttonStyle(.bordered)
-            .controlSize(.small)
-            .help(store.isCallMicEnabled ? "Mute microphone" : "Unmute microphone")
-
-            Button(store.showCallStage ? "Minimize" : "Show Call") {
-                store.showCallStage.toggle()
-            }
-            .buttonStyle(.borderedProminent)
-            .controlSize(.small)
-
-            Button(role: .destructive) {
-                Task { await store.leaveActiveCall() }
-            } label: {
-                Label("Leave", systemImage: "phone.down.fill")
-                    .font(.caption.weight(.semibold))
-            }
-            .buttonStyle(.bordered)
-            .controlSize(.small)
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 7)
-        .background(Color.accentColor.opacity(0.12))
+        .padding(ClarityTokens.Space.s12)
+        .background(
+            ClarityTokens.Colors.surfaceRaised,
+            in: RoundedRectangle(cornerRadius: ClarityTokens.Radius.r10, style: .continuous)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: ClarityTokens.Radius.r10, style: .continuous)
+                .strokeBorder(ClarityTokens.Colors.separator, lineWidth: 1)
+        )
+        .padding(.horizontal, ClarityTokens.Space.s12)
+        .padding(.vertical, ClarityTokens.Space.s8)
     }
 
     private var statusColor: Color {
         switch store.callConnectionState {
-        case .connected: return .green
-        case .connecting, .reconnecting: return .orange
-        case .failed: return .red
-        case .disconnected: return .secondary
+        case .connected: return ClarityTokens.Colors.success
+        case .connecting, .reconnecting: return ClarityTokens.Colors.warning
+        case .failed: return ClarityTokens.Colors.danger
+        case .disconnected: return ClarityTokens.Colors.textTertiary
         }
     }
 
-    private var statusText: String {
+    private func statusSubtitle(elapsedSeconds: UInt64) -> String {
         switch store.callConnectionState {
         case .connecting:
-            return "Connecting to \(session.roomTitle)…"
-        case .reconnecting:
-            return "Reconnecting to \(session.roomTitle)…"
+            return ClarityStrings.settingsConnectionConnecting
+        case .reconnecting, .failed:
+            return ClarityStrings.callsInterrupted
         case .connected:
-            let count = max(1, store.callParticipants.count)
-            return "In call · \(session.roomTitle) (\(count))"
-        case .failed(let msg):
-            return "Call error · \(msg)"
+            return formatCallElapsedDuration(elapsedSecs: elapsedSeconds)
         case .disconnected:
-            return "Call ended"
+            return ClarityStrings.callsLeave
         }
     }
 }
 
-/// Full LiveKit Call Stage with participant video grid, remote screen-share focus stage,
-/// Teams-style active screen-share bar, macOS audio device switcher, and call controls.
+/// Full Alkemio Clarity Calls Stage (`WP-UI6`).
+///
+/// Features:
+/// - Full `surfaceStage` dark canvas with top-left room+timer chip and top-right `"Back to chat"` button
+/// - `16:9` radius-12 tiles laid out via shared Rust `computeCallGridColumns` (Grid / Speaker / Share focus)
+/// - `72 pt` avatar on softly tinted dark surface when camera is off; local name always `"You"` via `normalizeCallParticipantName`
+/// - Animated `2 pt` `success` speaking ring with soft glow (honoring `@Environment(\.accessibilityReduceMotion)`)
+/// - Single bottom-centre floating `surfaceHud` capsule (`44 pt` circular controls + ONE red `"Leave"` pill)
+///   that auto-hides after 3s when video is showing and reveals on hover/focus.
 public struct CallStageView: View {
     @Bindable var store: MessengerStore
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
     @State private var screenShareFillMode: Bool = false
+    @State private var showParticipantsPopover: Bool = false
+    @State private var isHudVisible: Bool = true
+    @State private var isHudHovered: Bool = false
+    @State private var hudAutoHideTask: Task<Void, Never>?
 
-    public init(store: MessengerStore) {
+    private let fixedElapsedSeconds: UInt64?
+
+    public init(store: MessengerStore, fixedElapsedSeconds: UInt64? = nil) {
         self.store = store
-    }
-
-    public var body: some View {
-        VStack(spacing: 0) {
-            stageHeader
-            Divider()
-
-            if let shareSource = store.activeScreenShareSource {
-                localSharingStatusBar(source: shareSource)
-                Divider()
-            }
-
-            stageContent
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .background(Color.black.opacity(0.92))
-
-            Divider()
-            controlDock
-        }
-    }
-
-    private var stageHeader: some View {
-        HStack(spacing: 10) {
-            Image(systemName: "video.fill")
-                .foregroundStyle(Color.accentColor)
-            VStack(alignment: .leading, spacing: 1) {
-                Text(store.activeCall?.roomTitle ?? "Call")
-                    .font(.headline)
-                Text(connectionSubtitle)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
-            Spacer()
-            Button {
-                store.showCallStage = false
-            } label: {
-                Label("Back to Chat", systemImage: "bubble.left.and.bubble.right")
-                    .font(.caption)
-            }
-            .buttonStyle(.bordered)
-            .controlSize(.small)
-        }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 10)
-        .background(.bar)
-    }
-
-    private var connectionSubtitle: String {
-        switch store.callConnectionState {
-        case .connecting: return "Connecting…"
-        case .reconnecting: return "Reconnecting…"
-        case .connected:
-            let n = max(1, store.callParticipants.count)
-            return n == 1 ? "1 participant" : "\(n) participants"
-        case .failed(let msg): return "Failed: \(msg)"
-        case .disconnected: return "Disconnected"
-        }
-    }
-
-    private func localSharingStatusBar(source: ScreenShareSourceDescriptor) -> some View {
-        HStack(spacing: 10) {
-            Image(systemName: "rectangle.inset.filled.and.person.filled")
-                .foregroundStyle(.orange)
-            Text("You are sharing: \(source.title)")
-                .font(.caption.weight(.semibold))
-                .lineLimit(1)
-            Spacer()
-            Button("Switch Source…") {
-                store.showScreenSharePicker = true
-            }
-            .buttonStyle(.bordered)
-            .controlSize(.small)
-
-            Button("Stop Sharing", role: .destructive) {
-                Task { await store.stopScreenShare() }
-            }
-            .buttonStyle(.borderedProminent)
-            .tint(.red)
-            .controlSize(.small)
-        }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 8)
-        .background(Color.orange.opacity(0.14))
+        self.fixedElapsedSeconds = fixedElapsedSeconds
     }
 
     private var activeScreenSharePresenter: CallParticipantState? {
-        // Prefer remote participant's screen share; fall back to local screen share preview.
         store.callParticipants.first(where: { !$0.isLocal && $0.screenShareVideoTrack != nil })
             ?? store.callParticipants.first(where: { $0.screenShareVideoTrack != nil })
     }
 
+    private var isAnyVideoShowing: Bool {
+        store.activeScreenShareSource != nil
+            || store.callParticipants.contains(where: {
+                $0.cameraVideoTrack != nil || $0.screenShareVideoTrack != nil
+            })
+    }
+
+    private var effectiveLayoutMode: FfiCallLayoutMode {
+        if activeScreenSharePresenter != nil || store.activeScreenShareSource != nil {
+            return store.callLayoutMode == .grid ? .grid : .shareFocus
+        }
+        return store.callLayoutMode == .shareFocus ? .grid : store.callLayoutMode
+    }
+
+    public var body: some View {
+        ZStack {
+            ClarityTokens.Colors.surfaceStage
+                .ignoresSafeArea()
+
+            // Main participant stage (Grid / Speaker / Share Focus)
+            stageContent
+                .padding(.top, 64)
+                .padding(.bottom, 86)
+                .padding(.horizontal, 20)
+
+            // Top overlay bar: left room+timer chip, right "Back to chat"
+            VStack {
+                topOverlayBar
+                    .padding(.horizontal, 20)
+                    .padding(.top, 16)
+                Spacer()
+            }
+
+            // Single bottom-centre floating HUD capsule
+            VStack {
+                Spacer()
+                floatingControlHud
+                    .padding(.bottom, 22)
+                    .opacity(isHudVisible ? 1 : 0)
+                    .allowsHitTesting(isHudVisible)
+                    .animation(reduceMotion ? nil : .easeInOut(duration: 0.2), value: isHudVisible)
+            }
+        }
+        .onHover { hovering in
+            if hovering {
+                revealHudAndScheduleAutoHide()
+            }
+        }
+        .onAppear {
+            revealHudAndScheduleAutoHide()
+        }
+        .onDisappear {
+            hudAutoHideTask?.cancel()
+            hudAutoHideTask = nil
+        }
+    }
+
+    // MARK: - Top Overlay Bar (No duplicate header, no second Leave button)
+
+    private var topOverlayBar: some View {
+        HStack(spacing: ClarityTokens.Space.s12) {
+            HStack(spacing: ClarityTokens.Space.s8) {
+                Circle()
+                    .fill(connectionDotColor)
+                    .frame(width: 8, height: 8)
+
+                Text(store.activeCall?.roomTitle ?? ClarityStrings.appName)
+                    .font(ClarityTokens.Typography.rowTitle.font)
+                    .foregroundStyle(.white)
+                    .lineLimit(1)
+
+                Text("·")
+                    .foregroundStyle(Color.white.opacity(0.45))
+
+                if let fixedElapsedSeconds {
+                    Text(stageStatusText(elapsedSeconds: fixedElapsedSeconds))
+                        .font(ClarityTokens.Typography.caption.font.monospacedDigit())
+                        .foregroundStyle(Color.white.opacity(0.82))
+                } else {
+                    SwiftUI.TimelineView(.periodic(from: .now, by: 1.0)) { context in
+                        let started = store.activeCall?.startedAt ?? context.date
+                        let elapsed = UInt64(max(0, context.date.timeIntervalSince(started)))
+                        Text(stageStatusText(elapsedSeconds: elapsed))
+                            .font(ClarityTokens.Typography.caption.font.monospacedDigit())
+                            .foregroundStyle(Color.white.opacity(0.82))
+                    }
+                }
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 8)
+            .background(ClarityTokens.Colors.surfaceHud, in: Capsule(style: .circular))
+            .overlay(
+                Capsule(style: .circular)
+                    .strokeBorder(Color.white.opacity(0.12), lineWidth: 1)
+            )
+
+            Spacer()
+
+            Button {
+                store.showCallStage = false
+            } label: {
+                HStack(spacing: 6) {
+                    ClarityIconView(.navChats, size: 14, lineWidth: 1.8)
+                    Text(ClarityStrings.callsBackToChat)
+                        .font(ClarityTokens.Typography.caption.font.weight(.semibold))
+                }
+                .foregroundStyle(.white)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 8)
+                .background(ClarityTokens.Colors.surfaceHud, in: Capsule(style: .circular))
+                .overlay(
+                    Capsule(style: .circular)
+                        .strokeBorder(Color.white.opacity(0.12), lineWidth: 1)
+                )
+            }
+            .buttonStyle(.plain)
+            .help(ClarityStrings.callsBackToChat)
+            .accessibilityLabel(ClarityStrings.callsBackToChat)
+        }
+    }
+
+    private var connectionDotColor: Color {
+        switch store.callConnectionState {
+        case .connected: return ClarityTokens.Colors.success
+        case .connecting, .reconnecting: return ClarityTokens.Colors.warning
+        case .failed: return ClarityTokens.Colors.danger
+        case .disconnected: return Color.white.opacity(0.4)
+        }
+    }
+
+    private func stageStatusText(elapsedSeconds: UInt64) -> String {
+        switch store.callConnectionState {
+        case .connecting:
+            return ClarityStrings.settingsConnectionConnecting
+        case .reconnecting, .failed:
+            return ClarityStrings.callsInterrupted
+        case .connected:
+            return formatCallElapsedDuration(elapsedSecs: elapsedSeconds)
+        case .disconnected:
+            return ClarityStrings.settingsConnectionOffline
+        }
+    }
+
+    // MARK: - Stage Content (Grid / Speaker / Share Focus)
+
     @ViewBuilder
     private var stageContent: some View {
-        if let presenter = activeScreenSharePresenter, let track = presenter.screenShareVideoTrack {
-            VStack(spacing: 10) {
-                ZStack(alignment: .topTrailing) {
-                    SwiftUIVideoView(track, layoutMode: screenShareFillMode ? .fill : .fit)
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        .background(Color.black)
-                        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-
-                    HStack(spacing: 8) {
-                        Text("\(presenter.name) is sharing")
-                            .font(.caption2.weight(.semibold))
-                            .foregroundStyle(.white)
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 4)
-                            .background(Color.black.opacity(0.65), in: Capsule())
-
-                        Button {
-                            screenShareFillMode.toggle()
-                        } label: {
-                            Image(systemName: screenShareFillMode
-                                  ? "arrow.down.right.and.arrow.up.left"
-                                  : "arrow.up.left.and.arrow.down.right")
-                                .font(.caption)
-                                .foregroundStyle(.white)
-                                .padding(6)
-                                .background(Color.black.opacity(0.65), in: Circle())
-                        }
-                        .buttonStyle(.plain)
-                        .help(screenShareFillMode ? "Fit screen share" : "Fill screen share")
-                    }
-                    .padding(10)
-                }
-
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 10) {
-                        ForEach(store.callParticipants) { participant in
-                            participantTile(participant, compact: true)
-                                .frame(width: 170, height: 106)
-                        }
-                    }
-                    .padding(.horizontal, 4)
-                }
-                .frame(height: 112)
-            }
-            .padding(14)
+        if effectiveLayoutMode == .shareFocus,
+           let shareFocus = resolveShareFocusView()
+        {
+            shareFocus
         } else if store.callParticipants.isEmpty {
-            VStack(spacing: 10) {
+            VStack(spacing: ClarityTokens.Space.s12) {
                 ProgressView()
                     .tint(.white)
-                Text("Waiting for participants…")
-                    .font(.subheadline)
-                    .foregroundStyle(.white.opacity(0.8))
+                Text(ClarityStrings.settingsConnectionConnecting)
+                    .font(ClarityTokens.Typography.bodySmall.font)
+                    .foregroundStyle(Color.white.opacity(0.75))
             }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else if effectiveLayoutMode == .speaker {
+            speakerLayout
         } else {
-            ScrollView {
-                LazyVGrid(
-                    columns: [GridItem(.adaptive(minimum: 240, maximum: 420), spacing: 12)],
-                    spacing: 12
-                ) {
-                    ForEach(store.callParticipants) { participant in
-                        participantTile(participant, compact: false)
-                            .frame(minHeight: 190)
-                    }
+            gridLayout
+        }
+    }
+
+    private var gridLayout: some View {
+        let count = UInt32(max(1, store.callParticipants.count))
+        let colCount = Int(max(1, computeCallGridColumns(participantCount: count, layoutMode: .grid)))
+        let rowCount = max(1, Int(ceil(Double(store.callParticipants.count) / Double(colCount))))
+        let spacing: CGFloat = 14
+
+        return GeometryReader { geo in
+            let availW = max(120, geo.size.width - 8)
+            let availH = max(120, geo.size.height - 8)
+            let maxTileW = (availW - spacing * CGFloat(colCount - 1)) / CGFloat(colCount)
+            let maxTileH = (availH - spacing * CGFloat(rowCount - 1)) / CGFloat(rowCount)
+            let tileW = max(120, min(maxTileW, maxTileH * (16.0 / 9.0)))
+            let tileH = tileW * (9.0 / 16.0)
+            let columns = Array(
+                repeating: GridItem(.fixed(tileW), spacing: spacing),
+                count: colCount
+            )
+
+            LazyVGrid(columns: columns, spacing: spacing) {
+                ForEach(store.callParticipants) { participant in
+                    participantTile(participant, compact: false)
+                        .frame(width: tileW, height: tileH)
                 }
-                .padding(16)
+            }
+            .frame(width: geo.size.width, height: geo.size.height, alignment: .center)
+        }
+    }
+
+    private var speakerLayout: some View {
+        let featured = store.callParticipants.first(where: { $0.isSpeaking })
+            ?? store.callParticipants.first(where: { !$0.isLocal })
+            ?? store.callParticipants.first
+        let others = store.callParticipants.filter { $0.id != featured?.id }
+
+        return VStack(spacing: 14) {
+            if let featured {
+                participantTile(featured, compact: false)
+                    .aspectRatio(16.0 / 9.0, contentMode: .fit)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+
+            if !others.isEmpty {
+                participantFilmstrip(others)
             }
         }
     }
 
+    private func resolveShareFocusView() -> AnyView? {
+        if let presenter = activeScreenSharePresenter, let track = presenter.screenShareVideoTrack {
+            let bannerLabel: String
+            if presenter.isLocal, let source = store.activeScreenShareSource {
+                bannerLabel = ClarityStrings.callsYouAreSharing.replacingOccurrences(of: "{title}", with: source.title)
+            } else {
+                let displayName = normalizeCallParticipantName(rawName: presenter.name, isLocal: presenter.isLocal)
+                bannerLabel = "\(displayName) is sharing"
+            }
+            return AnyView(
+                VStack(spacing: 14) {
+                    ZStack(alignment: .topLeading) {
+                        SwiftUIVideoView(track, layoutMode: screenShareFillMode ? .fill : .fit)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                            .background(Color.black)
+                            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                    .strokeBorder(Color.white.opacity(0.14), lineWidth: 1)
+                            )
+
+                        shareOverlayHeader(bannerLabel: bannerLabel, showFitToggle: true)
+                    }
+
+                    participantFilmstrip(store.callParticipants)
+                }
+            )
+        }
+
+        if let source = store.activeScreenShareSource {
+            let bannerLabel = ClarityStrings.callsYouAreSharing.replacingOccurrences(of: "{title}", with: source.title)
+            return AnyView(
+                VStack(spacing: 14) {
+                    ZStack(alignment: .topLeading) {
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .fill(Color.white.opacity(0.06))
+                            .overlay {
+                                VStack(spacing: ClarityTokens.Space.s12) {
+                                    ClarityIconView(.callScreenShare, size: 42, lineWidth: 1.5)
+                                        .foregroundStyle(ClarityTokens.Colors.accent)
+                                    Text(bannerLabel)
+                                        .font(ClarityTokens.Typography.title.font)
+                                        .foregroundStyle(.white)
+                                    Button(ClarityStrings.callsStopSharing, role: .destructive) {
+                                        Task { await store.stopScreenShare() }
+                                    }
+                                    .buttonStyle(.borderedProminent)
+                                    .tint(ClarityTokens.Colors.danger)
+                                    .controlSize(.small)
+                                }
+                            }
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                    .strokeBorder(ClarityTokens.Colors.accent.opacity(0.45), lineWidth: 1.5)
+                            )
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+                        shareOverlayHeader(bannerLabel: bannerLabel, showFitToggle: false)
+                    }
+
+                    participantFilmstrip(store.callParticipants)
+                }
+            )
+        }
+
+        return nil
+    }
+
+    private func shareOverlayHeader(bannerLabel: String, showFitToggle: Bool) -> some View {
+        HStack(spacing: ClarityTokens.Space.s8) {
+            HStack(spacing: 6) {
+                Circle()
+                    .fill(ClarityTokens.Colors.accent)
+                    .frame(width: 7, height: 7)
+                Text(bannerLabel)
+                    .font(ClarityTokens.Typography.caption.font.weight(.semibold))
+                    .foregroundStyle(.white)
+                    .lineLimit(1)
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 5)
+            .background(ClarityTokens.Colors.surfaceHud, in: Capsule(style: .circular))
+
+            Spacer()
+
+            if showFitToggle {
+                Button {
+                    screenShareFillMode.toggle()
+                } label: {
+                    Image(
+                        systemName: screenShareFillMode
+                            ? "arrow.down.right.and.arrow.up.left"
+                            : "arrow.up.left.and.arrow.down.right"
+                    )
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .frame(width: 28, height: 28)
+                    .background(ClarityTokens.Colors.surfaceHud, in: Circle())
+                }
+                .buttonStyle(.plain)
+                .help(screenShareFillMode ? "Fit screen share" : "Fill screen share")
+            }
+        }
+        .padding(12)
+    }
+
+    private func participantFilmstrip(_ participants: [CallParticipantState]) -> some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 10) {
+                ForEach(participants) { participant in
+                    participantTile(participant, compact: true)
+                        .frame(width: 176, height: 99)
+                }
+            }
+            .padding(.horizontal, 2)
+        }
+        .frame(height: 104)
+    }
+
+    // MARK: - Participant Tile (16:9, radius 12, 72 pt avatar, speaking ring)
+
     private func participantTile(_ participant: CallParticipantState, compact: Bool) -> some View {
-        ZStack(alignment: .bottomLeading) {
+        let displayName = normalizeCallParticipantName(
+            rawName: participant.name,
+            isLocal: participant.isLocal
+        )
+        let avatarColorIdx = UInt8(abs(participant.id.hashValue) % 8)
+        let ringColor = participant.isSpeaking
+            ? ClarityTokens.Colors.success
+            : Color.white.opacity(0.12)
+
+        return ZStack(alignment: .bottomLeading) {
             RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .fill(Color.white.opacity(0.08))
+                .fill(Color.white.opacity(0.06))
 
             if let track = participant.cameraVideoTrack {
                 SwiftUIVideoView(track, layoutMode: .fill)
                     .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
             } else {
-                VStack(spacing: 8) {
-                    Circle()
-                        .fill(Color.accentColor.opacity(0.32))
-                        .frame(width: compact ? 42 : 64, height: compact ? 42 : 64)
-                        .overlay {
-                            Text(UserFacingError.participantInitials(for: participant.name))
-                                .font(.system(size: compact ? 15 : 22, weight: .semibold, design: .rounded))
-                                .foregroundStyle(.white)
-                        }
+                ZStack {
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .fill(ClarityTokens.Colors.accent.opacity(0.10))
+                    AvatarView(
+                        monogram: UserFacingError.participantInitials(for: displayName),
+                        colorIndex: avatarColorIdx,
+                        avatarMxc: nil,
+                        size: compact ? 44 : 72,
+                        store: store
+                    )
                 }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
 
-            HStack(spacing: 6) {
+            // Bottom-left name chip
+            HStack(spacing: 5) {
                 if participant.isMuted {
-                    Image(systemName: "mic.slash.fill")
-                        .font(.caption2)
-                        .foregroundStyle(.red)
+                    ClarityIconView(.composerMicOff, size: 11, lineWidth: 2)
+                        .foregroundStyle(ClarityTokens.Colors.danger)
                 }
-                Text(UserFacingError.callParticipantLabel(name: participant.name, isLocal: participant.isLocal))
-                    .font(.caption2.weight(.semibold))
+                Text(displayName)
+                    .font(ClarityTokens.Typography.caption.font.weight(.semibold))
                     .foregroundStyle(.white)
                     .lineLimit(1)
             }
-            .padding(.horizontal, 8)
+            .padding(.horizontal, 9)
             .padding(.vertical, 4)
-            .background(Color.black.opacity(0.60), in: Capsule())
-            .padding(8)
+            .background(Color.black.opacity(0.62), in: Capsule(style: .circular))
+            .padding(10)
         }
         .overlay(
             RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .stroke(
-                    participant.isSpeaking ? Color.green : Color.white.opacity(0.12),
-                    lineWidth: participant.isSpeaking ? 2.5 : 1
-                )
+                .strokeBorder(ringColor, lineWidth: participant.isSpeaking ? 2 : 1)
+        )
+        .shadow(
+            color: participant.isSpeaking ? ClarityTokens.Colors.success.opacity(0.45) : .clear,
+            radius: participant.isSpeaking ? 8 : 0
+        )
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.15), value: participant.isSpeaking)
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel(
+            participant.isMuted ? "\(displayName), muted" : displayName
         )
     }
 
-    private var controlDock: some View {
-        HStack(spacing: 14) {
-            Spacer()
+    // MARK: - Single Floating HUD Capsule (44 pt circular buttons + ONE Leave pill)
 
-            Button {
-                Task { await store.toggleCallMic() }
-            } label: {
-                VStack(spacing: 3) {
-                    Image(systemName: store.isCallMicEnabled ? "mic.fill" : "mic.slash.fill")
-                        .font(.title3)
-                        .foregroundStyle(store.isCallMicEnabled ? Color.primary : Color.red)
-                    Text(store.isCallMicEnabled ? "Mute" : "Unmute")
-                        .font(.caption2)
+    private var floatingControlHud: some View {
+        HStack(spacing: 10) {
+            // Mic toggle + macOS audio device chevron
+            HStack(spacing: 2) {
+                hudCircleButton(
+                    icon: store.isCallMicEnabled ? .composerMic : .composerMicOff,
+                    help: store.isCallMicEnabled ? ClarityStrings.callsMuteMic : ClarityStrings.callsUnmuteMic,
+                    isAlert: !store.isCallMicEnabled
+                ) {
+                    Task { await store.toggleCallMic() }
                 }
-                .frame(width: 64, height: 46)
-            }
-            .buttonStyle(.bordered)
 
-            Button {
-                Task { await store.toggleCallCamera() }
-            } label: {
-                VStack(spacing: 3) {
-                    Image(systemName: store.isCallCameraEnabled ? "video.fill" : "video.slash.fill")
-                        .font(.title3)
-                        .foregroundStyle(store.isCallCameraEnabled ? Color.accentColor : Color.secondary)
-                    Text(store.isCallCameraEnabled ? "Camera On" : "Camera Off")
-                        .font(.caption2)
-                }
-                .frame(width: 72, height: 46)
-            }
-            .buttonStyle(.bordered)
-
-            Button {
-                store.showScreenSharePicker = true
-            } label: {
-                VStack(spacing: 3) {
-                    Image(systemName: "rectangle.inset.filled.and.person.filled")
-                        .font(.title3)
-                        .foregroundStyle(store.activeScreenShareSource != nil ? Color.orange : Color.primary)
-                    Text(store.activeScreenShareSource != nil ? "Switch Share" : "Share Screen")
-                        .font(.caption2)
-                }
-                .frame(width: 82, height: 46)
-            }
-            .buttonStyle(.bordered)
-
-            #if os(macOS)
-            if !store.callAudioInputDevices.isEmpty || !store.callAudioOutputDevices.isEmpty {
+                #if os(macOS)
                 Menu {
                     if !store.callAudioInputDevices.isEmpty {
                         Section("Microphone") {
@@ -434,11 +736,10 @@ public struct CallStageView: View {
                                 Button {
                                     Task { await store.selectCallAudioInput(device.id) }
                                 } label: {
-                                    if device.id == store.selectedCallAudioInputId {
-                                        Label(device.name, systemImage: "checkmark")
-                                    } else {
-                                        Text(device.name)
-                                    }
+                                    Label(
+                                        device.name,
+                                        systemImage: store.selectedCallAudioInputId == device.id ? "checkmark" : ""
+                                    )
                                 }
                             }
                         }
@@ -449,46 +750,247 @@ public struct CallStageView: View {
                                 Button {
                                     Task { await store.selectCallAudioOutput(device.id) }
                                 } label: {
-                                    if device.id == store.selectedCallAudioOutputId {
-                                        Label(device.name, systemImage: "checkmark")
-                                    } else {
-                                        Text(device.name)
-                                    }
+                                    Label(
+                                        device.name,
+                                        systemImage: store.selectedCallAudioOutputId == device.id ? "checkmark" : ""
+                                    )
                                 }
                             }
                         }
                     }
-                } label: {
-                    VStack(spacing: 3) {
-                        Image(systemName: "speaker.wave.2.fill")
-                            .font(.title3)
-                        Text("Audio")
-                            .font(.caption2)
+                    if store.callAudioInputDevices.isEmpty && store.callAudioOutputDevices.isEmpty {
+                        Text("Using system audio devices")
                     }
-                    .frame(width: 60, height: 46)
+                } label: {
+                    Image(systemName: "chevron.up")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(Color.white.opacity(0.8))
+                        .frame(width: 22, height: 44)
                 }
-                .menuStyle(.borderedButton)
+                .menuStyle(.borderlessButton)
+                .menuIndicator(.hidden)
+                .fixedSize()
+                .help(ClarityStrings.callsAudioDevices)
+                .accessibilityLabel(ClarityStrings.callsAudioDevices)
+                #endif
             }
-            #endif
 
+            // Camera toggle
+            hudCircleButton(
+                icon: store.isCallCameraEnabled ? .callVideo : .callVideoOff,
+                help: store.isCallCameraEnabled ? ClarityStrings.callsCameraOff : ClarityStrings.callsCameraOn,
+                isActive: store.isCallCameraEnabled
+            ) {
+                Task { await store.toggleCallCamera() }
+            }
+
+            // Screen share toggle
+            hudCircleButton(
+                icon: store.activeScreenShareSource != nil ? .callScreenShareOff : .callScreenShare,
+                help: store.activeScreenShareSource != nil
+                    ? ClarityStrings.callsStopSharing
+                    : ClarityStrings.callsShareScreen,
+                isActive: store.activeScreenShareSource != nil
+            ) {
+                if store.activeScreenShareSource != nil {
+                    Task { await store.stopScreenShare() }
+                } else {
+                    store.showScreenSharePicker = true
+                }
+            }
+
+            // Participants popover
+            hudCircleButton(
+                icon: .peopleUsers,
+                help: ClarityStrings.callsParticipants,
+                isActive: showParticipantsPopover
+            ) {
+                showParticipantsPopover.toggle()
+            }
+            .popover(isPresented: $showParticipantsPopover, arrowEdge: .top) {
+                participantsListPopover
+            }
+
+            // Layout mode toggle (Grid / Speaker / Share focus)
+            Menu {
+                Button {
+                    store.callLayoutMode = .grid
+                } label: {
+                    Label(
+                        ClarityStrings.callsLayoutGrid,
+                        systemImage: store.callLayoutMode == .grid ? "checkmark" : ""
+                    )
+                }
+                Button {
+                    store.callLayoutMode = .speaker
+                } label: {
+                    Label(
+                        ClarityStrings.callsLayoutSpeaker,
+                        systemImage: store.callLayoutMode == .speaker ? "checkmark" : ""
+                    )
+                }
+                if activeScreenSharePresenter != nil || store.activeScreenShareSource != nil {
+                    Button {
+                        store.callLayoutMode = .shareFocus
+                    } label: {
+                        Label(
+                            ClarityStrings.callsLayoutShareFocus,
+                            systemImage: effectiveLayoutMode == .shareFocus ? "checkmark" : ""
+                        )
+                    }
+                }
+            } label: {
+                Image(systemName: layoutMenuIcon)
+                    .font(.system(size: 15, weight: .medium))
+                    .foregroundStyle(.white)
+                    .frame(width: 44, height: 44)
+                    .background(Color.white.opacity(0.12), in: Circle())
+            }
+            .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
+            .fixedSize()
+            .help(layoutMenuLabel)
+            .accessibilityLabel(layoutMenuLabel)
+
+            Rectangle()
+                .fill(Color.white.opacity(0.16))
+                .frame(width: 1, height: 26)
+                .padding(.horizontal, 2)
+
+            // ONE red Leave pill
             Button(role: .destructive) {
                 Task { await store.leaveActiveCall() }
             } label: {
-                VStack(spacing: 3) {
-                    Image(systemName: "phone.down.fill")
-                        .font(.title3)
-                    Text("Leave")
-                        .font(.caption2.weight(.semibold))
+                HStack(spacing: 6) {
+                    ClarityIconView(.callPhoneOff, size: 15, lineWidth: 2)
+                    Text(ClarityStrings.callsLeave)
+                        .font(ClarityTokens.Typography.bodySmall.font.weight(.semibold))
                 }
-                .frame(width: 68, height: 46)
+                .foregroundStyle(.white)
+                .padding(.horizontal, 18)
+                .frame(height: 44)
+                .background(ClarityTokens.Colors.danger, in: Capsule(style: .circular))
             }
-            .buttonStyle(.borderedProminent)
-            .tint(.red)
-
-            Spacer()
+            .buttonStyle(.plain)
+            .help(ClarityStrings.callsLeave)
+            .accessibilityLabel(ClarityStrings.callsLeave)
         }
-        .padding(.vertical, 12)
-        .padding(.horizontal, 16)
-        .background(.bar)
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .background(ClarityTokens.Colors.surfaceHud, in: Capsule(style: .circular))
+        .overlay(
+            Capsule(style: .circular)
+                .strokeBorder(Color.white.opacity(0.14), lineWidth: 1)
+        )
+        .shadow(
+            color: ClarityTokens.Elevation.e2.color,
+            radius: ClarityTokens.Elevation.e2.radius,
+            x: ClarityTokens.Elevation.e2.x,
+            y: ClarityTokens.Elevation.e2.y
+        )
+        .onHover { hovering in
+            isHudHovered = hovering
+            if hovering {
+                hudAutoHideTask?.cancel()
+                isHudVisible = true
+            } else {
+                revealHudAndScheduleAutoHide()
+            }
+        }
+    }
+
+    private func hudCircleButton(
+        icon: ClarityIcon,
+        help: String,
+        isActive: Bool = false,
+        isAlert: Bool = false,
+        action: @escaping () -> Void
+    ) -> some View {
+        let fill: Color = isAlert
+            ? ClarityTokens.Colors.danger.opacity(0.28)
+            : (isActive ? ClarityTokens.Colors.accent : Color.white.opacity(0.12))
+        let fg: Color = isAlert
+            ? ClarityTokens.Colors.danger
+            : (isActive ? ClarityTokens.Colors.textOnAccent : .white)
+
+        return Button(action: action) {
+            ClarityIconView(icon, size: 17, lineWidth: 1.85)
+                .foregroundStyle(fg)
+                .frame(width: 44, height: 44)
+                .background(fill, in: Circle())
+        }
+        .buttonStyle(.plain)
+        .help(help)
+        .accessibilityLabel(help)
+    }
+
+    private var layoutMenuIcon: String {
+        switch effectiveLayoutMode {
+        case .grid: return "square.grid.2x2"
+        case .speaker: return "person.crop.rectangle"
+        case .shareFocus: return "rectangle.inset.filled.and.person.filled"
+        }
+    }
+
+    private var layoutMenuLabel: String {
+        switch effectiveLayoutMode {
+        case .grid: return ClarityStrings.callsLayoutGrid
+        case .speaker: return ClarityStrings.callsLayoutSpeaker
+        case .shareFocus: return ClarityStrings.callsLayoutShareFocus
+        }
+    }
+
+    private var participantsListPopover: some View {
+        VStack(alignment: .leading, spacing: ClarityTokens.Space.s8) {
+            Text("\(ClarityStrings.callsParticipants) (\(store.callParticipants.count))")
+                .font(ClarityTokens.Typography.rowTitle.font)
+                .foregroundStyle(ClarityTokens.Colors.textPrimary)
+            Divider()
+            ForEach(store.callParticipants) { participant in
+                let name = normalizeCallParticipantName(
+                    rawName: participant.name,
+                    isLocal: participant.isLocal
+                )
+                HStack(spacing: ClarityTokens.Space.s8) {
+                    AvatarView(
+                        monogram: UserFacingError.participantInitials(for: name),
+                        colorIndex: UInt8(abs(participant.id.hashValue) % 8),
+                        avatarMxc: nil,
+                        size: 26,
+                        store: store
+                    )
+                    Text(name)
+                        .font(ClarityTokens.Typography.bodySmall.font)
+                        .foregroundStyle(ClarityTokens.Colors.textPrimary)
+                        .lineLimit(1)
+                    Spacer()
+                    ClarityIconView(
+                        participant.isMuted ? .composerMicOff : .composerMic,
+                        size: 13,
+                        lineWidth: 1.75
+                    )
+                    .foregroundStyle(
+                        participant.isMuted
+                            ? ClarityTokens.Colors.danger
+                            : ClarityTokens.Colors.textSecondary
+                    )
+                }
+            }
+        }
+        .padding(ClarityTokens.Space.s12)
+        .frame(width: 240)
+    }
+
+    private func revealHudAndScheduleAutoHide() {
+        isHudVisible = true
+        hudAutoHideTask?.cancel()
+        guard isAnyVideoShowing, !isHudHovered, !showParticipantsPopover else { return }
+        hudAutoHideTask = Task {
+            try? await Task.sleep(for: .seconds(3))
+            guard !Task.isCancelled else { return }
+            if isAnyVideoShowing && !isHudHovered && !showParticipantsPopover {
+                isHudVisible = false
+            }
+        }
     }
 }

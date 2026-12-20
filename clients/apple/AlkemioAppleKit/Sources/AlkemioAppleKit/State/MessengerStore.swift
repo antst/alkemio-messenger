@@ -321,7 +321,18 @@ public final class MessengerStore {
     public var activeCall: ActiveCallSession?
     public var incomingCall: IncomingCallRing?
     public var showCallStage: Bool = false
+    public var callLayoutMode: FfiCallLayoutMode = .grid
     public var showScreenSharePicker: Bool = false
+
+    /// Authoritative single call surface resolved via shared Rust `resolveCallSurface`.
+    public var callSurfaceMode: FfiCallSurfaceMode {
+        resolveCallSurface(hasActiveCall: activeCall != nil, stageExpanded: showCallStage)
+    }
+
+    /// Authoritative AI-chat call eligibility via shared Rust `canStartCallInRoom`.
+    public static func canStartCall(in room: FfiRoomSummary) -> Bool {
+        canStartCallInRoom(roomKind: room.kind, peerIsAi: room.isVirtualContributor)
+    }
     public var callConnectionState: CallConnectionState = .disconnected
     public var callParticipants: [CallParticipantState] = []
     public var isCallMicEnabled: Bool = false
@@ -5385,7 +5396,7 @@ public final class MessengerStore {
             activeCall = nil
             showCallStage = false
             showScreenSharePicker = false
-            errorBanner = "Unable to join call: \(describeError(error))"
+            errorBanner = ClarityStrings.callsJoinFailed
         }
     }
 
@@ -6713,9 +6724,9 @@ public final class MessengerStore {
 
     @discardableResult
     public func uploadMyAvatar(fromFileURL url: URL) async -> Bool {
-        let mimeType = Self.detectAvatarMimeType(for: url)
+        let mimeType = inferMimeTypeFromFilename(filename: url.lastPathComponent)
         guard ["image/png", "image/jpeg", "image/webp"].contains(mimeType) else {
-            profileError = "Please choose a PNG, JPEG, or WebP image."
+            profileError = ClarityStrings.profileAvatarTypeError
             return false
         }
         let maxBytes = Self.maxAvatarUploadBytes
@@ -6755,13 +6766,13 @@ public final class MessengerStore {
                 aspectRatio: aspectRatio
             )
         } catch AvatarReadError.empty {
-            profileError = "The selected image file is empty."
+            profileError = ClarityStrings.profileAvatarEmptyError
             return false
         } catch AvatarReadError.tooLarge {
-            profileError = "Please choose an image smaller than 20 MB."
+            profileError = ClarityStrings.profileAvatarTooLarge
             return false
         } catch {
-            profileError = describeError(error)
+            profileError = ClarityStrings.profileAvatarReadError
             return false
         }
     }
@@ -7225,7 +7236,13 @@ public final class MessengerStore {
         }
         let existingKeys = Set(sharedContentItems.map { sharedContentItemKey($0) })
         let additions = newestPage.filter { !existingKeys.contains(sharedContentItemKey($0)) }
-        if !additions.isEmpty {
+        if additions.isEmpty { return }
+        if additions.count == newestPage.count && newestPage.count >= 30 {
+            // More than a full page of new items arrived since the last fetch; reset cleanly to
+            // the newest page so no gap is left in the middle of the list.
+            sharedContentItems = newestPage
+            sharedContentHasMore = true
+        } else {
             sharedContentItems.insert(contentsOf: additions, at: 0)
         }
     }

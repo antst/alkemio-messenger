@@ -92,28 +92,18 @@ public enum MentionCandidate: Identifiable, Equatable, Sendable {
 
 /// Pure, unit-testable `@` mention parser and resolver for Matrix `m.mentions` (`alkem-io/server-go#232`).
 public enum MentionParser {
-    /// Detects a trailing `@query` at the end of `text` when `@` starts the string or follows
-    /// whitespace (ignoring email addresses like `user@example.com`).
+    /// Detects a trailing `@query` at the end of `text` via shared Rust `alkemio-domain` logic.
     public static func trailingMentionQuery(in text: String) -> MentionQuery? {
-        guard !text.isEmpty, let atIdx = text.lastIndex(of: "@") else { return nil }
-        if atIdx > text.startIndex {
-            let prev = text[text.index(before: atIdx)]
-            guard prev.isWhitespace || prev == "(" || prev == "[" || prev == "*" || prev == "~" || prev == ">" else {
-                return nil
-            }
-        }
-        let afterAt = text.index(after: atIdx)
-        let query = String(text[afterAt...])
-        // Stop matching once the user inserts a newline or finishes with whitespace after a token.
-        if query.contains("\n") || query.contains("\t") {
+        guard let match = AlkemioFFI.trailingMentionQuery(text: text) else { return nil }
+        let utf8 = text.utf8
+        guard let startUtf8 = utf8.index(utf8.startIndex, offsetBy: Int(match.startByte), limitedBy: utf8.endIndex),
+              let endUtf8 = utf8.index(utf8.startIndex, offsetBy: Int(match.endByte), limitedBy: utf8.endIndex),
+              let startIdx = startUtf8.samePosition(in: text),
+              let endIdx = endUtf8.samePosition(in: text)
+        else {
             return nil
         }
-        // Allow up to one space inside a full-name query (e.g. `@Polina Bo`), but not trailing spaces after 2+ words.
-        let spaceCount = query.filter { $0 == " " }.count
-        if spaceCount > 1 || query.hasPrefix(" ") {
-            return nil
-        }
-        return MentionQuery(query: query, range: atIdx..<text.endIndex)
+        return MentionQuery(query: match.query, range: startIdx..<endIdx)
     }
 
     /// Returns the active trailing `@query` for autocomplete, suppressing re-triggering when the
@@ -131,7 +121,7 @@ public enum MentionParser {
         return query
     }
 
-    /// Filters room members (excluding self) and optional `@room` for the current `@query`.
+    /// Filters room members (excluding self) and optional `@room` via shared Rust `rankMentionCandidates`.
     public static func candidates(
         for query: String,
         members: [FfiRoomMember],
@@ -139,54 +129,44 @@ public enum MentionParser {
         allowRoomMention: Bool,
         limit: Int = 8
     ) -> [MentionCandidate] {
-        let needle = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        var results: [MentionCandidate] = []
-
-        if allowRoomMention && (needle.isEmpty || "room".hasPrefix(needle)) {
-            results.append(.room)
-        }
-
-        let filtered = members.filter { member in
-            if let myActorId, member.actorId == myActorId {
-                return false
+        guard limit > 0 else { return [] }
+        let ranked = rankMentionCandidates(
+            query: query,
+            members: members,
+            myActorId: myActorId,
+            allowRoomMention: allowRoomMention,
+            limit: UInt32(limit)
+        )
+        let membersById = Dictionary(uniqueKeysWithValues: members.map { ($0.actorId, $0) })
+        return ranked.compactMap { entry in
+            if entry.isRoom {
+                return .room
             }
-            if needle.isEmpty { return true }
-            let name = (member.displayName ?? "").lowercased()
-            let mxid = member.matrixUserId.lowercased()
-            return name.contains(needle) || mxid.contains(needle)
+            if let actorId = entry.actorId, let member = membersById[actorId] {
+                return .member(member)
+            }
+            return nil
         }
-        .sorted { a, b in
-            let aName = (a.displayName ?? a.actorId).lowercased()
-            let bName = (b.displayName ?? b.actorId).lowercased()
-            let aPrefix = !needle.isEmpty && aName.hasPrefix(needle)
-            let bPrefix = !needle.isEmpty && bName.hasPrefix(needle)
-            if aPrefix != bPrefix { return aPrefix }
-            return aName < bName
-        }
-
-        for member in filtered {
-            if results.count >= limit { break }
-            results.append(.member(member))
-        }
-        return results
     }
 
-    /// Returns the replacement string for inserting `candidate` at `query.range` in `text`.
-    /// Omits the trailing space when `@` immediately follows a Markdown/HTML style opener
-    /// (`*`, `~`, `>`) so the user can immediately type the closing delimiter (`**@Alex**`,
-    /// `*@Alex*`, `~~@Alex~~`, `<u>@Alex</u>`) without an invalid trailing space before closing.
+    /// Returns the replacement string for inserting `candidate` at `query.range` in `text`,
+    /// delegated to shared Rust `mentionReplacementText` (passing exact UTF-8 `startByte`).
     public static func replacementText(
         for candidate: MentionCandidate,
         in text: String,
         query: MentionQuery
     ) -> String {
-        if query.range.lowerBound > text.startIndex {
-            let prev = text[text.index(before: query.range.lowerBound)]
-            if prev == "*" || prev == "~" || prev == ">" {
-                return "@\(candidate.insertLabel)"
-            }
+        let startByte: UInt32
+        if let utf8Pos = query.range.lowerBound.samePosition(in: text.utf8) {
+            startByte = UInt32(text.utf8.distance(from: text.utf8.startIndex, to: utf8Pos))
+        } else {
+            startByte = 0
         }
-        return "@\(candidate.insertLabel) "
+        return mentionReplacementText(
+            insertLabel: candidate.insertLabel,
+            text: text,
+            startByte: startByte
+        )
     }
 
     /// Replaces the trailing `@query` token with `@DisplayName ` (or `@DisplayName` inside style

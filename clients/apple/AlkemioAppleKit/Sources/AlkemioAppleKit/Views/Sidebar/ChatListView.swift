@@ -160,6 +160,14 @@ public struct ChatListView: View {
                     .padding(.vertical, 6)
                     .padding(.horizontal, 8)
                 }
+                .accessibilityLabel(ClarityStrings.a11yChatList)
+            }
+
+            if store.callSurfaceMode == .minimizedCard, let activeSession = store.activeCall {
+                Rectangle()
+                    .fill(ClarityTokens.Colors.separator)
+                    .frame(height: 1)
+                MinimizedCallSidebarCard(session: activeSession, store: store)
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)

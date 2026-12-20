@@ -88,8 +88,8 @@ public struct ComposerBar<EmojiPopoverContent: View>: View {
                         .contentShape(Circle())
                 }
                 .buttonStyle(.plain)
-                .help("Attach file or image")
-                .accessibilityLabel("Attach file or image")
+                .help(ClarityStrings.a11yAttachFile)
+                .accessibilityLabel(ClarityStrings.a11yAttachFile)
                 .padding(.bottom, 3)
             }
 
@@ -121,8 +121,8 @@ public struct ComposerBar<EmojiPopoverContent: View>: View {
                         .contentShape(Circle())
                 }
                 .buttonStyle(.plain)
-                .help("Insert emoji")
-                .accessibilityLabel("Insert emoji")
+                .help(ClarityStrings.a11yChooseEmoji)
+                .accessibilityLabel(ClarityStrings.a11yChooseEmoji)
                 .popover(isPresented: $showEmojiPicker, arrowEdge: .top) {
                     emojiPopoverContent()
                 }
@@ -156,9 +156,11 @@ public struct ComposerBar<EmojiPopoverContent: View>: View {
             .buttonStyle(.plain)
             .disabled(!canSubmit)
             .help(sendKeyBehavior.sendButtonTooltip)
-            .accessibilityLabel("Send message")
+            .accessibilityLabel(ClarityStrings.a11ySendMessage)
             .padding(.bottom, 3)
         }
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel(ClarityStrings.a11yMessageComposer)
         .frame(maxWidth: .infinity)
         .padding(.horizontal, horizontalPadding)
         .padding(.vertical, ClarityTokens.Space.s12)

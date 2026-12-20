@@ -111,78 +111,81 @@ public struct MessengerShellView: View {
     }
 
     private var workspaceLayout: some View {
-        VStack(spacing: 0) {
-            if let banner = store.errorBanner {
-                HStack(spacing: 8) {
-                    ClarityIconView(.statusAlert, size: 14, lineWidth: 1.75)
-                        .foregroundStyle(ClarityTokens.Colors.warning)
-                    Text(banner)
-                        .font(ClarityTokens.Typography.secondary.font)
-                        .foregroundStyle(ClarityTokens.Colors.textPrimary)
-                        .lineLimit(2)
-                    Spacer()
-                    Button {
-                        store.errorBanner = nil
-                    } label: {
-                        ClarityIconView(.actionClose, size: 12, lineWidth: 2)
-                            .foregroundStyle(ClarityTokens.Colors.textSecondary)
+        ZStack(alignment: .topTrailing) {
+            VStack(spacing: 0) {
+                if let banner = store.errorBanner {
+                    HStack(spacing: 8) {
+                        ClarityIconView(.statusAlert, size: 14, lineWidth: 1.75)
+                            .foregroundStyle(ClarityTokens.Colors.warning)
+                        Text(banner)
+                            .font(ClarityTokens.Typography.secondary.font)
+                            .foregroundStyle(ClarityTokens.Colors.textPrimary)
+                            .lineLimit(2)
+                        Spacer()
+                        Button {
+                            store.errorBanner = nil
+                        } label: {
+                            ClarityIconView(.actionClose, size: 12, lineWidth: 2)
+                                .foregroundStyle(ClarityTokens.Colors.textSecondary)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(ClarityStrings.inspectorClose)
                     }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel(ClarityStrings.inspectorClose)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 7)
+                    .background(ClarityTokens.Colors.warning.opacity(0.14))
+                    Rectangle().fill(ClarityTokens.Colors.separator).frame(height: 1)
                 }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 7)
-                .background(ClarityTokens.Colors.warning.opacity(0.14))
-                Rectangle().fill(ClarityTokens.Colors.separator).frame(height: 1)
+
+                // Single Call Surface invariant (`resolveCallSurface`):
+                // - `.stage`: full `CallStageView` overlay (zero shell banner, zero duplicate header)
+                // - `.minimizedCard`: compact `MinimizedCallSidebarCard` pinned at bottom of `ChatListView`
+                // - `.hidden`: normal workspace (plus optional floating top-right `IncomingCallOverlayCard`)
+                HStack(spacing: 0) {
+                    NavigationRailView(store: store)
+                    Rectangle().fill(ClarityTokens.Colors.separator).frame(width: 1)
+
+                    if store.callSurfaceMode == .stage {
+                        CallStageView(store: store)
+                            .frame(minWidth: 400, maxWidth: .infinity, maxHeight: .infinity)
+                    } else {
+                        if store.showAlkemioNotificationsFeed {
+                            AlkemioNotificationsFeedView(store: store)
+                            Rectangle().fill(ClarityTokens.Colors.separator).frame(width: 1)
+                        } else {
+                            sidebarForCurrentSection
+                                .frame(width: sidebarWidth)
+
+                            ClarityPaneResizeHandle(
+                                width: $sidebarWidth,
+                                range: 240...360,
+                                direction: 1
+                            )
+                        }
+
+                        TimelineView(store: store)
+                            .frame(minWidth: 400, maxWidth: .infinity, maxHeight: .infinity)
+                            .background(ClarityTokens.Colors.surfaceCanvas)
+
+                        if store.inspectorMode != .none {
+                            ClarityPaneResizeHandle(
+                                width: $inspectorWidth,
+                                range: 280...400,
+                                direction: -1
+                            )
+                            InspectorView(store: store)
+                                .frame(width: inspectorWidth)
+                                .background(ClarityTokens.Colors.surfaceSidebar)
+                        }
+                    }
+                }
             }
 
             if let ring = store.incomingCall {
-                IncomingCallBannerView(ring: ring, store: store)
-                Rectangle().fill(ClarityTokens.Colors.separator).frame(height: 1)
-            }
-
-            if let activeSession = store.activeCall {
-                ActiveCallBannerBar(session: activeSession, store: store)
-                Rectangle().fill(ClarityTokens.Colors.separator).frame(height: 1)
-            }
-
-            HStack(spacing: 0) {
-                NavigationRailView(store: store)
-                Rectangle().fill(ClarityTokens.Colors.separator).frame(width: 1)
-
-                if store.showAlkemioNotificationsFeed {
-                    AlkemioNotificationsFeedView(store: store)
-                    Rectangle().fill(ClarityTokens.Colors.separator).frame(width: 1)
-                } else {
-                    sidebarForCurrentSection
-                        .frame(width: sidebarWidth)
-
-                    ClarityPaneResizeHandle(
-                        width: $sidebarWidth,
-                        range: 240...360,
-                        direction: 1
-                    )
-                }
-
-                if store.showCallStage && store.activeCall != nil {
-                    CallStageView(store: store)
-                        .frame(minWidth: 400, maxWidth: .infinity, maxHeight: .infinity)
-                } else {
-                    TimelineView(store: store)
-                        .frame(minWidth: 400, maxWidth: .infinity, maxHeight: .infinity)
-                        .background(ClarityTokens.Colors.surfaceCanvas)
-                }
-
-                if store.inspectorMode != .none {
-                    ClarityPaneResizeHandle(
-                        width: $inspectorWidth,
-                        range: 280...400,
-                        direction: -1
-                    )
-                    InspectorView(store: store)
-                        .frame(width: inspectorWidth)
-                        .background(ClarityTokens.Colors.surfaceSidebar)
-                }
+                IncomingCallOverlayCard(ring: ring, store: store)
+                    .padding(.top, 14)
+                    .padding(.trailing, 16)
+                    .transition(.move(edge: .top).combined(with: .opacity))
             }
         }
         .background(ClarityTokens.Colors.surfaceCanvas)

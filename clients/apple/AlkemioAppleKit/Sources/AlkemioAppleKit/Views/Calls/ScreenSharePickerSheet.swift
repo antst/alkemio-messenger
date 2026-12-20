@@ -1,3 +1,4 @@
+import AlkemioFFI
 import LiveKit
 import SwiftUI
 #if os(macOS)
@@ -6,18 +7,46 @@ import CoreGraphics
 import ScreenCaptureKit
 #endif
 
-/// Teams-style Screen Share source picker (Screens / Displays & Individual App Windows with live
-/// thumbnails, Screen Recording permission guidance, and audio / fps / cursor capture options).
+/// Clarity 2-Step Screen Share source picker (Screens & App Windows with live `16:10`
+/// thumbnails refreshed every 2s, double-click instant share, `FfiScreenShareCapabilities`,
+/// and Screen Recording permission guidance).
 public struct ScreenSharePickerSheet: View {
     public let isSwitching: Bool
     public let initialOptions: ScreenShareOptions
     public let onSelect: (ScreenShareSourceDescriptor?, ScreenShareOptions) -> Void
     public let onCancel: () -> Void
 
+    /// Platform screen-share capabilities contract (`WP-UI6`).
+    public static var platformCapabilities: FfiScreenShareCapabilities {
+        #if os(macOS)
+        return FfiScreenShareCapabilities(
+            canEnumerateDisplays: true,
+            canEnumerateWindows: true,
+            canCaptureSystemAudio: true,
+            canToggleCursor: true,
+            usesSystemPickerPortal: false
+        )
+        #else
+        return FfiScreenShareCapabilities(
+            canEnumerateDisplays: false,
+            canEnumerateWindows: false,
+            canCaptureSystemAudio: false,
+            canToggleCursor: false,
+            usesSystemPickerPortal: true
+        )
+        #endif
+    }
+
     private enum SourceTab: String, CaseIterable, Identifiable {
-        case displays = "Screens"
-        case windows = "Windows"
+        case displays
+        case windows
         var id: String { rawValue }
+        var label: String {
+            switch self {
+            case .displays: return ClarityStrings.callsScreenTabsScreens
+            case .windows: return ClarityStrings.callsScreenTabsWindows
+            }
+        }
     }
 
     @State private var selectedTab: SourceTab = .displays
@@ -86,9 +115,15 @@ public struct ScreenSharePickerSheet: View {
             #endif
         }
         #if os(macOS)
-        .frame(width: 680, height: 520)
+        .frame(width: 680, height: 540)
+        .background(ClarityTokens.Colors.surfaceCanvas)
         .task {
-            await refreshSources()
+            await refreshSources(silent: false)
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(2))
+                guard !Task.isCancelled else { break }
+                await refreshSources(silent: true)
+            }
         }
         #endif
     }
@@ -106,20 +141,21 @@ public struct ScreenSharePickerSheet: View {
             #if os(macOS)
             Picker("", selection: $selectedTab) {
                 ForEach(SourceTab.allCases) { tab in
-                    Text(tab.rawValue).tag(tab)
+                    Text(tab.label).tag(tab)
                 }
             }
             .pickerStyle(.segmented)
             .frame(width: 190)
 
             Button {
-                Task { await refreshSources() }
+                Task { await refreshSources(silent: false) }
             } label: {
                 Image(systemName: "arrow.clockwise")
                     .frame(width: 24, height: 24)
             }
             .buttonStyle(.plain)
             .help("Refresh screens and windows")
+            .accessibilityLabel("Refresh screens and windows")
             #endif
         }
         .padding(.horizontal, 16)
@@ -133,21 +169,22 @@ public struct ScreenSharePickerSheet: View {
                 .font(.title3)
                 .foregroundStyle(.orange)
             VStack(alignment: .leading, spacing: 2) {
-                Text("Screen Recording Permission Required")
-                    .font(.subheadline.weight(.semibold))
+                Text(ClarityStrings.callsScreenPermission)
+                    .font(ClarityTokens.Typography.rowTitle.font)
+                    .foregroundStyle(ClarityTokens.Colors.textPrimary)
                 Text("Grant macOS Screen Recording access to preview and share your screens or app windows.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .font(ClarityTokens.Typography.caption.font)
+                    .foregroundStyle(ClarityTokens.Colors.textSecondary)
             }
             Spacer()
-            Button("Grant Permission") {
+            Button(ClarityStrings.actionTryAgain) {
                 _ = CGRequestScreenCaptureAccess()
-                Task { await refreshSources() }
+                Task { await refreshSources(silent: false) }
             }
             .buttonStyle(.borderedProminent)
             .controlSize(.small)
 
-            Button("Open System Settings") {
+            Button(ClarityStrings.settingsNotificationsOpenSystemSettings) {
                 if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture") {
                     NSWorkspace.shared.open(url)
                 }
@@ -233,104 +270,130 @@ public struct ScreenSharePickerSheet: View {
 
     private func sourceCard(_ source: ScreenShareSourceDescriptor) -> some View {
         let isSelected = selectedSourceId == source.id
-        return Button {
-            selectedSourceId = source.id
-        } label: {
-            VStack(alignment: .leading, spacing: 8) {
-                ZStack {
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .fill(Color.primary.opacity(0.06))
-                    if let thumb = source.thumbnail {
-                        Image(nsImage: thumb)
-                            .resizable()
-                            .scaledToFit()
-                            .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
-                            .padding(3)
-                    } else {
-                        Image(systemName: source.kind == .display ? "display" : "macwindow")
-                            .font(.system(size: 32))
-                            .foregroundStyle(.secondary)
-                    }
-                }
-                .frame(height: 112)
-                .overlay(
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .stroke(
-                            isSelected ? Color.accentColor : Color.primary.opacity(0.12),
-                            lineWidth: isSelected ? 2.5 : 1
-                        )
-                )
-
-                HStack(spacing: 6) {
-                    if let icon = source.appIcon {
-                        Image(nsImage: icon)
-                            .resizable()
-                            .frame(width: 16, height: 16)
-                    } else {
-                        Image(systemName: source.kind == .display ? "display" : "macwindow")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                    VStack(alignment: .leading, spacing: 1) {
-                        Text(source.title)
-                            .font(.caption.weight(.semibold))
-                            .lineLimit(1)
-                        if let subtitle = source.subtitle, !subtitle.isEmpty {
-                            Text(subtitle)
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
-                                .lineLimit(1)
-                        }
-                    }
-                    Spacer(minLength: 0)
+        return VStack(alignment: .leading, spacing: 8) {
+            ZStack {
+                RoundedRectangle(cornerRadius: ClarityTokens.Radius.r10, style: .continuous)
+                    .fill(ClarityTokens.Colors.surfaceRaised)
+                if let thumb = source.thumbnail {
+                    Image(nsImage: thumb)
+                        .resizable()
+                        .scaledToFill()
+                        .clipShape(RoundedRectangle(cornerRadius: ClarityTokens.Radius.r6, style: .continuous))
+                        .padding(3)
+                } else {
+                    Image(systemName: source.kind == .display ? "display" : "macwindow")
+                        .font(.system(size: 30))
+                        .foregroundStyle(ClarityTokens.Colors.textTertiary)
                 }
             }
-            .padding(8)
-            .background(
-                isSelected ? Color.accentColor.opacity(0.10) : Color.clear,
-                in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+            .aspectRatio(16.0 / 10.0, contentMode: .fit)
+            .clipped()
+            .overlay(
+                RoundedRectangle(cornerRadius: ClarityTokens.Radius.r10, style: .continuous)
+                    .strokeBorder(
+                        isSelected ? ClarityTokens.Colors.accent : ClarityTokens.Colors.separator,
+                        lineWidth: isSelected ? 2.5 : 1
+                    )
             )
-            .contentShape(Rectangle())
+
+            HStack(spacing: 6) {
+                if let icon = source.appIcon {
+                    Image(nsImage: icon)
+                        .resizable()
+                        .frame(width: 16, height: 16)
+                } else {
+                    Image(systemName: source.kind == .display ? "display" : "macwindow")
+                        .font(.caption)
+                        .foregroundStyle(ClarityTokens.Colors.textSecondary)
+                }
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(source.title)
+                        .font(ClarityTokens.Typography.caption.font.weight(.semibold))
+                        .foregroundStyle(ClarityTokens.Colors.textPrimary)
+                        .lineLimit(1)
+                    if let subtitle = source.subtitle, !subtitle.isEmpty {
+                        Text(subtitle)
+                            .font(ClarityTokens.Typography.badge.font)
+                            .foregroundStyle(ClarityTokens.Colors.textSecondary)
+                            .lineLimit(1)
+                    }
+                }
+                Spacer(minLength: 0)
+            }
         }
-        .buttonStyle(.plain)
+        .padding(8)
+        .background(
+            isSelected ? ClarityTokens.Colors.surfaceSelected : Color.clear,
+            in: RoundedRectangle(cornerRadius: ClarityTokens.Radius.r10, style: .continuous)
+        )
+        .contentShape(RoundedRectangle(cornerRadius: ClarityTokens.Radius.r10, style: .continuous))
+        .onTapGesture(count: 2) {
+            selectedSourceId = source.id
+            if hasScreenPermission {
+                onSelect(source, options)
+            }
+        }
+        .onTapGesture {
+            selectedSourceId = source.id
+        }
+        .accessibilityElement(children: .combine)
+        .accessibilityAddTraits(.isButton)
+        .accessibilityLabel(source.title)
     }
 
     private var optionsBar: some View {
-        VStack(spacing: 10) {
+        let caps = Self.platformCapabilities
+        return VStack(spacing: 10) {
             HStack(spacing: 18) {
-                Toggle("Include system audio", isOn: $options.includeSystemAudio)
-                    .toggleStyle(.checkbox)
-                    .font(.caption)
+                if caps.canCaptureSystemAudio {
+                    Toggle(ClarityStrings.callsScreenShareSound, isOn: $options.includeSystemAudio)
+                        .toggleStyle(.checkbox)
+                        .font(ClarityTokens.Typography.caption.font)
+                }
 
-                Toggle("Show cursor", isOn: $options.showCursor)
-                    .toggleStyle(.checkbox)
-                    .font(.caption)
+                if caps.canToggleCursor {
+                    Toggle(ClarityStrings.callsScreenShowPointer, isOn: $options.showCursor)
+                        .toggleStyle(.checkbox)
+                        .font(ClarityTokens.Typography.caption.font)
+                }
 
                 Spacer()
 
                 HStack(spacing: 6) {
-                    Text("Optimize for:")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                    Text("\(ClarityStrings.callsScreenOptimizeFor):")
+                        .font(ClarityTokens.Typography.caption.font)
+                        .foregroundStyle(ClarityTokens.Colors.textSecondary)
                     Picker("", selection: $options.optimization) {
-                        ForEach(ScreenShareOptimization.allCases) { preset in
-                            Text(preset.title).tag(preset)
-                        }
+                        Text(ClarityStrings.callsScreenOptimizeText).tag(ScreenShareOptimization.sharpText)
+                        Text(ClarityStrings.callsScreenOptimizeMotion).tag(ScreenShareOptimization.smoothVideo)
                     }
                     .labelsHidden()
-                    .frame(width: 165)
+                    .pickerStyle(.segmented)
+                    .frame(width: 150)
                 }
             }
 
             HStack {
-                Button("Cancel") {
+                if let chosen = selectedSource {
+                    Text(
+                        ClarityStrings.callsSharingStatus.replacingOccurrences(
+                            of: "{title}",
+                            with: chosen.title
+                        )
+                    )
+                    .font(ClarityTokens.Typography.caption.font)
+                    .foregroundStyle(ClarityTokens.Colors.textSecondary)
+                    .lineLimit(1)
+                }
+
+                Spacer()
+
+                Button(ClarityStrings.signinCancel) {
                     onCancel()
                 }
                 .keyboardShortcut(.cancelAction)
 
-                Spacer()
-
-                Button(isSwitching ? "Switch Share" : "Share") {
+                Button(isSwitching ? "Switch Share" : ClarityStrings.callsShareScreen) {
                     guard let chosen = selectedSource else { return }
                     onSelect(chosen, options)
                 }
@@ -341,12 +404,14 @@ public struct ScreenSharePickerSheet: View {
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 12)
-        .background(.bar)
+        .background(ClarityTokens.Colors.surfaceSidebar)
     }
 
     @MainActor
-    private func refreshSources() async {
-        isLoading = true
+    private func refreshSources(silent: Bool = false) async {
+        if !silent {
+            isLoading = true
+        }
         loadError = nil
         hasScreenPermission = CGPreflightScreenCaptureAccess()
         guard hasScreenPermission else {

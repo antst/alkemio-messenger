@@ -1317,6 +1317,311 @@ final class VisualQAScreenshotTests: XCTestCase {
         try capture(inspectorView, name: "18-inspector-shared-links-dark.png", appearance: .darkAqua, to: outputDir, size: CGSize(width: 340, height: 760))
     }
 
+    // MARK: - Slice 6 Visual QA Capture (`ALKEMIO_CAPTURE_SLICE6_QA=1`)
+
+    func testCaptureSlice6VisualQABundle() async throws {
+        guard ProcessInfo.processInfo.environment["ALKEMIO_CAPTURE_SLICE6_QA"] == "1" else {
+            return
+        }
+
+        let outputDir = URL(fileURLWithPath: "/tmp/alkemio-slice6-visual-qa", isDirectory: true)
+        try FileManager.default.createDirectory(at: outputDir, withIntermediateDirectories: true)
+
+        let assetDir = outputDir.appendingPathComponent("assets", isDirectory: true)
+        try FileManager.default.createDirectory(at: assetDir, withIntermediateDirectories: true)
+
+        let store = MessengerStore(
+            dataDir: FileManager.default.temporaryDirectory
+                .appendingPathComponent("alkemio-slice6-qa-\(UUID().uuidString)")
+                .path,
+            secureStore: VisualQAInMemorySecureStore(),
+            oauthAuthorizer: VisualQANoopOAuthAuthorizer()
+        )
+        store.sessionState = .signedIn
+
+        // 19: Full Clarity Calls Stage (Grid & Share Focus, Dark)
+        let callRoom = FfiRoomSummary(
+            id: "room-design",
+            matrixRoomId: "!room-design:alkem.io",
+            kind: .group,
+            title: "Product Design",
+            topic: "Alkemio Clarity",
+            avatarMxc: nil,
+            avatarMonogram: "PD",
+            avatarColorIndex: 2,
+            unreadCount: 0,
+            highlightCount: 0,
+            lastMessageId: nil,
+            lastMessagePreview: "Joining the design review now!",
+            lastMessageTsMs: 1_766_200_000_000,
+            typingActorIds: [],
+            typingNames: [],
+            isPinned: true,
+            isMuted: false,
+            isArchived: false,
+            isMarkedUnread: false,
+            draftText: nil,
+            peerPresence: nil,
+            fullyReadEventId: nil,
+            fullyReadUpToTsMs: nil,
+            peerReadEventId: nil,
+            peerReadUpToTsMs: nil,
+            directPeerId: nil,
+            isVirtualContributor: false,
+            canEditInfo: true,
+            canInvite: true,
+            canKickBan: true,
+            canManageRoles: true,
+            canResetConversation: false,
+            activeCallId: "call-1",
+            activeCallParticipants: ["actor-me", "actor-marcus", "actor-sofia", "actor-priya"],
+            activeCallMemberships: [],
+            folderIds: []
+        )
+        let dmRoom = FfiRoomSummary(
+            id: "room-sofia",
+            matrixRoomId: "!room-sofia:alkem.io",
+            kind: .direct,
+            title: "Sofia Lind",
+            topic: nil,
+            avatarMxc: nil,
+            avatarMonogram: "SL",
+            avatarColorIndex: 4,
+            unreadCount: 2,
+            highlightCount: 0,
+            lastMessageId: nil,
+            lastMessagePreview: "Sent over the updated icon set",
+            lastMessageTsMs: 1_766_199_000_000,
+            typingActorIds: [],
+            typingNames: [],
+            isPinned: false,
+            isMuted: false,
+            isArchived: false,
+            isMarkedUnread: false,
+            draftText: nil,
+            peerPresence: .online,
+            fullyReadEventId: nil,
+            fullyReadUpToTsMs: nil,
+            peerReadEventId: nil,
+            peerReadUpToTsMs: nil,
+            directPeerId: "actor-sofia",
+            isVirtualContributor: false,
+            canEditInfo: false,
+            canInvite: false,
+            canKickBan: false,
+            canManageRoles: false,
+            canResetConversation: false,
+            activeCallId: nil,
+            activeCallParticipants: [],
+            activeCallMemberships: [],
+            folderIds: []
+        )
+        store.rooms = [callRoom, dmRoom]
+        store.selectedRoomId = callRoom.id
+        store.activeCall = ActiveCallSession(
+            roomId: callRoom.id,
+            roomTitle: callRoom.title,
+            callId: "call-1",
+            joinToken: "tok-1",
+            isVideoInitial: true
+        )
+        store.callConnectionState = .connected
+        store.isCallMicEnabled = true
+        store.isCallCameraEnabled = false
+        store.showCallStage = true
+        store.callLayoutMode = .grid
+        store.callParticipants = [
+            CallParticipantState(id: "actor-me", name: "You", isLocal: true, isSpeaking: false, isMuted: false, hasCamera: false, hasScreenShare: false),
+            CallParticipantState(id: "actor-marcus", name: "Marcus Chen", isLocal: false, isSpeaking: true, isMuted: false, hasCamera: false, hasScreenShare: false),
+            CallParticipantState(id: "actor-sofia", name: "Sofia Lind", isLocal: false, isSpeaking: false, isMuted: true, hasCamera: false, hasScreenShare: false),
+            CallParticipantState(id: "actor-priya", name: "Priya Patel", isLocal: false, isSpeaking: false, isMuted: false, hasCamera: false, hasScreenShare: false),
+        ]
+
+        let stageView = CallStageView(store: store, fixedElapsedSeconds: 754)
+        try capture(stageView, name: "19-call-stage-grid-dark.png", appearance: .darkAqua, to: outputDir, size: CGSize(width: 1280, height: 800))
+
+        // Share focus mode
+        store.activeScreenShareSource = ScreenShareSourceDescriptor(
+            id: "win-figma",
+            kind: .window,
+            title: "Alkemio Clarity — Figma",
+            subtitle: "Figma",
+            appName: "Figma"
+        )
+        store.callLayoutMode = .shareFocus
+        try capture(stageView, name: "19-call-stage-share-focus-dark.png", appearance: .darkAqua, to: outputDir, size: CGSize(width: 1280, height: 800))
+
+        // 20: Minimized Sidebar Call Card + Floating Top-Right Incoming Call Card (Light & Dark)
+        store.activeScreenShareSource = nil
+        store.showCallStage = false
+        store.incomingCall = IncomingCallRing(
+            roomId: dmRoom.id,
+            roomTitle: dmRoom.title,
+            callerId: "actor-sofia",
+            callerName: "Sofia Lind",
+            callId: "call-incoming-2",
+            eventId: "evt-ring-2",
+            isVideo: true,
+            timestampMs: 1_766_200_000_000,
+            expiresAtMs: 1_766_200_060_000
+        )
+        let minimizedAndIncomingFixture = ZStack(alignment: .topTrailing) {
+            HStack(spacing: 0) {
+                NavigationRailView(store: store)
+                Rectangle().fill(ClarityTokens.Colors.separator).frame(width: 1)
+                ChatListView(store: store)
+                    .frame(width: 280)
+                Rectangle().fill(ClarityTokens.Colors.separator).frame(width: 1)
+                VStack {
+                    Spacer()
+                    Text("Product Design")
+                        .font(ClarityTokens.Typography.title.font)
+                        .foregroundStyle(ClarityTokens.Colors.textSecondary)
+                    Spacer()
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(ClarityTokens.Colors.surfaceCanvas)
+            }
+            if let ring = store.incomingCall {
+                IncomingCallOverlayCard(ring: ring, store: store)
+                    .padding(.top, 16)
+                    .padding(.trailing, 18)
+            }
+        }
+        try capture(minimizedAndIncomingFixture, name: "20-call-minimized-incoming-light.png", appearance: .aqua, to: outputDir, size: CGSize(width: 1280, height: 800))
+        try capture(minimizedAndIncomingFixture, name: "20-call-minimized-incoming-dark.png", appearance: .darkAqua, to: outputDir, size: CGSize(width: 1280, height: 800))
+
+        // 21: Rich Thread Replies Inspector (Light & Dark, 340 pt)
+        store.incomingCall = nil
+        store.activeCall = nil
+
+        // Synthetic image thumbnail for thread reply
+        let thumbMxc = "mxc://alkem.io/qa-thread-preview"
+        let thumbSize = NSSize(width: 440, height: 280)
+        let thumbImg = NSImage(size: thumbSize)
+        thumbImg.lockFocus()
+        NSGradient(
+            starting: NSColor(srgbRed: 0.08, green: 0.42, blue: 0.52, alpha: 1),
+            ending: NSColor(srgbRed: 0.16, green: 0.64, blue: 0.72, alpha: 1)
+        )?.draw(in: NSRect(origin: .zero, size: thumbSize), angle: -30)
+        let titleAttrs: [NSAttributedString.Key: Any] = [
+            .font: NSFont.systemFont(ofSize: 28, weight: .bold),
+            .foregroundColor: NSColor.white,
+        ]
+        NSAttributedString(string: "Clarity Call HUD v6", attributes: titleAttrs)
+            .draw(at: NSPoint(x: 92, y: 122))
+        thumbImg.unlockFocus()
+        let thumbURL = assetDir.appendingPathComponent("thread-preview.png")
+        if let tiff = thumbImg.tiffRepresentation,
+           let rep = NSBitmapImageRep(data: tiff),
+           let png = rep.representation(using: .png, properties: [:])
+        {
+            try png.write(to: thumbURL)
+        }
+        store.cachedMediaPaths["\(thumbMxc)|440x300"] = thumbURL
+        store.cachedMediaPaths["\(thumbMxc)|0x0"] = thumbURL
+
+        let rootMsg = VisualQAChrome.makeItem(
+            id: "msg-root",
+            senderName: "Elena Vance",
+            monogram: "EV",
+            colorIndex: 0,
+            body: "Can we review the single floating HUD capsule for Slice 6 calls before freeze?",
+            reactions: [
+                FfiReactionGroup(key: "👍", count: 3, reactedByMe: true, myReactionEventId: "r-root", previewSenders: ["Elena Vance", "Marcus Chen", "Sofia Lind"])
+            ]
+        )
+        let reply1 = FfiTimelineItem(
+            id: "msg-reply-1",
+            matrixEventId: "$msg-reply-1",
+            roomId: callRoom.id,
+            senderId: "actor-marcus",
+            senderName: "Marcus Chen",
+            senderAvatarMxc: nil,
+            senderAvatarMonogram: "MC",
+            senderAvatarColorIndex: 1,
+            timestampMs: 1_766_200_120_000,
+            bodyPlain: "Here is the final dark-surface stage mockup:",
+            bodyHtml: nil,
+            richBlocks: [.paragraph(spans: [.text(text: "Here is the final dark-surface stage mockup:")])],
+            mentionedUserIds: [],
+            mentionsRoom: false,
+            mediaMxcUri: thumbMxc,
+            mediaMimeType: "image/png",
+            mediaFilename: "clarity-call-hud-v6.png",
+            mediaKind: .image,
+            mediaWidth: 440,
+            mediaHeight: 280,
+            mediaSizeBytes: 248_000,
+            mediaDurationMs: nil,
+            isVoiceNote: false,
+            isRedacted: false,
+            isEdited: false,
+            replyToId: nil,
+            threadRootId: rootMsg.id,
+            threadReplyCount: 0,
+            reactions: [
+                FfiReactionGroup(key: "🔥", count: 2, reactedByMe: true, myReactionEventId: "r-1", previewSenders: ["Elena Vance", "Sofia Lind"]),
+                FfiReactionGroup(key: "🎉", count: 1, reactedByMe: false, myReactionEventId: nil, previewSenders: ["Priya Patel"]),
+            ],
+            sendState: .sent,
+            localEchoId: nil,
+            serverTsObserved: true
+        )
+        let reply2 = FfiTimelineItem(
+            id: "msg-reply-2",
+            matrixEventId: "$msg-reply-2",
+            roomId: callRoom.id,
+            senderId: "actor-sofia",
+            senderName: "Sofia Lind",
+            senderAvatarMxc: nil,
+            senderAvatarMonogram: "SL",
+            senderAvatarColorIndex: 4,
+            timestampMs: 1_766_200_240_000,
+            bodyPlain: "Attached the full accessibility & keyboard checklist PDF.",
+            bodyHtml: nil,
+            richBlocks: [.paragraph(spans: [.text(text: "Attached the full accessibility & keyboard checklist PDF.")])],
+            mentionedUserIds: [],
+            mentionsRoom: false,
+            mediaMxcUri: "mxc://alkem.io/qa-a11y-checklist",
+            mediaMimeType: "application/pdf",
+            mediaFilename: "Clarity-A11y-Checklist.pdf",
+            mediaKind: .file,
+            mediaWidth: nil,
+            mediaHeight: nil,
+            mediaSizeBytes: 1_450_000,
+            mediaDurationMs: nil,
+            isVoiceNote: false,
+            isRedacted: false,
+            isEdited: true,
+            replyToId: nil,
+            threadRootId: rootMsg.id,
+            threadReplyCount: 0,
+            reactions: [
+                FfiReactionGroup(key: "✅", count: 2, reactedByMe: true, myReactionEventId: "r-2", previewSenders: ["Elena Vance", "Marcus Chen"])
+            ],
+            sendState: .sent,
+            localEchoId: nil,
+            serverTsObserved: true
+        )
+        let reply3 = VisualQAChrome.makeItem(
+            id: "msg-reply-3",
+            senderName: "Priya Patel",
+            monogram: "PP",
+            colorIndex: 2,
+            body: "Looks super clean — zero duplicate headers and great contrast in both modes!",
+            reactions: []
+        )
+
+        store.timeline = [rootMsg]
+        store.threadItems = [rootMsg, reply1, reply2, reply3]
+        store.inspectorMode = .thread(rootMessageId: rootMsg.id)
+
+        let threadInspectorView = InspectorView(store: store)
+        try capture(threadInspectorView, name: "21-inspector-rich-thread-light.png", appearance: .aqua, to: outputDir, size: CGSize(width: 340, height: 760))
+        try capture(threadInspectorView, name: "21-inspector-rich-thread-dark.png", appearance: .darkAqua, to: outputDir, size: CGSize(width: 340, height: 760))
+    }
+
     // MARK: - Synthetic Asset Generators
 
     private func makeSyntheticLandscapeImage(width: Int, height: Int) -> NSImage {

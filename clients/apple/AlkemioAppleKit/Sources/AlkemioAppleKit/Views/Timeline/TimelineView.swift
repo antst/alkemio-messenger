@@ -65,7 +65,7 @@ public struct TimelineView: View {
                 roomHeader(room)
                 Divider()
 
-                if !room.activeCallParticipants.isEmpty && store.activeCall?.roomId != room.id {
+                if !room.activeCallParticipants.isEmpty && store.callSurfaceMode == .hidden {
                     HStack(spacing: 10) {
                         Image(systemName: "phone.fill")
                             .font(.caption.weight(.semibold))
@@ -261,7 +261,7 @@ public struct TimelineView: View {
             Spacer()
 
             HStack(spacing: 4) {
-                if !room.isVirtualContributor {
+                if MessengerStore.canStartCall(in: room) {
                     ClarityIconButton(
                         icon: .callPhone,
                         size: 16,
@@ -270,6 +270,7 @@ public struct TimelineView: View {
                     ) {
                         Task { await store.startOrJoinCall(roomId: room.id, isVideo: false) }
                     }
+                    .accessibilityLabel(ClarityStrings.a11yStartVoiceCall)
 
                     ClarityIconButton(
                         icon: .callVideo,
@@ -279,6 +280,7 @@ public struct TimelineView: View {
                     ) {
                         Task { await store.startOrJoinCall(roomId: room.id, isVideo: true) }
                     }
+                    .accessibilityLabel(ClarityStrings.a11yStartVideoCall)
                 } else if room.canResetConversation {
                     ClarityIconButton(
                         icon: .statusRefresh,
@@ -332,18 +334,20 @@ public struct TimelineView: View {
                 ) {
                     store.toggleInspector(.search)
                 }
+                .accessibilityLabel(ClarityStrings.a11ySearchInChat)
 
                 ClarityIconButton(
                     icon: .composerImage,
                     size: 16,
                     buttonSize: 32,
-                    helpText: ClarityStrings.inspectorSharedMedia,
+                    helpText: ClarityStrings.inspectorShared,
                     foreground: store.inspectorMode == .sharedMedia
                         ? ClarityTokens.Colors.accent
                         : ClarityTokens.Colors.textSecondary
                 ) {
-                    store.toggleInspector(.sharedMedia)
+                    store.openSharedContent(tab: .media)
                 }
+                .accessibilityLabel(ClarityStrings.inspectorShared)
 
                 ClarityIconButton(
                     icon: .messageInfo,
@@ -356,6 +360,7 @@ public struct TimelineView: View {
                 ) {
                     store.toggleInspector(.roomInfo)
                 }
+                .accessibilityLabel(ClarityStrings.a11yToggleInspector)
             }
         }
         .padding(.horizontal, 20)

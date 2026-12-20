@@ -1,31 +1,43 @@
+import AlkemioFFI
 import Foundation
 import SwiftUI
 
-/// Single Unicode emoji entry loaded from the bundled CLDR catalog (`emoji-catalog.json`),
-/// providing full parity with `client-web`'s `emoji-picker-react` set for both composer
-/// insertion and message reactions.
+/// Single Unicode emoji entry backed by the shared Rust `alkemio-domain` CLDR catalog (`WP-UI6`),
+/// providing identical emoji ordering, categories, and `:shortcode:` search across Apple & Qt.
 public struct EmojiEntry: Identifiable, Hashable, Sendable {
     public let emoji: String
     public let category: EmojiCategory
     public let name: String
     public let keywords: [String]
     public let shortcode: String
-    fileprivate let searchIndex: String
 
     public var id: String { emoji }
 
-    public init(emoji: String, category: EmojiCategory, name: String, keywords: [String]) {
+    public init(emoji: String, category: EmojiCategory, name: String, keywords: [String], shortcode: String? = nil) {
         self.emoji = emoji
         self.category = category
         self.name = name
         self.keywords = keywords
-        let slug = name
-            .lowercased()
-            .replacingOccurrences(of: " ", with: "_")
-            .filter { $0.isLetter || $0.isNumber || $0 == "_" }
-        self.shortcode = slug.isEmpty ? emoji : slug
-        self.searchIndex = ([name.lowercased(), self.shortcode] + keywords.map { $0.lowercased() })
-            .joined(separator: " ")
+        if let shortcode, !shortcode.isEmpty {
+            self.shortcode = shortcode
+        } else {
+            let slug = name
+                .lowercased()
+                .replacingOccurrences(of: " ", with: "_")
+                .filter { $0.isLetter || $0.isNumber || $0 == "_" }
+            self.shortcode = slug.isEmpty ? emoji : slug
+        }
+    }
+
+    init?(ffi: FfiEmojiEntry) {
+        guard let cat = EmojiCategory(rawValue: ffi.category) else { return nil }
+        self.init(
+            emoji: ffi.emoji,
+            category: cat,
+            name: ffi.name,
+            keywords: ffi.keywords,
+            shortcode: ffi.shortcode
+        )
     }
 }
 
@@ -61,20 +73,13 @@ public enum EmojiCategory: String, CaseIterable, Identifiable, Sendable {
     public static let catalogCategories: [EmojiCategory] = allCases.filter { $0 != .recent }
 }
 
-private struct RawEmojiRecord: Decodable {
-    let e: String
-    let c: String
-    let n: String
-    let k: [String]
-}
-
 /// Active `:shortcode` token detected at the end of composer text.
 public struct EmojiShortcodeQuery: Equatable, Sendable {
     public let range: Range<String.Index>
     public let query: String
 }
 
-/// Thread-safe full Unicode CLDR emoji catalog (~2,295 base emojis across 9 categories).
+/// Thread-safe full Unicode CLDR emoji catalog backed by Rust `alkemio-domain` (`WP-UI6`).
 public final class EmojiCatalog: Sendable {
     public static let shared = EmojiCatalog()
 
@@ -87,100 +92,43 @@ public final class EmojiCatalog: Sendable {
     ]
 
     public init(bundle: Bundle = AlkemioBrand.resourceBundle) {
+        _ = bundle
         var loaded: [EmojiEntry] = []
-        if let url = bundle.url(forResource: "emoji-catalog", withExtension: "json"),
-           let data = try? Data(contentsOf: url),
-           let records = try? JSONDecoder().decode([RawEmojiRecord].self, from: data)
-        {
-            loaded.reserveCapacity(records.count)
-            for rec in records {
-                guard let cat = EmojiCategory(rawValue: rec.c) else { continue }
-                loaded.append(EmojiEntry(emoji: rec.e, category: cat, name: rec.n, keywords: rec.k))
+        var grouped: [EmojiCategory: [EmojiEntry]] = [:]
+        var lookup: [String: EmojiEntry] = [:]
+
+        for catName in emojiCategories() {
+            guard let cat = EmojiCategory(rawValue: catName) else { continue }
+            let entries = emojisInCategory(category: catName).compactMap { EmojiEntry(ffi: $0) }
+            grouped[cat] = entries
+            loaded.append(contentsOf: entries)
+            for entry in entries {
+                lookup[entry.emoji] = entry
             }
-        }
-        if loaded.isEmpty {
-            // Minimal defensive fallback if resource bundle is unavailable in an exotic test host.
-            loaded = [
-                EmojiEntry(emoji: "😀", category: .smileys, name: "grinning face", keywords: ["smile", "happy"]),
-                EmojiEntry(emoji: "😂", category: .smileys, name: "face with tears of joy", keywords: ["laugh", "joy", "lol"]),
-                EmojiEntry(emoji: "👍", category: .people, name: "thumbs up", keywords: ["thumbsup", "+1", "like", "ok"]),
-                EmojiEntry(emoji: "❤️", category: .smileys, name: "red heart", keywords: ["heart", "love"]),
-                EmojiEntry(emoji: "🔥", category: .travel, name: "fire", keywords: ["fire", "lit", "hot"]),
-                EmojiEntry(emoji: "🎉", category: .activities, name: "party popper", keywords: ["tada", "party"]),
-                EmojiEntry(emoji: "👀", category: .people, name: "eyes", keywords: ["eyes", "look"]),
-                EmojiEntry(emoji: "🚀", category: .travel, name: "rocket", keywords: ["rocket", "ship"]),
-            ]
         }
 
         self.all = loaded
-        var grouped: [EmojiCategory: [EmojiEntry]] = [:]
-        var lookup: [String: EmojiEntry] = [:]
-        for entry in loaded {
-            grouped[entry.category, default: []].append(entry)
-            lookup[entry.emoji] = entry
-        }
         self.byCategory = grouped
         self.byEmoji = lookup
     }
 
     public func search(query: String, limit: Int = 80) -> [EmojiEntry] {
-        let needle = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard !needle.isEmpty else { return [] }
-        let normalizedNeedle = needle.replacingOccurrences(of: ":", with: "")
-        guard !normalizedNeedle.isEmpty else { return [] }
-
-        var exact: [EmojiEntry] = []
-        var prefix: [EmojiEntry] = []
-        var contains: [EmojiEntry] = []
-
-        for entry in all {
-            if entry.shortcode == normalizedNeedle
-                || entry.name.lowercased() == normalizedNeedle
-                || entry.keywords.contains(where: { $0 == normalizedNeedle })
-            {
-                exact.append(entry)
-            } else if entry.shortcode.hasPrefix(normalizedNeedle)
-                || entry.name.lowercased().hasPrefix(normalizedNeedle)
-                || entry.keywords.contains(where: { $0.hasPrefix(normalizedNeedle) })
-            {
-                prefix.append(entry)
-            } else if entry.searchIndex.contains(normalizedNeedle) {
-                contains.append(entry)
-            }
-        }
-
-        var combined: [EmojiEntry] = []
-        combined.reserveCapacity(min(limit, exact.count + prefix.count + contains.count))
-        for bucket in [exact, prefix, contains] {
-            for item in bucket {
-                combined.append(item)
-                if combined.count >= limit {
-                    return combined
-                }
-            }
-        }
-        return combined
+        guard limit > 0 else { return [] }
+        return searchEmojis(query: query, limit: UInt32(limit)).compactMap { EmojiEntry(ffi: $0) }
     }
 
-    /// Detects a trailing `:shortcode` query at the end of `text` (at least 2 chars after `:`,
-    /// preceded by start-of-string or whitespace so URLs like `https://` never trigger it).
+    /// Detects a trailing `:shortcode` query at the end of `text` via shared Rust logic.
     public static func trailingShortcodeQuery(in text: String) -> EmojiShortcodeQuery? {
-        guard !text.isEmpty else { return nil }
-        guard let colonIndex = text.lastIndex(of: ":") else { return nil }
-        if colonIndex > text.startIndex {
-            let before = text[text.index(before: colonIndex)]
-            if !before.isWhitespace && !before.isNewline {
-                return nil
-            }
-        }
-        let queryStart = text.index(after: colonIndex)
-        guard queryStart < text.endIndex else { return nil }
-        let query = String(text[queryStart...])
-        guard query.count >= 2, query.count <= 32 else { return nil }
-        guard query.allSatisfy({ $0.isLetter || $0.isNumber || $0 == "_" || $0 == "+" || $0 == "-" }) else {
+        guard let match = trailingEmojiShortcodeQuery(text: text) else { return nil }
+        let utf8 = text.utf8
+        guard let startUtf8 = utf8.index(utf8.startIndex, offsetBy: Int(match.startByte), limitedBy: utf8.endIndex),
+              let endUtf8 = utf8.index(utf8.startIndex, offsetBy: Int(match.endByte), limitedBy: utf8.endIndex),
+              let startIdx = startUtf8.samePosition(in: text),
+              let endIdx = endUtf8.samePosition(in: text)
+        else {
             return nil
         }
-        return EmojiShortcodeQuery(range: colonIndex..<text.endIndex, query: query)
+        return EmojiShortcodeQuery(range: startIdx..<endIdx, query: match.query)
     }
 
     /// Replaces a detected trailing `:shortcode` token with the chosen emoji + trailing space.
