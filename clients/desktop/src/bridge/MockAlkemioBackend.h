@@ -87,6 +87,7 @@ public:
     void updateAppPreferences(const AppPreferencesDto &prefs,
                               std::function<void(BackendResult<AppPreferencesDto>)> cb) override;
     int effectiveBadgeCount() const override;
+    QStringList topReactionEmojis(int limit = 6) const override;
 
     void listAlkemioNotifications(int first,
                                   const QString &after,
@@ -132,6 +133,7 @@ private:
     AppPreferencesDto m_preferences;
     QVector<AlkemioNotificationItemDto> m_alkemioNotifications;
     QHash<QString, ActorProfileDto> m_actorProfiles;
+    QHash<QString, int> m_reactionUsageCounts;
 };
 
 } // namespace alkemio::bridge

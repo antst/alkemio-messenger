@@ -344,6 +344,11 @@ Item {
             const pAbove = hoverBar.computeToolbarPosition(160, 64, 900, 210, 34, 820)
             verify(pAbove.y < 160)
 
+            // Dynamic quickEmojis slice updates live from top_reaction_emojis
+            hoverBar.quickEmojis = ["🚀", "👍", "❤️"]
+            compare(hoverBar.quickEmojis.length, 3)
+            compare(hoverBar.quickEmojis[0], "🚀")
+
             // requestHide(staleMessageId) NEVER hides newly hovered message (Qt 6 enter-before-leave order)
             hoverBar.targetMessageId = "msg-2"
             hoverBar.active = true
@@ -544,6 +549,19 @@ Item {
             settingsProbe.openToTab("notifications")
             compare(settingsProbe.opened, true)
             compare(settingsProbe.activeTab, "notifications")
+            // Controlled ClarityToggle exposes Accessible.checkable = true
+            let foundCheckableToggle = false
+            function scanCheckable(item) {
+                if (!item) return
+                if (item.Accessible && item.Accessible.role === Accessible.CheckBox) {
+                    compare(item.Accessible.checkable, true)
+                    foundCheckableToggle = true
+                }
+                const kids = item.children || []
+                for (let i = 0; i < kids.length; ++i) scanCheckable(kids[i])
+            }
+            scanCheckable(settingsProbe.contentItem)
+            verify(foundCheckableToggle)
             settingsProbe.close()
             compare(settingsProbe.opened, false)
         }

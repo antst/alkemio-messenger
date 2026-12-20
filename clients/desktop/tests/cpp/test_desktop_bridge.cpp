@@ -781,6 +781,80 @@ private slots:
         QCOMPARE(notifPtr->shownNotifications.first().body, QStringLiteral("Deadline: Friday"));
     }
 
+    void topReactionEmojisPersonalRankingAndLiveSyncCatchUpSuppression() {
+        auto backend = std::make_unique<MockAlkemioBackend>(true);
+        auto *backendPtr = backend.get();
+        auto platform = std::make_unique<StubPlatformShim>();
+        auto *notifPtr = platform->notifierRaw;
+
+        AlkemioController ctrl(std::move(backend), std::move(platform));
+        ctrl.bootstrap();
+
+        // 1. Default 6 emojis match canonical Rust backfill order.
+        const QStringList expectedDefault = {
+            QStringLiteral("\U0001F44D"), QStringLiteral("\u2764\uFE0F"), QStringLiteral("\U0001F602"),
+            QStringLiteral("\U0001F389"), QStringLiteral("\U0001F440"), QStringLiteral("\U0001F525"),
+        };
+        QCOMPARE(ctrl.topReactionEmojis(), expectedDefault);
+
+        // 2. Reacting with a custom emoji promotes it to index 0 and emits topReactionEmojisChanged.
+        ctrl.selectRoom(QStringLiteral("room-core-team"));
+        QVERIFY(ctrl.timeline()->rowCount() > 0);
+        const QString firstMsgId = ctrl.timeline()->data(ctrl.timeline()->index(0, 0), TimelineModel::MessageIdRole).toString();
+        QSignalSpy emojiSpy(&ctrl, &AlkemioController::topReactionEmojisChanged);
+        ctrl.toggleReaction(firstMsgId, QStringLiteral("\U0001F680"));
+        QCOMPARE(emojiSpy.count(), 1);
+        QCOMPARE(ctrl.topReactionEmojis().size(), 6);
+        QCOMPARE(ctrl.topReactionEmojis().first(), QStringLiteral("\U0001F680"));
+
+        // 3. Sign-out resets personal reaction rankings back to canonical defaults.
+        ctrl.signOut();
+        QCOMPARE(ctrl.authState(), QStringLiteral("signed_out"));
+        QCOMPARE(ctrl.topReactionEmojis(), expectedDefault);
+
+        // 4. Login catch-up banners stay suppressed across cached restore AND the first live sync
+        //    snapshot after SyncStatusKind::Syncing; only subsequent live updates fire banners.
+        notifPtr->shownNotifications.clear();
+        emit backendPtr->sessionChanged(true);
+        ctrl.selectRoom(QStringLiteral("room-maya"));
+        QVector<RoomSummaryDto> rooms = backendPtr->cachedConversations();
+
+        // Pre-sync cached room update must NOT fire a banner.
+        for (auto &r : rooms) {
+            if (r.id == QLatin1String("room-core-team")) {
+                r.lastMessageId = QStringLiteral("msg-presync-1");
+                r.lastMessagePreview = QStringLiteral("Cached offline message");
+                r.unreadCount += 1;
+            }
+        }
+        emit backendPtr->roomsUpdated(rooms);
+        QCOMPARE(notifPtr->shownNotifications.size(), 0);
+
+        // First live sync transitions to Syncing and delivers offline catch-up snapshot -> still 0 banners!
+        emit backendPtr->syncStatusChanged(SyncStatusDto{SyncStatusKind::Syncing, 0});
+        for (auto &r : rooms) {
+            if (r.id == QLatin1String("room-core-team")) {
+                r.lastMessageId = QStringLiteral("msg-catchup-2");
+                r.lastMessagePreview = QStringLiteral("Offline catch-up burst");
+                r.unreadCount += 1;
+            }
+        }
+        emit backendPtr->roomsUpdated(rooms);
+        QCOMPARE(notifPtr->shownNotifications.size(), 0);
+
+        // Subsequent live message AFTER first live sync completes DOES fire a banner!
+        for (auto &r : rooms) {
+            if (r.id == QLatin1String("room-core-team")) {
+                r.lastMessageId = QStringLiteral("msg-live-3");
+                r.lastMessagePreview = QStringLiteral("Brand new live message");
+                r.unreadCount += 1;
+            }
+        }
+        emit backendPtr->roomsUpdated(rooms);
+        QCOMPARE(notifPtr->shownNotifications.size(), 1);
+        QCOMPARE(notifPtr->shownNotifications.first().body, QStringLiteral("Brand new live message"));
+    }
+
 #ifdef Q_OS_LINUX
     void linuxSecureStoreFallbackAndAutostartRoundTrip() {
         QTemporaryDir tempDir;
@@ -869,6 +943,12 @@ private slots:
         const auto route = liveRaw->routePushUrl(
             QStringLiteral("https://alkem.io/challenges/climate"), QStringLiteral("https://alkem.io"));
         QCOMPARE(route.kind, PushRouteKind::OpenExternalUrl);
+
+        // Live Rust top_reaction_emojis(6) returns the 6 canonical backfill emojis on fresh SQLite store.
+        const QStringList topEmojis = liveRaw->topReactionEmojis(6);
+        QCOMPARE(topEmojis.size(), 6);
+        QCOMPARE(topEmojis.first(), QStringLiteral("\U0001F44D"));
+        QCOMPARE(topEmojis.last(), QStringLiteral("\U0001F525"));
 
         // cancelLogin + shutdownSync must complete cleanly with zero hangs.
         liveRaw->cancelLogin();

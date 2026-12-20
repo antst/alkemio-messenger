@@ -12,6 +12,11 @@ AlkemioController::AlkemioController(std::unique_ptr<AlkemioBackend> backend,
     : QObject(parent),
       m_backend(std::move(backend)),
       m_platform(std::move(platform)) {
+    m_topReactionEmojis = m_backend
+        ? m_backend->topReactionEmojis(6)
+        : QStringList{QStringLiteral("\U0001F44D"), QStringLiteral("\u2764\uFE0F"),
+                      QStringLiteral("\U0001F602"), QStringLiteral("\U0001F389"),
+                      QStringLiteral("\U0001F440"), QStringLiteral("\U0001F525")};
     m_toastTimer.setSingleShot(true);
     m_toastTimer.setInterval(5000);
     connect(&m_toastTimer, &QTimer::timeout, this, &AlkemioController::dismissToast);
@@ -85,6 +90,9 @@ AlkemioController::AlkemioController(std::unique_ptr<AlkemioBackend> backend,
                     m_syncStatus = status;
                     switch (status.kind) {
                     case SyncStatusKind::Syncing:
+                        m_hasSeenLiveSync = true;
+                        m_syncBannerText.clear();
+                        break;
                     case SyncStatusKind::Idle:
                         m_syncBannerText.clear();
                         break;
@@ -109,7 +117,8 @@ AlkemioController::AlkemioController(std::unique_ptr<AlkemioBackend> backend,
                         refreshRoomsAndSelection();
                     } else {
                         ++m_feedRequestGen;
-                        m_hasBaselineRoomsSnapshot = false;
+                        m_hasSeenLiveSync = false;
+                        m_liveSyncBaselineReady = false;
                         m_lastSeenMessageByRoom.clear();
                         m_lastSeenUnreadByRoom.clear();
                         m_lastSeenHighlightByRoom.clear();
@@ -129,6 +138,15 @@ AlkemioController::AlkemioController(std::unique_ptr<AlkemioBackend> backend,
                         m_timeline.setItems({});
                         m_members.setMembers({});
                         m_notifications.clear();
+                        const QStringList defaultEmojis = {
+                            QStringLiteral("\U0001F44D"), QStringLiteral("\u2764\uFE0F"),
+                            QStringLiteral("\U0001F602"), QStringLiteral("\U0001F389"),
+                            QStringLiteral("\U0001F440"), QStringLiteral("\U0001F525"),
+                        };
+                        if (m_topReactionEmojis != defaultEmojis) {
+                            m_topReactionEmojis = defaultEmojis;
+                            emit topReactionEmojisChanged();
+                        }
                         setAuthState(QStringLiteral("signed_out"));
                         updateAppBadge();
                         emit activeNavSectionChanged();
@@ -805,8 +823,21 @@ void AlkemioController::toggleReaction(const QString &messageId, const QString &
                                   }
                                   if (!result.isOk()) {
                                       self->showErrorToast(*result.error);
+                                      return;
                                   }
+                                  self->refreshTopReactionEmojis();
                               });
+}
+
+void AlkemioController::refreshTopReactionEmojis() {
+    if (!m_backend) {
+        return;
+    }
+    const QStringList next = m_backend->topReactionEmojis(6);
+    if (!next.isEmpty() && next != m_topReactionEmojis) {
+        m_topReactionEmojis = next;
+        emit topReactionEmojisChanged();
+    }
 }
 
 void AlkemioController::loadOlderHistory() {
@@ -1209,11 +1240,12 @@ void AlkemioController::refreshRoomsAndSelection() {
         m_lastSeenUnreadByRoom.insert(r.id, r.unreadCount);
         m_lastSeenHighlightByRoom.insert(r.id, r.highlightCount);
     }
-    // Wait for the first real non-empty snapshot before dispatching live banners so
-    // post-login offline catch-up never bursts stale notifications.
-    m_hasBaselineRoomsSnapshot = !rooms.isEmpty();
+    // Keep login catch-up notifications suppressed until the first live sync snapshot
+    // after SyncStatusKind::Syncing completes (never trust cached room restore alone).
+    m_liveSyncBaselineReady = false;
     m_rooms.setRooms(rooms);
     refreshFoldersAndBadges();
+    refreshTopReactionEmojis();
     refreshNotificationsFeed(false);
     if (m_selectedRoomId.isEmpty() && m_rooms.rowCount() > 0) {
         selectRoom(m_rooms.roomIdAt(0));
@@ -1221,14 +1253,15 @@ void AlkemioController::refreshRoomsAndSelection() {
 }
 
 void AlkemioController::dispatchIncomingRoomAlerts(const QVector<RoomSummaryDto> &rooms) {
-    if (!m_hasBaselineRoomsSnapshot || m_authState != QLatin1String("ready")) {
+    if (m_authState != QLatin1String("ready") || !m_hasSeenLiveSync || !m_liveSyncBaselineReady) {
         for (const auto &r : rooms) {
             m_lastSeenMessageByRoom.insert(r.id, r.lastMessageId);
             m_lastSeenUnreadByRoom.insert(r.id, r.unreadCount);
             m_lastSeenHighlightByRoom.insert(r.id, r.highlightCount);
         }
-        if (m_authState == QLatin1String("ready") && !rooms.isEmpty()) {
-            m_hasBaselineRoomsSnapshot = true;
+        if (m_authState == QLatin1String("ready") && m_hasSeenLiveSync && !m_liveSyncBaselineReady) {
+            m_liveSyncBaselineReady = true;
+            refreshTopReactionEmojis();
         }
         return;
     }

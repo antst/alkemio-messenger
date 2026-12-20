@@ -133,6 +133,13 @@ public:
         cb(BackendResult<AppPreferencesDto>::ok(prefs));
     }
     virtual int effectiveBadgeCount() const { return badgeSummary().unreadMessages; }
+    virtual QStringList topReactionEmojis(int limit = 6) const {
+        static const QStringList kDefaults = {
+            QStringLiteral("\U0001F44D"), QStringLiteral("\u2764\uFE0F"), QStringLiteral("\U0001F602"),
+            QStringLiteral("\U0001F389"), QStringLiteral("\U0001F440"), QStringLiteral("\U0001F525"),
+        };
+        return limit <= 0 ? QStringList{} : kDefaults.mid(0, qMin(limit, static_cast<int>(kDefaults.size())));
+    }
 
     virtual void listAlkemioNotifications(int /*first*/,
                                           const QString & /*after*/,

@@ -1104,6 +1104,12 @@ Item {
 
                         HoverToolbar {
                             id: timelineHoverToolbar
+                            quickEmojis: {
+                                const list = root.appController ? root.appController.topReactionEmojis : []
+                                return list && list.length > 0
+                                    ? list.slice(0, 3)
+                                    : ["\uD83D\uDC4D", "\u2764\uFE0F", "\uD83D\uDE02"]
+                            }
                             onReactionPicked: (messageId, emoji) => {
                                 if (root.appController) root.appController.toggleReaction(messageId, emoji)
                             }
@@ -1131,7 +1137,7 @@ Item {
                         // Right-click & "More" message context menu with zero-travel quick-reaction strip
                         ClarityFlyout {
                             id: messageMoreMenu
-                            width: 224
+                            width: 248
                             property var targetInfo: ({})
 
                             function openForMessage(anchorItem, info) {
@@ -1149,7 +1155,12 @@ Item {
                                     spacing: ClarityTokens.space_s2
 
                                     Repeater {
-                                        model: ["\uD83D\uDC4D", "\u2764\uFE0F", "\uD83D\uDE02", "\uD83C\uDF89", "\uD83D\uDC40"]
+                                        model: {
+                                            const list = root.appController ? root.appController.topReactionEmojis : []
+                                            return list && list.length > 0
+                                                ? list.slice(0, 6)
+                                                : ["\uD83D\uDC4D", "\u2764\uFE0F", "\uD83D\uDE02", "\uD83C\uDF89", "\uD83D\uDC40", "\uD83D\uDD25"]
+                                        }
 
                                         ClarityButton {
                                             required property string modelData

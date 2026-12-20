@@ -554,6 +554,7 @@ void MockAlkemioBackend::completeLogin(const QString & /*code*/,
 
 void MockAlkemioBackend::logout(std::function<void(BackendResult<Unit>)> cb) {
     m_authenticated = false;
+    m_reactionUsageCounts.clear();
     emit sessionChanged(false);
     emit syncStatusChanged(SyncStatusDto{SyncStatusKind::Idle, 0});
     cb(BackendResult<Unit>::ok(Unit{}));
@@ -898,12 +899,14 @@ void MockAlkemioBackend::toggleReaction(const QString &roomId,
                 } else {
                     item.reactions[i].reactedByMe = true;
                     item.reactions[i].count += 1;
+                    m_reactionUsageCounts[emojiKey] += 1;
                 }
                 break;
             }
         }
         if (!found) {
             item.reactions.append(ReactionGroupDto{emojiKey, 1, true, QStringLiteral("rx-local"), {QStringLiteral("You")}});
+            m_reactionUsageCounts[emojiKey] += 1;
         }
         emit timelineUpdated(roomId);
         cb(BackendResult<Unit>::ok(Unit{}));
@@ -1003,6 +1006,43 @@ int MockAlkemioBackend::effectiveBadgeCount() const {
     case AppBadgeMode::Off: return 0;
     }
     return b.unreadMessages;
+}
+
+QStringList MockAlkemioBackend::topReactionEmojis(int limit) const {
+    if (limit <= 0) {
+        return {};
+    }
+    QVector<QPair<QString, int>> ranked;
+    ranked.reserve(m_reactionUsageCounts.size());
+    for (auto it = m_reactionUsageCounts.cbegin(); it != m_reactionUsageCounts.cend(); ++it) {
+        if (it.value() > 0 && !it.key().trimmed().isEmpty()) {
+            ranked.append({it.key(), it.value()});
+        }
+    }
+    std::sort(ranked.begin(), ranked.end(), [](const auto &a, const auto &b) {
+        if (a.second != b.second) {
+            return a.second > b.second;
+        }
+        return a.first < b.first;
+    });
+    QStringList out;
+    out.reserve(limit);
+    for (const auto &entry : ranked) {
+        if (out.size() >= limit) {
+            break;
+        }
+        out.append(entry.first);
+    }
+    const QStringList defaults = AlkemioBackend::topReactionEmojis(6);
+    for (const auto &fallback : defaults) {
+        if (out.size() >= limit) {
+            break;
+        }
+        if (!out.contains(fallback)) {
+            out.append(fallback);
+        }
+    }
+    return out;
 }
 
 void MockAlkemioBackend::listAlkemioNotifications(int first,

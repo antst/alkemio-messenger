@@ -55,6 +55,7 @@ Window {
         implicitHeight: 22
         focusPolicy: Qt.StrongFocus
         Accessible.role: Accessible.CheckBox
+        Accessible.checkable: true
         Accessible.checked: isChecked
 
         background: Rectangle {

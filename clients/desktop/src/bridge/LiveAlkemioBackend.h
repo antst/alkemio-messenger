@@ -110,6 +110,7 @@ public:
     void updateAppPreferences(const AppPreferencesDto &prefs,
                               std::function<void(BackendResult<AppPreferencesDto>)> cb) override;
     int effectiveBadgeCount() const override;
+    QStringList topReactionEmojis(int limit = 6) const override;
 
     void listAlkemioNotifications(int first,
                                   const QString &after,

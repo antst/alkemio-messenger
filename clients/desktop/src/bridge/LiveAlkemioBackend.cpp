@@ -1554,6 +1554,27 @@ int LiveAlkemioBackend::effectiveBadgeCount() const {
     return res.error.has_error ? 0 : static_cast<int>(res.value);
 }
 
+QStringList LiveAlkemioBackend::topReactionEmojis(int limit) const {
+    std::shared_ptr<ClientInstance> inst;
+    {
+        QMutexLocker locker(&m_clientMutex);
+        inst = m_client;
+    }
+    if (!inst || limit <= 0) {
+        return AlkemioBackend::topReactionEmojis(limit);
+    }
+    const auto res = inst->client->top_reaction_emojis(static_cast<std::uint32_t>(limit));
+    if (res.error.has_error || res.values.empty()) {
+        return AlkemioBackend::topReactionEmojis(limit);
+    }
+    QStringList out;
+    out.reserve(static_cast<qsizetype>(res.values.size()));
+    for (const auto &v : res.values) {
+        out.append(toQString(v));
+    }
+    return out;
+}
+
 void LiveAlkemioBackend::listAlkemioNotifications(int first,
                                                   const QString &after,
                                                   std::function<void(BackendResult<AlkemioNotificationsPageDto>)> cbFn) {

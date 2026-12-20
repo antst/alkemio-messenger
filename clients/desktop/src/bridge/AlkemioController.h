@@ -85,6 +85,7 @@ class AlkemioController final : public QObject {
     Q_PROPERTY(QString toastMessage READ toastMessage NOTIFY toastChanged)
     Q_PROPERTY(QString toastDetails READ toastDetails NOTIFY toastChanged)
     Q_PROPERTY(bool hasToast READ hasToast NOTIFY toastChanged)
+    Q_PROPERTY(QStringList topReactionEmojis READ topReactionEmojis NOTIFY topReactionEmojisChanged)
 
 public:
     static constexpr auto kDefaultServerUrl = "https://alkem.io";
@@ -164,6 +165,7 @@ public:
     QString toastMessage() const { return m_toastMessage; }
     QString toastDetails() const { return m_toastDetails; }
     bool hasToast() const { return !m_toastMessage.isEmpty(); }
+    QStringList topReactionEmojis() const { return m_topReactionEmojis; }
 
     Q_INVOKABLE void bootstrap();
     Q_INVOKABLE QString setCustomServerUrl(const QString &rawUrl);
@@ -194,6 +196,7 @@ public:
 
     Q_INVOKABLE void sendMessage(const QString &text, const QString &replyToId = QString());
     Q_INVOKABLE void toggleReaction(const QString &messageId, const QString &emojiKey);
+    Q_INVOKABLE void refreshTopReactionEmojis();
     Q_INVOKABLE void loadOlderHistory();
     Q_INVOKABLE void toggleInspector(const QString &mode);
     Q_INVOKABLE void toggleSelectedRoomMuted();
@@ -233,6 +236,7 @@ signals:
     void inspectorModeChanged();
     void windowTitleChanged();
     void toastChanged();
+    void topReactionEmojisChanged();
     void windowActivateRequested();
     void appQuitRequested();
 
@@ -265,7 +269,9 @@ private:
     std::uint64_t m_prefsWriteSeq = 0;
     std::uint64_t m_feedRequestGen = 0;
     int m_cachedEffectiveBadgeCount = 0;
-    bool m_hasBaselineRoomsSnapshot = false;
+    bool m_hasSeenLiveSync = false;
+    bool m_liveSyncBaselineReady = false;
+    QStringList m_topReactionEmojis;
     QHash<QString, QString> m_lastSeenMessageByRoom;
     QHash<QString, std::uint32_t> m_lastSeenUnreadByRoom;
     QHash<QString, std::uint32_t> m_lastSeenHighlightByRoom;
