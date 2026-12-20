@@ -43,10 +43,21 @@ public enum ClaritySettingsTab: String, CaseIterable, Identifiable, Sendable {
 public struct SettingsSheetView: View {
     @Bindable var store: MessengerStore
     @Environment(\.dismiss) private var dismiss
+    #if os(iOS)
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    #endif
     @State private var selectedTab: ClaritySettingsTab
     @State private var showSignOutConfirmation: Bool = false
     @State private var osNotificationsDisabled: Bool = false
     private let isEmbeddedWindow: Bool
+
+    private var isCompactLayout: Bool {
+        #if os(iOS)
+        return horizontalSizeClass == .compact
+        #else
+        return false
+        #endif
+    }
 
     public init(
         store: MessengerStore,
@@ -61,14 +72,20 @@ public struct SettingsSheetView: View {
     }
 
     public var body: some View {
-        HStack(spacing: 0) {
-            settingsSidebar
-            Rectangle()
-                .fill(ClarityTokens.Colors.separator)
-                .frame(width: 1)
-            settingsContent
+        Group {
+            if isCompactLayout {
+                compactSettingsBody
+            } else {
+                HStack(spacing: 0) {
+                    settingsSidebar
+                    Rectangle()
+                        .fill(ClarityTokens.Colors.separator)
+                        .frame(width: 1)
+                    settingsContent
+                }
+                .frame(minWidth: 680, idealWidth: 780, minHeight: 540, idealHeight: 640)
+            }
         }
-        .frame(minWidth: 680, idealWidth: 780, minHeight: 540, idealHeight: 640)
         .background(ClarityTokens.Colors.surfaceCanvas)
         .task {
             store.refreshAppPreferences()
@@ -175,6 +192,120 @@ public struct SettingsSheetView: View {
         .background(ClarityTokens.Colors.surfaceSidebar)
     }
 
+    // MARK: - Compact iOS NavigationStack Layout
+
+    private var compactSettingsBody: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: ClarityTokens.Space.s16) {
+                    if let actorId = store.myActorId {
+                        let myName = store.myProfile?.displayName ?? store.displayName(for: actorId)
+                        let myMonogram = store.myProfile?.avatarMonogram ?? UserFacingError.participantInitials(for: myName)
+                        let myColorIndex = store.myProfile?.avatarColorIndex ?? computeAvatarColorIndex(seed: actorId)
+                        HStack(spacing: ClarityTokens.Space.s12) {
+                            AvatarView(
+                                monogram: myMonogram,
+                                colorIndex: myColorIndex,
+                                avatarMxc: store.myProfile?.avatarMxcUri,
+                                size: 48,
+                                store: store
+                            )
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(myName)
+                                    .font(ClarityTokens.Typography.rowTitle.font)
+                                    .foregroundStyle(ClarityTokens.Colors.textPrimary)
+                                    .lineLimit(1)
+                                Text(store.connectionConfig.homeserverURL)
+                                    .font(ClarityTokens.Typography.caption.font)
+                                    .foregroundStyle(ClarityTokens.Colors.textSecondary)
+                                    .lineLimit(1)
+                            }
+                            Spacer()
+                        }
+                        .padding(ClarityTokens.Space.s16)
+                        .background(
+                            ClarityTokens.Colors.surfaceRaised,
+                            in: RoundedRectangle(cornerRadius: ClarityTokens.Radius.r14, style: .continuous)
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: ClarityTokens.Radius.r14, style: .continuous)
+                                .strokeBorder(ClarityTokens.Colors.separator, lineWidth: 1)
+                        )
+                    }
+
+                    settingsCard {
+                        ForEach(Array(ClaritySettingsTab.allCases.enumerated()), id: \.element.id) { index, tab in
+                            if index > 0 {
+                                cardDivider
+                            }
+                            NavigationLink {
+                                compactTabDetailView(for: tab)
+                            } label: {
+                                HStack(spacing: ClarityTokens.Space.s12) {
+                                    ClarityIconView(tab.icon, size: 17, lineWidth: 1.85)
+                                        .foregroundStyle(ClarityTokens.Colors.accent)
+                                        .frame(width: 24)
+                                    Text(tab.title)
+                                        .font(ClarityTokens.Typography.body.font)
+                                        .foregroundStyle(ClarityTokens.Colors.textPrimary)
+                                        .lineLimit(1)
+                                    Spacer()
+                                    ClarityIconView(.actionChevronRight, size: 13, lineWidth: 1.85)
+                                        .foregroundStyle(ClarityTokens.Colors.textTertiary)
+                                }
+                                .padding(.horizontal, ClarityTokens.Space.s16)
+                                .padding(.vertical, 13)
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+                .padding(.horizontal, ClarityTokens.Space.s16)
+                .padding(.vertical, ClarityTokens.Space.s12)
+            }
+            .background(ClarityTokens.Colors.surfaceCanvas)
+            .navigationTitle(ClarityStrings.settingsTitle)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private func compactTabDetailView(for tab: ClaritySettingsTab) -> some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: ClarityTokens.Space.s16) {
+                tabBody(for: tab)
+            }
+            .padding(ClarityTokens.Space.s16)
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .background(ClarityTokens.Colors.surfaceCanvas)
+        .navigationTitle(tab.title)
+        #if os(iOS)
+        .navigationBarTitleDisplayMode(.inline)
+        #endif
+        .task {
+            if tab == .privacy && store.accountPrivacySettings == nil && !store.isLoadingAccountPrivacySettings {
+                await store.loadAccountPrivacySettings()
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func tabBody(for tab: ClaritySettingsTab) -> some View {
+        switch tab {
+        case .general:
+            generalTab
+        case .notifications:
+            notificationsTab
+        case .folders:
+            foldersTab
+        case .privacy:
+            privacyTab
+        case .advanced:
+            advancedTab
+        }
+    }
+
     // MARK: - Right Content Pane
 
     private var settingsContent: some View {
@@ -184,18 +315,7 @@ public struct SettingsSheetView: View {
                     .font(ClarityTokens.Typography.display.font)
                     .foregroundStyle(ClarityTokens.Colors.textPrimary)
 
-                switch selectedTab {
-                case .general:
-                    generalTab
-                case .notifications:
-                    notificationsTab
-                case .folders:
-                    foldersTab
-                case .privacy:
-                    privacyTab
-                case .advanced:
-                    advancedTab
-                }
+                tabBody(for: selectedTab)
             }
             .padding(ClarityTokens.Space.s24)
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -219,7 +339,7 @@ public struct SettingsSheetView: View {
                     }
                     .labelsHidden()
                     .pickerStyle(.segmented)
-                    .frame(width: 210)
+                    .frame(maxWidth: isCompactLayout ? 190 : 210)
                 }
 
                 #if os(macOS)
