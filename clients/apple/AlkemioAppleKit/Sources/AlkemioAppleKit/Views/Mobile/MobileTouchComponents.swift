@@ -188,6 +188,7 @@ public struct TelegramLongPressOverlay: View {
     public let onOpenReactionsSheet: () -> Void
     public let onOpenReadBySheet: (([FfiMessageReader]) -> Void)?
     public let onRequestDelete: ((FfiTimelineItem) -> Void)?
+    @State private var selectedExcerpt: String? = nil
 
     public init(
         item: FfiTimelineItem,
@@ -329,12 +330,30 @@ public struct TelegramLongPressOverlay: View {
                             in: RoundedRectangle(cornerRadius: 8, style: .continuous)
                         )
                     }
+                    #if os(iOS)
+                    let displayBody = item.bodyPlain.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !displayBody.isEmpty {
+                        MobileSelectableMessageTextView(
+                            text: item.bodyPlain,
+                            fontSize: ClarityTokens.Typography.body.size,
+                            selectedText: $selectedExcerpt
+                        )
+                    } else {
+                        let effectiveDisplayBlocks = item.displayRichBlocks.isEmpty ? item.richBlocks : item.displayRichBlocks
+                        RichMessageView(
+                            blocks: effectiveDisplayBlocks,
+                            fallbackPlain: item.bodyPlain,
+                            fontSize: ClarityTokens.Typography.body.size
+                        )
+                    }
+                    #else
                     let effectiveDisplayBlocks = item.displayRichBlocks.isEmpty ? item.richBlocks : item.displayRichBlocks
                     RichMessageView(
                         blocks: effectiveDisplayBlocks,
                         fallbackPlain: item.bodyPlain,
                         fontSize: ClarityTokens.Typography.body.size
                     )
+                    #endif
                 }
                 .padding(ClarityTokens.Space.s12)
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -375,9 +394,17 @@ public struct TelegramLongPressOverlay: View {
                         onDismiss()
                     }
                     if !item.bodyPlain.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        let quotePayload = selectedExcerpt?.trimmingCharacters(in: .whitespacesAndNewlines)
+                        let hasSelection = quotePayload.map { !$0.isEmpty } ?? false
                         actionDivider
-                        actionRow(icon: .messageReply, title: "Quote") {
-                            store.beginQuotedReply(to: item, quote: item.bodyPlain)
+                        actionRow(
+                            icon: .messageReply,
+                            title: hasSelection ? "Quote Selection" : "Quote"
+                        ) {
+                            store.beginQuotedReply(
+                                to: item,
+                                quote: hasSelection ? quotePayload! : item.bodyPlain
+                            )
                             onDismiss()
                         }
                     }
@@ -387,12 +414,18 @@ public struct TelegramLongPressOverlay: View {
                         onDismiss()
                     }
                     actionDivider
-                    actionRow(icon: .messageCopy, title: ClarityStrings.timelineCopyMessage) {
+                    let copyPayload = selectedExcerpt?.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let hasCopySelection = copyPayload.map { !$0.isEmpty } ?? false
+                    actionRow(
+                        icon: .messageCopy,
+                        title: hasCopySelection ? "Copy Selection" : ClarityStrings.timelineCopyMessage
+                    ) {
+                        let textToCopy = hasCopySelection ? copyPayload! : item.bodyPlain
                         #if os(iOS)
-                        UIPasteboard.general.string = item.bodyPlain
+                        UIPasteboard.general.string = textToCopy
                         #elseif os(macOS)
                         NSPasteboard.general.clearContents()
-                        NSPasteboard.general.setString(item.bodyPlain, forType: .string)
+                        NSPasteboard.general.setString(textToCopy, forType: .string)
                         #endif
                         onDismiss()
                     }
@@ -1092,3 +1125,75 @@ public struct MinimizedCallBubble: View {
         .accessibilityLabel(ClarityStrings.callsExpandStage)
     }
 }
+
+#if os(iOS)
+/// Telegram-style selectable read-only `UITextView` used inside `TelegramLongPressOverlay`'s lifted
+/// message card so users can highlight any exact phrase to quote or copy on iOS/iPadOS without
+/// interfering with timeline long-press gestures.
+private struct MobileSelectableMessageTextView: UIViewRepresentable {
+    let text: String
+    let fontSize: CGFloat
+    @Binding var selectedText: String?
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(selectedText: $selectedText)
+    }
+
+    func makeUIView(context: Context) -> UITextView {
+        let tv = UITextView()
+        tv.isEditable = false
+        tv.isSelectable = true
+        tv.isScrollEnabled = false
+        tv.backgroundColor = .clear
+        tv.textContainerInset = .zero
+        tv.textContainer.lineFragmentPadding = 0
+        tv.font = .systemFont(ofSize: fontSize)
+        tv.textColor = .label
+        tv.tintColor = UIColor(ClarityTokens.Colors.accent)
+        tv.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        tv.delegate = context.coordinator
+        tv.text = text
+        return tv
+    }
+
+    func updateUIView(_ uiView: UITextView, context: Context) {
+        context.coordinator.selectedText = $selectedText
+        if uiView.text != text {
+            uiView.text = text
+        }
+        uiView.font = .systemFont(ofSize: fontSize)
+    }
+
+    func sizeThatFits(_ proposal: ProposedViewSize, uiView: UITextView, context: Context) -> CGSize? {
+        let targetWidth = proposal.width ?? UIScreen.main.bounds.width - 56
+        let fitted = uiView.sizeThatFits(CGSize(width: targetWidth, height: .greatestFiniteMagnitude))
+        return CGSize(width: targetWidth, height: min(fitted.height, 220))
+    }
+
+    final class Coordinator: NSObject, UITextViewDelegate {
+        var selectedText: Binding<String?>
+
+        init(selectedText: Binding<String?>) {
+            self.selectedText = selectedText
+        }
+
+        func textViewDidChangeSelection(_ textView: UITextView) {
+            let range = textView.selectedRange
+            guard range.length > 0,
+                  let nsText = textView.text as NSString?,
+                  NSMaxRange(range) <= nsText.length
+            else {
+                if selectedText.wrappedValue != nil {
+                    DispatchQueue.main.async { self.selectedText.wrappedValue = nil }
+                }
+                return
+            }
+            let excerpt = nsText.substring(with: range).trimmingCharacters(in: .whitespacesAndNewlines)
+            let next: String? = excerpt.isEmpty ? nil : excerpt
+            if selectedText.wrappedValue != next {
+                DispatchQueue.main.async { self.selectedText.wrappedValue = next }
+            }
+        }
+    }
+}
+#endif
