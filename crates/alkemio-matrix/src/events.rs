@@ -112,6 +112,7 @@ pub fn decode_timeline_event(
             sender_id,
             sender_name: None,
             snippet: String::new(),
+            quoted_excerpt: None,
         });
 
     let thread_summary = decode_thread_summary(codec, unsigned);

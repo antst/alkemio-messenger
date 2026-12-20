@@ -81,6 +81,9 @@ public enum ClarityStrings {
     public static let timelineDeleteMessage = "Delete Message"
     public static let timelineCopyMessage = "Copy Message"
     public static let timelineForwardMessage = "Forward…"
+    public static let timelineSeenByCount = "{count} Seen"
+    public static let timelineReadByTitle = "Read by ({count})"
+    public static let timelineReadByEmpty = "No one has read this message yet"
     public static let composerPlaceholderChat = "Message {name}"
     public static let composerPlaceholderThread = "Reply in thread"
     public static let composerPlaceholderCaption = "Add a caption…"
@@ -383,6 +386,9 @@ public enum ClarityStrings {
         "timeline.delete_message": "Delete Message",
         "timeline.copy_message": "Copy Message",
         "timeline.forward_message": "Forward…",
+        "timeline.seen_by_count": "{count} Seen",
+        "timeline.read_by_title": "Read by ({count})",
+        "timeline.read_by_empty": "No one has read this message yet",
         "composer.placeholder_chat": "Message {name}",
         "composer.placeholder_thread": "Reply in thread",
         "composer.placeholder_caption": "Add a caption…",

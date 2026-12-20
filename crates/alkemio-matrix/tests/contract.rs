@@ -1000,8 +1000,12 @@ async fn sliding_sync_excludes_spaces_on_wire_and_filters_content_rooms_by_room_
     let seen_rooms: Arc<Mutex<Vec<alkemio_domain::RoomSummary>>> = Arc::new(Mutex::new(Vec::new()));
     let seen_peer_reads: Arc<Mutex<std::collections::HashMap<RoomId, Vec<MessageId>>>> =
         Arc::new(Mutex::new(std::collections::HashMap::new()));
+    let seen_peer_read_details: Arc<
+        Mutex<std::collections::HashMap<RoomId, Vec<alkemio_domain::ObservedPeerRead>>>,
+    > = Arc::new(Mutex::new(std::collections::HashMap::new()));
     let seen_rooms_cb = seen_rooms.clone();
     let seen_peer_reads_cb = seen_peer_reads.clone();
+    let seen_peer_read_details_cb = seen_peer_read_details.clone();
     let (stop_tx, stop_rx) = watch::channel(false);
     let stop_on_batch = stop_tx.clone();
     let loop_handle = tokio::spawn(async move {
@@ -1012,10 +1016,12 @@ async fn sliding_sync_excludes_spaces_on_wire_and_filters_content_rooms_by_room_
                 move |batch| {
                     let seen_rooms_cb = seen_rooms_cb.clone();
                     let seen_peer_reads_cb = seen_peer_reads_cb.clone();
+                    let seen_peer_read_details_cb = seen_peer_read_details_cb.clone();
                     let stop_on_batch = stop_on_batch.clone();
                     async move {
                         *seen_rooms_cb.lock().unwrap() = batch.rooms;
                         *seen_peer_reads_cb.lock().unwrap() = batch.peer_read_events_by_room;
+                        *seen_peer_read_details_cb.lock().unwrap() = batch.peer_reads_by_room;
                         let _ = stop_on_batch.send(true);
                     }
                 },
@@ -1074,6 +1080,22 @@ async fn sliding_sync_excludes_spaces_on_wire_and_filters_content_rooms_by_room_
     let mut expected_peer_reads = vec![peer_read_id, peer_main_read_id];
     expected_peer_reads.sort_by_key(|m| m.0);
     assert_eq!(peer_reads.get(&conv_room), Some(&expected_peer_reads));
+
+    let peer_read_details = seen_peer_read_details.lock().unwrap();
+    let mut expected_details = vec![
+        alkemio_domain::ObservedPeerRead {
+            actor_id: peer_actor,
+            event_id: peer_read_id,
+            read_at_ms: Some(2600),
+        },
+        alkemio_domain::ObservedPeerRead {
+            actor_id: peer_actor,
+            event_id: peer_main_read_id,
+            read_at_ms: Some(2650),
+        },
+    ];
+    expected_details.sort_by_key(|r| (r.actor_id.0, r.event_id.0));
+    assert_eq!(peer_read_details.get(&conv_room), Some(&expected_details));
 }
 
 #[tokio::test]

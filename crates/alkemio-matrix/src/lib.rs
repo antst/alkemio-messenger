@@ -8,10 +8,10 @@ use alkemio_auth::TokenProvider;
 use alkemio_domain::{
     ActorId, AuthSession, DeviceId, DomainError, DomainResult, IncomingCall,
     LiveKitJoinCredentials, MatrixIdCodec, MediaVariant, MessageBody, MessageId,
-    ObservedActorProfile, ObservedReactionSender, PresenceState, RoomCapabilities, RoomId,
-    RoomKind, RoomMember, RoomMemberRole, RoomSummary, SearchResults, SyncStatus, TimelineItem,
-    TimelinePage, UserDirectoryEntry, compute_avatar_color_index, compute_avatar_monogram,
-    compute_group_avatar_monogram,
+    ObservedActorProfile, ObservedPeerRead, ObservedReactionSender, PresenceState,
+    RoomCapabilities, RoomId, RoomKind, RoomMember, RoomMemberRole, RoomSummary, SearchResults,
+    SyncStatus, TimelineItem, TimelinePage, UserDirectoryEntry, compute_avatar_color_index,
+    compute_avatar_monogram, compute_group_avatar_monogram,
 };
 use futures_util::{StreamExt, pin_mut};
 use matrix_sdk::authentication::matrix::MatrixSession;
@@ -56,6 +56,9 @@ pub struct SyncUpdateBatch {
     /// Main-timeline `m.read` receipt event IDs from other room members (`user != self`)
     /// observed via Sliding Sync `extensions.receipts`, keyed by `RoomId`.
     pub peer_read_events_by_room: HashMap<RoomId, Vec<MessageId>>,
+    /// Per-peer main-timeline `m.read` receipts (`actor_id`, `event_id`, `read_at_ms`) from
+    /// other room members (`user != self`) observed via Sliding Sync `extensions.receipts`.
+    pub peer_reads_by_room: HashMap<RoomId, Vec<ObservedPeerRead>>,
     /// Actor display names and Matrix `mxc://` avatars observed from Sliding Sync `heroes`
     /// and `m.room.member` events so `alkemio-store` hydrates timeline senders immediately.
     pub observed_profiles: Vec<ObservedActorProfile>,
@@ -87,7 +90,8 @@ struct LatestPreview {
     ts_ms: i64,
 }
 
-type PeerReadReceiptsMap = HashMap<RoomId, HashMap<(String, bool), MessageId>>;
+type PeerReadReceiptsMap = HashMap<RoomId, HashMap<(ActorId, bool), (MessageId, Option<i64>)>>;
+type PeerReadUpdate = ((ActorId, bool), (MessageId, Option<i64>));
 
 /// Matrix transport adapter combining:
 /// 1. `matrix-sdk` (E2EE disabled) for SQLite sync state & Simplified Sliding Sync (`MSC3575`),
@@ -308,7 +312,7 @@ impl MatrixAdapter {
                 let Ok(room_id) = codec.parse_room(room.room_id().as_str()) else {
                     return;
                 };
-                let mut updates: Vec<((String, bool), MessageId)> = Vec::new();
+                let mut updates: Vec<PeerReadUpdate> = Vec::new();
                 for (event_id, receipts_by_type) in &ev.content.0 {
                     let Ok(msg_id) = codec.parse_event(event_id.as_str()) else {
                         continue;
@@ -318,13 +322,17 @@ impl MatrixAdapter {
                             if user_id.as_str() == my_user_id {
                                 continue;
                             }
+                            let Ok(actor_id) = codec.parse_user(user_id.as_str()) else {
+                                continue;
+                            };
                             let is_main = match receipt.thread {
                                 ReceiptThread::Unthreaded => Some(false),
                                 ReceiptThread::Main => Some(true),
                                 _ => None,
                             };
                             if let Some(is_main) = is_main {
-                                updates.push(((user_id.as_str().to_string(), is_main), msg_id));
+                                let read_at_ms = receipt.ts.map(|ts| i64::from(ts.0));
+                                updates.push(((actor_id, is_main), (msg_id, read_at_ms)));
                             }
                         }
                     }
@@ -332,8 +340,8 @@ impl MatrixAdapter {
                 if !updates.is_empty() {
                     let mut guard = peer_reads.write().await;
                     let by_user = guard.entry(room_id).or_default();
-                    for (key, msg_id) in updates {
-                        by_user.insert(key, msg_id);
+                    for (key, value) in updates {
+                        by_user.insert(key, value);
                     }
                     drop(guard);
                     receipt_dirty.lock().await.insert(room_id);
@@ -928,21 +936,42 @@ impl MatrixAdapter {
                                     let snapshot_ms = snap_started.elapsed().as_millis();
                                     let joined_set: HashSet<RoomId> =
                                         rooms.iter().map(|r| r.id).collect();
-                                    let peer_read_events_by_room: HashMap<RoomId, Vec<MessageId>> = {
+                                    let (peer_read_events_by_room, peer_reads_by_room): (
+                                        HashMap<RoomId, Vec<MessageId>>,
+                                        HashMap<RoomId, Vec<ObservedPeerRead>>,
+                                    ) = {
                                         let guard = self.peer_read_by_room.read().await;
-                                        let mut map = HashMap::new();
-                                        for rid in dirty_projection.iter().filter(|r| joined_set.contains(r)) {
+                                        let mut event_map = HashMap::new();
+                                        let mut detail_map = HashMap::new();
+                                        for rid in
+                                            dirty_projection.iter().filter(|r| joined_set.contains(r))
+                                        {
                                             if let Some(by_user) = guard.get(rid)
                                                 && !by_user.is_empty()
                                             {
-                                                let mut ids: Vec<MessageId> =
-                                                    by_user.values().copied().collect();
+                                                let mut ids: Vec<MessageId> = by_user
+                                                    .values()
+                                                    .map(|(msg_id, _)| *msg_id)
+                                                    .collect();
                                                 ids.sort_by_key(|m| m.0);
                                                 ids.dedup();
-                                                map.insert(*rid, ids);
+                                                event_map.insert(*rid, ids);
+
+                                                let mut details: Vec<ObservedPeerRead> = by_user
+                                                    .iter()
+                                                    .map(|((actor_id, _), (event_id, read_at_ms))| {
+                                                        ObservedPeerRead {
+                                                            actor_id: *actor_id,
+                                                            event_id: *event_id,
+                                                            read_at_ms: *read_at_ms,
+                                                        }
+                                                    })
+                                                    .collect();
+                                                details.sort_by_key(|r| (r.actor_id.0, r.event_id.0));
+                                                detail_map.insert(*rid, details);
                                             }
                                         }
-                                        map
+                                        (event_map, detail_map)
                                     };
                                     // Filter changed rooms to joined conversations so leaves/kicks
                                     // and content rooms never enqueue unnecessary reconciliation.
@@ -1040,6 +1069,7 @@ impl MatrixAdapter {
                                         redacted_events,
                                         redacted_reactions,
                                         peer_read_events_by_room,
+                                        peer_reads_by_room,
                                         observed_profiles,
                                         observed_reactions,
                                         incoming_calls,

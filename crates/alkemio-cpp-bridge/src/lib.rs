@@ -11,13 +11,13 @@ use alkemio_domain::{
     AlkemioNotificationsPage, AppBadgeMode, AppPreferences, AppearancePreference, BadgeSummary,
     CallConnectionState, CallLayoutMode, CallSurfaceMode, ChatFilter, ChatFolder, ChatFolderId,
     ChatFolderKind, ChatFolderSummary, DomainError, DomainResult, Draft, MediaKind, MediaVariant,
-    MessageBody, MessageContent, MessageId, NotificationDecision, NotificationPolicyInput,
-    NotificationScope, NotificationSound, PresenceState, ProfileVisibility, PushRouteTarget,
-    QuickSwitcherItem, QuickSwitcherKind, ReactionGroup, ReactionSender, RoomId, RoomKind,
-    RoomMember, RoomMemberRole, RoomSummary, ScreenShareOptimization, SendKeyBehavior, SendState,
-    SharedContentCounts, SharedContentItem, SharedContentKind, SyncStatus, TimelineItem,
-    UpdateActorProfileInput, UserContactPolicy, UserDirectoryEntry,
-    can_start_call_in_room as domain_can_start_call_in_room, classify_push_url,
+    MessageBody, MessageContent, MessageId, MessageReader, NotificationDecision,
+    NotificationPolicyInput, NotificationScope, NotificationSound, PresenceState,
+    ProfileVisibility, PushRouteTarget, QuickSwitcherItem, QuickSwitcherKind, ReactionGroup,
+    ReactionSender, RoomId, RoomKind, RoomMember, RoomMemberRole, RoomSummary,
+    ScreenShareOptimization, SendKeyBehavior, SendState, SharedContentCounts, SharedContentItem,
+    SharedContentKind, SyncStatus, TimelineItem, UpdateActorProfileInput, UserContactPolicy,
+    UserDirectoryEntry, can_start_call_in_room as domain_can_start_call_in_room, classify_push_url,
     compute_call_grid_columns as domain_compute_call_grid_columns, compute_effective_badge_count,
     compute_timeline_presentation, emoji_categories as domain_emoji_categories,
     emojis_in_category as domain_emojis_in_category, evaluate_message_notification,
@@ -29,6 +29,7 @@ use alkemio_domain::{
     normalize_call_participant_name as domain_normalize_call_participant_name,
     rank_mention_candidates as domain_rank_mention_candidates,
     resolve_call_surface as domain_resolve_call_surface, search_emojis as domain_search_emojis,
+    strip_leading_reply_quote_plain,
     trailing_emoji_shortcode_query as domain_trailing_emoji_shortcode_query,
     trailing_mention_query as domain_trailing_mention_query,
 };
@@ -183,6 +184,17 @@ pub mod ffi {
     }
 
     #[derive(Debug, Clone)]
+    pub struct CppMessageReader {
+        pub actor_id: String,
+        pub display_name: String,
+        pub avatar_mxc: String,
+        pub avatar_monogram: String,
+        pub avatar_color_index: u8,
+        pub has_read_at_ms: bool,
+        pub read_at_ms: i64,
+    }
+
+    #[derive(Debug, Clone)]
     pub struct CppRoomSummary {
         pub id: String,
         pub matrix_room_id: String,
@@ -230,6 +242,7 @@ pub mod ffi {
         pub sender_avatar_color_index: u8,
         pub timestamp_ms: i64,
         pub body_plain: String,
+        pub display_body_plain: String,
         pub media_mxc_uri: String,
         pub media_mime_type: String,
         pub media_filename: String,
@@ -246,6 +259,7 @@ pub mod ffi {
         pub reply_to_id: String,
         pub reply_preview_sender: String,
         pub reply_preview_snippet: String,
+        pub reply_quote_excerpt: String,
         pub thread_root_id: String,
         pub thread_reply_count: u32,
         pub reactions: Vec<CppReactionGroup>,
@@ -564,6 +578,12 @@ pub mod ffi {
     #[derive(Debug, Clone)]
     pub struct CppReactionSendersResult {
         pub senders: Vec<CppReactionSender>,
+        pub error: CppError,
+    }
+
+    #[derive(Debug, Clone)]
+    pub struct CppMessageReadersResult {
+        pub readers: Vec<CppMessageReader>,
         pub error: CppError,
     }
 
@@ -1016,6 +1036,11 @@ pub mod ffi {
             room_id: &str,
             target_event_id: &str,
         ) -> CppReactionSendersResult;
+        fn list_message_readers(
+            self: &CppAlkemioClient,
+            room_id: &str,
+            message_id: &str,
+        ) -> CppMessageReadersResult;
 
         fn send_text_message(
             self: &CppAlkemioClient,
@@ -1621,6 +1646,18 @@ fn map_reaction_sender(s: ReactionSender) -> ffi::CppReactionSender {
     }
 }
 
+fn map_message_reader(r: MessageReader) -> ffi::CppMessageReader {
+    ffi::CppMessageReader {
+        actor_id: r.actor_id.0.to_string(),
+        display_name: r.display_name.unwrap_or_default(),
+        avatar_mxc: r.avatar_mxc.unwrap_or_default(),
+        avatar_monogram: r.avatar_monogram,
+        avatar_color_index: r.avatar_color_index,
+        has_read_at_ms: r.read_at_ms.is_some(),
+        read_at_ms: r.read_at_ms.unwrap_or(0),
+    }
+}
+
 fn map_room_summary(r: RoomSummary) -> ffi::CppRoomSummary {
     ffi::CppRoomSummary {
         id: r.id.0.to_string(),
@@ -1818,6 +1855,17 @@ fn map_timeline_item(t: TimelineItem) -> ffi::CppTimelineItem {
         ),
     };
 
+    let reply_quote_excerpt = t
+        .reply_to
+        .as_ref()
+        .and_then(|r| r.quoted_excerpt.clone())
+        .unwrap_or_default();
+    let display_body_plain = if !reply_quote_excerpt.is_empty() {
+        strip_leading_reply_quote_plain(&body_plain)
+    } else {
+        body_plain.clone()
+    };
+
     ffi::CppTimelineItem {
         id: t.id.0.to_string(),
         matrix_event_id: t.matrix_event_id,
@@ -1829,6 +1877,7 @@ fn map_timeline_item(t: TimelineItem) -> ffi::CppTimelineItem {
         sender_avatar_color_index: t.sender_avatar_color_index,
         timestamp_ms: t.timestamp_ms,
         body_plain,
+        display_body_plain,
         media_mxc_uri,
         media_mime_type,
         media_filename,
@@ -1857,6 +1906,7 @@ fn map_timeline_item(t: TimelineItem) -> ffi::CppTimelineItem {
             .as_ref()
             .map(|r| r.snippet.clone())
             .unwrap_or_default(),
+        reply_quote_excerpt,
         thread_root_id: t
             .thread_root_id
             .map(|id| id.0.to_string())
@@ -3411,6 +3461,41 @@ impl CppAlkemioClient {
             },
             Err(err) => ffi::CppReactionSendersResult {
                 senders: Vec::new(),
+                error: map_error(err),
+            },
+        }
+    }
+
+    pub fn list_message_readers(
+        &self,
+        room_id: &str,
+        message_id: &str,
+    ) -> ffi::CppMessageReadersResult {
+        let room_uuid = match parse_uuid(room_id, "room_id") {
+            Ok(u) => RoomId(u),
+            Err(err) => {
+                return ffi::CppMessageReadersResult {
+                    readers: Vec::new(),
+                    error: map_error(err),
+                };
+            }
+        };
+        let msg_uuid = match parse_uuid(message_id, "message_id") {
+            Ok(u) => MessageId(u),
+            Err(err) => {
+                return ffi::CppMessageReadersResult {
+                    readers: Vec::new(),
+                    error: map_error(err),
+                };
+            }
+        };
+        match self.engine.list_message_readers(room_uuid, msg_uuid) {
+            Ok(readers) => ffi::CppMessageReadersResult {
+                readers: readers.into_iter().map(map_message_reader).collect(),
+                error: no_error(),
+            },
+            Err(err) => ffi::CppMessageReadersResult {
+                readers: Vec::new(),
                 error: map_error(err),
             },
         }

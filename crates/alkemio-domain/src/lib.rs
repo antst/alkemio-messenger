@@ -41,9 +41,10 @@ pub use folders::{
 };
 pub use formatting::{
     InlineSpan, MentionRangeTarget, RichBlock, check_markdown_link_ranges,
-    check_markdown_prose_ranges, format_message_markdown,
+    check_markdown_prose_ranges, extract_reply_quote_excerpt, format_message_markdown,
     format_message_markdown_with_mention_ranges, format_preview_text, parse_message_blocks,
-    parse_message_blocks_for_edit,
+    parse_message_blocks_for_edit, strip_leading_reply_quote_blocks,
+    strip_leading_reply_quote_plain,
 };
 pub use hierarchy::{
     BreadcrumbItem, ChatFilter, ContainerKind, HierarchyNode, NavSection, RoomContext,
@@ -56,8 +57,9 @@ pub use mentions::{
 };
 pub use message::{
     CallSummary, MediaAttachment, MentionSpan, Mentions, MessageBody, MessageContent,
-    ObservedReactionSender, PreservedLinkSpan, ReactionGroup, ReactionSender, ReplyPreview,
-    SearchHit, SearchResults, SendState, ThreadSummary, TimelineItem, TimelinePage,
+    MessageReader, ObservedPeerRead, ObservedReactionSender, PreservedLinkSpan, ReactionGroup,
+    ReactionSender, ReplyPreview, SearchHit, SearchResults, SendState, ThreadSummary, TimelineItem,
+    TimelinePage,
 };
 pub use ops::{
     CallParticipant, Draft, HierarchyScope, IncomingCall, LiveKitJoinCredentials, MediaVariant,

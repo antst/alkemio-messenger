@@ -12,16 +12,17 @@ use alkemio_domain::{
     ChatFolderKind, ChatFolderSummary, ContainerKind, DomainError, DomainResult, Draft, EmojiEntry,
     EmojiShortcodeQuery, HierarchyNode, HierarchyScope, InlineSpan, LiveKitJoinCredentials,
     MediaKind, MediaVariant, MentionCandidate, MentionQuery, MentionSpan, Mentions, MessageBody,
-    MessageContent, MessageId, NotificationDecision, NotificationPolicyInput, NotificationScope,
-    NotificationSound, OutboxItem, PresenceState, PreservedLinkSpan, ProfileVisibility,
-    PushRouteTarget, PushTransport, QuickSwitcherItem, QuickSwitcherKind, ReactionGroup,
-    ReactionSender, RichBlock, RoomId, RoomKind, RoomMember, RoomMemberRole, RoomSummary,
-    ScreenShareCapabilities, ScreenShareOptimization, ScreenShareOptions, SearchHit,
+    MessageContent, MessageId, MessageReader, NotificationDecision, NotificationPolicyInput,
+    NotificationScope, NotificationSound, OutboxItem, PresenceState, PreservedLinkSpan,
+    ProfileVisibility, PushRouteTarget, PushTransport, QuickSwitcherItem, QuickSwitcherKind,
+    ReactionGroup, ReactionSender, RichBlock, RoomId, RoomKind, RoomMember, RoomMemberRole,
+    RoomSummary, ScreenShareCapabilities, ScreenShareOptimization, ScreenShareOptions, SearchHit,
     SendKeyBehavior, SendState, SharedContentCounts, SharedContentItem, SharedContentKind,
     SyncStatus, TimelineItem, UpdateActorProfileInput, UrlPreview, UserContactPolicy,
     UserDirectoryEntry, can_start_call_in_room as domain_can_start_call_in_room,
     check_markdown_link_ranges as domain_check_link_ranges,
     check_markdown_prose_ranges as domain_check_prose_ranges, classify_push_url,
+    compute_avatar_color_index as domain_compute_avatar_color_index,
     compute_call_grid_columns as domain_compute_call_grid_columns, compute_effective_badge_count,
     compute_timeline_presentation, emoji_categories as domain_emoji_categories,
     emojis_in_category as domain_emojis_in_category, evaluate_message_notification,
@@ -34,6 +35,7 @@ use alkemio_domain::{
     parse_message_blocks, parse_message_blocks_for_edit as domain_parse_blocks_for_edit,
     rank_mention_candidates as domain_rank_mention_candidates,
     resolve_call_surface as domain_resolve_call_surface, search_emojis as domain_search_emojis,
+    strip_leading_reply_quote_blocks,
     trailing_emoji_shortcode_query as domain_trailing_emoji_shortcode_query,
     trailing_mention_query as domain_trailing_mention_query,
 };
@@ -1150,6 +1152,11 @@ pub fn format_file_size_label(bytes: u64) -> String {
     domain_format_file_size_label(bytes)
 }
 
+#[uniffi::export]
+pub fn compute_avatar_color_index(seed: String) -> u8 {
+    domain_compute_avatar_color_index(&seed)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
 pub enum FfiMediaKind {
     Image,
@@ -1399,6 +1406,29 @@ impl From<ReactionSender> for FfiReactionSender {
             avatar_color_index: r.avatar_color_index,
             event_id: r.event_id.0.to_string(),
             timestamp_ms: r.timestamp_ms,
+        }
+    }
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiMessageReader {
+    pub actor_id: String,
+    pub display_name: Option<String>,
+    pub avatar_mxc: Option<String>,
+    pub avatar_monogram: String,
+    pub avatar_color_index: u8,
+    pub read_at_ms: Option<i64>,
+}
+
+impl From<MessageReader> for FfiMessageReader {
+    fn from(r: MessageReader) -> Self {
+        Self {
+            actor_id: r.actor_id.0.to_string(),
+            display_name: r.display_name,
+            avatar_mxc: r.avatar_mxc,
+            avatar_monogram: r.avatar_monogram,
+            avatar_color_index: r.avatar_color_index,
+            read_at_ms: r.read_at_ms,
         }
     }
 }
@@ -1904,6 +1934,8 @@ pub struct FfiTimelineItem {
     pub is_redacted: bool,
     pub is_edited: bool,
     pub reply_to_id: Option<String>,
+    #[uniffi(default = None)]
+    pub reply_quote_excerpt: Option<String>,
     pub thread_root_id: Option<String>,
     pub thread_reply_count: u32,
     pub reactions: Vec<FfiReactionGroup>,
@@ -1933,6 +1965,11 @@ impl From<TimelineItem> for FfiTimelineItem {
                 (None, None, None, None)
             }
         };
+        let has_reply_quote_excerpt = t
+            .reply_to
+            .as_ref()
+            .and_then(|r| r.quoted_excerpt.as_ref())
+            .is_some();
         let (
             body_plain,
             body_html,
@@ -1946,10 +1983,13 @@ impl From<TimelineItem> for FfiTimelineItem {
             is_redacted,
         ) = match t.content {
             MessageContent::Text(b) => {
-                let blocks = parse_message_blocks(&b)
-                    .into_iter()
-                    .map(Into::into)
-                    .collect();
+                let raw_blocks = parse_message_blocks(&b);
+                let display_blocks = if has_reply_quote_excerpt {
+                    strip_leading_reply_quote_blocks(raw_blocks)
+                } else {
+                    raw_blocks
+                };
+                let blocks = display_blocks.into_iter().map(Into::into).collect();
                 let mentioned_user_ids = b
                     .mentions
                     .user_ids
@@ -2099,7 +2139,11 @@ impl From<TimelineItem> for FfiTimelineItem {
             is_voice_note,
             is_redacted,
             is_edited: t.is_edited,
-            reply_to_id: t.reply_to.map(|r| r.target_message_id.0.to_string()),
+            reply_to_id: t
+                .reply_to
+                .as_ref()
+                .map(|r| r.target_message_id.0.to_string()),
+            reply_quote_excerpt: t.reply_to.and_then(|r| r.quoted_excerpt),
             thread_root_id: t.thread_root_id.map(|id| id.0.to_string()),
             thread_reply_count: t.thread_summary.map(|s| s.reply_count).unwrap_or(0),
             reactions: t.reactions.into_iter().map(Into::into).collect(),
@@ -3123,6 +3167,19 @@ impl AlkemioClient {
         let target = MessageId(parse_uuid(&target_uuid, "target_uuid")?);
         let reactions = self.engine.list_message_reactions(room_id, target).await?;
         Ok(reactions.into_iter().map(Into::into).collect())
+    }
+
+    /// Lists all group/DM peers who have read up to or past `message_uuid` from local SQLite
+    /// (instantaneous, zero backend network calls).
+    pub fn list_message_readers(
+        &self,
+        room_uuid: String,
+        message_uuid: String,
+    ) -> Result<Vec<FfiMessageReader>, FfiError> {
+        let room_id = RoomId(parse_uuid(&room_uuid, "room_uuid")?);
+        let message_id = MessageId(parse_uuid(&message_uuid, "message_uuid")?);
+        let readers = self.engine.list_message_readers(room_id, message_id)?;
+        Ok(readers.into_iter().map(Into::into).collect())
     }
 
     pub async fn send_reaction(

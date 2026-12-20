@@ -17,14 +17,15 @@ use alkemio_domain::{
     ChatFolderId, ChatFolderSummary, DeviceId, DomainError, DomainResult, Draft, HierarchyNode,
     HierarchyScope, IncomingCall, LiveKitJoinCredentials, MATRIX_CHAT_FOLDERS_ACCOUNT_DATA_TYPE,
     MatrixIdCodec, MediaAttachment, MediaVariant, MentionRangeTarget, MentionSpan, Mentions,
-    MessageBody, MessageContent, MessageId, ObservedActorProfile, ObservedReactionSender,
-    OutboxItem, OutboxPayload, OutboxState, PresenceState, PreservedLinkSpan, PushSubscriptionInfo,
-    PushTransport, QuickSwitcherItem, ReactionSender, RoomId, RoomKind, RoomMember, RoomMemberRole,
-    RoomSummary, SearchResults, SendState, SharedContentCounts, SharedContentItem,
-    SharedContentKind, SyncStatus, TimelineItem, TimelinePage, UpdateActorProfileInput, UrlPreview,
-    UserDirectoryEntry, ViewerProfile, compute_avatar_color_index, compute_avatar_monogram,
-    compute_effective_badge_count, format_message_markdown,
-    format_message_markdown_with_mention_ranges, rank_quick_switcher_items,
+    MessageBody, MessageContent, MessageId, MessageReader, ObservedActorProfile,
+    ObservedReactionSender, OutboxItem, OutboxPayload, OutboxState, PresenceState,
+    PreservedLinkSpan, PushSubscriptionInfo, PushTransport, QuickSwitcherItem, ReactionSender,
+    RoomId, RoomKind, RoomMember, RoomMemberRole, RoomSummary, SearchResults, SendState,
+    SharedContentCounts, SharedContentItem, SharedContentKind, SyncStatus, TimelineItem,
+    TimelinePage, UpdateActorProfileInput, UrlPreview, UserDirectoryEntry, ViewerProfile,
+    compute_avatar_color_index, compute_avatar_monogram, compute_effective_badge_count,
+    format_message_markdown, format_message_markdown_with_mention_ranges,
+    rank_quick_switcher_items,
 };
 
 mod url_preview;
@@ -3280,15 +3281,23 @@ impl MessengerEngine {
                             {
                                 warn!(error = %err, "failed to cache observed actor profiles");
                             }
-                            for (room_id, peer_events) in &batch.peer_read_events_by_room {
-                                if let Err(err) =
-                                    store_inner.record_peer_read_receipts(*room_id, peer_events)
-                                {
-                                    warn!(
-                                        error = %err,
-                                        room = %room_id.0,
-                                        "failed to record peer read receipts"
-                                    );
+                            for (room_id, peer_reads) in &batch.peer_reads_by_room {
+                                match store_inner.record_peer_reads(*room_id, peer_reads) {
+                                    Ok((_summary_opt, reads_changed)) => {
+                                        if reads_changed {
+                                            let _ = events_inner.send_for_session(
+                                                session_epoch,
+                                                CoreEvent::TimelineUpdated { room_id: *room_id },
+                                            );
+                                        }
+                                    }
+                                    Err(err) => {
+                                        warn!(
+                                            error = %err,
+                                            room = %room_id.0,
+                                            "failed to record peer read receipts"
+                                        );
+                                    }
                                 }
                             }
                             if let Err(err) =
@@ -4243,6 +4252,18 @@ impl MessengerEngine {
             .list_thread(room_id, thread_root_id, limit)
     }
 
+    /// Returns all peers in `room_id` who have read up to or past `message_id`, resolved
+    /// instantaneously from local SQLite (`room_peer_reads` + `actor_profiles`) with zero
+    /// backend requests.
+    pub fn list_message_readers(
+        &self,
+        room_id: RoomId,
+        message_id: MessageId,
+    ) -> DomainResult<Vec<MessageReader>> {
+        self.require_store()?
+            .list_message_readers(room_id, message_id)
+    }
+
     pub fn room_shared_content_counts(&self, room_id: RoomId) -> DomainResult<SharedContentCounts> {
         self.require_store()?.room_shared_content_counts(room_id)
     }
@@ -4400,6 +4421,7 @@ impl MessengerEngine {
                 sender_id: rt.actor_id,
                 sender_name: None,
                 snippet: String::new(),
+                quoted_excerpt: None,
             }),
             thread_root_id: thread_root,
             thread_summary: None,
@@ -4548,6 +4570,7 @@ impl MessengerEngine {
                         sender_id: actor_id,
                         sender_name: None,
                         snippet: String::new(),
+                        quoted_excerpt: None,
                     }),
                     thread_root_id: req.thread_root,
                     thread_summary: None,
@@ -9441,6 +9464,7 @@ async fn drain_outbox_once(
                             sender_id: rt.actor_id,
                             sender_name: None,
                             snippet: String::new(),
+                            quoted_excerpt: None,
                         }),
                         thread_root_id: thread_root,
                         thread_summary: None,

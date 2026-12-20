@@ -11,11 +11,12 @@ use alkemio_domain::{
     BUILTIN_FOLDER_UNREAD, BadgeSummary, BreadcrumbItem, ChatFilter, ChatFolder, ChatFolderId,
     ChatFolderKind, ChatFolderSummary, ContainerKind, DomainError, DomainResult, Draft,
     HierarchyNode, HierarchyScope, MediaKind, MediaVariant, MessageBody, MessageContent, MessageId,
-    ObservedActorProfile, ObservedReactionSender, OutboxItem, OutboxPayload, OutboxState,
-    PresenceState, ReactionGroup, RoomId, RoomKind, RoomSummary, SendState, SharedContentCounts,
-    SharedContentItem, SharedContentKind, TimelineItem, UrlPreview, compute_avatar_color_index,
-    compute_avatar_monogram, compute_badge_summary, compute_group_avatar_monogram,
-    extract_shared_links, format_preview_text,
+    MessageReader, ObservedActorProfile, ObservedPeerRead, ObservedReactionSender, OutboxItem,
+    OutboxPayload, OutboxState, PresenceState, ReactionGroup, RoomId, RoomKind, RoomSummary,
+    SendState, SharedContentCounts, SharedContentItem, SharedContentKind, TimelineItem, UrlPreview,
+    compute_avatar_color_index, compute_avatar_monogram, compute_badge_summary,
+    compute_group_avatar_monogram, extract_reply_quote_excerpt, extract_shared_links,
+    format_preview_text,
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use sha2::{Digest, Sha256};
@@ -272,6 +273,18 @@ CREATE TABLE IF NOT EXISTS room_pending_receipts (
     clear_unread INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (room_id, kind, event_id)
 );
+
+CREATE TABLE IF NOT EXISTS room_peer_reads (
+    room_id TEXT NOT NULL,
+    actor_id TEXT NOT NULL,
+    event_id TEXT NOT NULL,
+    message_ts_ms INTEGER,
+    read_at_ms INTEGER,
+    PRIMARY KEY (room_id, actor_id, event_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_room_peer_reads_room_ts
+    ON room_peer_reads (room_id, message_ts_ms DESC);
 
 CREATE TABLE IF NOT EXISTS room_event_timestamps (
     room_id TEXT NOT NULL,
@@ -1212,6 +1225,11 @@ impl LocalStore {
                 delete_room_sync_state_on(&tx, id)?;
                 tx.execute(
                     "DELETE FROM room_pending_receipts WHERE room_id = ?1",
+                    params![id],
+                )
+                .map_err(sql_err)?;
+                tx.execute(
+                    "DELETE FROM room_peer_reads WHERE room_id = ?1",
                     params![id],
                 )
                 .map_err(sql_err)?;
@@ -3464,6 +3482,11 @@ impl LocalStore {
         )
         .map_err(sql_err)?;
         tx.execute(
+            "DELETE FROM room_peer_reads WHERE room_id = ?1",
+            params![room_key],
+        )
+        .map_err(sql_err)?;
+        tx.execute(
             "DELETE FROM room_event_timestamps WHERE room_id = ?1",
             params![room_key],
         )
@@ -3568,6 +3591,11 @@ impl LocalStore {
         delete_room_sync_state_on(&tx, &room_key)?;
         tx.execute(
             "DELETE FROM room_pending_receipts WHERE room_id = ?1",
+            params![room_key],
+        )
+        .map_err(sql_err)?;
+        tx.execute(
+            "DELETE FROM room_peer_reads WHERE room_id = ?1",
             params![room_key],
         )
         .map_err(sql_err)?;
@@ -4296,6 +4324,188 @@ impl LocalStore {
         .map_err(sql_err)?;
         tx.commit().map_err(sql_err)?;
         Ok(Some(room))
+    }
+
+    /// Monotonically advances BOTH the room-wide peer read watermark AND per-member read
+    /// watermarks in `room_peer_reads` from Sliding Sync `extensions.receipts`.
+    /// Returns `(updated_room_summary, peer_reads_changed)`.
+    pub fn record_peer_reads(
+        &self,
+        room_id: RoomId,
+        reads: &[ObservedPeerRead],
+    ) -> DomainResult<(Option<RoomSummary>, bool)> {
+        if reads.is_empty() {
+            return Ok((None, false));
+        }
+        let mut conn = self.lock()?;
+        let tx = conn.transaction().map_err(sql_err)?;
+        let room_key = room_id.0.to_string();
+        let Some(raw) = tx
+            .query_row(
+                "SELECT summary_json FROM rooms WHERE id = ?1",
+                params![room_key],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(sql_err)?
+        else {
+            return Ok((None, false));
+        };
+        let mut room: RoomSummary = serde_json::from_str(&raw).map_err(ser_err)?;
+        let prev_event = room.peer_read_event_id;
+        let prev_ts = room.peer_read_up_to_ts_ms;
+
+        let mut best_cached: Option<(MessageId, i64)> = None;
+        let mut unresolved: Vec<MessageId> = Vec::new();
+        let mut peer_reads_changed = false;
+
+        for obs in reads {
+            let eid = obs.event_id;
+            let event_key = eid.0.to_string();
+            let actor_key = obs.actor_id.0.to_string();
+            let msg_ts = message_timestamp_on(&tx, &room_key, eid)?;
+
+            // 1. Update room-wide watermark inputs.
+            if let Some(ts) = msg_ts {
+                tx.execute(
+                    "DELETE FROM room_pending_receipts WHERE room_id = ?1 AND kind = 'peer_read' AND event_id = ?2",
+                    params![room_key, event_key],
+                )
+                .map_err(sql_err)?;
+                if best_cached.is_none_or(|(_, cur_ts)| ts > cur_ts) {
+                    best_cached = Some((eid, ts));
+                }
+            } else {
+                tx.execute(
+                    "INSERT OR IGNORE INTO room_pending_receipts (room_id, kind, event_id) VALUES (?1, 'peer_read', ?2)",
+                    params![room_key, event_key],
+                )
+                .map_err(sql_err)?;
+                unresolved.push(eid);
+            }
+
+            // 2. Monotonically upsert per-actor watermark in `room_peer_reads`.
+            if upsert_peer_read_on(&tx, &room_key, &actor_key, eid, msg_ts, obs.read_at_ms)? {
+                peer_reads_changed = true;
+            }
+        }
+
+        if let Some((best_id, best_ts)) = best_cached {
+            if room.peer_read_up_to_ts_ms.is_none_or(|cur| best_ts >= cur) {
+                room.peer_read_event_id = Some(best_id);
+                room.peer_read_up_to_ts_ms = Some(best_ts);
+            }
+        } else if room.peer_read_up_to_ts_ms.is_none()
+            && room.peer_read_event_id.is_none()
+            && let Some(&last_id) = unresolved.last()
+        {
+            room.peer_read_event_id = Some(last_id);
+        }
+
+        let updated_summary =
+            if room.peer_read_event_id != prev_event || room.peer_read_up_to_ts_ms != prev_ts {
+                let updated_json = serde_json::to_string(&room).map_err(ser_err)?;
+                tx.execute(
+                    "UPDATE rooms SET summary_json = ?1, updated_at_ms = ?2 WHERE id = ?3",
+                    params![updated_json, now_ms(), room_key],
+                )
+                .map_err(sql_err)?;
+                Some(room)
+            } else {
+                None
+            };
+
+        tx.commit().map_err(sql_err)?;
+        Ok((updated_summary, peer_reads_changed))
+    }
+
+    /// Returns all peers in `room_id` who have read up to or past `message_id`, resolved
+    /// instantaneously from local SQLite (`room_peer_reads` + `actor_profiles`) with zero
+    /// network calls and without blocking on the SQLite writer lock.
+    pub fn list_message_readers(
+        &self,
+        room_id: RoomId,
+        message_id: MessageId,
+    ) -> DomainResult<Vec<MessageReader>> {
+        let conn = self.lock_read()?;
+        let room_key = room_id.0.to_string();
+        let msg_key = message_id.0.to_string();
+        let Some((item_json, msg_ts)) = conn
+            .query_row(
+                "SELECT item_json, timestamp_ms FROM messages WHERE room_id = ?1 AND id = ?2",
+                params![room_key, msg_key],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)),
+            )
+            .optional()
+            .map_err(sql_err)?
+        else {
+            return Ok(Vec::new());
+        };
+        let sender_str = serde_json::from_str::<TimelineItem>(&item_json)
+            .map_err(ser_err)?
+            .sender_id
+            .0
+            .to_string();
+
+        let mut stmt = conn
+            .prepare(
+                "SELECT r.actor_id, MAX(r.read_at_ms) AS read_at_ms, p.display_name, p.avatar_mxc
+                 FROM room_peer_reads r
+                 LEFT JOIN actor_profiles p ON p.actor_id = r.actor_id
+                 WHERE r.room_id = ?1
+                   AND r.actor_id != ?2
+                   AND (r.event_id = ?3 OR (r.message_ts_ms IS NOT NULL AND r.message_ts_ms >= ?4))
+                 GROUP BY r.actor_id",
+            )
+            .map_err(sql_err)?;
+
+        let rows = stmt
+            .query_map(params![room_key, sender_str, msg_key, msg_ts], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, Option<i64>>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                    r.get::<_, Option<String>>(3)?,
+                ))
+            })
+            .map_err(sql_err)?;
+
+        let mut readers = Vec::new();
+        for row in rows {
+            let (actor_str, read_at_ms, display_name, avatar_mxc) = row.map_err(sql_err)?;
+            let Ok(actor_uuid) = Uuid::parse_str(&actor_str) else {
+                continue;
+            };
+            let actor_id = ActorId(actor_uuid);
+            let avatar_monogram = compute_avatar_monogram(
+                display_name
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or(&actor_str),
+            );
+            let avatar_color_index = compute_avatar_color_index(&actor_str);
+            readers.push(MessageReader {
+                actor_id,
+                display_name,
+                avatar_mxc,
+                avatar_monogram,
+                avatar_color_index,
+                read_at_ms,
+            });
+        }
+
+        // Most-recent readers first (`read_at_ms DESC NULLS LAST`), then alphabetical by name.
+        readers.sort_by(|a, b| match (b.read_at_ms, a.read_at_ms) {
+            (Some(bt), Some(at)) if bt != at => bt.cmp(&at),
+            (Some(_), None) => std::cmp::Ordering::Less,
+            (None, Some(_)) => std::cmp::Ordering::Greater,
+            _ => {
+                let an = a.display_name.as_deref().unwrap_or("").to_lowercase();
+                let bn = b.display_name.as_deref().unwrap_or("").to_lowercase();
+                an.cmp(&bn).then_with(|| a.actor_id.0.cmp(&b.actor_id.0))
+            }
+        });
+        Ok(readers)
     }
 
     // ---- URL Preview TTL Cache ----
@@ -8752,6 +8962,41 @@ fn resolve_pending_receipts_on(conn: &Connection, room_id: RoomId) -> DomainResu
         }
     }
 
+    // 3. Resolve any deferred per-actor `room_peer_reads` rows whose `message_ts_ms` was NULL
+    //    before the referenced message hydrated into `messages`.
+    let unresolved_peer_reads: Vec<(String, String, Option<i64>)> = {
+        let mut stmt = conn
+            .prepare(
+                "SELECT actor_id, event_id, read_at_ms FROM room_peer_reads
+                 WHERE room_id = ?1 AND message_ts_ms IS NULL",
+            )
+            .map_err(sql_err)?;
+        let rows = stmt
+            .query_map(params![room_key], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .map_err(sql_err)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(sql_err)?
+    };
+    for (actor_str, event_str, read_at_ms) in unresolved_peer_reads {
+        let Ok(uuid) = Uuid::parse_str(&event_str) else {
+            conn.execute(
+                "DELETE FROM room_peer_reads WHERE room_id = ?1 AND actor_id = ?2 AND event_id = ?3",
+                params![room_key, actor_str, event_str],
+            )
+            .map_err(sql_err)?;
+            continue;
+        };
+        let eid = MessageId(uuid);
+        if let Some(ts) = message_timestamp_on(conn, &room_key, eid)? {
+            let _ = upsert_peer_read_on(conn, &room_key, &actor_str, eid, Some(ts), read_at_ms)?;
+        } else if is_event_missing_on(conn, &room_key, eid)? {
+            conn.execute(
+                "DELETE FROM room_peer_reads WHERE room_id = ?1 AND actor_id = ?2 AND event_id = ?3",
+                params![room_key, actor_str, event_str],
+            )
+            .map_err(sql_err)?;
+        }
+    }
+
     let summary_changed = room.fully_read_event_id != prev_fully_read
         || room.fully_read_up_to_ts_ms != prev_fully_read_ts
         || room.unread_count != prev_unread
@@ -8774,6 +9019,112 @@ fn resolve_pending_receipts_on(conn: &Connection, room_id: RoomId) -> DomainResu
     )
     .map_err(sql_err)?;
     Ok(summary_changed)
+}
+
+/// Monotonically records a single `(room_id, actor_id, event_id)` read receipt in
+/// `room_peer_reads`, collapsing older resolved watermarks for the same actor while keeping
+/// unresolved (`message_ts_ms IS NULL`) receipts until their referenced event hydrates.
+fn upsert_peer_read_on(
+    conn: &Connection,
+    room_key: &str,
+    actor_key: &str,
+    event_id: MessageId,
+    msg_ts: Option<i64>,
+    read_at_ms: Option<i64>,
+) -> DomainResult<bool> {
+    let event_key = event_id.0.to_string();
+    if let Some(ts) = msg_ts {
+        let cur_max_ts: Option<i64> = conn
+            .query_row(
+                "SELECT MAX(message_ts_ms) FROM room_peer_reads
+                 WHERE room_id = ?1 AND actor_id = ?2 AND message_ts_ms IS NOT NULL",
+                params![room_key, actor_key],
+                |r| r.get(0),
+            )
+            .map_err(sql_err)?;
+        if cur_max_ts.is_some_and(|cur| ts < cur) {
+            let deleted = conn
+                .execute(
+                    "DELETE FROM room_peer_reads
+                     WHERE room_id = ?1 AND actor_id = ?2 AND event_id = ?3 AND message_ts_ms IS NULL",
+                    params![room_key, actor_key, event_key],
+                )
+                .map_err(sql_err)?;
+            return Ok(deleted > 0);
+        }
+        conn.execute(
+            "DELETE FROM room_peer_reads
+             WHERE room_id = ?1 AND actor_id = ?2 AND message_ts_ms IS NOT NULL
+               AND (message_ts_ms < ?3 OR (message_ts_ms = ?3 AND event_id != ?4))",
+            params![room_key, actor_key, ts, event_key],
+        )
+        .map_err(sql_err)?;
+
+        let prev: Option<(Option<i64>, Option<i64>)> = conn
+            .query_row(
+                "SELECT message_ts_ms, read_at_ms FROM room_peer_reads
+                 WHERE room_id = ?1 AND actor_id = ?2 AND event_id = ?3",
+                params![room_key, actor_key, event_key],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(sql_err)?;
+        let merged_read_at = match (prev.and_then(|(_, r)| r), read_at_ms) {
+            (Some(old), Some(new)) => Some(old.max(new)),
+            (Some(old), None) => Some(old),
+            (None, new) => new,
+        };
+        if prev == Some((Some(ts), merged_read_at)) {
+            return Ok(false);
+        }
+        conn.execute(
+            "INSERT INTO room_peer_reads (room_id, actor_id, event_id, message_ts_ms, read_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(room_id, actor_id, event_id) DO UPDATE SET
+               message_ts_ms = excluded.message_ts_ms,
+               read_at_ms = excluded.read_at_ms",
+            params![room_key, actor_key, event_key, ts, merged_read_at],
+        )
+        .map_err(sql_err)?;
+        Ok(true)
+    } else {
+        if is_event_missing_on(conn, room_key, event_id)? {
+            return Ok(false);
+        }
+        let prev: Option<(Option<i64>, Option<i64>)> = conn
+            .query_row(
+                "SELECT message_ts_ms, read_at_ms FROM room_peer_reads
+                 WHERE room_id = ?1 AND actor_id = ?2 AND event_id = ?3",
+                params![room_key, actor_key, event_key],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(sql_err)?;
+        let merged_read_at = match (prev.and_then(|(_, r)| r), read_at_ms) {
+            (Some(old), Some(new)) => Some(old.max(new)),
+            (Some(old), None) => Some(old),
+            (None, new) => new,
+        };
+        if let Some((_, prev_read_at)) = prev {
+            if prev_read_at == merged_read_at {
+                return Ok(false);
+            }
+            conn.execute(
+                "UPDATE room_peer_reads SET read_at_ms = ?1
+                 WHERE room_id = ?2 AND actor_id = ?3 AND event_id = ?4",
+                params![merged_read_at, room_key, actor_key, event_key],
+            )
+            .map_err(sql_err)?;
+            return Ok(true);
+        }
+        conn.execute(
+            "INSERT INTO room_peer_reads (room_id, actor_id, event_id, message_ts_ms, read_at_ms)
+             VALUES (?1, ?2, ?3, NULL, ?4)",
+            params![room_key, actor_key, event_key, merged_read_at],
+        )
+        .map_err(sql_err)?;
+        Ok(true)
+    }
 }
 
 fn clear_room_preview_if_matching_on(
@@ -10419,23 +10770,28 @@ fn hydrate_timeline_items_on(conn: &Connection, items: &mut [TimelineItem]) -> D
     // Resolve quoted reply authors strictly from `reply.target_message_id` (first within the
     // current slice, then batched via `messages` in SQLite). Never attribute `reply.sender_id`'s
     // decoder placeholder (which holds the replier's ID) as the quoted message author.
-    let mut slice_senders: HashMap<(RoomId, MessageId), ActorId> =
+    let mut slice_targets: HashMap<(RoomId, MessageId), (ActorId, Option<MessageBody>)> =
         HashMap::with_capacity(items.len());
     for item in items.iter() {
-        slice_senders.insert((item.room_id, item.id), item.sender_id);
+        let target_body = match &item.content {
+            MessageContent::Text(b) => Some(b.clone()),
+            _ => None,
+        };
+        slice_targets.insert((item.room_id, item.id), (item.sender_id, target_body));
     }
 
-    let mut resolved_reply_authors: HashMap<(RoomId, MessageId), ActorId> = HashMap::new();
+    let mut resolved_reply_targets: HashMap<(RoomId, MessageId), (ActorId, Option<MessageBody>)> =
+        HashMap::new();
     let mut missing_replies_by_room: HashMap<RoomId, Vec<MessageId>> = HashMap::new();
     let mut queued_missing: HashSet<(RoomId, MessageId)> = HashSet::new();
     for item in items.iter() {
         if let Some(ref reply) = item.reply_to {
             let key = (item.room_id, reply.target_message_id);
-            if resolved_reply_authors.contains_key(&key) {
+            if resolved_reply_targets.contains_key(&key) {
                 continue;
             }
-            if let Some(&author) = slice_senders.get(&key) {
-                resolved_reply_authors.insert(key, author);
+            if let Some(target_info) = slice_targets.get(&key) {
+                resolved_reply_targets.insert(key, target_info.clone());
                 continue;
             }
             if queued_missing.insert(key) {
@@ -10470,8 +10826,14 @@ fn hydrate_timeline_items_on(conn: &Connection, items: &mut [TimelineItem]) -> D
                     Uuid::parse_str(&id_str),
                     serde_json::from_str::<TimelineItem>(&json),
                 ) {
-                    resolved_reply_authors
-                        .insert((room_id, MessageId(uuid)), target_item.sender_id);
+                    let target_body = match target_item.content {
+                        MessageContent::Text(b) => Some(b),
+                        _ => None,
+                    };
+                    resolved_reply_targets.insert(
+                        (room_id, MessageId(uuid)),
+                        (target_item.sender_id, target_body),
+                    );
                 }
             }
         }
@@ -10562,11 +10924,11 @@ fn hydrate_timeline_items_on(conn: &Connection, items: &mut [TimelineItem]) -> D
         }
     }
 
-    let mut actor_ids = Vec::with_capacity(items.len() + resolved_reply_authors.len());
+    let mut actor_ids = Vec::with_capacity(items.len() + resolved_reply_targets.len());
     for item in items.iter() {
         actor_ids.push(item.sender_id);
     }
-    actor_ids.extend(resolved_reply_authors.values().copied());
+    actor_ids.extend(resolved_reply_targets.values().map(|(author, _)| *author));
     for entries in rxn_senders_by_target.values() {
         for (_, _, sender_id) in entries {
             actor_ids.push(*sender_id);
@@ -10592,15 +10954,29 @@ fn hydrate_timeline_items_on(conn: &Connection, items: &mut [TimelineItem]) -> D
         item.sender_avatar_monogram = compute_avatar_monogram(label);
         item.sender_avatar_color_index = compute_avatar_color_index(&sender_seed);
 
+        let reply_body_opt = match &item.content {
+            MessageContent::Text(b) => Some(b),
+            _ => None,
+        };
         if let Some(ref mut reply) = item.reply_to
-            && let Some(&author_id) =
-                resolved_reply_authors.get(&(item.room_id, reply.target_message_id))
+            && let Some((author_id, target_body)) =
+                resolved_reply_targets.get(&(item.room_id, reply.target_message_id))
         {
-            reply.sender_id = author_id;
-            if let Some(profile) = profiles.get(&author_id)
+            reply.sender_id = *author_id;
+            if let Some(profile) = profiles.get(author_id)
                 && profile.display_name.is_some()
             {
                 reply.sender_name = profile.display_name.clone();
+            }
+            if let (Some(rb), Some(tb)) = (reply_body_opt, target_body.as_ref()) {
+                if let Some(excerpt) = extract_reply_quote_excerpt(rb, tb) {
+                    reply.snippet = excerpt.clone();
+                    reply.quoted_excerpt = Some(excerpt);
+                } else if reply.snippet.is_empty()
+                    && let Some(preview) = format_preview_text(&tb.plain, tb.html.as_deref())
+                {
+                    reply.snippet = preview;
+                }
             }
         }
 
@@ -13949,6 +14325,7 @@ mod tests {
             sender_id: bob, // decoder placeholder
             sender_name: None,
             snippet: String::new(),
+            quoted_excerpt: None,
         });
         let missing_target_id = MessageId(Uuid::new_v4());
         let reply_to_missing_id = MessageId(Uuid::new_v4());
@@ -13960,6 +14337,7 @@ mod tests {
             sender_id: bob, // decoder placeholder
             sender_name: None,
             snippet: String::new(),
+            quoted_excerpt: None,
         });
         store.upsert_message(&reply_to_cached).unwrap();
         store.upsert_message(&reply_to_missing).unwrap();
@@ -16705,6 +17083,172 @@ mod tests {
         assert_eq!(
             page2[1].url.as_deref(),
             Some("https://alkem.io/hub/climate")
+        );
+    }
+
+    #[test]
+    fn peer_read_receipts_resolve_per_actor_group_readers_and_clean_on_reset() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = LocalStore::open(dir.path(), 1024 * 1024).unwrap();
+        let room_id = RoomId(Uuid::new_v4());
+        let me = ActorId(Uuid::new_v4());
+        let alice = ActorId(Uuid::new_v4());
+        let bob = ActorId(Uuid::new_v4());
+        let carol = ActorId(Uuid::new_v4());
+
+        store
+            .upsert_room(&sample_room(room_id.0, RoomKind::Group, false, 1_000, 0))
+            .unwrap();
+
+        store
+            .upsert_actor_profiles(&[
+                ObservedActorProfile {
+                    actor_id: alice,
+                    display_name: Some("Alice Chen".into()),
+                    avatar_mxc: Some("mxc://alkem.io/alice".into()),
+                },
+                ObservedActorProfile {
+                    actor_id: bob,
+                    display_name: Some("Bob Patel".into()),
+                    avatar_mxc: None,
+                },
+                ObservedActorProfile {
+                    actor_id: carol,
+                    display_name: Some("Carol Diaz".into()),
+                    avatar_mxc: None,
+                },
+            ])
+            .unwrap();
+
+        let msg1 = MessageId(Uuid::new_v4());
+        let msg2 = MessageId(Uuid::new_v4());
+        let msg3 = MessageId(Uuid::new_v4());
+
+        let mut item1 = sample_sent(room_id, msg1, "First message");
+        item1.sender_id = me;
+        item1.timestamp_ms = 1_000;
+        let mut item2 = sample_sent(room_id, msg2, "Second message");
+        item2.sender_id = me;
+        item2.timestamp_ms = 2_000;
+        store.upsert_message(&item1).unwrap();
+        store.upsert_message(&item2).unwrap();
+
+        let (summary, changed) = store
+            .record_peer_reads(
+                room_id,
+                &[
+                    ObservedPeerRead {
+                        actor_id: alice,
+                        event_id: msg2,
+                        read_at_ms: Some(2_500),
+                    },
+                    ObservedPeerRead {
+                        actor_id: bob,
+                        event_id: msg1,
+                        read_at_ms: Some(1_500),
+                    },
+                    ObservedPeerRead {
+                        actor_id: carol,
+                        event_id: msg3,
+                        read_at_ms: Some(3_500),
+                    },
+                    ObservedPeerRead {
+                        actor_id: me,
+                        event_id: msg2,
+                        read_at_ms: Some(2_600),
+                    },
+                ],
+            )
+            .unwrap();
+        assert!(changed);
+        assert_eq!(summary.unwrap().peer_read_up_to_ts_ms, Some(2_000));
+
+        let readers_msg1 = store.list_message_readers(room_id, msg1).unwrap();
+        assert_eq!(readers_msg1.len(), 2);
+        assert_eq!(readers_msg1[0].actor_id, alice);
+        assert_eq!(readers_msg1[0].display_name.as_deref(), Some("Alice Chen"));
+        assert_eq!(readers_msg1[0].read_at_ms, Some(2_500));
+        assert_eq!(readers_msg1[1].actor_id, bob);
+        assert_eq!(readers_msg1[1].read_at_ms, Some(1_500));
+
+        let readers_msg2 = store.list_message_readers(room_id, msg2).unwrap();
+        assert_eq!(readers_msg2.len(), 1);
+        assert_eq!(readers_msg2[0].actor_id, alice);
+
+        let mut item3 = sample_sent(room_id, msg3, "Third message");
+        item3.sender_id = me;
+        item3.timestamp_ms = 3_000;
+        store.upsert_messages_batch(&[item3]).unwrap();
+
+        let readers_msg2_after = store.list_message_readers(room_id, msg2).unwrap();
+        assert_eq!(readers_msg2_after.len(), 2);
+        assert_eq!(readers_msg2_after[0].actor_id, carol);
+        assert_eq!(readers_msg2_after[0].read_at_ms, Some(3_500));
+        assert_eq!(readers_msg2_after[1].actor_id, alice);
+
+        let (_, regressed) = store
+            .record_peer_reads(
+                room_id,
+                &[ObservedPeerRead {
+                    actor_id: alice,
+                    event_id: msg1,
+                    read_at_ms: Some(1_100),
+                }],
+            )
+            .unwrap();
+        assert!(!regressed);
+        let readers_msg2_still = store.list_message_readers(room_id, msg2).unwrap();
+        assert_eq!(readers_msg2_still.len(), 2);
+        assert_eq!(readers_msg2_still[1].actor_id, alice);
+        assert_eq!(readers_msg2_still[1].read_at_ms, Some(2_500));
+
+        store
+            .reset_room_conversation_cache(room_id, Some(4_000))
+            .unwrap();
+        assert!(
+            store
+                .list_message_readers(room_id, msg2)
+                .unwrap()
+                .is_empty()
+        );
+
+        // Partial Quote & Reply hydration collapses matching leading blockquote into `quoted_excerpt`.
+        let orig_id = MessageId(Uuid::new_v4());
+        let mut orig = sample_sent(
+            room_id,
+            orig_id,
+            "A Space on Alkemio is a virtual environment. Together, exchanging ideas, and driving collective progress.",
+        );
+        orig.sender_id = alice;
+        orig.timestamp_ms = 5_000;
+        let reply_id = MessageId(Uuid::new_v4());
+        let mut reply = sample_sent(
+            room_id,
+            reply_id,
+            "> Together, exchanging ideas, and driving collective progress.\n\ntest!",
+        );
+        reply.sender_id = me;
+        reply.timestamp_ms = 5_100;
+        reply.reply_to = Some(alkemio_domain::ReplyPreview {
+            target_message_id: orig_id,
+            sender_id: me,
+            sender_name: None,
+            snippet: String::new(),
+            quoted_excerpt: None,
+        });
+        store.upsert_message(&orig).unwrap();
+        store.upsert_message(&reply).unwrap();
+
+        let loaded_reply = store.get_message(room_id, reply_id).unwrap().unwrap();
+        let preview = loaded_reply.reply_to.as_ref().unwrap();
+        assert_eq!(preview.sender_name.as_deref(), Some("Alice Chen"));
+        assert_eq!(
+            preview.quoted_excerpt.as_deref(),
+            Some("Together, exchanging ideas, and driving collective progress.")
+        );
+        assert_eq!(
+            preview.snippet,
+            "Together, exchanging ideas, and driving collective progress."
         );
     }
 }

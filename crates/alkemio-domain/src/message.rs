@@ -105,6 +105,11 @@ pub struct ReplyPreview {
     pub sender_id: ActorId,
     pub sender_name: Option<String>,
     pub snippet: String,
+    /// When the reply starts with a Markdown blockquote (`> ...`) quoting an excerpt of the
+    /// replied-to message, holds that excerpt so UI shells render ONE unified Telegram-style
+    /// quote-reply card instead of duplicating the full message AND a second quote card.
+    #[serde(default)]
+    pub quoted_excerpt: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -153,6 +158,31 @@ pub struct ReactionSender {
     pub avatar_color_index: u8,
     pub event_id: MessageId,
     pub timestamp_ms: i64,
+}
+
+/// Per-peer main-timeline `m.read` receipt observed via Sliding Sync `extensions.receipts`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ObservedPeerRead {
+    pub actor_id: ActorId,
+    pub event_id: MessageId,
+    /// Matrix receipt timestamp (`receipt.ts`, epoch ms) when the peer read the message, if provided.
+    pub read_at_ms: Option<i64>,
+}
+
+/// Individual group/DM reader returned by `list_message_readers(room_id, message_id)`
+/// from local SQLite (zero network calls), enriched with cached `ActorProfile` metadata.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MessageReader {
+    pub actor_id: ActorId,
+    pub display_name: Option<String>,
+    pub avatar_mxc: Option<String>,
+    #[serde(default)]
+    pub avatar_monogram: String,
+    #[serde(default)]
+    pub avatar_color_index: u8,
+    /// Matrix receipt timestamp (`m.read` `ts`, epoch ms) when this member read up to or past
+    /// the target message, if supplied by the server.
+    pub read_at_ms: Option<i64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

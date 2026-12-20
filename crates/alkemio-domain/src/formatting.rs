@@ -3370,6 +3370,182 @@ pub(crate) fn decode_html_entities(input: &str) -> String {
     out
 }
 
+fn append_spans_plain(spans: &[InlineSpan], out: &mut String) {
+    for span in spans {
+        match span {
+            InlineSpan::Text(t)
+            | InlineSpan::Bold(t)
+            | InlineSpan::Italic(t)
+            | InlineSpan::Underline(t)
+            | InlineSpan::Strikethrough(t)
+            | InlineSpan::Code(t)
+            | InlineSpan::Spoiler(t)
+            | InlineSpan::Link { label: t, .. }
+            | InlineSpan::StyledLink { label: t, .. } => out.push_str(t),
+        }
+    }
+}
+
+fn flatten_blocks_plain(blocks: &[RichBlock]) -> String {
+    let mut out = String::new();
+    for block in blocks {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        match block {
+            RichBlock::Paragraph { spans } | RichBlock::Quote { spans } => {
+                append_spans_plain(spans, &mut out);
+            }
+            RichBlock::BulletList { items } | RichBlock::OrderedList { items, .. } => {
+                for (i, item) in items.iter().enumerate() {
+                    if i > 0 {
+                        out.push(' ');
+                    }
+                    append_spans_plain(item, &mut out);
+                }
+            }
+            RichBlock::CodeBlock { code, .. } => out.push_str(code),
+        }
+    }
+    out
+}
+
+fn normalize_for_quote_match(text: &str) -> String {
+    let mut collapsed = String::with_capacity(text.len());
+    let mut prev_ws = true;
+    for ch in text.chars() {
+        if ch.is_whitespace() {
+            if !prev_ws {
+                collapsed.push(' ');
+                prev_ws = true;
+            }
+        } else {
+            for lower in ch.to_lowercase() {
+                collapsed.push(lower);
+            }
+            prev_ws = false;
+        }
+    }
+    let mut trimmed = collapsed.trim();
+    loop {
+        let next = trimmed
+            .trim_start_matches(['"', '“', '”', '…'])
+            .trim_end_matches(['"', '“', '”', '…'])
+            .trim_start_matches("...")
+            .trim_end_matches("...")
+            .trim();
+        if next.len() == trimmed.len() {
+            break;
+        }
+        trimmed = next;
+    }
+    trimmed.to_string()
+}
+
+fn block_has_visible_text(block: &RichBlock) -> bool {
+    match block {
+        RichBlock::Paragraph { spans } | RichBlock::Quote { spans } => {
+            let mut s = String::new();
+            append_spans_plain(spans, &mut s);
+            !s.trim().is_empty()
+        }
+        RichBlock::BulletList { items } | RichBlock::OrderedList { items, .. } => {
+            items.iter().any(|spans| {
+                let mut s = String::new();
+                append_spans_plain(spans, &mut s);
+                !s.trim().is_empty()
+            })
+        }
+        RichBlock::CodeBlock { code, .. } => !code.trim().is_empty(),
+    }
+}
+
+/// Detects a Telegram-style "Quote & Reply" message (`m.in_reply_to` + leading `> excerpt`)
+/// whose leading blockquote matches a substring of `target_body` (ignoring Markdown/HTML syntax
+/// and whitespace normalization).
+///
+/// Returns `Some(excerpt_text)` when the leading quote should collapse into the unified
+/// reply-quote card, and `None` if the reply is quote-only or quotes unrelated text.
+pub fn extract_reply_quote_excerpt(
+    reply_body: &MessageBody,
+    target_body: &MessageBody,
+) -> Option<String> {
+    let reply_blocks = parse_message_blocks(reply_body);
+    if reply_blocks.len() < 2 {
+        return None;
+    }
+    let RichBlock::Quote { spans } = &reply_blocks[0] else {
+        return None;
+    };
+    if !reply_blocks[1..].iter().any(block_has_visible_text) {
+        return None;
+    }
+
+    let mut quote_text = String::new();
+    append_spans_plain(spans, &mut quote_text);
+    let quote_trimmed = quote_text.trim();
+    if quote_trimmed.is_empty() {
+        return None;
+    }
+
+    let norm_quote = normalize_for_quote_match(quote_trimmed);
+    if norm_quote.chars().count() < 3 {
+        return None;
+    }
+
+    let target_rendered = flatten_blocks_plain(&parse_message_blocks(target_body));
+    let norm_target_rendered = normalize_for_quote_match(&target_rendered);
+    if norm_target_rendered.contains(&norm_quote) {
+        return Some(quote_trimmed.to_string());
+    }
+
+    let norm_target_raw = normalize_for_quote_match(&target_body.plain);
+    if norm_target_raw.contains(&norm_quote) {
+        return Some(quote_trimmed.to_string());
+    }
+
+    None
+}
+
+/// Strips the redundant leading `RichBlock::Quote` from a reply whose excerpt was already
+/// promoted into `ReplyPreview.quoted_excerpt`. Never empties a quote-only message.
+pub fn strip_leading_reply_quote_blocks(blocks: Vec<RichBlock>) -> Vec<RichBlock> {
+    if blocks.len() >= 2
+        && matches!(blocks.first(), Some(RichBlock::Quote { .. }))
+        && blocks[1..].iter().any(block_has_visible_text)
+    {
+        blocks.into_iter().skip(1).collect()
+    } else {
+        blocks
+    }
+}
+
+/// Strips the redundant leading `> ...` blockquote block from plain text when `quoted_excerpt`
+/// has already been promoted into the unified reply-quote card. Keeps original text intact if
+/// stripping would leave an empty string.
+pub fn strip_leading_reply_quote_plain(plain: &str) -> String {
+    let lines: Vec<&str> = plain.split('\n').collect();
+    let mut idx = 0;
+    while idx < lines.len() && strip_blockquote_prefix_with_offset(lines[idx]).is_some() {
+        idx += 1;
+    }
+    if idx == 0 {
+        return plain.to_string();
+    }
+    while idx < lines.len() && lines[idx].trim().is_empty() {
+        idx += 1;
+    }
+    if idx >= lines.len() {
+        return plain.to_string();
+    }
+    let remainder = lines[idx..].join("\n");
+    if remainder.trim().is_empty() {
+        plain.to_string()
+    } else {
+        remainder
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5468,6 +5644,56 @@ mod tests {
                     },
                 ],
             }]
+        );
+    }
+
+    #[test]
+    fn extract_reply_quote_excerpt_collapses_matching_partial_quote_only() {
+        let target = MessageBody {
+            plain: "A **Space** on Alkemio is a virtual environment designed for collaboration. Together, exchanging ideas, and driving collective progress. Each Space includes features like a dashboard.".into(),
+            html: None,
+            mentions: Mentions::default(),
+        };
+        let quoted_reply = MessageBody {
+            plain: "> together, exchanging ideas, and driving collective progress.\n\ntest!".into(),
+            html: None,
+            mentions: Mentions::default(),
+        };
+        let excerpt = extract_reply_quote_excerpt(&quoted_reply, &target);
+        assert_eq!(
+            excerpt.as_deref(),
+            Some("together, exchanging ideas, and driving collective progress.")
+        );
+        let stripped_blocks = strip_leading_reply_quote_blocks(parse_message_blocks(&quoted_reply));
+        assert_eq!(
+            stripped_blocks,
+            vec![RichBlock::Paragraph {
+                spans: vec![InlineSpan::Text("test!".into())],
+            }]
+        );
+        assert_eq!(
+            strip_leading_reply_quote_plain(&quoted_reply.plain),
+            "test!"
+        );
+
+        // Unrelated manual blockquote inside a reply MUST NOT collapse.
+        let unrelated_reply = MessageBody {
+            plain: "> Something completely different\n\nStill a reply".into(),
+            html: None,
+            mentions: Mentions::default(),
+        };
+        assert_eq!(extract_reply_quote_excerpt(&unrelated_reply, &target), None);
+
+        // Quote-only reply with no follow-up body MUST NOT collapse.
+        let quote_only = MessageBody {
+            plain: "> together, exchanging ideas".into(),
+            html: None,
+            mentions: Mentions::default(),
+        };
+        assert_eq!(extract_reply_quote_excerpt(&quote_only, &target), None);
+        assert_eq!(
+            strip_leading_reply_quote_plain(&quote_only.plain),
+            quote_only.plain
         );
     }
 }
