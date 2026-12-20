@@ -6,6 +6,7 @@
 #include "bridge/NotificationFeedModel.h"
 #include "bridge/QuickSwitcherModel.h"
 #include "bridge/RoomListModel.h"
+#include "bridge/SharedContentModel.h"
 #include "bridge/SoundPlayer.h"
 #include "bridge/TimelineModel.h"
 #include "platform/PlatformShim.h"
@@ -38,6 +39,7 @@ class AlkemioController final : public QObject {
     Q_PROPERTY(FolderListModel *folders READ folders CONSTANT)
     Q_PROPERTY(QuickSwitcherModel *quickSwitcher READ quickSwitcher CONSTANT)
     Q_PROPERTY(NotificationFeedModel *notifications READ notifications CONSTANT)
+    Q_PROPERTY(SharedContentModel *sharedContent READ sharedContent CONSTANT)
     Q_PROPERTY(TimelineModel *timeline READ timeline CONSTANT)
     Q_PROPERTY(MemberListModel *members READ members CONSTANT)
 
@@ -50,6 +52,20 @@ class AlkemioController final : public QObject {
 
     Q_PROPERTY(QVariantMap selectedContactProfile READ selectedContactProfile NOTIFY selectedContactProfileChanged)
     Q_PROPERTY(bool selectedContactProfileLoading READ selectedContactProfileLoading NOTIFY selectedContactProfileChanged)
+
+    Q_PROPERTY(QVariantMap myProfile READ myProfile NOTIFY myProfileChanged)
+    Q_PROPERTY(bool myProfileLoading READ myProfileLoading NOTIFY myProfileChanged)
+    Q_PROPERTY(bool myProfileSaving READ myProfileSaving NOTIFY myProfileChanged)
+    Q_PROPERTY(bool myAvatarUploading READ myAvatarUploading NOTIFY myProfileChanged)
+
+    Q_PROPERTY(QVariantMap accountPrivacy READ accountPrivacyMap NOTIFY accountPrivacyChanged)
+    Q_PROPERTY(bool accountPrivacyLoading READ accountPrivacyLoading NOTIFY accountPrivacyChanged)
+    Q_PROPERTY(bool accountPrivacySaving READ accountPrivacySaving NOTIFY accountPrivacyChanged)
+
+    Q_PROPERTY(int sharedMediaCount READ sharedMediaCount NOTIFY sharedContentCountsChanged)
+    Q_PROPERTY(int sharedFilesCount READ sharedFilesCount NOTIFY sharedContentCountsChanged)
+    Q_PROPERTY(int sharedLinksCount READ sharedLinksCount NOTIFY sharedContentCountsChanged)
+    Q_PROPERTY(QString sharedContentTab READ sharedContentTab WRITE setSharedContentTab NOTIFY sharedContentTabChanged)
 
     Q_PROPERTY(QString selectedFolderId READ selectedFolderId NOTIFY selectedFolderChanged)
     Q_PROPERTY(QString composerText READ composerText WRITE setComposerText NOTIFY composerTextChanged)
@@ -113,6 +129,7 @@ public:
     FolderListModel *folders() { return &m_folders; }
     QuickSwitcherModel *quickSwitcher() { return &m_quickSwitcher; }
     NotificationFeedModel *notifications() { return &m_notifications; }
+    SharedContentModel *sharedContent() { return &m_sharedContent; }
     TimelineModel *timeline() { return &m_timeline; }
     MemberListModel *members() { return &m_members; }
 
@@ -128,6 +145,22 @@ public:
 
     QVariantMap selectedContactProfile() const { return m_selectedContactProfile; }
     bool selectedContactProfileLoading() const { return m_selectedContactProfileLoading; }
+
+    QVariantMap myProfile() const { return m_myProfile; }
+    bool myProfileLoading() const { return m_myProfileLoading; }
+    bool myProfileSaving() const { return m_myProfileSaving; }
+    bool myAvatarUploading() const { return m_myAvatarUploading; }
+
+    QVariantMap accountPrivacyMap() const;
+    AccountPrivacySettingsDto accountPrivacy() const { return m_accountPrivacy; }
+    bool accountPrivacyLoading() const { return m_accountPrivacyLoading; }
+    bool accountPrivacySaving() const { return m_accountPrivacyWriteInFlight; }
+
+    int sharedMediaCount() const { return m_sharedCounts.mediaCount; }
+    int sharedFilesCount() const { return m_sharedCounts.filesCount; }
+    int sharedLinksCount() const { return m_sharedCounts.linksCount; }
+    QString sharedContentTab() const { return m_sharedContentTab; }
+    void setSharedContentTab(const QString &tab);
 
     QString selectedFolderId() const { return m_selectedFolderId; }
     QString composerText() const { return m_composerText; }
@@ -204,6 +237,23 @@ public:
     Q_INVOKABLE void toggleSelectedRoomArchived();
     Q_INVOKABLE void refreshSelectedContactProfile();
 
+    Q_INVOKABLE void refreshMyProfile();
+    Q_INVOKABLE void updateMyProfile(const QString &displayName,
+                                     const QString &tagline,
+                                     const QString &description);
+    Q_INVOKABLE void pickAndUploadMyAvatar();
+    Q_INVOKABLE void uploadMyAvatarFromFile(const QString &fileUrlOrPath);
+    Q_INVOKABLE void removeMyAvatar();
+
+    Q_INVOKABLE void refreshAccountPrivacySettings();
+    Q_INVOKABLE void updateAccountPrivacySetting(const QString &key, const QVariant &value);
+
+    Q_INVOKABLE void refreshSharedContentCounts();
+    Q_INVOKABLE void openSharedContentTab(const QString &tab);
+    Q_INVOKABLE void closeSharedContentTab();
+    Q_INVOKABLE void loadMoreSharedContent();
+    Q_INVOKABLE void openSharedFile(const QString &mxcUri, const QString &filename = QString());
+
     Q_INVOKABLE void updatePreference(const QString &key, const QVariant &value);
     Q_INVOKABLE void previewNotificationSound(const QString &soundKey);
     Q_INVOKABLE void refreshNotificationsFeed(bool loadMore = false);
@@ -229,6 +279,10 @@ signals:
     void activeNavSectionChanged();
     void preferencesChanged();
     void selectedContactProfileChanged();
+    void myProfileChanged();
+    void accountPrivacyChanged();
+    void sharedContentCountsChanged();
+    void sharedContentTabChanged();
     void selectedRoomChanged();
     void selectedFolderChanged();
     void composerTextChanged();
@@ -246,6 +300,8 @@ private:
     void refreshFoldersAndBadges();
     void applyLoadedPreferences(const AppPreferencesDto &prefs);
     void flushPendingPreferencesWrite();
+    void flushPendingAccountPrivacyWrite();
+    void fetchSharedContentPage(bool loadMore);
     void dispatchIncomingRoomAlerts(const QVector<RoomSummaryDto> &rooms);
     void updateAppBadge();
     void showToastInternal(const QString &message, const QString &details = QString());
@@ -258,6 +314,7 @@ private:
     FolderListModel m_folders;
     QuickSwitcherModel m_quickSwitcher;
     NotificationFeedModel m_notifications;
+    SharedContentModel m_sharedContent;
     TimelineModel m_timeline;
     MemberListModel m_members;
     SoundPlayer m_soundPlayer;
@@ -268,6 +325,18 @@ private:
     bool m_prefsWritePending = false;
     std::uint64_t m_prefsWriteSeq = 0;
     std::uint64_t m_feedRequestGen = 0;
+    std::uint64_t m_sessionGen = 0;
+    std::uint64_t m_sharedContentGen = 0;
+    QVariantMap m_myProfile;
+    bool m_myProfileLoading = false;
+    bool m_myProfileSaving = false;
+    bool m_myAvatarUploading = false;
+    AccountPrivacySettingsDto m_accountPrivacy;
+    bool m_accountPrivacyLoading = false;
+    bool m_accountPrivacyWriteInFlight = false;
+    bool m_accountPrivacyWritePending = false;
+    SharedContentCountsDto m_sharedCounts;
+    QString m_sharedContentTab;
     int m_cachedEffectiveBadgeCount = 0;
     bool m_hasSeenLiveSync = false;
     bool m_liveSyncBaselineReady = false;

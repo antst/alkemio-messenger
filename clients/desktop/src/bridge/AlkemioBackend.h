@@ -159,6 +159,39 @@ public:
         cb(BackendResult<ActorProfileDto>::err(BackendError{ErrorKind::NotFound, QStringLiteral("profile unavailable"), 0}));
     }
 
+    // Slice 5: Own Profile Editing & Avatar Upload/Remove, Account Privacy, and Shared Media/Files/Links
+    virtual void updateMyProfile(const UpdateActorProfileInputDto & /*input*/,
+                                 std::function<void(BackendResult<ActorProfileDto>)> cb) {
+        cb(BackendResult<ActorProfileDto>::err(BackendError{ErrorKind::Unavailable, QStringLiteral("profile update unavailable"), 0}));
+    }
+    virtual void uploadMyAvatar(const QByteArray & /*bytes*/,
+                                const QString & /*mimeType*/,
+                                const QString & /*filename*/,
+                                double /*aspectRatio*/,
+                                std::function<void(BackendResult<ActorProfileDto>)> cb) {
+        cb(BackendResult<ActorProfileDto>::err(BackendError{ErrorKind::Unavailable, QStringLiteral("avatar upload unavailable"), 0}));
+    }
+    virtual void removeMyAvatar(std::function<void(BackendResult<ActorProfileDto>)> cb) {
+        cb(BackendResult<ActorProfileDto>::err(BackendError{ErrorKind::Unavailable, QStringLiteral("avatar removal unavailable"), 0}));
+    }
+    virtual void getAccountPrivacySettings(std::function<void(BackendResult<AccountPrivacySettingsDto>)> cb) {
+        cb(BackendResult<AccountPrivacySettingsDto>::ok(AccountPrivacySettingsDto{}));
+    }
+    virtual void updateAccountPrivacySettings(const AccountPrivacySettingsDto &settings,
+                                              std::function<void(BackendResult<AccountPrivacySettingsDto>)> cb) {
+        cb(BackendResult<AccountPrivacySettingsDto>::ok(settings));
+    }
+    virtual SharedContentCountsDto roomSharedContentCounts(const QString & /*roomId*/) const {
+        return {};
+    }
+    virtual void listRoomSharedContent(const QString & /*roomId*/,
+                                       SharedContentKind /*kind*/,
+                                       std::optional<std::int64_t> /*beforeTsMs*/,
+                                       int /*limit*/,
+                                       std::function<void(BackendResult<QVector<SharedContentItemDto>>)> cb) {
+        cb(BackendResult<QVector<SharedContentItemDto>>::ok({}));
+    }
+
     virtual NotificationDecisionDto evaluateDesktopNotification(const AppPreferencesDto & /*prefs*/,
                                                                 RoomKind /*roomKind*/,
                                                                 const QString & /*roomTitle*/,

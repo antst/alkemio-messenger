@@ -173,6 +173,12 @@ ApplicationWindow {
             window.raise()
             shellView.openEditFolderDialog(folderId)
         }
+        onEditProfileRequested: {
+            window.show()
+            window.raise()
+            window.requestActivate()
+            shellView.openProfileEditor()
+        }
     }
 
     // In-window 640 px Quick Switcher Palette (`Ctrl+K`, Clarity §3.9 & §6.9)
@@ -227,6 +233,14 @@ ApplicationWindow {
             settingsWindow.openToTab("general")
         } else if (AlkemioInitialScene === "settings-notifications") {
             settingsWindow.openToTab("notifications")
+        } else if (AlkemioInitialScene === "settings-privacy-account") {
+            settingsWindow.openToTab("privacy")
+        } else if (AlkemioInitialScene === "profile-edit-avatar") {
+            shellView.showVisualQaProfileEditor()
+        } else if (AlkemioInitialScene === "inspector-shared-media") {
+            shellView.showVisualQaInspectorShared("media")
+        } else if (AlkemioInitialScene === "inspector-shared-links") {
+            shellView.showVisualQaInspectorShared("links")
         } else if (AlkemioInitialScene === "notifications-feed") {
             shellView.showVisualQaNotificationsFeed()
         } else if (AlkemioInitialScene === "contact-info") {

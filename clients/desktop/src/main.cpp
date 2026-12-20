@@ -9,6 +9,7 @@
 #include <QApplication>
 #include <QCommandLineParser>
 #include <QDir>
+#include <QFile>
 #include <QFileInfo>
 #include <QImage>
 #include <QQmlApplicationEngine>
@@ -53,6 +54,10 @@ int main(int argc, char *argv[]) {
                             scene == QLatin1String("foldereditor") ||
                             scene == QLatin1String("settings-general") ||
                             scene == QLatin1String("settings-notifications") ||
+                            scene == QLatin1String("settings-privacy-account") ||
+                            scene == QLatin1String("profile-edit-avatar") ||
+                            scene == QLatin1String("inspector-shared-media") ||
+                            scene == QLatin1String("inspector-shared-links") ||
                             scene == QLatin1String("notifications-feed") ||
                             scene == QLatin1String("contact-info") ||
                             scene == QLatin1String("group-info") ||
@@ -85,8 +90,22 @@ int main(int argc, char *argv[]) {
     }
     controller.setThemePreference(cli.theme, cli.themeExplicit);
     controller.bootstrap();
-    if (scene == QLatin1String("media") || scene == QLatin1String("group-info")) {
+    if (scene == QLatin1String("media") ||
+        scene == QLatin1String("group-info") ||
+        scene == QLatin1String("inspector-shared-media") ||
+        scene == QLatin1String("inspector-shared-links")) {
         controller.selectRoom(QStringLiteral("room-core-team"));
+    }
+    if (useDemo && scene == QLatin1String("profile-edit-avatar")) {
+        // Pre-upload demo avatar so Visual QA verifies the 80 px circular photo + Remove Photo button.
+        QFile iconFile(QStringLiteral(":/qt/qml/Alkemio/Clarity/resources/branding/alkemio-icon-512.png"));
+        if (iconFile.open(QIODevice::ReadOnly)) {
+            const QByteArray bytes = iconFile.readAll();
+            controller.backend()->uploadMyAvatar(
+                bytes, QStringLiteral("image/png"), QStringLiteral("avatar.png"), 1.0,
+                [](alkemio::bridge::BackendResult<alkemio::bridge::ActorProfileDto>) {});
+            controller.refreshMyProfile();
+        }
     }
 
     const bool startMinimized = cli.minimized && controller.trayAvailable();
@@ -120,7 +139,8 @@ int main(int argc, char *argv[]) {
         }
         const bool captureSettingsWin =
             scene == QLatin1String("settings-general") ||
-            scene == QLatin1String("settings-notifications");
+            scene == QLatin1String("settings-notifications") ||
+            scene == QLatin1String("settings-privacy-account");
         QTimer::singleShot(280, &app, [rootWindow, captureSettingsWin, capturePath]() {
             QQuickWindow *targetWindow = rootWindow;
             if (captureSettingsWin) {

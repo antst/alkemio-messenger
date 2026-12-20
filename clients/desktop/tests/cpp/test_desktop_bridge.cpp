@@ -13,6 +13,7 @@
 
 #include <QFile>
 #include <QFileInfo>
+#include <QImage>
 #include <QRegularExpression>
 #include <QTemporaryDir>
 #include <QtTest>
@@ -855,6 +856,257 @@ private slots:
         QCOMPARE(notifPtr->shownNotifications.first().body, QStringLiteral("Brand new live message"));
     }
 
+    void slice5OwnProfileUpdateAvatarUploadRemoveAndSignOutFence() {
+        class DeferredSlice5Backend final : public MockAlkemioBackend {
+        public:
+            using MockAlkemioBackend::MockAlkemioBackend;
+            bool deferNextAvatar = false;
+            std::function<void()> pendingAvatarCb;
+            void uploadMyAvatar(const QByteArray &bytes,
+                                const QString &mimeType,
+                                const QString &filename,
+                                double aspectRatio,
+                                std::function<void(BackendResult<ActorProfileDto>)> cb) override {
+                if (deferNextAvatar) {
+                    deferNextAvatar = false;
+                    pendingAvatarCb = [this, bytes, mimeType, filename, aspectRatio, cb = std::move(cb)]() mutable {
+                        MockAlkemioBackend::uploadMyAvatar(bytes, mimeType, filename, aspectRatio, std::move(cb));
+                    };
+                    return;
+                }
+                MockAlkemioBackend::uploadMyAvatar(bytes, mimeType, filename, aspectRatio, std::move(cb));
+            }
+        };
+
+        auto backend = std::make_unique<DeferredSlice5Backend>(true);
+        auto *backendPtr = backend.get();
+        auto platform = std::make_unique<StubPlatformShim>();
+        AlkemioController ctrl(std::move(backend), std::move(platform));
+        ctrl.bootstrap();
+
+        // 1. Hydrated own profile + text edit
+        QCOMPARE(ctrl.myProfile().value(QStringLiteral("displayName")).toString(), QStringLiteral("Alex Mercer"));
+        ctrl.updateMyProfile(QStringLiteral("Alexandra Mercer"),
+                             QStringLiteral("Lead Platform Engineer"),
+                             QStringLiteral("Building native Linux & Windows clients."));
+        QCOMPARE(ctrl.myProfile().value(QStringLiteral("displayName")).toString(), QStringLiteral("Alexandra Mercer"));
+        QCOMPARE(ctrl.myProfile().value(QStringLiteral("tagline")).toString(), QStringLiteral("Lead Platform Engineer"));
+        QCOMPARE(ctrl.myProfile().value(QStringLiteral("description")).toString(),
+                 QStringLiteral("Building native Linux & Windows clients."));
+
+        // 2. Upload real PNG photo -> updates avatarMxcUri immediately; reject non-image cleanly.
+        QTemporaryDir tempDir;
+        QVERIFY(tempDir.isValid());
+        const QString pngPath = tempDir.filePath(QStringLiteral("avatar.png"));
+        QImage img(16, 16, QImage::Format_ARGB32);
+        img.fill(Qt::cyan);
+        QVERIFY(img.save(pngPath, "PNG"));
+
+        ctrl.uploadMyAvatarFromFile(pngPath);
+        QCOMPARE(ctrl.myAvatarUploading(), false);
+        QVERIFY(ctrl.myProfile().value(QStringLiteral("avatarMxcUri")).toString().startsWith(QStringLiteral("mxc://")));
+
+        const QString badPath = tempDir.filePath(QStringLiteral("notes.txt"));
+        QFile bad(badPath);
+        QVERIFY(bad.open(QIODevice::WriteOnly));
+        bad.write("not an image");
+        bad.close();
+        ctrl.dismissToast();
+        ctrl.uploadMyAvatarFromFile(badPath);
+        QVERIFY(ctrl.hasToast());
+        QCOMPARE(ctrl.myAvatarUploading(), false);
+
+        // 3. Remove avatar clears avatarMxcUri cleanly.
+        ctrl.removeMyAvatar();
+        QCOMPARE(ctrl.myAvatarUploading(), false);
+        QCOMPARE(ctrl.myProfile().value(QStringLiteral("avatarMxcUri")).toString(), QString());
+
+        // 4. Sign-out fencing: in-flight avatar upload completing after sign-out MUST be discarded.
+        backendPtr->deferNextAvatar = true;
+        ctrl.uploadMyAvatarFromFile(pngPath);
+        QCOMPARE(ctrl.myAvatarUploading(), true);
+        QVERIFY(static_cast<bool>(backendPtr->pendingAvatarCb));
+
+        ctrl.signOut();
+        QCOMPARE(ctrl.authState(), QStringLiteral("signed_out"));
+        QVERIFY(ctrl.myProfile().isEmpty());
+        QCOMPARE(ctrl.myAvatarUploading(), false);
+
+        // Now resolve stale callback -> MUST NOT resurrect profile!
+        backendPtr->pendingAvatarCb();
+        QVERIFY(ctrl.myProfile().isEmpty());
+        QCOMPARE(ctrl.myAvatarUploading(), false);
+    }
+
+    void slice5CoalescedAccountPrivacyWritesAndErrorRefresh() {
+        class DeferredPrivacyBackend final : public MockAlkemioBackend {
+        public:
+            using MockAlkemioBackend::MockAlkemioBackend;
+            int updateCalls = 0;
+            int getCalls = 0;
+            bool deferUpdates = true;
+            bool failNextUpdate = false;
+            AccountPrivacySettingsDto serverAuthoritative;
+            QVector<std::function<void()>> pendingUpdates;
+
+            void getAccountPrivacySettings(
+                std::function<void(BackendResult<AccountPrivacySettingsDto>)> cb) override {
+                ++getCalls;
+                cb(BackendResult<AccountPrivacySettingsDto>::ok(serverAuthoritative));
+            }
+
+            void updateAccountPrivacySettings(
+                const AccountPrivacySettingsDto &settings,
+                std::function<void(BackendResult<AccountPrivacySettingsDto>)> cb) override {
+                ++updateCalls;
+                auto run = [this, settings, cb = std::move(cb)]() mutable {
+                    if (failNextUpdate) {
+                        failNextUpdate = false;
+                        cb(BackendResult<AccountPrivacySettingsDto>::err(
+                            BackendError{ErrorKind::Unavailable, QStringLiteral("server down"), 0}));
+                        return;
+                    }
+                    serverAuthoritative = settings;
+                    cb(BackendResult<AccountPrivacySettingsDto>::ok(serverAuthoritative));
+                };
+                if (deferUpdates) {
+                    pendingUpdates.append(std::move(run));
+                } else {
+                    run();
+                }
+            }
+        };
+
+        auto backend = std::make_unique<DeferredPrivacyBackend>(true);
+        auto *backendPtr = backend.get();
+        auto platform = std::make_unique<StubPlatformShim>();
+        AlkemioController ctrl(std::move(backend), std::move(platform));
+        ctrl.bootstrap();
+
+        // 1. Rapid edits coalesce into single-flight writes (only 1 write in flight at a time).
+        ctrl.updateAccountPrivacySetting(QStringLiteral("chatContact"), QStringLiteral("nobody"));
+        ctrl.updateAccountPrivacySetting(QStringLiteral("allowEmailContact"), false);
+        ctrl.updateAccountPrivacySetting(QStringLiteral("profileVisibility"), QStringLiteral("public"));
+        QCOMPARE(backendPtr->updateCalls, 1);
+        QCOMPARE(ctrl.accountPrivacySaving(), true);
+
+        // Finish write #1 -> controller immediately flushes latest coalesced snapshot as write #2.
+        auto first = backendPtr->pendingUpdates.takeFirst();
+        first();
+        QCOMPARE(backendPtr->updateCalls, 2);
+        QCOMPARE(backendPtr->pendingUpdates.size(), 1);
+
+        // Finish write #2 -> server & UI agree on all 3 fields.
+        auto second = backendPtr->pendingUpdates.takeFirst();
+        second();
+        QCOMPARE(ctrl.accountPrivacySaving(), false);
+        QCOMPARE(ctrl.accountPrivacy().chatContact, UserContactPolicy::Nobody);
+        QCOMPARE(ctrl.accountPrivacy().allowEmailContact, false);
+        QCOMPARE(ctrl.accountPrivacy().profileVisibility, ProfileVisibility::Public);
+
+        // 2. Write error shows user-facing toast AND refreshes authoritative settings from server (zero drift!).
+        const int getCallsBefore = backendPtr->getCalls;
+        backendPtr->deferUpdates = false;
+        backendPtr->failNextUpdate = true;
+        ctrl.dismissToast();
+        ctrl.updateAccountPrivacySetting(QStringLiteral("showContributionRolesPublicly"), false);
+        QVERIFY(ctrl.hasToast());
+        QCOMPARE(backendPtr->getCalls, getCallsBefore + 1);
+        QCOMPARE(ctrl.accountPrivacy().showContributionRolesPublicly, true);
+    }
+
+    void slice5PagedSharedContentMediaFilesLinksAndRoomSwitch() {
+        class PagedSharedBackend final : public MockAlkemioBackend {
+        public:
+            using MockAlkemioBackend::MockAlkemioBackend;
+            QVector<SharedContentItemDto> extraLinks;
+
+            SharedContentCountsDto roomSharedContentCounts(const QString &roomId) const override {
+                auto c = MockAlkemioBackend::roomSharedContentCounts(roomId);
+                if (roomId == QLatin1String("room-core-team")) {
+                    c.linksCount = static_cast<int>(extraLinks.size());
+                }
+                return c;
+            }
+
+            void listRoomSharedContent(
+                const QString &roomId,
+                SharedContentKind kind,
+                std::optional<std::int64_t> beforeTsMs,
+                int limit,
+                std::function<void(BackendResult<QVector<SharedContentItemDto>>)> cb) override {
+                if (roomId == QLatin1String("room-core-team") && kind == SharedContentKind::Links &&
+                    !extraLinks.isEmpty()) {
+                    QVector<SharedContentItemDto> page;
+                    for (const auto &it : extraLinks) {
+                        if (beforeTsMs && it.timestampMs >= *beforeTsMs) {
+                            continue;
+                        }
+                        page.append(it);
+                        if (page.size() >= limit) {
+                            break;
+                        }
+                    }
+                    cb(BackendResult<QVector<SharedContentItemDto>>::ok(std::move(page)));
+                    return;
+                }
+                MockAlkemioBackend::listRoomSharedContent(roomId, kind, beforeTsMs, limit, std::move(cb));
+            }
+        };
+
+        auto backend = std::make_unique<PagedSharedBackend>(true);
+        // Seed 30 descending links to test 24 + 6 cursor pagination via beforeTsMs
+        for (int i = 0; i < 30; ++i) {
+            backend->extraLinks.append(SharedContentItemDto{
+                .messageId = QStringLiteral("msg-paged-link-%1").arg(i),
+                .roomId = QStringLiteral("room-core-team"),
+                .senderId = QStringLiteral("actor-maya"),
+                .senderName = QStringLiteral("Maya Lin"),
+                .timestampMs = 1'700'000'000'000LL - static_cast<std::int64_t>(i) * 60'000LL,
+                .kind = SharedContentKind::Links,
+                .url = QStringLiteral("https://alkem.io/item/%1").arg(i),
+                .urlDomain = QStringLiteral("alkem.io"),
+                .textSnippet = QStringLiteral("Link snippet #%1").arg(i),
+            });
+        }
+
+        auto platform = std::make_unique<StubPlatformShim>();
+        AlkemioController ctrl(std::move(backend), std::move(platform));
+        ctrl.bootstrap();
+        ctrl.selectRoom(QStringLiteral("room-core-team"));
+
+        QCOMPARE(ctrl.sharedMediaCount(), 4);
+        QCOMPARE(ctrl.sharedFilesCount(), 2);
+        QCOMPARE(ctrl.sharedLinksCount(), 30);
+
+        // Media tab + lightbox items
+        ctrl.openSharedContentTab(QStringLiteral("media"));
+        QCOMPARE(ctrl.sharedContentTab(), QStringLiteral("media"));
+        QCOMPARE(ctrl.sharedContent()->rowCount(), 4);
+        QCOMPARE(ctrl.sharedContent()->mediaLightboxItems().size(), 4);
+        QCOMPARE(ctrl.sharedContent()->hasMore(), false);
+
+        // Files tab
+        ctrl.openSharedContentTab(QStringLiteral("files"));
+        QCOMPARE(ctrl.sharedContent()->rowCount(), 2);
+
+        // Links tab: page 1 (24 items, hasMore=true) -> loadMore -> page 2 (30 total, hasMore=false)
+        ctrl.openSharedContentTab(QStringLiteral("links"));
+        QCOMPARE(ctrl.sharedContent()->rowCount(), 24);
+        QCOMPARE(ctrl.sharedContent()->hasMore(), true);
+        ctrl.loadMoreSharedContent();
+        QCOMPARE(ctrl.sharedContent()->rowCount(), 30);
+        QCOMPARE(ctrl.sharedContent()->hasMore(), false);
+
+        // Switching rooms resets shared tab cleanly and loads new room's counts.
+        ctrl.selectRoom(QStringLiteral("room-maya"));
+        QCOMPARE(ctrl.sharedContentTab(), QString());
+        QCOMPARE(ctrl.sharedContent()->rowCount(), 0);
+        QCOMPARE(ctrl.sharedMediaCount(), 2);
+        QCOMPARE(ctrl.sharedFilesCount(), 1);
+        QCOMPARE(ctrl.sharedLinksCount(), 2);
+    }
+
 #ifdef Q_OS_LINUX
     void linuxSecureStoreFallbackAndAutostartRoundTrip() {
         QTemporaryDir tempDir;
@@ -949,6 +1201,12 @@ private slots:
         QCOMPARE(topEmojis.size(), 6);
         QCOMPARE(topEmojis.first(), QStringLiteral("\U0001F44D"));
         QCOMPARE(topEmojis.last(), QStringLiteral("\U0001F525"));
+
+        // Live Rust room_shared_content_counts returns zero cleanly on empty SQLite store.
+        const auto sharedCounts = liveRaw->roomSharedContentCounts(QStringLiteral("00000000-0000-0000-0000-000000000000"));
+        QCOMPARE(sharedCounts.mediaCount, 0);
+        QCOMPARE(sharedCounts.filesCount, 0);
+        QCOMPARE(sharedCounts.linksCount, 0);
 
         // cancelLogin + shutdownSync must complete cleanly with zero hangs.
         liveRaw->cancelLogin();

@@ -67,6 +67,8 @@ add_library(alkemio_desktop_core STATIC
     src/bridge/QuickSwitcherModel.cpp
     src/bridge/NotificationFeedModel.h
     src/bridge/NotificationFeedModel.cpp
+    src/bridge/SharedContentModel.h
+    src/bridge/SharedContentModel.cpp
     src/bridge/SoundPlayer.h
     src/bridge/SoundPlayer.cpp
     src/bridge/TimelineModel.h
@@ -223,6 +225,7 @@ qt_add_qml_module(alkemio_app_qml
         qml/Sidebar/FolderEditorDialog.qml
         qml/Inspector/ChatInfoInspector.qml
         qml/Settings/SettingsDialog.qml
+        qml/Settings/ProfileEditorDialog.qml
         qml/Notifications/NotificationsFeedPane.qml
         qml/Timeline/ComposerBar.qml
         qml/Timeline/HoverToolbar.qml
@@ -351,6 +354,22 @@ if(ALKEMIO_DESKTOP_BUILD_TESTS)
             $<TARGET_FILE:alkemio-desktop> --demo --scene wide-timeline --theme light --width 1800 --height 920 --capture "${ALKEMIO_QA_OUT_DIR}/wide-timeline-light.png"
         COMMAND ${CMAKE_COMMAND} -E env QT_QPA_PLATFORM=offscreen LIBGL_ALWAYS_SOFTWARE=1
             $<TARGET_FILE:alkemio-desktop> --demo --scene wide-timeline --theme dark --width 1800 --height 920 --capture "${ALKEMIO_QA_OUT_DIR}/wide-timeline-dark.png"
+        COMMAND ${CMAKE_COMMAND} -E env QT_QPA_PLATFORM=offscreen LIBGL_ALWAYS_SOFTWARE=1
+            $<TARGET_FILE:alkemio-desktop> --demo --scene profile-edit-avatar --theme light --capture "${ALKEMIO_QA_OUT_DIR}/profile-edit-avatar-light.png"
+        COMMAND ${CMAKE_COMMAND} -E env QT_QPA_PLATFORM=offscreen LIBGL_ALWAYS_SOFTWARE=1
+            $<TARGET_FILE:alkemio-desktop> --demo --scene profile-edit-avatar --theme dark --capture "${ALKEMIO_QA_OUT_DIR}/profile-edit-avatar-dark.png"
+        COMMAND ${CMAKE_COMMAND} -E env QT_QPA_PLATFORM=offscreen LIBGL_ALWAYS_SOFTWARE=1
+            $<TARGET_FILE:alkemio-desktop> --demo --scene settings-privacy-account --theme light --capture "${ALKEMIO_QA_OUT_DIR}/settings-privacy-account-light.png"
+        COMMAND ${CMAKE_COMMAND} -E env QT_QPA_PLATFORM=offscreen LIBGL_ALWAYS_SOFTWARE=1
+            $<TARGET_FILE:alkemio-desktop> --demo --scene settings-privacy-account --theme dark --capture "${ALKEMIO_QA_OUT_DIR}/settings-privacy-account-dark.png"
+        COMMAND ${CMAKE_COMMAND} -E env QT_QPA_PLATFORM=offscreen LIBGL_ALWAYS_SOFTWARE=1
+            $<TARGET_FILE:alkemio-desktop> --demo --scene inspector-shared-media --theme light --capture "${ALKEMIO_QA_OUT_DIR}/inspector-shared-media-light.png"
+        COMMAND ${CMAKE_COMMAND} -E env QT_QPA_PLATFORM=offscreen LIBGL_ALWAYS_SOFTWARE=1
+            $<TARGET_FILE:alkemio-desktop> --demo --scene inspector-shared-media --theme dark --capture "${ALKEMIO_QA_OUT_DIR}/inspector-shared-media-dark.png"
+        COMMAND ${CMAKE_COMMAND} -E env QT_QPA_PLATFORM=offscreen LIBGL_ALWAYS_SOFTWARE=1
+            $<TARGET_FILE:alkemio-desktop> --demo --scene inspector-shared-links --theme light --capture "${ALKEMIO_QA_OUT_DIR}/inspector-shared-links-light.png"
+        COMMAND ${CMAKE_COMMAND} -E env QT_QPA_PLATFORM=offscreen LIBGL_ALWAYS_SOFTWARE=1
+            $<TARGET_FILE:alkemio-desktop> --demo --scene inspector-shared-links --theme dark --capture "${ALKEMIO_QA_OUT_DIR}/inspector-shared-links-dark.png"
         DEPENDS alkemio-desktop
         COMMENT "Rendering offscreen Alkemio Clarity Visual QA PNGs into ${ALKEMIO_QA_OUT_DIR}"
     )

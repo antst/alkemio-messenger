@@ -1,7 +1,7 @@
 import QtQuick 6.8
-import QtQuick.Effects
 
 // Deterministic Alkemio avatar backed by `ClarityTokens` (photo or monogram + online presence ring).
+// Uses an anti-aliased Canvas circular mask so photos render sharply on both GPU and software (`llvmpipe`).
 Item {
     id: root
 
@@ -11,6 +11,16 @@ Item {
     property int size: ClarityTokens.avatar_list
     property bool online: false
     property color ringColor: ClarityTokens.surfaceSidebar
+
+    readonly property string resolvedSource: {
+        if (!mxcUri || mxcUri.length === 0) return ""
+        if (mxcUri.startsWith("http://") || mxcUri.startsWith("https://") ||
+            mxcUri.startsWith("file://") || mxcUri.startsWith("qrc:/") ||
+            mxcUri.startsWith("image://")) {
+            return mxcUri
+        }
+        return "image://alkemio-media/" + encodeURIComponent(mxcUri)
+    }
 
     implicitWidth: size
     implicitHeight: size
@@ -33,32 +43,52 @@ Item {
     Image {
         id: avatarImage
         anchors.fill: parent
-        visible: false
-        layer.enabled: status === Image.Ready
+        visible: status === Image.Ready
         fillMode: Image.PreserveAspectCrop
         asynchronous: true
-        source: root.mxcUri.length > 0
-                ? ("image://alkemio-media/" + encodeURIComponent(root.mxcUri))
-                : ""
-        sourceSize.width: Math.round(root.size * Screen.devicePixelRatio)
-        sourceSize.height: Math.round(root.size * Screen.devicePixelRatio)
+        cache: false
+        smooth: true
+        source: root.resolvedSource
+        sourceSize.width: Math.max(32, Math.round(root.size * Screen.devicePixelRatio))
+        sourceSize.height: Math.max(32, Math.round(root.size * Screen.devicePixelRatio))
     }
 
-    Rectangle {
-        id: maskShape
+    // Anti-aliased circular corner mask (outer CW rect + inner CCW circle filled with ringColor)
+    Canvas {
+        id: circleMask
         anchors.fill: parent
-        radius: width / 2
-        color: "#FFFFFF"
-        visible: false
-        layer.enabled: avatarImage.status === Image.Ready
-    }
-
-    MultiEffect {
-        anchors.fill: parent
-        source: avatarImage
-        maskEnabled: true
-        maskSource: maskShape
         visible: avatarImage.status === Image.Ready
+        antialiasing: true
+        renderStrategy: Canvas.Cooperative
+
+        onWidthChanged: requestPaint()
+        onHeightChanged: requestPaint()
+        Connections {
+            target: root
+            function onRingColorChanged() { circleMask.requestPaint() }
+        }
+        Connections {
+            target: ClarityTokens
+            function onDarkChanged() { circleMask.requestPaint() }
+        }
+
+        onPaint: {
+            const ctx = getContext("2d")
+            ctx.reset()
+            const w = width
+            const h = height
+            const r = Math.min(w, h) / 2
+            ctx.fillStyle = root.ringColor
+            ctx.beginPath()
+            ctx.moveTo(0, 0)
+            ctx.lineTo(w, 0)
+            ctx.lineTo(w, h)
+            ctx.lineTo(0, h)
+            ctx.closePath()
+            ctx.arc(w / 2, h / 2, Math.max(0, r - 0.3), 0, Math.PI * 2, true)
+            ctx.closePath()
+            ctx.fill("evenodd")
+        }
     }
 
     Rectangle {

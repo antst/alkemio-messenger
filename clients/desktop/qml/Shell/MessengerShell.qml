@@ -55,6 +55,26 @@ Item {
         }
     }
 
+    function openProfileEditor() {
+        profileEditorDialog.openProfileEditor()
+    }
+
+    function showVisualQaProfileEditor() {
+        if (root.appController) {
+            root.appController.activeNavSection = "chats"
+        }
+        profileEditorDialog.openProfileEditor()
+    }
+
+    function showVisualQaInspectorShared(tabName) {
+        if (root.appController) {
+            root.appController.activeNavSection = "chats"
+            root.appController.selectRoom("room-core-team")
+            root.appController.inspectorMode = "info"
+            root.appController.openSharedContentTab(tabName)
+        }
+    }
+
     function showVisualQaGroupInfo() {
         if (root.appController) {
             root.appController.activeNavSection = "chats"
@@ -192,13 +212,42 @@ Item {
                     onClicked: root.openSettings("general")
                 }
 
-                ClarityAvatar {
+                Item {
                     Layout.alignment: Qt.AlignHCenter
-                    monogram: "AM"
-                    colorIndex: 0
-                    size: ClarityTokens.avatar_compact
-                    online: true
-                    ringColor: ClarityTokens.surfaceRail
+                    Layout.preferredWidth: 36
+                    Layout.preferredHeight: 36
+
+                    ClarityAvatar {
+                        anchors.centerIn: parent
+                        mxcUri: (root.appController && root.appController.myProfile && root.appController.myProfile.avatarMxcUri)
+                                ? root.appController.myProfile.avatarMxcUri : ""
+                        monogram: (root.appController && root.appController.myProfile && root.appController.myProfile.avatarMonogram)
+                                  ? root.appController.myProfile.avatarMonogram : "AM"
+                        colorIndex: (root.appController && root.appController.myProfile && root.appController.myProfile.avatarColorIndex !== undefined)
+                                    ? root.appController.myProfile.avatarColorIndex : 0
+                        size: ClarityTokens.avatar_compact
+                        online: true
+                        ringColor: ClarityTokens.surfaceRail
+                    }
+
+                    Rectangle {
+                        anchors.fill: parent
+                        radius: width / 2
+                        color: "transparent"
+                        border.width: selfAvatarArea.containsMouse ? 1.5 : 0
+                        border.color: ClarityTokens.accent
+                    }
+
+                    MouseArea {
+                        id: selfAvatarArea
+                        objectName: "railSelfAvatarBtn"
+                        anchors.fill: parent
+                        hoverEnabled: true
+                        cursorShape: Qt.PointingHandCursor
+                        Accessible.role: Accessible.Button
+                        Accessible.name: ClarityStrings.profileEdit
+                        onClicked: root.openProfileEditor()
+                    }
                 }
             }
 
@@ -1256,6 +1305,7 @@ Item {
                 appController: root.appController
                 onOpenNewFolderRequested: (rid) => folderEditorDialog.openCreate(rid)
                 onSearchInChatRequested: if (root.appController) root.appController.inspectorMode = "search"
+                onOpenLightboxRequested: (items, idx) => root.openLightboxRequested(items, idx)
             }
         }
     }
@@ -1335,6 +1385,13 @@ Item {
     // In-window Create / Edit Custom Folder Dialog (Clarity §6.4)
     FolderEditorDialog {
         id: folderEditorDialog
+        appController: root.appController
+    }
+
+    // In-window Own Profile Editor & Avatar Upload/Remove Dialog (Slice 5 / WP-UI5)
+    ProfileEditorDialog {
+        id: profileEditorDialog
+        objectName: "profileEditorDialog"
         appController: root.appController
     }
 }

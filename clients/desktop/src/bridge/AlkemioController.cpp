@@ -1,7 +1,13 @@
 #include "bridge/AlkemioController.h"
 #include "bridge/UserFacingError.h"
 
+#include <QDesktopServices>
+#include <QFile>
+#include <QFileDialog>
+#include <QFileInfo>
 #include <QGuiApplication>
+#include <QImageReader>
+#include <QMimeDatabase>
 #include <QPointer>
 
 namespace alkemio::bridge {
@@ -76,6 +82,7 @@ AlkemioController::AlkemioController(std::unique_ptr<AlkemioBackend> backend,
                 [this](const QString &roomId) {
                     if (roomId == m_selectedRoomId) {
                         m_timeline.setItems(m_backend->cachedTimeline(roomId));
+                        refreshSharedContentCounts();
                     }
                 });
         connect(m_backend.get(), &AlkemioBackend::membersUpdated, this,
@@ -111,18 +118,32 @@ AlkemioController::AlkemioController(std::unique_ptr<AlkemioBackend> backend,
         connect(m_backend.get(), &AlkemioBackend::sessionChanged, this,
                 [this](bool authenticated) {
                     if (authenticated) {
+                        ++m_sessionGen;
                         m_pendingAuthorizeUrl.clear();
                         m_pendingLoginState.clear();
                         setAuthState(QStringLiteral("ready"));
                         refreshRoomsAndSelection();
                     } else {
+                        ++m_sessionGen;
                         ++m_feedRequestGen;
+                        ++m_sharedContentGen;
                         m_hasSeenLiveSync = false;
                         m_liveSyncBaselineReady = false;
                         m_lastSeenMessageByRoom.clear();
                         m_lastSeenUnreadByRoom.clear();
                         m_lastSeenHighlightByRoom.clear();
                         m_prefsWritePending = false;
+                        m_accountPrivacyWriteInFlight = false;
+                        m_accountPrivacyWritePending = false;
+                        m_accountPrivacyLoading = false;
+                        m_accountPrivacy = AccountPrivacySettingsDto{};
+                        m_myProfile.clear();
+                        m_myProfileLoading = false;
+                        m_myProfileSaving = false;
+                        m_myAvatarUploading = false;
+                        m_sharedCounts = SharedContentCountsDto{};
+                        m_sharedContentTab.clear();
+                        m_sharedContent.clear();
                         dismissToast();
                         cancelComposerAction();
                         m_localDrafts.clear();
@@ -151,6 +172,10 @@ AlkemioController::AlkemioController(std::unique_ptr<AlkemioBackend> backend,
                         updateAppBadge();
                         emit activeNavSectionChanged();
                         emit selectedContactProfileChanged();
+                        emit myProfileChanged();
+                        emit accountPrivacyChanged();
+                        emit sharedContentCountsChanged();
+                        emit sharedContentTabChanged();
                         emit selectedRoomChanged();
                         emit inspectorModeChanged();
                     }
@@ -411,6 +436,9 @@ void AlkemioController::setInspectorMode(const QString &mode) {
     emit inspectorModeChanged();
     if (m_inspectorMode == QLatin1String("info")) {
         refreshSelectedContactProfile();
+        refreshSharedContentCounts();
+    } else if (m_inspectorMode.isEmpty()) {
+        closeSharedContentTab();
     }
 }
 
@@ -589,7 +617,15 @@ void AlkemioController::selectRoom(const QString &roomId) {
         setComposerText(nextRoom ? nextRoom->draftText : QString());
     }
 
-    // Clear stale contact profile on room switch; fetch lazily only when Contact Info is open.
+    // Clear stale contact profile & shared content tab on room switch.
+    ++m_sharedContentGen;
+    if (!m_sharedContentTab.isEmpty()) {
+        m_sharedContentTab.clear();
+        emit sharedContentTabChanged();
+    }
+    m_sharedContent.clear();
+    refreshSharedContentCounts();
+
     if (!m_selectedContactProfile.isEmpty() || m_selectedContactProfileLoading) {
         m_selectedContactProfile.clear();
         m_selectedContactProfileActorId.clear();
@@ -1246,10 +1282,401 @@ void AlkemioController::refreshRoomsAndSelection() {
     m_rooms.setRooms(rooms);
     refreshFoldersAndBadges();
     refreshTopReactionEmojis();
+    refreshMyProfile();
+    refreshAccountPrivacySettings();
     refreshNotificationsFeed(false);
     if (m_selectedRoomId.isEmpty() && m_rooms.rowCount() > 0) {
         selectRoom(m_rooms.roomIdAt(0));
+    } else if (!m_selectedRoomId.isEmpty()) {
+        refreshSharedContentCounts();
     }
+}
+
+QVariantMap AlkemioController::accountPrivacyMap() const {
+    auto contactStr = [](UserContactPolicy p) {
+        return p == UserContactPolicy::Nobody ? QStringLiteral("nobody") : QStringLiteral("any_registered");
+    };
+    auto visStr = [](ProfileVisibility v) {
+        switch (v) {
+        case ProfileVisibility::Public: return QStringLiteral("public");
+        case ProfileVisibility::Registered: return QStringLiteral("registered");
+        case ProfileVisibility::Members: return QStringLiteral("members");
+        }
+        return QStringLiteral("registered");
+    };
+    return {
+        {QStringLiteral("chatContact"), contactStr(m_accountPrivacy.chatContact)},
+        {QStringLiteral("allowEmailContact"), m_accountPrivacy.allowEmailContact},
+        {QStringLiteral("profileVisibility"), visStr(m_accountPrivacy.profileVisibility)},
+        {QStringLiteral("showContributionRolesPublicly"), m_accountPrivacy.showContributionRolesPublicly},
+    };
+}
+
+void AlkemioController::refreshMyProfile() {
+    if (!m_backend || m_authState != QLatin1String("ready")) {
+        return;
+    }
+    m_myProfileLoading = true;
+    emit myProfileChanged();
+    const std::uint64_t sessionGen = m_sessionGen;
+    QPointer<AlkemioController> self(this);
+    m_backend->getMyProfile([self, sessionGen](BackendResult<ActorProfileDto> result) {
+        if (!self || sessionGen != self->m_sessionGen) {
+            return;
+        }
+        self->m_myProfileLoading = false;
+        if (result.isOk()) {
+            self->m_myProfile = profileToVariantMap(*result.value);
+        }
+        emit self->myProfileChanged();
+    });
+}
+
+void AlkemioController::updateMyProfile(const QString &displayName,
+                                        const QString &tagline,
+                                        const QString &description) {
+    if (!m_backend || m_authState != QLatin1String("ready")) {
+        return;
+    }
+    const QString trimmedName = displayName.trimmed();
+    if (trimmedName.isEmpty()) {
+        showToastInternal(QStringLiteral("Display name can't be empty."));
+        return;
+    }
+    UpdateActorProfileInputDto input;
+    input.displayName = trimmedName;
+    input.tagline = tagline.trimmed();
+    input.description = description.trimmed();
+
+    m_myProfileSaving = true;
+    emit myProfileChanged();
+    const std::uint64_t sessionGen = m_sessionGen;
+    QPointer<AlkemioController> self(this);
+    m_backend->updateMyProfile(input, [self, sessionGen](BackendResult<ActorProfileDto> result) {
+        if (!self || sessionGen != self->m_sessionGen) {
+            return;
+        }
+        self->m_myProfileSaving = false;
+        if (result.isOk()) {
+            self->m_myProfile = profileToVariantMap(*result.value);
+        } else {
+            self->showErrorToast(*result.error);
+        }
+        emit self->myProfileChanged();
+    });
+}
+
+void AlkemioController::pickAndUploadMyAvatar() {
+    const QString path = QFileDialog::getOpenFileName(
+        nullptr,
+        QStringLiteral("Choose Photo"),
+        QString(),
+        QStringLiteral("Images (*.png *.jpg *.jpeg *.webp)"));
+    if (!path.isEmpty()) {
+        uploadMyAvatarFromFile(path);
+    }
+}
+
+void AlkemioController::uploadMyAvatarFromFile(const QString &fileUrlOrPath) {
+    if (!m_backend || m_authState != QLatin1String("ready")) {
+        return;
+    }
+    QString localPath = fileUrlOrPath.trimmed();
+    if (localPath.startsWith(QLatin1String("file://"))) {
+        localPath = QUrl(localPath).toLocalFile();
+    }
+    if (localPath.isEmpty()) {
+        return;
+    }
+    QFile f(localPath);
+    if (!f.open(QIODevice::ReadOnly)) {
+        showToastInternal(QStringLiteral("Couldn't read that photo."));
+        return;
+    }
+    const QByteArray bytes = f.readAll();
+    f.close();
+    if (bytes.isEmpty()) {
+        showToastInternal(QStringLiteral("That photo file is empty."));
+        return;
+    }
+    const QFileInfo fi(localPath);
+    const QString ext = fi.suffix().toLower();
+    QString mimeType;
+    if (ext == QLatin1String("png")) {
+        mimeType = QStringLiteral("image/png");
+    } else if (ext == QLatin1String("jpg") || ext == QLatin1String("jpeg")) {
+        mimeType = QStringLiteral("image/jpeg");
+    } else if (ext == QLatin1String("webp")) {
+        mimeType = QStringLiteral("image/webp");
+    } else {
+        const QMimeDatabase db;
+        mimeType = db.mimeTypeForData(bytes).name();
+    }
+    if (mimeType != QLatin1String("image/png") &&
+        mimeType != QLatin1String("image/jpeg") &&
+        mimeType != QLatin1String("image/webp")) {
+        showToastInternal(QStringLiteral("Please choose a PNG, JPEG, or WebP photo."));
+        return;
+    }
+
+    double aspectRatio = 1.0;
+    QImageReader reader(localPath);
+    const QSize imgSize = reader.size();
+    if (imgSize.isValid() && imgSize.width() > 0 && imgSize.height() > 0) {
+        aspectRatio = static_cast<double>(imgSize.width()) / static_cast<double>(imgSize.height());
+    }
+
+    m_myAvatarUploading = true;
+    emit myProfileChanged();
+    const std::uint64_t sessionGen = m_sessionGen;
+    QPointer<AlkemioController> self(this);
+    m_backend->uploadMyAvatar(
+        bytes, mimeType, fi.fileName(), aspectRatio,
+        [self, sessionGen](BackendResult<ActorProfileDto> result) {
+            if (!self || sessionGen != self->m_sessionGen) {
+                return;
+            }
+            self->m_myAvatarUploading = false;
+            if (result.isOk()) {
+                self->m_myProfile = profileToVariantMap(*result.value);
+            } else {
+                self->showErrorToast(*result.error);
+            }
+            emit self->myProfileChanged();
+        });
+}
+
+void AlkemioController::removeMyAvatar() {
+    if (!m_backend || m_authState != QLatin1String("ready")) {
+        return;
+    }
+    m_myAvatarUploading = true;
+    emit myProfileChanged();
+    const std::uint64_t sessionGen = m_sessionGen;
+    QPointer<AlkemioController> self(this);
+    m_backend->removeMyAvatar([self, sessionGen](BackendResult<ActorProfileDto> result) {
+        if (!self || sessionGen != self->m_sessionGen) {
+            return;
+        }
+        self->m_myAvatarUploading = false;
+        if (result.isOk()) {
+            self->m_myProfile = profileToVariantMap(*result.value);
+        } else {
+            self->showErrorToast(*result.error);
+        }
+        emit self->myProfileChanged();
+    });
+}
+
+void AlkemioController::refreshAccountPrivacySettings() {
+    if (!m_backend || m_authState != QLatin1String("ready")) {
+        return;
+    }
+    m_accountPrivacyLoading = true;
+    emit accountPrivacyChanged();
+    const std::uint64_t sessionGen = m_sessionGen;
+    QPointer<AlkemioController> self(this);
+    m_backend->getAccountPrivacySettings([self, sessionGen](BackendResult<AccountPrivacySettingsDto> result) {
+        if (!self || sessionGen != self->m_sessionGen) {
+            return;
+        }
+        self->m_accountPrivacyLoading = false;
+        if (result.isOk()) {
+            // Do not clobber a newer local edit that is currently flushing to server.
+            if (!self->m_accountPrivacyWriteInFlight && !self->m_accountPrivacyWritePending) {
+                self->m_accountPrivacy = *result.value;
+            }
+        }
+        emit self->accountPrivacyChanged();
+    });
+}
+
+void AlkemioController::updateAccountPrivacySetting(const QString &key, const QVariant &value) {
+    if (!m_backend || m_authState != QLatin1String("ready")) {
+        return;
+    }
+    AccountPrivacySettingsDto next = m_accountPrivacy;
+    if (key == QLatin1String("chatContact")) {
+        next.chatContact = (value.toString() == QLatin1String("nobody"))
+            ? UserContactPolicy::Nobody
+            : UserContactPolicy::AnyRegistered;
+    } else if (key == QLatin1String("allowEmailContact")) {
+        next.allowEmailContact = value.toBool();
+    } else if (key == QLatin1String("profileVisibility")) {
+        const QString s = value.toString();
+        if (s == QLatin1String("public")) {
+            next.profileVisibility = ProfileVisibility::Public;
+        } else if (s == QLatin1String("members")) {
+            next.profileVisibility = ProfileVisibility::Members;
+        } else {
+            next.profileVisibility = ProfileVisibility::Registered;
+        }
+    } else if (key == QLatin1String("showContributionRolesPublicly")) {
+        next.showContributionRolesPublicly = value.toBool();
+    } else {
+        return;
+    }
+
+    if (next == m_accountPrivacy) {
+        return;
+    }
+    m_accountPrivacy = next;
+    emit accountPrivacyChanged();
+    flushPendingAccountPrivacyWrite();
+}
+
+void AlkemioController::flushPendingAccountPrivacyWrite() {
+    if (!m_backend || m_authState != QLatin1String("ready")) {
+        return;
+    }
+    if (m_accountPrivacyWriteInFlight) {
+        m_accountPrivacyWritePending = true;
+        return;
+    }
+    m_accountPrivacyWriteInFlight = true;
+    m_accountPrivacyWritePending = false;
+    emit accountPrivacyChanged();
+
+    const AccountPrivacySettingsDto snapshot = m_accountPrivacy;
+    const std::uint64_t sessionGen = m_sessionGen;
+    QPointer<AlkemioController> self(this);
+    m_backend->updateAccountPrivacySettings(
+        snapshot,
+        [self, sessionGen](BackendResult<AccountPrivacySettingsDto> result) {
+            if (!self || sessionGen != self->m_sessionGen) {
+                return;
+            }
+            self->m_accountPrivacyWriteInFlight = false;
+            if (self->m_accountPrivacyWritePending) {
+                self->m_accountPrivacyWritePending = false;
+                self->flushPendingAccountPrivacyWrite();
+                return;
+            }
+            if (result.isOk()) {
+                self->m_accountPrivacy = *result.value;
+                emit self->accountPrivacyChanged();
+            } else {
+                self->showErrorToast(*result.error);
+                // Refresh authoritative settings from server so partial failures never drift.
+                self->refreshAccountPrivacySettings();
+            }
+        });
+}
+
+void AlkemioController::setSharedContentTab(const QString &tab) {
+    const QString norm = tab.trimmed().toLower();
+    if (norm.isEmpty()) {
+        closeSharedContentTab();
+        return;
+    }
+    openSharedContentTab(norm);
+}
+
+void AlkemioController::refreshSharedContentCounts() {
+    SharedContentCountsDto next;
+    if (m_backend && !m_selectedRoomId.isEmpty()) {
+        next = m_backend->roomSharedContentCounts(m_selectedRoomId);
+    }
+    if (!(next == m_sharedCounts)) {
+        m_sharedCounts = next;
+        emit sharedContentCountsChanged();
+    }
+}
+
+void AlkemioController::openSharedContentTab(const QString &tab) {
+    const QString norm = tab.trimmed().toLower();
+    if (norm != QLatin1String("media") &&
+        norm != QLatin1String("files") &&
+        norm != QLatin1String("links")) {
+        return;
+    }
+    const bool changed = (m_sharedContentTab != norm);
+    m_sharedContentTab = norm;
+    if (changed) {
+        emit sharedContentTabChanged();
+    }
+    fetchSharedContentPage(/*loadMore=*/false);
+}
+
+void AlkemioController::closeSharedContentTab() {
+    ++m_sharedContentGen;
+    if (!m_sharedContentTab.isEmpty()) {
+        m_sharedContentTab.clear();
+        emit sharedContentTabChanged();
+    }
+    m_sharedContent.clear();
+}
+
+void AlkemioController::loadMoreSharedContent() {
+    if (m_sharedContentTab.isEmpty() || m_sharedContent.loading() || !m_sharedContent.hasMore()) {
+        return;
+    }
+    fetchSharedContentPage(/*loadMore=*/true);
+}
+
+void AlkemioController::fetchSharedContentPage(bool loadMore) {
+    if (!m_backend || m_selectedRoomId.isEmpty() || m_sharedContentTab.isEmpty()) {
+        m_sharedContent.clear();
+        return;
+    }
+    SharedContentKind kind = SharedContentKind::Media;
+    if (m_sharedContentTab == QLatin1String("files")) {
+        kind = SharedContentKind::Files;
+    } else if (m_sharedContentTab == QLatin1String("links")) {
+        kind = SharedContentKind::Links;
+    }
+
+    static constexpr int kPageLimit = 24;
+    const std::optional<std::int64_t> beforeTs = loadMore ? m_sharedContent.oldestTimestampMs() : std::nullopt;
+    const std::uint64_t reqGen = ++m_sharedContentGen;
+    const std::uint64_t sessionGen = m_sessionGen;
+    const QString roomId = m_selectedRoomId;
+    m_sharedContent.setLoading(true);
+    if (!loadMore) {
+        m_sharedContent.setErrorMessage(QString());
+    }
+
+    QPointer<AlkemioController> self(this);
+    m_backend->listRoomSharedContent(
+        roomId, kind, beforeTs, kPageLimit,
+        [self, reqGen, sessionGen, roomId, loadMore](BackendResult<QVector<SharedContentItemDto>> result) {
+            if (!self || reqGen != self->m_sharedContentGen ||
+                sessionGen != self->m_sessionGen || roomId != self->m_selectedRoomId) {
+                return;
+            }
+            self->m_sharedContent.setLoading(false);
+            if (!result.isOk()) {
+                self->m_sharedContent.setErrorMessage(UserFacingError::message(*result.error));
+                self->showErrorToast(*result.error);
+                return;
+            }
+            const bool hasMore = (result.value->size() >= kPageLimit);
+            if (loadMore) {
+                self->m_sharedContent.appendItems(*result.value, hasMore);
+            } else {
+                self->m_sharedContent.setItems(*result.value, hasMore);
+            }
+        });
+}
+
+void AlkemioController::openSharedFile(const QString &mxcUri, const QString & /*filename*/) {
+    if (!m_backend || mxcUri.isEmpty()) {
+        return;
+    }
+    const std::uint64_t sessionGen = m_sessionGen;
+    QPointer<AlkemioController> self(this);
+    m_backend->fetchMediaPath(mxcUri, [self, sessionGen](BackendResult<QString> result) {
+        if (!self || sessionGen != self->m_sessionGen) {
+            return;
+        }
+        if (!result.isOk() || result.value->isEmpty()) {
+            self->showErrorToast(result.isOk()
+                                     ? BackendError{ErrorKind::NotFound, QStringLiteral("file not found"), 0}
+                                     : *result.error);
+            return;
+        }
+        QDesktopServices::openUrl(QUrl::fromLocalFile(*result.value));
+    });
 }
 
 void AlkemioController::dispatchIncomingRoomAlerts(const QVector<RoomSummaryDto> &rooms) {

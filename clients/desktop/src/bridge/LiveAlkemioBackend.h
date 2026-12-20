@@ -121,6 +121,23 @@ public:
     void getActorProfile(const QString &actorId,
                          std::function<void(BackendResult<ActorProfileDto>)> cb) override;
     void getMyProfile(std::function<void(BackendResult<ActorProfileDto>)> cb) override;
+    void updateMyProfile(const UpdateActorProfileInputDto &input,
+                         std::function<void(BackendResult<ActorProfileDto>)> cb) override;
+    void uploadMyAvatar(const QByteArray &bytes,
+                        const QString &mimeType,
+                        const QString &filename,
+                        double aspectRatio,
+                        std::function<void(BackendResult<ActorProfileDto>)> cb) override;
+    void removeMyAvatar(std::function<void(BackendResult<ActorProfileDto>)> cb) override;
+    void getAccountPrivacySettings(std::function<void(BackendResult<AccountPrivacySettingsDto>)> cb) override;
+    void updateAccountPrivacySettings(const AccountPrivacySettingsDto &settings,
+                                      std::function<void(BackendResult<AccountPrivacySettingsDto>)> cb) override;
+    SharedContentCountsDto roomSharedContentCounts(const QString &roomId) const override;
+    void listRoomSharedContent(const QString &roomId,
+                               SharedContentKind kind,
+                               std::optional<std::int64_t> beforeTsMs,
+                               int limit,
+                               std::function<void(BackendResult<QVector<SharedContentItemDto>>)> cb) override;
 
     NotificationDecisionDto evaluateDesktopNotification(const AppPreferencesDto &prefs,
                                                         RoomKind roomKind,

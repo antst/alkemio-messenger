@@ -349,4 +349,69 @@ struct ActorProfileDto {
     QVector<ActorLinkDto> links;
 };
 
+struct UpdateActorProfileInputDto {
+    std::optional<QString> displayName;
+    std::optional<QString> tagline;
+    std::optional<QString> description;
+    std::optional<QString> handle;
+    std::optional<QString> firstName;
+    std::optional<QString> lastName;
+    std::optional<QString> phone;
+};
+
+enum class UserContactPolicy {
+    AnyRegistered,
+    Nobody,
+};
+
+enum class ProfileVisibility {
+    Public,
+    Registered,
+    Members,
+};
+
+struct AccountPrivacySettingsDto {
+    UserContactPolicy chatContact = UserContactPolicy::AnyRegistered;
+    bool allowEmailContact = true;
+    ProfileVisibility profileVisibility = ProfileVisibility::Registered;
+    bool showContributionRolesPublicly = true;
+
+    bool operator==(const AccountPrivacySettingsDto &other) const = default;
+};
+
+enum class SharedContentKind {
+    Media,
+    Files,
+    Links,
+};
+
+struct SharedContentCountsDto {
+    int mediaCount = 0;
+    int filesCount = 0;
+    int linksCount = 0;
+
+    bool operator==(const SharedContentCountsDto &other) const = default;
+};
+
+struct SharedContentItemDto {
+    QString messageId;
+    QString roomId;
+    QString senderId;
+    QString senderName;
+    std::int64_t timestampMs = 0;
+    SharedContentKind kind = SharedContentKind::Media;
+    QString mediaKind;
+    QString mxcUri;
+    QString mimeType;
+    QString filename;
+    int width = 0;
+    int height = 0;
+    std::uint64_t sizeBytes = 0;
+    std::uint64_t durationMs = 0;
+    bool isVoiceNote = false;
+    QString url;
+    QString urlDomain;
+    QString textSnippet;
+};
+
 } // namespace alkemio::bridge

@@ -18,8 +18,11 @@ Window {
 
     signal newFolderRequested()
     signal editFolderRequested(string folderId)
+    signal editProfileRequested()
 
     readonly property var prefs: appController ? appController.preferences : ({})
+    readonly property var myProfile: appController ? appController.myProfile : ({})
+    readonly property var accountPrivacy: appController ? appController.accountPrivacy : ({})
 
     visible: false
     flags: Qt.Window
@@ -34,10 +37,24 @@ Window {
     function openToTab(tabId) {
         activeTab = (tabId && tabId.length > 0) ? tabId : "general"
         confirmSignOut = false
+        syncPrivacyTabData()
         show()
         raise()
         requestActivate()
     }
+
+    function syncPrivacyTabData() {
+        if (activeTab !== "privacy" || !appController) return
+        if ((!myProfile || Object.keys(myProfile).length === 0) &&
+            typeof appController.refreshMyProfile === "function") {
+            appController.refreshMyProfile()
+        }
+        if (typeof appController.refreshAccountPrivacySettings === "function") {
+            appController.refreshAccountPrivacySettings()
+        }
+    }
+
+    onActiveTabChanged: syncPrivacyTabData()
 
     Shortcut {
         sequence: "Escape"
@@ -647,23 +664,211 @@ Window {
                         }
                     }
 
-                    // 4. PRIVACY & ACCOUNT TAB
+                    // 4. PRIVACY & ACCOUNT TAB (Own Profile Card + This App + Alkemio Account Privacy)
                     ColumnLayout {
                         id: privacyTab
+                        objectName: "privacyAccountTab"
                         visible: root.activeTab === "privacy"
                         width: parent.width
                         spacing: ClarityTokens.space_s16
 
-                        SettingToggleRow {
-                            label: ClarityStrings.settingsPrivacyReadReceipts
-                            checked: root.prefs.sendReadReceipts !== undefined ? root.prefs.sendReadReceipts : true
-                            onToggledValue: (v) => { if (root.appController) root.appController.updatePreference("sendReadReceipts", v) }
+                        // Own Profile Header Card
+                        Rectangle {
+                            objectName: "settingsProfileHeaderCard"
+                            Layout.fillWidth: true
+                            implicitHeight: profileCardRow.implicitHeight + ClarityTokens.space_s24
+                            radius: ClarityTokens.radius_r10
+                            color: ClarityTokens.surfaceRaised
+                            border.width: Clarity.hairline(Screen.devicePixelRatio)
+                            border.color: ClarityTokens.separator
+
+                            RowLayout {
+                                id: profileCardRow
+                                anchors.fill: parent
+                                anchors.margins: ClarityTokens.space_s12
+                                spacing: ClarityTokens.space_s12
+
+                                ClarityAvatar {
+                                    size: 48
+                                    mxcUri: (root.myProfile && root.myProfile.avatarMxcUri) ? root.myProfile.avatarMxcUri : ""
+                                    monogram: (root.myProfile && root.myProfile.avatarMonogram) ? root.myProfile.avatarMonogram : "AM"
+                                    colorIndex: (root.myProfile && root.myProfile.avatarColorIndex !== undefined) ? root.myProfile.avatarColorIndex : 0
+                                    ringColor: ClarityTokens.surfaceRaised
+                                }
+
+                                ColumnLayout {
+                                    Layout.fillWidth: true
+                                    spacing: ClarityTokens.space_s2
+
+                                    Text {
+                                        Layout.fillWidth: true
+                                        text: (root.myProfile && root.myProfile.displayName)
+                                              ? root.myProfile.displayName : "Alex Mercer"
+                                        color: ClarityTokens.textPrimary
+                                        font.pixelSize: ClarityTokens.fontSize_rowTitle
+                                        font.weight: ClarityTokens.fontWeight_rowTitle
+                                        elide: Text.ElideRight
+                                    }
+
+                                    Text {
+                                        visible: text.length > 0
+                                        Layout.fillWidth: true
+                                        text: {
+                                            const h = (root.myProfile && root.myProfile.handle) ? ("@" + root.myProfile.handle) : ""
+                                            const t = (root.myProfile && root.myProfile.tagline) ? root.myProfile.tagline : ""
+                                            if (h.length > 0 && t.length > 0) return h + " · " + t
+                                            return h.length > 0 ? h : t
+                                        }
+                                        color: ClarityTokens.textSecondary
+                                        font.pixelSize: ClarityTokens.fontSize_secondary
+                                        elide: Text.ElideRight
+                                    }
+                                }
+
+                                ClarityButton {
+                                    objectName: "settingsEditProfileBtn"
+                                    variant: "secondary"
+                                    implicitHeight: 32
+                                    text: ClarityStrings.profileEdit
+                                    onClicked: root.editProfileRequested()
+                                }
+                            }
                         }
 
-                        SettingToggleRow {
-                            label: ClarityStrings.settingsPrivacyTypingIndicators
-                            checked: root.prefs.sendTypingIndicators !== undefined ? root.prefs.sendTypingIndicators : true
-                            onToggledValue: (v) => { if (root.appController) root.appController.updatePreference("sendTypingIndicators", v) }
+                        // Section 1: This App (device-local messaging privacy)
+                        ColumnLayout {
+                            Layout.fillWidth: true
+                            spacing: ClarityTokens.space_s12
+
+                            Text {
+                                text: "This App"
+                                color: ClarityTokens.textSecondary
+                                font.pixelSize: ClarityTokens.fontSize_caption
+                                font.weight: ClarityTokens.fontWeight_caption
+                            }
+
+                            SettingToggleRow {
+                                label: ClarityStrings.settingsPrivacyReadReceipts
+                                checked: root.prefs.sendReadReceipts !== undefined ? root.prefs.sendReadReceipts : true
+                                onToggledValue: (v) => { if (root.appController) root.appController.updatePreference("sendReadReceipts", v) }
+                            }
+
+                            SettingToggleRow {
+                                label: ClarityStrings.settingsPrivacyTypingIndicators
+                                checked: root.prefs.sendTypingIndicators !== undefined ? root.prefs.sendTypingIndicators : true
+                                onToggledValue: (v) => { if (root.appController) root.appController.updatePreference("sendTypingIndicators", v) }
+                            }
+                        }
+
+                        Rectangle {
+                            Layout.fillWidth: true
+                            height: Clarity.hairline(Screen.devicePixelRatio)
+                            color: ClarityTokens.separator
+                        }
+
+                        // Section 2: Alkemio Account Privacy (synced with Alkemio account across web & apps)
+                        ColumnLayout {
+                            objectName: "accountPrivacySection"
+                            Layout.fillWidth: true
+                            spacing: ClarityTokens.space_s12
+
+                            ColumnLayout {
+                                Layout.fillWidth: true
+                                spacing: ClarityTokens.space_s4
+
+                                Text {
+                                    text: ClarityStrings.settingsAccountContactabilityHeader
+                                    color: ClarityTokens.textSecondary
+                                    font.pixelSize: ClarityTokens.fontSize_caption
+                                    font.weight: ClarityTokens.fontWeight_caption
+                                }
+
+                                Text {
+                                    Layout.fillWidth: true
+                                    text: ClarityStrings.settingsAccountContactabilityNote
+                                    color: ClarityTokens.textSecondary
+                                    font.pixelSize: ClarityTokens.fontSize_secondary
+                                    wrapMode: Text.Wrap
+                                }
+                            }
+
+                            // Who can start a chat with me -> Anyone on Alkemio | Nobody
+                            ColumnLayout {
+                                Layout.fillWidth: true
+                                spacing: ClarityTokens.space_s8
+
+                                Text {
+                                    text: ClarityStrings.settingsAccountWhoCanMessage
+                                    color: ClarityTokens.textPrimary
+                                    font.pixelSize: ClarityTokens.fontSize_bodySmall
+                                }
+
+                                RowLayout {
+                                    spacing: ClarityTokens.space_s8
+
+                                    Repeater {
+                                        model: [
+                                            { id: "any_registered", label: ClarityStrings.settingsAccountContactAnyone },
+                                            { id: "nobody", label: ClarityStrings.settingsAccountContactNobody }
+                                        ]
+
+                                        ClarityPill {
+                                            required property var modelData
+                                            text: modelData.label
+                                            selected: ((root.accountPrivacy && root.accountPrivacy.chatContact) || "any_registered") === modelData.id
+                                            onClicked: if (root.appController) root.appController.updateAccountPrivacySetting("chatContact", modelData.id)
+                                        }
+                                    }
+                                }
+                            }
+
+                            // Allow others to contact me by email
+                            SettingToggleRow {
+                                label: ClarityStrings.settingsAccountAllowEmailContact
+                                checked: (root.accountPrivacy && root.accountPrivacy.allowEmailContact !== undefined)
+                                         ? root.accountPrivacy.allowEmailContact : true
+                                onToggledValue: (v) => { if (root.appController) root.appController.updateAccountPrivacySetting("allowEmailContact", v) }
+                            }
+
+                            // Profile visibility -> Public | Signed-in members | Shared spaces only
+                            ColumnLayout {
+                                Layout.fillWidth: true
+                                spacing: ClarityTokens.space_s8
+
+                                Text {
+                                    text: ClarityStrings.settingsAccountProfileVisibility
+                                    color: ClarityTokens.textPrimary
+                                    font.pixelSize: ClarityTokens.fontSize_bodySmall
+                                }
+
+                                Flow {
+                                    Layout.fillWidth: true
+                                    spacing: ClarityTokens.space_s8
+
+                                    Repeater {
+                                        model: [
+                                            { id: "public", label: ClarityStrings.settingsAccountVisibilityPublic },
+                                            { id: "registered", label: ClarityStrings.settingsAccountVisibilityRegistered },
+                                            { id: "members", label: ClarityStrings.settingsAccountVisibilityMembers }
+                                        ]
+
+                                        ClarityPill {
+                                            required property var modelData
+                                            text: modelData.label
+                                            selected: ((root.accountPrivacy && root.accountPrivacy.profileVisibility) || "registered") === modelData.id
+                                            onClicked: if (root.appController) root.appController.updateAccountPrivacySetting("profileVisibility", modelData.id)
+                                        }
+                                    }
+                                }
+                            }
+
+                            // Show contribution roles publicly
+                            SettingToggleRow {
+                                label: ClarityStrings.settingsAccountShowRoles
+                                checked: (root.accountPrivacy && root.accountPrivacy.showContributionRolesPublicly !== undefined)
+                                         ? root.accountPrivacy.showContributionRolesPublicly : true
+                                onToggledValue: (v) => { if (root.appController) root.appController.updateAccountPrivacySetting("showContributionRolesPublicly", v) }
+                            }
                         }
 
                         Rectangle {

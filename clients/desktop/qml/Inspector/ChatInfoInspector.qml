@@ -15,14 +15,24 @@ Rectangle {
     property var appController: null
     signal openNewFolderRequested(string preselectedRoomId)
     signal searchInChatRequested()
+    signal openLightboxRequested(var items, int startIndex)
 
     readonly property bool isGroup: appController ? appController.selectedRoomIsGroup : false
     readonly property bool isAi: appController ? appController.selectedRoomIsAi : false
     readonly property var profile: appController ? appController.selectedContactProfile : ({})
+    readonly property string sharedTab: (appController && appController.sharedContentTab) ? appController.sharedContentTab : ""
+    readonly property bool showingSharedView: sharedTab.length > 0
+    readonly property int mediaCount: (appController && appController.sharedMediaCount !== undefined) ? appController.sharedMediaCount : 0
+    readonly property int filesCount: (appController && appController.sharedFilesCount !== undefined) ? appController.sharedFilesCount : 0
+    readonly property int linksCount: (appController && appController.sharedLinksCount !== undefined) ? appController.sharedLinksCount : 0
     readonly property var customFolders: (appController && appController.folders && typeof appController.folders.customFoldersList === "function")
                                          ? appController.folders.customFoldersList()
                                          : []
     readonly property var roomFolderIds: appController ? appController.selectedRoomFolderIds : []
+
+    function sharedPillLabel(baseLabel, count) {
+        return count > 0 ? (baseLabel + " · " + count) : baseLabel
+    }
 
     color: ClarityTokens.surfaceSidebar
 
@@ -37,13 +47,26 @@ Rectangle {
 
             RowLayout {
                 anchors.fill: parent
-                anchors.leftMargin: ClarityTokens.space_s16
+                anchors.leftMargin: root.showingSharedView ? ClarityTokens.space_s8 : ClarityTokens.space_s16
                 anchors.rightMargin: ClarityTokens.space_s12
+                spacing: ClarityTokens.space_s4
+
+                ClarityButton {
+                    objectName: "sharedBackButton"
+                    visible: root.showingSharedView
+                    variant: "icon"
+                    iconSource: ClarityIcons.actionChevronLeft
+                    accessibleLabel: ClarityStrings.inspectorChatInfo
+                    onClicked: if (root.appController) root.appController.closeSharedContentTab()
+                }
 
                 Text {
                     objectName: "inspectorHeaderTitle"
                     Layout.fillWidth: true
                     text: {
+                        if (root.showingSharedView) {
+                            return ClarityStrings.inspectorShared
+                        }
                         if (root.appController && root.appController.inspectorMode === "search") {
                             return ClarityStrings.inspectorSearch
                         }
@@ -73,8 +96,479 @@ Rectangle {
             }
         }
 
-        // Scrollable Inspector Body
+        // =========================================================================
+        // PAGED SHARED CONTENT VIEW (Media 3-col Grid | Files | Links, Slice 5)
+        // =========================================================================
+        ColumnLayout {
+            objectName: "sharedContentPane"
+            visible: root.showingSharedView
+            Layout.fillWidth: true
+            Layout.fillHeight: true
+            spacing: 0
+
+            // Tab Strip: Media | Files | Links with live counts
+            Item {
+                Layout.fillWidth: true
+                Layout.preferredHeight: 48
+
+                RowLayout {
+                    anchors.fill: parent
+                    anchors.leftMargin: ClarityTokens.space_s12
+                    anchors.rightMargin: ClarityTokens.space_s12
+                    spacing: ClarityTokens.space_s4
+
+                    ClarityPill {
+                        objectName: "sharedTabMediaPill"
+                        text: root.sharedPillLabel(ClarityStrings.inspectorSharedMedia, root.mediaCount)
+                        selected: root.sharedTab === "media"
+                        onClicked: if (root.appController) root.appController.openSharedContentTab("media")
+                    }
+                    ClarityPill {
+                        objectName: "sharedTabFilesPill"
+                        text: root.sharedPillLabel(ClarityStrings.inspectorSharedFiles, root.filesCount)
+                        selected: root.sharedTab === "files"
+                        onClicked: if (root.appController) root.appController.openSharedContentTab("files")
+                    }
+                    ClarityPill {
+                        objectName: "sharedTabLinksPill"
+                        text: root.sharedPillLabel(ClarityStrings.inspectorSharedLinks, root.linksCount)
+                        selected: root.sharedTab === "links"
+                        onClicked: if (root.appController) root.appController.openSharedContentTab("links")
+                    }
+                    Item { Layout.fillWidth: true }
+                }
+
+                Rectangle {
+                    anchors.left: parent.left
+                    anchors.right: parent.right
+                    anchors.bottom: parent.bottom
+                    height: Clarity.hairline(Screen.devicePixelRatio)
+                    color: ClarityTokens.separator
+                }
+            }
+
+            Flickable {
+                Layout.fillWidth: true
+                Layout.fillHeight: true
+                contentWidth: width
+                contentHeight: sharedScrollCol.implicitHeight + ClarityTokens.space_s24
+                clip: true
+
+                ColumnLayout {
+                    id: sharedScrollCol
+                    width: parent.width - ClarityTokens.space_s24
+                    x: ClarityTokens.space_s12
+                    y: ClarityTokens.space_s12
+                    spacing: ClarityTokens.space_s12
+
+                    // 1. MEDIA TAB — 3-column square thumbnail grid (click -> Lightbox)
+                    Grid {
+                        id: sharedMediaGrid
+                        objectName: "sharedMediaGrid"
+                        visible: root.sharedTab === "media" &&
+                                 Boolean(root.appController && root.appController.sharedContent && root.appController.sharedContent.count > 0)
+                        Layout.fillWidth: true
+                        columns: 3
+                        columnSpacing: 6
+                        rowSpacing: 6
+
+                        readonly property real tileSize: Math.max(60, Math.floor((width - 12) / 3))
+
+                        Repeater {
+                            model: (root.sharedTab === "media" && root.appController) ? root.appController.sharedContent : null
+
+                            Item {
+                                required property int index
+                                required property string mxcUri
+                                required property string mediaKind
+                                required property string durationText
+                                required property string filename
+
+                                width: sharedMediaGrid.tileSize
+                                height: sharedMediaGrid.tileSize
+
+                                Rectangle {
+                                    anchors.fill: parent
+                                    radius: ClarityTokens.radius_r6
+                                    color: ClarityTokens.surfaceRaised
+                                }
+
+                                Image {
+                                    id: gridThumb
+                                    anchors.fill: parent
+                                    fillMode: Image.PreserveAspectCrop
+                                    asynchronous: true
+                                    smooth: true
+                                    source: mxcUri.length > 0
+                                            ? ("image://alkemio-media/" + encodeURIComponent(mxcUri))
+                                            : ""
+                                    sourceSize.width: Math.round(width * Screen.devicePixelRatio)
+                                    sourceSize.height: Math.round(height * Screen.devicePixelRatio)
+                                }
+
+                                // Fallback icon while loading or if uncached
+                                ClarityIcon {
+                                    visible: gridThumb.status !== Image.Ready
+                                    anchors.centerIn: parent
+                                    iconUrl: mediaKind === "video" ? ClarityIcons.composerVideo : ClarityIcons.composerImage
+                                    size: 20
+                                    color: ClarityTokens.textTertiary
+                                }
+
+                                // Anti-aliased rounded corner mask (llvmpipe-safe)
+                                Canvas {
+                                    id: tileMask
+                                    anchors.fill: parent
+                                    antialiasing: true
+                                    renderStrategy: Canvas.Cooperative
+                                    onWidthChanged: requestPaint()
+                                    onHeightChanged: requestPaint()
+                                    Connections {
+                                        target: ClarityTokens
+                                        function onDarkChanged() { tileMask.requestPaint() }
+                                    }
+                                    onPaint: {
+                                        const ctx = getContext("2d")
+                                        ctx.reset()
+                                        const w = width
+                                        const h = height
+                                        const r = ClarityTokens.radius_r6
+                                        ctx.fillStyle = ClarityTokens.surfaceSidebar
+                                        ctx.beginPath()
+                                        ctx.moveTo(0, 0)
+                                        ctx.lineTo(w, 0)
+                                        ctx.lineTo(w, h)
+                                        ctx.lineTo(0, h)
+                                        ctx.closePath()
+                                        // Inner rounded rect CCW
+                                        ctx.moveTo(r, 0)
+                                        ctx.arcTo(0, 0, 0, r, r)
+                                        ctx.lineTo(0, h - r)
+                                        ctx.arcTo(0, h, r, h, r)
+                                        ctx.lineTo(w - r, h)
+                                        ctx.arcTo(w, h, w, h - r, r)
+                                        ctx.lineTo(w, r)
+                                        ctx.arcTo(w, 0, w - r, 0, r)
+                                        ctx.closePath()
+                                        ctx.fill("evenodd")
+                                    }
+                                }
+
+                                // Video play + duration pill overlay
+                                Rectangle {
+                                    visible: mediaKind === "video"
+                                    anchors.right: parent.right
+                                    anchors.bottom: parent.bottom
+                                    anchors.margins: 4
+                                    height: 18
+                                    width: vidRow.implicitWidth + 10
+                                    radius: 9
+                                    color: Qt.rgba(0, 0, 0, 0.68)
+
+                                    Row {
+                                        id: vidRow
+                                        anchors.centerIn: parent
+                                        spacing: 3
+
+                                        ClarityIcon {
+                                            anchors.verticalCenter: parent.verticalCenter
+                                            iconUrl: ClarityIcons.mediaPlay
+                                            size: 9
+                                            color: "#FFFFFF"
+                                        }
+
+                                        Text {
+                                            anchors.verticalCenter: parent.verticalCenter
+                                            visible: durationText.length > 0
+                                            text: durationText
+                                            color: "#FFFFFF"
+                                            font.pixelSize: 10
+                                            font.weight: Font.DemiBold
+                                        }
+                                    }
+                                }
+
+                                // Hover outline
+                                Rectangle {
+                                    anchors.fill: parent
+                                    radius: ClarityTokens.radius_r6
+                                    color: "transparent"
+                                    border.width: tileMouse.containsMouse ? 1.5 : Clarity.hairline(Screen.devicePixelRatio)
+                                    border.color: tileMouse.containsMouse ? ClarityTokens.accent : ClarityTokens.separator
+                                }
+
+                                MouseArea {
+                                    id: tileMouse
+                                    anchors.fill: parent
+                                    hoverEnabled: true
+                                    cursorShape: Qt.PointingHandCursor
+                                    onClicked: {
+                                        if (root.appController && root.appController.sharedContent) {
+                                            root.openLightboxRequested(
+                                                root.appController.sharedContent.mediaLightboxItems(),
+                                                index)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // 2. FILES TAB — Files & voice notes list (click -> open/save)
+                    ColumnLayout {
+                        objectName: "sharedFilesList"
+                        visible: root.sharedTab === "files" &&
+                                 Boolean(root.appController && root.appController.sharedContent && root.appController.sharedContent.count > 0)
+                        Layout.fillWidth: true
+                        spacing: ClarityTokens.space_s8
+
+                        Repeater {
+                            model: (root.sharedTab === "files" && root.appController) ? root.appController.sharedContent : null
+
+                            Rectangle {
+                                required property string filename
+                                required property string mxcUri
+                                required property string fileSizeText
+                                required property string durationText
+                                required property bool isVoiceNote
+                                required property string senderName
+                                required property string timeText
+
+                                Layout.fillWidth: true
+                                implicitHeight: fileRow.implicitHeight + ClarityTokens.space_s16
+                                radius: ClarityTokens.radius_r10
+                                color: fileMouse.containsMouse ? ClarityTokens.surfaceHover : ClarityTokens.surfaceRaised
+                                border.width: Clarity.hairline(Screen.devicePixelRatio)
+                                border.color: ClarityTokens.separator
+
+                                RowLayout {
+                                    id: fileRow
+                                    anchors.fill: parent
+                                    anchors.margins: ClarityTokens.space_s8
+                                    spacing: ClarityTokens.space_s8
+
+                                    Rectangle {
+                                        Layout.preferredWidth: 34
+                                        Layout.preferredHeight: 34
+                                        radius: ClarityTokens.radius_r6
+                                        color: ClarityTokens.surfaceSelected
+
+                                        ClarityIcon {
+                                            anchors.centerIn: parent
+                                            iconUrl: isVoiceNote ? ClarityIcons.composerMic : ClarityIcons.composerFile
+                                            size: 16
+                                            color: ClarityTokens.accent
+                                        }
+                                    }
+
+                                    ColumnLayout {
+                                        Layout.fillWidth: true
+                                        spacing: 2
+
+                                        Text {
+                                            Layout.fillWidth: true
+                                            text: filename.length > 0 ? filename : (isVoiceNote ? ClarityStrings.mediaVoiceMessage : ClarityStrings.composerAttachFile)
+                                            color: ClarityTokens.textPrimary
+                                            font.pixelSize: ClarityTokens.fontSize_bodySmall
+                                            font.weight: Font.Medium
+                                            elide: Text.ElideMiddle
+                                        }
+
+                                        Text {
+                                            Layout.fillWidth: true
+                                            text: {
+                                                const parts = []
+                                                if (fileSizeText.length > 0) parts.push(fileSizeText)
+                                                if (durationText.length > 0) parts.push(durationText)
+                                                if (senderName.length > 0) parts.push(senderName)
+                                                if (timeText.length > 0) parts.push(timeText)
+                                                return parts.join(" · ")
+                                            }
+                                            color: ClarityTokens.textSecondary
+                                            font.pixelSize: ClarityTokens.fontSize_caption
+                                            elide: Text.ElideRight
+                                        }
+                                    }
+
+                                    ClarityIcon {
+                                        iconUrl: ClarityIcons.mediaDownload
+                                        size: 15
+                                        color: ClarityTokens.textTertiary
+                                    }
+                                }
+
+                                MouseArea {
+                                    id: fileMouse
+                                    anchors.fill: parent
+                                    hoverEnabled: true
+                                    cursorShape: Qt.PointingHandCursor
+                                    onClicked: if (root.appController) root.appController.openSharedFile(mxcUri, filename)
+                                }
+                            }
+                        }
+                    }
+
+                    // 3. LINKS TAB — Shared links list (click -> QDesktopServices::openUrl)
+                    ColumnLayout {
+                        objectName: "sharedLinksList"
+                        visible: root.sharedTab === "links" &&
+                                 Boolean(root.appController && root.appController.sharedContent && root.appController.sharedContent.count > 0)
+                        Layout.fillWidth: true
+                        spacing: ClarityTokens.space_s8
+
+                        Repeater {
+                            model: (root.sharedTab === "links" && root.appController) ? root.appController.sharedContent : null
+
+                            Rectangle {
+                                required property string url
+                                required property string urlDomain
+                                required property string textSnippet
+                                required property string senderName
+                                required property string timeText
+
+                                Layout.fillWidth: true
+                                implicitHeight: linkRow.implicitHeight + ClarityTokens.space_s16
+                                radius: ClarityTokens.radius_r10
+                                color: linkMouse.containsMouse ? ClarityTokens.surfaceHover : ClarityTokens.surfaceRaised
+                                border.width: Clarity.hairline(Screen.devicePixelRatio)
+                                border.color: ClarityTokens.separator
+
+                                RowLayout {
+                                    id: linkRow
+                                    anchors.fill: parent
+                                    anchors.margins: ClarityTokens.space_s8
+                                    spacing: ClarityTokens.space_s8
+
+                                    Rectangle {
+                                        Layout.preferredWidth: 34
+                                        Layout.preferredHeight: 34
+                                        Layout.alignment: Qt.AlignTop
+                                        radius: ClarityTokens.radius_r6
+                                        color: ClarityTokens.surfaceSelected
+
+                                        ClarityIcon {
+                                            anchors.centerIn: parent
+                                            iconUrl: ClarityIcons.messageLink
+                                            size: 16
+                                            color: ClarityTokens.accent
+                                        }
+                                    }
+
+                                    ColumnLayout {
+                                        Layout.fillWidth: true
+                                        spacing: 2
+
+                                        Text {
+                                            Layout.fillWidth: true
+                                            text: urlDomain.length > 0 ? urlDomain : url
+                                            color: ClarityTokens.textPrimary
+                                            font.pixelSize: ClarityTokens.fontSize_bodySmall
+                                            font.weight: Font.DemiBold
+                                            elide: Text.ElideRight
+                                        }
+
+                                        Text {
+                                            Layout.fillWidth: true
+                                            text: url
+                                            color: ClarityTokens.accent
+                                            font.pixelSize: ClarityTokens.fontSize_caption
+                                            elide: Text.ElideRight
+                                        }
+
+                                        Text {
+                                            visible: textSnippet.length > 0
+                                            Layout.fillWidth: true
+                                            text: textSnippet
+                                            color: ClarityTokens.textSecondary
+                                            font.pixelSize: ClarityTokens.fontSize_caption
+                                            maximumLineCount: 2
+                                            wrapMode: Text.Wrap
+                                            elide: Text.ElideRight
+                                        }
+
+                                        Text {
+                                            Layout.fillWidth: true
+                                            text: senderName.length > 0 && timeText.length > 0
+                                                  ? (senderName + " · " + timeText)
+                                                  : (senderName + timeText)
+                                            color: ClarityTokens.textTertiary
+                                            font.pixelSize: 11
+                                            elide: Text.ElideRight
+                                        }
+                                    }
+
+                                    ClarityIcon {
+                                        Layout.alignment: Qt.AlignTop
+                                        Layout.topMargin: 2
+                                        iconUrl: ClarityIcons.messageExternalLink
+                                        size: 14
+                                        color: ClarityTokens.textTertiary
+                                    }
+                                }
+
+                                MouseArea {
+                                    id: linkMouse
+                                    anchors.fill: parent
+                                    hoverEnabled: true
+                                    cursorShape: Qt.PointingHandCursor
+                                    onClicked: if (root.appController) root.appController.openExternalUrl(url)
+                                }
+                            }
+                        }
+                    }
+
+                    // Clean empty state when tab has zero items
+                    ColumnLayout {
+                        visible: Boolean(root.appController && root.appController.sharedContent &&
+                                         root.appController.sharedContent.count === 0 &&
+                                         !root.appController.sharedContent.loading)
+                        Layout.fillWidth: true
+                        Layout.topMargin: ClarityTokens.space_s32
+                        spacing: ClarityTokens.space_s8
+
+                        ClarityIcon {
+                            Layout.alignment: Qt.AlignHCenter
+                            iconUrl: root.sharedTab === "files"
+                                     ? ClarityIcons.composerFile
+                                     : (root.sharedTab === "links" ? ClarityIcons.messageLink : ClarityIcons.composerImage)
+                            size: 28
+                            color: ClarityTokens.textTertiary
+                        }
+
+                        Text {
+                            Layout.fillWidth: true
+                            horizontalAlignment: Text.AlignHCenter
+                            wrapMode: Text.Wrap
+                            text: root.sharedTab === "files"
+                                  ? ClarityStrings.inspectorSharedEmptyFiles
+                                  : (root.sharedTab === "links"
+                                     ? ClarityStrings.inspectorSharedEmptyLinks
+                                     : ClarityStrings.inspectorSharedEmptyMedia)
+                            color: ClarityTokens.textSecondary
+                            font.pixelSize: ClarityTokens.fontSize_bodySmall
+                        }
+                    }
+
+                    // Load more pagination button
+                    ClarityButton {
+                        objectName: "sharedLoadMoreButton"
+                        visible: Boolean(root.appController && root.appController.sharedContent &&
+                                         root.appController.sharedContent.hasMore)
+                        Layout.fillWidth: true
+                        variant: "secondary"
+                        implicitHeight: 34
+                        enabled: !Boolean(root.appController && root.appController.sharedContent &&
+                                          root.appController.sharedContent.loading)
+                        text: ClarityStrings.feedLoadMore
+                        onClicked: if (root.appController) root.appController.loadMoreSharedContent()
+                    }
+                }
+            }
+        }
+
+        // Scrollable Inspector Overview Body (hidden while viewing Shared Content tab)
         Flickable {
+            visible: !root.showingSharedView
             Layout.fillWidth: true
             Layout.fillHeight: true
             contentWidth: width
@@ -426,7 +920,7 @@ Rectangle {
                 }
 
                 // -----------------------------------------------------------------
-                // SHARED MEDIA SHORTCUT (Both Contact Info & Group Info)
+                // SHARED CONTENT SHORTCUT WITH LIVE COUNTS (Contact Info & Group Info)
                 // -----------------------------------------------------------------
                 Rectangle {
                     Layout.fillWidth: true
@@ -445,13 +939,25 @@ Rectangle {
                         font.weight: ClarityTokens.fontWeight_caption
                     }
 
-                    RowLayout {
+                    Flow {
                         Layout.fillWidth: true
                         spacing: ClarityTokens.space_s4
 
-                        ClarityPill { text: ClarityStrings.inspectorSharedMedia; selected: true }
-                        ClarityPill { text: ClarityStrings.inspectorSharedFiles }
-                        ClarityPill { text: ClarityStrings.inspectorSharedLinks }
+                        ClarityPill {
+                            objectName: "overviewSharedMediaPill"
+                            text: root.sharedPillLabel(ClarityStrings.inspectorSharedMedia, root.mediaCount)
+                            onClicked: if (root.appController) root.appController.openSharedContentTab("media")
+                        }
+                        ClarityPill {
+                            objectName: "overviewSharedFilesPill"
+                            text: root.sharedPillLabel(ClarityStrings.inspectorSharedFiles, root.filesCount)
+                            onClicked: if (root.appController) root.appController.openSharedContentTab("files")
+                        }
+                        ClarityPill {
+                            objectName: "overviewSharedLinksPill"
+                            text: root.sharedPillLabel(ClarityStrings.inspectorSharedLinks, root.linksCount)
+                            onClicked: if (root.appController) root.appController.openSharedContentTab("links")
+                        }
                     }
                 }
 

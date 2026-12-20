@@ -52,6 +52,33 @@ Item {
             sound: "default",
             badgeMode: "messages"
         })
+        property var myProfile: ({
+            displayName: "Alex Mercer",
+            handle: "alexmercer",
+            tagline: "Desktop Platform Engineer",
+            description: "Building Clarity desktop",
+            avatarMxcUri: "",
+            avatarMonogram: "AM",
+            avatarColorIndex: 0
+        })
+        property bool myProfileLoading: false
+        property bool myProfileSaving: false
+        property bool myAvatarUploading: false
+        property var accountPrivacy: ({
+            chatContact: "any_registered",
+            allowEmailContact: true,
+            profileVisibility: "registered",
+            showContributionRolesPublicly: true
+        })
+        property int sharedMediaCount: 4
+        property int sharedFilesCount: 2
+        property int sharedLinksCount: 3
+        property string sharedContentTab: ""
+        property ListModel sharedContent: ListModel {
+            property bool loading: false
+            property bool hasMore: false
+            function mediaLightboxItems() { return [] }
+        }
         property string inspectorMode: "info"
         property bool isConnected: true
         property var members: [
@@ -99,6 +126,40 @@ Item {
         function refreshNotificationsFeed(more) {}
         function markAllNotificationsRead() {}
         function openNotificationItem(id, u) {}
+        function refreshMyProfile() {}
+        function updateMyProfile(n, t, d) {
+            myProfile = {
+                displayName: n,
+                handle: "alexmercer",
+                tagline: t,
+                description: d,
+                avatarMxcUri: myProfile.avatarMxcUri,
+                avatarMonogram: "AM",
+                avatarColorIndex: 0
+            }
+        }
+        function pickAndUploadMyAvatar() {}
+        function removeMyAvatar() {
+            myProfile = {
+                displayName: myProfile.displayName,
+                handle: "alexmercer",
+                tagline: myProfile.tagline,
+                description: myProfile.description,
+                avatarMxcUri: "",
+                avatarMonogram: "AM",
+                avatarColorIndex: 0
+            }
+        }
+        function refreshAccountPrivacySettings() {}
+        function updateAccountPrivacySetting(k, v) {
+            const next = Object.assign({}, accountPrivacy)
+            next[k] = v
+            accountPrivacy = next
+        }
+        function openSharedContentTab(t) { sharedContentTab = t }
+        function closeSharedContentTab() { sharedContentTab = "" }
+        function loadMoreSharedContent() {}
+        function openSharedFile(u, f) {}
         function signOut() {}
         function cancelComposerAction() {
             replyingToMessageId = ""
@@ -223,6 +284,11 @@ Item {
 
     SettingsDialog {
         id: settingsProbe
+        appController: mockApp
+    }
+
+    ProfileEditorDialog {
+        id: profileEditorProbe
         appController: mockApp
     }
 
@@ -564,6 +630,47 @@ Item {
             verify(foundCheckableToggle)
             settingsProbe.close()
             compare(settingsProbe.opened, false)
+        }
+
+        function test_slice5_profile_editor_privacy_account_and_shared_content() {
+            // 1. Profile Editor opens with hydrated fields and toggles Remove Photo with avatarMxcUri
+            profileEditorProbe.openProfileEditor()
+            compare(profileEditorProbe.visible, true)
+            const nameField = findChild(profileEditorProbe, "profileDisplayNameField")
+            const removeBtn = findChild(profileEditorProbe, "removePhotoButton")
+            compare(nameField.text, "Alex Mercer")
+            compare(removeBtn.visible, false)
+
+            mockApp.myProfile = Object.assign({}, mockApp.myProfile, {
+                avatarMxcUri: "qrc:/qt/qml/Alkemio/Clarity/resources/branding/alkemio-icon-512.png"
+            })
+            compare(removeBtn.visible, true)
+            profileEditorProbe.close()
+            compare(profileEditorProbe.visible, false)
+
+            // 2. Settings Privacy & Account tab renders profile header card + Alkemio Account Privacy section
+            settingsProbe.openToTab("privacy")
+            compare(settingsProbe.activeTab, "privacy")
+            const profileCard = findChild(settingsProbe.contentItem, "settingsProfileHeaderCard")
+            const accountSec = findChild(settingsProbe.contentItem, "accountPrivacySection")
+            verify(profileCard !== null && profileCard.visible)
+            verify(accountSec !== null && accountSec.visible)
+            settingsProbe.close()
+
+            // 3. ChatInfoInspector Shared Content view toggles cleanly from overview pills
+            inspectorProbe.visible = true
+            const header = findChild(inspectorProbe, "inspectorHeaderTitle")
+            const sharedPane = findChild(inspectorProbe, "sharedContentPane")
+            compare(sharedPane.visible, false)
+            mockApp.openSharedContentTab("media")
+            compare(sharedPane.visible, true)
+            compare(header.text, ClarityStrings.inspectorShared)
+            mockApp.openSharedContentTab("links")
+            compare(mockApp.sharedContentTab, "links")
+            mockApp.closeSharedContentTab()
+            compare(sharedPane.visible, false)
+            compare(header.text, ClarityStrings.inspectorContactInfo)
+            inspectorProbe.visible = false
         }
     }
 }

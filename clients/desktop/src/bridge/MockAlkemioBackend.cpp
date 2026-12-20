@@ -1,6 +1,9 @@
 #include "bridge/MockAlkemioBackend.h"
 
+#include <QCoreApplication>
 #include <QDateTime>
+#include <QDir>
+#include <QFile>
 #include <QUuid>
 
 namespace alkemio::bridge {
@@ -497,6 +500,214 @@ void MockAlkemioBackend::seedDemoData() {
             .website = QStringLiteral("https://alkem.io/users/alexmercer"),
             .skills = {QStringLiteral("Rust"), QStringLiteral("Qt 6"), QStringLiteral("C++20")},
         });
+
+    // Seed demo media paths (served via image://alkemio-media/...) for Shared Media thumbnails
+    m_mediaPaths.insert(QStringLiteral("mxc://alkem.io/demo-media-1"),
+                        QStringLiteral(":/qt/qml/Alkemio/Clarity/resources/branding/alkemio-icon-512.png"));
+    m_mediaPaths.insert(QStringLiteral("mxc://alkem.io/demo-media-2"),
+                        QStringLiteral(":/qt/qml/Alkemio/Clarity/resources/branding/clarity-preview-card.svg"));
+    m_mediaPaths.insert(QStringLiteral("mxc://alkem.io/demo-media-3"),
+                        QStringLiteral(":/qt/qml/Alkemio/Clarity/resources/branding/alkemio-icon-512.png"));
+    m_mediaPaths.insert(QStringLiteral("mxc://alkem.io/demo-media-4"),
+                        QStringLiteral(":/qt/qml/Alkemio/Clarity/resources/branding/clarity-preview-card.svg"));
+    m_mediaPaths.insert(QStringLiteral("mxc://alkem.io/demo-video-1"),
+                        QStringLiteral(":/qt/qml/Alkemio/Clarity/resources/branding/alkemio-icon-512.png"));
+
+    // Seed paged Shared Content (Media | Files | Links) for room-core-team and room-maya
+    const QVector<SharedContentItemDto> coreShared = {
+        SharedContentItemDto{
+            .messageId = QStringLiteral("msg-core-media-1"),
+            .roomId = QStringLiteral("room-core-team"),
+            .senderId = QStringLiteral("actor-maya"),
+            .senderName = QStringLiteral("Maya Lin"),
+            .timestampMs = now - 10 * min,
+            .kind = SharedContentKind::Media,
+            .mediaKind = QStringLiteral("image"),
+            .mxcUri = QStringLiteral("mxc://alkem.io/demo-media-1"),
+            .mimeType = QStringLiteral("image/png"),
+            .filename = QStringLiteral("clarity-brand-mark.png"),
+            .width = 512,
+            .height = 512,
+            .sizeBytes = 48'200,
+        },
+        SharedContentItemDto{
+            .messageId = QStringLiteral("msg-core-media-2"),
+            .roomId = QStringLiteral("room-core-team"),
+            .senderId = QStringLiteral("actor-liam"),
+            .senderName = QStringLiteral("Liam Patel"),
+            .timestampMs = now - 25 * min,
+            .kind = SharedContentKind::Media,
+            .mediaKind = QStringLiteral("video"),
+            .mxcUri = QStringLiteral("mxc://alkem.io/demo-video-1"),
+            .mimeType = QStringLiteral("video/mp4"),
+            .filename = QStringLiteral("clarity-qt-walkthrough.mp4"),
+            .width = 1280,
+            .height = 720,
+            .sizeBytes = 6'420'000,
+            .durationMs = 94'000,
+        },
+        SharedContentItemDto{
+            .messageId = QStringLiteral("msg-core-media-3"),
+            .roomId = QStringLiteral("room-core-team"),
+            .senderId = QStringLiteral("actor-maya"),
+            .senderName = QStringLiteral("Maya Lin"),
+            .timestampMs = now - 45 * min,
+            .kind = SharedContentKind::Media,
+            .mediaKind = QStringLiteral("image"),
+            .mxcUri = QStringLiteral("mxc://alkem.io/demo-media-2"),
+            .mimeType = QStringLiteral("image/svg+xml"),
+            .filename = QStringLiteral("clarity-preview-card.svg"),
+            .width = 1200,
+            .height = 800,
+            .sizeBytes = 19'400,
+        },
+        SharedContentItemDto{
+            .messageId = QStringLiteral("msg-core-media-4"),
+            .roomId = QStringLiteral("room-core-team"),
+            .senderId = QStringLiteral("actor-self"),
+            .senderName = QStringLiteral("Alex Mercer"),
+            .timestampMs = now - 2 * hr,
+            .kind = SharedContentKind::Media,
+            .mediaKind = QStringLiteral("image"),
+            .mxcUri = QStringLiteral("mxc://alkem.io/demo-media-3"),
+            .mimeType = QStringLiteral("image/png"),
+            .filename = QStringLiteral("desktop-grid-spec.png"),
+            .width = 512,
+            .height = 512,
+            .sizeBytes = 42'100,
+        },
+        SharedContentItemDto{
+            .messageId = QStringLiteral("msg-core-file-1"),
+            .roomId = QStringLiteral("room-core-team"),
+            .senderId = QStringLiteral("actor-liam"),
+            .senderName = QStringLiteral("Liam Patel"),
+            .timestampMs = now - 35 * min,
+            .kind = SharedContentKind::Files,
+            .mediaKind = QStringLiteral("file"),
+            .mxcUri = QStringLiteral("mxc://alkem.io/demo-file-1"),
+            .mimeType = QStringLiteral("application/pdf"),
+            .filename = QStringLiteral("Q4-Design-Architecture.pdf"),
+            .sizeBytes = 1'258'291,
+        },
+        SharedContentItemDto{
+            .messageId = QStringLiteral("msg-core-file-2"),
+            .roomId = QStringLiteral("room-core-team"),
+            .senderId = QStringLiteral("actor-maya"),
+            .senderName = QStringLiteral("Maya Lin"),
+            .timestampMs = now - 90 * min,
+            .kind = SharedContentKind::Files,
+            .mediaKind = QStringLiteral("audio"),
+            .mxcUri = QStringLiteral("mxc://alkem.io/demo-voice-1"),
+            .mimeType = QStringLiteral("audio/ogg"),
+            .filename = QStringLiteral("launch-review-note.ogg"),
+            .sizeBytes = 184'320,
+            .durationMs = 46'000,
+            .isVoiceNote = true,
+        },
+        SharedContentItemDto{
+            .messageId = QStringLiteral("msg-core-link-1"),
+            .roomId = QStringLiteral("room-core-team"),
+            .senderId = QStringLiteral("actor-maya"),
+            .senderName = QStringLiteral("Maya Lin"),
+            .timestampMs = now - 18 * min,
+            .kind = SharedContentKind::Links,
+            .url = QStringLiteral("https://alkem.io/challenges/clarity-desktop-rollout"),
+            .urlDomain = QStringLiteral("alkem.io"),
+            .textSnippet = QStringLiteral("Review the Clarity Desktop Rollout challenge milestones before Friday."),
+        },
+        SharedContentItemDto{
+            .messageId = QStringLiteral("msg-core-link-2"),
+            .roomId = QStringLiteral("room-core-team"),
+            .senderId = QStringLiteral("actor-liam"),
+            .senderName = QStringLiteral("Liam Patel"),
+            .timestampMs = now - 65 * min,
+            .kind = SharedContentKind::Links,
+            .url = QStringLiteral("https://github.com/alkem-io/server-go"),
+            .urlDomain = QStringLiteral("github.com"),
+            .textSnippet = QStringLiteral("Backend GraphQL contactability & avatar upload contract specs."),
+        },
+        SharedContentItemDto{
+            .messageId = QStringLiteral("msg-core-link-3"),
+            .roomId = QStringLiteral("room-core-team"),
+            .senderId = QStringLiteral("actor-self"),
+            .senderName = QStringLiteral("Alex Mercer"),
+            .timestampMs = now - 3 * hr,
+            .kind = SharedContentKind::Links,
+            .url = QStringLiteral("https://alkem.io/spaces/climate-lab"),
+            .urlDomain = QStringLiteral("alkem.io"),
+            .textSnippet = QStringLiteral("Climate Lab Space hub & upcoming Berlin workshop agenda."),
+        },
+    };
+    m_sharedContent.insert(QStringLiteral("room-core-team"), coreShared);
+
+    const QVector<SharedContentItemDto> mayaShared = {
+        SharedContentItemDto{
+            .messageId = QStringLiteral("msg-maya-media-1"),
+            .roomId = QStringLiteral("room-maya"),
+            .senderId = QStringLiteral("actor-maya"),
+            .senderName = QStringLiteral("Maya Lin"),
+            .timestampMs = now - 15 * min,
+            .kind = SharedContentKind::Media,
+            .mediaKind = QStringLiteral("image"),
+            .mxcUri = QStringLiteral("mxc://alkem.io/demo-media-1"),
+            .mimeType = QStringLiteral("image/png"),
+            .filename = QStringLiteral("clarity-palette-light-dark.png"),
+            .width = 512,
+            .height = 512,
+            .sizeBytes = 48'200,
+        },
+        SharedContentItemDto{
+            .messageId = QStringLiteral("msg-maya-media-2"),
+            .roomId = QStringLiteral("room-maya"),
+            .senderId = QStringLiteral("actor-self"),
+            .senderName = QStringLiteral("Alex Mercer"),
+            .timestampMs = now - 55 * min,
+            .kind = SharedContentKind::Media,
+            .mediaKind = QStringLiteral("image"),
+            .mxcUri = QStringLiteral("mxc://alkem.io/demo-media-2"),
+            .mimeType = QStringLiteral("image/svg+xml"),
+            .filename = QStringLiteral("clarity-preview-card.svg"),
+            .width = 1200,
+            .height = 800,
+            .sizeBytes = 19'400,
+        },
+        SharedContentItemDto{
+            .messageId = QStringLiteral("msg-maya-file-1"),
+            .roomId = QStringLiteral("room-maya"),
+            .senderId = QStringLiteral("actor-maya"),
+            .senderName = QStringLiteral("Maya Lin"),
+            .timestampMs = now - 80 * min,
+            .kind = SharedContentKind::Files,
+            .mediaKind = QStringLiteral("file"),
+            .mxcUri = QStringLiteral("mxc://alkem.io/demo-file-maya"),
+            .mimeType = QStringLiteral("application/pdf"),
+            .filename = QStringLiteral("Clarity-Tokens-v2.pdf"),
+            .sizeBytes = 642'110,
+        },
+        SharedContentItemDto{
+            .messageId = QStringLiteral("msg-maya-link-1"),
+            .roomId = QStringLiteral("room-maya"),
+            .senderId = QStringLiteral("actor-maya"),
+            .senderName = QStringLiteral("Maya Lin"),
+            .timestampMs = now - 20 * min,
+            .kind = SharedContentKind::Links,
+            .url = QStringLiteral("https://alkem.io/users/mayalin"),
+            .urlDomain = QStringLiteral("alkem.io"),
+            .textSnippet = QStringLiteral("Updated my Alkemio profile & design systems links."),
+        },
+        SharedContentItemDto{
+            .messageId = QStringLiteral("msg-maya-link-2"),
+            .roomId = QStringLiteral("room-maya"),
+            .senderId = QStringLiteral("actor-self"),
+            .senderName = QStringLiteral("Alex Mercer"),
+            .timestampMs = now - 110 * min,
+            .kind = SharedContentKind::Links,
+            .url = QStringLiteral("https://doc.qt.io/qt-6/qtquick-index.html"),
+            .urlDomain = QStringLiteral("doc.qt.io"),
+            .textSnippet = QStringLiteral("Qt 6.8 LTS Qt Quick reference for fractional HiDPI rendering."),
+        },
+    };
+    m_sharedContent.insert(QStringLiteral("room-maya"), mayaShared);
 }
 
 void MockAlkemioBackend::restoreSession(std::function<void(BackendResult<bool>)> cb) {
@@ -1086,6 +1297,143 @@ void MockAlkemioBackend::getActorProfile(const QString &actorId,
 
 void MockAlkemioBackend::getMyProfile(std::function<void(BackendResult<ActorProfileDto>)> cb) {
     getActorProfile(QStringLiteral("actor-self"), std::move(cb));
+}
+
+void MockAlkemioBackend::updateMyProfile(const UpdateActorProfileInputDto &input,
+                                         std::function<void(BackendResult<ActorProfileDto>)> cb) {
+    if (m_nextError) {
+        auto err = *m_nextError;
+        m_nextError.reset();
+        cb(BackendResult<ActorProfileDto>::err(err));
+        return;
+    }
+    auto profile = m_actorProfiles.value(QStringLiteral("actor-self"));
+    if (input.displayName) {
+        profile.displayName = input.displayName->trimmed();
+        const QStringList parts = profile.displayName.split(QLatin1Char(' '), Qt::SkipEmptyParts);
+        if (parts.size() >= 2) {
+            profile.avatarMonogram = (parts.first().left(1) + parts.last().left(1)).toUpper();
+        } else if (!parts.isEmpty()) {
+            profile.avatarMonogram = parts.first().left(2).toUpper();
+        }
+    }
+    if (input.tagline) profile.tagline = input.tagline->trimmed();
+    if (input.description) profile.description = input.description->trimmed();
+    if (input.handle) profile.handle = input.handle->trimmed();
+    if (input.phone) profile.phone = input.phone->trimmed();
+    m_actorProfiles.insert(QStringLiteral("actor-self"), profile);
+    cb(BackendResult<ActorProfileDto>::ok(profile));
+}
+
+void MockAlkemioBackend::uploadMyAvatar(const QByteArray &bytes,
+                                        const QString & /*mimeType*/,
+                                        const QString & /*filename*/,
+                                        double /*aspectRatio*/,
+                                        std::function<void(BackendResult<ActorProfileDto>)> cb) {
+    if (m_nextError) {
+        auto err = *m_nextError;
+        m_nextError.reset();
+        cb(BackendResult<ActorProfileDto>::err(err));
+        return;
+    }
+    if (bytes.isEmpty()) {
+        cb(BackendResult<ActorProfileDto>::err(
+            BackendError{ErrorKind::InvalidArgument, QStringLiteral("empty avatar"), 0}));
+        return;
+    }
+    auto profile = m_actorProfiles.value(QStringLiteral("actor-self"));
+    const QString mxc = QStringLiteral("mxc://alkem.io/avatar-self-%1").arg(++m_avatarUploadSeq);
+    const QString tmpPath = QDir::temp().filePath(
+        QStringLiteral("alkemio-mock-avatar-%1-%2.img")
+            .arg(QCoreApplication::applicationPid())
+            .arg(m_avatarUploadSeq));
+    QFile f(tmpPath);
+    if (f.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+        f.write(bytes);
+        f.close();
+        m_mediaPaths.insert(mxc, tmpPath);
+    } else {
+        m_mediaPaths.insert(mxc, QStringLiteral(":/qt/qml/Alkemio/Clarity/resources/branding/alkemio-icon-512.png"));
+    }
+    profile.avatarMxcUri = mxc;
+    m_actorProfiles.insert(QStringLiteral("actor-self"), profile);
+    cb(BackendResult<ActorProfileDto>::ok(profile));
+}
+
+void MockAlkemioBackend::removeMyAvatar(std::function<void(BackendResult<ActorProfileDto>)> cb) {
+    if (m_nextError) {
+        auto err = *m_nextError;
+        m_nextError.reset();
+        cb(BackendResult<ActorProfileDto>::err(err));
+        return;
+    }
+    auto profile = m_actorProfiles.value(QStringLiteral("actor-self"));
+    profile.avatarMxcUri.clear();
+    m_actorProfiles.insert(QStringLiteral("actor-self"), profile);
+    cb(BackendResult<ActorProfileDto>::ok(profile));
+}
+
+void MockAlkemioBackend::getAccountPrivacySettings(
+    std::function<void(BackendResult<AccountPrivacySettingsDto>)> cb) {
+    if (m_nextError) {
+        auto err = *m_nextError;
+        m_nextError.reset();
+        cb(BackendResult<AccountPrivacySettingsDto>::err(err));
+        return;
+    }
+    cb(BackendResult<AccountPrivacySettingsDto>::ok(m_accountPrivacy));
+}
+
+void MockAlkemioBackend::updateAccountPrivacySettings(
+    const AccountPrivacySettingsDto &settings,
+    std::function<void(BackendResult<AccountPrivacySettingsDto>)> cb) {
+    if (m_nextError) {
+        auto err = *m_nextError;
+        m_nextError.reset();
+        cb(BackendResult<AccountPrivacySettingsDto>::err(err));
+        return;
+    }
+    m_accountPrivacy = settings;
+    cb(BackendResult<AccountPrivacySettingsDto>::ok(m_accountPrivacy));
+}
+
+SharedContentCountsDto MockAlkemioBackend::roomSharedContentCounts(const QString &roomId) const {
+    SharedContentCountsDto counts;
+    const auto items = m_sharedContent.value(roomId);
+    for (const auto &it : items) {
+        switch (it.kind) {
+        case SharedContentKind::Media: ++counts.mediaCount; break;
+        case SharedContentKind::Files: ++counts.filesCount; break;
+        case SharedContentKind::Links: ++counts.linksCount; break;
+        }
+    }
+    return counts;
+}
+
+void MockAlkemioBackend::listRoomSharedContent(
+    const QString &roomId,
+    SharedContentKind kind,
+    std::optional<std::int64_t> beforeTsMs,
+    int limit,
+    std::function<void(BackendResult<QVector<SharedContentItemDto>>)> cb) {
+    QVector<SharedContentItemDto> filtered;
+    const auto all = m_sharedContent.value(roomId);
+    for (const auto &it : all) {
+        if (it.kind != kind) {
+            continue;
+        }
+        if (beforeTsMs && it.timestampMs >= *beforeTsMs) {
+            continue;
+        }
+        filtered.append(it);
+    }
+    std::sort(filtered.begin(), filtered.end(), [](const auto &a, const auto &b) {
+        return a.timestampMs > b.timestampMs;
+    });
+    if (limit > 0 && filtered.size() > limit) {
+        filtered.resize(limit);
+    }
+    cb(BackendResult<QVector<SharedContentItemDto>>::ok(std::move(filtered)));
 }
 
 NotificationDecisionDto MockAlkemioBackend::evaluateDesktopNotification(const AppPreferencesDto &prefs,

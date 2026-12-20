@@ -490,6 +490,99 @@ ActorProfileDto mapActorProfile(const cb::CppActorProfile &p) {
     return out;
 }
 
+UserContactPolicy mapContactPolicy(cb::CppUserContactPolicy p) {
+    switch (p) {
+    case cb::CppUserContactPolicy::AnyRegistered: return UserContactPolicy::AnyRegistered;
+    case cb::CppUserContactPolicy::Nobody: return UserContactPolicy::Nobody;
+    }
+    return UserContactPolicy::AnyRegistered;
+}
+
+cb::CppUserContactPolicy toCppContactPolicy(UserContactPolicy p) {
+    switch (p) {
+    case UserContactPolicy::AnyRegistered: return cb::CppUserContactPolicy::AnyRegistered;
+    case UserContactPolicy::Nobody: return cb::CppUserContactPolicy::Nobody;
+    }
+    return cb::CppUserContactPolicy::AnyRegistered;
+}
+
+ProfileVisibility mapProfileVisibility(cb::CppProfileVisibility v) {
+    switch (v) {
+    case cb::CppProfileVisibility::Public: return ProfileVisibility::Public;
+    case cb::CppProfileVisibility::Registered: return ProfileVisibility::Registered;
+    case cb::CppProfileVisibility::Members: return ProfileVisibility::Members;
+    }
+    return ProfileVisibility::Registered;
+}
+
+cb::CppProfileVisibility toCppProfileVisibility(ProfileVisibility v) {
+    switch (v) {
+    case ProfileVisibility::Public: return cb::CppProfileVisibility::Public;
+    case ProfileVisibility::Registered: return cb::CppProfileVisibility::Registered;
+    case ProfileVisibility::Members: return cb::CppProfileVisibility::Members;
+    }
+    return cb::CppProfileVisibility::Registered;
+}
+
+AccountPrivacySettingsDto mapAccountPrivacy(const cb::CppAccountPrivacySettings &s) {
+    return AccountPrivacySettingsDto{
+        .chatContact = mapContactPolicy(s.chat_contact),
+        .allowEmailContact = s.allow_email_contact,
+        .profileVisibility = mapProfileVisibility(s.profile_visibility),
+        .showContributionRolesPublicly = s.show_contribution_roles_publicly,
+    };
+}
+
+cb::CppAccountPrivacySettings toCppAccountPrivacy(const AccountPrivacySettingsDto &s) {
+    cb::CppAccountPrivacySettings out{};
+    out.chat_contact = toCppContactPolicy(s.chatContact);
+    out.allow_email_contact = s.allowEmailContact;
+    out.profile_visibility = toCppProfileVisibility(s.profileVisibility);
+    out.show_contribution_roles_publicly = s.showContributionRolesPublicly;
+    return out;
+}
+
+SharedContentKind mapSharedContentKind(cb::CppSharedContentKind k) {
+    switch (k) {
+    case cb::CppSharedContentKind::Media: return SharedContentKind::Media;
+    case cb::CppSharedContentKind::Files: return SharedContentKind::Files;
+    case cb::CppSharedContentKind::Links: return SharedContentKind::Links;
+    }
+    return SharedContentKind::Media;
+}
+
+cb::CppSharedContentKind toCppSharedContentKind(SharedContentKind k) {
+    switch (k) {
+    case SharedContentKind::Media: return cb::CppSharedContentKind::Media;
+    case SharedContentKind::Files: return cb::CppSharedContentKind::Files;
+    case SharedContentKind::Links: return cb::CppSharedContentKind::Links;
+    }
+    return cb::CppSharedContentKind::Media;
+}
+
+SharedContentItemDto mapSharedContentItem(const cb::CppSharedContentItem &it) {
+    return SharedContentItemDto{
+        .messageId = toQString(it.message_id),
+        .roomId = toQString(it.room_id),
+        .senderId = toQString(it.sender_id),
+        .senderName = toQString(it.sender_name),
+        .timestampMs = it.timestamp_ms,
+        .kind = mapSharedContentKind(it.kind),
+        .mediaKind = toQString(it.media_kind),
+        .mxcUri = toQString(it.mxc_uri),
+        .mimeType = toQString(it.mime_type),
+        .filename = toQString(it.filename),
+        .width = static_cast<int>(it.width),
+        .height = static_cast<int>(it.height),
+        .sizeBytes = it.size_bytes,
+        .durationMs = it.duration_ms,
+        .isVoiceNote = it.is_voice_note,
+        .url = toQString(it.url),
+        .urlDomain = toQString(it.url_domain),
+        .textSnippet = toQString(it.text_snippet),
+    };
+}
+
 QString sanitizeHostForDir(const QString &serverUrl) {
     const QUrl url(serverUrl);
     QString host = url.host().toLower();
@@ -1701,6 +1794,258 @@ void LiveAlkemioBackend::getMyProfile(std::function<void(BackendResult<ActorProf
             self,
             [cbFn = std::move(cbFn), mapped = std::move(mapped)]() {
                 cbFn(BackendResult<ActorProfileDto>::ok(mapped));
+            },
+            Qt::QueuedConnection);
+    });
+}
+
+void LiveAlkemioBackend::updateMyProfile(const UpdateActorProfileInputDto &input,
+                                         std::function<void(BackendResult<ActorProfileDto>)> cbFn) {
+    std::shared_ptr<ClientInstance> inst;
+    {
+        QMutexLocker locker(&m_clientMutex);
+        inst = m_client;
+    }
+    if (!inst) {
+        cbFn(BackendResult<ActorProfileDto>::err(
+            BackendError{ErrorKind::Unauthenticated, QStringLiteral("not signed in"), 0}));
+        return;
+    }
+    cb::CppUpdateActorProfileInput cppIn{};
+    cppIn.update_display_name = input.displayName.has_value();
+    if (input.displayName) cppIn.display_name = input.displayName->toStdString();
+    cppIn.update_tagline = input.tagline.has_value();
+    if (input.tagline) cppIn.tagline = input.tagline->toStdString();
+    cppIn.update_description = input.description.has_value();
+    if (input.description) cppIn.description = input.description->toStdString();
+    cppIn.update_handle = input.handle.has_value();
+    if (input.handle) cppIn.handle = input.handle->toStdString();
+    cppIn.update_first_name = input.firstName.has_value();
+    if (input.firstName) cppIn.first_name = input.firstName->toStdString();
+    cppIn.update_last_name = input.lastName.has_value();
+    if (input.lastName) cppIn.last_name = input.lastName->toStdString();
+    cppIn.update_phone = input.phone.has_value();
+    if (input.phone) cppIn.phone = input.phone->toStdString();
+
+    QPointer<LiveAlkemioBackend> self(this);
+    m_workerPool.start([self, inst, cppIn, cbFn = std::move(cbFn)]() mutable {
+        const auto res = inst->client->update_my_profile(cppIn);
+        if (res.error.has_error) {
+            const auto err = mapError(res.error);
+            QMetaObject::invokeMethod(
+                self, [cbFn = std::move(cbFn), err]() { cbFn(BackendResult<ActorProfileDto>::err(err)); },
+                Qt::QueuedConnection);
+            return;
+        }
+        auto mapped = mapActorProfile(res.profile);
+        QMetaObject::invokeMethod(
+            self,
+            [cbFn = std::move(cbFn), mapped = std::move(mapped)]() {
+                cbFn(BackendResult<ActorProfileDto>::ok(mapped));
+            },
+            Qt::QueuedConnection);
+    });
+}
+
+void LiveAlkemioBackend::uploadMyAvatar(const QByteArray &bytes,
+                                        const QString &mimeType,
+                                        const QString &filename,
+                                        double aspectRatio,
+                                        std::function<void(BackendResult<ActorProfileDto>)> cbFn) {
+    std::shared_ptr<ClientInstance> inst;
+    {
+        QMutexLocker locker(&m_clientMutex);
+        inst = m_client;
+    }
+    if (!inst) {
+        cbFn(BackendResult<ActorProfileDto>::err(
+            BackendError{ErrorKind::Unauthenticated, QStringLiteral("not signed in"), 0}));
+        return;
+    }
+    QPointer<LiveAlkemioBackend> self(this);
+    m_workerPool.start([self, inst, bytes, mimeType, filename, aspectRatio, cbFn = std::move(cbFn)]() mutable {
+        const rust::Slice<const std::uint8_t> slice(
+            reinterpret_cast<const std::uint8_t *>(bytes.constData()),
+            static_cast<std::size_t>(bytes.size()));
+        const auto res = inst->client->upload_my_avatar(
+            slice, mimeType.toStdString(), filename.toStdString(), aspectRatio);
+        if (res.error.has_error) {
+            const auto err = mapError(res.error);
+            QMetaObject::invokeMethod(
+                self, [cbFn = std::move(cbFn), err]() { cbFn(BackendResult<ActorProfileDto>::err(err)); },
+                Qt::QueuedConnection);
+            return;
+        }
+        auto mapped = mapActorProfile(res.profile);
+        QMetaObject::invokeMethod(
+            self,
+            [cbFn = std::move(cbFn), mapped = std::move(mapped)]() {
+                cbFn(BackendResult<ActorProfileDto>::ok(mapped));
+            },
+            Qt::QueuedConnection);
+    });
+}
+
+void LiveAlkemioBackend::removeMyAvatar(std::function<void(BackendResult<ActorProfileDto>)> cbFn) {
+    std::shared_ptr<ClientInstance> inst;
+    {
+        QMutexLocker locker(&m_clientMutex);
+        inst = m_client;
+    }
+    if (!inst) {
+        cbFn(BackendResult<ActorProfileDto>::err(
+            BackendError{ErrorKind::Unauthenticated, QStringLiteral("not signed in"), 0}));
+        return;
+    }
+    QPointer<LiveAlkemioBackend> self(this);
+    m_workerPool.start([self, inst, cbFn = std::move(cbFn)]() mutable {
+        const auto res = inst->client->remove_my_avatar();
+        if (res.error.has_error) {
+            const auto err = mapError(res.error);
+            QMetaObject::invokeMethod(
+                self, [cbFn = std::move(cbFn), err]() { cbFn(BackendResult<ActorProfileDto>::err(err)); },
+                Qt::QueuedConnection);
+            return;
+        }
+        auto mapped = mapActorProfile(res.profile);
+        QMetaObject::invokeMethod(
+            self,
+            [cbFn = std::move(cbFn), mapped = std::move(mapped)]() {
+                cbFn(BackendResult<ActorProfileDto>::ok(mapped));
+            },
+            Qt::QueuedConnection);
+    });
+}
+
+void LiveAlkemioBackend::getAccountPrivacySettings(
+    std::function<void(BackendResult<AccountPrivacySettingsDto>)> cbFn) {
+    std::shared_ptr<ClientInstance> inst;
+    {
+        QMutexLocker locker(&m_clientMutex);
+        inst = m_client;
+    }
+    if (!inst) {
+        cbFn(BackendResult<AccountPrivacySettingsDto>::err(
+            BackendError{ErrorKind::Unauthenticated, QStringLiteral("not signed in"), 0}));
+        return;
+    }
+    QPointer<LiveAlkemioBackend> self(this);
+    m_workerPool.start([self, inst, cbFn = std::move(cbFn)]() mutable {
+        const auto res = inst->client->get_account_privacy_settings();
+        if (res.error.has_error) {
+            const auto err = mapError(res.error);
+            QMetaObject::invokeMethod(
+                self, [cbFn = std::move(cbFn), err]() {
+                    cbFn(BackendResult<AccountPrivacySettingsDto>::err(err));
+                },
+                Qt::QueuedConnection);
+            return;
+        }
+        const auto mapped = mapAccountPrivacy(res.settings);
+        QMetaObject::invokeMethod(
+            self, [cbFn = std::move(cbFn), mapped]() {
+                cbFn(BackendResult<AccountPrivacySettingsDto>::ok(mapped));
+            },
+            Qt::QueuedConnection);
+    });
+}
+
+void LiveAlkemioBackend::updateAccountPrivacySettings(
+    const AccountPrivacySettingsDto &settings,
+    std::function<void(BackendResult<AccountPrivacySettingsDto>)> cbFn) {
+    std::shared_ptr<ClientInstance> inst;
+    {
+        QMutexLocker locker(&m_clientMutex);
+        inst = m_client;
+    }
+    if (!inst) {
+        cbFn(BackendResult<AccountPrivacySettingsDto>::err(
+            BackendError{ErrorKind::Unauthenticated, QStringLiteral("not signed in"), 0}));
+        return;
+    }
+    const auto cppSettings = toCppAccountPrivacy(settings);
+    QPointer<LiveAlkemioBackend> self(this);
+    m_workerPool.start([self, inst, cppSettings, cbFn = std::move(cbFn)]() mutable {
+        const auto res = inst->client->update_account_privacy_settings(cppSettings);
+        if (res.error.has_error) {
+            const auto err = mapError(res.error);
+            QMetaObject::invokeMethod(
+                self, [cbFn = std::move(cbFn), err]() {
+                    cbFn(BackendResult<AccountPrivacySettingsDto>::err(err));
+                },
+                Qt::QueuedConnection);
+            return;
+        }
+        const auto mapped = mapAccountPrivacy(res.settings);
+        QMetaObject::invokeMethod(
+            self, [cbFn = std::move(cbFn), mapped]() {
+                cbFn(BackendResult<AccountPrivacySettingsDto>::ok(mapped));
+            },
+            Qt::QueuedConnection);
+    });
+}
+
+SharedContentCountsDto LiveAlkemioBackend::roomSharedContentCounts(const QString &roomId) const {
+    std::shared_ptr<ClientInstance> inst;
+    {
+        QMutexLocker locker(&m_clientMutex);
+        inst = m_client;
+    }
+    if (!inst || roomId.isEmpty()) {
+        return {};
+    }
+    const auto res = inst->client->room_shared_content_counts(roomId.toStdString());
+    if (res.error.has_error) {
+        return {};
+    }
+    return SharedContentCountsDto{
+        .mediaCount = static_cast<int>(res.counts.media_count),
+        .filesCount = static_cast<int>(res.counts.files_count),
+        .linksCount = static_cast<int>(res.counts.links_count),
+    };
+}
+
+void LiveAlkemioBackend::listRoomSharedContent(
+    const QString &roomId,
+    SharedContentKind kind,
+    std::optional<std::int64_t> beforeTsMs,
+    int limit,
+    std::function<void(BackendResult<QVector<SharedContentItemDto>>)> cbFn) {
+    std::shared_ptr<ClientInstance> inst;
+    {
+        QMutexLocker locker(&m_clientMutex);
+        inst = m_client;
+    }
+    if (!inst || roomId.isEmpty()) {
+        cbFn(BackendResult<QVector<SharedContentItemDto>>::ok({}));
+        return;
+    }
+    QPointer<LiveAlkemioBackend> self(this);
+    m_workerPool.start([self, inst, roomId, kind, beforeTsMs, limit, cbFn = std::move(cbFn)]() mutable {
+        const auto res = inst->client->list_room_shared_content(
+            roomId.toStdString(),
+            toCppSharedContentKind(kind),
+            beforeTsMs.has_value(),
+            beforeTsMs.value_or(0),
+            static_cast<std::uint32_t>(qMax(1, limit)));
+        if (res.error.has_error) {
+            const auto err = mapError(res.error);
+            QMetaObject::invokeMethod(
+                self, [cbFn = std::move(cbFn), err]() {
+                    cbFn(BackendResult<QVector<SharedContentItemDto>>::err(err));
+                },
+                Qt::QueuedConnection);
+            return;
+        }
+        QVector<SharedContentItemDto> out;
+        out.reserve(static_cast<qsizetype>(res.items.size()));
+        for (const auto &it : res.items) {
+            out.append(mapSharedContentItem(it));
+        }
+        QMetaObject::invokeMethod(
+            self,
+            [cbFn = std::move(cbFn), out = std::move(out)]() {
+                cbFn(BackendResult<QVector<SharedContentItemDto>>::ok(out));
             },
             Qt::QueuedConnection);
     });
