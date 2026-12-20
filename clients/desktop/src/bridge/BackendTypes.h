@@ -1,0 +1,548 @@
+#pragma once
+
+#include <QString>
+#include <QStringList>
+#include <QVector>
+#include <cstdint>
+#include <optional>
+
+namespace alkemio::bridge {
+
+/// Mirrors `alkemio_ffi::FfiError` variants 1:1 (zero Matrix/Ruma/GQL leakage).
+enum class ErrorKind {
+    InvalidArgument,
+    Unauthenticated,
+    SecondFactorRequired,
+    Forbidden,
+    NotFound,
+    Network,
+    Unavailable,
+    Storage,
+    RateLimited,
+    Internal,
+};
+
+struct BackendError {
+    ErrorKind kind = ErrorKind::Internal;
+    QString rawMessage;
+    std::uint64_t retryAfterMs = 0;
+};
+
+enum class SyncStatusKind {
+    Idle,
+    Connecting,
+    Syncing,
+    Backoff,
+    Disconnected,
+};
+
+struct SyncStatusDto {
+    SyncStatusKind kind = SyncStatusKind::Idle;
+    std::uint64_t retryInMs = 0;
+};
+
+enum class RoomKind {
+    Direct,
+    Group,
+    Updates,
+    Comments,
+    Discussion,
+};
+
+enum class ChatFilterKind {
+    All,
+    Unread,
+    People,
+    Groups,
+    Archived,
+};
+
+enum class ChatFolderKind {
+    All,
+    Unread,
+    People,
+    Groups,
+    Custom,
+};
+
+enum class QuickSwitcherKind {
+    Chat,
+    Folder,
+};
+
+enum class PresenceState {
+    Online,
+    Unavailable,
+    Offline,
+};
+
+enum class SendState {
+    LocalEcho,
+    Sent,
+    Failed,
+};
+
+enum class MemberRole {
+    Admin,
+    Moderator,
+    Member,
+    ReadOnly,
+};
+
+struct ReactionGroupDto {
+    QString key;
+    std::uint32_t count = 0;
+    bool reactedByMe = false;
+    QString myReactionEventId;
+    QStringList sampleReactorNames;
+};
+
+struct RoomSummaryDto {
+    QString id;
+    RoomKind kind = RoomKind::Direct;
+    QString title;
+    QString topic;
+    QString avatarMxc;
+    QString avatarMonogram;
+    std::uint8_t avatarColorIndex = 0;
+    std::uint32_t unreadCount = 0;
+    std::uint32_t highlightCount = 0;
+    QString lastMessageId;
+    QString lastMessagePreview;
+    std::optional<std::int64_t> lastMessageTsMs;
+    QStringList typingActorIds;
+    QStringList typingNames;
+    bool isPinned = false;
+    bool isMuted = false;
+    bool isArchived = false;
+    bool isMarkedUnread = false;
+    QString draftText;
+    QString directPeerId;
+    PresenceState peerPresence = PresenceState::Offline;
+    bool isAiAssistant = false;
+    QString activeCallId;
+    QStringList activeCallParticipants;
+    QStringList folderIds;
+    bool canEditInfo = false;
+    bool canInvite = false;
+    bool canKickBan = false;
+    bool canManageRoles = false;
+    bool canResetConversation = false;
+};
+
+struct TimelineItemDto {
+    QString id;
+    QString roomId;
+    QString senderId;
+    QString senderName;
+    QString senderAvatarMxc;
+    QString senderAvatarMonogram;
+    std::uint8_t senderAvatarColorIndex = 0;
+    bool isSelf = false;
+    std::int64_t timestampMs = 0;
+    QString bodyPlain;
+    QString mediaMxcUri;
+    QString mediaMimeType;
+    QString mediaFilename;
+    QString mediaKind; // "", "image", "video", "audio", "file"
+    QString mediaPreviewSource; // local/qrc preview URL when available
+    int mediaWidth = 0;
+    int mediaHeight = 0;
+    std::int64_t mediaSizeBytes = 0;
+    std::int64_t mediaDurationMs = 0;
+    bool isVoiceNote = false;
+    bool isRedacted = false;
+    bool isEdited = false;
+    bool mentionsMe = false;
+    QString replyToId;
+    QString replyPreviewSender;
+    QString replyPreviewSnippet;
+    QString threadRootId;
+    std::uint32_t threadReplyCount = 0;
+    QVector<ReactionGroupDto> reactions;
+    SendState sendState = SendState::Sent;
+    bool isGroupedWithPrevious = false;
+    bool startsNewDayUtc = false;
+    bool hasServerGrouping = false;
+};
+
+struct RoomMemberDto {
+    QString actorId;
+    QString displayName;
+    QString avatarMxc;
+    QString avatarMonogram;
+    std::uint8_t avatarColorIndex = 0;
+    MemberRole role = MemberRole::Member;
+    PresenceState presence = PresenceState::Offline;
+};
+
+struct LoginRequestDto {
+    QString authorizeUrl;
+    QString state;
+    QString deviceId;
+};
+
+struct BadgeSummary {
+    int unreadMessages = 0;
+    int unreadChats = 0;
+    int mentions = 0;
+
+    bool operator==(const BadgeSummary &other) const = default;
+};
+
+struct ChatFolderSummaryDto {
+    QString id;
+    ChatFolderKind kind = ChatFolderKind::Custom;
+    QString title;
+    QString iconEmoji;
+    std::uint32_t position = 0;
+    bool isHidden = false;
+    bool showsUnreadCount = true;
+    int chatCount = 0;
+    int unreadChatCount = 0;
+    int mutedUnreadChatCount = 0;
+    int mentionCount = 0;
+};
+
+struct QuickSwitcherItemDto {
+    QuickSwitcherKind kind = QuickSwitcherKind::Chat;
+    QString id;
+    QString title;
+    QString subtitle;
+    QString avatarMxc;
+    QString avatarMonogram;
+    std::uint8_t avatarColorIndex = 0;
+    QString iconEmoji;
+    int unreadCount = 0;
+    bool isMuted = false;
+    std::uint32_t matchScore = 0;
+};
+
+enum class SendKeyBehavior {
+    Enter,
+    ModifierEnter,
+};
+
+enum class AppearancePreference {
+    System,
+    Light,
+    Dark,
+};
+
+enum class NotificationScope {
+    AllMessages,
+    MentionsAndPeople,
+    Nothing,
+};
+
+enum class NotificationSound {
+    Default,
+    Pop,
+    Bell,
+    Soft,
+    None,
+};
+
+enum class AppBadgeMode {
+    UnreadMessages,
+    UnreadChats,
+    Off,
+};
+
+struct AppPreferencesDto {
+    SendKeyBehavior sendKey = SendKeyBehavior::Enter;
+    bool showLinkPreviews = true;
+    bool showArchivedChats = false;
+    AppearancePreference appearance = AppearancePreference::System;
+    bool closeToTray = true;
+    bool launchAtLogin = false;
+    bool sendReadReceipts = true;
+    bool sendTypingIndicators = true;
+    bool notificationsEnabled = true;
+    NotificationScope notificationScope = NotificationScope::AllMessages;
+    bool showMessagePreview = true;
+    bool playSound = true;
+    NotificationSound sound = NotificationSound::Default;
+    bool playSoundInOpenChat = false;
+    bool muteSoundsInCall = true;
+    AppBadgeMode badgeMode = AppBadgeMode::UnreadMessages;
+
+    bool operator==(const AppPreferencesDto &other) const = default;
+};
+
+struct NotificationDecisionDto {
+    bool showBanner = false;
+    bool playSound = false;
+    NotificationSound sound = NotificationSound::None;
+    QString bannerTitle;
+    QString bannerBody;
+};
+
+struct AlkemioNotificationItemDto {
+    QString id;
+    QString category;
+    QString kind;
+    QString title;
+    QString body;
+    QString actorName;
+    QString actorAvatarMxc;
+    QString actorAvatarMonogram;
+    std::uint8_t actorAvatarColorIndex = 0;
+    bool isRead = false;
+    std::int64_t createdAtMs = 0;
+    QString browserUrl;
+};
+
+struct AlkemioNotificationsPageDto {
+    QVector<AlkemioNotificationItemDto> items;
+    int unreadCount = 0;
+    QString endCursor;
+    bool hasNextPage = false;
+};
+
+enum class PushRouteKind {
+    None,
+    OpenChat,
+    OpenExternalUrl,
+};
+
+struct PushRouteTargetDto {
+    PushRouteKind kind = PushRouteKind::None;
+    QString roomUuid;
+    QString url;
+};
+
+enum class ActorKind {
+    User,
+    Agent,
+    Organization,
+    Generic,
+};
+
+struct ActorLinkDto {
+    QString id;
+    QString role;
+    QString uri;
+    QString title;
+    QString description;
+    int sortOrder = 0;
+};
+
+struct ActorProfileDto {
+    QString id;
+    bool isSelf = false;
+    QString actorType;
+    ActorKind kind = ActorKind::User;
+    QString handle;
+    QString displayName;
+    QString tagline;
+    QString description;
+    QString avatarMxcUri;
+    QString avatarMonogram;
+    std::uint8_t avatarColorIndex = 0;
+    QString locationDisplay;
+    QString email;
+    QString phone;
+    QString website;
+    QStringList skills;
+    QStringList keywords;
+    QVector<ActorLinkDto> links;
+};
+
+struct UpdateActorProfileInputDto {
+    std::optional<QString> displayName;
+    std::optional<QString> tagline;
+    std::optional<QString> description;
+    std::optional<QString> handle;
+    std::optional<QString> firstName;
+    std::optional<QString> lastName;
+    std::optional<QString> phone;
+};
+
+enum class UserContactPolicy {
+    AnyRegistered,
+    Nobody,
+};
+
+enum class ProfileVisibility {
+    Public,
+    Registered,
+    Members,
+};
+
+struct AccountPrivacySettingsDto {
+    UserContactPolicy chatContact = UserContactPolicy::AnyRegistered;
+    bool allowEmailContact = true;
+    ProfileVisibility profileVisibility = ProfileVisibility::Registered;
+    bool showContributionRolesPublicly = true;
+
+    bool operator==(const AccountPrivacySettingsDto &other) const = default;
+};
+
+enum class SharedContentKind {
+    Media,
+    Files,
+    Links,
+};
+
+struct SharedContentCountsDto {
+    int mediaCount = 0;
+    int filesCount = 0;
+    int linksCount = 0;
+
+    bool operator==(const SharedContentCountsDto &other) const = default;
+};
+
+struct SharedContentItemDto {
+    QString messageId;
+    QString roomId;
+    QString senderId;
+    QString senderName;
+    std::int64_t timestampMs = 0;
+    SharedContentKind kind = SharedContentKind::Media;
+    QString mediaKind;
+    QString mxcUri;
+    QString mimeType;
+    QString filename;
+    int width = 0;
+    int height = 0;
+    std::uint64_t sizeBytes = 0;
+    std::uint64_t durationMs = 0;
+    bool isVoiceNote = false;
+    QString url;
+    QString urlDomain;
+    QString textSnippet;
+};
+
+// Slice 6: Shared Rust Emoji Catalog, Mention Ranker, and Clarity Calls / Screen Share DTOs
+struct EmojiEntryDto {
+    QString emoji;
+    QString category;
+    QString name;
+    QString shortcode;
+    QStringList keywords;
+};
+
+struct EmojiShortcodeQueryDto {
+    bool hasQuery = false;
+    QString query;
+    std::uint32_t startByte = 0;
+    std::uint32_t endByte = 0;
+    std::uint32_t startUtf16 = 0;
+    std::uint32_t endUtf16 = 0;
+};
+
+struct MentionQueryDto {
+    bool hasQuery = false;
+    QString query;
+    std::uint32_t startByte = 0;
+    std::uint32_t endByte = 0;
+    std::uint32_t startUtf16 = 0;
+    std::uint32_t endUtf16 = 0;
+};
+
+struct MentionCandidateDto {
+    bool isRoom = false;
+    QString actorId;
+    QString matrixUserId;
+    QString displayName;
+    QString insertLabel;
+    QString avatarMxc;
+    QString avatarMonogram;
+    std::uint8_t avatarColorIndex = 0;
+};
+
+enum class CallConnectionState {
+    Disconnected,
+    Connecting,
+    Connected,
+    Reconnecting,
+    Failed,
+};
+
+enum class CallSurfaceMode {
+    Hidden,
+    Stage,
+    MinimizedCard,
+};
+
+enum class CallLayoutMode {
+    Grid,
+    Speaker,
+    ShareFocus,
+};
+
+enum class ScreenShareOptimization {
+    SharpText,
+    SmoothVideo,
+};
+
+struct ScreenShareCapabilitiesDto {
+    bool canEnumerateDisplays = true;
+    bool canEnumerateWindows = true;
+    bool canCaptureSystemAudio = true;
+    bool canToggleCursor = true;
+    bool usesSystemPickerPortal = false;
+};
+
+struct ScreenShareOptionsDto {
+    bool includeSystemAudio = false;
+    bool showCursor = true;
+    ScreenShareOptimization optimization = ScreenShareOptimization::SharpText;
+};
+
+struct ScreenShareSourceDto {
+    QString id;
+    QString title;
+    QString kind; // "screen" | "window"
+    QString subtitle;
+    int accentIndex = 0;
+};
+
+struct CallParticipantDto {
+    QString id;
+    QString displayName;
+    QString avatarMxc;
+    QString avatarMonogram;
+    std::uint8_t avatarColorIndex = 0;
+    bool isLocal = false;
+    bool isSpeaking = false;
+    bool isMuted = false;
+    bool hasCamera = false;
+    bool hasScreenShare = false;
+};
+
+struct IncomingCallDto {
+    bool active = false;
+    QString roomId;
+    QString roomTitle;
+    QString callId;
+    QString callerName;
+    QString callerAvatarMxc;
+    QString callerMonogram;
+    std::uint8_t callerColorIndex = 0;
+    bool isVideo = false;
+};
+
+struct CallSessionDto {
+    bool active = false;
+    QString roomId;
+    QString roomTitle;
+    QString callId;
+    CallConnectionState connectionState = CallConnectionState::Disconnected;
+    QString errorMessage;
+    CallSurfaceMode surfaceMode = CallSurfaceMode::Hidden;
+    CallLayoutMode layoutMode = CallLayoutMode::Grid;
+    bool stageExpanded = false;
+    std::int64_t startedAtMs = 0;
+    std::uint64_t elapsedSecs = 0;
+    bool isMicEnabled = true;
+    bool isCameraEnabled = false;
+    bool isScreenSharing = false;
+    QString sharingSourceTitle;
+    ScreenShareOptionsDto shareOptions;
+    QVector<CallParticipantDto> participants;
+    ScreenShareCapabilitiesDto capabilities;
+};
+
+} // namespace alkemio::bridge

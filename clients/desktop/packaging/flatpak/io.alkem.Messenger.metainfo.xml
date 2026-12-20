@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.alkem.Messenger</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>Apache-2.0</project_license>
+  <name>Alkemio</name>
+  <summary>Fast, calm messaging for Alkemio people and communities</summary>
+  <description>
+    <p>
+      Alkemio Messenger is a native desktop client built with Qt 6 and a shared Rust core,
+      delivering fast conversations with people and groups, threads, reactions, media previews,
+      and calls with full Linux desktop portal integration.
+    </p>
+  </description>
+  <launchable type="desktop-id">io.alkem.Messenger.desktop</launchable>
+  <url type="homepage">https://alkem.io</url>
+  <developer id="io.alkem">
+    <name>Alkemio</name>
+  </developer>
+  <content_rating type="oars-1.1">
+    <content_attribute id="social-chat">intense</content_attribute>
+    <content_attribute id="social-audio">intense</content_attribute>
+  </content_rating>
+  <provides>
+    <binary>alkemio-desktop</binary>
+  </provides>
+</component>

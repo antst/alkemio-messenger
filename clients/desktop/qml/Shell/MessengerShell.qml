@@ -1,0 +1,1549 @@
+import QtQuick 6.8
+import QtQuick.Controls
+import QtQuick.Layouts
+import Alkemio.Clarity
+
+// Alkemio Clarity 3-column Desktop Shell backed 100% by canonical ClarityTokens/Strings/Commands/Icons.
+Item {
+    id: root
+
+    property var appController: null
+
+    signal openLightboxRequested(var items, int startIndex)
+    signal openQuickSwitcherRequested()
+    signal openSettingsRequested(string tabId)
+
+    function openSettings(tabId) {
+        openSettingsRequested(tabId || "general")
+    }
+
+    function openNewFolderDialog() {
+        folderEditorDialog.openCreate("")
+    }
+
+    function openEditFolderDialog(folderId) {
+        folderEditorDialog.openEdit(folderId)
+    }
+
+    function showVisualQaReactorAndHover() {
+        qaShowcaseTimer.start()
+    }
+
+    function showVisualQaCustomFolders() {
+        if (root.appController) {
+            root.appController.selectFolder("folder-launch")
+        }
+        Qt.callLater(folderStrip.scrollToEnd)
+    }
+
+    function showVisualQaFolderEditor() {
+        folderEditorDialog.openCreate("room-core-team")
+    }
+
+    function showVisualQaNotificationsFeed() {
+        if (root.appController) {
+            root.appController.activeNavSection = "notifications"
+            root.appController.refreshNotificationsFeed(false)
+        }
+    }
+
+    function showVisualQaContactInfo() {
+        if (root.appController) {
+            root.appController.activeNavSection = "chats"
+            root.appController.selectRoom("room-maya")
+            root.appController.inspectorMode = "info"
+        }
+    }
+
+    function openProfileEditor() {
+        profileEditorDialog.openProfileEditor()
+    }
+
+    function showVisualQaProfileEditor() {
+        if (root.appController) {
+            root.appController.activeNavSection = "chats"
+        }
+        profileEditorDialog.openProfileEditor()
+    }
+
+    function showVisualQaInspectorShared(tabName) {
+        if (root.appController) {
+            root.appController.activeNavSection = "chats"
+            root.appController.selectRoom("room-core-team")
+            root.appController.inspectorMode = "info"
+            root.appController.openSharedContentTab(tabName)
+        }
+    }
+
+    function showVisualQaCallStageGrid() {
+        if (!root.appController) return
+        root.appController.activeNavSection = "chats"
+        root.appController.selectRoom("room-core-team")
+        root.appController.joinRoomCall("room-core-team", false)
+        root.appController.setCallElapsedSecondsForDemo(258)
+    }
+
+    function showVisualQaCallStageShareFocus() {
+        if (!root.appController) return
+        root.appController.activeNavSection = "chats"
+        root.appController.selectRoom("room-core-team")
+        root.appController.joinRoomCall("room-core-team", false)
+        root.appController.setCallElapsedSecondsForDemo(402)
+        root.appController.startScreenShare("screen-1", "Primary Display (2560 × 1440)", true, true, "text")
+    }
+
+    function showVisualQaCallMinimizedAndIncoming() {
+        if (!root.appController) return
+        root.appController.activeNavSection = "chats"
+        root.appController.selectRoom("room-core-team")
+        root.appController.joinRoomCall("room-core-team", false)
+        root.appController.setCallElapsedSecondsForDemo(194)
+        root.appController.minimizeCallStage()
+        root.appController.selectRoom("room-maya")
+        root.appController.triggerIncomingCall(
+            "room-sofia", "Sofia Morales", "Sofia Morales", "SM", 4, true)
+    }
+
+    function showVisualQaRichThread() {
+        if (!root.appController) return
+        root.appController.activeNavSection = "chats"
+        root.appController.selectRoom("room-core-team")
+        root.appController.openThread("msg-core-2")
+    }
+
+    function showVisualQaComposerEmojiMentions() {
+        if (!root.appController) return
+        root.appController.activeNavSection = "chats"
+        root.appController.selectRoom("room-core-team")
+        qaComposerTimer.restart()
+    }
+
+    Timer {
+        id: qaComposerTimer
+        interval: 90
+        repeat: false
+        onTriggered: {
+            mainComposer.triggerMentionForQa("Hey @")
+            mainComposer.openEmojiPickerForQa()
+        }
+    }
+
+    function showVisualQaGroupInfo() {
+        if (root.appController) {
+            root.appController.activeNavSection = "chats"
+            root.appController.selectRoom("room-core-team")
+            root.appController.inspectorMode = "info"
+        }
+    }
+
+    // Invoked exclusively by `--scene reactor` offscreen Visual QA (never started in normal usage).
+    Timer {
+        id: qaShowcaseTimer
+        interval: 90
+        repeat: false
+        onTriggered: {
+            timelineListView.scrollToBottom()
+            const midItem = timelineListView.itemAtIndex(1)
+            const lastItem = timelineListView.itemAtIndex(timelineListView.count - 1)
+            if (midItem) {
+                timelineHoverToolbar.targetMessageId = "msg-maya-2"
+                timelineHoverToolbar.anchorRowY = midItem.mapToItem(timelineListView, 0, 0).y
+                timelineHoverToolbar.anchorRowHeight = midItem.height
+                timelineHoverToolbar.contentTrailingX = midItem.measuredContentTrailingX()
+                timelineHoverToolbar.active = true
+            }
+            // Anchor ReactorFlyout directly to the real measured `🎉 3` pill via ClarityFlyout math!
+            const pillAnchor = lastItem ? lastItem.firstReactionPillItem() : null
+            reactorFlyout.openForPill(pillAnchor || timelineListView, [
+                { emoji: "🎉", displayName: "Maya Lin", isSelf: false, monogram: "ML", colorIndex: 1 },
+                { emoji: "🎉", displayName: "Liam Patel", isSelf: false, monogram: "LP", colorIndex: 2 },
+                { emoji: "🎉", displayName: "Noah Kim", isSelf: false, monogram: "NK", colorIndex: 4 },
+                { emoji: "🔥", displayName: "You", isSelf: true, monogram: "AM", colorIndex: 0 }
+            ], "all")
+        }
+    }
+
+    readonly property bool inspectorOpen: appController && appController.inspectorMode.length > 0
+
+    RowLayout {
+        anchors.fill: parent
+        spacing: 0
+
+        // 1. Left Mode Rail (64 px)
+        Rectangle {
+            Layout.preferredWidth: ClarityTokens.layout_railWidth
+            Layout.fillHeight: true
+            color: ClarityTokens.surfaceRail
+
+            ColumnLayout {
+                anchors.fill: parent
+                anchors.topMargin: ClarityTokens.space_s12
+                anchors.bottomMargin: ClarityTokens.space_s12
+                spacing: ClarityTokens.space_s12
+
+                Rectangle {
+                    Layout.alignment: Qt.AlignHCenter
+                    Layout.preferredWidth: 34
+                    Layout.preferredHeight: 34
+                    radius: ClarityTokens.radius_r10
+                    color: "#FFFFFF"
+                    border.width: Clarity.hairline(Screen.devicePixelRatio)
+                    border.color: ClarityTokens.separator
+
+                    Image {
+                        anchors.centerIn: parent
+                        width: 26
+                        height: 26
+                        source: "qrc:/qt/qml/Alkemio/Clarity/resources/branding/alkemio-icon-512.png"
+                        sourceSize.width: 52
+                        sourceSize.height: 52
+                        fillMode: Image.PreserveAspectFit
+                        smooth: true
+                    }
+                }
+
+                // Chats section pill with effective unread badge
+                Item {
+                    Layout.alignment: Qt.AlignHCenter
+                    Layout.preferredWidth: 44
+                    Layout.preferredHeight: 44
+
+                    ClarityButton {
+                        anchors.fill: parent
+                        variant: "icon"
+                        active: !root.appController || root.appController.activeNavSection === "chats"
+                        cornerRadius: ClarityTokens.radius_r10
+                        iconSource: ClarityIcons.navChats
+                        accessibleLabel: ClarityStrings.navChats
+                        onClicked: if (root.appController) root.appController.activeNavSection = "chats"
+                    }
+
+                    ClarityBadge {
+                        anchors.top: parent.top
+                        anchors.right: parent.right
+                        anchors.topMargin: -2
+                        anchors.rightMargin: -2
+                        count: root.appController ? root.appController.effectiveBadgeCount : 0
+                    }
+                }
+
+                // Alkemio In-App Notifications Feed bell with unread badge (Slice 4 / WP-UI4)
+                Item {
+                    Layout.alignment: Qt.AlignHCenter
+                    Layout.preferredWidth: 44
+                    Layout.preferredHeight: 44
+
+                    ClarityButton {
+                        objectName: "railNotificationsBtn"
+                        anchors.fill: parent
+                        variant: "icon"
+                        active: root.appController && root.appController.activeNavSection === "notifications"
+                        cornerRadius: ClarityTokens.radius_r10
+                        iconSource: ClarityIcons.navActivity
+                        accessibleLabel: ClarityStrings.a11yOpenNotifications
+                        onClicked: if (root.appController) root.appController.activeNavSection = "notifications"
+                    }
+
+                    ClarityBadge {
+                        anchors.top: parent.top
+                        anchors.right: parent.right
+                        anchors.topMargin: -2
+                        anchors.rightMargin: -2
+                        count: (root.appController && root.appController.notifications)
+                               ? root.appController.notifications.unreadCount : 0
+                    }
+                }
+
+                Item { Layout.fillHeight: true }
+
+                ClarityButton {
+                    objectName: "railSettingsBtn"
+                    Layout.alignment: Qt.AlignHCenter
+                    variant: "icon"
+                    iconSource: ClarityIcons.navSettings
+                    accessibleLabel: ClarityStrings.a11yOpenSettings
+                    onClicked: root.openSettings("general")
+                }
+
+                Item {
+                    Layout.alignment: Qt.AlignHCenter
+                    Layout.preferredWidth: 36
+                    Layout.preferredHeight: 36
+
+                    ClarityAvatar {
+                        anchors.centerIn: parent
+                        mxcUri: (root.appController && root.appController.myProfile && root.appController.myProfile.avatarMxcUri)
+                                ? root.appController.myProfile.avatarMxcUri : ""
+                        monogram: (root.appController && root.appController.myProfile && root.appController.myProfile.avatarMonogram)
+                                  ? root.appController.myProfile.avatarMonogram : "AM"
+                        colorIndex: (root.appController && root.appController.myProfile && root.appController.myProfile.avatarColorIndex !== undefined)
+                                    ? root.appController.myProfile.avatarColorIndex : 0
+                        size: ClarityTokens.avatar_compact
+                        online: true
+                        ringColor: ClarityTokens.surfaceRail
+                    }
+
+                    Rectangle {
+                        anchors.fill: parent
+                        radius: width / 2
+                        color: "transparent"
+                        border.width: selfAvatarArea.containsMouse ? 1.5 : 0
+                        border.color: ClarityTokens.accent
+                    }
+
+                    MouseArea {
+                        id: selfAvatarArea
+                        objectName: "railSelfAvatarBtn"
+                        anchors.fill: parent
+                        hoverEnabled: true
+                        cursorShape: Qt.PointingHandCursor
+                        Accessible.role: Accessible.Button
+                        Accessible.name: ClarityStrings.a11yEditProfile
+                        onClicked: root.openProfileEditor()
+                    }
+                }
+            }
+
+            Rectangle {
+                anchors.top: parent.top
+                anchors.bottom: parent.bottom
+                anchors.right: parent.right
+                width: Clarity.hairline(Screen.devicePixelRatio)
+                color: ClarityTokens.separator
+            }
+        }
+
+        // Alkemio In-App Notifications Feed full-pane view when rail bell is active
+        NotificationsFeedPane {
+            visible: root.appController && root.appController.activeNavSection === "notifications"
+            Layout.fillWidth: true
+            Layout.fillHeight: true
+            appController: root.appController
+        }
+
+        // 2-4. Resizable SplitView (Sidebar | Active Canvas | Optional Inspector)
+        SplitView {
+            visible: !root.appController || root.appController.activeNavSection === "chats"
+            Layout.fillWidth: true
+            Layout.fillHeight: true
+            orientation: Qt.Horizontal
+
+            handle: Rectangle {
+                implicitWidth: 1
+                color: ClarityTokens.separator
+            }
+
+            // 2. Contextual Sidebar (280-360 px, default 300 px per Clarity spec)
+            Rectangle {
+                SplitView.minimumWidth: ClarityTokens.layout_sidebarMinWidth
+                SplitView.preferredWidth: ClarityTokens.layout_sidebarDefaultWidth
+                SplitView.maximumWidth: ClarityTokens.layout_sidebarMaxWidth
+                SplitView.fillHeight: true
+                color: ClarityTokens.surfaceSidebar
+
+                ColumnLayout {
+                    anchors.fill: parent
+                    spacing: 0
+
+                    Rectangle {
+                        visible: root.appController && root.appController.syncBannerText.length > 0
+                        Layout.fillWidth: true
+                        Layout.preferredHeight: 28
+                        color: ClarityTokens.warning
+
+                        Text {
+                            anchors.centerIn: parent
+                            text: root.appController ? root.appController.syncBannerText : ""
+                            color: "#FFFFFF"
+                            font.pixelSize: ClarityTokens.fontSize_secondary
+                            font.weight: Font.Medium
+                        }
+                    }
+
+                    // 52 px Sidebar Header
+                    Item {
+                        Layout.fillWidth: true
+                        Layout.preferredHeight: ClarityTokens.layout_headerHeight
+
+                        RowLayout {
+                            anchors.fill: parent
+                            anchors.leftMargin: ClarityTokens.space_s16
+                            anchors.rightMargin: ClarityTokens.space_s12
+                            spacing: ClarityTokens.space_s8
+
+                            Text {
+                                Layout.fillWidth: true
+                                text: ClarityStrings.navChats
+                                color: ClarityTokens.textPrimary
+                                font.pixelSize: ClarityTokens.fontSize_title
+                                font.weight: ClarityTokens.fontWeight_title
+                            }
+
+                            ClarityButton {
+                                variant: "icon"
+                                iconSource: ClarityIcons.actionNewChat
+                                accessibleLabel: ClarityStrings.chatlistNewChat
+                            }
+                        }
+                    }
+
+                    // Search field
+                    Item {
+                        Layout.fillWidth: true
+                        Layout.preferredHeight: 38
+                        Layout.leftMargin: ClarityTokens.space_s12
+                        Layout.rightMargin: ClarityTokens.space_s12
+
+                        TextField {
+                            id: chatSearchField
+                            anchors.left: parent.left
+                            anchors.right: parent.right
+                            anchors.verticalCenter: parent.verticalCenter
+                            height: 30
+                            placeholderText: ClarityStrings.chatlistSearchPlaceholder
+                            color: ClarityTokens.textPrimary
+                            placeholderTextColor: ClarityTokens.textTertiary
+                            font.pixelSize: ClarityTokens.fontSize_bodySmall
+                            leftPadding: ClarityTokens.space_s12
+                            rightPadding: 44
+                            onTextChanged: {
+                                if (root.appController) root.appController.rooms.searchQuery = text
+                            }
+
+                            background: Rectangle {
+                                radius: ClarityTokens.radius_r10
+                                color: ClarityTokens.surfaceRaised
+                                border.width: chatSearchField.activeFocus ? 1.5 : 0
+                                border.color: ClarityTokens.accent
+                            }
+
+                            Text {
+                                anchors.right: parent.right
+                                anchors.rightMargin: ClarityTokens.space_s8
+                                anchors.verticalCenter: parent.verticalCenter
+                                visible: chatSearchField.text.length === 0
+                                text: ClarityCommands.chord_quickSwitcher
+                                color: ClarityTokens.textTertiary
+                                font.pixelSize: ClarityTokens.fontSize_caption
+
+                                MouseArea {
+                                    anchors.fill: parent
+                                    cursorShape: Qt.PointingHandCursor
+                                    onClicked: root.openQuickSwitcherRequested()
+                                }
+                            }
+                        }
+                    }
+
+                    // Data-driven Unified Folder Strip (Built-ins + Custom Chat Folders, Clarity §6.2-§6.3)
+                    FolderStrip {
+                        id: folderStrip
+                        Layout.fillWidth: true
+                        appController: root.appController
+                        onNewFolderRequested: folderEditorDialog.openCreate("")
+                        onEditFolderRequested: (folderId) => folderEditorDialog.openEdit(folderId)
+                    }
+
+                    Rectangle {
+                        Layout.fillWidth: true
+                        Layout.preferredHeight: Clarity.hairline(Screen.devicePixelRatio)
+                        color: ClarityTokens.separator
+                    }
+
+                    // Chat List (60 px rows, 44 px avatar)
+                    ListView {
+                        id: chatListView
+                        Layout.fillWidth: true
+                        Layout.fillHeight: true
+                        clip: true
+                        Accessible.role: Accessible.List
+                        Accessible.name: ClarityStrings.a11yChatList
+                        topMargin: ClarityTokens.space_s4
+                        bottomMargin: ClarityTokens.space_s8
+                        model: root.appController ? root.appController.rooms : null
+
+                        delegate: Item {
+                            id: chatRowDelegate
+                            required property string roomId
+                            required property string title
+                            required property string avatarMxc
+                            required property string avatarMonogram
+                            required property int avatarColorIndex
+                            required property int unreadCount
+                            required property int highlightCount
+                            required property string preview
+                            required property string timestampText
+                            required property bool isPinned
+                            required property bool isMuted
+                            required property bool isMarkedUnread
+                            required property string draftText
+                            required property bool isTyping
+                            required property string typingText
+                            required property bool isOnline
+                            required property bool hasActiveCall
+                            required property var folderIds
+
+                            readonly property bool isSelected: root.appController && root.appController.selectedRoomId === roomId
+
+                            width: ListView.view.width
+                            height: 60
+
+                            Rectangle {
+                                anchors.fill: parent
+                                anchors.leftMargin: ClarityTokens.space_s8
+                                anchors.rightMargin: ClarityTokens.space_s8
+                                anchors.topMargin: 1
+                                anchors.bottomMargin: 1
+                                radius: ClarityTokens.radius_r10
+                                color: chatRowDelegate.isSelected
+                                       ? ClarityTokens.surfaceSelected
+                                       : (rowMouse.containsMouse ? ClarityTokens.surfaceHover : "transparent")
+
+                                RowLayout {
+                                    anchors.fill: parent
+                                    anchors.leftMargin: ClarityTokens.space_s8
+                                    anchors.rightMargin: ClarityTokens.space_s12
+                                    spacing: ClarityTokens.space_s12
+
+                                    ClarityAvatar {
+                                        mxcUri: chatRowDelegate.avatarMxc
+                                        monogram: chatRowDelegate.avatarMonogram
+                                        colorIndex: chatRowDelegate.avatarColorIndex
+                                        size: ClarityTokens.avatar_list
+                                        online: chatRowDelegate.isOnline
+                                        ringColor: ClarityTokens.surfaceSidebar
+                                    }
+
+                                    ColumnLayout {
+                                        Layout.fillWidth: true
+                                        spacing: ClarityTokens.space_s2
+
+                                        RowLayout {
+                                            Layout.fillWidth: true
+                                            spacing: ClarityTokens.space_s4
+
+                                            Text {
+                                                Layout.fillWidth: true
+                                                text: chatRowDelegate.title
+                                                color: ClarityTokens.textPrimary
+                                                font.pixelSize: ClarityTokens.fontSize_rowTitle
+                                                font.weight: ClarityTokens.fontWeight_rowTitle
+                                                elide: Text.ElideRight
+                                            }
+
+                                            ClarityIcon {
+                                                visible: chatRowDelegate.isMuted
+                                                iconUrl: ClarityIcons.actionMute
+                                                size: 13
+                                                color: ClarityTokens.textTertiary
+                                            }
+
+                                            Text {
+                                                text: chatRowDelegate.timestampText
+                                                color: ClarityTokens.textTertiary
+                                                font.pixelSize: ClarityTokens.fontSize_caption
+                                            }
+                                        }
+
+                                        RowLayout {
+                                            Layout.fillWidth: true
+                                            spacing: ClarityTokens.space_s8
+
+                                            readonly property bool showDraft: !chatRowDelegate.hasActiveCall &&
+                                                                              !chatRowDelegate.isTyping &&
+                                                                              chatRowDelegate.draftText.length > 0
+
+                                            RowLayout {
+                                                visible: parent.showDraft
+                                                Layout.fillWidth: true
+                                                spacing: ClarityTokens.space_s4
+
+                                                Text {
+                                                    text: ClarityStrings.chatlistDraftPrefix
+                                                    color: ClarityTokens.danger
+                                                    font.pixelSize: ClarityTokens.fontSize_secondary
+                                                }
+
+                                                Text {
+                                                    Layout.fillWidth: true
+                                                    text: chatRowDelegate.draftText
+                                                    color: ClarityTokens.textSecondary
+                                                    font.pixelSize: ClarityTokens.fontSize_secondary
+                                                    elide: Text.ElideRight
+                                                }
+                                            }
+
+                                            Text {
+                                                visible: !parent.showDraft
+                                                Layout.fillWidth: true
+                                                text: {
+                                                    if (chatRowDelegate.hasActiveCall) return ClarityStrings.chatlistInCall
+                                                    if (chatRowDelegate.isTyping) {
+                                                        return chatRowDelegate.typingText.length > 0
+                                                               ? chatRowDelegate.typingText
+                                                               : ClarityStrings.chatlistTyping
+                                                    }
+                                                    return chatRowDelegate.preview
+                                                }
+                                                color: {
+                                                    if (chatRowDelegate.hasActiveCall) return ClarityTokens.success
+                                                    if (chatRowDelegate.isTyping) return ClarityTokens.accent
+                                                    if (chatRowDelegate.unreadCount > 0 && !chatRowDelegate.isMuted) return ClarityTokens.textPrimary
+                                                    return ClarityTokens.textSecondary
+                                                }
+                                                font.pixelSize: ClarityTokens.fontSize_secondary
+                                                elide: Text.ElideRight
+                                            }
+
+                                            ClarityBadge {
+                                                visible: chatRowDelegate.highlightCount > 0
+                                                customText: "@"
+                                            }
+
+                                            ClarityBadge {
+                                                count: chatRowDelegate.unreadCount
+                                                muted: chatRowDelegate.isMuted
+                                                dotOnly: chatRowDelegate.unreadCount === 0 && chatRowDelegate.isMarkedUnread
+                                            }
+
+                                            ClarityIcon {
+                                                visible: chatRowDelegate.isPinned && chatRowDelegate.unreadCount === 0 && !chatRowDelegate.isMarkedUnread
+                                                iconUrl: ClarityIcons.actionPin
+                                                size: 13
+                                                color: ClarityTokens.textTertiary
+                                            }
+                                        }
+                                    }
+                                }
+
+                                MouseArea {
+                                    id: rowMouse
+                                    anchors.fill: parent
+                                    hoverEnabled: true
+                                    acceptedButtons: Qt.LeftButton | Qt.RightButton
+                                    onClicked: (mouse) => {
+                                        if (mouse.button === Qt.RightButton) {
+                                            chatRowContextMenu.openForRoom(
+                                                chatRowDelegate,
+                                                chatRowDelegate.roomId,
+                                                chatRowDelegate.folderIds || []
+                                            )
+                                        } else if (root.appController) {
+                                            root.appController.selectRoom(chatRowDelegate.roomId)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        // Calm empty-folder / empty-list state (Clarity §6.5)
+                        Column {
+                            visible: chatListView.count === 0
+                            anchors.centerIn: parent
+                            width: Math.min(220, parent.width - ClarityTokens.space_s32)
+                            spacing: ClarityTokens.space_s8
+
+                            Text {
+                                width: parent.width
+                                horizontalAlignment: Text.AlignHCenter
+                                wrapMode: Text.Wrap
+                                text: {
+                                    const fid = root.appController ? root.appController.selectedFolderId : "all"
+                                    if (fid === "unread") return ClarityStrings.chatlistEmptyUnread
+                                    if (fid === "people") return ClarityStrings.chatlistEmptyPeople
+                                    if (fid === "groups") return ClarityStrings.chatlistEmptyGroups
+                                    if (fid === "all") return ClarityStrings.chatlistEmptyAll
+                                    return ClarityStrings.foldersEmptyTitle
+                                }
+                                color: ClarityTokens.textPrimary
+                                font.pixelSize: ClarityTokens.fontSize_bodySmall
+                                font.weight: Font.Medium
+                            }
+
+                            Text {
+                                visible: root.appController &&
+                                         ["all", "unread", "people", "groups"].indexOf(root.appController.selectedFolderId) < 0
+                                width: parent.width
+                                horizontalAlignment: Text.AlignHCenter
+                                wrapMode: Text.Wrap
+                                text: ClarityStrings.foldersEmptyBody
+                                color: ClarityTokens.textSecondary
+                                font.pixelSize: ClarityTokens.fontSize_secondary
+                            }
+                        }
+                    }
+
+                    // Compact Minimized Call Card pinned to bottom of chat sidebar (survives room switches)
+                    MinimizedCallCard {
+                        objectName: "sidebarMinimizedCallCard"
+                        Layout.fillWidth: true
+                        Layout.margins: visible ? ClarityTokens.space_s8 : 0
+                        appController: root.appController
+                    }
+                }
+            }
+
+            // 3. Active Chat Canvas (Flexible, 680 px reading measure)
+            Rectangle {
+                SplitView.fillWidth: true
+                SplitView.minimumWidth: 420
+                SplitView.fillHeight: true
+                color: ClarityTokens.surfaceCanvas
+
+                ColumnLayout {
+                    anchors.fill: parent
+                    spacing: 0
+
+                    // 52 px Chat Header
+                    Item {
+                        Layout.fillWidth: true
+                        Layout.preferredHeight: ClarityTokens.layout_headerHeight
+
+                        RowLayout {
+                            anchors.fill: parent
+                            anchors.leftMargin: ClarityTokens.space_s16
+                            anchors.rightMargin: ClarityTokens.space_s12
+                            spacing: ClarityTokens.space_s12
+
+                            ClarityAvatar {
+                                monogram: root.appController ? root.appController.selectedRoomMonogram : ""
+                                colorIndex: root.appController ? root.appController.selectedRoomColorIndex : 0
+                                size: ClarityTokens.avatar_message
+                                online: root.appController ? root.appController.selectedRoomIsOnline : false
+                                ringColor: ClarityTokens.surfaceCanvas
+                            }
+
+                            ColumnLayout {
+                                Layout.fillWidth: true
+                                spacing: 1
+
+                                Text {
+                                    Layout.fillWidth: true
+                                    text: root.appController ? root.appController.selectedRoomTitle : ""
+                                    color: ClarityTokens.textPrimary
+                                    font.pixelSize: ClarityTokens.fontSize_title
+                                    font.weight: ClarityTokens.fontWeight_title
+                                    elide: Text.ElideRight
+                                }
+
+                                Text {
+                                    visible: text.length > 0
+                                    Layout.fillWidth: true
+                                    text: root.appController ? root.appController.selectedRoomSubtitle : ""
+                                    color: ClarityTokens.textSecondary
+                                    font.pixelSize: ClarityTokens.fontSize_secondary
+                                    elide: Text.ElideRight
+                                }
+                            }
+
+                            ClarityButton {
+                                objectName: "headerVoiceCallBtn"
+                                visible: root.appController && root.appController.selectedRoomCanStartCall &&
+                                         (!root.appController.selectedRoomHasActiveCall || (root.appController.hasActiveCall && root.appController.callRoomId === root.appController.selectedRoomId))
+                                variant: "icon"
+                                iconSource: ClarityIcons.callPhone
+                                accessibleLabel: ClarityStrings.a11yStartVoiceCall
+                                onClicked: if (root.appController) root.appController.startVoiceCall()
+                            }
+
+                            ClarityButton {
+                                objectName: "headerVideoCallBtn"
+                                visible: root.appController && root.appController.selectedRoomCanStartCall &&
+                                         (!root.appController.selectedRoomHasActiveCall || (root.appController.hasActiveCall && root.appController.callRoomId === root.appController.selectedRoomId))
+                                variant: "icon"
+                                iconSource: ClarityIcons.callVideo
+                                accessibleLabel: ClarityStrings.a11yStartVideoCall
+                                onClicked: if (root.appController) root.appController.startVideoCall()
+                            }
+
+                            ClarityButton {
+                                variant: "icon"
+                                iconSource: ClarityIcons.actionSearch
+                                active: root.appController && root.appController.inspectorMode === "search"
+                                accessibleLabel: ClarityStrings.a11ySearchInChat
+                                onClicked: if (root.appController) root.appController.toggleInspector("search")
+                            }
+
+                            ClarityButton {
+                                variant: "icon"
+                                iconSource: ClarityIcons.messageInfo
+                                active: root.appController && root.appController.inspectorMode === "info"
+                                accessibleLabel: ClarityStrings.a11yToggleInspector
+                                onClicked: if (root.appController) root.appController.toggleInspector("info")
+                            }
+                        }
+
+                        Rectangle {
+                            anchors.left: parent.left
+                            anchors.right: parent.right
+                            anchors.bottom: parent.bottom
+                            height: Clarity.hairline(Screen.devicePixelRatio)
+                            color: ClarityTokens.separator
+                        }
+                    }
+
+                    // Calm 36 px Active Call Strip (ONLY shown when NOT already joined to this room's call & Stage is hidden)
+                    Rectangle {
+                        objectName: "roomHeaderCallBanner"
+                        visible: Boolean(root.appController && root.appController.selectedRoomHasActiveCall &&
+                                         root.appController.callSurfaceMode !== "stage" &&
+                                         !(root.appController.hasActiveCall && root.appController.callRoomId === root.appController.selectedRoomId))
+                        Layout.fillWidth: true
+                        Layout.preferredHeight: 36
+                        color: Qt.rgba(ClarityTokens.success.r, ClarityTokens.success.g, ClarityTokens.success.b, 0.10)
+
+                        RowLayout {
+                            anchors.fill: parent
+                            anchors.leftMargin: ClarityTokens.space_s16
+                            anchors.rightMargin: ClarityTokens.space_s16
+                            spacing: ClarityTokens.space_s12
+
+                            ClarityIcon {
+                                iconUrl: ClarityIcons.callPhone
+                                size: 15
+                                color: ClarityTokens.success
+                            }
+
+                            Text {
+                                Layout.fillWidth: true
+                                text: root.appController ? root.appController.selectedRoomCallSummary : ""
+                                color: ClarityTokens.textPrimary
+                                font.pixelSize: ClarityTokens.fontSize_bodySmall
+                                font.weight: Font.Medium
+                                elide: Text.ElideRight
+                            }
+
+                            ClarityButton {
+                                variant: "secondary"
+                                implicitHeight: 26
+                                text: "Join"
+                                onClicked: {
+                                    if (root.appController) {
+                                        root.appController.joinRoomCall(root.appController.selectedRoomId, false)
+                                    }
+                                }
+                            }
+                        }
+
+                        Rectangle {
+                            anchors.left: parent.left
+                            anchors.right: parent.right
+                            anchors.bottom: parent.bottom
+                            height: Clarity.hairline(Screen.devicePixelRatio)
+                            color: ClarityTokens.separator
+                        }
+                    }
+
+                    // Virtualised Flat-Grouped Timeline + timeline-level HoverToolbar & ReactorFlyout
+                    Item {
+                        Layout.fillWidth: true
+                        Layout.fillHeight: true
+
+                        ListView {
+                            id: timelineListView
+                            objectName: "timelineListView"
+                            anchors.fill: parent
+                            clip: true
+                            cacheBuffer: 1600
+                            Accessible.role: Accessible.List
+                            Accessible.name: ClarityStrings.a11yMessageTimeline
+                            topMargin: ClarityTokens.space_s12
+                            bottomMargin: 0
+                            footer: Item { width: 1; height: ClarityTokens.space_s16 }
+                            model: root.appController ? root.appController.timeline : null
+                            onContentYChanged: timelineHoverToolbar.hideImmediately()
+
+                            property bool pinnedToBottom: true
+                            property bool _adjustingGeometry: false
+
+                            function updateBottomAnchor() {
+                                const desired = Math.max(ClarityTokens.space_s12, height - contentHeight)
+                                if (Math.abs(topMargin - desired) > 0.5) {
+                                    _adjustingGeometry = true
+                                    topMargin = desired
+                                    _adjustingGeometry = false
+                                }
+                            }
+
+                            function pinIfSticky() {
+                                updateBottomAnchor()
+                                if (pinnedToBottom && count > 0) {
+                                    _adjustingGeometry = true
+                                    positionViewAtEnd()
+                                    _adjustingGeometry = false
+                                }
+                            }
+
+                            function scrollToBottom() {
+                                pinnedToBottom = true
+                                pinIfSticky()
+                            }
+
+                            onDraggingVerticallyChanged: {
+                                if (!draggingVertically && !_adjustingGeometry) {
+                                    pinnedToBottom = atYEnd
+                                }
+                            }
+                            onMovementEnded: {
+                                if (!_adjustingGeometry) {
+                                    pinnedToBottom = atYEnd
+                                }
+                            }
+
+                            ScrollBar.vertical: ScrollBar {
+                                id: timelineScrollBar
+                                policy: ScrollBar.AsNeeded
+                                onPositionChanged: {
+                                    if (pressed && !timelineListView._adjustingGeometry) {
+                                        timelineListView.pinnedToBottom = timelineListView.atYEnd
+                                    }
+                                }
+                            }
+
+                            Keys.onPressed: (event) => {
+                                if (event.key === Qt.Key_PageUp || event.key === Qt.Key_Up || event.key === Qt.Key_Home) {
+                                    timelineListView.pinnedToBottom = false
+                                } else if (event.key === Qt.Key_End) {
+                                    timelineListView.scrollToBottom()
+                                }
+                            }
+
+                            WheelHandler {
+                                onWheel: (event) => {
+                                    if (event.angleDelta.y > 0) {
+                                        timelineListView.pinnedToBottom = false
+                                    } else if (event.angleDelta.y < 0 && timelineListView.atYEnd) {
+                                        timelineListView.pinnedToBottom = true
+                                    }
+                                    event.accepted = false
+                                }
+                            }
+
+                            onCountChanged: Qt.callLater(pinIfSticky)
+                            onHeightChanged: pinIfSticky()
+                            onWidthChanged: Qt.callLater(pinIfSticky)
+                            onContentHeightChanged: Qt.callLater(pinIfSticky)
+                            Component.onCompleted: Qt.callLater(scrollToBottom)
+
+                            Connections {
+                                target: root.appController
+                                function onSelectedRoomChanged() {
+                                    Qt.callLater(timelineListView.scrollToBottom)
+                                }
+                            }
+
+                            delegate: Item {
+                                id: msgDelegate
+                                function firstReactionPillItem() {
+                                    return reactionRepeater.count > 0 ? reactionRepeater.itemAt(0) : null
+                                }
+                                function measuredContentTrailingX() {
+                                    const contentW = Math.max(msgHeaderRow.implicitWidth, msgBodyText.paintedWidth)
+                                    return ClarityTokens.layout_timelineHorizontalPadding +
+                                           ClarityTokens.avatar_message + ClarityTokens.space_s12 + contentW
+                                }
+                                required property string messageId
+                                required property string senderName
+                                required property string senderAvatarMxc
+                                required property string senderAvatarMonogram
+                                required property int senderAvatarColorIndex
+                                required property string timeText
+                                required property string bodyPlain
+                                required property string mediaMxcUri
+                                required property string mediaFriendlyLabel
+                                required property string mediaFilename
+                                required property string mediaKind
+                                required property string mediaPreviewSource
+                                required property int mediaWidth
+                                required property int mediaHeight
+                                required property double mediaSizeBytes
+                                required property double mediaDurationMs
+                                required property bool isVoiceNote
+                                required property bool isEdited
+                                required property bool mentionsMe
+                                required property int threadReplyCount
+                                required property var reactions
+                                required property bool isGroupStart
+                                required property bool showDateSeparator
+                                required property string dateLabel
+                                required property bool showUnreadDivider
+
+                                width: ListView.view.width
+                                implicitHeight: msgCol.implicitHeight
+                                height: implicitHeight
+
+                                Column {
+                                    id: msgCol
+                                    width: parent.width
+
+                                    Item {
+                                        visible: msgDelegate.showDateSeparator
+                                        width: parent.width
+                                        height: 32
+
+                                        Rectangle {
+                                            anchors.centerIn: parent
+                                            radius: height / 2
+                                            color: ClarityTokens.surfaceRaised
+                                            implicitHeight: 22
+                                            implicitWidth: dateTxt.implicitWidth + ClarityTokens.space_s16
+
+                                            Text {
+                                                id: dateTxt
+                                                anchors.centerIn: parent
+                                                text: msgDelegate.dateLabel
+                                                color: ClarityTokens.textSecondary
+                                                font.pixelSize: ClarityTokens.fontSize_caption
+                                                font.weight: ClarityTokens.fontWeight_caption
+                                            }
+                                        }
+                                    }
+
+                                    Item {
+                                        visible: msgDelegate.showUnreadDivider
+                                        width: parent.width
+                                        height: 24
+
+                                        RowLayout {
+                                            anchors.fill: parent
+                                            anchors.leftMargin: ClarityTokens.layout_timelineHorizontalPadding
+                                            anchors.rightMargin: ClarityTokens.layout_timelineHorizontalPadding
+                                            spacing: ClarityTokens.space_s8
+
+                                            Rectangle {
+                                                Layout.fillWidth: true
+                                                Layout.preferredHeight: Clarity.hairline(Screen.devicePixelRatio)
+                                                color: ClarityTokens.accent
+                                            }
+
+                                            Text {
+                                                text: ClarityStrings.timelineNewMessages
+                                                color: ClarityTokens.accent
+                                                font.pixelSize: ClarityTokens.fontSize_caption
+                                                font.weight: ClarityTokens.fontWeight_caption
+                                            }
+                                        }
+                                    }
+
+                                    Rectangle {
+                                        width: parent.width
+                                        implicitHeight: rowBody.implicitHeight + (msgDelegate.isGroupStart ? ClarityTokens.space_s12 : ClarityTokens.space_s2) + ClarityTokens.space_s4
+                                        height: implicitHeight
+                                        color: msgDelegate.mentionsMe
+                                               ? Qt.rgba(ClarityTokens.accent.r, ClarityTokens.accent.g, ClarityTokens.accent.b, 0.08)
+                                               : (msgHover.hovered ? ClarityTokens.surfaceHover : "transparent")
+
+                                        HoverHandler {
+                                            id: msgHover
+                                            onHoveredChanged: {
+                                                if (hovered) {
+                                                    const pt = parent.mapToItem(timelineListView, 0, 0)
+                                                    timelineHoverToolbar.requestShow(
+                                                        msgDelegate.messageId,
+                                                        pt.y,
+                                                        parent.height,
+                                                        msgDelegate.measuredContentTrailingX())
+                                                } else {
+                                                    timelineHoverToolbar.requestHide(msgDelegate.messageId)
+                                                }
+                                            }
+                                        }
+
+                                        TapHandler {
+                                            acceptedButtons: Qt.RightButton
+                                            onTapped: {
+                                                if (!root.appController) return
+                                                const info = root.appController.timeline.messageInfo(msgDelegate.messageId)
+                                                if (info && info.messageId) {
+                                                    messageMoreMenu.openForMessage(parent, info)
+                                                }
+                                            }
+                                        }
+
+                                        Rectangle {
+                                            visible: msgDelegate.mentionsMe
+                                            anchors.left: parent.left
+                                            anchors.top: parent.top
+                                            anchors.bottom: parent.bottom
+                                            width: 2
+                                            color: ClarityTokens.accent
+                                        }
+
+                                        // Fluid 100% pane width inside 20 px horizontal padding (ADR-0013)
+                                        Row {
+                                            id: rowBody
+                                            x: ClarityTokens.layout_timelineHorizontalPadding
+                                            y: msgDelegate.isGroupStart ? ClarityTokens.space_s12 : ClarityTokens.space_s2
+                                            width: Math.max(0, parent.width - ClarityTokens.layout_timelineHorizontalPadding * 2)
+                                            spacing: ClarityTokens.space_s12
+
+                                            Item {
+                                                width: ClarityTokens.avatar_message
+                                                height: msgDelegate.isGroupStart ? ClarityTokens.avatar_message : ClarityTokens.lineHeight_body
+
+                                                ClarityAvatar {
+                                                    visible: msgDelegate.isGroupStart
+                                                    anchors.top: parent.top
+                                                    mxcUri: msgDelegate.senderAvatarMxc
+                                                    monogram: msgDelegate.senderAvatarMonogram
+                                                    colorIndex: msgDelegate.senderAvatarColorIndex
+                                                    size: ClarityTokens.avatar_message
+                                                    ringColor: ClarityTokens.surfaceCanvas
+                                                }
+
+                                                Text {
+                                                    visible: !msgDelegate.isGroupStart && msgHover.hovered
+                                                    anchors.right: parent.right
+                                                    anchors.verticalCenter: parent.verticalCenter
+                                                    text: msgDelegate.timeText
+                                                    color: ClarityTokens.textTertiary
+                                                    font.pixelSize: ClarityTokens.fontSize_caption
+                                                }
+                                            }
+
+                                            Column {
+                                                id: msgBodyCol
+                                                width: Math.max(0, parent.width - ClarityTokens.avatar_message - ClarityTokens.space_s12)
+                                                spacing: ClarityTokens.space_s4
+
+                                                Row {
+                                                    id: msgHeaderRow
+                                                    visible: msgDelegate.isGroupStart
+                                                    spacing: ClarityTokens.space_s8
+
+                                                    Text {
+                                                        text: msgDelegate.senderName
+                                                        color: ClarityTokens.textPrimary
+                                                        font.pixelSize: ClarityTokens.fontSize_rowTitle
+                                                        font.weight: ClarityTokens.fontWeight_rowTitle
+                                                    }
+
+                                                    Text {
+                                                        anchors.baseline: parent.children[0].baseline
+                                                        text: msgDelegate.timeText
+                                                        color: ClarityTokens.textSecondary
+                                                        font.pixelSize: ClarityTokens.fontSize_caption
+                                                    }
+                                                }
+
+                                                Text {
+                                                    id: msgBodyText
+                                                    visible: text.length > 0
+                                                    width: parent.width
+                                                    text: {
+                                                        // Never duplicate attachment filename as caption (Clarity §3.5 / WP-UI1)
+                                                        if (msgDelegate.mediaKind.length > 0 &&
+                                                            msgDelegate.mediaFilename.length > 0 &&
+                                                            msgDelegate.bodyPlain.trim() === msgDelegate.mediaFilename.trim()) {
+                                                            return ""
+                                                        }
+                                                        if (msgDelegate.bodyPlain.length === 0) return ""
+                                                        return msgDelegate.isEdited
+                                                               ? (msgDelegate.bodyPlain + " " + ClarityStrings.timelineEdited)
+                                                               : msgDelegate.bodyPlain
+                                                    }
+                                                    color: ClarityTokens.textPrimary
+                                                    font.pixelSize: ClarityTokens.fontSize_body
+                                                    lineHeight: ClarityTokens.lineHeight_body
+                                                    lineHeightMode: Text.FixedHeight
+                                                    wrapMode: Text.Wrap
+                                                }
+
+                                                MediaCard {
+                                                    visible: msgDelegate.mediaKind.length > 0
+                                                    mediaId: msgDelegate.messageId
+                                                    mediaKind: msgDelegate.mediaKind
+                                                    cornerBackgroundColor: msgHover.hovered ? ClarityTokens.surfaceHover : ClarityTokens.surfaceCanvas
+                                                    mediaSource: msgDelegate.mediaMxcUri.length > 0
+                                                                 ? ("image://alkemio-media/" + encodeURIComponent(msgDelegate.mediaMxcUri))
+                                                                 : msgDelegate.mediaPreviewSource
+                                                    previewSource: msgDelegate.mediaPreviewSource
+                                                    filename: msgDelegate.mediaFilename
+                                                    friendlyLabel: msgDelegate.mediaFriendlyLabel
+                                                    isVoiceNote: msgDelegate.isVoiceNote
+                                                    mediaWidth: msgDelegate.mediaWidth
+                                                    mediaHeight: msgDelegate.mediaHeight
+                                                    sizeBytes: msgDelegate.mediaSizeBytes
+                                                    durationMs: msgDelegate.mediaDurationMs
+                                                    onOpenLightboxRequested: {
+                                                        root.openLightboxRequested([{
+                                                            mediaKind: msgDelegate.mediaKind,
+                                                            source: msgDelegate.mediaPreviewSource,
+                                                            width: msgDelegate.mediaWidth,
+                                                            height: msgDelegate.mediaHeight,
+                                                            senderName: msgDelegate.senderName,
+                                                            senderMonogram: msgDelegate.senderAvatarMonogram,
+                                                            senderColorIndex: msgDelegate.senderAvatarColorIndex,
+                                                            dateText: msgDelegate.timeText,
+                                                            caption: msgDelegate.bodyPlain
+                                                        }], 0)
+                                                    }
+                                                }
+
+                                                Flow {
+                                                    visible: msgDelegate.reactions && msgDelegate.reactions.length > 0
+                                                    width: parent.width
+                                                    spacing: ClarityTokens.space_s4
+
+                                                    Repeater {
+                                                        id: reactionRepeater
+                                                        model: msgDelegate.reactions
+
+                                                        ClarityPill {
+                                                            id: reactionPillBtn
+                                                            emoji: modelData.key
+                                                            badgeCount: modelData.count
+                                                            ownReaction: modelData.reactedByMe
+                                                            onClicked: {
+                                                                if (root.appController) {
+                                                                    root.appController.toggleReaction(msgDelegate.messageId, modelData.key)
+                                                                }
+                                                            }
+
+                                                            TapHandler {
+                                                                acceptedButtons: Qt.RightButton
+                                                                onTapped: {
+                                                                    const allItems = []
+                                                                    const rxList = msgDelegate.reactions || []
+                                                                    for (let i = 0; i < rxList.length; ++i) {
+                                                                        const names = rxList[i].sampleNames || []
+                                                                        for (let j = 0; j < names.length; ++j) {
+                                                                            allItems.push({
+                                                                                emoji: rxList[i].key,
+                                                                                displayName: names[j],
+                                                                                isSelf: names[j] === "You",
+                                                                                monogram: names[j].slice(0, 2).toUpperCase(),
+                                                                                colorIndex: (i + j) % 8
+                                                                            })
+                                                                        }
+                                                                    }
+                                                                    reactorFlyout.openForPill(reactionPillBtn, allItems, modelData.key)
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        HoverToolbar {
+                            id: timelineHoverToolbar
+                            quickEmojis: {
+                                const list = root.appController ? root.appController.topReactionEmojis : []
+                                return list && list.length > 0
+                                    ? list.slice(0, 3)
+                                    : ["\uD83D\uDC4D", "\u2764\uFE0F", "\uD83D\uDE02"]
+                            }
+                            onReactionPicked: (messageId, emoji) => {
+                                if (root.appController) root.appController.toggleReaction(messageId, emoji)
+                            }
+                            onAddReactionRequested: (messageId, anchorItem) => {
+                                reactionEmojiPicker.targetMessageId = messageId
+                                reactionEmojiPicker.openPicker(anchorItem)
+                            }
+                            onReplyRequested: (messageId) => {
+                                if (!root.appController) return
+                                const info = root.appController.timeline.messageInfo(messageId)
+                                if (info && info.messageId) {
+                                    root.appController.startReply(info.messageId, info.senderName || "", info.bodyPlain || "")
+                                    mainComposer.focusInput()
+                                }
+                            }
+                            onThreadRequested: (messageId) => {
+                                if (root.appController) root.appController.openThread(messageId)
+                            }
+                            onMoreRequested: (messageId, anchorItem) => {
+                                if (!root.appController) return
+                                const info = root.appController.timeline.messageInfo(messageId)
+                                if (info && info.messageId) {
+                                    messageMoreMenu.openForMessage(anchorItem, info)
+                                }
+                            }
+                        }
+
+                        ReactorFlyout {
+                            id: reactorFlyout
+                        }
+
+                        // Right-click & "More" message context menu with zero-travel quick-reaction strip
+                        ClarityFlyout {
+                            id: messageMoreMenu
+                            width: 248
+                            property var targetInfo: ({})
+
+                            function openForMessage(anchorItem, info) {
+                                targetInfo = info || {}
+                                openAnchoredTo(anchorItem)
+                            }
+
+                            ColumnLayout {
+                                width: parent.width
+                                spacing: ClarityTokens.space_s4
+
+                                // Zero-travel quick-reaction strip at top of message context menu
+                                RowLayout {
+                                    Layout.fillWidth: true
+                                    spacing: ClarityTokens.space_s2
+
+                                    Repeater {
+                                        model: {
+                                            const list = root.appController ? root.appController.topReactionEmojis : []
+                                            return list && list.length > 0
+                                                ? list.slice(0, 6)
+                                                : ["\uD83D\uDC4D", "\u2764\uFE0F", "\uD83D\uDE02", "\uD83C\uDF89", "\uD83D\uDC40", "\uD83D\uDD25"]
+                                        }
+
+                                        ClarityButton {
+                                            required property string modelData
+                                            variant: "icon"
+                                            isEmoji: true
+                                            implicitWidth: 30
+                                            implicitHeight: 30
+                                            text: modelData
+                                            accessibleLabel: ClarityStrings.timelineReactionsAdd + " " + modelData
+                                            onClicked: {
+                                                if (root.appController && messageMoreMenu.targetInfo.messageId) {
+                                                    root.appController.toggleReaction(messageMoreMenu.targetInfo.messageId, modelData)
+                                                }
+                                                messageMoreMenu.close()
+                                            }
+                                        }
+                                    }
+
+                                    ClarityButton {
+                                        id: moreMenuEmojiBtn
+                                        variant: "icon"
+                                        implicitWidth: 30
+                                        implicitHeight: 30
+                                        iconSource: ClarityIcons.actionPlus
+                                        accessibleLabel: ClarityStrings.a11yChooseEmoji
+                                        onClicked: {
+                                            const mid = messageMoreMenu.targetInfo.messageId || ""
+                                            messageMoreMenu.close()
+                                            if (mid.length > 0) {
+                                                reactionEmojiPicker.targetMessageId = mid
+                                                reactionEmojiPicker.openPicker(timelineListView)
+                                            }
+                                        }
+                                    }
+                                }
+
+                                Rectangle {
+                                    Layout.fillWidth: true
+                                    height: Clarity.hairline(Screen.devicePixelRatio)
+                                    color: ClarityTokens.separator
+                                }
+
+                                ClarityButton {
+                                    Layout.fillWidth: true
+                                    variant: "ghost"
+                                    implicitHeight: 32
+                                    iconSource: ClarityIcons.messageReply
+                                    text: ClarityStrings.timelineReply
+                                    onClicked: {
+                                        messageMoreMenu.close()
+                                        if (root.appController && messageMoreMenu.targetInfo.messageId) {
+                                            root.appController.startReply(
+                                                messageMoreMenu.targetInfo.messageId,
+                                                messageMoreMenu.targetInfo.senderName || "",
+                                                messageMoreMenu.targetInfo.bodyPlain || "")
+                                            mainComposer.focusInput()
+                                        }
+                                    }
+                                }
+
+                                ClarityButton {
+                                    visible: Boolean(messageMoreMenu.targetInfo.isSelf)
+                                    Layout.fillWidth: true
+                                    variant: "ghost"
+                                    implicitHeight: 32
+                                    iconSource: ClarityIcons.messageEdit
+                                    text: ClarityStrings.timelineEditMessage
+                                    onClicked: {
+                                        messageMoreMenu.close()
+                                        if (root.appController && messageMoreMenu.targetInfo.messageId) {
+                                            root.appController.startEdit(
+                                                messageMoreMenu.targetInfo.messageId,
+                                                messageMoreMenu.targetInfo.bodyPlain || "")
+                                            mainComposer.focusInput()
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // Unified ComposerBar (Clarity §3.8: reply/edit strip, attachments, @mentions)
+                    ComposerBar {
+                        id: mainComposer
+                        Layout.fillWidth: true
+                        appController: root.appController
+                        placeholderText: root.appController && root.appController.selectedRoomTitle.length > 0
+                                         ? ClarityStrings.format(ClarityStrings.composerPlaceholderChat, { name: root.appController.selectedRoomTitle })
+                                         : ClarityStrings.composerPlaceholderChat
+                    }
+                }
+            }
+
+            // 4. Optional Collapsible Trailing Inspector (Contact Info / Group Info OR Rich Thread)
+            ChatInfoInspector {
+                visible: root.inspectorOpen && (!root.appController || root.appController.inspectorMode !== "thread")
+                SplitView.minimumWidth: ClarityTokens.layout_inspectorMinWidth
+                SplitView.preferredWidth: ClarityTokens.layout_inspectorDefaultWidth
+                SplitView.maximumWidth: ClarityTokens.layout_inspectorMaxWidth
+                SplitView.fillHeight: true
+                appController: root.appController
+                onOpenNewFolderRequested: (rid) => folderEditorDialog.openCreate(rid)
+                onSearchInChatRequested: if (root.appController) root.appController.inspectorMode = "search"
+                onOpenLightboxRequested: (items, idx) => root.openLightboxRequested(items, idx)
+                onJumpToMessageRequested: (msgId) => {
+                    if (!root.appController || !msgId || msgId.length === 0) return
+                    const idx = root.appController.timeline.indexOfMessage(msgId)
+                    if (idx >= 0) {
+                        timelineListView.pinnedToBottom = false
+                        timelineListView.positionViewAtIndex(idx, ListView.Center)
+                    }
+                }
+            }
+
+            ThreadInspector {
+                objectName: "threadInspectorPane"
+                visible: Boolean(root.appController && root.appController.inspectorMode === "thread")
+                SplitView.minimumWidth: ClarityTokens.layout_inspectorMinWidth
+                SplitView.preferredWidth: ClarityTokens.layout_inspectorDefaultWidth
+                SplitView.maximumWidth: ClarityTokens.layout_inspectorMaxWidth
+                SplitView.fillHeight: true
+                appController: root.appController
+                onOpenLightboxRequested: (items, idx) => root.openLightboxRequested(items, idx)
+            }
+        }
+    }
+
+    // Full-window Calls Stage overlay (Single Call Surface via Rust resolve_call_surface)
+    CallStage {
+        id: callStageOverlay
+        objectName: "callStageOverlay"
+        anchors.fill: parent
+        appController: root.appController
+        onOpenScreenSharePickerRequested: screenSharePicker.openPicker()
+    }
+
+    // Floating top-right Incoming Call Card
+    IncomingCallCard {
+        id: incomingCallCard
+        objectName: "incomingCallCard"
+        anchors.top: parent.top
+        anchors.right: parent.right
+        anchors.topMargin: ClarityTokens.space_s16
+        anchors.rightMargin: ClarityTokens.space_s16
+        appController: root.appController
+    }
+
+    // 2-Step Capability-Flagged Screen Share Picker Dialog
+    ScreenSharePickerDialog {
+        id: screenSharePicker
+        objectName: "screenSharePickerDialog"
+        appController: root.appController
+    }
+
+    // Full 2,295-emoji Rust Catalog picker for message reactions
+    EmojiPickerPopover {
+        id: reactionEmojiPicker
+        property string targetMessageId: ""
+        appController: root.appController
+        onEmojiSelected: (emoji) => {
+            if (root.appController && targetMessageId.length > 0 && emoji.length > 0) {
+                root.appController.toggleReaction(targetMessageId, emoji)
+            }
+        }
+    }
+
+    // Right-click Chat Row -> "Add to Folder" context menu (Clarity §6.5)
+    ClarityFlyout {
+        id: chatRowContextMenu
+        width: 230
+
+        property string targetRoomId: ""
+        property var targetFolderIds: []
+        property var customFolders: []
+
+        function openForRoom(anchorItem, roomId, folderIds) {
+            targetRoomId = roomId
+            targetFolderIds = folderIds || []
+            customFolders = root.appController ? root.appController.folders.customFoldersList() : []
+            openAnchoredTo(anchorItem)
+        }
+
+        ColumnLayout {
+            width: parent.width
+            spacing: ClarityTokens.space_s4
+
+            Text {
+                Layout.fillWidth: true
+                Layout.leftMargin: ClarityTokens.space_s4
+                text: ClarityStrings.foldersAddToFolder
+                color: ClarityTokens.textSecondary
+                font.pixelSize: ClarityTokens.fontSize_caption
+                font.weight: ClarityTokens.fontWeight_caption
+            }
+
+            Repeater {
+                model: chatRowContextMenu.customFolders
+
+                ClarityButton {
+                    required property var modelData
+                    readonly property bool isMember: chatRowContextMenu.targetFolderIds.indexOf(modelData.folderId) >= 0
+
+                    Layout.fillWidth: true
+                    variant: "ghost"
+                    implicitHeight: 32
+                    active: isMember
+                    iconSource: isMember ? ClarityIcons.actionCheck : ClarityIcons.actionFolder
+                    text: (modelData.iconEmoji && modelData.iconEmoji.length > 0 ? (modelData.iconEmoji + " ") : "") + modelData.title
+                    onClicked: {
+                        if (root.appController) {
+                            root.appController.toggleRoomInFolder(modelData.folderId, chatRowContextMenu.targetRoomId, !isMember)
+                        }
+                        chatRowContextMenu.close()
+                    }
+                }
+            }
+
+            Rectangle {
+                Layout.fillWidth: true
+                height: Clarity.hairline(Screen.devicePixelRatio)
+                color: ClarityTokens.separator
+            }
+
+            ClarityButton {
+                Layout.fillWidth: true
+                variant: "ghost"
+                implicitHeight: 32
+                iconSource: ClarityIcons.actionFolderPlus
+                text: ClarityStrings.foldersNewFolder
+                onClicked: {
+                    const rid = chatRowContextMenu.targetRoomId
+                    chatRowContextMenu.close()
+                    folderEditorDialog.openCreate(rid)
+                }
+            }
+        }
+    }
+
+    // In-window Create / Edit Custom Folder Dialog (Clarity §6.4)
+    FolderEditorDialog {
+        id: folderEditorDialog
+        appController: root.appController
+    }
+
+    // In-window Own Profile Editor & Avatar Upload/Remove Dialog (Slice 5 / WP-UI5)
+    ProfileEditorDialog {
+        id: profileEditorDialog
+        objectName: "profileEditorDialog"
+        appController: root.appController
+    }
+}

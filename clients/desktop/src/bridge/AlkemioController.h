@@ -1,0 +1,495 @@
+#pragma once
+
+#include "bridge/AlkemioBackend.h"
+#include "bridge/FolderListModel.h"
+#include "bridge/MemberListModel.h"
+#include "bridge/NotificationFeedModel.h"
+#include "bridge/QuickSwitcherModel.h"
+#include "bridge/RoomListModel.h"
+#include "bridge/SharedContentModel.h"
+#include "bridge/SoundPlayer.h"
+#include "bridge/TimelineModel.h"
+#include "platform/PlatformShim.h"
+
+#include <QHash>
+#include <QObject>
+#include <QThreadPool>
+#include <QTimer>
+#include <QUrl>
+#include <memory>
+
+namespace alkemio::bridge {
+
+/// Thin QML-facing controller facade over `AlkemioBackend` and `PlatformShim`.
+class AlkemioController final : public QObject {
+    Q_OBJECT
+
+    Q_PROPERTY(QString authState READ authState NOTIFY authStateChanged)
+    Q_PROPERTY(QString serverUrl READ serverUrl NOTIFY serverChanged)
+    Q_PROPERTY(QString serverHost READ serverHost NOTIFY serverChanged)
+    Q_PROPERTY(bool isCustomServer READ isCustomServer NOTIFY serverChanged)
+    Q_PROPERTY(QString syncBannerText READ syncBannerText NOTIFY syncStateChanged)
+    Q_PROPERTY(bool isConnected READ isConnected NOTIFY syncStateChanged)
+
+    Q_PROPERTY(QString themePreference READ themePreference WRITE setThemePreference NOTIFY appearanceChanged)
+    Q_PROPERTY(bool darkMode READ darkMode NOTIFY appearanceChanged)
+    Q_PROPERTY(bool reducedMotion READ reducedMotion NOTIFY appearanceChanged)
+    Q_PROPERTY(bool highContrast READ highContrast NOTIFY appearanceChanged)
+
+    Q_PROPERTY(RoomListModel *rooms READ rooms CONSTANT)
+    Q_PROPERTY(FolderListModel *folders READ folders CONSTANT)
+    Q_PROPERTY(QuickSwitcherModel *quickSwitcher READ quickSwitcher CONSTANT)
+    Q_PROPERTY(NotificationFeedModel *notifications READ notifications CONSTANT)
+    Q_PROPERTY(SharedContentModel *sharedContent READ sharedContent CONSTANT)
+    Q_PROPERTY(TimelineModel *timeline READ timeline CONSTANT)
+    Q_PROPERTY(MemberListModel *members READ members CONSTANT)
+
+    Q_PROPERTY(QString activeNavSection READ activeNavSection WRITE setActiveNavSection NOTIFY activeNavSectionChanged)
+    Q_PROPERTY(QVariantMap preferences READ preferencesMap NOTIFY preferencesChanged)
+    Q_PROPERTY(bool closeToTray READ closeToTray NOTIFY preferencesChanged)
+    Q_PROPERTY(bool trayAvailable READ trayAvailable CONSTANT)
+    Q_PROPERTY(QString sendKeyBehavior READ sendKeyBehavior NOTIFY preferencesChanged)
+    Q_PROPERTY(int effectiveBadgeCount READ effectiveBadgeCount NOTIFY windowTitleChanged)
+
+    Q_PROPERTY(QVariantMap selectedContactProfile READ selectedContactProfile NOTIFY selectedContactProfileChanged)
+    Q_PROPERTY(bool selectedContactProfileLoading READ selectedContactProfileLoading NOTIFY selectedContactProfileChanged)
+
+    Q_PROPERTY(QVariantMap myProfile READ myProfile NOTIFY myProfileChanged)
+    Q_PROPERTY(bool myProfileLoading READ myProfileLoading NOTIFY myProfileChanged)
+    Q_PROPERTY(bool myProfileSaving READ myProfileSaving NOTIFY myProfileChanged)
+    Q_PROPERTY(bool myAvatarUploading READ myAvatarUploading NOTIFY myProfileChanged)
+
+    Q_PROPERTY(QVariantMap accountPrivacy READ accountPrivacyMap NOTIFY accountPrivacyChanged)
+    Q_PROPERTY(bool accountPrivacyLoading READ accountPrivacyLoading NOTIFY accountPrivacyChanged)
+    Q_PROPERTY(bool accountPrivacySaving READ accountPrivacySaving NOTIFY accountPrivacyChanged)
+
+    Q_PROPERTY(int sharedMediaCount READ sharedMediaCount NOTIFY sharedContentCountsChanged)
+    Q_PROPERTY(int sharedFilesCount READ sharedFilesCount NOTIFY sharedContentCountsChanged)
+    Q_PROPERTY(int sharedLinksCount READ sharedLinksCount NOTIFY sharedContentCountsChanged)
+    Q_PROPERTY(QString sharedContentTab READ sharedContentTab WRITE setSharedContentTab NOTIFY sharedContentTabChanged)
+
+    Q_PROPERTY(QString selectedFolderId READ selectedFolderId NOTIFY selectedFolderChanged)
+    Q_PROPERTY(QString composerText READ composerText WRITE setComposerText NOTIFY composerTextChanged)
+    Q_PROPERTY(QString replyingToMessageId READ replyingToMessageId NOTIFY composerActionChanged)
+    Q_PROPERTY(QString replyingToSender READ replyingToSender NOTIFY composerActionChanged)
+    Q_PROPERTY(QString replyingToSnippet READ replyingToSnippet NOTIFY composerActionChanged)
+    Q_PROPERTY(QString editingMessageId READ editingMessageId NOTIFY composerActionChanged)
+    Q_PROPERTY(QString editingInitialText READ editingInitialText NOTIFY composerActionChanged)
+
+    Q_PROPERTY(QString selectedRoomId READ selectedRoomId NOTIFY selectedRoomChanged)
+    Q_PROPERTY(QString selectedRoomTitle READ selectedRoomTitle NOTIFY selectedRoomChanged)
+    Q_PROPERTY(QString selectedRoomTopic READ selectedRoomTopic NOTIFY selectedRoomChanged)
+    Q_PROPERTY(QString selectedRoomSubtitle READ selectedRoomSubtitle NOTIFY selectedRoomChanged)
+    Q_PROPERTY(QString selectedRoomMonogram READ selectedRoomMonogram NOTIFY selectedRoomChanged)
+    Q_PROPERTY(int selectedRoomColorIndex READ selectedRoomColorIndex NOTIFY selectedRoomChanged)
+    Q_PROPERTY(bool selectedRoomIsGroup READ selectedRoomIsGroup NOTIFY selectedRoomChanged)
+    Q_PROPERTY(bool selectedRoomIsOnline READ selectedRoomIsOnline NOTIFY selectedRoomChanged)
+    Q_PROPERTY(QString selectedRoomPresenceLabel READ selectedRoomPresenceLabel NOTIFY selectedRoomChanged)
+    Q_PROPERTY(bool selectedRoomIsAi READ selectedRoomIsAi NOTIFY selectedRoomChanged)
+    Q_PROPERTY(bool selectedRoomIsMuted READ selectedRoomIsMuted NOTIFY selectedRoomChanged)
+    Q_PROPERTY(bool selectedRoomIsPinned READ selectedRoomIsPinned NOTIFY selectedRoomChanged)
+    Q_PROPERTY(bool selectedRoomIsArchived READ selectedRoomIsArchived NOTIFY selectedRoomChanged)
+    Q_PROPERTY(bool selectedRoomCanEditInfo READ selectedRoomCanEditInfo NOTIFY selectedRoomChanged)
+    Q_PROPERTY(bool selectedRoomCanInvite READ selectedRoomCanInvite NOTIFY selectedRoomChanged)
+    Q_PROPERTY(bool selectedRoomCanResetConversation READ selectedRoomCanResetConversation NOTIFY selectedRoomChanged)
+    Q_PROPERTY(QStringList selectedRoomFolderIds READ selectedRoomFolderIds NOTIFY selectedRoomChanged)
+    Q_PROPERTY(bool selectedRoomHasActiveCall READ selectedRoomHasActiveCall NOTIFY selectedRoomChanged)
+    Q_PROPERTY(QString selectedRoomCallSummary READ selectedRoomCallSummary NOTIFY selectedRoomChanged)
+    Q_PROPERTY(bool selectedRoomCanStartCall READ selectedRoomCanStartCall NOTIFY selectedRoomChanged)
+
+    // Slice 6: Rich Thread Inspector
+    Q_PROPERTY(TimelineModel *threadReplies READ threadReplies CONSTANT)
+    Q_PROPERTY(QString activeThreadMessageId READ activeThreadMessageId NOTIFY activeThreadChanged)
+    Q_PROPERTY(QVariantMap activeThreadRoot READ activeThreadRoot NOTIFY activeThreadChanged)
+
+    // Slice 6: Single Call Surface & Screen Share State Machine
+    Q_PROPERTY(bool hasActiveCall READ hasActiveCall NOTIFY callStateChanged)
+    Q_PROPERTY(QString callSurfaceMode READ callSurfaceMode NOTIFY callStateChanged)
+    Q_PROPERTY(QString callLayoutMode READ callLayoutMode NOTIFY callStateChanged)
+    Q_PROPERTY(int callGridColumns READ callGridColumns NOTIFY callStateChanged)
+    Q_PROPERTY(QString callRoomId READ callRoomId NOTIFY callStateChanged)
+    Q_PROPERTY(QString callRoomTitle READ callRoomTitle NOTIFY callStateChanged)
+    Q_PROPERTY(QString callElapsedText READ callElapsedText NOTIFY callElapsedChanged)
+    Q_PROPERTY(bool callMicEnabled READ callMicEnabled NOTIFY callStateChanged)
+    Q_PROPERTY(bool callCameraEnabled READ callCameraEnabled NOTIFY callStateChanged)
+    Q_PROPERTY(bool callScreenSharing READ callScreenSharing NOTIFY callStateChanged)
+    Q_PROPERTY(QString callSharingSourceTitle READ callSharingSourceTitle NOTIFY callStateChanged)
+    Q_PROPERTY(QVariantList callParticipants READ callParticipantsVariant NOTIFY callStateChanged)
+    Q_PROPERTY(QVariantMap screenShareCapabilities READ screenShareCapabilitiesMap NOTIFY callStateChanged)
+    Q_PROPERTY(QVariantList screenShareSources READ screenShareSourcesVariant NOTIFY callStateChanged)
+    Q_PROPERTY(QString screenShareError READ screenShareError NOTIFY callStateChanged)
+    Q_PROPERTY(bool hasIncomingCall READ hasIncomingCall NOTIFY incomingCallChanged)
+    Q_PROPERTY(QVariantMap incomingCall READ incomingCallMap NOTIFY incomingCallChanged)
+
+    Q_PROPERTY(QString inspectorMode READ inspectorMode WRITE setInspectorMode NOTIFY inspectorModeChanged)
+    Q_PROPERTY(QString windowTitle READ windowTitle NOTIFY windowTitleChanged)
+
+    Q_PROPERTY(QString toastMessage READ toastMessage NOTIFY toastChanged)
+    Q_PROPERTY(QString toastDetails READ toastDetails NOTIFY toastChanged)
+    Q_PROPERTY(bool hasToast READ hasToast NOTIFY toastChanged)
+    Q_PROPERTY(QStringList topReactionEmojis READ topReactionEmojis NOTIFY topReactionEmojisChanged)
+
+public:
+    static constexpr auto kDefaultServerUrl = "https://alkem.io";
+    // Bounded avatar upload cap (20 MiB) checked off the GUI thread before reading file bytes.
+    static constexpr qint64 kMaxAvatarFileBytes = 20LL * 1024 * 1024;
+
+    static QString sanitizeSharedFilename(const QString &filename);
+    static bool isSafeToDirectOpenFilename(const QString &filename);
+    static QString sharedOpenStagingRoot();
+    static void pruneSharedOpenStagingDir(std::optional<std::int64_t> olderThanMs = std::nullopt);
+    static QString stageSharedFileForOpen(const QString &cachedPath,
+                                          const QString &filename,
+                                          bool *outSafeToDirectOpen = nullptr);
+
+    explicit AlkemioController(std::unique_ptr<AlkemioBackend> backend,
+                               std::unique_ptr<alkemio::platform::PlatformShim> platform,
+                               QObject *parent = nullptr);
+    ~AlkemioController() override;
+
+    AlkemioBackend *backend() const { return m_backend.get(); }
+
+    QString authState() const { return m_authState; }
+    QString serverUrl() const { return m_serverUrl; }
+    QString serverHost() const;
+    bool isCustomServer() const { return m_serverUrl != QLatin1String(kDefaultServerUrl); }
+    QString syncBannerText() const { return m_syncBannerText; }
+    bool isConnected() const { return m_syncStatus.kind == SyncStatusKind::Syncing; }
+
+    QString themePreference() const { return m_themePreference; }
+    void setThemePreference(const QString &pref, bool isCliOverride = false);
+    bool darkMode() const;
+    bool reducedMotion() const;
+    bool highContrast() const;
+
+    RoomListModel *rooms() { return &m_rooms; }
+    FolderListModel *folders() { return &m_folders; }
+    QuickSwitcherModel *quickSwitcher() { return &m_quickSwitcher; }
+    NotificationFeedModel *notifications() { return &m_notifications; }
+    SharedContentModel *sharedContent() { return &m_sharedContent; }
+    TimelineModel *timeline() { return &m_timeline; }
+    TimelineModel *threadReplies() { return &m_threadReplies; }
+    MemberListModel *members() { return &m_members; }
+
+    QString activeNavSection() const { return m_activeNavSection; }
+    void setActiveNavSection(const QString &section);
+
+    QVariantMap preferencesMap() const;
+    AppPreferencesDto preferences() const { return m_preferences; }
+    bool closeToTray() const { return m_preferences.closeToTray; }
+    bool trayAvailable() const;
+    QString sendKeyBehavior() const;
+    int effectiveBadgeCount() const { return m_cachedEffectiveBadgeCount; }
+
+    QVariantMap selectedContactProfile() const { return m_selectedContactProfile; }
+    bool selectedContactProfileLoading() const { return m_selectedContactProfileLoading; }
+
+    QVariantMap myProfile() const { return m_myProfile; }
+    bool myProfileLoading() const { return m_myProfileLoading; }
+    bool myProfileSaving() const { return m_myProfileSaving; }
+    bool myAvatarUploading() const { return m_myAvatarUploading; }
+
+    QVariantMap accountPrivacyMap() const;
+    AccountPrivacySettingsDto accountPrivacy() const { return m_accountPrivacy; }
+    bool accountPrivacyLoading() const { return m_accountPrivacyLoading; }
+    bool accountPrivacySaving() const { return m_accountPrivacyWriteInFlight; }
+
+    int sharedMediaCount() const { return m_sharedCounts.mediaCount; }
+    int sharedFilesCount() const { return m_sharedCounts.filesCount; }
+    int sharedLinksCount() const { return m_sharedCounts.linksCount; }
+    QString sharedContentTab() const { return m_sharedContentTab; }
+    void setSharedContentTab(const QString &tab);
+
+    QString selectedFolderId() const { return m_selectedFolderId; }
+    QString composerText() const { return m_composerText; }
+    void setComposerText(const QString &text);
+    QString replyingToMessageId() const { return m_replyingToMessageId; }
+    QString replyingToSender() const { return m_replyingToSender; }
+    QString replyingToSnippet() const { return m_replyingToSnippet; }
+    QString editingMessageId() const { return m_editingMessageId; }
+    QString editingInitialText() const { return m_editingInitialText; }
+
+    QString selectedRoomId() const { return m_selectedRoomId; }
+    QString selectedRoomTitle() const;
+    QString selectedRoomTopic() const;
+    QString selectedRoomSubtitle() const;
+    QString selectedRoomMonogram() const;
+    int selectedRoomColorIndex() const;
+    bool selectedRoomIsGroup() const;
+    bool selectedRoomIsOnline() const;
+    QString selectedRoomPresenceLabel() const;
+    bool selectedRoomIsAi() const;
+    bool selectedRoomIsMuted() const;
+    bool selectedRoomIsPinned() const;
+    bool selectedRoomIsArchived() const;
+    bool selectedRoomCanEditInfo() const;
+    bool selectedRoomCanInvite() const;
+    bool selectedRoomCanResetConversation() const;
+    QStringList selectedRoomFolderIds() const;
+    bool selectedRoomHasActiveCall() const;
+    QString selectedRoomCallSummary() const;
+    bool selectedRoomCanStartCall() const;
+
+    QString activeThreadMessageId() const { return m_activeThreadMessageId; }
+    QVariantMap activeThreadRoot() const { return m_activeThreadRoot; }
+
+    bool hasActiveCall() const { return m_callSession.active; }
+    QString callSurfaceMode() const;
+    QString callLayoutMode() const;
+    int callGridColumns() const;
+    QString callRoomId() const { return m_callSession.roomId; }
+    QString callRoomTitle() const { return m_callSession.roomTitle; }
+    QString callElapsedText() const;
+    bool callMicEnabled() const { return m_callSession.isMicEnabled; }
+    bool callCameraEnabled() const { return m_callSession.isCameraEnabled; }
+    bool callScreenSharing() const { return m_callSession.isScreenSharing; }
+    QString callSharingSourceTitle() const { return m_callSession.sharingSourceTitle; }
+    QVariantList callParticipantsVariant() const;
+    QVariantMap screenShareCapabilitiesMap() const;
+    QVariantList screenShareSourcesVariant() const;
+    QString screenShareError() const { return m_callSession.errorMessage; }
+    bool hasIncomingCall() const { return m_incomingCall.active; }
+    QVariantMap incomingCallMap() const;
+
+    QString inspectorMode() const { return m_inspectorMode; }
+    void setInspectorMode(const QString &mode);
+    QString windowTitle() const;
+
+    QString toastMessage() const { return m_toastMessage; }
+    QString toastDetails() const { return m_toastDetails; }
+    bool hasToast() const { return !m_toastMessage.isEmpty(); }
+    QStringList topReactionEmojis() const { return m_topReactionEmojis; }
+
+    Q_INVOKABLE void bootstrap();
+    Q_INVOKABLE QString setCustomServerUrl(const QString &rawUrl);
+    Q_INVOKABLE void resetServerToDefault();
+    Q_INVOKABLE void beginSignIn();
+    Q_INVOKABLE void reopenSignInBrowser();
+    Q_INVOKABLE void cancelSignIn();
+    Q_INVOKABLE void completePendingSignIn(const QString &code, const QString &state);
+    Q_INVOKABLE void signOut();
+
+    Q_INVOKABLE void selectRoom(const QString &roomId);
+    Q_INVOKABLE void selectNextRoom(int delta);
+    Q_INVOKABLE void selectFolder(const QString &folderId);
+    Q_INVOKABLE void selectFolderByIndex(int index);
+    Q_INVOKABLE void stepFolder(int delta);
+    Q_INVOKABLE void createFolder(const QString &title, const QString &iconEmoji, const QStringList &roomIds);
+    Q_INVOKABLE void updateFolder(const QString &folderId, const QString &title, const QString &iconEmoji, bool showsUnreadCount);
+    Q_INVOKABLE void deleteFolder(const QString &folderId);
+    Q_INVOKABLE void toggleRoomInFolder(const QString &folderId, const QString &roomId, bool isMember);
+    Q_INVOKABLE void markFolderRead(const QString &folderId);
+    Q_INVOKABLE void searchQuickSwitcher(const QString &query);
+    Q_INVOKABLE void activateQuickSwitcherIndex(int index);
+
+    Q_INVOKABLE void startReply(const QString &messageId, const QString &senderName, const QString &snippet);
+    Q_INVOKABLE void startEdit(const QString &messageId, const QString &currentBody);
+    Q_INVOKABLE void cancelComposerAction();
+    Q_INVOKABLE void submitComposerText(const QString &text);
+
+    Q_INVOKABLE void sendMessage(const QString &text, const QString &replyToId = QString());
+    Q_INVOKABLE void toggleReaction(const QString &messageId, const QString &emojiKey);
+    Q_INVOKABLE void refreshTopReactionEmojis();
+    Q_INVOKABLE void loadOlderHistory();
+    Q_INVOKABLE void toggleInspector(const QString &mode);
+    Q_INVOKABLE void toggleSelectedRoomMuted();
+    Q_INVOKABLE void toggleSelectedRoomPinned();
+    Q_INVOKABLE void toggleSelectedRoomArchived();
+    Q_INVOKABLE void refreshSelectedContactProfile();
+
+    Q_INVOKABLE void refreshMyProfile();
+    Q_INVOKABLE void updateMyProfile(const QString &displayName,
+                                     const QString &tagline,
+                                     const QString &description);
+    Q_INVOKABLE void pickAndUploadMyAvatar();
+    Q_INVOKABLE void uploadMyAvatarFromFile(const QString &fileUrlOrPath);
+    Q_INVOKABLE void removeMyAvatar();
+
+    Q_INVOKABLE void refreshAccountPrivacySettings();
+    Q_INVOKABLE void updateAccountPrivacySetting(const QString &key, const QVariant &value);
+
+    Q_INVOKABLE void refreshSharedContentCounts();
+    Q_INVOKABLE void openSharedContentTab(const QString &tab);
+    Q_INVOKABLE void closeSharedContentTab();
+    Q_INVOKABLE void loadMoreSharedContent();
+    Q_INVOKABLE void openSharedFile(const QString &mxcUri, const QString &filename = QString());
+
+    // Slice 6: Rich Threads
+    Q_INVOKABLE void openThread(const QString &rootMessageId);
+    Q_INVOKABLE void closeThread();
+    Q_INVOKABLE void sendThreadReply(const QString &text);
+
+    // Slice 6: Calls & 2-Step Screen Share
+    Q_INVOKABLE void startVoiceCall();
+    Q_INVOKABLE void startVideoCall();
+    Q_INVOKABLE void joinRoomCall(const QString &roomId, bool withVideo);
+    Q_INVOKABLE void leaveCall();
+    Q_INVOKABLE void minimizeCallStage();
+    Q_INVOKABLE void expandCallStage();
+    Q_INVOKABLE void toggleCallMic();
+    Q_INVOKABLE void toggleCallCamera();
+    Q_INVOKABLE void setCallLayoutMode(const QString &mode);
+    Q_INVOKABLE void startScreenShare(const QString &sourceId,
+                                      const QString &title,
+                                      bool includeSystemAudio,
+                                      bool showCursor,
+                                      const QString &optimization);
+    Q_INVOKABLE void stopScreenShare();
+    Q_INVOKABLE void setScreenShareError(const QString &errorMsg);
+    Q_INVOKABLE void triggerIncomingCall(const QString &roomId,
+                                         const QString &roomTitle,
+                                         const QString &callerName,
+                                         const QString &callerMonogram,
+                                         int callerColorIndex,
+                                         bool isVideo);
+    Q_INVOKABLE void acceptIncomingCall(bool withVideo);
+    Q_INVOKABLE void declineIncomingCall();
+    Q_INVOKABLE void setCallElapsedSecondsForDemo(quint64 elapsedSecs);
+
+    // Slice 6: Shared Rust Emoji Catalog (`:shortcode:`) & `@mention` Autocomplete
+    Q_INVOKABLE QStringList emojiCategories() const;
+    Q_INVOKABLE QVariantList emojisInCategory(const QString &category) const;
+    Q_INVOKABLE QVariantList searchEmojis(const QString &query, int limit = 48) const;
+    Q_INVOKABLE QVariantMap trailingEmojiShortcode(const QString &textBeforeCaret) const;
+    Q_INVOKABLE QString applyEmojiShortcode(const QString &fullText, int cursorPos, const QString &emoji) const;
+    Q_INVOKABLE QVariantMap trailingMentionSuggestions(const QString &textBeforeCaret, int limit = 8) const;
+    Q_INVOKABLE QString applyMentionSuggestion(const QString &fullText,
+                                               int cursorPos,
+                                               const QString &insertLabel,
+                                               int startByte) const;
+
+    Q_INVOKABLE void updatePreference(const QString &key, const QVariant &value);
+    Q_INVOKABLE void previewNotificationSound(const QString &soundKey);
+    Q_INVOKABLE void refreshNotificationsFeed(bool loadMore = false);
+    Q_INVOKABLE void openNotificationItem(const QString &notificationId, const QString &browserUrl);
+    Q_INVOKABLE void markAllNotificationsRead();
+    Q_INVOKABLE void openExternalUrl(const QString &url);
+    Q_INVOKABLE void handlePushUrl(const QString &rawUrl);
+    Q_INVOKABLE NotificationDecisionDto evaluateAndDispatchIncomingAlert(const QString &roomId,
+                                                                         const QString &senderName,
+                                                                         const QString &messagePreview,
+                                                                         bool mentionsMe,
+                                                                         bool isSelf,
+                                                                         bool windowFocused);
+
+    Q_INVOKABLE void dismissToast();
+    Q_INVOKABLE void showErrorToast(const BackendError &error);
+
+signals:
+    void authStateChanged();
+    void serverChanged();
+    void syncStateChanged();
+    void appearanceChanged();
+    void activeNavSectionChanged();
+    void preferencesChanged();
+    void selectedContactProfileChanged();
+    void myProfileChanged();
+    void accountPrivacyChanged();
+    void sharedContentCountsChanged();
+    void sharedContentTabChanged();
+    void selectedRoomChanged();
+    void selectedFolderChanged();
+    void composerTextChanged();
+    void composerActionChanged();
+    void inspectorModeChanged();
+    void windowTitleChanged();
+    void toastChanged();
+    void topReactionEmojisChanged();
+    void activeThreadChanged();
+    void callStateChanged();
+    void callElapsedChanged();
+    void incomingCallChanged();
+    void windowActivateRequested();
+    void appQuitRequested();
+
+private:
+    void setAuthState(const QString &state);
+    void refreshRoomsAndSelection();
+    void refreshFoldersAndBadges();
+    void applyLoadedPreferences(const AppPreferencesDto &prefs);
+    void flushPendingPreferencesWrite();
+    void flushPendingAccountPrivacyWrite();
+    void fetchSharedContentPage(bool loadMore);
+    void dispatchIncomingRoomAlerts(const QVector<RoomSummaryDto> &rooms);
+    void updateAppBadge();
+    void showToastInternal(const QString &message, const QString &details = QString());
+    static QVariantMap profileToVariantMap(const ActorProfileDto &p);
+
+    std::unique_ptr<AlkemioBackend> m_backend;
+    std::unique_ptr<alkemio::platform::PlatformShim> m_platform;
+
+    RoomListModel m_rooms;
+    FolderListModel m_folders;
+    QuickSwitcherModel m_quickSwitcher;
+    NotificationFeedModel m_notifications;
+    SharedContentModel m_sharedContent;
+    TimelineModel m_timeline;
+    TimelineModel m_threadReplies;
+    MemberListModel m_members;
+    SoundPlayer m_soundPlayer;
+
+    QString m_activeThreadMessageId;
+    QVariantMap m_activeThreadRoot;
+    CallSessionDto m_callSession;
+    IncomingCallDto m_incomingCall;
+    QVector<ScreenShareSourceDto> m_screenShareSources;
+    QTimer m_callElapsedTimer;
+
+    QString m_activeNavSection = QStringLiteral("chats");
+    AppPreferencesDto m_preferences;
+    bool m_prefsWriteInFlight = false;
+    bool m_prefsWritePending = false;
+    std::uint64_t m_prefsWriteSeq = 0;
+    std::uint64_t m_feedRequestGen = 0;
+    std::uint64_t m_sessionGen = 0;
+    std::uint64_t m_avatarUploadGen = 0;
+    std::uint64_t m_sharedCountsGen = 0;
+    std::uint64_t m_sharedContentGen = 0;
+    QVariantMap m_myProfile;
+    bool m_myProfileLoading = false;
+    bool m_myProfileSaving = false;
+    bool m_myAvatarUploading = false;
+    AccountPrivacySettingsDto m_accountPrivacy;
+    bool m_accountPrivacyLoading = false;
+    bool m_accountPrivacyWriteInFlight = false;
+    bool m_accountPrivacyWritePending = false;
+    SharedContentCountsDto m_sharedCounts;
+    QString m_sharedContentTab;
+    int m_cachedEffectiveBadgeCount = 0;
+    bool m_hasSeenLiveSync = false;
+    bool m_liveSyncBaselineReady = false;
+    QStringList m_topReactionEmojis;
+    QHash<QString, QString> m_lastSeenMessageByRoom;
+    QHash<QString, std::uint32_t> m_lastSeenUnreadByRoom;
+    QHash<QString, std::uint32_t> m_lastSeenHighlightByRoom;
+    bool m_cliThemeOverride = false;
+    QVariantMap m_selectedContactProfile;
+    bool m_selectedContactProfileLoading = false;
+    QString m_selectedContactProfileActorId;
+
+    QString m_selectedFolderId = QStringLiteral("all");
+    QString m_composerText;
+    QHash<QString, QString> m_localDrafts;
+    QString m_replyingToMessageId;
+    QString m_replyingToSender;
+    QString m_replyingToSnippet;
+    QString m_editingMessageId;
+    QString m_editingInitialText;
+
+    QString m_authState = QStringLiteral("signed_out");
+    QString m_serverUrl = QString::fromLatin1(kDefaultServerUrl);
+    QUrl m_pendingAuthorizeUrl;
+    QString m_pendingLoginState;
+    SyncStatusDto m_syncStatus;
+    QString m_syncBannerText;
+    QString m_themePreference = QStringLiteral("system");
+    QString m_selectedRoomId;
+    QString m_inspectorMode;
+
+    QString m_toastMessage;
+    QString m_toastDetails;
+    QTimer m_toastTimer;
+    QThreadPool m_ioPool;
+};
+
+} // namespace alkemio::bridge

@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Alkemio
+GenericName=Messenger
+Comment=Fast, calm messaging for Alkemio people and communities
+Exec=alkemio-desktop %u
+Icon=io.alkem.Messenger
+Terminal=false
+Categories=Network;InstantMessaging;Chat;Qt;
+StartupWMClass=alkemio-desktop
+StartupNotify=true
+X-GNOME-UsesNotifications=true

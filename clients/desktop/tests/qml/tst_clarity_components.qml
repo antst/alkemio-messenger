@@ -1,0 +1,806 @@
+import QtQuick 6.8
+import QtQuick.Controls
+import QtTest
+import Alkemio.Clarity
+import Alkemio.App
+
+Item {
+    id: testRoot
+    width: 960
+    height: 640
+
+    QtObject {
+        id: mockApp
+        property string authState: "signed_out"
+        property string serverUrl: "https://alkem.io"
+        property string serverHost: "alkem.io"
+        property bool isCustomServer: false
+        property int beginSignInCalls: 0
+        property int cancelSignInCalls: 0
+        property string selectedFolderId: "all"
+        property string composerText: ""
+        property string sendKeyBehavior: "enter"
+        property string activeNavSection: "chats"
+        property bool selectedRoomIsGroup: false
+        property bool selectedRoomIsAi: false
+        property bool selectedRoomIsOnline: true
+        property bool selectedRoomIsMuted: false
+        property bool selectedRoomIsPinned: false
+        property bool selectedRoomIsArchived: false
+        property string selectedRoomId: "room-maya"
+        property string selectedRoomTitle: "Maya Lin"
+        property string selectedRoomTopic: "Clarity design"
+        property string selectedRoomMonogram: "ML"
+        property int selectedRoomColorIndex: 1
+        property string selectedRoomPresenceLabel: "Online"
+        property var selectedRoomFolderIds: ["folder-launch"]
+        property var selectedContactProfile: ({
+            handle: "mayalin",
+            tagline: "Principal Product Designer",
+            description: "Cross-platform Clarity UX",
+            locationDisplay: "Amsterdam",
+            website: "https://alkem.io/users/mayalin",
+            skills: ["Design Systems", "Accessibility"],
+            links: []
+        })
+        property var preferences: ({
+            appearance: "system",
+            sendKey: "enter",
+            notificationsEnabled: true,
+            notificationScope: "all",
+            playSound: true,
+            sound: "default",
+            badgeMode: "messages"
+        })
+        property var myProfile: ({
+            displayName: "Alex Mercer",
+            handle: "alexmercer",
+            tagline: "Desktop Platform Engineer",
+            description: "Building Clarity desktop",
+            avatarMxcUri: "",
+            avatarMonogram: "AM",
+            avatarColorIndex: 0
+        })
+        property bool myProfileLoading: false
+        property bool myProfileSaving: false
+        property bool myAvatarUploading: false
+        property var accountPrivacy: ({
+            chatContact: "any_registered",
+            allowEmailContact: true,
+            profileVisibility: "registered",
+            showContributionRolesPublicly: true
+        })
+        property int sharedMediaCount: 4
+        property int sharedFilesCount: 2
+        property int sharedLinksCount: 3
+        property string sharedContentTab: ""
+        property ListModel sharedContent: ListModel {
+            property bool loading: false
+            property bool hasMore: false
+            function mediaLightboxItems() { return [] }
+        }
+        property string inspectorMode: "info"
+        property bool selectedRoomCanStartCall: true
+        property bool hasActiveCall: false
+        property string callSurfaceMode: "hidden"
+        property string callLayoutMode: "grid"
+        property int callGridColumns: 2
+        property string callRoomId: ""
+        property string callRoomTitle: "Product Design & Launch"
+        property string callElapsedText: "04:18"
+        property bool callMicEnabled: true
+        property bool callCameraEnabled: false
+        property bool callScreenSharing: false
+        property string callSharingSourceTitle: ""
+        property var callParticipants: [
+            { id: "local", displayName: "You", avatarMxc: "", avatarMonogram: "AM", avatarColorIndex: 0, isLocal: true, isSpeaking: false, isMuted: false, hasCamera: false, hasScreenShare: false },
+            { id: "actor-maya", displayName: "Maya Lin", avatarMxc: "", avatarMonogram: "ML", avatarColorIndex: 1, isLocal: false, isSpeaking: true, isMuted: false, hasCamera: false, hasScreenShare: false }
+        ]
+        property var screenShareCapabilities: ({ canEnumerateDisplays: true, canEnumerateWindows: true, canCaptureSystemAudio: true, canToggleCursor: true, usesSystemPickerPortal: false })
+        property var screenShareSources: []
+        property string screenShareError: ""
+        property bool hasIncomingCall: false
+        property var incomingCall: ({ active: false, callerName: "Sofia Morales", roomTitle: "Sofia Morales", callerMonogram: "SM", callerColorIndex: 4 })
+        property var activeThreadRoot: ({ senderName: "Liam Patel", bodyPlain: "clarity-qt-walkthrough.mp4" })
+        property ListModel threadReplies: ListModel {
+            ListElement { messageId: "t1"; senderName: "Maya Lin"; senderAvatarMxc: ""; senderAvatarMonogram: "ML"; senderAvatarColorIndex: 1; timeText: "13:10"; bodyPlain: "Reply 1"; mediaMxcUri: ""; mediaFriendlyLabel: ""; mediaFilename: ""; mediaKind: ""; mediaPreviewSource: ""; mediaWidth: 0; mediaHeight: 0; mediaSizeBytes: 0; mediaDurationMs: 0; isVoiceNote: false; reactions: [] }
+            ListElement { messageId: "t2"; senderName: "Liam Patel"; senderAvatarMxc: ""; senderAvatarMonogram: "LP"; senderAvatarColorIndex: 2; timeText: "13:15"; bodyPlain: "Reply 2"; mediaMxcUri: ""; mediaFriendlyLabel: ""; mediaFilename: ""; mediaKind: ""; mediaPreviewSource: ""; mediaWidth: 0; mediaHeight: 0; mediaSizeBytes: 0; mediaDurationMs: 0; isVoiceNote: false; reactions: [] }
+            ListElement { messageId: "t3"; senderName: "Alex Mercer"; senderAvatarMxc: ""; senderAvatarMonogram: "AM"; senderAvatarColorIndex: 0; timeText: "13:20"; bodyPlain: "Reply 3"; mediaMxcUri: ""; mediaFriendlyLabel: ""; mediaFilename: ""; mediaKind: ""; mediaPreviewSource: ""; mediaWidth: 0; mediaHeight: 0; mediaSizeBytes: 0; mediaDurationMs: 0; isVoiceNote: false; reactions: [] }
+        }
+        property bool isConnected: true
+        property var members: [
+            { displayName: "Alex Mercer", avatarMonogram: "AM", avatarColorIndex: 0, roleLabel: "Admin", isOnline: true },
+            { displayName: "Maya Lin", avatarMonogram: "ML", avatarColorIndex: 1, roleLabel: "", isOnline: true }
+        ]
+        property QtObject notifications: QtObject {
+            property string filter: "all"
+            property int unreadCount: 1
+            property int count: 1
+            property bool hasNextPage: false
+            property bool loading: false
+            property bool loadFailed: false
+        }
+        property string replyingToMessageId: ""
+        property string replyingToSender: ""
+        property string replyingToSnippet: ""
+        property string editingMessageId: ""
+        property string editingInitialText: ""
+        property string lastSubmittedText: ""
+        property int activatedSwitcherIndex: -1
+        property string lastSwitcherQuery: ""
+        signal composerActionChanged()
+
+        property var folders: [
+            { folderId: "all", kind: "all", title: "All", iconEmoji: "", isCustom: false, showsUnreadCount: true, unreadChatCount: 0, mutedUnreadChatCount: 0 },
+            { folderId: "unread", kind: "unread", title: "Unread", iconEmoji: "", isCustom: false, showsUnreadCount: true, unreadChatCount: 2, mutedUnreadChatCount: 0 },
+            { folderId: "folder-launch", kind: "custom", title: "Launch", iconEmoji: "🚀", isCustom: true, showsUnreadCount: true, unreadChatCount: 1, mutedUnreadChatCount: 0 }
+        ]
+        property var quickSwitcher: [
+            { kind: "folder", itemId: "folder-launch", title: "Launch", subtitle: "Folder", avatarMxc: "", avatarMonogram: "", avatarColorIndex: 0, iconEmoji: "🚀", unreadCount: 1, isMuted: false },
+            { kind: "chat", itemId: "room-maya", title: "Maya Lin", subtitle: "See you at 3", avatarMxc: "", avatarMonogram: "ML", avatarColorIndex: 1, iconEmoji: "", unreadCount: 2, isMuted: false }
+        ]
+
+        function selectFolder(fid) { selectedFolderId = fid }
+        function searchQuickSwitcher(q) { lastSwitcherQuery = q }
+        function activateQuickSwitcherIndex(idx) { activatedSwitcherIndex = idx }
+        function updatePreference(k, v) {}
+        function previewNotificationSound(s) {}
+        function setInspectorMode(m) { inspectorMode = m }
+        function toggleSelectedRoomMuted() { selectedRoomIsMuted = !selectedRoomIsMuted }
+        function toggleSelectedRoomPinned() { selectedRoomIsPinned = !selectedRoomIsPinned }
+        function toggleSelectedRoomArchived() { selectedRoomIsArchived = !selectedRoomIsArchived }
+        function openExternalUrl(u) {}
+        function refreshNotificationsFeed(more) {}
+        function markAllNotificationsRead() {}
+        function openNotificationItem(id, u) {}
+        function refreshMyProfile() {}
+        function updateMyProfile(n, t, d) {
+            myProfile = {
+                displayName: n,
+                handle: "alexmercer",
+                tagline: t,
+                description: d,
+                avatarMxcUri: myProfile.avatarMxcUri,
+                avatarMonogram: "AM",
+                avatarColorIndex: 0
+            }
+        }
+        function pickAndUploadMyAvatar() {}
+        function removeMyAvatar() {
+            myProfile = {
+                displayName: myProfile.displayName,
+                handle: "alexmercer",
+                tagline: myProfile.tagline,
+                description: myProfile.description,
+                avatarMxcUri: "",
+                avatarMonogram: "AM",
+                avatarColorIndex: 0
+            }
+        }
+        function refreshAccountPrivacySettings() {}
+        function updateAccountPrivacySetting(k, v) {
+            const next = Object.assign({}, accountPrivacy)
+            next[k] = v
+            accountPrivacy = next
+        }
+        function openSharedContentTab(t) { sharedContentTab = t }
+        function closeSharedContentTab() { sharedContentTab = "" }
+        function loadMoreSharedContent() {}
+        function openSharedFile(u, f) {}
+        function startVoiceCall() {}
+        function startVideoCall() {}
+        function minimizeCallStage() { callSurfaceMode = "minimized" }
+        function expandCallStage() { callSurfaceMode = "stage" }
+        function leaveCall() { hasActiveCall = false; callSurfaceMode = "hidden" }
+        function toggleCallMic() { callMicEnabled = !callMicEnabled }
+        function toggleCallCamera() { callCameraEnabled = !callCameraEnabled }
+        function setCallLayoutMode(m) { callLayoutMode = m }
+        function stopScreenShare() { callScreenSharing = false }
+        function acceptIncomingCall(v) { hasIncomingCall = false; hasActiveCall = true; callSurfaceMode = "stage" }
+        function declineIncomingCall() { hasIncomingCall = false }
+        function closeThread() { inspectorMode = "" }
+        function sendThreadReply(t) {}
+        function toggleReaction(mid, e) {}
+        function signOut() {}
+        function cancelComposerAction() {
+            replyingToMessageId = ""
+            replyingToSender = ""
+            replyingToSnippet = ""
+            editingMessageId = ""
+            editingInitialText = ""
+            composerActionChanged()
+        }
+        function submitComposerText(txt) {
+            lastSubmittedText = txt
+            cancelComposerAction()
+        }
+
+        function beginSignIn() {
+            beginSignInCalls += 1
+            authState = "waiting_in_browser"
+        }
+        function cancelSignIn() {
+            cancelSignInCalls += 1
+            authState = "signed_out"
+        }
+        function reopenSignInBrowser() {}
+        function setCustomServerUrl(raw) {
+            const trimmed = raw.trim()
+            if (!trimmed.startsWith("https://")) {
+                return "Enter a valid https:// server address."
+            }
+            serverUrl = trimmed
+            serverHost = trimmed.replace("https://", "").split("/")[0]
+            isCustomServer = (serverUrl !== "https://alkem.io")
+            return ""
+        }
+        function resetServerToDefault() {
+            serverUrl = "https://alkem.io"
+            serverHost = "alkem.io"
+            isCustomServer = false
+        }
+    }
+
+    SignInView {
+        id: signInView
+        anchors.fill: parent
+        appController: mockApp
+    }
+
+    ClarityButton {
+        id: a11yBtn
+        variant: "icon"
+        iconSource: ClarityIcons.actionSearch
+        accessibleLabel: ClarityStrings.headerSearchInChat
+    }
+
+    ClarityIcon {
+        id: lucideIconProbe
+        iconUrl: ClarityIcons.navChats
+        size: 18
+    }
+
+    ClarityFlyout {
+        id: flyout
+        width: 240
+        height: 120
+    }
+
+    HoverToolbar {
+        id: hoverBar
+    }
+
+    ReactorFlyout {
+        id: reactorFlyout
+    }
+
+    MediaLightboxOverlay {
+        id: lightbox
+    }
+
+    MediaCard {
+        id: voiceCardProbe
+        mediaId: "voice-1"
+        mediaKind: "audio"
+        isVoiceNote: true
+        filename: "voice-note.ogg"
+        friendlyLabel: "Voice message"
+        durationMs: 154000
+    }
+
+    MediaCard {
+        id: fileCardProbe
+        mediaId: "file-1"
+        mediaKind: "file"
+        filename: "Q4-Design-Architecture.pdf"
+        friendlyLabel: "PDF"
+        sizeBytes: 1258291
+    }
+
+    FolderStrip {
+        id: folderStripProbe
+        width: 320
+        appController: mockApp
+    }
+
+    QuickSwitcherOverlay {
+        id: quickSwitcherProbe
+        appController: mockApp
+    }
+
+    ComposerBar {
+        id: composerProbe
+        width: 640
+        z: 10
+        appController: mockApp
+    }
+
+    ChatInfoInspector {
+        id: inspectorProbe
+        width: 320
+        height: 540
+        visible: false
+        appController: mockApp
+    }
+
+    SettingsDialog {
+        id: settingsProbe
+        appController: mockApp
+    }
+
+    ProfileEditorDialog {
+        id: profileEditorProbe
+        appController: mockApp
+    }
+
+    ClarityAvatar {
+        id: avatarSecurityProbe
+        monogram: "ML"
+        colorIndex: 1
+        size: 40
+    }
+
+    CallStage {
+        id: callStageProbe
+        width: 640
+        height: 400
+        appController: mockApp
+    }
+
+    MinimizedCallCard {
+        id: minimizedCallProbe
+        width: 280
+        appController: mockApp
+    }
+
+    IncomingCallCard {
+        id: incomingCallProbe
+        appController: mockApp
+    }
+
+    ThreadInspector {
+        id: threadInspectorProbe
+        visible: false
+        width: 340
+        height: 520
+        appController: mockApp
+    }
+
+    // Sticky-bottom timeline probe matching MessengerShell.qml resize semantics
+    ListView {
+        id: stickyTimelineProbe
+        width: 520
+        height: 220
+        clip: true
+        cacheBuffer: 1200
+        footer: Item { width: 1; height: 16 }
+        property bool pinnedToBottom: true
+        model: 12
+        delegate: Item {
+            required property int index
+            width: ListView.view.width
+            implicitHeight: probeTxt.implicitHeight + 16
+            height: implicitHeight
+            Text {
+                id: probeTxt
+                width: parent.width - 40
+                x: 20
+                wrapMode: Text.Wrap
+                text: "Message #" + index + " — Long wrapping Clarity message body verifying sticky bottom position across vertical and horizontal window resizes."
+            }
+        }
+        function pinIfSticky() {
+            if (pinnedToBottom && count > 0) {
+                positionViewAtEnd()
+            }
+        }
+        onHeightChanged: pinIfSticky()
+        onWidthChanged: Qt.callLater(pinIfSticky)
+        onContentHeightChanged: Qt.callLater(pinIfSticky)
+    }
+
+    TestCase {
+        name: "ClarityComponentsAndSignIn"
+        when: windowShown
+
+        function test_generated_clarity_tokens_light_and_dark() {
+            ClarityTokens.dark = false
+            ClarityTokens.highContrast = false
+            compare(ClarityTokens.surfaceCanvas.toString(), "#ffffff")
+            compare(ClarityTokens.accent.toString(), "#0b7285")
+            compare(ClarityTokens.textOnAccent.toString(), "#ffffff")
+            compare(ClarityTokens.layout_textMeasure, 680)
+            compare(ClarityTokens.layout_railWidth, 64)
+
+            ClarityTokens.dark = true
+            compare(ClarityTokens.surfaceCanvas.toString(), "#1c1e22")
+            compare(ClarityTokens.accent.toString(), "#2ec4da")
+            compare(ClarityTokens.textOnAccent.toString(), "#062a31")
+            ClarityTokens.dark = false
+        }
+
+        function test_lucide_svg_icon_resources_load() {
+            compare(ClarityIcons.navChats, "qrc:/Alkemio/icons/lucide/message-circle.svg")
+            compare(lucideIconProbe.status, Image.Ready)
+            compare(lucideIconProbe.width, 18)
+        }
+
+        function test_button_has_accessible_name_and_role() {
+            compare(a11yBtn.Accessible.role, Accessible.Button)
+            compare(a11yBtn.Accessible.name, ClarityStrings.headerSearchInChat)
+        }
+
+        function test_flyout_clamps_inside_window_with_8px_margin() {
+            const p1 = flyout.clampPosition(900, 600, 240, 120, 960, 640)
+            verify(p1.x <= 960 - 240 - 8)
+            verify(p1.y <= 640 - 120 - 8)
+            verify(p1.x >= 8)
+            verify(p1.y >= 8)
+
+            const p2 = flyout.clampPosition(-50, -30, 240, 120, 960, 640)
+            compare(p2.x, 8)
+            compare(p2.y, 8)
+        }
+
+        function test_signin_zero_config_and_custom_server_chip() {
+            mockApp.authState = "signed_out"
+            mockApp.resetServerToDefault()
+
+            const title = findChild(signInView, "signInTitleText")
+            compare(title.text, ClarityStrings.signinTitle)
+
+            const chip = findChild(signInView, "customServerChip")
+            compare(chip.visible, false)
+
+            const primaryBtn = findChild(signInView, "signInPrimaryButton")
+            mouseClick(primaryBtn)
+            compare(mockApp.authState, "waiting_in_browser")
+            compare(mockApp.beginSignInCalls, 1)
+
+            const cancelBtn = findChild(signInView, "cancelSignInButton")
+            mouseClick(cancelBtn)
+            compare(mockApp.authState, "signed_out")
+            compare(mockApp.cancelSignInCalls, 1)
+
+            compare(mockApp.setCustomServerUrl("https://acc.alkem.io"), "")
+            compare(chip.visible, true)
+            mockApp.resetServerToDefault()
+            compare(chip.visible, false)
+        }
+
+        function test_hover_toolbar_non_colliding_position() {
+            // Short line: toolbar sits cleanly BESIDE text inside the row (zero text overlap!)
+            const pBeside = hoverBar.computeToolbarPosition(160, 56, 900, 210, 34, 480)
+            verify(pBeside.x >= 480 + 12)
+            verify(pBeside.y >= 160)
+            verify(pBeside.y <= 160 + 6)
+
+            // Wide 1800 px pane keeps toolbar near reading column (<= 760 px) instead of far right edge
+            const pWide = hoverBar.computeToolbarPosition(160, 56, 1800, 210, 34, 520)
+            verify(pWide.x >= 520 + 12)
+            verify(pWide.x <= 760)
+
+            // Long wrapped line extending under pill X range: lifts cleanly ABOVE the row (zero overlap!)
+            const pAbove = hoverBar.computeToolbarPosition(160, 64, 900, 210, 34, 820)
+            verify(pAbove.y < 160)
+
+            // Dynamic quickEmojis slice updates live from top_reaction_emojis
+            hoverBar.quickEmojis = ["🚀", "👍", "❤️"]
+            compare(hoverBar.quickEmojis.length, 3)
+            compare(hoverBar.quickEmojis[0], "🚀")
+
+            // requestHide(staleMessageId) NEVER hides newly hovered message (Qt 6 enter-before-leave order)
+            hoverBar.targetMessageId = "msg-2"
+            hoverBar.active = true
+            hoverBar.requestHide("msg-1")
+            compare(hoverBar.active, true)
+            compare(hoverBar.targetMessageId, "msg-2")
+            hoverBar.hideImmediately()
+        }
+
+        function test_reactor_flyout_tabs_and_clamped_height() {
+            const sample = [
+                { emoji: "👍", displayName: "You", isSelf: true, monogram: "AM", colorIndex: 0 },
+                { emoji: "👍", displayName: "Maya Lin", isSelf: false, monogram: "ML", colorIndex: 1 },
+                { emoji: "🔥", displayName: "Liam Patel", isSelf: false, monogram: "LP", colorIndex: 2 }
+            ]
+            reactorFlyout.reactors = sample
+            reactorFlyout.selectedTab = "all"
+            compare(reactorFlyout.width, ClarityTokens.layout_reactionPopoverWidth)
+            compare(reactorFlyout.emojiTabs.length, 3)
+            compare(reactorFlyout.filteredReactors.length, 3)
+            compare(reactorFlyout.visibleRowCount, 3)
+
+            reactorFlyout.selectedTab = "🔥"
+            compare(reactorFlyout.filteredReactors.length, 1)
+            compare(reactorFlyout.visibleRowCount, 3)
+        }
+
+        function test_lightbox_fit_zoom_and_carousel() {
+            const largeFit = lightbox.computeFitScale(2400, 1600, 960, 640)
+            verify(largeFit < 1.0 && largeFit > 0.2)
+            verify(2400 * largeFit <= 960)
+            verify(1600 * largeFit <= 640)
+
+            compare(lightbox.computeFitScale(200, 150, 960, 640), 1.0)
+
+            lightbox.openAt([
+                { source: "", width: 2400, height: 1600, senderName: "Maya Lin", dateText: "Today" },
+                { source: "", width: 1200, height: 800, senderName: "Liam Patel", dateText: "Yesterday" }
+            ], 0)
+            compare(lightbox.open, true)
+            compare(lightbox.currentIndex, 0)
+            verify(lightbox.zoomScale < 1.0)
+
+            lightbox.toggleFitAndActual()
+            compare(lightbox.zoomScale, 1.0)
+
+            lightbox.stepCarousel(1)
+            compare(lightbox.currentIndex, 1)
+            verify(lightbox.zoomScale <= 1.0)
+
+            lightbox.close()
+            compare(lightbox.open, false)
+        }
+
+        function test_media_playback_controller_and_cards() {
+            // Duration formatting handles both mm:ss and hour-long h:mm:ss
+            compare(MediaPlaybackController.formatDuration(154000), "02:34")
+            compare(MediaPlaybackController.formatDuration(3909000), "1:05:09")
+            compare(MediaPlaybackController.formatFileSize(1258291), "1.2 MB")
+
+            // Playback speed cycles 1x -> 1.5x -> 2x -> 1x
+            MediaPlaybackController.playbackSpeed = 1.0
+            compare(MediaPlaybackController.speedLabel(), "1×")
+            compare(MediaPlaybackController.cycleSpeed(), 1.5)
+            compare(MediaPlaybackController.speedLabel(), "1.5×")
+            compare(MediaPlaybackController.cycleSpeed(), 2.0)
+            compare(MediaPlaybackController.speedLabel(), "2×")
+            compare(MediaPlaybackController.cycleSpeed(), 1.0)
+
+            // Voice card shows "Voice message" and duration, NEVER a raw MIME type
+            const voiceTitle = findChild(voiceCardProbe, "audioTitleText")
+            const voiceDur = findChild(voiceCardProbe, "audioDurationText")
+            compare(voiceTitle.text, ClarityStrings.mediaVoiceMessage)
+            compare(voiceDur.text, "02:34")
+            verify(voiceDur.text.indexOf("/") === -1)
+
+            // File card shows friendly label + size
+            const fileMeta = findChild(fileCardProbe, "fileCardMeta")
+            compare(fileMeta.text, "PDF · 1.2 MB")
+
+            // Reserved visual size respects max 420x320 while preserving aspect ratio
+            const sz = voiceCardProbe.computeReservedSize(1280, 720, 420, 320)
+            compare(sz.width, 420)
+            compare(sz.height, 236)
+        }
+
+        function test_folder_strip_and_quick_switcher_overlay() {
+            compare(folderStripProbe.selectedFolderId, "all")
+            mockApp.selectFolder("folder-launch")
+            compare(folderStripProbe.selectedFolderId, "folder-launch")
+
+            // Quick Switcher open, arrow wrap-around, accept, close
+            compare(quickSwitcherProbe.open, false)
+            quickSwitcherProbe.show("la")
+            compare(quickSwitcherProbe.open, true)
+            compare(mockApp.lastSwitcherQuery, "la")
+            compare(quickSwitcherProbe.selectedIndex, 0)
+
+            quickSwitcherProbe.moveSelection(1)
+            compare(quickSwitcherProbe.selectedIndex, 1)
+            quickSwitcherProbe.moveSelection(1)
+            compare(quickSwitcherProbe.selectedIndex, 0)
+
+            quickSwitcherProbe.moveSelection(1)
+            quickSwitcherProbe.acceptSelection()
+            compare(mockApp.activatedSwitcherIndex, 1)
+            compare(quickSwitcherProbe.open, false)
+        }
+
+        function test_composer_bar_reply_edit_and_send() {
+            const strip = findChild(composerProbe, "composerContextStrip")
+            const field = findChild(composerProbe, "composerTextArea")
+            const cancelBtn = findChild(composerProbe, "composerCancelActionBtn")
+
+            compare(strip.visible, false)
+
+            // Reply state shows strip and cancels via cancel button
+            mockApp.replyingToMessageId = "m1"
+            mockApp.replyingToSender = "Maya Lin"
+            mockApp.replyingToSnippet = "Hello there"
+            mockApp.composerActionChanged()
+            compare(strip.visible, true)
+            waitForRendering(composerProbe)
+
+            mouseClick(cancelBtn)
+            compare(strip.visible, false)
+            compare(mockApp.replyingToMessageId, "")
+
+            // Edit state populates text and submits cleanly
+            mockApp.editingMessageId = "m2"
+            mockApp.editingInitialText = "Original message"
+            mockApp.composerActionChanged()
+            compare(strip.visible, true)
+            compare(field.text, "Original message")
+
+            field.text = "Edited message"
+            composerProbe.sendCurrent()
+            compare(mockApp.lastSubmittedText, "Edited message")
+            compare(field.text, "")
+            compare(strip.visible, false)
+        }
+
+        function test_sticky_bottom_timeline_across_vertical_and_horizontal_resize() {
+            stickyTimelineProbe.pinnedToBottom = true
+            stickyTimelineProbe.positionViewAtEnd()
+            waitForRendering(stickyTimelineProbe)
+            verify(stickyTimelineProbe.atYEnd)
+
+            // Vertical height resize keeps bottom message glued to bottom
+            stickyTimelineProbe.height = 320
+            waitForRendering(stickyTimelineProbe)
+            verify(stickyTimelineProbe.atYEnd)
+
+            stickyTimelineProbe.height = 180
+            waitForRendering(stickyTimelineProbe)
+            verify(stickyTimelineProbe.atYEnd)
+
+            // Horizontal width resize (re-wrapping message text & changing contentHeight) stays pinned
+            stickyTimelineProbe.width = 280
+            wait(20)
+            waitForRendering(stickyTimelineProbe)
+            verify(stickyTimelineProbe.atYEnd)
+
+            // When user scrolls up (pinnedToBottom = false), resize MUST preserve scroll position
+            stickyTimelineProbe.pinnedToBottom = false
+            stickyTimelineProbe.contentY = stickyTimelineProbe.originY + 30
+            const savedY = stickyTimelineProbe.contentY
+            stickyTimelineProbe.height = 240
+            waitForRendering(stickyTimelineProbe)
+            compare(stickyTimelineProbe.contentY, savedY)
+        }
+
+        function test_contact_info_vs_group_info_inspector_and_settings() {
+            inspectorProbe.visible = true
+            const header = findChild(inspectorProbe, "inspectorHeaderTitle")
+            const contactSec = findChild(inspectorProbe, "contactProfileSection")
+            const groupSec = findChild(inspectorProbe, "groupMembersSection")
+            const leaveBtn = findChild(inspectorProbe, "leaveGroupButton")
+
+            // 1-on-1 Direct -> Contact Info, profile visible, ZERO Members or Leave Group
+            mockApp.selectedRoomIsGroup = false
+            compare(header.text, ClarityStrings.inspectorContactInfo)
+            compare(contactSec.visible, true)
+            compare(groupSec.visible, false)
+            compare(leaveBtn.visible, false)
+
+            // Group -> Group Info, People (N) & Leave Group visible, no 1-on-1 profile section
+            mockApp.selectedRoomIsGroup = true
+            compare(header.text, ClarityStrings.inspectorGroupInfo)
+            compare(contactSec.visible, false)
+            compare(groupSec.visible, true)
+            compare(leaveBtn.visible, true)
+            mockApp.selectedRoomIsGroup = false
+            inspectorProbe.visible = false
+
+            // Settings is a separate non-modal Window opening cleanly to Notifications & Sounds tab
+            compare(settingsProbe.modality, Qt.NonModal)
+            settingsProbe.openToTab("notifications")
+            compare(settingsProbe.opened, true)
+            compare(settingsProbe.activeTab, "notifications")
+            // Controlled ClarityToggle exposes Accessible.checkable = true
+            let foundCheckableToggle = false
+            function scanCheckable(item) {
+                if (!item) return
+                if (item.Accessible && item.Accessible.role === Accessible.CheckBox) {
+                    compare(item.Accessible.checkable, true)
+                    foundCheckableToggle = true
+                }
+                const kids = item.children || []
+                for (let i = 0; i < kids.length; ++i) scanCheckable(kids[i])
+            }
+            scanCheckable(settingsProbe.contentItem)
+            verify(foundCheckableToggle)
+            settingsProbe.close()
+            compare(settingsProbe.opened, false)
+        }
+
+        function test_slice5_profile_editor_privacy_account_and_shared_content() {
+            // 1. Profile Editor opens with hydrated fields and toggles Remove Photo with avatarMxcUri
+            profileEditorProbe.openProfileEditor()
+            compare(profileEditorProbe.visible, true)
+            const nameField = findChild(profileEditorProbe, "profileDisplayNameField")
+            const removeBtn = findChild(profileEditorProbe, "removePhotoButton")
+            compare(nameField.text, "Alex Mercer")
+            compare(removeBtn.visible, false)
+
+            mockApp.myProfile = Object.assign({}, mockApp.myProfile, {
+                avatarMxcUri: "mxc://alkem.io/a1"
+            })
+            compare(removeBtn.visible, true)
+            profileEditorProbe.close()
+            compare(profileEditorProbe.visible, false)
+
+            // 2. Settings Privacy & Account tab renders profile header card + Alkemio Account Privacy section
+            settingsProbe.openToTab("privacy")
+            compare(settingsProbe.activeTab, "privacy")
+            const profileCard = findChild(settingsProbe.contentItem, "settingsProfileHeaderCard")
+            const accountSec = findChild(settingsProbe.contentItem, "accountPrivacySection")
+            verify(profileCard !== null && profileCard.visible)
+            verify(accountSec !== null && accountSec.visible)
+            settingsProbe.close()
+
+            // 3. ChatInfoInspector Shared Content view toggles cleanly from overview pills
+            inspectorProbe.visible = true
+            const header = findChild(inspectorProbe, "inspectorHeaderTitle")
+            const sharedPane = findChild(inspectorProbe, "sharedContentPane")
+            compare(sharedPane.visible, false)
+            mockApp.openSharedContentTab("media")
+            compare(sharedPane.visible, true)
+            compare(header.text, ClarityStrings.inspectorShared)
+            mockApp.openSharedContentTab("links")
+            compare(mockApp.sharedContentTab, "links")
+            mockApp.closeSharedContentTab()
+            compare(sharedPane.visible, false)
+            compare(header.text, ClarityStrings.inspectorContactInfo)
+            inspectorProbe.visible = false
+        }
+
+        function test_clarity_avatar_mxc_only_security_invariant() {
+            // Untrusted remote/local/resource schemes MUST NEVER bypass alkemio-media auth
+            const blockedUris = [
+                "https://attacker.example/pixel.png",
+                "http://evil.example/track.gif",
+                "file:///etc/passwd",
+                "qrc:/qt/qml/Alkemio/Clarity/resources/branding/alkemio-icon-512.png",
+                "image://alkemio-icon/x",
+                ""
+            ]
+            for (let i = 0; i < blockedUris.length; ++i) {
+                avatarSecurityProbe.mxcUri = blockedUris[i]
+                compare(avatarSecurityProbe.resolvedSource, "")
+            }
+
+            // Authenticated mxc:// URIs resolve exclusively through image://alkemio-media/
+            avatarSecurityProbe.mxcUri = "mxc://alkem.io/avatar-123"
+            compare(avatarSecurityProbe.resolvedSource,
+                    "image://alkemio-media/mxc%3A%2F%2Falkem.io%2Favatar-123")
+        }
+
+        function test_slice6_calls_stage_minimized_incoming_and_thread_inspector() {
+            // 1. Single Call Surface invariant: Hidden -> Stage -> Minimized -> Hidden
+            mockApp.callSurfaceMode = "hidden"
+            compare(callStageProbe.visible, false)
+            compare(minimizedCallProbe.visible, false)
+
+            mockApp.hasActiveCall = true
+            mockApp.callSurfaceMode = "stage"
+            compare(callStageProbe.visible, true)
+            compare(minimizedCallProbe.visible, false)
+
+            mockApp.minimizeCallStage()
+            compare(callStageProbe.visible, false)
+            compare(minimizedCallProbe.visible, true)
+
+            mockApp.leaveCall()
+            compare(callStageProbe.visible, false)
+            compare(minimizedCallProbe.visible, false)
+
+            // 2. Incoming Call card visibility + Decline
+            mockApp.hasIncomingCall = true
+            compare(incomingCallProbe.visible, true)
+            mockApp.declineIncomingCall()
+            compare(incomingCallProbe.visible, false)
+
+            // 3. Rich Thread Inspector header subtitle formatting
+            mockApp.selectedRoomTitle = "Product Design & Launch"
+            threadInspectorProbe.visible = true
+            const title = findChild(threadInspectorProbe, "threadHeaderTitle")
+            const sub = findChild(threadInspectorProbe, "threadHeaderSubtitle")
+            compare(title.text, ClarityStrings.inspectorThread)
+            compare(sub.text, "in Product Design & Launch · 3 replies")
+            threadInspectorProbe.visible = false
+        }
+    }
+}

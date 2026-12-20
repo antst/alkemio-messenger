@@ -1,0 +1,170 @@
+#include "bridge/AlkemioController.h"
+#include "bridge/LiveAlkemioBackend.h"
+#include "bridge/LucideIconProvider.h"
+#include "bridge/MediaImageProvider.h"
+#include "bridge/MockAlkemioBackend.h"
+#include "platform/DesktopCliOptions.h"
+#include "platform/PlatformShim.h"
+
+#include <QApplication>
+#include <QCommandLineParser>
+#include <QDir>
+#include <QFile>
+#include <QFileInfo>
+#include <QImage>
+#include <QQmlApplicationEngine>
+#include <QQmlContext>
+#include <QQuickStyle>
+#include <QQuickWindow>
+#include <QStandardPaths>
+#include <QTimer>
+#include <iostream>
+
+int main(int argc, char *argv[]) {
+    // Fractional HiDPI passthrough (Wayland & Windows 125%-150%, Clarity §7.2 & §8.1).
+    QGuiApplication::setHighDpiScaleFactorRoundingPolicy(
+        Qt::HighDpiScaleFactorRoundingPolicy::PassThrough);
+
+    // Ignore platform QStyle palettes so the bespoke Clarity kit renders identically on Linux & Windows.
+    QQuickStyle::setStyle(QStringLiteral("Basic"));
+
+    QApplication app(argc, argv);
+    app.setOrganizationName(QStringLiteral("Alkemio"));
+    app.setApplicationName(QStringLiteral("Alkemio"));
+    app.setDesktopFileName(QStringLiteral("io.alkem.messenger"));
+
+    QCommandLineParser parser;
+    alkemio::platform::configureDesktopCliParser(parser);
+    parser.process(app);
+
+    alkemio::platform::DesktopCliOptions cli;
+    alkemio::platform::parseDesktopCliArgs(app.arguments(), cli);
+
+    const QString scene = cli.scene;
+    const int initialWidth = cli.width;
+    const int initialHeight = cli.height;
+    const bool useDemo = cli.demo;
+    const bool startAuth = useDemo &&
+                           (scene == QLatin1String("shell") ||
+                            scene == QLatin1String("lightbox") ||
+                            scene == QLatin1String("media") ||
+                            scene == QLatin1String("reactor") ||
+                            scene == QLatin1String("folders") ||
+                            scene == QLatin1String("quickswitcher") ||
+                            scene == QLatin1String("foldereditor") ||
+                            scene == QLatin1String("settings-general") ||
+                            scene == QLatin1String("settings-notifications") ||
+                            scene == QLatin1String("settings-privacy-account") ||
+                            scene == QLatin1String("profile-edit-avatar") ||
+                            scene == QLatin1String("inspector-shared-media") ||
+                            scene == QLatin1String("inspector-shared-links") ||
+                            scene == QLatin1String("call-stage-grid") ||
+                            scene == QLatin1String("call-stage-share-focus") ||
+                            scene == QLatin1String("call-minimized-incoming") ||
+                            scene == QLatin1String("inspector-rich-thread") ||
+                            scene == QLatin1String("composer-emoji-mentions") ||
+                            scene == QLatin1String("notifications-feed") ||
+                            scene == QLatin1String("contact-info") ||
+                            scene == QLatin1String("group-info") ||
+                            scene == QLatin1String("wide-timeline"));
+
+    auto platform = alkemio::platform::createPlatformShim();
+    std::unique_ptr<alkemio::bridge::AlkemioBackend> backend;
+    alkemio::bridge::LiveAlkemioBackend *liveBackendRaw = nullptr;
+
+#ifdef ALKEMIO_HAS_CPP_BRIDGE
+    if (!useDemo) {
+        const QString dataRoot = QStandardPaths::writableLocation(QStandardPaths::AppDataLocation);
+        auto live = std::make_unique<alkemio::bridge::LiveAlkemioBackend>(
+            dataRoot,
+            []() {
+                return alkemio::platform::createSecureStoreShim();
+            });
+        liveBackendRaw = live.get();
+        backend = std::move(live);
+    }
+#endif
+    if (!backend) {
+        backend = std::make_unique<alkemio::bridge::MockAlkemioBackend>(startAuth);
+    }
+
+    alkemio::bridge::AlkemioController controller(std::move(backend), std::move(platform));
+    if (liveBackendRaw) {
+        QObject::connect(&app, &QCoreApplication::aboutToQuit, liveBackendRaw,
+                         &alkemio::bridge::LiveAlkemioBackend::shutdownSync);
+    }
+    controller.setThemePreference(cli.theme, cli.themeExplicit);
+    controller.bootstrap();
+    if (scene == QLatin1String("media") ||
+        scene == QLatin1String("group-info") ||
+        scene == QLatin1String("inspector-shared-media") ||
+        scene == QLatin1String("inspector-shared-links")) {
+        controller.selectRoom(QStringLiteral("room-core-team"));
+    }
+    if (useDemo && scene == QLatin1String("profile-edit-avatar")) {
+        // Pre-upload demo avatar so Visual QA verifies the 80 px circular photo + Remove Photo button.
+        QFile iconFile(QStringLiteral(":/qt/qml/Alkemio/Clarity/resources/branding/alkemio-icon-512.png"));
+        if (iconFile.open(QIODevice::ReadOnly)) {
+            const QByteArray bytes = iconFile.readAll();
+            controller.backend()->uploadMyAvatar(
+                bytes, QStringLiteral("image/png"), QStringLiteral("avatar.png"), 1.0,
+                [](alkemio::bridge::BackendResult<alkemio::bridge::ActorProfileDto>) {});
+            controller.refreshMyProfile();
+        }
+    }
+
+    const bool startMinimized = cli.minimized && controller.trayAvailable();
+
+    QQmlApplicationEngine engine;
+    engine.addImageProvider(QStringLiteral("alkemio-media"),
+                            new alkemio::bridge::MediaImageProvider(controller.backend()));
+    engine.addImageProvider(QStringLiteral("alkemio-icon"),
+                            new alkemio::bridge::LucideIconProvider());
+    engine.rootContext()->setContextProperty(QStringLiteral("AlkemioApp"), &controller);
+    engine.rootContext()->setContextProperty(QStringLiteral("AlkemioInitialScene"), scene);
+    engine.rootContext()->setContextProperty(QStringLiteral("AlkemioInitialWidth"), initialWidth);
+    engine.rootContext()->setContextProperty(QStringLiteral("AlkemioInitialHeight"), initialHeight);
+    engine.rootContext()->setContextProperty(QStringLiteral("AlkemioStartMinimized"), startMinimized);
+
+    QObject::connect(&engine, &QQmlApplicationEngine::objectCreationFailed,
+                     &app, []() { QCoreApplication::exit(1); },
+                     Qt::QueuedConnection);
+
+    engine.loadFromModule("Alkemio.App", "Main");
+    if (engine.rootObjects().isEmpty()) {
+        return 1;
+    }
+
+    const QString capturePath = cli.capturePath;
+    if (!capturePath.isEmpty()) {
+        auto *rootWindow = qobject_cast<QQuickWindow *>(engine.rootObjects().first());
+        if (!rootWindow) {
+            std::cerr << "Root object is not a QQuickWindow\n";
+            return 2;
+        }
+        const bool captureSettingsWin =
+            scene == QLatin1String("settings-general") ||
+            scene == QLatin1String("settings-notifications") ||
+            scene == QLatin1String("settings-privacy-account");
+        QTimer::singleShot(280, &app, [rootWindow, captureSettingsWin, capturePath]() {
+            QQuickWindow *targetWindow = rootWindow;
+            if (captureSettingsWin) {
+                if (auto *sw = rootWindow->findChild<QQuickWindow *>(QStringLiteral("settingsWindow"))) {
+                    targetWindow = sw;
+                }
+            }
+            QDir().mkpath(QFileInfo(capturePath).path());
+            const QImage frame = targetWindow->grabWindow();
+            if (frame.isNull() || !frame.save(capturePath)) {
+                std::cerr << "Failed to capture scene to " << capturePath.toStdString() << "\n";
+                QCoreApplication::exit(3);
+                return;
+            }
+            std::cout << "Captured " << frame.width() << "x" << frame.height()
+                      << " -> " << capturePath.toStdString() << "\n";
+            QCoreApplication::exit(0);
+        });
+    }
+
+    return app.exec();
+}
