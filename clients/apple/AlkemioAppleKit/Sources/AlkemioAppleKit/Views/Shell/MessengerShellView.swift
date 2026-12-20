@@ -13,8 +13,18 @@ import AppKit
 public struct MessengerShellView: View {
     @Bindable var store: MessengerStore
 
+    @AppStorage("alkemio.clarity.sidebarWidth")
+    private var persistedSidebarWidth: Double = Double(ClarityTokens.Layout.sidebarDefaultWidth)
     @State private var sidebarWidth: CGFloat = ClarityTokens.Layout.sidebarDefaultWidth
     @State private var inspectorWidth: CGFloat = ClarityTokens.Layout.inspectorDefaultWidth
+
+    public static func clampedSidebarWidth(_ raw: CGFloat) -> CGFloat {
+        guard raw.isFinite else { return ClarityTokens.Layout.sidebarDefaultWidth }
+        return min(
+            max(raw, ClarityTokens.Layout.sidebarMinWidth),
+            ClarityTokens.Layout.sidebarMaxWidth
+        )
+    }
 
     public init(store: MessengerStore) {
         self.store = store
@@ -39,6 +49,22 @@ public struct MessengerShellView: View {
                 SignInView(store: store)
             case .signedIn:
                 workspaceLayout
+            }
+        }
+        .onAppear {
+            let clamped = Self.clampedSidebarWidth(CGFloat(persistedSidebarWidth))
+            sidebarWidth = clamped
+            if Double(clamped) != persistedSidebarWidth {
+                persistedSidebarWidth = Double(clamped)
+            }
+        }
+        .onChange(of: sidebarWidth) { _, newValue in
+            let clamped = Self.clampedSidebarWidth(newValue)
+            if clamped != newValue {
+                sidebarWidth = clamped
+            }
+            if abs(persistedSidebarWidth - Double(clamped)) > 0.5 {
+                persistedSidebarWidth = Double(clamped)
             }
         }
         .sheet(isPresented: $store.showNewChatSheet) {

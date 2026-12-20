@@ -47,6 +47,7 @@ public struct AdaptiveMessengerShellView: View {
     @State private var longPressedMessage: FfiTimelineItem?
     @State private var confirmDeleteItem: FfiTimelineItem?
     @State private var reactionsSheetItem: FfiTimelineItem?
+    @State private var readBySheetReaders: [FfiMessageReader]?
     @State private var emojiPickerTargetItem: FfiTimelineItem?
     @State private var showMobileFileImporter: Bool = false
     @State private var showNotificationsSheet: Bool = false
@@ -132,6 +133,16 @@ public struct AdaptiveMessengerShellView: View {
         )) {
             if let item = reactionsSheetItem {
                 ReactionsBottomSheet(item: item, store: store)
+                    .presentationDetents([.medium, .large])
+                    .presentationDragIndicator(.visible)
+            }
+        }
+        .sheet(isPresented: Binding(
+            get: { readBySheetReaders != nil },
+            set: { if !$0 { readBySheetReaders = nil } }
+        )) {
+            if let readers = readBySheetReaders {
+                ReadByBottomSheet(readers: readers, store: store)
                     .presentationDetents([.medium, .large])
                     .presentationDragIndicator(.visible)
             }
@@ -266,6 +277,7 @@ public struct AdaptiveMessengerShellView: View {
                     onDismiss: { longPressedMessage = nil },
                     onOpenEmojiPicker: { emojiPickerTargetItem = target },
                     onOpenReactionsSheet: { reactionsSheetItem = target },
+                    onOpenReadBySheet: { readers in readBySheetReaders = readers },
                     onRequestDelete: { item in confirmDeleteItem = item }
                 )
             }
@@ -751,6 +763,7 @@ public struct AdaptiveMessengerShellView: View {
                     onDismiss: { longPressedMessage = nil },
                     onOpenEmojiPicker: { emojiPickerTargetItem = target },
                     onOpenReactionsSheet: { reactionsSheetItem = target },
+                    onOpenReadBySheet: { readers in readBySheetReaders = readers },
                     onRequestDelete: { item in confirmDeleteItem = item }
                 )
             }

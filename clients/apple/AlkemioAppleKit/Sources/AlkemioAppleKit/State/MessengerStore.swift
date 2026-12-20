@@ -1416,6 +1416,7 @@ public final class MessengerStore {
         reactionSendersCacheByEventId.removeAll()
         chatFolders = []
         selectedFolderId = nil
+        hasRestoredInitialFolderForSession = false
         badgeSummary = FfiBadgeSummary(unreadChats: 0, unreadMessages: 0, mentions: 0)
         folderEditorTarget = nil
         for task in inflightUrlPreviewTasks.values {
@@ -1728,7 +1729,42 @@ public final class MessengerStore {
         refreshCachedRooms()
     }
 
-    public func selectFolder(_ summary: FfiChatFolderSummary) {
+    private static let lastSelectedFolderIdKeyPrefix = "alkemio.clarity.lastSelectedFolderId."
+    private var hasRestoredInitialFolderForSession: Bool = false
+
+    private func lastSelectedFolderDefaultsKey() -> String {
+        let host = connectionConfig.homeserverURL
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        return Self.lastSelectedFolderIdKeyPrefix + (host.isEmpty ? "default" : host)
+    }
+
+    public func persistLastSelectedFolderId(
+        _ folderId: String,
+        to defaults: UserDefaults = .standard
+    ) {
+        defaults.set(folderId, forKey: lastSelectedFolderDefaultsKey())
+    }
+
+    @discardableResult
+    public func restoreLastSelectedFolderIfNeeded(
+        from defaults: UserDefaults = .standard
+    ) -> Bool {
+        guard !hasRestoredInitialFolderForSession, !chatFolders.isEmpty else { return false }
+        hasRestoredInitialFolderForSession = true
+        guard let savedId = defaults.string(forKey: lastSelectedFolderDefaultsKey()),
+              !savedId.isEmpty,
+              let matched = chatFolders.first(where: { $0.folder.id == savedId && !$0.folder.isHidden })
+        else {
+            selectedFolderId = nil
+            selectedFilter = .all
+            return false
+        }
+        applyFolderSelection(matched, persist: false)
+        return true
+    }
+
+    private func applyFolderSelection(_ summary: FfiChatFolderSummary, persist: Bool) {
         switch summary.folder.kind {
         case .all:
             selectedFolderId = nil
@@ -1745,7 +1781,15 @@ public final class MessengerStore {
         case .custom:
             selectedFolderId = summary.folder.id
         }
+        if persist {
+            hasRestoredInitialFolderForSession = true
+            persistLastSelectedFolderId(summary.folder.id)
+        }
         refreshCachedRooms()
+    }
+
+    public func selectFolder(_ summary: FfiChatFolderSummary) {
+        applyFolderSelection(summary, persist: true)
     }
 
     /// Returns true if `summary` is the currently active folder chip in the sidebar `FolderStrip`.
@@ -1760,7 +1804,7 @@ public final class MessengerStore {
     }
 
     public var visibleChatFolders: [FfiChatFolderSummary] {
-        let builtInOrder: [FfiChatFolderKind: Int] = [
+        let builtInTieBreaker: [FfiChatFolderKind: Int] = [
             .all: 0,
             .unread: 1,
             .people: 2,
@@ -1770,10 +1814,13 @@ public final class MessengerStore {
         return chatFolders
             .filter { !$0.folder.isHidden }
             .sorted { lhs, rhs in
-                let lo = builtInOrder[lhs.folder.kind] ?? 4
-                let ro = builtInOrder[rhs.folder.kind] ?? 4
+                if lhs.folder.position != rhs.folder.position {
+                    return lhs.folder.position < rhs.folder.position
+                }
+                let lo = builtInTieBreaker[lhs.folder.kind] ?? 4
+                let ro = builtInTieBreaker[rhs.folder.kind] ?? 4
                 if lo != ro { return lo < ro }
-                return lhs.folder.position < rhs.folder.position
+                return lhs.folder.id < rhs.folder.id
             }
     }
 
@@ -1809,8 +1856,9 @@ public final class MessengerStore {
         guard let client else { return }
         if let folders = try? client.listChatFolders() {
             chatFolders = folders
+            _ = restoreLastSelectedFolderIfNeeded()
             if let activeCustom = selectedFolderId,
-               !folders.contains(where: { $0.folder.id == activeCustom })
+               !folders.contains(where: { $0.folder.id == activeCustom && !$0.folder.isHidden })
             {
                 selectedFolderId = nil
                 selectedFilter = .all
@@ -2155,10 +2203,32 @@ public final class MessengerStore {
         }
     }
 
+    /// Optional test / Visual QA override for `messageReaders(for:)`.
+    public var messageReadersOverride: [String: [FfiMessageReader]] = [:]
+
+    /// Synchronously reads local SQLite read receipts (`< 0.2ms`, zero network calls) for an
+    /// outgoing sent message. Returns `[]` for incoming, redacted, or unsent messages.
+    public func messageReaders(for item: FfiTimelineItem) -> [FfiMessageReader] {
+        guard !item.isRedacted,
+              item.sendState == .sent,
+              let me = myActorId,
+              item.senderId == me
+        else {
+            return []
+        }
+        if let override = messageReadersOverride[item.id] {
+            return override
+        }
+        guard sessionState == .signedIn, let client else { return [] }
+        return (try? client.listMessageReaders(roomUuid: item.roomId, messageUuid: item.id)) ?? []
+    }
+
     /// Deselects the active room (e.g. popping back to the chat list on compact iPhone),
-    /// flushing any pending draft first and resetting room-scoped state and epochs cleanly.
+    /// flushing any pending main + thread drafts and resetting room-scoped state and epochs cleanly.
     public func deselectRoom() {
         flushPendingDraftNow()
+        flushPendingThreadDraftNow()
+        searchRequestEpoch &+= 1
         clearSelectedRoomState()
     }
 

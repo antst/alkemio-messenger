@@ -401,10 +401,10 @@ public struct SettingsSheetView: View {
     // MARK: - Folders Tab
 
     private var foldersTab: some View {
-        let customFolders = store.chatFolders.filter { $0.folder.kind == .custom }
+        let allFolders = store.chatFolders
         return VStack(alignment: .leading, spacing: ClarityTokens.Space.s16) {
             settingsCard {
-                if customFolders.isEmpty {
+                if allFolders.isEmpty {
                     VStack(alignment: .leading, spacing: 6) {
                         Text(ClarityStrings.foldersEmptyTitle)
                             .font(ClarityTokens.Typography.rowTitle.font)
@@ -415,9 +415,19 @@ public struct SettingsSheetView: View {
                     }
                     .padding(.vertical, 4)
                 } else {
-                    ForEach(Array(customFolders.enumerated()), id: \.element.folder.id) { index, summary in
+                    Text("Drag or use arrows to reorder any folder tab — including All, Unread, People, and Groups.")
+                        .font(ClarityTokens.Typography.caption.font)
+                        .foregroundStyle(ClarityTokens.Colors.textSecondary)
+                        .padding(.bottom, 4)
+
+                    ForEach(Array(allFolders.enumerated()), id: \.element.folder.id) { index, summary in
                         if index > 0 { cardDivider }
                         HStack(spacing: 10) {
+                            Image(systemName: "line.3.horizontal")
+                                .font(.system(size: 12, weight: .medium))
+                                .foregroundStyle(ClarityTokens.Colors.textTertiary)
+                                .frame(width: 18)
+
                             if let emoji = summary.folder.iconEmoji, !emoji.isEmpty {
                                 Text(emoji).font(.system(size: 16))
                             } else {
@@ -428,16 +438,79 @@ public struct SettingsSheetView: View {
                                 Text(FolderStripView.displayTitle(for: summary.folder))
                                     .font(ClarityTokens.Typography.rowTitle.font)
                                     .foregroundStyle(ClarityTokens.Colors.textPrimary)
-                                Text("\(summary.chatCount) chats")
+                                Text(
+                                    summary.folder.kind == .custom
+                                        ? "\(summary.chatCount) chats"
+                                        : "Built-in · \(summary.chatCount) chats"
+                                )
                                     .font(ClarityTokens.Typography.caption.font)
                                     .foregroundStyle(ClarityTokens.Colors.textSecondary)
                             }
                             Spacer()
-                            Button(ClarityStrings.foldersEditFolder) {
-                                store.folderEditorTarget = .edit(summary)
+
+                            HStack(spacing: 4) {
+                                Button {
+                                    guard index > 0 else { return }
+                                    let ids = allFolders.map(\.folder.id)
+                                    if let reordered = FolderStripView.reorderedFolderIds(
+                                        allFolderIds: ids,
+                                        movingId: summary.folder.id,
+                                        targetId: ids[index - 1]
+                                    ) {
+                                        Task { await store.reorderChatFolders(orderedFolderIds: reordered) }
+                                    }
+                                } label: {
+                                    Image(systemName: "chevron.up")
+                                        .font(.system(size: 11, weight: .semibold))
+                                        .frame(width: 24, height: 24)
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                                .disabled(index == 0)
+                                .accessibilityLabel("Move \(FolderStripView.displayTitle(for: summary.folder)) up")
+
+                                Button {
+                                    guard index + 1 < allFolders.count else { return }
+                                    let ids = allFolders.map(\.folder.id)
+                                    if let reordered = FolderStripView.reorderedFolderIds(
+                                        allFolderIds: ids,
+                                        movingId: summary.folder.id,
+                                        targetId: ids[index + 1]
+                                    ) {
+                                        Task { await store.reorderChatFolders(orderedFolderIds: reordered) }
+                                    }
+                                } label: {
+                                    Image(systemName: "chevron.down")
+                                        .font(.system(size: 11, weight: .semibold))
+                                        .frame(width: 24, height: 24)
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                                .disabled(index + 1 >= allFolders.count)
+                                .accessibilityLabel("Move \(FolderStripView.displayTitle(for: summary.folder)) down")
+
+                                if summary.folder.kind == .custom {
+                                    Button(ClarityStrings.foldersEditFolder) {
+                                        store.folderEditorTarget = .edit(summary)
+                                    }
+                                    .buttonStyle(.bordered)
+                                    .controlSize(.small)
+                                }
                             }
-                            .buttonStyle(.bordered)
-                            .controlSize(.small)
+                        }
+                        .draggable(FolderStripView.folderDragPrefix + summary.folder.id)
+                        .dropDestination(for: String.self) { payloads, _ in
+                            guard let first = payloads.first,
+                                  first.hasPrefix(FolderStripView.folderDragPrefix)
+                            else { return false }
+                            let sourceId = String(first.dropFirst(FolderStripView.folderDragPrefix.count))
+                            guard let reordered = FolderStripView.reorderedFolderIds(
+                                allFolderIds: allFolders.map(\.folder.id),
+                                movingId: sourceId,
+                                targetId: summary.folder.id
+                            ) else { return false }
+                            Task { await store.reorderChatFolders(orderedFolderIds: reordered) }
+                            return true
                         }
                     }
                 }

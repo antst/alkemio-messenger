@@ -37,6 +37,8 @@ public struct TimelineView: View {
     @State private var reactionPopoverError: String?
     @State private var reactionPopoverFetchTask: Task<Void, Never>?
     @State private var emojiPickerTarget: (item: FfiTimelineItem, anchorRect: CGRect)?
+    @State private var readByPopoverTarget: (item: FfiTimelineItem, readers: [FfiMessageReader], anchorRect: CGRect)?
+    @State private var readByHoverDelayTask: Task<Void, Never>?
 
     private static let timelineOverlayCoordinateSpace = "alkemioTimelineOverlay"
 
@@ -540,6 +542,12 @@ public struct TimelineView: View {
                             onRequestDelete: {
                                 pendingDeleteTarget = (item: row.item, sessionEpoch: store.sessionEpoch)
                             },
+                            onInspectReaders: { anchorRect in
+                                openReadByPopover(for: row.item, anchorRect: anchorRect)
+                            },
+                            onCheckmarkHoverChanged: { hovering, anchorRect in
+                                handleCheckmarkHover(for: row.item, hovering: hovering, anchorRect: anchorRect)
+                            },
                             onMobileLongPress: onMobileLongPressMessage
                         )
                     }
@@ -568,6 +576,12 @@ public struct TimelineView: View {
                         },
                         onRequestDelete: {
                             pendingDeleteTarget = (item: row.item, sessionEpoch: store.sessionEpoch)
+                        },
+                        onInspectReaders: { anchorRect in
+                            openReadByPopover(for: row.item, anchorRect: anchorRect)
+                        },
+                        onCheckmarkHoverChanged: { hovering, anchorRect in
+                            handleCheckmarkHover(for: row.item, hovering: hovering, anchorRect: anchorRect)
                         },
                         onMobileLongPress: nil
                     )
@@ -1193,6 +1207,47 @@ private extension TimelineView {
             )
         }
 
+        // 4. Anchored "Read by (N)" Popover (local SQLite read receipts)
+        if let readTarget = readByPopoverTarget,
+           timelineViewportSize.width > 0,
+           timelineViewportSize.height > 0
+        {
+            let popoverSize = CGSize(
+                width: ReadByPopoverView.popoverWidth,
+                height: ReadByPopoverView.preferredHeight(readerCount: readTarget.readers.count)
+            )
+            let origin = ClarityAnchoredPlacement.popoverOrigin(
+                anchor: readTarget.anchorRect,
+                contentSize: popoverSize,
+                containerSize: timelineViewportSize
+            )
+
+            Color.clear
+                .contentShape(Rectangle())
+                .frame(width: timelineViewportSize.width, height: timelineViewportSize.height)
+                .onTapGesture {
+                    dismissReadByPopover()
+                }
+                .zIndex(34)
+
+            ReadByPopoverView(
+                readers: readTarget.readers,
+                store: store,
+                onSelectActor: { actorId in
+                    dismissReadByPopover()
+                    Task { await store.openActorProfile(actorId: actorId) }
+                }
+            )
+            .offset(x: origin.x, y: origin.y)
+            .zIndex(35)
+            .background(
+                Button("") { dismissReadByPopover() }
+                    .keyboardShortcut(.escape, modifiers: [])
+                    .opacity(0)
+                    .frame(width: 0, height: 0)
+            )
+        }
+
         // 3. Anchored Emoji Picker
         if let pickerTarget = emojiPickerTarget,
            timelineViewportSize.width > 0,
@@ -1350,6 +1405,39 @@ private extension TimelineView {
         emojiPickerTarget = (item: item, anchorRect: safeAnchor)
     }
 
+    private func openReadByPopover(for item: FfiTimelineItem, anchorRect: CGRect) {
+        readByHoverDelayTask?.cancel()
+        readByHoverDelayTask = nil
+        let readers = store.messageReaders(for: item)
+        guard !readers.isEmpty else { return }
+        dismissReactionPopover()
+        emojiPickerTarget = nil
+        hoveredRow = nil
+        let safeAnchor = anchorRect.isEmpty
+            ? CGRect(x: timelineViewportSize.width * 0.5, y: timelineViewportSize.height * 0.5, width: 24, height: 18)
+            : anchorRect
+        readByPopoverTarget = (item: item, readers: readers, anchorRect: safeAnchor)
+    }
+
+    private func handleCheckmarkHover(for item: FfiTimelineItem, hovering: Bool, anchorRect: CGRect) {
+        readByHoverDelayTask?.cancel()
+        readByHoverDelayTask = nil
+        guard hovering else { return }
+        let readers = store.messageReaders(for: item)
+        guard !readers.isEmpty else { return }
+        readByHoverDelayTask = Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(300))
+            guard !Task.isCancelled else { return }
+            openReadByPopover(for: item, anchorRect: anchorRect)
+        }
+    }
+
+    private func dismissReadByPopover() {
+        readByHoverDelayTask?.cancel()
+        readByHoverDelayTask = nil
+        readByPopoverTarget = nil
+    }
+
     private func dismissAllTimelineOverlays() {
         hoverShowTask?.cancel()
         hoverShowTask = nil
@@ -1359,6 +1447,7 @@ private extension TimelineView {
         hoveredRow = nil
         emojiPickerTarget = nil
         dismissReactionPopover()
+        dismissReadByPopover()
     }
 
     private func copyPlainText(_ text: String) {
@@ -1391,11 +1480,22 @@ struct MessageRowView: View {
     let onInspectReactions: (String?, CGRect) -> Void
     let onOpenEmojiPicker: (CGRect) -> Void
     let onRequestDelete: () -> Void
+    let onInspectReaders: (CGRect) -> Void
+    let onCheckmarkHoverChanged: (Bool, CGRect) -> Void
     let onMobileLongPress: ((FfiTimelineItem) -> Void)?
 
     @State private var isHovered: Bool = false
     @State private var rowAnchorBox = TimelineRectAnchorBox()
     @State private var fallbackRowRect: CGRect = .zero
+    @State private var checkmarkAnchorBox = TimelineRectAnchorBox()
+    @State private var fallbackCheckmarkRect: CGRect = .zero
+
+    private var resolvedCheckmarkRect: CGRect {
+        if let bridge = overlayBridge, let view = checkmarkAnchorBox.view, let r = bridge.rectInOverlay(for: view) {
+            return r
+        }
+        return fallbackCheckmarkRect
+    }
 
     private var quickEmojis: [String] {
         store.topReactionEmojis
@@ -1467,27 +1567,54 @@ struct MessageRowView: View {
                     }
                 }
 
-                if let replyTarget {
+                if let replyToId = item.replyToId {
+                    let quoteExcerpt = item.replyQuoteExcerpt?.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let isQuoteReply = quoteExcerpt.map { !$0.isEmpty } ?? false
+                    let resolvedSender = item.replySenderName ?? replyTargetSenderName ?? ClarityStrings.timelineReply
+                    let resolvedPreview: String = {
+                        if let quoteExcerpt, !quoteExcerpt.isEmpty {
+                            return quoteExcerpt
+                        }
+                        if let snippet = item.replyPreviewSnippet, !snippet.isEmpty {
+                            return snippet
+                        }
+                        return replyTarget?.maskedPreviewText ?? ""
+                    }()
                     Button {
-                        store.jumpToMessage(id: replyTarget.id)
+                        store.jumpToMessage(id: replyTarget?.id ?? replyToId)
                     } label: {
-                        HStack(spacing: 6) {
-                            Rectangle()
-                                .fill(Color.accentColor)
+                        HStack(alignment: .top, spacing: 8) {
+                            Capsule()
+                                .fill(ClarityTokens.Colors.accent)
                                 .frame(width: 2.5)
-                            VStack(alignment: .leading, spacing: 1) {
-                                Text(replyTargetSenderName ?? "Reply")
-                                    .font(.caption2.weight(.semibold))
-                                    .foregroundStyle(Color.accentColor)
-                                Text(replyTarget.maskedPreviewText)
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                                    .lineLimit(1)
+                            VStack(alignment: .leading, spacing: 2) {
+                                HStack(spacing: 6) {
+                                    Text(resolvedSender)
+                                        .font(ClarityTokens.Typography.caption.font.weight(.semibold))
+                                        .foregroundStyle(ClarityTokens.Colors.accent)
+                                        .lineLimit(1)
+                                    if isQuoteReply {
+                                        Spacer(minLength: 4)
+                                        Text("❞")
+                                            .font(.system(size: 11, weight: .semibold))
+                                            .foregroundStyle(ClarityTokens.Colors.accent.opacity(0.75))
+                                    }
+                                }
+                                if !resolvedPreview.isEmpty {
+                                    Text(resolvedPreview)
+                                        .font(ClarityTokens.Typography.caption.font)
+                                        .foregroundStyle(ClarityTokens.Colors.textSecondary)
+                                        .lineLimit(isQuoteReply ? 3 : 1)
+                                        .multilineTextAlignment(.leading)
+                                }
                             }
                         }
-                        .padding(.vertical, 3)
-                        .padding(.horizontal, 6)
-                        .background(Color.accentColor.opacity(0.08), in: RoundedRectangle(cornerRadius: 6))
+                        .padding(.vertical, 5)
+                        .padding(.horizontal, 8)
+                        .background(
+                            ClarityTokens.Colors.accent.opacity(0.08),
+                            in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        )
                     }
                     .buttonStyle(.plain)
                     .help("Jump to replied message")
@@ -1501,10 +1628,11 @@ struct MessageRowView: View {
                 } else {
                     mediaAttachmentView
                     let isRedundantAttachmentFilename = TimelineView.isRedundantAttachmentFilename(for: item)
-                    if (!item.bodyPlain.isEmpty || !item.richBlocks.isEmpty) && !isRedundantAttachmentFilename {
+                    let effectiveDisplayBlocks = item.displayRichBlocks.isEmpty ? item.richBlocks : item.displayRichBlocks
+                    if (!item.bodyPlain.isEmpty || !effectiveDisplayBlocks.isEmpty) && !isRedundantAttachmentFilename {
                         HStack(alignment: .bottom, spacing: 6) {
                             RichMessageView(
-                                blocks: item.richBlocks,
+                                blocks: effectiveDisplayBlocks,
                                 fallbackPlain: item.bodyPlain,
                                 fontSize: 13.5
                             )
@@ -1668,6 +1796,8 @@ struct MessageRowView: View {
             if !item.isRedacted && isHovered {
                 MacMessageContextMenuOverlay(
                     quickEmojis: quickEmojis,
+                    seenReaders: store.messageReaders(for: item),
+                    store: store,
                     canEdit: isOutgoing,
                     canForward: !item.isRedacted && item.sendState == .sent,
                     hasReactions: !item.reactions.isEmpty,
@@ -1679,6 +1809,7 @@ struct MessageRowView: View {
                     },
                     onMoreEmojis: { onOpenEmojiPicker(resolvedRowRect) },
                     onWhoReacted: { onInspectReactions(nil, resolvedRowRect) },
+                    onShowReaders: { onInspectReaders(resolvedRowRect) },
                     onReply: { store.beginReply(to: item) },
                     onQuoteReply: { snippet in store.beginQuotedReply(to: item, quote: snippet) },
                     onForward: { store.forwardMessageTarget = item },
@@ -1793,14 +1924,43 @@ struct MessageRowView: View {
                 .help("Sending…")
         case .sent:
             if isOutgoing {
-                if isReadByPeer {
-                    HStack(spacing: -5) {
-                        Image(systemName: "checkmark")
-                        Image(systemName: "checkmark")
+                let readers = store.messageReaders(for: item)
+                if isReadByPeer || !readers.isEmpty {
+                    Button {
+                        onInspectReaders(resolvedCheckmarkRect)
+                    } label: {
+                        HStack(spacing: -5) {
+                            Image(systemName: "checkmark")
+                            Image(systemName: "checkmark")
+                        }
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(Color.accentColor)
+                        .padding(.horizontal, 2)
+                        .padding(.vertical, 1)
+                        .contentShape(Rectangle())
+                        .background(
+                            ZStack {
+                                TimelineRectAnchorProbe(box: checkmarkAnchorBox)
+                                    .allowsHitTesting(false)
+                                GeometryReader { geo in
+                                    Color.clear
+                                        .onAppear { fallbackCheckmarkRect = geo.frame(in: .named(overlayCoordinateSpaceName)) }
+                                        .onChange(of: geo.frame(in: .named(overlayCoordinateSpaceName))) { _, newRect in
+                                            fallbackCheckmarkRect = newRect
+                                        }
+                                }
+                            }
+                        )
                     }
-                    .font(.system(size: 10, weight: .semibold))
-                    .foregroundStyle(Color.accentColor)
-                    .help("Read")
+                    .buttonStyle(.plain)
+                    .onHover { hovering in
+                        onCheckmarkHoverChanged(hovering, resolvedCheckmarkRect)
+                    }
+                    .help(
+                        readers.isEmpty
+                            ? "Read"
+                            : ClarityStrings.format(ClarityStrings.timelineReadByTitle, ["count": "\(readers.count)"])
+                    )
                 } else {
                     Image(systemName: "checkmark")
                         .font(.system(size: 10, weight: .medium))
@@ -1823,6 +1983,8 @@ struct MessageRowView: View {
 /// without breaking left-click text selection, links, spoilers, or hover controls.
 private struct MacMessageContextMenuOverlay: NSViewRepresentable {
     let quickEmojis: [String]
+    let seenReaders: [FfiMessageReader]
+    let store: MessengerStore
     let canEdit: Bool
     let canForward: Bool
     let hasReactions: Bool
@@ -1831,6 +1993,7 @@ private struct MacMessageContextMenuOverlay: NSViewRepresentable {
     let onReact: (String) -> Void
     let onMoreEmojis: () -> Void
     let onWhoReacted: () -> Void
+    let onShowReaders: () -> Void
     let onReply: () -> Void
     let onQuoteReply: (String) -> Void
     let onForward: () -> Void
@@ -1852,6 +2015,8 @@ private struct MacMessageContextMenuOverlay: NSViewRepresentable {
     @MainActor
     final class RightClickCatcherView: NSView {
         private var quickEmojis: [String] = []
+        private var seenReaders: [FfiMessageReader] = []
+        private weak var store: MessengerStore?
         private var canEdit: Bool = false
         private var canForward: Bool = false
         private var hasReactions: Bool = false
@@ -1860,6 +2025,7 @@ private struct MacMessageContextMenuOverlay: NSViewRepresentable {
         private var onReact: ((String) -> Void)?
         private var onMoreEmojis: (() -> Void)?
         private var onWhoReacted: (() -> Void)?
+        private var onShowReaders: (() -> Void)?
         private var onReply: (() -> Void)?
         private var onQuoteReply: ((String) -> Void)?
         private var onForward: (() -> Void)?
@@ -1870,6 +2036,8 @@ private struct MacMessageContextMenuOverlay: NSViewRepresentable {
 
         func configure(from parent: MacMessageContextMenuOverlay) {
             quickEmojis = parent.quickEmojis
+            seenReaders = parent.seenReaders
+            store = parent.store
             canEdit = parent.canEdit
             canForward = parent.canForward
             hasReactions = parent.hasReactions
@@ -1878,6 +2046,7 @@ private struct MacMessageContextMenuOverlay: NSViewRepresentable {
             onReact = parent.onReact
             onMoreEmojis = parent.onMoreEmojis
             onWhoReacted = parent.onWhoReacted
+            onShowReaders = parent.onShowReaders
             onReply = parent.onReply
             onQuoteReply = parent.onQuoteReply
             onForward = parent.onForward
@@ -1936,6 +2105,30 @@ private struct MacMessageContextMenuOverlay: NSViewRepresentable {
             stripItem.view = stack
             menu.addItem(stripItem)
             menu.addItem(.separator())
+
+            if !seenReaders.isEmpty, let store {
+                let seenItem = NSMenuItem()
+                let container = NSView(frame: NSRect(x: 0, y: 0, width: 256, height: 32))
+                let hosting = NSHostingView(
+                    rootView: SeenBySummaryRowView(readers: seenReaders, store: store)
+                        .padding(.horizontal, 14)
+                        .frame(width: 256, height: 32)
+                )
+                hosting.frame = container.bounds
+                container.addSubview(hosting)
+
+                let clickCatcher = NSButton(frame: container.bounds)
+                clickCatcher.title = ""
+                clickCatcher.isBordered = false
+                clickCatcher.isTransparent = true
+                clickCatcher.target = self
+                clickCatcher.action = #selector(triggerShowReaders(_:))
+                container.addSubview(clickCatcher)
+
+                seenItem.view = container
+                menu.addItem(seenItem)
+                menu.addItem(.separator())
+            }
 
             if let textView = window?.firstResponder as? NSTextView {
                 let range = textView.selectedRange()
@@ -2136,6 +2329,11 @@ private struct MacMessageContextMenuOverlay: NSViewRepresentable {
         @objc private func triggerQuickStripMore(_ sender: NSButton) {
             sender.enclosingMenuItem?.menu?.cancelTracking()
             onMoreEmojis?()
+        }
+
+        @objc private func triggerShowReaders(_ sender: NSButton) {
+            sender.enclosingMenuItem?.menu?.cancelTracking()
+            onShowReaders?()
         }
 
         @objc private func triggerQuoteReply(_ sender: NSMenuItem) {

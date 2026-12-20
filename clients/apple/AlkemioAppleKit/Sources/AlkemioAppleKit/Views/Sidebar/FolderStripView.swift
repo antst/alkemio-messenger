@@ -1,5 +1,8 @@
 import AlkemioFFI
 import SwiftUI
+#if os(macOS)
+import AppKit
+#endif
 
 /// Data-driven horizontal capsule Folder Strip per Alkemio Clarity Slice 3b.
 ///
@@ -7,10 +10,32 @@ import SwiftUI
 /// Folders with optional emoji icon, per-folder unread count badges, drag-and-drop room assignment,
 /// right-click folder management, overflow menu, `+` create trigger, and `⌘1`–`⌘9` shortcuts.
 public struct FolderStripView: View {
+    public static let folderDragPrefix = "alkemio-folder:"
+
     @Bindable var store: MessengerStore
     @State private var pendingDeleteFolder: FfiChatFolderSummary?
     @State private var dropTargetedFolderId: String?
+    @State private var draggingFolderId: String?
     @State private var isScrolledFromLeading: Bool = false
+
+    /// Pure deterministic reorder helper moving `movingId` to the position of `targetId` across
+    /// all folders (built-ins + custom), preserving any hidden folders in their relative order.
+    public static func reorderedFolderIds(
+        allFolderIds: [String],
+        movingId: String,
+        targetId: String
+    ) -> [String]? {
+        guard movingId != targetId,
+              let fromIdx = allFolderIds.firstIndex(of: movingId),
+              let toIdx = allFolderIds.firstIndex(of: targetId)
+        else {
+            return nil
+        }
+        var updated = allFolderIds
+        let moved = updated.remove(at: fromIdx)
+        updated.insert(moved, at: toIdx)
+        return updated
+    }
 
     public init(store: MessengerStore) {
         self.store = store
@@ -78,12 +103,17 @@ public struct FolderStripView: View {
                     .padding(.trailing, 18)
                     .padding(.vertical, 2)
                     .background(
-                        GeometryReader { geo in
-                            Color.clear
-                                .preference(
-                                    key: FolderStripLeadingOffsetKey.self,
-                                    value: geo.frame(in: .named("folder-strip-scroll")).minX
-                                )
+                        ZStack {
+                            GeometryReader { geo in
+                                Color.clear
+                                    .preference(
+                                        key: FolderStripLeadingOffsetKey.self,
+                                        value: geo.frame(in: .named("folder-strip-scroll")).minX
+                                    )
+                            }
+                            #if os(macOS)
+                            FolderStripWheelScrollBridge()
+                            #endif
                         }
                     )
                 }
@@ -248,15 +278,57 @@ public struct FolderStripView: View {
             )
         }
         .buttonStyle(.plain)
-        .dropDestination(for: String.self) { roomIds, _ in
+        .opacity(draggingFolderId == summary.folder.id ? 0.55 : 1.0)
+        .scaleEffect(draggingFolderId == summary.folder.id ? 1.04 : 1.0)
+        .draggable(Self.folderDragPrefix + summary.folder.id) {
+            HStack(spacing: 5) {
+                if let emoji = summary.folder.iconEmoji, !emoji.isEmpty {
+                    Text(emoji).font(.system(size: 12))
+                }
+                Text(title)
+                    .font(ClarityTokens.Typography.secondary.font.weight(.semibold))
+                    .foregroundStyle(ClarityTokens.Colors.accent)
+            }
+            .padding(.horizontal, 10)
+            .frame(height: 28)
+            .background(ClarityTokens.Colors.surfaceSelected, in: Capsule(style: .circular))
+            .overlay(Capsule(style: .circular).strokeBorder(ClarityTokens.Colors.accent.opacity(0.5), lineWidth: 1))
+            .onAppear {
+                draggingFolderId = summary.folder.id
+                MobileHaptics.light()
+            }
+        }
+        .dropDestination(for: String.self) { payloads, _ in
+            defer {
+                draggingFolderId = nil
+                dropTargetedFolderId = nil
+            }
+            guard let first = payloads.first else { return false }
+            if first.hasPrefix(Self.folderDragPrefix) {
+                let sourceFolderId = String(first.dropFirst(Self.folderDragPrefix.count))
+                let allIds = store.chatFolders.isEmpty
+                    ? displayedFolders.map(\.folder.id)
+                    : store.chatFolders.map(\.folder.id)
+                guard let reordered = Self.reorderedFolderIds(
+                    allFolderIds: allIds,
+                    movingId: sourceFolderId,
+                    targetId: summary.folder.id
+                ) else {
+                    return false
+                }
+                MobileHaptics.selection()
+                Task {
+                    await store.reorderChatFolders(orderedFolderIds: reordered)
+                }
+                return true
+            }
             guard summary.folder.kind == .custom,
-                  let roomId = roomIds.first,
-                  UUID(uuidString: roomId) != nil
+                  UUID(uuidString: first) != nil
             else { return false }
             Task {
                 await store.setChatFolderMembership(
                     folderId: summary.folder.id,
-                    roomUuid: roomId,
+                    roomUuid: first,
                     isMember: true
                 )
             }
@@ -333,3 +405,80 @@ private struct FolderStripLeadingOffsetKey: PreferenceKey {
         value = nextValue()
     }
 }
+
+#if os(macOS)
+/// Translates vertical mouse-wheel scrolling over `FolderStripView` into smooth horizontal
+/// scrolling of its enclosing `NSScrollView`, while preserving native trackpad horizontal swipes.
+private struct FolderStripWheelScrollBridge: NSViewRepresentable {
+    func makeNSView(context: Context) -> WheelScrollBridgeNSView {
+        WheelScrollBridgeNSView()
+    }
+
+    func updateNSView(_ nsView: WheelScrollBridgeNSView, context: Context) {}
+
+    @MainActor
+    final class WheelScrollBridgeNSView: NSView {
+        private var monitor: Any?
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            if window != nil {
+                installMonitorIfNeeded()
+            } else {
+                removeMonitor()
+            }
+        }
+
+        deinit {
+            if let monitor {
+                NSEvent.removeMonitor(monitor)
+            }
+        }
+
+        private func installMonitorIfNeeded() {
+            guard monitor == nil else { return }
+            monitor = NSEvent.addLocalMonitorForEvents(matching: .scrollWheel) { [weak self] event in
+                guard let self,
+                      let window = self.window,
+                      event.window === window,
+                      let scrollView = self.enclosingScrollView
+                else {
+                    return event
+                }
+                let localPoint = scrollView.convert(event.locationInWindow, from: nil)
+                guard scrollView.bounds.contains(localPoint) else {
+                    return event
+                }
+                let dy = event.scrollingDeltaY
+                let dx = event.scrollingDeltaX
+                guard abs(dy) > abs(dx), abs(dy) > 0.01 else {
+                    return event
+                }
+                guard let documentView = scrollView.documentView else {
+                    return event
+                }
+                let clipView = scrollView.contentView
+                let maxX = max(0, documentView.bounds.width - clipView.bounds.width)
+                guard maxX > 0.5 else {
+                    return event
+                }
+                let step = event.hasPreciseScrollingDeltas ? dy : dy * 14.0
+                let currentX = clipView.bounds.origin.x
+                let nextX = min(max(0, currentX - step), maxX)
+                if abs(nextX - currentX) > 0.1 {
+                    clipView.scroll(to: NSPoint(x: nextX, y: clipView.bounds.origin.y))
+                    scrollView.reflectScrolledClipView(clipView)
+                }
+                return nil
+            }
+        }
+
+        private func removeMonitor() {
+            if let monitor {
+                NSEvent.removeMonitor(monitor)
+                self.monitor = nil
+            }
+        }
+    }
+}
+#endif

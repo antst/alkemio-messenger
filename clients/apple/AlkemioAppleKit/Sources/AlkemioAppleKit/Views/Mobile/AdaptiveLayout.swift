@@ -79,17 +79,11 @@ public enum ChatListSwipeMode: String, CaseIterable, Identifiable, Sendable {
     }
 }
 
-/// Deterministic FNV-1a 64-bit avatar palette index matching Rust's `avatar_color_index`
-/// (replaces per-process Swift `hashValue` so colors never shift across launches).
+/// Deterministic avatar palette index backed by Rust `AlkemioFFI.computeAvatarColorIndex(seed:)`,
+/// guaranteeing identical avatar colors across macOS, iOS, Qt, Android, and Web.
 public enum ClarityAvatarPalette {
-    public static func colorIndex(for key: String, paletteSize: Int = 8) -> UInt8 {
-        guard paletteSize > 0 else { return 0 }
-        var hash: UInt64 = 0xcbf29ce484222325
-        for byte in key.utf8 {
-            hash ^= UInt64(byte)
-            hash = hash &* 0x100000001b3
-        }
-        return UInt8(hash % UInt64(paletteSize))
+    public static func colorIndex(for key: String) -> UInt8 {
+        AlkemioFFI.computeAvatarColorIndex(seed: key)
     }
 }
 

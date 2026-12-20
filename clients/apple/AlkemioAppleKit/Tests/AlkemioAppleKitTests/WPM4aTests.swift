@@ -1,3 +1,4 @@
+import AlkemioFFI
 import XCTest
 @testable import AlkemioAppleKit
 
@@ -62,5 +63,117 @@ final class WPM4aTests: XCTestCase {
     func testMobileRootTabsAreStrictlyChatsAndSettings() {
         XCTAssertEqual(MobileRootTab.allCases, [.chats, .settings])
         XCTAssertEqual(MobileRootTab.allCases.count, 2)
+    }
+
+    func testReadByPopoverHeightFitsOneToEightRowsAndClampsAboveEight() {
+        let h1 = ReadByPopoverView.preferredHeight(readerCount: 1)
+        let h3 = ReadByPopoverView.preferredHeight(readerCount: 3)
+        let h8 = ReadByPopoverView.preferredHeight(readerCount: 8)
+        let h20 = ReadByPopoverView.preferredHeight(readerCount: 20)
+        XCTAssertLessThan(h1, h3)
+        XCTAssertLessThan(h3, h8)
+        XCTAssertEqual(h8, h20, "ReadByPopoverView height must clamp at 8 rows and scroll beyond 8")
+    }
+
+    func testSidebarWidthClampingPreservesValidValuesAndBoundsOutliers() {
+        XCTAssertEqual(
+            MessengerShellView.clampedSidebarWidth(300),
+            300
+        )
+        XCTAssertEqual(
+            MessengerShellView.clampedSidebarWidth(50),
+            ClarityTokens.Layout.sidebarMinWidth
+        )
+        XCTAssertEqual(
+            MessengerShellView.clampedSidebarWidth(900),
+            ClarityTokens.Layout.sidebarMaxWidth
+        )
+        XCTAssertEqual(
+            MessengerShellView.clampedSidebarWidth(.nan),
+            ClarityTokens.Layout.sidebarDefaultWidth
+        )
+    }
+
+    func testFolderReorderingSupportsBuiltInsAndCustomFolders() {
+        let initial = ["all", "unread", "people", "groups", "f-launch", "f-design"]
+        let movedCustomFirst = FolderStripView.reorderedFolderIds(
+            allFolderIds: initial,
+            movingId: "f-launch",
+            targetId: "all"
+        )
+        XCTAssertEqual(movedCustomFirst, ["f-launch", "all", "unread", "people", "groups", "f-design"])
+
+        let movedBuiltInAll = FolderStripView.reorderedFolderIds(
+            allFolderIds: initial,
+            movingId: "all",
+            targetId: "groups"
+        )
+        XCTAssertEqual(movedBuiltInAll, ["unread", "people", "groups", "all", "f-launch", "f-design"])
+
+        XCTAssertNil(FolderStripView.reorderedFolderIds(allFolderIds: initial, movingId: "all", targetId: "all"))
+    }
+
+    func testRestoreLastSelectedFolderOnRestartAndFallbackWhenHiddenOrMissing() {
+        let suiteName = "net.antst.alkemio.tests.folder-restore.\(UUID().uuidString)"
+        guard let defaults = UserDefaults(suiteName: suiteName) else {
+            XCTFail("Expected isolated UserDefaults suite")
+            return
+        }
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("alkemio-folder-restore-\(UUID().uuidString)", isDirectory: true)
+        try? FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let store = MessengerStore(
+            dataDir: tempDir.path,
+            secureStore: WPM4aInMemorySecureStore(),
+            oauthAuthorizer: WPM4aNoopOAuthAuthorizer()
+        )
+        store.chatFolders = [
+            FfiChatFolderSummary(folder: FfiChatFolder(id: "f-launch", kind: .custom, title: "Launch", iconEmoji: "🚀", position: 0, isHidden: false, showsUnreadCount: true), chatCount: 3, unreadChatCount: 1, mutedUnreadChatCount: 0, mentionCount: 0),
+            FfiChatFolderSummary(folder: FfiChatFolder(id: "all", kind: .all, title: "All", iconEmoji: nil, position: 1, isHidden: false, showsUnreadCount: false), chatCount: 6, unreadChatCount: 2, mutedUnreadChatCount: 0, mentionCount: 0),
+            FfiChatFolderSummary(folder: FfiChatFolder(id: "groups", kind: .groups, title: "Groups", iconEmoji: nil, position: 2, isHidden: false, showsUnreadCount: true), chatCount: 2, unreadChatCount: 1, mutedUnreadChatCount: 0, mentionCount: 0),
+        ]
+        // Verify visibleChatFolders respects custom position ahead of built-in "all"
+        XCTAssertEqual(store.visibleChatFolders.map(\.folder.id), ["f-launch", "all", "groups"])
+
+        // 1. Restore saved custom folder
+        store.persistLastSelectedFolderId("f-launch", to: defaults)
+        XCTAssertTrue(store.restoreLastSelectedFolderIfNeeded(from: defaults))
+        XCTAssertEqual(store.selectedFolderId, "f-launch")
+
+        // 2. Fallback to All when saved folder no longer exists or is hidden
+        let store2 = MessengerStore(
+            dataDir: tempDir.path,
+            secureStore: WPM4aInMemorySecureStore(),
+            oauthAuthorizer: WPM4aNoopOAuthAuthorizer()
+        )
+        store2.chatFolders = [
+            FfiChatFolderSummary(folder: FfiChatFolder(id: "all", kind: .all, title: "All", iconEmoji: nil, position: 0, isHidden: false, showsUnreadCount: false), chatCount: 6, unreadChatCount: 2, mutedUnreadChatCount: 0, mentionCount: 0),
+            FfiChatFolderSummary(folder: FfiChatFolder(id: "f-launch", kind: .custom, title: "Launch", iconEmoji: "🚀", position: 1, isHidden: true, showsUnreadCount: true), chatCount: 3, unreadChatCount: 1, mutedUnreadChatCount: 0, mentionCount: 0),
+        ]
+        XCTAssertFalse(store2.restoreLastSelectedFolderIfNeeded(from: defaults))
+        XCTAssertNil(store2.selectedFolderId)
+        XCTAssertEqual(store2.selectedFilter, .all)
+    }
+}
+
+private final class WPM4aInMemorySecureStore: FfiSecureStore, @unchecked Sendable {
+    func get(key: String) throws -> String? { nil }
+    func set(key: String, value: String) throws {}
+    func delete(key: String) throws {}
+    func writerScopeId() -> String? { "wpm4a-tests" }
+}
+
+private final class WPM4aNoopOAuthAuthorizer: OAuthAuthorizer, @unchecked Sendable {
+    @MainActor
+    func authorize(
+        authorizeURL: URL,
+        expectedRedirectURI: URL,
+        expectedState: String
+    ) async throws -> OAuthCallbackPayload {
+        throw NSError(domain: "WPM4aTests", code: 1)
     }
 }

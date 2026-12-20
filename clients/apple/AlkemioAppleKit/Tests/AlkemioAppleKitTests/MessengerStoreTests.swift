@@ -631,6 +631,10 @@ private final class MockAlkemioClient: AlkemioClientProtocol, @unchecked Sendabl
     }
     func listMembers(roomUuid: String) async throws -> [FfiRoomMember] { members }
     var reactionsGate: AsyncGate?
+    func listMessageReaders(roomUuid: String, messageUuid: String) throws -> [FfiMessageReader] {
+        []
+    }
+
     func listMessageReactions(roomUuid: String, targetUuid: String) async throws -> [FfiReactionSender] {
         if let reactionsGate {
             await reactionsGate.enterAndWait()

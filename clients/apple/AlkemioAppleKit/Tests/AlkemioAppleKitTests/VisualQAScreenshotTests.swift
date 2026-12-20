@@ -1872,6 +1872,119 @@ final class VisualQAScreenshotTests: XCTestCase {
         try capture(iPadShell, name: "ipad-expanded-shell-dark.png", appearance: .darkAqua, to: outputDir, size: iPadSize)
     }
 
+    func testCaptureUXPolishVisualQABundle() async throws {
+        guard ProcessInfo.processInfo.environment["ALKEMIO_CAPTURE_UX_POLISH_QA"] == "1" else {
+            throw XCTSkip("Set ALKEMIO_CAPTURE_UX_POLISH_QA=1 to capture UX Polish Pack Visual QA PNGs.")
+        }
+
+        let outputDir = URL(fileURLWithPath: "/tmp/alkemio-ux-polish-qa", isDirectory: true)
+        try FileManager.default.createDirectory(at: outputDir, withIntermediateDirectories: true)
+
+        let dummyVideoURL = outputDir.appendingPathComponent("tmp-unused.mp4")
+        let store = makeFullShellSyntheticStore(cachedVideoURL: dummyVideoURL)
+        // Reordered folder strip: custom "Launch" dragged ahead of built-in "All"!
+        store.chatFolders = [
+            FfiChatFolderSummary(folder: FfiChatFolder(id: "f-launch", kind: .custom, title: "Launch", iconEmoji: "🚀", position: 0, isHidden: false, showsUnreadCount: true), chatCount: 3, unreadChatCount: 1, mutedUnreadChatCount: 0, mentionCount: 1),
+            FfiChatFolderSummary(folder: FfiChatFolder(id: "all", kind: .all, title: "All", iconEmoji: nil, position: 1, isHidden: false, showsUnreadCount: false), chatCount: 6, unreadChatCount: 2, mutedUnreadChatCount: 1, mentionCount: 1),
+            FfiChatFolderSummary(folder: FfiChatFolder(id: "people", kind: .people, title: "People", iconEmoji: nil, position: 2, isHidden: false, showsUnreadCount: true), chatCount: 3, unreadChatCount: 1, mutedUnreadChatCount: 0, mentionCount: 0),
+            FfiChatFolderSummary(folder: FfiChatFolder(id: "groups", kind: .groups, title: "Groups", iconEmoji: nil, position: 3, isHidden: false, showsUnreadCount: true), chatCount: 3, unreadChatCount: 1, mutedUnreadChatCount: 1, mentionCount: 1),
+            FfiChatFolderSummary(folder: FfiChatFolder(id: "unread", kind: .unread, title: "Unread", iconEmoji: nil, position: 4, isHidden: false, showsUnreadCount: true), chatCount: 2, unreadChatCount: 2, mutedUnreadChatCount: 0, mentionCount: 1),
+        ]
+
+        let nowMs: Int64 = 1_766_200_000_000
+        let readers: [FfiMessageReader] = [
+            FfiMessageReader(actorId: "actor-marcus", displayName: "Marcus Chen", avatarMxc: nil, avatarMonogram: "MC", avatarColorIndex: 1, readAtMs: nowMs - 30_000),
+            FfiMessageReader(actorId: "actor-sofia", displayName: "Sofia Lind", avatarMxc: nil, avatarMonogram: "SL", avatarColorIndex: 4, readAtMs: nowMs - 95_000),
+            FfiMessageReader(actorId: "actor-priya", displayName: "Priya Patel", avatarMxc: nil, avatarMonogram: "PP", avatarColorIndex: 2, readAtMs: nowMs - 240_000),
+        ]
+        store.messageReadersOverride["ux-m2"] = readers
+
+        // Unified Quote & Reply message: `displayRichBlocks` has redundant leading quote stripped!
+        let quotedMsg = FfiTimelineItem(
+            id: "ux-m2",
+            matrixEventId: "$ux-m2",
+            roomId: "room-selected",
+            senderId: "actor-me",
+            senderName: "Elena Vance",
+            senderAvatarMxc: nil,
+            senderAvatarMonogram: "EV",
+            senderAvatarColorIndex: 0,
+            timestampMs: nowMs - 60_000,
+            bodyPlain: "> Updated the 60 pt chat rows and custom folders strip\n\nAgreed! Shipped the single unified quote-reply card with zero double-quoting.",
+            bodyHtml: nil,
+            richBlocks: [
+                .quote(spans: [.text(text: "Updated the 60 pt chat rows and custom folders strip")]),
+                .paragraph(spans: [.text(text: "Agreed! Shipped the single unified quote-reply card with zero double-quoting.")]),
+            ],
+            displayRichBlocks: [
+                .paragraph(spans: [.text(text: "Agreed! Shipped the single unified quote-reply card with zero double-quoting.")]),
+            ],
+            mentionedUserIds: [],
+            mentionsRoom: false,
+            mediaMxcUri: nil,
+            mediaMimeType: nil,
+            mediaFilename: nil,
+            isVoiceNote: false,
+            isRedacted: false,
+            isEdited: false,
+            replyToId: "shell-m2",
+            replySenderName: "Marcus Chen",
+            replyPreviewSnippet: "Updated the 60 pt chat rows, subtle surfaceSelected highlight, and custom folders strip — zero 2000s boxed chrome!",
+            replyQuoteExcerpt: "Updated the 60 pt chat rows and custom folders strip",
+            threadRootId: nil,
+            threadReplyCount: 0,
+            reactions: [],
+            sendState: .sent,
+            localEchoId: nil,
+            serverTsObserved: true,
+            isGroupedWithPrevious: false,
+            startsNewDayUtc: false
+        )
+        store.timeline.append(quotedMsg)
+
+        let showcase = ZStack(alignment: .topTrailing) {
+            HStack(spacing: 0) {
+                NavigationRailView(store: store)
+                Rectangle().fill(ClarityTokens.Colors.separator).frame(width: 1)
+                ChatListView(store: store)
+                    .frame(width: 288)
+                Rectangle().fill(ClarityTokens.Colors.separator).frame(width: 1)
+                TimelineView(store: store)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .background(ClarityTokens.Colors.surfaceCanvas)
+            }
+
+            VStack(alignment: .trailing, spacing: 12) {
+                ReadByPopoverView(readers: readers, store: store)
+                VStack(spacing: 0) {
+                    SeenBySummaryRowView(readers: readers, store: store)
+                        .padding(.horizontal, 14)
+                        .frame(width: 256, height: 34)
+                }
+                .background(
+                    ClarityTokens.Colors.surfaceOverlay,
+                    in: RoundedRectangle(cornerRadius: ClarityTokens.Radius.r10, style: .continuous)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: ClarityTokens.Radius.r10, style: .continuous)
+                        .strokeBorder(ClarityTokens.Colors.separator, lineWidth: 1)
+                )
+                .shadow(
+                    color: ClarityTokens.Elevation.e2.color,
+                    radius: ClarityTokens.Elevation.e2.radius,
+                    x: ClarityTokens.Elevation.e2.x,
+                    y: ClarityTokens.Elevation.e2.y
+                )
+            }
+            .padding(.top, 96)
+            .padding(.trailing, 32)
+        }
+
+        let size = CGSize(width: 1280, height: 800)
+        try capture(showcase, name: "ux-polish-quote-reply-and-readby-light.png", appearance: .aqua, to: outputDir, size: size)
+        try capture(showcase, name: "ux-polish-quote-reply-and-readby-dark.png", appearance: .darkAqua, to: outputDir, size: size)
+    }
+
     private func capture<V: View>(
         _ view: V,
         name: String,

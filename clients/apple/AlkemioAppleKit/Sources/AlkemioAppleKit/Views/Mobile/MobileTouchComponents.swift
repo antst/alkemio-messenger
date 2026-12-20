@@ -90,6 +90,7 @@ public struct TelegramLongPressOverlay: View {
     public let onDismiss: () -> Void
     public let onOpenEmojiPicker: () -> Void
     public let onOpenReactionsSheet: () -> Void
+    public let onOpenReadBySheet: (([FfiMessageReader]) -> Void)?
     public let onRequestDelete: ((FfiTimelineItem) -> Void)?
 
     public init(
@@ -98,6 +99,7 @@ public struct TelegramLongPressOverlay: View {
         onDismiss: @escaping () -> Void,
         onOpenEmojiPicker: @escaping () -> Void,
         onOpenReactionsSheet: @escaping () -> Void,
+        onOpenReadBySheet: (([FfiMessageReader]) -> Void)? = nil,
         onRequestDelete: ((FfiTimelineItem) -> Void)? = nil
     ) {
         self.item = item
@@ -105,6 +107,7 @@ public struct TelegramLongPressOverlay: View {
         self.onDismiss = onDismiss
         self.onOpenEmojiPicker = onOpenEmojiPicker
         self.onOpenReactionsSheet = onOpenReactionsSheet
+        self.onOpenReadBySheet = onOpenReadBySheet
         self.onRequestDelete = onRequestDelete
     }
 
@@ -210,7 +213,22 @@ public struct TelegramLongPressOverlay: View {
                 )
 
                 // 3. Action list card below
+                let seenReaders = store.messageReaders(for: item)
                 VStack(spacing: 0) {
+                    if !seenReaders.isEmpty {
+                        Button {
+                            MobileHaptics.light()
+                            onDismiss()
+                            onOpenReadBySheet?(seenReaders)
+                        } label: {
+                            SeenBySummaryRowView(readers: seenReaders, store: store)
+                                .padding(.horizontal, ClarityTokens.Space.s16)
+                                .frame(height: 44)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        actionDivider
+                    }
                     actionRow(icon: .messageReply, title: ClarityStrings.timelineReply) {
                         store.beginReply(to: item)
                         onDismiss()
@@ -230,10 +248,12 @@ public struct TelegramLongPressOverlay: View {
                         #endif
                         onDismiss()
                     }
-                    actionDivider
-                    actionRow(icon: .messageForward, title: ClarityStrings.timelineForwardMessage) {
-                        store.forwardMessageTarget = item
-                        onDismiss()
+                    if item.sendState == .sent {
+                        actionDivider
+                        actionRow(icon: .messageForward, title: ClarityStrings.timelineForwardMessage) {
+                            store.forwardMessageTarget = item
+                            onDismiss()
+                        }
                     }
                     if !item.reactions.isEmpty {
                         actionDivider
