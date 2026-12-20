@@ -148,7 +148,14 @@ Item {
         if (!root.appController) return
         root.appController.activeNavSection = "chats"
         root.appController.selectRoom("room-core-team")
-        Qt.callLater(timelineListView.scrollToBottom)
+        qaScrollBottomTimer.restart()
+    }
+
+    Timer {
+        id: qaScrollBottomTimer
+        interval: 90
+        repeat: false
+        onTriggered: timelineListView.scrollToBottom()
     }
 
     function showVisualQaReorderedFolders() {
@@ -1034,13 +1041,23 @@ Item {
                                     return reactionRepeater.count > 0 ? reactionRepeater.itemAt(0) : null
                                 }
                                 function readByAnchorItem() {
-                                    return readByCheckmarkBtn.visible ? readByCheckmarkBtn : msgBodyCol
+                                    if (headerDeliveryBtn.visible) return headerDeliveryBtn
+                                    if (footerDeliveryBtn.visible) return footerDeliveryBtn
+                                    return msgBodyCol
                                 }
                                 function measuredContentTrailingX() {
-                                    const contentW = Math.max(msgHeaderRow.implicitWidth, msgBodyText.paintedWidth)
+                                    let maxBodyW = 0
+                                    for (let i = 0; i < paragraphRepeater.count; ++i) {
+                                        const item = paragraphRepeater.itemAt(i)
+                                        if (item && item.paintedWidth > maxBodyW) {
+                                            maxBodyW = item.paintedWidth
+                                        }
+                                    }
+                                    const contentW = Math.max(msgHeaderRow.implicitWidth, maxBodyW)
                                     return ClarityTokens.layout_timelineHorizontalPadding +
                                            ClarityTokens.avatar_message + ClarityTokens.space_s12 + contentW
                                 }
+                                required property int index
                                 required property string messageId
                                 required property string senderName
                                 required property string senderAvatarMxc
@@ -1070,9 +1087,60 @@ Item {
                                 required property int threadReplyCount
                                 required property var reactions
                                 required property bool isGroupStart
+                                required property bool isGroupEnd
                                 required property bool showDateSeparator
                                 required property string dateLabel
                                 required property bool showUnreadDivider
+
+                                // Clarity "4 · 8 · 16" vertical rhythm & continuous `surfaceOwn` turn panels
+                                readonly property real outerTopGap:
+                                    (msgDelegate.isGroupStart && msgDelegate.index > 0 &&
+                                     !msgDelegate.showDateSeparator && !msgDelegate.showUnreadDivider)
+                                    ? ClarityTokens.layout_timelineTurnGapDesktop
+                                    : 0
+                                readonly property real panelTopPad: msgDelegate.isGroupStart
+                                    ? (msgDelegate.isSelf ? ClarityTokens.layout_timelineOwnPanelPaddingDesktop : 0)
+                                    : ClarityTokens.layout_timelineBurstGapDesktop
+                                readonly property real panelBottomPad: (msgDelegate.isSelf && msgDelegate.isGroupEnd)
+                                    ? ClarityTokens.layout_timelineOwnPanelPaddingDesktop
+                                    : 0
+                                readonly property bool showDeliveryStatus:
+                                    msgDelegate.isSelf &&
+                                    (msgDelegate.isGroupEnd || msgDelegate.sendState === "sending" || msgDelegate.sendState === "failed")
+                                readonly property bool canOpenReadBy:
+                                    msgDelegate.isSelf && msgDelegate.sendState === "sent" &&
+                                    msgDelegate.isReadByPeer &&
+                                    Boolean(root.appController && root.appController.selectedRoomIsGroup)
+                                readonly property string deliveryIconUrl:
+                                    msgDelegate.sendState === "failed"
+                                    ? ClarityIcons.statusAlert
+                                    : (msgDelegate.sendState === "sent" && msgDelegate.isReadByPeer
+                                       ? ClarityIcons.actionCheckDouble
+                                       : ClarityIcons.actionCheck)
+                                readonly property color deliveryIconColor:
+                                    msgDelegate.sendState === "failed"
+                                    ? ClarityTokens.danger
+                                    : (msgDelegate.sendState === "sent" && msgDelegate.isReadByPeer
+                                       ? ClarityTokens.accent
+                                       : ClarityTokens.textSecondary)
+                                readonly property var bodyParagraphs: {
+                                    const shown = msgDelegate.displayBodyPlain.length > 0
+                                                  ? msgDelegate.displayBodyPlain
+                                                  : msgDelegate.bodyPlain
+                                    // Never duplicate attachment filename as caption (Clarity §3.5 / WP-UI1)
+                                    if (msgDelegate.mediaKind.length > 0 &&
+                                        msgDelegate.mediaFilename.length > 0 &&
+                                        shown.trim() === msgDelegate.mediaFilename.trim()) {
+                                        return []
+                                    }
+                                    if (shown.length === 0) return []
+                                    const parts = shown.split(/\r?\n[ \t]*\r?\n/).filter(function(p) { return p.length > 0 })
+                                    if (parts.length === 0) return []
+                                    if (msgDelegate.isEdited) {
+                                        parts[parts.length - 1] = parts[parts.length - 1] + " " + ClarityStrings.timelineEdited
+                                    }
+                                    return parts
+                                }
 
                                 width: ListView.view.width
                                 implicitHeight: msgCol.implicitHeight
@@ -1085,7 +1153,7 @@ Item {
                                     Item {
                                         visible: msgDelegate.showDateSeparator
                                         width: parent.width
-                                        height: 32
+                                        height: 36
 
                                         Rectangle {
                                             anchors.centerIn: parent
@@ -1108,7 +1176,7 @@ Item {
                                     Item {
                                         visible: msgDelegate.showUnreadDivider
                                         width: parent.width
-                                        height: 24
+                                        height: 28
 
                                         RowLayout {
                                             anchors.fill: parent
@@ -1131,23 +1199,73 @@ Item {
                                         }
                                     }
 
-                                    Rectangle {
+                                    // Turn gap above new turns (`layout_timelineTurnGapDesktop` = 16 px)
+                                    Item {
+                                        visible: msgDelegate.outerTopGap > 0
                                         width: parent.width
-                                        implicitHeight: rowBody.implicitHeight + (msgDelegate.isGroupStart ? ClarityTokens.space_s12 : ClarityTokens.space_s2) + ClarityTokens.space_s4
+                                        height: msgDelegate.outerTopGap
+                                    }
+
+                                    // Interactive message band (`surfaceOwn` panel for own turns; `surfaceCanvas` for peer turns)
+                                    Item {
+                                        id: rowBand
+                                        width: parent.width
+                                        implicitHeight: msgDelegate.panelTopPad + rowBody.implicitHeight + msgDelegate.panelBottomPad
                                         height: implicitHeight
-                                        color: msgDelegate.mentionsMe
-                                               ? Qt.rgba(ClarityTokens.accent.r, ClarityTokens.accent.g, ClarityTokens.accent.b, 0.08)
-                                               : (msgHover.hovered ? ClarityTokens.surfaceHover : "transparent")
+
+                                        // Peer-row mention / hover tint (never extends into outer turn gap)
+                                        Rectangle {
+                                            visible: !msgDelegate.isSelf
+                                            anchors.fill: parent
+                                            color: msgDelegate.mentionsMe
+                                                   ? Qt.rgba(ClarityTokens.accent.r, ClarityTokens.accent.g, ClarityTokens.accent.b, 0.08)
+                                                   : (msgHover.hovered ? ClarityTokens.surfaceHover : "transparent")
+                                        }
+
+                                        // Continuous opaque `surfaceOwn` panel wrapping each own turn (zero 1 px seams!)
+                                        // Uses symmetric `radius` clipped at interior burst edges (avoids Qt 6.8 asymmetric
+                                        // corner shader artifacts across GPU & software llvmpipe renderers).
+                                        Item {
+                                            id: ownPanelClip
+                                            visible: msgDelegate.isSelf
+                                            clip: true
+                                            x: ClarityTokens.layout_timelineHorizontalPadding - ClarityTokens.layout_timelineOwnPanelBleed
+                                            y: 0
+                                            width: Math.max(0, parent.width - (ClarityTokens.layout_timelineHorizontalPadding - ClarityTokens.layout_timelineOwnPanelBleed) * 2)
+                                            height: parent.height
+
+                                            Rectangle {
+                                                id: ownPanelBg
+                                                objectName: "ownTurnPanel"
+                                                anchors.left: parent.left
+                                                anchors.right: parent.right
+                                                anchors.top: parent.top
+                                                anchors.bottom: parent.bottom
+                                                anchors.topMargin: msgDelegate.isGroupStart ? 0 : -ClarityTokens.radius_r10
+                                                anchors.bottomMargin: msgDelegate.isGroupEnd ? 0 : -ClarityTokens.radius_r10
+                                                radius: ClarityTokens.radius_r10
+                                                color: ClarityTokens.surfaceOwn
+                                                border.width: ClarityTokens.highContrast ? 1 : 0
+                                                border.color: ClarityTokens.highContrast ? ClarityTokens.separator : "transparent"
+                                            }
+
+                                            Rectangle {
+                                                visible: msgHover.hovered
+                                                anchors.fill: ownPanelBg
+                                                radius: ClarityTokens.radius_r10
+                                                color: ClarityTokens.surfaceHover
+                                            }
+                                        }
 
                                         HoverHandler {
                                             id: msgHover
                                             onHoveredChanged: {
                                                 if (hovered) {
-                                                    const pt = parent.mapToItem(timelineListView, 0, 0)
+                                                    const pt = rowBand.mapToItem(timelineListView, 0, 0)
                                                     timelineHoverToolbar.requestShow(
                                                         msgDelegate.messageId,
                                                         pt.y,
-                                                        parent.height,
+                                                        rowBand.height,
                                                         msgDelegate.measuredContentTrailingX())
                                                 } else {
                                                     timelineHoverToolbar.requestHide(msgDelegate.messageId)
@@ -1161,7 +1279,7 @@ Item {
                                                 if (!root.appController) return
                                                 const info = root.appController.timeline.messageInfo(msgDelegate.messageId)
                                                 if (info && info.messageId) {
-                                                    messageMoreMenu.openForMessage(parent, info)
+                                                    messageMoreMenu.openForMessage(rowBand, info)
                                                 }
                                             }
                                         }
@@ -1175,11 +1293,11 @@ Item {
                                             color: ClarityTokens.accent
                                         }
 
-                                        // Fluid 100% pane width inside 20 px horizontal padding (ADR-0013)
+                                        // Fluid 100% pane width inside 20 px horizontal padding (identical x-alignment on peer & own rows)
                                         Row {
                                             id: rowBody
                                             x: ClarityTokens.layout_timelineHorizontalPadding
-                                            y: msgDelegate.isGroupStart ? ClarityTokens.space_s12 : ClarityTokens.space_s2
+                                            y: msgDelegate.panelTopPad
                                             width: Math.max(0, parent.width - ClarityTokens.layout_timelineHorizontalPadding * 2)
                                             spacing: ClarityTokens.space_s12
 
@@ -1194,7 +1312,7 @@ Item {
                                                     monogram: msgDelegate.senderAvatarMonogram
                                                     colorIndex: msgDelegate.senderAvatarColorIndex
                                                     size: ClarityTokens.avatar_message
-                                                    ringColor: ClarityTokens.surfaceCanvas
+                                                    ringColor: msgDelegate.isSelf ? ClarityTokens.surfaceOwn : ClarityTokens.surfaceCanvas
                                                 }
 
                                                 Text {
@@ -1202,7 +1320,7 @@ Item {
                                                     anchors.right: parent.right
                                                     anchors.verticalCenter: parent.verticalCenter
                                                     text: msgDelegate.timeText
-                                                    color: ClarityTokens.textTertiary
+                                                    color: ClarityTokens.textSecondary
                                                     font.pixelSize: ClarityTokens.fontSize_caption
                                                 }
                                             }
@@ -1219,7 +1337,7 @@ Item {
 
                                                     Text {
                                                         text: msgDelegate.senderName
-                                                        color: ClarityTokens.textPrimary
+                                                        color: msgDelegate.isSelf ? ClarityTokens.accent : ClarityTokens.textPrimary
                                                         font.pixelSize: ClarityTokens.fontSize_rowTitle
                                                         font.weight: ClarityTokens.fontWeight_rowTitle
                                                     }
@@ -1231,38 +1349,28 @@ Item {
                                                         font.pixelSize: ClarityTokens.fontSize_caption
                                                     }
 
-                                                    // Delivery/read checkmark on own sent messages:
-                                                    // - Teal ✓✓ ONLY when read by at least one peer (`isReadByPeer`)
-                                                    // - Subtle grey ✓ when sent but not yet read by any peer
-                                                    // - In groups, teal ✓✓ is clickable + 300 ms hoverable to open "Read by"
+                                                    // Delivery/read status on single-message own turns (or sending/failed on first msg of burst)
                                                     Item {
-                                                        id: readByCheckmarkBtn
+                                                        id: headerDeliveryBtn
                                                         objectName: "messageReadByCheckmark"
-                                                        readonly property bool canOpenReadBy:
-                                                            msgDelegate.isReadByPeer &&
-                                                            Boolean(root.appController && root.appController.selectedRoomIsGroup)
-                                                        visible: msgDelegate.isSelf && msgDelegate.sendState === "sent"
+                                                        visible: msgDelegate.isGroupStart && msgDelegate.showDeliveryStatus
                                                         anchors.verticalCenter: parent.children[0].verticalCenter
                                                         width: 18
                                                         height: 16
 
                                                         ClarityIcon {
                                                             anchors.centerIn: parent
-                                                            iconUrl: msgDelegate.isReadByPeer
-                                                                     ? ClarityIcons.actionCheckDouble
-                                                                     : ClarityIcons.actionCheck
+                                                            iconUrl: msgDelegate.deliveryIconUrl
                                                             size: 13
-                                                            color: msgDelegate.isReadByPeer
-                                                                   ? ClarityTokens.accent
-                                                                   : ClarityTokens.textTertiary
+                                                            color: msgDelegate.deliveryIconColor
+                                                            opacity: msgDelegate.sendState === "sending" ? 0.55 : 1.0
                                                         }
 
                                                         HoverHandler {
-                                                            id: readByBtnHover
-                                                            enabled: readByCheckmarkBtn.canOpenReadBy
+                                                            enabled: msgDelegate.canOpenReadBy
                                                             onHoveredChanged: {
                                                                 if (hovered) {
-                                                                    readByHoverTimer.pendingAnchor = readByCheckmarkBtn
+                                                                    readByHoverTimer.pendingAnchor = headerDeliveryBtn
                                                                     readByHoverTimer.pendingMessageId = msgDelegate.messageId
                                                                     readByHoverTimer.restart()
                                                                 } else {
@@ -1276,22 +1384,22 @@ Item {
 
                                                         MouseArea {
                                                             anchors.fill: parent
-                                                            enabled: readByCheckmarkBtn.canOpenReadBy
-                                                            cursorShape: readByCheckmarkBtn.canOpenReadBy ? Qt.PointingHandCursor : Qt.ArrowCursor
+                                                            enabled: msgDelegate.canOpenReadBy
+                                                            cursorShape: msgDelegate.canOpenReadBy ? Qt.PointingHandCursor : Qt.ArrowCursor
                                                             onClicked: {
                                                                 readByHoverTimer.stop()
                                                                 readByCloseTimer.stop()
                                                                 if (root.appController) {
                                                                     const readers = root.appController.listMessageReaders(
                                                                         root.appController.selectedRoomId, msgDelegate.messageId)
-                                                                    readByPopover.openForReaders(readByCheckmarkBtn, msgDelegate.messageId, readers)
+                                                                    readByPopover.openForReaders(headerDeliveryBtn, msgDelegate.messageId, readers)
                                                                 }
                                                             }
                                                         }
                                                     }
                                                 }
 
-                                                // Single Unified Telegram-Style Quote & Reply Card (zero double-quoting!)
+                                                // Single Unified Telegram-Style Quote & Reply Card (`surfaceCanvas` inside own turns; `surfaceRaised` on peer turns)
                                                 Rectangle {
                                                     id: unifiedQuoteCard
                                                     objectName: "unifiedQuoteCard"
@@ -1300,8 +1408,9 @@ Item {
                                                     implicitHeight: quoteCardCol.implicitHeight + ClarityTokens.space_s12
                                                     height: implicitHeight
                                                     radius: ClarityTokens.radius_r6
-                                                    color: Qt.rgba(ClarityTokens.accent.r, ClarityTokens.accent.g, ClarityTokens.accent.b,
-                                                                   ClarityTokens.dark ? 0.14 : 0.08)
+                                                    color: msgDelegate.isSelf ? ClarityTokens.surfaceCanvas : ClarityTokens.surfaceRaised
+                                                    border.width: Clarity.hairline(Screen.devicePixelRatio)
+                                                    border.color: ClarityTokens.separator
 
                                                     Rectangle {
                                                         anchors.left: parent.left
@@ -1339,7 +1448,7 @@ Item {
                                                             Text {
                                                                 visible: msgDelegate.replyQuoteExcerpt.length > 0
                                                                 text: "\u275E"
-                                                                color: ClarityTokens.textTertiary
+                                                                color: ClarityTokens.textSecondary
                                                                 font.pixelSize: 13
                                                             }
                                                         }
@@ -1358,37 +1467,36 @@ Item {
                                                     }
                                                 }
 
-                                                Text {
-                                                    id: msgBodyText
-                                                    visible: text.length > 0
+                                                // Multi-paragraph message body (`layout_timelineParagraphGap` = 4 px between paragraphs)
+                                                Column {
+                                                    id: msgBodyParagraphsCol
+                                                    visible: msgDelegate.bodyParagraphs.length > 0
                                                     width: parent.width
-                                                    text: {
-                                                        const shown = msgDelegate.displayBodyPlain.length > 0
-                                                                      ? msgDelegate.displayBodyPlain
-                                                                      : msgDelegate.bodyPlain
-                                                        // Never duplicate attachment filename as caption (Clarity §3.5 / WP-UI1)
-                                                        if (msgDelegate.mediaKind.length > 0 &&
-                                                            msgDelegate.mediaFilename.length > 0 &&
-                                                            shown.trim() === msgDelegate.mediaFilename.trim()) {
-                                                            return ""
+                                                    spacing: ClarityTokens.layout_timelineParagraphGap
+
+                                                    Repeater {
+                                                        id: paragraphRepeater
+                                                        model: msgDelegate.bodyParagraphs
+
+                                                        Text {
+                                                            required property string modelData
+                                                            width: msgBodyParagraphsCol.width
+                                                            text: modelData
+                                                            color: ClarityTokens.textPrimary
+                                                            font.pixelSize: ClarityTokens.fontSize_body
+                                                            lineHeight: ClarityTokens.lineHeight_body
+                                                            lineHeightMode: Text.FixedHeight
+                                                            wrapMode: Text.Wrap
                                                         }
-                                                        if (shown.length === 0) return ""
-                                                        return msgDelegate.isEdited
-                                                               ? (shown + " " + ClarityStrings.timelineEdited)
-                                                               : shown
                                                     }
-                                                    color: ClarityTokens.textPrimary
-                                                    font.pixelSize: ClarityTokens.fontSize_body
-                                                    lineHeight: ClarityTokens.lineHeight_body
-                                                    lineHeightMode: Text.FixedHeight
-                                                    wrapMode: Text.Wrap
                                                 }
 
                                                 MediaCard {
                                                     visible: msgDelegate.mediaKind.length > 0
                                                     mediaId: msgDelegate.messageId
                                                     mediaKind: msgDelegate.mediaKind
-                                                    cornerBackgroundColor: msgHover.hovered ? ClarityTokens.surfaceHover : ClarityTokens.surfaceCanvas
+                                                    cornerBackgroundColor: msgDelegate.isSelf ? ClarityTokens.surfaceOwn : ClarityTokens.surfaceCanvas
+                                                    cardSurfaceColor: msgDelegate.isSelf ? ClarityTokens.surfaceCanvas : ClarityTokens.surfaceRaised
                                                     mediaSource: msgDelegate.mediaMxcUri.length > 0
                                                                  ? ("image://alkemio-media/" + encodeURIComponent(msgDelegate.mediaMxcUri))
                                                                  : msgDelegate.mediaPreviewSource
@@ -1412,6 +1520,60 @@ Item {
                                                             dateText: msgDelegate.timeText,
                                                             caption: msgDelegate.bodyPlain
                                                         }], 0)
+                                                    }
+                                                }
+
+                                                // Delivery/read status on continuation burst-end own rows (or sending/failed mid-burst)
+                                                Row {
+                                                    visible: !msgDelegate.isGroupStart && msgDelegate.showDeliveryStatus
+                                                    spacing: ClarityTokens.space_s4
+                                                    height: 16
+
+                                                    Item {
+                                                        id: footerDeliveryBtn
+                                                        objectName: "messageReadByCheckmarkFooter"
+                                                        anchors.verticalCenter: parent.verticalCenter
+                                                        width: 18
+                                                        height: 16
+
+                                                        ClarityIcon {
+                                                            anchors.centerIn: parent
+                                                            iconUrl: msgDelegate.deliveryIconUrl
+                                                            size: 13
+                                                            color: msgDelegate.deliveryIconColor
+                                                            opacity: msgDelegate.sendState === "sending" ? 0.55 : 1.0
+                                                        }
+
+                                                        HoverHandler {
+                                                            enabled: msgDelegate.canOpenReadBy
+                                                            onHoveredChanged: {
+                                                                if (hovered) {
+                                                                    readByHoverTimer.pendingAnchor = footerDeliveryBtn
+                                                                    readByHoverTimer.pendingMessageId = msgDelegate.messageId
+                                                                    readByHoverTimer.restart()
+                                                                } else {
+                                                                    if (readByHoverTimer.pendingMessageId === msgDelegate.messageId) {
+                                                                        readByHoverTimer.stop()
+                                                                    }
+                                                                    readByCloseTimer.restart()
+                                                                }
+                                                            }
+                                                        }
+
+                                                        MouseArea {
+                                                            anchors.fill: parent
+                                                            enabled: msgDelegate.canOpenReadBy
+                                                            cursorShape: msgDelegate.canOpenReadBy ? Qt.PointingHandCursor : Qt.ArrowCursor
+                                                            onClicked: {
+                                                                readByHoverTimer.stop()
+                                                                readByCloseTimer.stop()
+                                                                if (root.appController) {
+                                                                    const readers = root.appController.listMessageReaders(
+                                                                        root.appController.selectedRoomId, msgDelegate.messageId)
+                                                                    readByPopover.openForReaders(footerDeliveryBtn, msgDelegate.messageId, readers)
+                                                                }
+                                                            }
+                                                        }
                                                     }
                                                 }
 

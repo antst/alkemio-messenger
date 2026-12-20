@@ -87,6 +87,7 @@ QVariant TimelineModel::data(const QModelIndex &index, int role) const {
         return QStringLiteral("sent");
     case IsReadByPeerRole: return item.isReadByPeer;
     case IsGroupStartRole: return flags.isGroupStart;
+    case IsGroupEndRole: return flags.isGroupEnd;
     case ShowDateSeparatorRole: return flags.showDateSeparator;
     case DateLabelRole: return flags.dateLabel;
     case ShowUnreadDividerRole: return flags.showUnreadDivider;
@@ -129,6 +130,7 @@ QHash<int, QByteArray> TimelineModel::roleNames() const {
         {SendStateRole, "sendState"},
         {IsReadByPeerRole, "isReadByPeer"},
         {IsGroupStartRole, "isGroupStart"},
+        {IsGroupEndRole, "isGroupEnd"},
         {ShowDateSeparatorRole, "showDateSeparator"},
         {DateLabelRole, "dateLabel"},
         {ShowUnreadDividerRole, "showUnreadDivider"},
@@ -176,10 +178,11 @@ int TimelineModel::prependItems(const QVector<TimelineItemDto> &olderItems) {
     recomputePresentation();
     endInsertRows();
 
-    // The former row 0 (now at insertCount) may change its date separator / grouping flag.
+    // The former row 0 (now at insertCount) may change its date separator / grouping flags.
     if (insertCount < m_items.size()) {
         const QModelIndex boundary = index(insertCount, 0);
-        emit dataChanged(boundary, boundary, {IsGroupStartRole, ShowDateSeparatorRole, DateLabelRole});
+        emit dataChanged(boundary, boundary,
+                         {IsGroupStartRole, IsGroupEndRole, ShowDateSeparatorRole, DateLabelRole});
     }
 
     emit countChanged();
@@ -248,6 +251,9 @@ void TimelineModel::recomputePresentation() {
             f.isGroupStart = f.showDateSeparator || f.showUnreadDivider || !sameSender || !withinWindow;
         }
         m_flags[i] = std::move(f);
+    }
+    for (int i = 0; i < m_flags.size(); ++i) {
+        m_flags[i].isGroupEnd = (i + 1 >= m_flags.size()) || m_flags[i + 1].isGroupStart;
     }
 }
 

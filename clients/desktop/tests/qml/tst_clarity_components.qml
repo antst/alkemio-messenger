@@ -888,5 +888,39 @@ Item {
             compare(flick.contentX, 0)
             folderStripProbe.width = savedW
         }
+
+        function test_surface_own_and_4_8_16_timeline_rhythm_tokens() {
+            const savedDark = ClarityTokens.dark
+            const savedHc = ClarityTokens.highContrast
+
+            // 4-8-16 rhythm & own-turn panel tokens
+            compare(ClarityTokens.layout_timelineParagraphGap, 4)
+            compare(ClarityTokens.layout_timelineBurstGapDesktop, 8)
+            compare(ClarityTokens.layout_timelineTurnGapDesktop, 16)
+            compare(ClarityTokens.layout_timelineOwnPanelPaddingDesktop, 8)
+            compare(ClarityTokens.layout_timelineOwnPanelBleed, 8)
+
+            // Opaque surfaceOwn across all 4 themes
+            ClarityTokens.dark = false
+            ClarityTokens.highContrast = false
+            compare(ClarityTokens.surfaceOwn.toString(), "#eef5f6")
+            compare(ClarityTokens.surfaceOwn.a, 1.0)
+
+            ClarityTokens.dark = true
+            ClarityTokens.highContrast = false
+            compare(ClarityTokens.surfaceOwn.toString(), "#1e2f34")
+            compare(ClarityTokens.surfaceOwn.a, 1.0)
+
+            ClarityTokens.dark = false
+            ClarityTokens.highContrast = true
+            compare(ClarityTokens.surfaceOwn.toString(), "#e6eef0")
+
+            ClarityTokens.dark = true
+            ClarityTokens.highContrast = true
+            compare(ClarityTokens.surfaceOwn.toString(), "#1e3238")
+
+            ClarityTokens.dark = savedDark
+            ClarityTokens.highContrast = savedHc
+        }
     }
 }

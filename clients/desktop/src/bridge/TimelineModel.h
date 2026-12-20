@@ -54,6 +54,7 @@ public:
         SendStateRole,
         IsReadByPeerRole,
         IsGroupStartRole,
+        IsGroupEndRole,
         ShowDateSeparatorRole,
         DateLabelRole,
         ShowUnreadDividerRole,
@@ -86,6 +87,7 @@ signals:
 private:
     struct PresentationFlags {
         bool isGroupStart = true;
+        bool isGroupEnd = true;
         bool showDateSeparator = false;
         QString dateLabel;
         bool showUnreadDivider = false;

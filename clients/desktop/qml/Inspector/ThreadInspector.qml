@@ -221,7 +221,7 @@ Rectangle {
 
                             Text {
                                 text: replyRow.timeText
-                                color: ClarityTokens.textTertiary
+                                color: ClarityTokens.textSecondary
                                 font.pixelSize: ClarityTokens.fontSize_caption
                             }
 

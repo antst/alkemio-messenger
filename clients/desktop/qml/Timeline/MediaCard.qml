@@ -28,6 +28,7 @@ Item {
     property real maxCardWidth: ClarityTokens.layout_mediaMaxWidth
     property real maxCardHeight: ClarityTokens.layout_mediaMaxHeight
     property color cornerBackgroundColor: ClarityTokens.surfaceCanvas
+    property color cardSurfaceColor: ClarityTokens.surfaceRaised
 
     signal openLightboxRequested()
     signal saveAsRequested()
@@ -70,7 +71,7 @@ Item {
 
         Rectangle {
             anchors.fill: parent
-            color: ClarityTokens.surfaceRaised
+            color: root.cardSurfaceColor
         }
 
         Image {
@@ -379,7 +380,7 @@ Item {
         id: audioCard
         visible: root.mediaKind === "audio"
         anchors.fill: parent
-        surfaceColor: ClarityTokens.surfaceRaised
+        surfaceColor: root.cardSurfaceColor
         cornerRadius: ClarityTokens.radius_r10
 
         property bool playing: false
@@ -544,7 +545,7 @@ Item {
     ClarityCard {
         visible: root.mediaKind === "file"
         anchors.fill: parent
-        surfaceColor: ClarityTokens.surfaceRaised
+        surfaceColor: root.cardSurfaceColor
         cornerRadius: ClarityTokens.radius_r10
 
         HoverHandler { id: fileHover }
