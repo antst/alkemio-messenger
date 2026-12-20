@@ -79,8 +79,13 @@
 ## 9. Cross-Device Custom Chat Folders (`alkem-io/server-go#348`) & Profile/Privacy Verification (Alkemio Clarity Notes)
 
 - **Custom chat folder definitions (`alkem-io/server-go#348`):**
-  - **Tracking issue:** `https://github.com/alkem-io/server-go/issues/348`
+  - **Tracking issue:** `https://github.com/alkem-io/server-go/issues/348` (**Built** in `alkem-io/server-go` PR `#333`, scheduled to ship 2026-12-21)
   - **Why needed:** `server-go` already stores and syncs private per-user Matrix custom room tags (`PUT`/`DELETE /_matrix/client/v3/user/{userId}/rooms/{roomId}/tags/u.<tag>`), which handles per-chat folder membership. Declaring Matrix global user `account_data` type `io.alkemio.chat_folders` (with strict schema validation, delivered live over Sliding Sync and classic `/sync`) enables full cross-device sync of folder display names with instant 1-request rename, icons, tab order, hidden built-ins (`Unread`/`People`/`Groups`), empty folders, optional filter rules, and deletion tombstones without GraphQL polling.
+  - **Finalized contract (via `seed@yolo5`):**
+    1. Strict shape (`additionalProperties: false` everywhere, required `version: 1` & `folders`, `kind` enum `"all" | "unread" | "people" | "groups" | "custom"`, `id` pattern `^[A-Za-z0-9_-]+$`, `title` required for `kind == "custom"`, `icon` optional string, `deleted_ids` optional array), with **no artificial length or number caps** (`title`, `icon`, `position`, `id` length).
+    2. Folder IDs are not checked for uniqueness server-side; clients keep `folders` and `deleted_ids` unique.
+    3. Schema refusals answer `400 M_INVALID_PARAM` (`M_BAD_JSON` is only for malformed JSON); clients treat any `400` as rejected.
+    4. Delivered live over Sliding Sync `extensions.account_data` and classic `/sync`, plus `GET`/`PUT` and cross-user `403`.
 - **Idempotent 1-on-1 chat open (`createRoom`):**
   - **Verified against `server-go`:** `createRoom` returns `403 M_FORBIDDEN` with message `"direct conversation already exists"` when a 1-on-1 chat already exists for the pair, while other refusals return `403 M_FORBIDDEN` with distinct messages. `alkemio-core::open_or_create_direct` resolves locally cached rooms first (including archived ones) and falls back to `GET /_matrix/client/v3/user/{userId}/account_data/m.direct` on `"direct conversation already exists"`.
 - **Profile avatar & account privacy settings (Slice 5 preconditions):**

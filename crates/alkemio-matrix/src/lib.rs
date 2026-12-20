@@ -7,18 +7,18 @@ use std::time::Duration;
 use alkemio_auth::TokenProvider;
 use alkemio_domain::{
     ActorId, AuthSession, DeviceId, DomainError, DomainResult, IncomingCall,
-    LiveKitJoinCredentials, MatrixIdCodec, MediaVariant, MessageBody, MessageId,
-    ObservedActorProfile, ObservedPeerRead, ObservedReactionSender, PresenceState,
-    RoomCapabilities, RoomId, RoomKind, RoomMember, RoomMemberRole, RoomSummary, SearchResults,
-    SyncStatus, TimelineItem, TimelinePage, UserDirectoryEntry, compute_avatar_color_index,
-    compute_avatar_monogram, compute_group_avatar_monogram,
+    LiveKitJoinCredentials, MATRIX_CHAT_FOLDERS_ACCOUNT_DATA_TYPE, MatrixIdCodec, MediaVariant,
+    MessageBody, MessageId, ObservedActorProfile, ObservedPeerRead, ObservedReactionSender,
+    PresenceState, RoomCapabilities, RoomId, RoomKind, RoomMember, RoomMemberRole, RoomSummary,
+    SearchResults, SyncStatus, TimelineItem, TimelinePage, UserDirectoryEntry,
+    compute_avatar_color_index, compute_avatar_monogram, compute_group_avatar_monogram,
 };
 use futures_util::{StreamExt, pin_mut};
 use matrix_sdk::authentication::matrix::MatrixSession;
 use matrix_sdk::ruma::events::fully_read::{FullyReadEvent, FullyReadEventContent};
 use matrix_sdk::ruma::events::receipt::{ReceiptThread, ReceiptType, SyncReceiptEvent};
 use matrix_sdk::ruma::events::typing::SyncTypingEvent;
-use matrix_sdk::ruma::events::{AnySyncTimelineEvent, StateEventType};
+use matrix_sdk::ruma::events::{AnyGlobalAccountDataEvent, AnySyncTimelineEvent, StateEventType};
 use matrix_sdk::ruma::serde::Raw;
 use matrix_sdk::ruma::{DeviceId as RumaDeviceId, OwnedUserId};
 use matrix_sdk::{Client, Room, RoomDisplayName, RoomState, SessionMeta, SessionTokens};
@@ -75,6 +75,9 @@ pub struct SyncUpdateBatch {
     /// Per-room conversation-reset epochs captured BEFORE this Sliding Sync tick started, so
     /// `alkemio-core` can fence out pre-reset room previews when a reset races with sync.
     pub pre_tick_reset_epochs: HashMap<RoomId, u64>,
+    /// Latest global `io.alkemio.chat_folders` user account data content (`server-go#348`)
+    /// delivered over Sliding Sync `extensions.account_data` during this tick, if any.
+    pub chat_folders_account_data: Option<Value>,
 }
 
 const ROOM_CONTEXT_STATE_TYPE: &str = "io.alkemio.room_context";
@@ -152,6 +155,9 @@ pub struct MatrixAdapter {
     /// observed in Sliding Sync so `prepare_call_join` reuses the oldest active participant's
     /// LiveKit focus (`livekit_alias` / same-origin `livekit_service_url`).
     active_call_focus_by_room: Arc<RwLock<HashMap<RoomId, Vec<calls::ParsedCallMember>>>>,
+    /// Latest global `io.alkemio.chat_folders` user account data content delivered via Sliding
+    /// Sync `extensions.account_data`, drained once per tick into `SyncUpdateBatch`.
+    pending_chat_folders_account_data: Arc<AsyncMutex<Option<Value>>>,
 }
 
 impl MatrixAdapter {
@@ -236,6 +242,7 @@ impl MatrixAdapter {
             seen_call_notify_events: Arc::new(AsyncMutex::new(HashSet::new())),
             room_reset_epochs: Arc::new(RwLock::new(HashMap::new())),
             active_call_focus_by_room: Arc::new(RwLock::new(HashMap::new())),
+            pending_chat_folders_account_data: Arc::new(AsyncMutex::new(None)),
         }
     }
 
@@ -382,6 +389,22 @@ impl MatrixAdapter {
             async move {
                 if let Ok(room_id) = codec.parse_room(room.room_id().as_str()) {
                     account_data_dirty.lock().await.insert(room_id);
+                }
+            }
+        });
+
+        let pending_chat_folders = self.pending_chat_folders_account_data.clone();
+        client.add_event_handler(move |raw: Raw<AnyGlobalAccountDataEvent>| {
+            let pending_chat_folders = pending_chat_folders.clone();
+            async move {
+                let Ok(val) = serde_json::from_str::<Value>(raw.json().get()) else {
+                    return;
+                };
+                if val.get("type").and_then(Value::as_str)
+                    == Some(MATRIX_CHAT_FOLDERS_ACCOUNT_DATA_TYPE)
+                    && let Some(content) = val.get("content").cloned()
+                {
+                    *pending_chat_folders.lock().await = Some(content);
                 }
             }
         });
@@ -1086,6 +1109,9 @@ impl MatrixAdapter {
                                         changed_conversations = changed_ids.len(),
                                         "sliding sync tick processed"
                                     );
+                                    let chat_folders_account_data = {
+                                        self.pending_chat_folders_account_data.lock().await.take()
+                                    };
                                     on_update(SyncUpdateBatch {
                                         rooms,
                                         changed_rooms: changed_ids,
@@ -1100,6 +1126,7 @@ impl MatrixAdapter {
                                         incoming_calls,
                                         call_declines,
                                         pre_tick_reset_epochs,
+                                        chat_folders_account_data,
                                     })
                                     .await;
                                     if *shutdown.borrow() {

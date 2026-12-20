@@ -5313,6 +5313,222 @@ impl LocalStore {
         Ok(changed)
     }
 
+    /// Applies an authoritative remote `io.alkemio.chat_folders` snapshot (`server-go#348`)
+    /// containing active folder definitions and `deleted_ids` tombstones.
+    ///
+    /// Unlike `import_chat_folder_definitions` (which compares local `revision`), the `#348`
+    /// strict wire schema has no per-folder `revision` field, so the server snapshot is treated
+    /// as authoritative for listed folders and tombstones while avoiding no-op writes so UI
+    /// redraws fire only when an actual field changes.
+    pub fn apply_remote_chat_folders_snapshot(
+        &self,
+        defs: &[StoredFolderDefinition],
+        deleted_ids: &[String],
+    ) -> DomainResult<bool> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction().map_err(sql_err)?;
+        let now = now_ms();
+        let mut changed = false;
+
+        let mut deleted_set: HashSet<String> = HashSet::new();
+        for raw_id in deleted_ids {
+            let id = ChatFolderId(raw_id.clone());
+            if id.is_builtin() || !ChatFolderId::is_valid_custom_id(&id.0) {
+                continue;
+            }
+            deleted_set.insert(id.0);
+        }
+
+        // Deduplicate incoming folder definitions by `id` (last wins), ignoring tombstoned IDs.
+        let mut deduped: Vec<&StoredFolderDefinition> = Vec::with_capacity(defs.len());
+        let mut seen_idx: HashMap<&str, usize> = HashMap::new();
+        for def in defs {
+            let id = ChatFolderId(def.id.clone());
+            if !id.is_builtin() && !ChatFolderId::is_valid_custom_id(&id.0) {
+                continue;
+            }
+            if deleted_set.contains(def.id.as_str()) {
+                continue;
+            }
+            if let Some(&idx) = seen_idx.get(def.id.as_str()) {
+                deduped[idx] = def;
+            } else {
+                seen_idx.insert(def.id.as_str(), deduped.len());
+                deduped.push(def);
+            }
+        }
+
+        for def in deduped {
+            let id = ChatFolderId(def.id.clone());
+            let safe_kind = if id.is_builtin() {
+                def.id.as_str()
+            } else {
+                "custom"
+            };
+            let safe_title: Option<String> = if id.is_builtin() {
+                None
+            } else {
+                let t = def.title.as_deref().map(str::trim).unwrap_or("");
+                if t.is_empty() {
+                    Some(def.id.clone())
+                } else {
+                    Some(t.to_string())
+                }
+            };
+            let safe_icon: Option<String> = def.icon_emoji.as_deref().and_then(|s| {
+                let t = s.trim();
+                if t.is_empty() {
+                    None
+                } else {
+                    Some(t.to_string())
+                }
+            });
+            let safe_hidden = if def.id == BUILTIN_FOLDER_ALL {
+                false
+            } else {
+                def.is_hidden
+            };
+            let safe_pos = i64::from(def.position);
+            let safe_unread = def.shows_unread_count as i64;
+
+            struct ExistingFolderRow {
+                kind: String,
+                title: Option<String>,
+                icon: Option<String>,
+                pos: i64,
+                hidden: i64,
+                unread: i64,
+                rev: i64,
+                tomb: i64,
+            }
+
+            let existing: Option<ExistingFolderRow> = tx
+                .query_row(
+                    r#"
+                    SELECT kind, title, icon_emoji, position, is_hidden, shows_unread_count, revision, tombstone
+                    FROM chat_folders
+                    WHERE id = ?1
+                    "#,
+                    params![def.id],
+                    |r| {
+                        Ok(ExistingFolderRow {
+                            kind: r.get(0)?,
+                            title: r.get(1)?,
+                            icon: r.get(2)?,
+                            pos: r.get(3)?,
+                            hidden: r.get(4)?,
+                            unread: r.get(5)?,
+                            rev: r.get(6)?,
+                            tomb: r.get(7)?,
+                        })
+                    },
+                )
+                .optional()
+                .map_err(sql_err)?;
+
+            let (needs_write, next_rev) = match existing {
+                None => (true, 1i64),
+                Some(row) => {
+                    let identical = row.kind == safe_kind
+                        && row.title == safe_title
+                        && row.icon == safe_icon
+                        && row.pos == safe_pos
+                        && row.hidden == (safe_hidden as i64)
+                        && row.unread == safe_unread
+                        && row.tomb == 0;
+                    (!identical, row.rev.saturating_add(1))
+                }
+            };
+            if !needs_write {
+                continue;
+            }
+
+            tx.execute(
+                r#"
+                INSERT INTO chat_folders
+                    (id, kind, title, icon_emoji, position, is_hidden, shows_unread_count, revision, tombstone, updated_at_ms)
+                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0, ?9)
+                ON CONFLICT(id) DO UPDATE SET
+                    kind = excluded.kind,
+                    title = excluded.title,
+                    icon_emoji = excluded.icon_emoji,
+                    position = excluded.position,
+                    is_hidden = excluded.is_hidden,
+                    shows_unread_count = excluded.shows_unread_count,
+                    revision = excluded.revision,
+                    tombstone = 0,
+                    updated_at_ms = excluded.updated_at_ms
+                "#,
+                params![
+                    def.id,
+                    safe_kind,
+                    safe_title.as_deref(),
+                    safe_icon.as_deref(),
+                    safe_pos,
+                    safe_hidden as i64,
+                    safe_unread,
+                    next_rev,
+                    now,
+                ],
+            )
+            .map_err(sql_err)?;
+            changed = true;
+        }
+
+        for deleted_id in deleted_set {
+            let existing: Option<(i64, i64)> = tx
+                .query_row(
+                    "SELECT revision, tombstone FROM chat_folders WHERE id = ?1",
+                    params![deleted_id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()
+                .map_err(sql_err)?;
+            let member_deleted = tx
+                .execute(
+                    "DELETE FROM chat_folder_members WHERE folder_id = ?1",
+                    params![deleted_id],
+                )
+                .map_err(sql_err)?;
+            match existing {
+                Some((_, 1)) => {
+                    if member_deleted > 0 {
+                        changed = true;
+                    }
+                }
+                Some((rev, _)) => {
+                    tx.execute(
+                        r#"
+                        UPDATE chat_folders
+                        SET tombstone = 1,
+                            revision = ?1,
+                            updated_at_ms = ?2
+                        WHERE id = ?3 AND kind = 'custom'
+                        "#,
+                        params![rev.saturating_add(1), now, deleted_id],
+                    )
+                    .map_err(sql_err)?;
+                    changed = true;
+                }
+                None => {
+                    tx.execute(
+                        r#"
+                        INSERT INTO chat_folders
+                            (id, kind, title, icon_emoji, position, is_hidden, shows_unread_count, revision, tombstone, updated_at_ms)
+                        VALUES (?1, 'custom', ?2, NULL, 9999, 0, 1, 1, 1, ?3)
+                        "#,
+                        params![deleted_id, deleted_id, now],
+                    )
+                    .map_err(sql_err)?;
+                    changed = true;
+                }
+            }
+        }
+
+        tx.commit().map_err(sql_err)?;
+        Ok(changed)
+    }
+
     // ---- Messages & Threads ----
 
     pub fn upsert_message(&self, item: &TimelineItem) -> DomainResult<()> {

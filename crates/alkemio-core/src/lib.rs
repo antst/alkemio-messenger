@@ -3262,6 +3262,22 @@ impl MessengerEngine {
                         let room_reset_lock_inner = room_reset_lock_cb.clone();
                         let room_reset_state_inner = room_reset_state_cb.clone();
                         async move {
+                            let chat_folders_changed = if let Some(ref doc) =
+                                batch.chat_folders_account_data
+                            {
+                                match apply_wire_chat_folders_document(&store_inner, doc) {
+                                    Ok(changed) => changed,
+                                    Err(err) => {
+                                        warn!(
+                                            error = %err,
+                                            "failed to import io.alkemio.chat_folders from Sliding Sync"
+                                        );
+                                        false
+                                    }
+                                }
+                            } else {
+                                false
+                            };
                             // Persist room state, relation links, and dirty markers synchronously
                             // FIRST so aborting reconciliation on shutdown preserves all pending work,
                             // then return immediately so Sliding Sync never stalls behind `/messages`.
@@ -3377,6 +3393,12 @@ impl MessengerEngine {
                                     &store_inner,
                                     reset_epoch,
                                     cached,
+                                );
+                            }
+                            if chat_folders_changed {
+                                let _ = events_inner.send_for_session(
+                                    session_epoch,
+                                    CoreEvent::ChatFoldersChanged,
                                 );
                             }
                             for mut call in batch.incoming_calls {
@@ -4197,7 +4219,7 @@ impl MessengerEngine {
     }
 
     /// Best-effort sync of cross-device folder definitions (`io.alkemio.chat_folders`,
-    /// tracked by `alkem-io/server-go#348`). Silently tolerates HTTP 404 before server support
+    /// `alkem-io/server-go#348`). Silently tolerates HTTP 404 before server support
     /// deploys while keeping local definitions and room tags fully functional.
     pub async fn sync_chat_folders_from_server(&self) -> DomainResult<bool> {
         let rt = self.require_runtime().await?;
@@ -4208,15 +4230,7 @@ impl MessengerEngine {
         else {
             return Ok(false);
         };
-        let Some(raw_folders) = doc.get("folders") else {
-            return Ok(false);
-        };
-        let defs: Vec<StoredFolderDefinition> =
-            serde_json::from_value(raw_folders.clone()).unwrap_or_default();
-        if defs.is_empty() {
-            return Ok(false);
-        }
-        let changed = rt.store.import_chat_folder_definitions(&defs)?;
+        let changed = apply_wire_chat_folders_document(&rt.store, &doc)?;
         if changed {
             self.emit_rooms_and_folders_for_runtime(&rt).await;
         }
@@ -4227,10 +4241,9 @@ impl MessengerEngine {
         let Ok(defs) = rt.store.export_chat_folder_definitions() else {
             return;
         };
-        let payload = serde_json::json!({
-            "version": 1,
-            "folders": defs,
-        });
+        let Ok(payload) = serde_json::to_value(build_wire_chat_folders_document(&defs)) else {
+            return;
+        };
         if let Err(err) = rt
             .matrix
             .put_user_account_data(MATRIX_CHAT_FOLDERS_ACCOUNT_DATA_TYPE, &payload)
@@ -4238,7 +4251,7 @@ impl MessengerEngine {
         {
             debug!(
                 ?err,
-                "best-effort io.alkemio.chat_folders account_data write skipped (awaits server-go#348)"
+                "best-effort io.alkemio.chat_folders account_data write skipped"
             );
         }
     }
@@ -11015,6 +11028,149 @@ fn parse_rfc3339_ms(raw: &str) -> Option<i64> {
     Some(secs * 1_000)
 }
 
+/// Strict wire contract for Matrix global user account_data `io.alkemio.chat_folders`
+/// (`alkem-io/server-go#348`, `additionalProperties: false` everywhere).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct WireChatFoldersDocument {
+    version: u32,
+    folders: Vec<WireChatFolder>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    deleted_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct WireChatFolder {
+    id: String,
+    kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    icon: Option<String>,
+    position: u32,
+    #[serde(default)]
+    is_hidden: bool,
+    #[serde(default = "default_wire_shows_unread_count")]
+    shows_unread_count: bool,
+}
+
+fn default_wire_shows_unread_count() -> bool {
+    true
+}
+
+/// Builds a strict `server-go#348` `io.alkemio.chat_folders` payload from local SQLite folder
+/// definitions: keeps IDs unique (server-go does not enforce uniqueness), emits only active
+/// folders in `folders`, puts tombstoned custom IDs in `deleted_ids`, uses `icon` (never
+/// `icon_emoji`), omits `title` on built-ins, and guarantees a non-empty `title` on custom folders.
+fn build_wire_chat_folders_document(defs: &[StoredFolderDefinition]) -> WireChatFoldersDocument {
+    let mut folders: Vec<WireChatFolder> = Vec::with_capacity(defs.len());
+    let mut seen_active: HashSet<String> = HashSet::new();
+    let mut deleted_ids: Vec<String> = Vec::new();
+    let mut seen_deleted: HashSet<String> = HashSet::new();
+
+    for def in defs {
+        let id = ChatFolderId(def.id.clone());
+        let is_builtin = id.is_builtin();
+        if !is_builtin && !ChatFolderId::is_valid_custom_id(&id.0) {
+            continue;
+        }
+        if def.tombstone && !is_builtin {
+            if seen_deleted.insert(def.id.clone()) {
+                deleted_ids.push(def.id.clone());
+            }
+            continue;
+        }
+        if !seen_active.insert(def.id.clone()) {
+            continue;
+        }
+        let kind = if is_builtin {
+            def.id.clone()
+        } else {
+            "custom".to_string()
+        };
+        let title = if is_builtin {
+            None
+        } else {
+            let trimmed = def.title.as_deref().map(str::trim).unwrap_or("");
+            if trimmed.is_empty() {
+                Some(def.id.clone())
+            } else {
+                Some(trimmed.to_string())
+            }
+        };
+        let icon = def.icon_emoji.as_deref().and_then(|s| {
+            let t = s.trim();
+            if t.is_empty() {
+                None
+            } else {
+                Some(t.to_string())
+            }
+        });
+        let is_hidden = if def.id == "all" {
+            false
+        } else {
+            def.is_hidden
+        };
+        folders.push(WireChatFolder {
+            id: def.id.clone(),
+            kind,
+            title,
+            icon,
+            position: def.position,
+            is_hidden,
+            shows_unread_count: def.shows_unread_count,
+        });
+    }
+
+    deleted_ids.retain(|id| !seen_active.contains(id));
+
+    WireChatFoldersDocument {
+        version: 1,
+        folders,
+        deleted_ids,
+    }
+}
+
+/// Parses a remote `io.alkemio.chat_folders` JSON document (from `GET .../account_data/...` or
+/// live Sliding Sync `extensions.account_data`) and applies it cleanly to `LocalStore`.
+fn apply_wire_chat_folders_document(
+    store: &LocalStore,
+    doc: &serde_json::Value,
+) -> DomainResult<bool> {
+    let parsed: WireChatFoldersDocument = match serde_json::from_value(doc.clone()) {
+        Ok(v) => v,
+        Err(err) => {
+            debug!(
+                ?err,
+                "ignoring malformed io.alkemio.chat_folders account_data payload"
+            );
+            return Ok(false);
+        }
+    };
+    if parsed.version != 1 {
+        debug!(
+            version = parsed.version,
+            "ignoring unsupported io.alkemio.chat_folders schema version"
+        );
+        return Ok(false);
+    }
+    let stored_defs: Vec<StoredFolderDefinition> = parsed
+        .folders
+        .into_iter()
+        .map(|f| StoredFolderDefinition {
+            id: f.id,
+            kind: f.kind,
+            title: f.title,
+            icon_emoji: f.icon,
+            position: f.position,
+            is_hidden: f.is_hidden,
+            shows_unread_count: f.shows_unread_count,
+            revision: 1,
+            tombstone: false,
+        })
+        .collect();
+    store.apply_remote_chat_folders_snapshot(&stored_defs, &parsed.deleted_ids)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -14955,6 +15111,107 @@ mod tests {
 
         engine.force_shutdown().await;
         srv.abort();
+    }
+
+    #[test]
+    fn wire_chat_folders_document_matches_server_go_348_strict_schema_and_roundtrips() {
+        use serde_json::Value;
+
+        let dir_a = tempfile::tempdir().unwrap();
+        let store = LocalStore::open(dir_a.path(), 1024 * 1024).unwrap();
+        let created = store
+            .create_chat_folder(
+                ChatFolderId("clients".into()),
+                "Clients".into(),
+                Some("💼".into()),
+                &[],
+            )
+            .unwrap();
+        let doomed = store
+            .create_chat_folder(
+                ChatFolderId("temporary".into()),
+                "Temporary".into(),
+                None,
+                &[],
+            )
+            .unwrap();
+        store.delete_chat_folder(&doomed.id).unwrap();
+
+        let exported = store.export_chat_folder_definitions().unwrap();
+        let wire = build_wire_chat_folders_document(&exported);
+        let json = serde_json::to_value(&wire).unwrap();
+
+        // Top-level additionalProperties: false check (only version, folders, optional deleted_ids).
+        let top = json.as_object().unwrap();
+        for key in top.keys() {
+            assert!(
+                matches!(key.as_str(), "version" | "folders" | "deleted_ids"),
+                "unexpected top-level key in io.alkemio.chat_folders: {key}"
+            );
+        }
+        assert_eq!(top.get("version").and_then(Value::as_u64), Some(1));
+
+        let folders = top.get("folders").and_then(Value::as_array).unwrap();
+        let mut seen_ids = HashSet::new();
+        for f in folders {
+            let obj = f.as_object().unwrap();
+            for key in obj.keys() {
+                assert!(
+                    matches!(
+                        key.as_str(),
+                        "id" | "kind"
+                            | "title"
+                            | "icon"
+                            | "position"
+                            | "is_hidden"
+                            | "shows_unread_count"
+                    ),
+                    "unexpected folder key in io.alkemio.chat_folders: {key}"
+                );
+            }
+            let id = obj.get("id").and_then(Value::as_str).unwrap();
+            assert!(seen_ids.insert(id.to_string()), "duplicate folder id: {id}");
+            let kind = obj.get("kind").and_then(Value::as_str).unwrap();
+            if kind == "custom" {
+                assert!(
+                    obj.get("title")
+                        .and_then(Value::as_str)
+                        .is_some_and(|t| !t.is_empty()),
+                    "custom folder must carry non-empty title"
+                );
+            } else {
+                assert!(
+                    !obj.contains_key("title"),
+                    "built-in folder must omit title"
+                );
+            }
+        }
+        let client_entry = folders
+            .iter()
+            .find(|f| f.get("id").and_then(Value::as_str) == Some(created.id.as_str()))
+            .expect("custom folder exported");
+        assert_eq!(client_entry.get("icon").and_then(Value::as_str), Some("💼"));
+        assert_eq!(
+            top.get("deleted_ids").and_then(Value::as_array),
+            Some(&vec![Value::String(doomed.id.0.clone())])
+        );
+
+        // Round-trip into a second device's store, verify idempotency + cross-device edit/tombstone.
+        let dir_b = tempfile::tempdir().unwrap();
+        let store_b = LocalStore::open(dir_b.path(), 1024 * 1024).unwrap();
+        assert!(apply_wire_chat_folders_document(&store_b, &json).unwrap());
+        assert!(!apply_wire_chat_folders_document(&store_b, &json).unwrap());
+        let b_folders = store_b.list_chat_folders().unwrap();
+        let b_clients = b_folders
+            .iter()
+            .find(|s| s.folder.id == created.id)
+            .expect("clients synced to device B");
+        assert_eq!(b_clients.folder.title.as_deref(), Some("Clients"));
+        assert_eq!(b_clients.folder.icon_emoji.as_deref(), Some("💼"));
+        assert!(
+            !b_folders.iter().any(|s| s.folder.id == doomed.id),
+            "deleted folder must stay tombstoned on device B"
+        );
     }
 
     #[test]

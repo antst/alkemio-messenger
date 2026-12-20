@@ -38,10 +38,9 @@ impl ChatFolderId {
 
     pub fn is_valid_custom_id(raw: &str) -> bool {
         !raw.is_empty()
-            && raw.len() <= 64
             && raw
                 .bytes()
-                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
     }
 }
 
@@ -435,6 +434,11 @@ mod tests {
         let tag = folder_tag_for_id(&custom).expect("valid custom folder tag");
         assert_eq!(tag, "u.alkemio.folder.clients_2026");
         assert_eq!(folder_id_from_tag(&tag), Some(custom));
+
+        let mixed_and_long = ChatFolderId(format!("Clients_VIP-{}", "a".repeat(80)));
+        assert!(ChatFolderId::is_valid_custom_id(&mixed_and_long.0));
+        let long_tag = folder_tag_for_id(&mixed_and_long).expect("valid long/mixed custom id");
+        assert_eq!(folder_id_from_tag(&long_tag), Some(mixed_and_long));
 
         assert!(folder_tag_for_id(&ChatFolderId("all".into())).is_none());
         assert!(folder_tag_for_id(&ChatFolderId("Bad Space!".into())).is_none());
