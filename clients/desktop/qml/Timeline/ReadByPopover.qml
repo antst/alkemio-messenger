@@ -13,6 +13,8 @@ ClarityFlyout {
     readonly property bool pointerInside: flyoutHover.hovered
 
     width: 248
+    alignLeading: true
+    preferredPlacement: 1
 
     function openForReaders(anchorItem, messageId, readerList) {
         targetMessageId = messageId || ""
@@ -22,7 +24,7 @@ ClarityFlyout {
         const bodyH = count === 0 ? 36 : Math.min(8, count) * 38
         // Always set explicit height BEFORE openAnchoredTo so Qt 6 flyout clamping is exact.
         root.height = headerH + bodyH + ClarityTokens.space_s24 + ClarityTokens.space_s8
-        root.openAnchoredTo(anchorItem, "top")
+        root.openAnchoredTo(anchorItem)
     }
 
     HoverHandler {
