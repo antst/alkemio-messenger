@@ -40,12 +40,30 @@ targets:
     dependencies:
       - package: AlkemioApple
         product: AlkemioAppleKit
+  AlkemioIOSUITests:
+    type: bundle.ui-testing
+    platform: iOS
+    deploymentTarget: "17.0"
+    sources:
+      - path: UITests
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: io.alkem.messenger.uitests
+        GENERATE_INFOPLIST_FILE: YES
+        TEST_TARGET_NAME: AlkemioIOS
+    dependencies:
+      - target: AlkemioIOS
 schemes:
   AlkemioIOS:
     build:
       targets:
         AlkemioIOS: all
+        AlkemioIOSUITests: [test]
     run:
       config: Debug
+    test:
+      config: Debug
+      targets:
+        - AlkemioIOSUITests
     archive:
       config: Release

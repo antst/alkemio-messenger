@@ -232,7 +232,7 @@ public struct MediaLightboxView: View {
             else {
                 return event
             }
-            let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+            let flags = event.modifierFlags.intersection([.command, .option, .control, .shift])
             // Esc (53) -> dismiss reliably regardless of composer/table focus
             if event.keyCode == 53 && flags.isEmpty {
                 onDismiss()

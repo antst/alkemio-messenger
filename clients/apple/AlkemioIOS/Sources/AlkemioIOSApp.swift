@@ -13,6 +13,19 @@ final class AlkemioIOSAppDelegate: NSObject, UIApplicationDelegate {
     static var isSceneActive: Bool = true
     static var activeVisibleRoomId: String?
     static var isVisualQALaunch: Bool = false
+    #if DEBUG
+    static var visualQARequiresLandscape: Bool = false
+
+    func application(
+        _ application: UIApplication,
+        supportedInterfaceOrientationsFor window: UIWindow?
+    ) -> UIInterfaceOrientationMask {
+        if Self.isVisualQALaunch && Self.visualQARequiresLandscape {
+            return .landscape
+        }
+        return .all
+    }
+    #endif
 
     static func isRoomActivelyFocused(_ roomId: String) -> Bool {
         isSceneActive && activeVisibleRoomId == roomId
@@ -88,6 +101,7 @@ struct AlkemioIOSApp: App {
     private let visualQALongPressItemId: String?
 
     init() {
+        #if DEBUG
         let args = ProcessInfo.processInfo.arguments
         let scene = Self.argumentValue(flag: "--visual-qa-scene", in: args)
         let appearanceArg = Self.argumentValue(flag: "--visual-qa-appearance", in: args)
@@ -102,33 +116,39 @@ struct AlkemioIOSApp: App {
 
         if let scene {
             AlkemioIOSAppDelegate.isVisualQALaunch = true
+            AlkemioIOSAppDelegate.visualQARequiresLandscape = (scene == "ipad-expanded")
             let (qaStore, longPressId) = Self.makeVisualQAStore(scene: scene)
             self.visualQALongPressItemId = longPressId
             AlkemioIOSAppDelegate.sharedStore = qaStore
             _store = State(initialValue: qaStore)
-        } else {
-            AlkemioIOSAppDelegate.isVisualQALaunch = false
-            self.visualQALongPressItemId = nil
-            let initialStore = MessengerStore(
-                dataDir: Self.defaultDataDirectory(),
-                secureStore: KeychainSecureStore(),
-                oauthAuthorizer: SystemBrowserOAuthAuthorizer()
-            )
-            initialStore.isRoomActivelyFocused = { roomId in
-                AlkemioIOSAppDelegate.isRoomActivelyFocused(roomId)
-            }
-            initialStore.onIncomingUnreadNotification = { payload in
-                IOSNotificationCoordinator.shared.postLocalNotification(payload)
-            }
-            initialStore.onRoomMarkedRead = { roomId in
-                IOSNotificationCoordinator.shared.clearNotifications(forRoomId: roomId)
-            }
-            initialStore.onClearAllNotifications = {
-                IOSNotificationCoordinator.shared.clearAllNotifications()
-            }
-            AlkemioIOSAppDelegate.sharedStore = initialStore
-            _store = State(initialValue: initialStore)
+            return
         }
+        #else
+        self.visualQAScene = nil
+        self.visualQAAppearanceOverride = nil
+        #endif
+
+        AlkemioIOSAppDelegate.isVisualQALaunch = false
+        self.visualQALongPressItemId = nil
+        let initialStore = MessengerStore(
+            dataDir: Self.defaultDataDirectory(),
+            secureStore: KeychainSecureStore(),
+            oauthAuthorizer: SystemBrowserOAuthAuthorizer()
+        )
+        initialStore.isRoomActivelyFocused = { roomId in
+            AlkemioIOSAppDelegate.isRoomActivelyFocused(roomId)
+        }
+        initialStore.onIncomingUnreadNotification = { payload in
+            IOSNotificationCoordinator.shared.postLocalNotification(payload)
+        }
+        initialStore.onRoomMarkedRead = { roomId in
+            IOSNotificationCoordinator.shared.clearNotifications(forRoomId: roomId)
+        }
+        initialStore.onClearAllNotifications = {
+            IOSNotificationCoordinator.shared.clearAllNotifications()
+        }
+        AlkemioIOSAppDelegate.sharedStore = initialStore
+        _store = State(initialValue: initialStore)
     }
 
     var body: some Scene {
@@ -154,6 +174,15 @@ struct AlkemioIOSApp: App {
                     IOSNotificationCoordinator.shared.requestAuthorizationAfterSignIn()
                 }
             }
+            #if DEBUG
+            .onAppear {
+                if visualQAScene == "ipad-expanded",
+                   let windowScene = UIApplication.shared.connectedScenes.first as? UIWindowScene
+                {
+                    windowScene.requestGeometryUpdate(.iOS(interfaceOrientations: .landscapeLeft)) { _ in }
+                }
+            }
+            #endif
         }
     }
 
@@ -165,10 +194,12 @@ struct AlkemioIOSApp: App {
         }
     }
 
+    #if DEBUG
     private static func argumentValue(flag: String, in args: [String]) -> String? {
         guard let idx = args.firstIndex(of: flag), idx + 1 < args.count else { return nil }
         return args[idx + 1]
     }
+    #endif
 
     private static func defaultDataDirectory() -> String {
         let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
@@ -178,7 +209,8 @@ struct AlkemioIOSApp: App {
         return dir.path
     }
 
-    // MARK: - Synthetic Visual QA Fixture Builder (Zero Real User Data)
+    #if DEBUG
+    // MARK: - Synthetic Visual QA Fixture Builder (Zero Real User Data, DEBUG Only)
 
     private static func makeVisualQAStore(scene: String) -> (MessengerStore, String?) {
         let qaDir = FileManager.default.temporaryDirectory
@@ -338,6 +370,36 @@ struct AlkemioIOSApp: App {
         ]
         store.timeline = [
             FfiTimelineItem(
+                id: "qa-m0a", matrixEventId: "$qa-m0a", roomId: "room-design",
+                senderId: "actor-marcus", senderName: "Marcus Chen",
+                senderAvatarMxc: nil, senderAvatarMonogram: "MC", senderAvatarColorIndex: 1,
+                timestampMs: nowMs - 900_000,
+                bodyPlain: "Kicking off the iOS & iPadOS Clarity verification pass today.",
+                bodyHtml: nil,
+                richBlocks: [.paragraph(spans: [.text(text: "Kicking off the iOS & iPadOS Clarity verification pass today.")])],
+                mentionedUserIds: [], mentionsRoom: false,
+                mediaMxcUri: nil, mediaMimeType: nil, mediaFilename: nil,
+                isVoiceNote: false, isRedacted: false, isEdited: false,
+                replyToId: nil, threadRootId: nil, threadReplyCount: 0,
+                reactions: [], sendState: .sent, localEchoId: nil,
+                serverTsObserved: true, isGroupedWithPrevious: false, startsNewDayUtc: true
+            ),
+            FfiTimelineItem(
+                id: "qa-m0b", matrixEventId: "$qa-m0b", roomId: "room-design",
+                senderId: "actor-sofia", senderName: "Sofia Lind",
+                senderAvatarMxc: nil, senderAvatarMonogram: "SL", senderAvatarColorIndex: 4,
+                timestampMs: nowMs - 720_000,
+                bodyPlain: "Verified dark mode contrast on all badges and folder chips.",
+                bodyHtml: nil,
+                richBlocks: [.paragraph(spans: [.text(text: "Verified dark mode contrast on all badges and folder chips.")])],
+                mentionedUserIds: [], mentionsRoom: false,
+                mediaMxcUri: nil, mediaMimeType: nil, mediaFilename: nil,
+                isVoiceNote: false, isRedacted: false, isEdited: false,
+                replyToId: nil, threadRootId: nil, threadReplyCount: 0,
+                reactions: [], sendState: .sent, localEchoId: nil,
+                serverTsObserved: true, isGroupedWithPrevious: false, startsNewDayUtc: false
+            ),
+            FfiTimelineItem(
                 id: "qa-m1", matrixEventId: "$qa-m1", roomId: "room-design",
                 senderId: "actor-priya", senderName: "Priya Patel",
                 senderAvatarMxc: nil, senderAvatarMonogram: "PP", senderAvatarColorIndex: 2,
@@ -350,7 +412,7 @@ struct AlkemioIOSApp: App {
                 isVoiceNote: false, isRedacted: false, isEdited: false,
                 replyToId: nil, threadRootId: nil, threadReplyCount: 0,
                 reactions: [], sendState: .sent, localEchoId: nil,
-                serverTsObserved: true, isGroupedWithPrevious: false, startsNewDayUtc: true
+                serverTsObserved: true, isGroupedWithPrevious: false, startsNewDayUtc: false
             ),
             FfiTimelineItem(
                 id: "qa-m2", matrixEventId: "$qa-m2", roomId: "room-design",
@@ -432,8 +494,10 @@ struct AlkemioIOSApp: App {
             return (store, nil)
         }
     }
+    #endif
 }
 
+#if DEBUG
 private final class InMemoryQASecureStore: FfiSecureStore, @unchecked Sendable {
     func get(key: String) throws -> String? { nil }
     func set(key: String, value: String) throws {}
@@ -451,4 +515,5 @@ private final class NoopQAOAuthAuthorizer: OAuthAuthorizer, @unchecked Sendable 
         throw NSError(domain: "AlkemioIOSQA", code: 1)
     }
 }
+#endif
 #endif

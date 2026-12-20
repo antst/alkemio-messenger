@@ -226,7 +226,11 @@ public struct FolderStripView: View {
                 }
             }
             .padding(.horizontal, 10)
+            #if os(iOS)
+            .frame(height: 32)
+            #else
             .frame(height: 26)
+            #endif
             .background(
                 isSelected || isDropTargeted
                     ? ClarityTokens.Colors.surfaceSelected

@@ -98,7 +98,7 @@ public struct AdaptiveMessengerShellView: View {
             }
             .onChange(of: compactNavigationPath) { _, nextPath in
                 if breakpoint == .compact, nextPath.isEmpty, store.selectedRoomId != nil {
-                    store.selectedRoomId = nil
+                    store.deselectRoom()
                 }
                 reportActiveFocusedRoom(for: breakpoint)
             }
@@ -370,7 +370,7 @@ public struct AdaptiveMessengerShellView: View {
             .padding(.bottom, 8)
 
             FolderStripView(store: store)
-                .frame(minHeight: 38)
+                .frame(minHeight: 44)
 
             Rectangle()
                 .fill(ClarityTokens.Colors.separator)
@@ -533,7 +533,7 @@ public struct AdaptiveMessengerShellView: View {
                             Text("Live")
                                 .font(ClarityTokens.Typography.badge.font)
                         }
-                        .foregroundStyle(.white)
+                        .foregroundStyle(ClarityTokens.Colors.textOnAccent)
                         .padding(.horizontal, 7)
                         .padding(.vertical, 2)
                         .background(ClarityTokens.Colors.success, in: Capsule(style: .circular))
@@ -568,7 +568,13 @@ public struct AdaptiveMessengerShellView: View {
     /// reactions, Forward sheet, Delete confirmation) inside `NavigationStack`.
     private func compactPushedTimelineView(roomId: String) -> some View {
         let room = store.selectedRoom ?? store.rooms.first(where: { $0.id == roomId })
-        return TimelineView(store: store, showHeader: false)
+        return TimelineView(
+            store: store,
+            showHeader: false,
+            onMobileLongPressMessage: { item in
+                longPressedMessage = item
+            }
+        )
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background(ClarityTokens.Colors.surfaceCanvas)
             #if os(iOS)
@@ -700,7 +706,12 @@ public struct AdaptiveMessengerShellView: View {
                         Rectangle().fill(ClarityTokens.Colors.separator).frame(width: 1)
                     }
 
-                    TimelineView(store: store)
+                    TimelineView(
+                        store: store,
+                        onMobileLongPressMessage: { item in
+                            longPressedMessage = item
+                        }
+                    )
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                         .background(ClarityTokens.Colors.surfaceCanvas)
 
@@ -731,6 +742,17 @@ public struct AdaptiveMessengerShellView: View {
                 IncomingCallOverlayCard(ring: ring, store: store)
                     .padding(.top, 14)
                     .padding(.trailing, 16)
+            }
+
+            if let target = longPressedMessage {
+                TelegramLongPressOverlay(
+                    item: target,
+                    store: store,
+                    onDismiss: { longPressedMessage = nil },
+                    onOpenEmojiPicker: { emojiPickerTargetItem = target },
+                    onOpenReactionsSheet: { reactionsSheetItem = target },
+                    onRequestDelete: { item in confirmDeleteItem = item }
+                )
             }
         }
         .background(ClarityTokens.Colors.surfaceCanvas)

@@ -1812,58 +1812,15 @@ final class VisualQAScreenshotTests: XCTestCase {
         // 3 & 4: iPhone Chat Timeline + Telegram Long-Press Overlay (6 quick emojis + action list)
         let longPressStore = makeFullShellSyntheticStore(cachedVideoURL: dummyVideoURL)
         longPressStore.selectedRoomId = "room-selected"
-        let focusItem = longPressStore.timeline.first(where: { $0.id == "shell-m2" }) ?? longPressStore.timeline[0]
-        let longPressFixture = ZStack {
-            VStack(spacing: 0) {
-                VisualQAChrome.header(title: "Product Design", subtitle: "7 people")
-                Divider()
-                VStack(alignment: .leading, spacing: 14) {
-                    VisualQAChrome.messageBlock(
-                        name: "Priya Patel",
-                        monogram: "PP",
-                        colorIndex: 2,
-                        time: "14:12",
-                        text: "Morning team! Here's the quick walkthrough clip of the new Lightbox & Folder Strip."
-                    )
-                    VisualQAChrome.messageBlock(
-                        name: "Marcus Chen",
-                        monogram: "MC",
-                        colorIndex: 1,
-                        time: "14:18",
-                        text: focusItem.bodyPlain
-                    )
-                    VisualQAChrome.messageBlock(
-                        name: "Sofia Lind",
-                        monogram: "SL",
-                        colorIndex: 4,
-                        time: "14:19",
-                        text: "Looks crisp on both iPhone and iPad!"
-                    )
-                }
-                .padding(.horizontal, 16)
-                .padding(.top, 20)
-                Spacer()
-                MobileComposerBar(
-                    store: longPressStore,
-                    onAttachFile: {},
-                    onOpenEmojiPicker: {},
-                    onSubmit: {}
-                )
-            }
-            .background(ClarityTokens.Colors.surfaceCanvas)
-
-            TelegramLongPressOverlay(
-                item: focusItem,
-                store: longPressStore,
-                onDismiss: {},
-                onOpenEmojiPicker: {},
-                onOpenReactionsSheet: {}
-            )
-        }
+        let longPressFixture = AdaptiveMessengerShellView(
+            store: longPressStore,
+            overrideWidth: phoneSize.width,
+            initialLongPressItemId: "shell-m2"
+        )
         try capture(longPressFixture, name: "ios-phone-timeline-longpress-light.png", appearance: .aqua, to: outputDir, size: phoneSize)
         try capture(longPressFixture, name: "ios-phone-timeline-longpress-dark.png", appearance: .darkAqua, to: outputDir, size: phoneSize)
 
-        // 5: iPhone Mobile Composer with staged attachment chip & draft text
+        // 5: iPhone Real Timeline + Composer with staged attachment chip & draft text
         let composerStore = makeFullShellSyntheticStore(cachedVideoURL: dummyVideoURL)
         composerStore.selectedRoomId = "room-selected"
         composerStore.composerText = "Uploading the updated Clarity icon pack for @Marcus"
@@ -1877,36 +1834,7 @@ final class VisualQAScreenshotTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: tempImageURL) }
         composerStore.stageAttachments(urls: [tempImageURL])
 
-        let composerFixture = VStack(spacing: 0) {
-            VisualQAChrome.header(title: "Product Design", subtitle: "7 people")
-            Divider()
-            VStack(alignment: .leading, spacing: 14) {
-                VisualQAChrome.messageBlock(
-                    name: "Priya Patel",
-                    monogram: "PP",
-                    colorIndex: 2,
-                    time: "14:12",
-                    text: "Can you drop the final iOS adaptive layout spec here?"
-                )
-                VisualQAChrome.messageBlock(
-                    name: "Marcus Chen",
-                    monogram: "MC",
-                    colorIndex: 1,
-                    time: "14:18",
-                    text: "Updated the 60 pt chat rows, subtle surfaceSelected highlight, and custom folders strip."
-                )
-            }
-            .padding(.horizontal, 16)
-            .padding(.top, 20)
-            Spacer()
-            MobileComposerBar(
-                store: composerStore,
-                onAttachFile: {},
-                onOpenEmojiPicker: {},
-                onSubmit: {}
-            )
-        }
-        .background(ClarityTokens.Colors.surfaceCanvas)
+        let composerFixture = AdaptiveMessengerShellView(store: composerStore, overrideWidth: phoneSize.width)
         try capture(composerFixture, name: "ios-phone-composer-attachments-light.png", appearance: .aqua, to: outputDir, size: phoneSize)
 
         // 6: iPhone Mobile Call Stage (2-person full remote tile + local corner PiP + mobile HUD)

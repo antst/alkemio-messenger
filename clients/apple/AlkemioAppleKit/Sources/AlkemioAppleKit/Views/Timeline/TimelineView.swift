@@ -56,10 +56,16 @@ public struct TimelineView: View {
     }
 
     private let showHeader: Bool
+    private let onMobileLongPressMessage: ((FfiTimelineItem) -> Void)?
 
-    public init(store: MessengerStore, showHeader: Bool = true) {
+    public init(
+        store: MessengerStore,
+        showHeader: Bool = true,
+        onMobileLongPressMessage: ((FfiTimelineItem) -> Void)? = nil
+    ) {
         self.store = store
         self.showHeader = showHeader
+        self.onMobileLongPressMessage = onMobileLongPressMessage
     }
 
     public var body: some View {
@@ -505,6 +511,39 @@ public struct TimelineView: View {
                     if row.showUnreadDividerBefore {
                         unreadDividerView
                     }
+                    #if os(iOS)
+                    MobileSwipeToReplyRow(onReply: {
+                        store.beginReply(to: row.item)
+                    }) {
+                        MessageRowView(
+                            item: row.item,
+                            senderDisplayName: row.senderDisplayName,
+                            senderAvatarMxc: row.senderAvatarMxc,
+                            showSenderHeader: row.showSenderHeader,
+                            isOutgoing: row.isOutgoing,
+                            isReadByPeer: row.isReadByPeer,
+                            isHighlighted: row.isHighlighted,
+                            replyTarget: row.replyTarget,
+                            replyTargetSenderName: row.replyTargetSenderName,
+                            store: store,
+                            overlayCoordinateSpaceName: Self.timelineOverlayCoordinateSpace,
+                            overlayBridge: overlayBridge,
+                            onRowHoverChanged: { hovering, rect in
+                                handleRowHover(item: row.item, isOutgoing: row.isOutgoing, hovering: hovering, rect: rect)
+                            },
+                            onInspectReactions: { initialEmoji, anchorRect in
+                                openReactionPopover(for: row.item, initialEmoji: initialEmoji, anchorRect: anchorRect)
+                            },
+                            onOpenEmojiPicker: { anchorRect in
+                                openEmojiPicker(for: row.item, anchorRect: anchorRect)
+                            },
+                            onRequestDelete: {
+                                pendingDeleteTarget = (item: row.item, sessionEpoch: store.sessionEpoch)
+                            },
+                            onMobileLongPress: onMobileLongPressMessage
+                        )
+                    }
+                    #else
                     MessageRowView(
                         item: row.item,
                         senderDisplayName: row.senderDisplayName,
@@ -529,8 +568,10 @@ public struct TimelineView: View {
                         },
                         onRequestDelete: {
                             pendingDeleteTarget = (item: row.item, sessionEpoch: store.sessionEpoch)
-                        }
+                        },
+                        onMobileLongPress: nil
                     )
+                    #endif
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
@@ -1350,6 +1391,7 @@ struct MessageRowView: View {
     let onInspectReactions: (String?, CGRect) -> Void
     let onOpenEmojiPicker: (CGRect) -> Void
     let onRequestDelete: () -> Void
+    let onMobileLongPress: ((FfiTimelineItem) -> Void)?
 
     @State private var isHovered: Bool = false
     @State private var rowAnchorBox = TimelineRectAnchorBox()
@@ -1666,77 +1708,11 @@ struct MessageRowView: View {
             }
         }
         #else
-        .contextMenu {
-            if !item.isRedacted {
-                if !item.bodyPlain.isEmpty {
-                    Button("Copy Message") {
-                        UIPasteboard.general.string = item.bodyPlain
-                    }
-                }
-                let links = item.extractedHttpURLs
-                if links.count == 1, let onlyLink = links.first {
-                    Button("Open Link in Browser") {
-                        if let url = UrlPreviewCardView.openTargetURL(messageURL: onlyLink) {
-                            UIApplication.shared.open(url)
-                        }
-                    }
-                    Button("Copy Link") {
-                        UIPasteboard.general.string = onlyLink
-                    }
-                } else if links.count > 1 {
-                    Menu("Links") {
-                        ForEach(links, id: \.self) { rawLink in
-                            Menu(rawLink) {
-                                Button("Open in Browser") {
-                                    if let url = UrlPreviewCardView.openTargetURL(messageURL: rawLink) {
-                                        UIApplication.shared.open(url)
-                                    }
-                                }
-                                Button("Copy Link") {
-                                    UIPasteboard.general.string = rawLink
-                                }
-                            }
-                        }
-                    }
-                }
-                Menu("React") {
-                    ForEach(quickEmojis, id: \.self) { emoji in
-                        Button(emoji) {
-                            RecentEmojiStore.shared.record(emoji)
-                            Task { await store.toggleReaction(on: item, emoji: emoji) }
-                        }
-                    }
-                    Divider()
-                    Button("More Emojis…") {
-                        onOpenEmojiPicker(resolvedRowRect)
-                    }
-                }
-                if !item.reactions.isEmpty {
-                    Button(ClarityStrings.timelineViewReactions) {
-                        onInspectReactions(nil, resolvedRowRect)
-                    }
-                }
-                Button("Reply") {
-                    store.beginReply(to: item)
-                }
-                if item.sendState == .sent {
-                    Button("Forward…") {
-                        store.forwardMessageTarget = item
-                    }
-                }
-                Button("Open Thread") {
-                    store.openThread(rootMessageId: item.id)
-                }
-                if isOutgoing {
-                    Button("Edit") {
-                        store.beginEdit(item: item)
-                    }
-                }
-                Divider()
-                Button("Delete Message", role: .destructive) {
-                    onRequestDelete()
-                }
-            }
+        .contentShape(Rectangle())
+        .onLongPressGesture(minimumDuration: 0.32) {
+            guard !item.isRedacted else { return }
+            MobileHaptics.medium()
+            onMobileLongPress?(item)
         }
         #endif
     }

@@ -2155,6 +2155,13 @@ public final class MessengerStore {
         }
     }
 
+    /// Deselects the active room (e.g. popping back to the chat list on compact iPhone),
+    /// flushing any pending draft first and resetting room-scoped state and epochs cleanly.
+    public func deselectRoom() {
+        flushPendingDraftNow()
+        clearSelectedRoomState()
+    }
+
     /// Clears the active room selection along with all room-scoped inspector, thread,
     /// composer, and member state so no stale panel lingers beside `"Select a chat"`.
     private func clearSelectedRoomState() {
