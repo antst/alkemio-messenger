@@ -1943,6 +1943,87 @@ final class VisualQAScreenshotTests: XCTestCase {
         )
         store.timeline.append(quotedMsg)
 
+        // Second message in Elena's own burst with a fenced code block (verifies seamless
+        // surfaceOwn interior stitching, 8 pt burst rhythm, and surfaceCanvas code card fill)
+        let codeBurstMsg = FfiTimelineItem(
+            id: "ux-m3",
+            matrixEventId: "$ux-m3",
+            roomId: "room-design",
+            senderId: "actor-me",
+            senderName: "Elena Vance",
+            senderAvatarMxc: nil,
+            senderAvatarMonogram: "EV",
+            senderAvatarColorIndex: 0,
+            timestampMs: msgTsMs + 15_000,
+            bodyPlain: "Here is the spacing token helper:\n```swift\nlet gap = ClarityTokens.Layout.timelineBurstGapDesktop // 8 pt\n```",
+            bodyHtml: nil,
+            richBlocks: [
+                .paragraph(spans: [.text(text: "Here is the spacing token helper:")]),
+                .codeBlock(language: "swift", code: "let gap = ClarityTokens.Layout.timelineBurstGapDesktop // 8 pt"),
+            ],
+            displayRichBlocks: [
+                .paragraph(spans: [.text(text: "Here is the spacing token helper:")]),
+                .codeBlock(language: "swift", code: "let gap = ClarityTokens.Layout.timelineBurstGapDesktop // 8 pt"),
+            ],
+            mentionedUserIds: [],
+            mentionsRoom: false,
+            mediaMxcUri: nil,
+            mediaMimeType: nil,
+            mediaFilename: nil,
+            isVoiceNote: false,
+            isRedacted: false,
+            isEdited: false,
+            replyToId: nil,
+            replySenderName: nil,
+            replyPreviewSnippet: nil,
+            replyQuoteExcerpt: nil,
+            threadRootId: nil,
+            threadReplyCount: 0,
+            reactions: [],
+            sendState: .sent,
+            localEchoId: nil,
+            serverTsObserved: true,
+            isGroupedWithPrevious: true,
+            startsNewDayUtc: false
+        )
+        let tailBurstMsg = FfiTimelineItem(
+            id: "ux-m4",
+            matrixEventId: "$ux-m4",
+            roomId: "room-design",
+            senderId: "actor-me",
+            senderName: "Elena Vance",
+            senderAvatarMxc: nil,
+            senderAvatarMonogram: "EV",
+            senderAvatarColorIndex: 0,
+            timestampMs: msgTsMs + 25_000,
+            bodyPlain: "Ready for final Visual QA pass across Light & Dark!",
+            bodyHtml: nil,
+            richBlocks: [.paragraph(spans: [.text(text: "Ready for final Visual QA pass across Light & Dark!")])],
+            displayRichBlocks: [.paragraph(spans: [.text(text: "Ready for final Visual QA pass across Light & Dark!")])],
+            mentionedUserIds: [],
+            mentionsRoom: false,
+            mediaMxcUri: nil,
+            mediaMimeType: nil,
+            mediaFilename: nil,
+            isVoiceNote: false,
+            isRedacted: false,
+            isEdited: false,
+            replyToId: nil,
+            replySenderName: nil,
+            replyPreviewSnippet: nil,
+            replyQuoteExcerpt: nil,
+            threadRootId: nil,
+            threadReplyCount: 0,
+            reactions: [],
+            sendState: .sent,
+            localEchoId: nil,
+            serverTsObserved: true,
+            isGroupedWithPrevious: true,
+            startsNewDayUtc: false
+        )
+        store.timeline.append(codeBurstMsg)
+        store.timeline.append(tailBurstMsg)
+
         // Anchored directly above Elena's ✓✓ checkmark on the timeline
         let showcase = ZStack(alignment: .topLeading) {
             HStack(spacing: 0) {

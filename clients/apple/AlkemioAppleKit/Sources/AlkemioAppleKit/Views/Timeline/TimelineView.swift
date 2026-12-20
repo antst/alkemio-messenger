@@ -983,7 +983,7 @@ public struct TimelineView: View {
                 .background(.ultraThinMaterial, in: Capsule())
             Spacer()
         }
-        .padding(.vertical, 6)
+        .padding(.vertical, ClarityTokens.Layout.timelineTurnGapDesktop)
     }
 
     private func shouldShowSenderHeader(
@@ -1728,7 +1728,7 @@ struct MessageRowView: View {
                         sendStateIcon
                     }
                     if store.linkPreviewsEnabled, let previewURL = item.firstPreviewableURL {
-                        UrlPreviewCardView(url: previewURL, store: store)
+                        UrlPreviewCardView(url: previewURL, store: store, isInOwnSurface: isOutgoing)
                     }
                 }
 
@@ -1837,8 +1837,12 @@ struct MessageRowView: View {
                     ownTurnShape
                         .fill(ClarityTokens.Colors.surfaceOwn)
                     if colorSchemeContrast == .increased {
-                        ownTurnShape
-                            .strokeBorder(ClarityTokens.Colors.separator, lineWidth: 1)
+                        OwnTurnOuterBorderShape(
+                            roundTop: showSenderHeader,
+                            roundBottom: isLastInTurn,
+                            radius: ClarityTokens.Radius.r10
+                        )
+                        .stroke(ClarityTokens.Colors.separator, lineWidth: 1)
                     }
                 }
                 RoundedRectangle(cornerRadius: ClarityTokens.Radius.r6, style: .continuous)
@@ -2011,7 +2015,8 @@ struct MessageRowView: View {
                     mxcUri: mxcUri,
                     filename: item.mediaFilename,
                     mimeType: item.mediaMimeType,
-                    store: store
+                    store: store,
+                    isInOwnSurface: isOutgoing
                 )
             }
         }
@@ -2456,3 +2461,50 @@ private struct MacMessageContextMenuOverlay: NSViewRepresentable {
     }
 }
 #endif
+
+/// Draws only the outer perimeter of a virtualized multi-row own-turn panel in High Contrast mode
+/// (top edge on the first row, bottom edge on the last row, side edges on every row) so interior
+/// continuation rows never draw double horizontal separator lines.
+private struct OwnTurnOuterBorderShape: Shape {
+    let roundTop: Bool
+    let roundBottom: Bool
+    let radius: CGFloat
+
+    func path(in rect: CGRect) -> Path {
+        let insetRect = rect.insetBy(dx: 0.5, dy: 0.5)
+        let r = min(radius, min(insetRect.width, insetRect.height) / 2)
+        let topR = roundTop ? r : 0
+        let botR = roundBottom ? r : 0
+        var path = Path()
+
+        // Left vertical edge + optional rounded corners
+        path.move(to: CGPoint(x: insetRect.minX, y: insetRect.maxY - botR))
+        path.addLine(to: CGPoint(x: insetRect.minX, y: insetRect.minY + topR))
+        if roundTop {
+            path.addQuadCurve(
+                to: CGPoint(x: insetRect.minX + topR, y: insetRect.minY),
+                control: CGPoint(x: insetRect.minX, y: insetRect.minY)
+            )
+            path.addLine(to: CGPoint(x: insetRect.maxX - topR, y: insetRect.minY))
+            path.addQuadCurve(
+                to: CGPoint(x: insetRect.maxX, y: insetRect.minY + topR),
+                control: CGPoint(x: insetRect.maxX, y: insetRect.minY)
+            )
+        } else {
+            path.move(to: CGPoint(x: insetRect.maxX, y: insetRect.minY))
+        }
+        path.addLine(to: CGPoint(x: insetRect.maxX, y: insetRect.maxY - botR))
+        if roundBottom {
+            path.addQuadCurve(
+                to: CGPoint(x: insetRect.maxX - botR, y: insetRect.maxY),
+                control: CGPoint(x: insetRect.maxX, y: insetRect.maxY)
+            )
+            path.addLine(to: CGPoint(x: insetRect.minX + botR, y: insetRect.maxY))
+            path.addQuadCurve(
+                to: CGPoint(x: insetRect.minX, y: insetRect.maxY - botR),
+                control: CGPoint(x: insetRect.minX, y: insetRect.maxY)
+            )
+        }
+        return path
+    }
+}

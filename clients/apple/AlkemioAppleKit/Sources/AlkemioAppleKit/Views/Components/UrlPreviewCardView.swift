@@ -107,13 +107,15 @@ public extension FfiTimelineItem {
 public struct UrlPreviewCardView: View {
     public let url: String
     public let store: MessengerStore
+    public let isInOwnSurface: Bool
 
     @Environment(\.openURL) private var openURL
     @State private var loadedPreview: (url: String, preview: FfiUrlPreview)?
 
-    public init(url: String, store: MessengerStore) {
+    public init(url: String, store: MessengerStore, isInOwnSurface: Bool = false) {
         self.url = url
         self.store = store
+        self.isInOwnSurface = isInOwnSurface
     }
 
     /// Always opens the message's own validated `http`/`https` URL (never a page-supplied
@@ -180,7 +182,10 @@ public struct UrlPreviewCardView: View {
                     }
                     .padding(.horizontal, 9)
                     .padding(.vertical, 7)
-                    .background(Color.accentColor.opacity(0.06), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    .background(
+                        isInOwnSurface ? ClarityTokens.Colors.surfaceCanvas : Color.accentColor.opacity(0.06),
+                        in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    )
                     .overlay(
                         RoundedRectangle(cornerRadius: 8, style: .continuous)
                             .stroke(Color.primary.opacity(0.08), lineWidth: 1)

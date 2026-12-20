@@ -1719,6 +1719,7 @@ public struct FileAttachmentCardView: View {
     public let filename: String?
     public let mimeType: String?
     public let store: MessengerStore
+    public let isInOwnSurface: Bool
 
     @State private var isOpening: Bool = false
     @State private var isSaving: Bool = false
@@ -1728,12 +1729,14 @@ public struct FileAttachmentCardView: View {
         mxcUri: String,
         filename: String?,
         mimeType: String?,
-        store: MessengerStore
+        store: MessengerStore,
+        isInOwnSurface: Bool = false
     ) {
         self.mxcUri = mxcUri
         self.filename = filename
         self.mimeType = mimeType
         self.store = store
+        self.isInOwnSurface = isInOwnSurface
     }
 
     private var displayName: String {
@@ -1810,7 +1813,10 @@ public struct FileAttachmentCardView: View {
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 9)
-        .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 10))
+        .background(
+            isInOwnSurface ? ClarityTokens.Colors.surfaceCanvas : Color.primary.opacity(0.06),
+            in: RoundedRectangle(cornerRadius: 10)
+        )
     }
 
     private func openAttachment() {
