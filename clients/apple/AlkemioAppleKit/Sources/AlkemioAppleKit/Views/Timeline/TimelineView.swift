@@ -1796,7 +1796,7 @@ struct MessageRowView: View {
             if !item.isRedacted && isHovered {
                 MacMessageContextMenuOverlay(
                     quickEmojis: quickEmojis,
-                    seenReaders: store.messageReaders(for: item),
+                    fetchSeenReaders: { store.messageReaders(for: item) },
                     store: store,
                     canEdit: isOutgoing,
                     canForward: !item.isRedacted && item.sendState == .sent,
@@ -1934,7 +1934,7 @@ struct MessageRowView: View {
                             Image(systemName: "checkmark")
                         }
                         .font(.system(size: 10, weight: .semibold))
-                        .foregroundStyle(Color.accentColor)
+                        .foregroundStyle(ClarityTokens.Colors.accent)
                         .padding(.horizontal, 2)
                         .padding(.vertical, 1)
                         .contentShape(Rectangle())
@@ -1983,7 +1983,7 @@ struct MessageRowView: View {
 /// without breaking left-click text selection, links, spoilers, or hover controls.
 private struct MacMessageContextMenuOverlay: NSViewRepresentable {
     let quickEmojis: [String]
-    let seenReaders: [FfiMessageReader]
+    let fetchSeenReaders: () -> [FfiMessageReader]
     let store: MessengerStore
     let canEdit: Bool
     let canForward: Bool
@@ -2015,7 +2015,7 @@ private struct MacMessageContextMenuOverlay: NSViewRepresentable {
     @MainActor
     final class RightClickCatcherView: NSView {
         private var quickEmojis: [String] = []
-        private var seenReaders: [FfiMessageReader] = []
+        private var fetchSeenReaders: (() -> [FfiMessageReader])?
         private weak var store: MessengerStore?
         private var canEdit: Bool = false
         private var canForward: Bool = false
@@ -2036,7 +2036,7 @@ private struct MacMessageContextMenuOverlay: NSViewRepresentable {
 
         func configure(from parent: MacMessageContextMenuOverlay) {
             quickEmojis = parent.quickEmojis
-            seenReaders = parent.seenReaders
+            fetchSeenReaders = parent.fetchSeenReaders
             store = parent.store
             canEdit = parent.canEdit
             canForward = parent.canForward
@@ -2106,6 +2106,7 @@ private struct MacMessageContextMenuOverlay: NSViewRepresentable {
             menu.addItem(stripItem)
             menu.addItem(.separator())
 
+            let seenReaders = fetchSeenReaders?() ?? []
             if !seenReaders.isEmpty, let store {
                 let seenItem = NSMenuItem()
                 let container = NSView(frame: NSRect(x: 0, y: 0, width: 256, height: 32))

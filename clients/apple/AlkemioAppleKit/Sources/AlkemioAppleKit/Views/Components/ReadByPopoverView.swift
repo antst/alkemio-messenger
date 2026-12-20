@@ -227,18 +227,18 @@ public struct SeenBySummaryRowView: View {
 
             Spacer(minLength: 8)
 
-            HStack(spacing: -6) {
+            HStack(spacing: 2) {
                 ForEach(Array(readers.prefix(3).enumerated()), id: \.element.actorId) { idx, reader in
                     AvatarView(
                         monogram: reader.avatarMonogram,
                         colorIndex: reader.avatarColorIndex,
                         avatarMxc: reader.avatarMxc,
-                        size: 18,
+                        size: 20,
                         store: store
                     )
                     .overlay(
                         Circle()
-                            .strokeBorder(ClarityTokens.Colors.surfaceOverlay, lineWidth: 1.5)
+                            .strokeBorder(ClarityTokens.Colors.surfaceOverlay, lineWidth: 1)
                     )
                     .zIndex(Double(3 - idx))
                 }

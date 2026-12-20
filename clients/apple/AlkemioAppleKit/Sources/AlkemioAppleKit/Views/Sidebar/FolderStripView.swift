@@ -297,6 +297,11 @@ public struct FolderStripView: View {
                 draggingFolderId = summary.folder.id
                 MobileHaptics.light()
             }
+            .onDisappear {
+                if draggingFolderId == summary.folder.id {
+                    draggingFolderId = nil
+                }
+            }
         }
         .dropDestination(for: String.self) { payloads, _ in
             defer {

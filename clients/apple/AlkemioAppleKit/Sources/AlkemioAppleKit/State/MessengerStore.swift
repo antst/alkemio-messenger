@@ -1291,6 +1291,7 @@ public final class MessengerStore {
             inflightMediaTasks.removeAll()
             inflightMediaCallerCountByCacheKey.removeAll()
             reactionSendersCacheByEventId.removeAll()
+        messageReadersCacheByKey.removeAll()
             for task in inflightUrlPreviewTasks.values {
                 task.cancel()
             }
@@ -1414,6 +1415,7 @@ public final class MessengerStore {
         inflightMediaTasks.removeAll()
         inflightMediaCallerCountByCacheKey.removeAll()
         reactionSendersCacheByEventId.removeAll()
+        messageReadersCacheByKey.removeAll()
         chatFolders = []
         selectedFolderId = nil
         hasRestoredInitialFolderForSession = false
@@ -1581,6 +1583,7 @@ public final class MessengerStore {
         case .syncStatusChanged(let status):
             syncStatus = status
         case .roomsUpdated:
+            messageReadersCacheByKey.removeAll()
             refreshCachedRooms()
         case .chatFoldersChanged:
             refreshChatFolders()
@@ -1588,6 +1591,7 @@ public final class MessengerStore {
         case .appPreferencesChanged(let preferences):
             applyLoadedAppPreferences(preferences, fromRemoteEvent: true)
         case .timelineUpdated(let roomId):
+            messageReadersCacheByKey = messageReadersCacheByKey.filter { !$0.key.hasPrefix("\(roomId)#") }
             invalidateReactionSendersCache(forRoom: roomId)
             if roomId == selectedRoomId {
                 refreshCachedTimeline(for: roomId)
@@ -2205,9 +2209,11 @@ public final class MessengerStore {
 
     /// Optional test / Visual QA override for `messageReaders(for:)`.
     public var messageReadersOverride: [String: [FfiMessageReader]] = [:]
+    private var messageReadersCacheByKey: [String: [FfiMessageReader]] = [:]
 
     /// Synchronously reads local SQLite read receipts (`< 0.2ms`, zero network calls) for an
-    /// outgoing sent message. Returns `[]` for incoming, redacted, or unsent messages.
+    /// outgoing sent message, cached in memory per `(roomId, messageId)` and invalidated on
+    /// `RoomsUpdated`, `TimelineUpdated`, and session teardown.
     public func messageReaders(for item: FfiTimelineItem) -> [FfiMessageReader] {
         guard !item.isRedacted,
               item.sendState == .sent,
@@ -2219,8 +2225,14 @@ public final class MessengerStore {
         if let override = messageReadersOverride[item.id] {
             return override
         }
+        let cacheKey = "\(item.roomId)#\(item.id)"
+        if let cached = messageReadersCacheByKey[cacheKey] {
+            return cached
+        }
         guard sessionState == .signedIn, let client else { return [] }
-        return (try? client.listMessageReaders(roomUuid: item.roomId, messageUuid: item.id)) ?? []
+        let loaded = (try? client.listMessageReaders(roomUuid: item.roomId, messageUuid: item.id)) ?? []
+        messageReadersCacheByKey[cacheKey] = loaded
+        return loaded
     }
 
     /// Deselects the active room (e.g. popping back to the chat list on compact iPhone),
@@ -4820,6 +4832,7 @@ public final class MessengerStore {
     public func invalidateReactionSendersCache(forRoom roomId: String? = nil) {
         guard let roomId else {
             reactionSendersCacheByEventId.removeAll()
+        messageReadersCacheByKey.removeAll()
             return
         }
         reactionSendersCacheByEventId = reactionSendersCacheByEventId.filter { $0.value.roomId != roomId }

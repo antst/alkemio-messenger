@@ -1892,10 +1892,11 @@ final class VisualQAScreenshotTests: XCTestCase {
         ]
 
         let nowMs: Int64 = 1_766_200_000_000
+        let msgTsMs = nowMs - 240_000 // 4:02
         let readers: [FfiMessageReader] = [
-            FfiMessageReader(actorId: "actor-marcus", displayName: "Marcus Chen", avatarMxc: nil, avatarMonogram: "MC", avatarColorIndex: 1, readAtMs: nowMs - 30_000),
-            FfiMessageReader(actorId: "actor-sofia", displayName: "Sofia Lind", avatarMxc: nil, avatarMonogram: "SL", avatarColorIndex: 4, readAtMs: nowMs - 95_000),
-            FfiMessageReader(actorId: "actor-priya", displayName: "Priya Patel", avatarMxc: nil, avatarMonogram: "PP", avatarColorIndex: 2, readAtMs: nowMs - 240_000),
+            FfiMessageReader(actorId: "actor-marcus", displayName: "Marcus Chen", avatarMxc: nil, avatarMonogram: "MC", avatarColorIndex: 1, readAtMs: msgTsMs + 180_000), // 4:05
+            FfiMessageReader(actorId: "actor-sofia", displayName: "Sofia Lind", avatarMxc: nil, avatarMonogram: "SL", avatarColorIndex: 4, readAtMs: msgTsMs + 120_000), // 4:04
+            FfiMessageReader(actorId: "actor-priya", displayName: "Priya Patel", avatarMxc: nil, avatarMonogram: "PP", avatarColorIndex: 2, readAtMs: msgTsMs + 60_000), // 4:03
         ]
         store.messageReadersOverride["ux-m2"] = readers
 
@@ -1909,7 +1910,7 @@ final class VisualQAScreenshotTests: XCTestCase {
             senderAvatarMxc: nil,
             senderAvatarMonogram: "EV",
             senderAvatarColorIndex: 0,
-            timestampMs: nowMs - 60_000,
+            timestampMs: msgTsMs,
             bodyPlain: "> Updated the 60 pt chat rows and custom folders strip\n\nAgreed! Shipped the single unified quote-reply card with zero double-quoting.",
             bodyHtml: nil,
             richBlocks: [
@@ -1942,7 +1943,8 @@ final class VisualQAScreenshotTests: XCTestCase {
         )
         store.timeline.append(quotedMsg)
 
-        let showcase = ZStack(alignment: .topTrailing) {
+        // Anchored directly above Elena's ✓✓ checkmark on the timeline
+        let showcase = ZStack(alignment: .topLeading) {
             HStack(spacing: 0) {
                 NavigationRailView(store: store)
                 Rectangle().fill(ClarityTokens.Colors.separator).frame(width: 1)
@@ -1954,35 +1956,21 @@ final class VisualQAScreenshotTests: XCTestCase {
                     .background(ClarityTokens.Colors.surfaceCanvas)
             }
 
-            VStack(alignment: .trailing, spacing: 12) {
-                ReadByPopoverView(readers: readers, store: store)
-                VStack(spacing: 0) {
-                    SeenBySummaryRowView(readers: readers, store: store)
-                        .padding(.horizontal, 14)
-                        .frame(width: 256, height: 34)
-                }
-                .background(
-                    ClarityTokens.Colors.surfaceOverlay,
-                    in: RoundedRectangle(cornerRadius: ClarityTokens.Radius.r10, style: .continuous)
-                )
-                .overlay(
-                    RoundedRectangle(cornerRadius: ClarityTokens.Radius.r10, style: .continuous)
-                        .strokeBorder(ClarityTokens.Colors.separator, lineWidth: 1)
-                )
-                .shadow(
-                    color: ClarityTokens.Elevation.e2.color,
-                    radius: ClarityTokens.Elevation.e2.radius,
-                    x: ClarityTokens.Elevation.e2.x,
-                    y: ClarityTokens.Elevation.e2.y
-                )
-            }
-            .padding(.top, 96)
-            .padding(.trailing, 32)
+            ReadByPopoverView(readers: readers, store: store)
+                .offset(x: 520, y: 332)
         }
 
         let size = CGSize(width: 1280, height: 800)
         try capture(showcase, name: "ux-polish-quote-reply-and-readby-light.png", appearance: .aqua, to: outputDir, size: size)
         try capture(showcase, name: "ux-polish-quote-reply-and-readby-dark.png", appearance: .darkAqua, to: outputDir, size: size)
+
+        // Real TelegramLongPressOverlay showing the unclipped "✓✓ 3 Seen" mini-avatars row in context
+        let overlayShowcase = AdaptiveMessengerShellView(
+            store: store,
+            overrideWidth: 393,
+            initialLongPressItemId: "ux-m2"
+        )
+        try capture(overlayShowcase, name: "ux-polish-seen-row-overlay-dark.png", appearance: .darkAqua, to: outputDir, size: CGSize(width: 393, height: 852))
     }
 
     private func capture<V: View>(
