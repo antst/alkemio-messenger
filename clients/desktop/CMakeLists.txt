@@ -69,6 +69,8 @@ add_library(alkemio_desktop_core STATIC
     src/bridge/NotificationFeedModel.cpp
     src/bridge/SharedContentModel.h
     src/bridge/SharedContentModel.cpp
+    src/bridge/RustCoreHelpers.h
+    src/bridge/RustCoreHelpers.cpp
     src/bridge/SoundPlayer.h
     src/bridge/SoundPlayer.cpp
     src/bridge/TimelineModel.h
@@ -224,10 +226,16 @@ qt_add_qml_module(alkemio_app_qml
         qml/Sidebar/FolderStrip.qml
         qml/Sidebar/FolderEditorDialog.qml
         qml/Inspector/ChatInfoInspector.qml
+        qml/Inspector/ThreadInspector.qml
+        qml/Calls/CallStage.qml
+        qml/Calls/MinimizedCallCard.qml
+        qml/Calls/IncomingCallCard.qml
+        qml/Calls/ScreenSharePickerDialog.qml
         qml/Settings/SettingsDialog.qml
         qml/Settings/ProfileEditorDialog.qml
         qml/Notifications/NotificationsFeedPane.qml
         qml/Timeline/ComposerBar.qml
+        qml/Timeline/EmojiPickerPopover.qml
         qml/Timeline/HoverToolbar.qml
         qml/Timeline/ReactorFlyout.qml
         qml/Timeline/MediaLightboxOverlay.qml
@@ -370,6 +378,22 @@ if(ALKEMIO_DESKTOP_BUILD_TESTS)
             $<TARGET_FILE:alkemio-desktop> --demo --scene inspector-shared-links --theme light --capture "${ALKEMIO_QA_OUT_DIR}/inspector-shared-links-light.png"
         COMMAND ${CMAKE_COMMAND} -E env QT_QPA_PLATFORM=offscreen LIBGL_ALWAYS_SOFTWARE=1
             $<TARGET_FILE:alkemio-desktop> --demo --scene inspector-shared-links --theme dark --capture "${ALKEMIO_QA_OUT_DIR}/inspector-shared-links-dark.png"
+        COMMAND ${CMAKE_COMMAND} -E env QT_QPA_PLATFORM=offscreen LIBGL_ALWAYS_SOFTWARE=1
+            $<TARGET_FILE:alkemio-desktop> --demo --scene call-stage-grid --theme dark --capture "${ALKEMIO_QA_OUT_DIR}/call-stage-grid-dark.png"
+        COMMAND ${CMAKE_COMMAND} -E env QT_QPA_PLATFORM=offscreen LIBGL_ALWAYS_SOFTWARE=1
+            $<TARGET_FILE:alkemio-desktop> --demo --scene call-stage-share-focus --theme dark --capture "${ALKEMIO_QA_OUT_DIR}/call-stage-share-focus-dark.png"
+        COMMAND ${CMAKE_COMMAND} -E env QT_QPA_PLATFORM=offscreen LIBGL_ALWAYS_SOFTWARE=1
+            $<TARGET_FILE:alkemio-desktop> --demo --scene call-minimized-incoming --theme light --capture "${ALKEMIO_QA_OUT_DIR}/call-minimized-incoming-light.png"
+        COMMAND ${CMAKE_COMMAND} -E env QT_QPA_PLATFORM=offscreen LIBGL_ALWAYS_SOFTWARE=1
+            $<TARGET_FILE:alkemio-desktop> --demo --scene call-minimized-incoming --theme dark --capture "${ALKEMIO_QA_OUT_DIR}/call-minimized-incoming-dark.png"
+        COMMAND ${CMAKE_COMMAND} -E env QT_QPA_PLATFORM=offscreen LIBGL_ALWAYS_SOFTWARE=1
+            $<TARGET_FILE:alkemio-desktop> --demo --scene inspector-rich-thread --theme light --capture "${ALKEMIO_QA_OUT_DIR}/inspector-rich-thread-light.png"
+        COMMAND ${CMAKE_COMMAND} -E env QT_QPA_PLATFORM=offscreen LIBGL_ALWAYS_SOFTWARE=1
+            $<TARGET_FILE:alkemio-desktop> --demo --scene inspector-rich-thread --theme dark --capture "${ALKEMIO_QA_OUT_DIR}/inspector-rich-thread-dark.png"
+        COMMAND ${CMAKE_COMMAND} -E env QT_QPA_PLATFORM=offscreen LIBGL_ALWAYS_SOFTWARE=1
+            $<TARGET_FILE:alkemio-desktop> --demo --scene composer-emoji-mentions --theme light --capture "${ALKEMIO_QA_OUT_DIR}/composer-emoji-mentions-light.png"
+        COMMAND ${CMAKE_COMMAND} -E env QT_QPA_PLATFORM=offscreen LIBGL_ALWAYS_SOFTWARE=1
+            $<TARGET_FILE:alkemio-desktop> --demo --scene composer-emoji-mentions --theme dark --capture "${ALKEMIO_QA_OUT_DIR}/composer-emoji-mentions-dark.png"
         DEPENDS alkemio-desktop
         COMMENT "Rendering offscreen Alkemio Clarity Visual QA PNGs into ${ALKEMIO_QA_OUT_DIR}"
     )

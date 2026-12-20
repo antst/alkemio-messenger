@@ -241,6 +241,16 @@ ApplicationWindow {
             shellView.showVisualQaInspectorShared("media")
         } else if (AlkemioInitialScene === "inspector-shared-links") {
             shellView.showVisualQaInspectorShared("links")
+        } else if (AlkemioInitialScene === "call-stage-grid") {
+            shellView.showVisualQaCallStageGrid()
+        } else if (AlkemioInitialScene === "call-stage-share-focus") {
+            shellView.showVisualQaCallStageShareFocus()
+        } else if (AlkemioInitialScene === "call-minimized-incoming") {
+            shellView.showVisualQaCallMinimizedAndIncoming()
+        } else if (AlkemioInitialScene === "inspector-rich-thread") {
+            shellView.showVisualQaRichThread()
+        } else if (AlkemioInitialScene === "composer-emoji-mentions") {
+            shellView.showVisualQaComposerEmojiMentions()
         } else if (AlkemioInitialScene === "notifications-feed") {
             shellView.showVisualQaNotificationsFeed()
         } else if (AlkemioInitialScene === "contact-info") {

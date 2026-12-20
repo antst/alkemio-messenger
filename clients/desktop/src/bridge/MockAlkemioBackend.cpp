@@ -708,6 +708,68 @@ void MockAlkemioBackend::seedDemoData() {
         },
     };
     m_sharedContent.insert(QStringLiteral("room-maya"), mayaShared);
+
+    // Seed rich thread replies on `msg-core-2` (avatars, rich text, inline media/file cards, reactions)
+    m_threadReplies.insert(
+        QStringLiteral("msg-core-2"),
+        {
+            TimelineItemDto{
+                .id = QStringLiteral("msg-thread-1"),
+                .roomId = QStringLiteral("room-core-team"),
+                .senderId = QStringLiteral("actor-maya"),
+                .senderName = QStringLiteral("Maya Lin"),
+                .senderAvatarMonogram = QStringLiteral("ML"),
+                .senderAvatarColorIndex = 1,
+                .isSelf = false,
+                .timestampMs = now - 28 * min,
+                .bodyPlain = QStringLiteral("Love the 125% fractional HiDPI crispness — here is the updated Light/Dark tile comparison:"),
+                .mediaMxcUri = QStringLiteral("mxc://alkem.io/demo-media-2"),
+                .mediaMimeType = QStringLiteral("image/svg+xml"),
+                .mediaFilename = QStringLiteral("clarity-preview-card.svg"),
+                .mediaKind = QStringLiteral("image"),
+                .mediaPreviewSource = QStringLiteral("qrc:/qt/qml/Alkemio/Clarity/resources/branding/clarity-preview-card.svg"),
+                .mediaWidth = 1200,
+                .mediaHeight = 800,
+                .mediaSizeBytes = 19'400,
+                .replyToId = QStringLiteral("msg-core-2"),
+                .reactions = {
+                    ReactionGroupDto{QStringLiteral("🎉"), 2, true, QStringLiteral("rx-t1"), {QStringLiteral("You"), QStringLiteral("Maya Lin")}},
+                    ReactionGroupDto{QStringLiteral("🔥"), 1, false, QString(), {QStringLiteral("Liam Patel")}},
+                },
+            },
+            TimelineItemDto{
+                .id = QStringLiteral("msg-thread-2"),
+                .roomId = QStringLiteral("room-core-team"),
+                .senderId = QStringLiteral("actor-liam"),
+                .senderName = QStringLiteral("Liam Patel"),
+                .senderAvatarMonogram = QStringLiteral("LP"),
+                .senderAvatarColorIndex = 2,
+                .isSelf = false,
+                .timestampMs = now - 19 * min,
+                .bodyPlain = QStringLiteral("Attached the call stage & screen-share checklist PDF for Linux Wayland + Windows."),
+                .mediaMxcUri = QStringLiteral("mxc://alkem.io/demo-file-1"),
+                .mediaMimeType = QStringLiteral("application/pdf"),
+                .mediaFilename = QStringLiteral("Calls-Stage-Checklist.pdf"),
+                .mediaKind = QStringLiteral("file"),
+                .mediaSizeBytes = 412'880,
+                .replyToId = QStringLiteral("msg-core-2"),
+                .reactions = {
+                    ReactionGroupDto{QStringLiteral("👍"), 3, true, QStringLiteral("rx-t2"), {QStringLiteral("You"), QStringLiteral("Maya Lin"), QStringLiteral("Liam Patel")}},
+                },
+            },
+            TimelineItemDto{
+                .id = QStringLiteral("msg-thread-3"),
+                .roomId = QStringLiteral("room-core-team"),
+                .senderId = QStringLiteral("actor-self"),
+                .senderName = QStringLiteral("Alex Mercer"),
+                .senderAvatarMonogram = QStringLiteral("AM"),
+                .senderAvatarColorIndex = 0,
+                .isSelf = true,
+                .timestampMs = now - 9 * min,
+                .bodyPlain = QStringLiteral("Verified on both Wayland XDG portal and X11/Windows direct window enumeration. Ready to ship!"),
+                .replyToId = QStringLiteral("msg-core-2"),
+            },
+        });
 }
 
 void MockAlkemioBackend::restoreSession(std::function<void(BackendResult<bool>)> cb) {
@@ -1041,6 +1103,44 @@ QVector<TimelineItemDto> MockAlkemioBackend::cachedTimeline(const QString &roomI
     return m_timelines.value(roomId);
 }
 
+QVector<TimelineItemDto> MockAlkemioBackend::cachedThreadReplies(const QString & /*roomId*/,
+                                                                 const QString &rootMessageId) const {
+    return m_threadReplies.value(rootMessageId);
+}
+
+void MockAlkemioBackend::sendThreadReply(const QString &roomId,
+                                         const QString &rootMessageId,
+                                         const QString &plainText,
+                                         std::function<void(BackendResult<TimelineItemDto>)> cb) {
+    if (plainText.trimmed().isEmpty()) {
+        cb(BackendResult<TimelineItemDto>::err(BackendError{ErrorKind::InvalidArgument, QStringLiteral("empty reply"), 0}));
+        return;
+    }
+    const qint64 now = QDateTime::currentMSecsSinceEpoch();
+    TimelineItemDto item{
+        .id = QStringLiteral("msg-thread-local-%1").arg(++m_nextMsgSeq),
+        .roomId = roomId,
+        .senderId = QStringLiteral("actor-self"),
+        .senderName = QStringLiteral("Alex Mercer"),
+        .senderAvatarMonogram = QStringLiteral("AM"),
+        .senderAvatarColorIndex = 0,
+        .isSelf = true,
+        .timestampMs = now,
+        .bodyPlain = plainText,
+        .replyToId = rootMessageId,
+        .sendState = SendState::Sent,
+    };
+    m_threadReplies[rootMessageId].append(item);
+    for (auto &msg : m_timelines[roomId]) {
+        if (msg.id == rootMessageId) {
+            msg.threadReplyCount = static_cast<int>(m_threadReplies[rootMessageId].size());
+            break;
+        }
+    }
+    emit timelineUpdated(roomId);
+    cb(BackendResult<TimelineItemDto>::ok(item));
+}
+
 QVector<RoomMemberDto> MockAlkemioBackend::cachedMembers(const QString &roomId) const {
     return m_members.value(roomId);
 }
@@ -1122,6 +1222,40 @@ void MockAlkemioBackend::toggleReaction(const QString &roomId,
         emit timelineUpdated(roomId);
         cb(BackendResult<Unit>::ok(Unit{}));
         return;
+    }
+    // Also support reacting directly to thread replies in mock mode
+    for (auto it = m_threadReplies.begin(); it != m_threadReplies.end(); ++it) {
+        for (auto &item : it.value()) {
+            if (item.id != messageId) {
+                continue;
+            }
+            bool found = false;
+            for (int i = 0; i < item.reactions.size(); ++i) {
+                if (item.reactions[i].key == emojiKey) {
+                    found = true;
+                    if (item.reactions[i].reactedByMe) {
+                        item.reactions[i].reactedByMe = false;
+                        if (item.reactions[i].count <= 1) {
+                            item.reactions.removeAt(i);
+                        } else {
+                            item.reactions[i].count -= 1;
+                        }
+                    } else {
+                        item.reactions[i].reactedByMe = true;
+                        item.reactions[i].count += 1;
+                        m_reactionUsageCounts[emojiKey] += 1;
+                    }
+                    break;
+                }
+            }
+            if (!found) {
+                item.reactions.append(ReactionGroupDto{emojiKey, 1, true, QStringLiteral("rx-thread-local"), {QStringLiteral("You")}});
+                m_reactionUsageCounts[emojiKey] += 1;
+            }
+            emit timelineUpdated(roomId);
+            cb(BackendResult<Unit>::ok(Unit{}));
+            return;
+        }
     }
     cb(BackendResult<Unit>::err(BackendError{ErrorKind::NotFound, QStringLiteral("message not found"), 0}));
 }

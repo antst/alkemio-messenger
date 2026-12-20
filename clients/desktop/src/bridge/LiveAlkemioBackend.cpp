@@ -1332,6 +1332,21 @@ QVector<TimelineItemDto> LiveAlkemioBackend::cachedTimeline(const QString &roomI
     return res.error.has_error ? QVector<TimelineItemDto>{} : mapTimelineItems(res.items);
 }
 
+QVector<TimelineItemDto> LiveAlkemioBackend::cachedThreadReplies(const QString &roomId,
+                                                                 const QString &rootMessageId) const {
+    if (roomId.isEmpty() || rootMessageId.isEmpty()) {
+        return {};
+    }
+    const auto all = cachedTimeline(roomId);
+    QVector<TimelineItemDto> replies;
+    for (const auto &it : all) {
+        if (it.replyToId == rootMessageId) {
+            replies.append(it);
+        }
+    }
+    return replies;
+}
+
 QVector<RoomMemberDto> LiveAlkemioBackend::cachedMembers(const QString &roomId) const {
     QMutexLocker locker(&m_cacheMutex);
     return m_cachedMembersByRoom.value(roomId);

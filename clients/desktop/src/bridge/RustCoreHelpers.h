@@ -1,0 +1,48 @@
+#pragma once
+
+#include "bridge/BackendTypes.h"
+
+#include <QString>
+#include <QStringList>
+#include <QVector>
+
+namespace alkemio::bridge {
+
+/// Thin C++ wrapper over the shared pure Rust domain helpers exposed by `alkemio::cpp_bridge`
+/// (Emoji catalog + `:shortcode:`, Mention parser/ranker, Calls policy, and Media classification).
+/// Always delegates directly to Rust when `ALKEMIO_HAS_CPP_BRIDGE` is enabled.
+class RustCoreHelpers final {
+public:
+    // Emoji catalog & `:shortcode:` autocomplete
+    static QStringList emojiCategories();
+    static QVector<EmojiEntryDto> emojisInCategory(const QString &category);
+    static QVector<EmojiEntryDto> searchEmojis(const QString &query, int limit = 40);
+    static EmojiShortcodeQueryDto trailingEmojiShortcodeQuery(const QString &text);
+
+    // Mentions
+    static MentionQueryDto trailingMentionQuery(const QString &text);
+    static QVector<MentionCandidateDto> rankMentionCandidates(const QString &query,
+                                                              const QVector<RoomMemberDto> &members,
+                                                              const QString &myActorId,
+                                                              bool allowRoomMention,
+                                                              int limit = 8);
+    static QString mentionReplacementText(const QString &insertLabel,
+                                          const QString &text,
+                                          std::uint32_t startByte);
+
+    // Calls & Screen Share policy
+    static CallSurfaceMode resolveCallSurface(bool hasActiveCall, bool stageExpanded);
+    static QString normalizeCallParticipantName(const QString &rawName, bool isLocal);
+    static int computeCallGridColumns(int participantCount, CallLayoutMode layoutMode);
+    static bool canStartCallInRoom(RoomKind roomKind, bool peerIsAi);
+    static QString formatCallElapsedDuration(std::uint64_t elapsedSecs);
+    static int screenShareTargetFps(ScreenShareOptimization optimization);
+    static ScreenShareCapabilitiesDto detectPlatformScreenShareCapabilities();
+
+    // Media classification helpers (display/upload only — never bypasses openSharedFile allowlist)
+    static QString inferMimeTypeFromFilename(const QString &filename);
+    static QString mediaKindForMime(const QString &mime);
+    static QString formatFileSizeLabel(std::uint64_t bytes);
+};
+
+} // namespace alkemio::bridge

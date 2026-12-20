@@ -33,6 +33,71 @@ Rectangle {
         appController.submitComposerText(txt)
         composerField.clear()
         mentionFlyout.close()
+        shortcodeFlyout.close()
+    }
+
+    function openEmojiPickerForQa() {
+        emojiPicker.openPicker(emojiBtn)
+    }
+
+    function triggerMentionForQa(sampleText) {
+        composerField.text = sampleText
+        composerField.cursorPosition = composerField.text.length
+        updateInlineAutocompletes()
+    }
+
+    function updateInlineAutocompletes() {
+        if (!root.appController) return
+        const pos = composerField.cursorPosition
+        const before = composerField.text.slice(0, pos)
+
+        // 1. Rust @mention query & candidate ranking
+        if (typeof root.appController.trailingMentionSuggestions === "function") {
+            const mRes = root.appController.trailingMentionSuggestions(before, 8)
+            if (mRes && mRes.hasQuery && mRes.candidates && mRes.candidates.length > 0) {
+                mentionFlyout.startByte = mRes.startByte || 0
+                mentionFlyout.candidates = mRes.candidates
+                mentionFlyout.selectedIndex = 0
+                mentionFlyout.height = Math.min(280, mRes.candidates.length * 38 + ClarityTokens.space_s24)
+                shortcodeFlyout.close()
+                mentionFlyout.openAnchoredTo(composerPillFrame)
+                return
+            }
+        }
+        if (mentionFlyout.opened) mentionFlyout.close()
+
+        // 2. Rust :shortcode: emoji autocomplete
+        if (typeof root.appController.trailingEmojiShortcode === "function") {
+            const eRes = root.appController.trailingEmojiShortcode(before)
+            if (eRes && eRes.hasQuery && eRes.matches && eRes.matches.length > 0) {
+                shortcodeFlyout.matches = eRes.matches
+                shortcodeFlyout.selectedIndex = 0
+                shortcodeFlyout.height = Math.min(280, eRes.matches.length * 36 + ClarityTokens.space_s24)
+                shortcodeFlyout.openAnchoredTo(composerPillFrame)
+                return
+            }
+        }
+        if (shortcodeFlyout.opened) shortcodeFlyout.close()
+    }
+
+    function commitMention(candidate) {
+        if (!root.appController || !candidate) return
+        const pos = composerField.cursorPosition
+        composerField.text = root.appController.applyMentionSuggestion(
+            composerField.text, pos, candidate.insertLabel || candidate.displayName || "", mentionFlyout.startByte)
+        composerField.cursorPosition = composerField.text.length
+        mentionFlyout.close()
+        composerField.forceActiveFocus()
+    }
+
+    function commitShortcode(entry) {
+        if (!root.appController || !entry) return
+        const pos = composerField.cursorPosition
+        composerField.text = root.appController.applyEmojiShortcode(
+            composerField.text, pos, entry.emoji || "")
+        composerField.cursorPosition = composerField.text.length
+        shortcodeFlyout.close()
+        composerField.forceActiveFocus()
     }
 
     Connections {
@@ -205,11 +270,12 @@ Rectangle {
                 id: attachBtn
                 variant: "icon"
                 iconSource: ClarityIcons.actionPlus
-                accessibleLabel: ClarityStrings.composerAttachFile
+                accessibleLabel: ClarityStrings.a11yAttachFile
                 onClicked: attachMenu.openAnchoredTo(attachBtn)
             }
 
             Rectangle {
+                id: composerPillFrame
                 Layout.fillWidth: true
                 Layout.minimumHeight: 36
                 Layout.preferredHeight: Math.min(180, Math.max(36, composerField.contentHeight + ClarityTokens.space_s16))
@@ -242,28 +308,58 @@ Rectangle {
                             bottomPadding: 8
                             leftPadding: 0
                             rightPadding: 0
+                            Accessible.role: Accessible.EditableText
+                            Accessible.name: ClarityStrings.a11yMessageComposer
 
                             onTextChanged: {
                                 if (root.appController && typeof root.appController.composerText !== "undefined" &&
                                     root.appController.composerText !== text) {
                                     root.appController.composerText = text
                                 }
-                                // Lightweight `@` trigger for caret-anchored mention flyout
-                                const pos = cursorPosition
-                                const before = text.slice(0, pos)
-                                const match = before.match(/(?:^|\s)@([A-Za-z0-9._-]*)$/)
-                                if (match) {
-                                    mentionFlyout.query = match[1].toLowerCase()
-                                    if (!mentionFlyout.opened) mentionFlyout.openAnchoredTo(composerField)
-                                } else if (mentionFlyout.opened) {
-                                    mentionFlyout.close()
-                                }
+                                root.updateInlineAutocompletes()
                             }
 
                             Keys.onPressed: (event) => {
+                                if (mentionFlyout.opened) {
+                                    if (event.key === Qt.Key_Down) {
+                                        mentionFlyout.selectedIndex = Math.min(mentionFlyout.candidates.length - 1, mentionFlyout.selectedIndex + 1)
+                                        event.accepted = true
+                                        return
+                                    } else if (event.key === Qt.Key_Up) {
+                                        mentionFlyout.selectedIndex = Math.max(0, mentionFlyout.selectedIndex - 1)
+                                        event.accepted = true
+                                        return
+                                    } else if (event.key === Qt.Key_Tab || event.key === Qt.Key_Return || event.key === Qt.Key_Enter) {
+                                        if (mentionFlyout.selectedIndex >= 0 && mentionFlyout.selectedIndex < mentionFlyout.candidates.length) {
+                                            root.commitMention(mentionFlyout.candidates[mentionFlyout.selectedIndex])
+                                            event.accepted = true
+                                            return
+                                        }
+                                    }
+                                }
+                                if (shortcodeFlyout.opened) {
+                                    if (event.key === Qt.Key_Down) {
+                                        shortcodeFlyout.selectedIndex = Math.min(shortcodeFlyout.matches.length - 1, shortcodeFlyout.selectedIndex + 1)
+                                        event.accepted = true
+                                        return
+                                    } else if (event.key === Qt.Key_Up) {
+                                        shortcodeFlyout.selectedIndex = Math.max(0, shortcodeFlyout.selectedIndex - 1)
+                                        event.accepted = true
+                                        return
+                                    } else if (event.key === Qt.Key_Tab || event.key === Qt.Key_Return || event.key === Qt.Key_Enter) {
+                                        if (shortcodeFlyout.selectedIndex >= 0 && shortcodeFlyout.selectedIndex < shortcodeFlyout.matches.length) {
+                                            root.commitShortcode(shortcodeFlyout.matches[shortcodeFlyout.selectedIndex])
+                                            event.accepted = true
+                                            return
+                                        }
+                                    }
+                                }
                                 if (event.key === Qt.Key_Escape) {
                                     if (mentionFlyout.opened) {
                                         mentionFlyout.close()
+                                        event.accepted = true
+                                    } else if (shortcodeFlyout.opened) {
+                                        shortcodeFlyout.close()
                                         event.accepted = true
                                     } else if (root.hasContextStrip && root.appController) {
                                         root.appController.cancelComposerAction()
@@ -283,11 +379,14 @@ Rectangle {
                     }
 
                     ClarityButton {
+                        id: emojiBtn
+                        objectName: "composerEmojiButton"
                         variant: "icon"
                         implicitWidth: 28
                         implicitHeight: 28
                         iconSource: ClarityIcons.composerEmoji
-                        accessibleLabel: ClarityStrings.timelineReactionsAdd
+                        accessibleLabel: ClarityStrings.a11yChooseEmoji
+                        onClicked: emojiPicker.openPicker(emojiBtn)
                     }
                 }
             }
@@ -301,7 +400,7 @@ Rectangle {
                 cornerRadius: 16
                 enabled: composerField.text.trim().length > 0
                 iconSource: ClarityIcons.composerSend
-                accessibleLabel: "Send"
+                accessibleLabel: ClarityStrings.a11ySendMessage
                 onClicked: root.sendCurrent()
             }
         }
@@ -343,33 +442,161 @@ Rectangle {
         }
     }
 
-    // Caret-anchored `@` mention suggestion flyout (Clarity §3.8)
+    // Caret-anchored `@` mention autocomplete backed by Rust `rank_mention_candidates` (Slice 6)
     ClarityFlyout {
         id: mentionFlyout
-        width: 280
+        objectName: "composerMentionFlyout"
+        width: 300
+        alignLeading: true
         preferredPlacement: 1
 
-        property string query: ""
+        property int startByte: 0
+        property var candidates: []
+        property int selectedIndex: 0
 
         ColumnLayout {
             width: parent.width
-            spacing: ClarityTokens.space_s4
+            spacing: ClarityTokens.space_s2
 
-            ClarityButton {
-                visible: mentionFlyout.query.length === 0 ||
-                         "everyone".indexOf(mentionFlyout.query) === 0 ||
-                         "all".indexOf(mentionFlyout.query) === 0
-                Layout.fillWidth: true
-                variant: "ghost"
-                implicitHeight: 34
-                iconSource: ClarityIcons.peopleUsers
-                text: "@everyone · " + ClarityStrings.composerEveryoneLabel
-                onClicked: {
-                    composerField.text = composerField.text.replace(/@[A-Za-z0-9._-]*$/, "@everyone ")
-                    composerField.cursorPosition = composerField.text.length
-                    mentionFlyout.close()
+            Repeater {
+                model: mentionFlyout.candidates
+
+                Rectangle {
+                    required property int index
+                    required property var modelData
+                    readonly property bool isHighlighted: index === mentionFlyout.selectedIndex || mItemArea.containsMouse
+
+                    Layout.fillWidth: true
+                    implicitHeight: 36
+                    radius: ClarityTokens.radius_r6
+                    color: isHighlighted ? ClarityTokens.surfaceSelected : "transparent"
+
+                    RowLayout {
+                        anchors.fill: parent
+                        anchors.leftMargin: ClarityTokens.space_s8
+                        anchors.rightMargin: ClarityTokens.space_s8
+                        spacing: ClarityTokens.space_s8
+
+                        ClarityAvatar {
+                            visible: !modelData.isRoom
+                            size: 24
+                            mxcUri: modelData.avatarMxc || ""
+                            monogram: modelData.avatarMonogram || "?"
+                            colorIndex: modelData.avatarColorIndex || 0
+                            ringColor: isHighlighted ? ClarityTokens.surfaceSelected : ClarityTokens.surfaceOverlay
+                        }
+
+                        ClarityIcon {
+                            visible: Boolean(modelData.isRoom)
+                            iconUrl: ClarityIcons.peopleUsers
+                            size: 16
+                            color: ClarityTokens.accent
+                        }
+
+                        Text {
+                            Layout.fillWidth: true
+                            text: modelData.isRoom
+                                  ? ("@everyone · " + ClarityStrings.composerEveryoneLabel)
+                                  : (modelData.displayName || modelData.insertLabel || "")
+                            color: ClarityTokens.textPrimary
+                            font.pixelSize: ClarityTokens.fontSize_bodySmall
+                            font.weight: modelData.isRoom ? Font.DemiBold : Font.Normal
+                            elide: Text.ElideRight
+                        }
+                    }
+
+                    MouseArea {
+                        id: mItemArea
+                        anchors.fill: parent
+                        hoverEnabled: true
+                        cursorShape: Qt.PointingHandCursor
+                        onClicked: root.commitMention(modelData)
+                    }
                 }
             }
+        }
+    }
+
+    // Caret-anchored `:shortcode:` emoji autocomplete backed by Rust `trailing_emoji_shortcode_query`
+    ClarityFlyout {
+        id: shortcodeFlyout
+        objectName: "composerShortcodeFlyout"
+        width: 280
+        alignLeading: true
+        preferredPlacement: 1
+
+        property var matches: []
+        property int selectedIndex: 0
+
+        ColumnLayout {
+            width: parent.width
+            spacing: ClarityTokens.space_s2
+
+            Repeater {
+                model: shortcodeFlyout.matches
+
+                Rectangle {
+                    required property int index
+                    required property var modelData
+                    readonly property bool isHighlighted: index === shortcodeFlyout.selectedIndex || sItemArea.containsMouse
+
+                    Layout.fillWidth: true
+                    implicitHeight: 34
+                    radius: ClarityTokens.radius_r6
+                    color: isHighlighted ? ClarityTokens.surfaceSelected : "transparent"
+
+                    RowLayout {
+                        anchors.fill: parent
+                        anchors.leftMargin: ClarityTokens.space_s8
+                        anchors.rightMargin: ClarityTokens.space_s8
+                        spacing: ClarityTokens.space_s8
+
+                        Text {
+                            text: modelData.emoji || ""
+                            font.family: "Noto Color Emoji"
+                            font.pixelSize: 16
+                        }
+
+                        Text {
+                            Layout.fillWidth: true
+                            text: ":" + (modelData.shortcode || "") + ":"
+                            color: ClarityTokens.textPrimary
+                            font.pixelSize: ClarityTokens.fontSize_bodySmall
+                            elide: Text.ElideRight
+                        }
+
+                        Text {
+                            text: modelData.name || ""
+                            color: ClarityTokens.textTertiary
+                            font.pixelSize: ClarityTokens.fontSize_caption
+                            elide: Text.ElideRight
+                        }
+                    }
+
+                    MouseArea {
+                        id: sItemArea
+                        anchors.fill: parent
+                        hoverEnabled: true
+                        cursorShape: Qt.PointingHandCursor
+                        onClicked: root.commitShortcode(modelData)
+                    }
+                }
+            }
+        }
+    }
+
+    // Full 2,295-emoji Rust Catalog Emoji Picker Popover
+    EmojiPickerPopover {
+        id: emojiPicker
+        objectName: "composerEmojiPicker"
+        appController: root.appController
+        onEmojiSelected: (emoji) => {
+            if (!emoji) return
+            const pos = composerField.cursorPosition
+            const t = composerField.text
+            composerField.text = t.slice(0, pos) + emoji + t.slice(pos)
+            composerField.cursorPosition = pos + emoji.length
+            composerField.forceActiveFocus()
         }
     }
 }

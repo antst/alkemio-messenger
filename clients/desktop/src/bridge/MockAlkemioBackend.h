@@ -29,6 +29,12 @@ public:
     QVector<QuickSwitcherItemDto> quickSwitcherSearch(const QString &query,
                                                       int limit = 20) const override;
     QVector<TimelineItemDto> cachedTimeline(const QString &roomId) const override;
+    QVector<TimelineItemDto> cachedThreadReplies(const QString &roomId,
+                                                 const QString &rootMessageId) const override;
+    void sendThreadReply(const QString &roomId,
+                         const QString &rootMessageId,
+                         const QString &plainText,
+                         std::function<void(BackendResult<TimelineItemDto>)> cb) override;
     QVector<RoomMemberDto> cachedMembers(const QString &roomId) const override;
 
     void createChatFolder(const QString &title,
@@ -147,6 +153,7 @@ private:
     QVector<RoomSummaryDto> m_rooms;
     QVector<ChatFolderSummaryDto> m_customFolders;
     QHash<QString, QVector<TimelineItemDto>> m_timelines;
+    QHash<QString, QVector<TimelineItemDto>> m_threadReplies;
     QHash<QString, QVector<RoomMemberDto>> m_members;
     QHash<QString, QString> m_mediaPaths;
     AppPreferencesDto m_preferences;

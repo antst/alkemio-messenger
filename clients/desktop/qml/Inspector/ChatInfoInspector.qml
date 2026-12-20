@@ -684,39 +684,45 @@ Rectangle {
                 }
 
                 // 4-Button Quick Action Bar (Call | Video | Mute/Unmute | Search or Add)
+                // Call & Video gated cleanly by Rust `can_start_call_in_room` (hidden on AI chats!).
                 RowLayout {
                     Layout.fillWidth: true
                     spacing: ClarityTokens.space_s8
 
                     Repeater {
-                        model: [
-                            {
-                                id: "call",
-                                icon: ClarityIcons.callPhone,
-                                label: ClarityStrings.profileCall,
-                                enabled: !root.isAi
-                            },
-                            {
-                                id: "video",
-                                icon: ClarityIcons.callVideo,
-                                label: "Video",
-                                enabled: !root.isAi
-                            },
-                            {
+                        model: {
+                            const canCall = Boolean(root.appController && root.appController.selectedRoomCanStartCall)
+                            const actions = []
+                            if (canCall) {
+                                actions.push({
+                                    id: "call",
+                                    icon: ClarityIcons.callPhone,
+                                    label: ClarityStrings.profileCall,
+                                    enabled: true
+                                })
+                                actions.push({
+                                    id: "video",
+                                    icon: ClarityIcons.callVideo,
+                                    label: ClarityStrings.callsAcceptVideo,
+                                    enabled: true
+                                })
+                            }
+                            actions.push({
                                 id: "mute",
                                 icon: (root.appController && root.appController.selectedRoomIsMuted)
                                       ? ClarityIcons.actionUnmute : ClarityIcons.actionMute,
                                 label: (root.appController && root.appController.selectedRoomIsMuted)
                                        ? "Unmute" : "Mute",
                                 enabled: true
-                            },
-                            {
+                            })
+                            actions.push({
                                 id: root.isGroup ? "add" : "search",
                                 icon: root.isGroup ? ClarityIcons.peopleUserPlus : ClarityIcons.actionSearch,
                                 label: root.isGroup ? "Add" : ClarityStrings.inspectorSearch,
                                 enabled: true
-                            }
-                        ]
+                            })
+                            return actions
+                        }
 
                         Rectangle {
                             required property var modelData
@@ -756,7 +762,11 @@ Rectangle {
                                 cursorShape: Qt.PointingHandCursor
                                 onClicked: {
                                     if (!root.appController) return
-                                    if (modelData.id === "mute") {
+                                    if (modelData.id === "call") {
+                                        root.appController.startVoiceCall()
+                                    } else if (modelData.id === "video") {
+                                        root.appController.startVideoCall()
+                                    } else if (modelData.id === "mute") {
                                         root.appController.toggleSelectedRoomMuted()
                                     } else if (modelData.id === "search") {
                                         root.searchInChatRequested()

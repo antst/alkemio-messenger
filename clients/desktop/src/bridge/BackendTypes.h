@@ -414,4 +414,135 @@ struct SharedContentItemDto {
     QString textSnippet;
 };
 
+// Slice 6: Shared Rust Emoji Catalog, Mention Ranker, and Clarity Calls / Screen Share DTOs
+struct EmojiEntryDto {
+    QString emoji;
+    QString category;
+    QString name;
+    QString shortcode;
+    QStringList keywords;
+};
+
+struct EmojiShortcodeQueryDto {
+    bool hasQuery = false;
+    QString query;
+    std::uint32_t startByte = 0;
+    std::uint32_t endByte = 0;
+    std::uint32_t startUtf16 = 0;
+    std::uint32_t endUtf16 = 0;
+};
+
+struct MentionQueryDto {
+    bool hasQuery = false;
+    QString query;
+    std::uint32_t startByte = 0;
+    std::uint32_t endByte = 0;
+    std::uint32_t startUtf16 = 0;
+    std::uint32_t endUtf16 = 0;
+};
+
+struct MentionCandidateDto {
+    bool isRoom = false;
+    QString actorId;
+    QString matrixUserId;
+    QString displayName;
+    QString insertLabel;
+    QString avatarMxc;
+    QString avatarMonogram;
+    std::uint8_t avatarColorIndex = 0;
+};
+
+enum class CallConnectionState {
+    Disconnected,
+    Connecting,
+    Connected,
+    Reconnecting,
+    Failed,
+};
+
+enum class CallSurfaceMode {
+    Hidden,
+    Stage,
+    MinimizedCard,
+};
+
+enum class CallLayoutMode {
+    Grid,
+    Speaker,
+    ShareFocus,
+};
+
+enum class ScreenShareOptimization {
+    SharpText,
+    SmoothVideo,
+};
+
+struct ScreenShareCapabilitiesDto {
+    bool canEnumerateDisplays = true;
+    bool canEnumerateWindows = true;
+    bool canCaptureSystemAudio = true;
+    bool canToggleCursor = true;
+    bool usesSystemPickerPortal = false;
+};
+
+struct ScreenShareOptionsDto {
+    bool includeSystemAudio = false;
+    bool showCursor = true;
+    ScreenShareOptimization optimization = ScreenShareOptimization::SharpText;
+};
+
+struct ScreenShareSourceDto {
+    QString id;
+    QString title;
+    QString kind; // "screen" | "window"
+    QString subtitle;
+    int accentIndex = 0;
+};
+
+struct CallParticipantDto {
+    QString id;
+    QString displayName;
+    QString avatarMxc;
+    QString avatarMonogram;
+    std::uint8_t avatarColorIndex = 0;
+    bool isLocal = false;
+    bool isSpeaking = false;
+    bool isMuted = false;
+    bool hasCamera = false;
+    bool hasScreenShare = false;
+};
+
+struct IncomingCallDto {
+    bool active = false;
+    QString roomId;
+    QString roomTitle;
+    QString callId;
+    QString callerName;
+    QString callerAvatarMxc;
+    QString callerMonogram;
+    std::uint8_t callerColorIndex = 0;
+    bool isVideo = false;
+};
+
+struct CallSessionDto {
+    bool active = false;
+    QString roomId;
+    QString roomTitle;
+    QString callId;
+    CallConnectionState connectionState = CallConnectionState::Disconnected;
+    QString errorMessage;
+    CallSurfaceMode surfaceMode = CallSurfaceMode::Hidden;
+    CallLayoutMode layoutMode = CallLayoutMode::Grid;
+    bool stageExpanded = false;
+    std::int64_t startedAtMs = 0;
+    std::uint64_t elapsedSecs = 0;
+    bool isMicEnabled = true;
+    bool isCameraEnabled = false;
+    bool isScreenSharing = false;
+    QString sharingSourceTitle;
+    ScreenShareOptionsDto shareOptions;
+    QVector<CallParticipantDto> participants;
+    ScreenShareCapabilitiesDto capabilities;
+};
+
 } // namespace alkemio::bridge

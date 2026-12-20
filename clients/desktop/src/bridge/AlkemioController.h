@@ -95,6 +95,31 @@ class AlkemioController final : public QObject {
     Q_PROPERTY(QStringList selectedRoomFolderIds READ selectedRoomFolderIds NOTIFY selectedRoomChanged)
     Q_PROPERTY(bool selectedRoomHasActiveCall READ selectedRoomHasActiveCall NOTIFY selectedRoomChanged)
     Q_PROPERTY(QString selectedRoomCallSummary READ selectedRoomCallSummary NOTIFY selectedRoomChanged)
+    Q_PROPERTY(bool selectedRoomCanStartCall READ selectedRoomCanStartCall NOTIFY selectedRoomChanged)
+
+    // Slice 6: Rich Thread Inspector
+    Q_PROPERTY(TimelineModel *threadReplies READ threadReplies CONSTANT)
+    Q_PROPERTY(QString activeThreadMessageId READ activeThreadMessageId NOTIFY activeThreadChanged)
+    Q_PROPERTY(QVariantMap activeThreadRoot READ activeThreadRoot NOTIFY activeThreadChanged)
+
+    // Slice 6: Single Call Surface & Screen Share State Machine
+    Q_PROPERTY(bool hasActiveCall READ hasActiveCall NOTIFY callStateChanged)
+    Q_PROPERTY(QString callSurfaceMode READ callSurfaceMode NOTIFY callStateChanged)
+    Q_PROPERTY(QString callLayoutMode READ callLayoutMode NOTIFY callStateChanged)
+    Q_PROPERTY(int callGridColumns READ callGridColumns NOTIFY callStateChanged)
+    Q_PROPERTY(QString callRoomId READ callRoomId NOTIFY callStateChanged)
+    Q_PROPERTY(QString callRoomTitle READ callRoomTitle NOTIFY callStateChanged)
+    Q_PROPERTY(QString callElapsedText READ callElapsedText NOTIFY callElapsedChanged)
+    Q_PROPERTY(bool callMicEnabled READ callMicEnabled NOTIFY callStateChanged)
+    Q_PROPERTY(bool callCameraEnabled READ callCameraEnabled NOTIFY callStateChanged)
+    Q_PROPERTY(bool callScreenSharing READ callScreenSharing NOTIFY callStateChanged)
+    Q_PROPERTY(QString callSharingSourceTitle READ callSharingSourceTitle NOTIFY callStateChanged)
+    Q_PROPERTY(QVariantList callParticipants READ callParticipantsVariant NOTIFY callStateChanged)
+    Q_PROPERTY(QVariantMap screenShareCapabilities READ screenShareCapabilitiesMap NOTIFY callStateChanged)
+    Q_PROPERTY(QVariantList screenShareSources READ screenShareSourcesVariant NOTIFY callStateChanged)
+    Q_PROPERTY(QString screenShareError READ screenShareError NOTIFY callStateChanged)
+    Q_PROPERTY(bool hasIncomingCall READ hasIncomingCall NOTIFY incomingCallChanged)
+    Q_PROPERTY(QVariantMap incomingCall READ incomingCallMap NOTIFY incomingCallChanged)
 
     Q_PROPERTY(QString inspectorMode READ inspectorMode WRITE setInspectorMode NOTIFY inspectorModeChanged)
     Q_PROPERTY(QString windowTitle READ windowTitle NOTIFY windowTitleChanged)
@@ -111,6 +136,8 @@ public:
 
     static QString sanitizeSharedFilename(const QString &filename);
     static bool isSafeToDirectOpenFilename(const QString &filename);
+    static QString sharedOpenStagingRoot();
+    static void pruneSharedOpenStagingDir();
     static QString stageSharedFileForOpen(const QString &cachedPath,
                                           const QString &filename,
                                           bool *outSafeToDirectOpen = nullptr);
@@ -141,6 +168,7 @@ public:
     NotificationFeedModel *notifications() { return &m_notifications; }
     SharedContentModel *sharedContent() { return &m_sharedContent; }
     TimelineModel *timeline() { return &m_timeline; }
+    TimelineModel *threadReplies() { return &m_threadReplies; }
     MemberListModel *members() { return &m_members; }
 
     QString activeNavSection() const { return m_activeNavSection; }
@@ -200,6 +228,28 @@ public:
     QStringList selectedRoomFolderIds() const;
     bool selectedRoomHasActiveCall() const;
     QString selectedRoomCallSummary() const;
+    bool selectedRoomCanStartCall() const;
+
+    QString activeThreadMessageId() const { return m_activeThreadMessageId; }
+    QVariantMap activeThreadRoot() const { return m_activeThreadRoot; }
+
+    bool hasActiveCall() const { return m_callSession.active; }
+    QString callSurfaceMode() const;
+    QString callLayoutMode() const;
+    int callGridColumns() const;
+    QString callRoomId() const { return m_callSession.roomId; }
+    QString callRoomTitle() const { return m_callSession.roomTitle; }
+    QString callElapsedText() const;
+    bool callMicEnabled() const { return m_callSession.isMicEnabled; }
+    bool callCameraEnabled() const { return m_callSession.isCameraEnabled; }
+    bool callScreenSharing() const { return m_callSession.isScreenSharing; }
+    QString callSharingSourceTitle() const { return m_callSession.sharingSourceTitle; }
+    QVariantList callParticipantsVariant() const;
+    QVariantMap screenShareCapabilitiesMap() const;
+    QVariantList screenShareSourcesVariant() const;
+    QString screenShareError() const { return m_callSession.errorMessage; }
+    bool hasIncomingCall() const { return m_incomingCall.active; }
+    QVariantMap incomingCallMap() const;
 
     QString inspectorMode() const { return m_inspectorMode; }
     void setInspectorMode(const QString &mode);
@@ -264,6 +314,50 @@ public:
     Q_INVOKABLE void loadMoreSharedContent();
     Q_INVOKABLE void openSharedFile(const QString &mxcUri, const QString &filename = QString());
 
+    // Slice 6: Rich Threads
+    Q_INVOKABLE void openThread(const QString &rootMessageId);
+    Q_INVOKABLE void closeThread();
+    Q_INVOKABLE void sendThreadReply(const QString &text);
+
+    // Slice 6: Calls & 2-Step Screen Share
+    Q_INVOKABLE void startVoiceCall();
+    Q_INVOKABLE void startVideoCall();
+    Q_INVOKABLE void joinRoomCall(const QString &roomId, bool withVideo);
+    Q_INVOKABLE void leaveCall();
+    Q_INVOKABLE void minimizeCallStage();
+    Q_INVOKABLE void expandCallStage();
+    Q_INVOKABLE void toggleCallMic();
+    Q_INVOKABLE void toggleCallCamera();
+    Q_INVOKABLE void setCallLayoutMode(const QString &mode);
+    Q_INVOKABLE void startScreenShare(const QString &sourceId,
+                                      const QString &title,
+                                      bool includeSystemAudio,
+                                      bool showCursor,
+                                      const QString &optimization);
+    Q_INVOKABLE void stopScreenShare();
+    Q_INVOKABLE void setScreenShareError(const QString &errorMsg);
+    Q_INVOKABLE void triggerIncomingCall(const QString &roomId,
+                                         const QString &roomTitle,
+                                         const QString &callerName,
+                                         const QString &callerMonogram,
+                                         int callerColorIndex,
+                                         bool isVideo);
+    Q_INVOKABLE void acceptIncomingCall(bool withVideo);
+    Q_INVOKABLE void declineIncomingCall();
+    Q_INVOKABLE void setCallElapsedSecondsForDemo(quint64 elapsedSecs);
+
+    // Slice 6: Shared Rust Emoji Catalog (`:shortcode:`) & `@mention` Autocomplete
+    Q_INVOKABLE QStringList emojiCategories() const;
+    Q_INVOKABLE QVariantList emojisInCategory(const QString &category) const;
+    Q_INVOKABLE QVariantList searchEmojis(const QString &query, int limit = 48) const;
+    Q_INVOKABLE QVariantMap trailingEmojiShortcode(const QString &textBeforeCaret) const;
+    Q_INVOKABLE QString applyEmojiShortcode(const QString &fullText, int cursorPos, const QString &emoji) const;
+    Q_INVOKABLE QVariantMap trailingMentionSuggestions(const QString &textBeforeCaret, int limit = 8) const;
+    Q_INVOKABLE QString applyMentionSuggestion(const QString &fullText,
+                                               int cursorPos,
+                                               const QString &insertLabel,
+                                               int startByte) const;
+
     Q_INVOKABLE void updatePreference(const QString &key, const QVariant &value);
     Q_INVOKABLE void previewNotificationSound(const QString &soundKey);
     Q_INVOKABLE void refreshNotificationsFeed(bool loadMore = false);
@@ -301,6 +395,10 @@ signals:
     void windowTitleChanged();
     void toastChanged();
     void topReactionEmojisChanged();
+    void activeThreadChanged();
+    void callStateChanged();
+    void callElapsedChanged();
+    void incomingCallChanged();
     void windowActivateRequested();
     void appQuitRequested();
 
@@ -326,8 +424,16 @@ private:
     NotificationFeedModel m_notifications;
     SharedContentModel m_sharedContent;
     TimelineModel m_timeline;
+    TimelineModel m_threadReplies;
     MemberListModel m_members;
     SoundPlayer m_soundPlayer;
+
+    QString m_activeThreadMessageId;
+    QVariantMap m_activeThreadRoot;
+    CallSessionDto m_callSession;
+    IncomingCallDto m_incomingCall;
+    QVector<ScreenShareSourceDto> m_screenShareSources;
+    QTimer m_callElapsedTimer;
 
     QString m_activeNavSection = QStringLiteral("chats");
     AppPreferencesDto m_preferences;

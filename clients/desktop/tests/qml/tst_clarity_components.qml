@@ -80,6 +80,33 @@ Item {
             function mediaLightboxItems() { return [] }
         }
         property string inspectorMode: "info"
+        property bool selectedRoomCanStartCall: true
+        property bool hasActiveCall: false
+        property string callSurfaceMode: "hidden"
+        property string callLayoutMode: "grid"
+        property int callGridColumns: 2
+        property string callRoomId: ""
+        property string callRoomTitle: "Product Design & Launch"
+        property string callElapsedText: "04:18"
+        property bool callMicEnabled: true
+        property bool callCameraEnabled: false
+        property bool callScreenSharing: false
+        property string callSharingSourceTitle: ""
+        property var callParticipants: [
+            { id: "local", displayName: "You", avatarMxc: "", avatarMonogram: "AM", avatarColorIndex: 0, isLocal: true, isSpeaking: false, isMuted: false, hasCamera: false, hasScreenShare: false },
+            { id: "actor-maya", displayName: "Maya Lin", avatarMxc: "", avatarMonogram: "ML", avatarColorIndex: 1, isLocal: false, isSpeaking: true, isMuted: false, hasCamera: false, hasScreenShare: false }
+        ]
+        property var screenShareCapabilities: ({ canEnumerateDisplays: true, canEnumerateWindows: true, canCaptureSystemAudio: true, canToggleCursor: true, usesSystemPickerPortal: false })
+        property var screenShareSources: []
+        property string screenShareError: ""
+        property bool hasIncomingCall: false
+        property var incomingCall: ({ active: false, callerName: "Sofia Morales", roomTitle: "Sofia Morales", callerMonogram: "SM", callerColorIndex: 4 })
+        property var activeThreadRoot: ({ senderName: "Liam Patel", bodyPlain: "clarity-qt-walkthrough.mp4" })
+        property ListModel threadReplies: ListModel {
+            ListElement { messageId: "t1"; senderName: "Maya Lin"; senderAvatarMxc: ""; senderAvatarMonogram: "ML"; senderAvatarColorIndex: 1; timeText: "13:10"; bodyPlain: "Reply 1"; mediaMxcUri: ""; mediaFriendlyLabel: ""; mediaFilename: ""; mediaKind: ""; mediaPreviewSource: ""; mediaWidth: 0; mediaHeight: 0; mediaSizeBytes: 0; mediaDurationMs: 0; isVoiceNote: false; reactions: [] }
+            ListElement { messageId: "t2"; senderName: "Liam Patel"; senderAvatarMxc: ""; senderAvatarMonogram: "LP"; senderAvatarColorIndex: 2; timeText: "13:15"; bodyPlain: "Reply 2"; mediaMxcUri: ""; mediaFriendlyLabel: ""; mediaFilename: ""; mediaKind: ""; mediaPreviewSource: ""; mediaWidth: 0; mediaHeight: 0; mediaSizeBytes: 0; mediaDurationMs: 0; isVoiceNote: false; reactions: [] }
+            ListElement { messageId: "t3"; senderName: "Alex Mercer"; senderAvatarMxc: ""; senderAvatarMonogram: "AM"; senderAvatarColorIndex: 0; timeText: "13:20"; bodyPlain: "Reply 3"; mediaMxcUri: ""; mediaFriendlyLabel: ""; mediaFilename: ""; mediaKind: ""; mediaPreviewSource: ""; mediaWidth: 0; mediaHeight: 0; mediaSizeBytes: 0; mediaDurationMs: 0; isVoiceNote: false; reactions: [] }
+        }
         property bool isConnected: true
         property var members: [
             { displayName: "Alex Mercer", avatarMonogram: "AM", avatarColorIndex: 0, roleLabel: "Admin", isOnline: true },
@@ -160,6 +187,20 @@ Item {
         function closeSharedContentTab() { sharedContentTab = "" }
         function loadMoreSharedContent() {}
         function openSharedFile(u, f) {}
+        function startVoiceCall() {}
+        function startVideoCall() {}
+        function minimizeCallStage() { callSurfaceMode = "minimized" }
+        function expandCallStage() { callSurfaceMode = "stage" }
+        function leaveCall() { hasActiveCall = false; callSurfaceMode = "hidden" }
+        function toggleCallMic() { callMicEnabled = !callMicEnabled }
+        function toggleCallCamera() { callCameraEnabled = !callCameraEnabled }
+        function setCallLayoutMode(m) { callLayoutMode = m }
+        function stopScreenShare() { callScreenSharing = false }
+        function acceptIncomingCall(v) { hasIncomingCall = false; hasActiveCall = true; callSurfaceMode = "stage" }
+        function declineIncomingCall() { hasIncomingCall = false }
+        function closeThread() { inspectorMode = "" }
+        function sendThreadReply(t) {}
+        function toggleReaction(mid, e) {}
         function signOut() {}
         function cancelComposerAction() {
             replyingToMessageId = ""
@@ -297,6 +338,32 @@ Item {
         monogram: "ML"
         colorIndex: 1
         size: 40
+    }
+
+    CallStage {
+        id: callStageProbe
+        width: 640
+        height: 400
+        appController: mockApp
+    }
+
+    MinimizedCallCard {
+        id: minimizedCallProbe
+        width: 280
+        appController: mockApp
+    }
+
+    IncomingCallCard {
+        id: incomingCallProbe
+        appController: mockApp
+    }
+
+    ThreadInspector {
+        id: threadInspectorProbe
+        visible: false
+        width: 340
+        height: 520
+        appController: mockApp
     }
 
     // Sticky-bottom timeline probe matching MessengerShell.qml resize semantics
@@ -699,6 +766,41 @@ Item {
             avatarSecurityProbe.mxcUri = "mxc://alkem.io/avatar-123"
             compare(avatarSecurityProbe.resolvedSource,
                     "image://alkemio-media/mxc%3A%2F%2Falkem.io%2Favatar-123")
+        }
+
+        function test_slice6_calls_stage_minimized_incoming_and_thread_inspector() {
+            // 1. Single Call Surface invariant: Hidden -> Stage -> Minimized -> Hidden
+            mockApp.callSurfaceMode = "hidden"
+            compare(callStageProbe.visible, false)
+            compare(minimizedCallProbe.visible, false)
+
+            mockApp.hasActiveCall = true
+            mockApp.callSurfaceMode = "stage"
+            compare(callStageProbe.visible, true)
+            compare(minimizedCallProbe.visible, false)
+
+            mockApp.minimizeCallStage()
+            compare(callStageProbe.visible, false)
+            compare(minimizedCallProbe.visible, true)
+
+            mockApp.leaveCall()
+            compare(callStageProbe.visible, false)
+            compare(minimizedCallProbe.visible, false)
+
+            // 2. Incoming Call card visibility + Decline
+            mockApp.hasIncomingCall = true
+            compare(incomingCallProbe.visible, true)
+            mockApp.declineIncomingCall()
+            compare(incomingCallProbe.visible, false)
+
+            // 3. Rich Thread Inspector header subtitle formatting
+            mockApp.selectedRoomTitle = "Product Design & Launch"
+            threadInspectorProbe.visible = true
+            const title = findChild(threadInspectorProbe, "threadHeaderTitle")
+            const sub = findChild(threadInspectorProbe, "threadHeaderSubtitle")
+            compare(title.text, ClarityStrings.inspectorThread)
+            compare(sub.text, "in Product Design & Launch · 3 replies")
+            threadInspectorProbe.visible = false
         }
     }
 }

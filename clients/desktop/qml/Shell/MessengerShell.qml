@@ -75,6 +75,59 @@ Item {
         }
     }
 
+    function showVisualQaCallStageGrid() {
+        if (!root.appController) return
+        root.appController.activeNavSection = "chats"
+        root.appController.selectRoom("room-core-team")
+        root.appController.joinRoomCall("room-core-team", false)
+        root.appController.setCallElapsedSecondsForDemo(258)
+    }
+
+    function showVisualQaCallStageShareFocus() {
+        if (!root.appController) return
+        root.appController.activeNavSection = "chats"
+        root.appController.selectRoom("room-core-team")
+        root.appController.joinRoomCall("room-core-team", false)
+        root.appController.setCallElapsedSecondsForDemo(402)
+        root.appController.startScreenShare("screen-1", "Primary Display (2560 × 1440)", true, true, "text")
+    }
+
+    function showVisualQaCallMinimizedAndIncoming() {
+        if (!root.appController) return
+        root.appController.activeNavSection = "chats"
+        root.appController.selectRoom("room-core-team")
+        root.appController.joinRoomCall("room-core-team", false)
+        root.appController.setCallElapsedSecondsForDemo(194)
+        root.appController.minimizeCallStage()
+        root.appController.selectRoom("room-maya")
+        root.appController.triggerIncomingCall(
+            "room-sofia", "Sofia Morales", "Sofia Morales", "SM", 4, true)
+    }
+
+    function showVisualQaRichThread() {
+        if (!root.appController) return
+        root.appController.activeNavSection = "chats"
+        root.appController.selectRoom("room-core-team")
+        root.appController.openThread("msg-core-2")
+    }
+
+    function showVisualQaComposerEmojiMentions() {
+        if (!root.appController) return
+        root.appController.activeNavSection = "chats"
+        root.appController.selectRoom("room-core-team")
+        qaComposerTimer.restart()
+    }
+
+    Timer {
+        id: qaComposerTimer
+        interval: 90
+        repeat: false
+        onTriggered: {
+            mainComposer.triggerMentionForQa("Hey @")
+            mainComposer.openEmojiPickerForQa()
+        }
+    }
+
     function showVisualQaGroupInfo() {
         if (root.appController) {
             root.appController.activeNavSection = "chats"
@@ -187,7 +240,7 @@ Item {
                         active: root.appController && root.appController.activeNavSection === "notifications"
                         cornerRadius: ClarityTokens.radius_r10
                         iconSource: ClarityIcons.navActivity
-                        accessibleLabel: ClarityStrings.feedTitle
+                        accessibleLabel: ClarityStrings.a11yOpenNotifications
                         onClicked: if (root.appController) root.appController.activeNavSection = "notifications"
                     }
 
@@ -208,7 +261,7 @@ Item {
                     Layout.alignment: Qt.AlignHCenter
                     variant: "icon"
                     iconSource: ClarityIcons.navSettings
-                    accessibleLabel: ClarityStrings.navSettings
+                    accessibleLabel: ClarityStrings.a11yOpenSettings
                     onClicked: root.openSettings("general")
                 }
 
@@ -245,7 +298,7 @@ Item {
                         hoverEnabled: true
                         cursorShape: Qt.PointingHandCursor
                         Accessible.role: Accessible.Button
-                        Accessible.name: ClarityStrings.profileEdit
+                        Accessible.name: ClarityStrings.a11yEditProfile
                         onClicked: root.openProfileEditor()
                     }
                 }
@@ -403,6 +456,8 @@ Item {
                         Layout.fillWidth: true
                         Layout.fillHeight: true
                         clip: true
+                        Accessible.role: Accessible.List
+                        Accessible.name: ClarityStrings.a11yChatList
                         topMargin: ClarityTokens.space_s4
                         bottomMargin: ClarityTokens.space_s8
                         model: root.appController ? root.appController.rooms : null
@@ -617,6 +672,14 @@ Item {
                             }
                         }
                     }
+
+                    // Compact Minimized Call Card pinned to bottom of chat sidebar (survives room switches)
+                    MinimizedCallCard {
+                        objectName: "sidebarMinimizedCallCard"
+                        Layout.fillWidth: true
+                        Layout.margins: visible ? ClarityTokens.space_s8 : 0
+                        appController: root.appController
+                    }
                 }
             }
 
@@ -674,24 +737,30 @@ Item {
                             }
 
                             ClarityButton {
-                                visible: root.appController && !root.appController.selectedRoomIsAi && !root.appController.selectedRoomHasActiveCall
+                                objectName: "headerVoiceCallBtn"
+                                visible: root.appController && root.appController.selectedRoomCanStartCall &&
+                                         (!root.appController.selectedRoomHasActiveCall || (root.appController.hasActiveCall && root.appController.callRoomId === root.appController.selectedRoomId))
                                 variant: "icon"
                                 iconSource: ClarityIcons.callPhone
-                                accessibleLabel: ClarityStrings.headerVoiceCall
+                                accessibleLabel: ClarityStrings.a11yStartVoiceCall
+                                onClicked: if (root.appController) root.appController.startVoiceCall()
                             }
 
                             ClarityButton {
-                                visible: root.appController && !root.appController.selectedRoomIsAi && !root.appController.selectedRoomHasActiveCall
+                                objectName: "headerVideoCallBtn"
+                                visible: root.appController && root.appController.selectedRoomCanStartCall &&
+                                         (!root.appController.selectedRoomHasActiveCall || (root.appController.hasActiveCall && root.appController.callRoomId === root.appController.selectedRoomId))
                                 variant: "icon"
                                 iconSource: ClarityIcons.callVideo
-                                accessibleLabel: ClarityStrings.headerVideoCall
+                                accessibleLabel: ClarityStrings.a11yStartVideoCall
+                                onClicked: if (root.appController) root.appController.startVideoCall()
                             }
 
                             ClarityButton {
                                 variant: "icon"
                                 iconSource: ClarityIcons.actionSearch
                                 active: root.appController && root.appController.inspectorMode === "search"
-                                accessibleLabel: ClarityStrings.headerSearchInChat
+                                accessibleLabel: ClarityStrings.a11ySearchInChat
                                 onClicked: if (root.appController) root.appController.toggleInspector("search")
                             }
 
@@ -699,7 +768,7 @@ Item {
                                 variant: "icon"
                                 iconSource: ClarityIcons.messageInfo
                                 active: root.appController && root.appController.inspectorMode === "info"
-                                accessibleLabel: ClarityStrings.headerChatInfo
+                                accessibleLabel: ClarityStrings.a11yToggleInspector
                                 onClicked: if (root.appController) root.appController.toggleInspector("info")
                             }
                         }
@@ -713,9 +782,12 @@ Item {
                         }
                     }
 
-                    // Calm 36 px Active Call Strip (10% success tint)
+                    // Calm 36 px Active Call Strip (ONLY shown when NOT already joined to this room's call & Stage is hidden)
                     Rectangle {
-                        visible: root.appController && root.appController.selectedRoomHasActiveCall
+                        objectName: "roomHeaderCallBanner"
+                        visible: Boolean(root.appController && root.appController.selectedRoomHasActiveCall &&
+                                         root.appController.callSurfaceMode !== "stage" &&
+                                         !(root.appController.hasActiveCall && root.appController.callRoomId === root.appController.selectedRoomId))
                         Layout.fillWidth: true
                         Layout.preferredHeight: 36
                         color: Qt.rgba(ClarityTokens.success.r, ClarityTokens.success.g, ClarityTokens.success.b, 0.10)
@@ -745,6 +817,11 @@ Item {
                                 variant: "secondary"
                                 implicitHeight: 26
                                 text: "Join"
+                                onClicked: {
+                                    if (root.appController) {
+                                        root.appController.joinRoomCall(root.appController.selectedRoomId, false)
+                                    }
+                                }
                             }
                         }
 
@@ -768,6 +845,8 @@ Item {
                             anchors.fill: parent
                             clip: true
                             cacheBuffer: 1600
+                            Accessible.role: Accessible.List
+                            Accessible.name: ClarityStrings.a11yMessageTimeline
                             topMargin: ClarityTokens.space_s12
                             bottomMargin: 0
                             footer: Item { width: 1; height: ClarityTokens.space_s16 }
@@ -1162,6 +1241,10 @@ Item {
                             onReactionPicked: (messageId, emoji) => {
                                 if (root.appController) root.appController.toggleReaction(messageId, emoji)
                             }
+                            onAddReactionRequested: (messageId, anchorItem) => {
+                                reactionEmojiPicker.targetMessageId = messageId
+                                reactionEmojiPicker.openPicker(anchorItem)
+                            }
                             onReplyRequested: (messageId) => {
                                 if (!root.appController) return
                                 const info = root.appController.timeline.messageInfo(messageId)
@@ -1169,6 +1252,9 @@ Item {
                                     root.appController.startReply(info.messageId, info.senderName || "", info.bodyPlain || "")
                                     mainComposer.focusInput()
                                 }
+                            }
+                            onThreadRequested: (messageId) => {
+                                if (root.appController) root.appController.openThread(messageId)
                             }
                             onMoreRequested: (messageId, anchorItem) => {
                                 if (!root.appController) return
@@ -1229,12 +1315,20 @@ Item {
                                     }
 
                                     ClarityButton {
+                                        id: moreMenuEmojiBtn
                                         variant: "icon"
                                         implicitWidth: 30
                                         implicitHeight: 30
                                         iconSource: ClarityIcons.actionPlus
-                                        accessibleLabel: ClarityStrings.timelineReactionsAdd
-                                        onClicked: messageMoreMenu.close()
+                                        accessibleLabel: ClarityStrings.a11yChooseEmoji
+                                        onClicked: {
+                                            const mid = messageMoreMenu.targetInfo.messageId || ""
+                                            messageMoreMenu.close()
+                                            if (mid.length > 0) {
+                                                reactionEmojiPicker.targetMessageId = mid
+                                                reactionEmojiPicker.openPicker(timelineListView)
+                                            }
+                                        }
                                     }
                                 }
 
@@ -1295,9 +1389,9 @@ Item {
                 }
             }
 
-            // 4. Optional Collapsible Trailing Inspector (Distinct 1-on-1 Contact Info vs Group Info)
+            // 4. Optional Collapsible Trailing Inspector (Contact Info / Group Info OR Rich Thread)
             ChatInfoInspector {
-                visible: root.inspectorOpen
+                visible: root.inspectorOpen && (!root.appController || root.appController.inspectorMode !== "thread")
                 SplitView.minimumWidth: ClarityTokens.layout_inspectorMinWidth
                 SplitView.preferredWidth: ClarityTokens.layout_inspectorDefaultWidth
                 SplitView.maximumWidth: ClarityTokens.layout_inspectorMaxWidth
@@ -1314,6 +1408,56 @@ Item {
                         timelineListView.positionViewAtIndex(idx, ListView.Center)
                     }
                 }
+            }
+
+            ThreadInspector {
+                objectName: "threadInspectorPane"
+                visible: Boolean(root.appController && root.appController.inspectorMode === "thread")
+                SplitView.minimumWidth: ClarityTokens.layout_inspectorMinWidth
+                SplitView.preferredWidth: ClarityTokens.layout_inspectorDefaultWidth
+                SplitView.maximumWidth: ClarityTokens.layout_inspectorMaxWidth
+                SplitView.fillHeight: true
+                appController: root.appController
+                onOpenLightboxRequested: (items, idx) => root.openLightboxRequested(items, idx)
+            }
+        }
+    }
+
+    // Full-window Calls Stage overlay (Single Call Surface via Rust resolve_call_surface)
+    CallStage {
+        id: callStageOverlay
+        objectName: "callStageOverlay"
+        anchors.fill: parent
+        appController: root.appController
+        onOpenScreenSharePickerRequested: screenSharePicker.openPicker()
+    }
+
+    // Floating top-right Incoming Call Card
+    IncomingCallCard {
+        id: incomingCallCard
+        objectName: "incomingCallCard"
+        anchors.top: parent.top
+        anchors.right: parent.right
+        anchors.topMargin: ClarityTokens.space_s16
+        anchors.rightMargin: ClarityTokens.space_s16
+        appController: root.appController
+    }
+
+    // 2-Step Capability-Flagged Screen Share Picker Dialog
+    ScreenSharePickerDialog {
+        id: screenSharePicker
+        objectName: "screenSharePickerDialog"
+        appController: root.appController
+    }
+
+    // Full 2,295-emoji Rust Catalog picker for message reactions
+    EmojiPickerPopover {
+        id: reactionEmojiPicker
+        property string targetMessageId: ""
+        appController: root.appController
+        onEmojiSelected: (emoji) => {
+            if (root.appController && targetMessageId.length > 0 && emoji.length > 0) {
+                root.appController.toggleReaction(targetMessageId, emoji)
             }
         }
     }

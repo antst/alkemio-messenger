@@ -58,6 +58,11 @@ int main(int argc, char *argv[]) {
                             scene == QLatin1String("profile-edit-avatar") ||
                             scene == QLatin1String("inspector-shared-media") ||
                             scene == QLatin1String("inspector-shared-links") ||
+                            scene == QLatin1String("call-stage-grid") ||
+                            scene == QLatin1String("call-stage-share-focus") ||
+                            scene == QLatin1String("call-minimized-incoming") ||
+                            scene == QLatin1String("inspector-rich-thread") ||
+                            scene == QLatin1String("composer-emoji-mentions") ||
                             scene == QLatin1String("notifications-feed") ||
                             scene == QLatin1String("contact-info") ||
                             scene == QLatin1String("group-info") ||

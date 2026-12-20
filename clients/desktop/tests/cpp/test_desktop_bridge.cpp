@@ -1229,6 +1229,163 @@ private slots:
         QVERIFY(!(QFileInfo(stagedEvil).permissions() & QFileDevice::ExeOwner));
     }
 
+    void slice6SingleCallSurfacePolicyParticipantNormalizationAndAiGating() {
+        auto backend = std::make_unique<MockAlkemioBackend>(true);
+        auto platform = std::make_unique<StubPlatformShim>();
+        auto *notifPtr = platform->notifierRaw;
+        AlkemioController ctrl(std::move(backend), std::move(platform));
+        ctrl.bootstrap();
+
+        // 1. AI chat MUST block starting calls via Rust `can_start_call_in_room`.
+        ctrl.selectRoom(QStringLiteral("room-ai"));
+        QCOMPARE(ctrl.selectedRoomCanStartCall(), false);
+        ctrl.startVoiceCall();
+        QCOMPARE(ctrl.hasActiveCall(), false);
+        QCOMPARE(ctrl.callSurfaceMode(), QStringLiteral("hidden"));
+
+        // 2. Group chat allows calls; joining opens single Stage surface.
+        ctrl.selectRoom(QStringLiteral("room-core-team"));
+        QCOMPARE(ctrl.selectedRoomCanStartCall(), true);
+        ctrl.startVoiceCall();
+        QCOMPARE(ctrl.hasActiveCall(), true);
+        QCOMPARE(ctrl.callSurfaceMode(), QStringLiteral("stage"));
+        QCOMPARE(ctrl.callLayoutMode(), QStringLiteral("grid"));
+        QVERIFY(ctrl.callGridColumns() >= 1);
+
+        // Local participant name is ALWAYS normalized to "You" via Rust.
+        const QVariantList parts = ctrl.callParticipantsVariant();
+        QVERIFY(parts.size() >= 2);
+        bool sawLocalYou = false;
+        for (const auto &v : parts) {
+            const QVariantMap m = v.toMap();
+            if (m.value(QStringLiteral("isLocal")).toBool()) {
+                QCOMPARE(m.value(QStringLiteral("displayName")).toString(), QStringLiteral("You"));
+                sawLocalYou = true;
+            }
+        }
+        QVERIFY(sawLocalYou);
+
+        // Elapsed duration formatted by Rust `format_call_elapsed_duration`.
+        ctrl.setCallElapsedSecondsForDemo(258);
+        QCOMPARE(ctrl.callElapsedText(), QStringLiteral("04:18"));
+
+        // 3. Screen share transitions cleanly to ShareFocus, stopping returns to Grid.
+        ctrl.startScreenShare(QStringLiteral("screen-1"), QStringLiteral("Primary Display"),
+                              true, true, QStringLiteral("text"));
+        QCOMPARE(ctrl.callScreenSharing(), true);
+        QCOMPARE(ctrl.callLayoutMode(), QStringLiteral("share_focus"));
+        QCOMPARE(ctrl.callSharingSourceTitle(), QStringLiteral("Primary Display"));
+        ctrl.stopScreenShare();
+        QCOMPARE(ctrl.callScreenSharing(), false);
+        QCOMPARE(ctrl.callLayoutMode(), QStringLiteral("grid"));
+
+        // 4. Minimize -> single MinimizedCard surface surviving room switch -> Expand -> Stage -> Leave -> Hidden.
+        ctrl.minimizeCallStage();
+        QCOMPARE(ctrl.callSurfaceMode(), QStringLiteral("minimized"));
+        ctrl.selectRoom(QStringLiteral("room-maya"));
+        QCOMPARE(ctrl.hasActiveCall(), true);
+        QCOMPARE(ctrl.callSurfaceMode(), QStringLiteral("minimized"));
+        ctrl.expandCallStage();
+        QCOMPARE(ctrl.callSurfaceMode(), QStringLiteral("stage"));
+        ctrl.leaveCall();
+        QCOMPARE(ctrl.hasActiveCall(), false);
+        QCOMPARE(ctrl.callSurfaceMode(), QStringLiteral("hidden"));
+
+        // 5. Incoming call triggers OS notification + floating card; Accept joins cleanly.
+        notifPtr->shownNotifications.clear();
+        ctrl.triggerIncomingCall(QStringLiteral("room-sofia"), QStringLiteral("Sofia Morales"),
+                                 QStringLiteral("Sofia Morales"), QStringLiteral("SM"), 4, true);
+        QCOMPARE(ctrl.hasIncomingCall(), true);
+        QCOMPARE(notifPtr->shownNotifications.size(), 1);
+        ctrl.acceptIncomingCall(true);
+        QCOMPARE(ctrl.hasIncomingCall(), false);
+        QCOMPARE(ctrl.hasActiveCall(), true);
+        QCOMPARE(ctrl.callRoomId(), QStringLiteral("room-sofia"));
+        QCOMPARE(ctrl.callCameraEnabled(), true);
+    }
+
+    void slice6RustEmojiCatalogShortcodeAndMentionRanker() {
+        auto backend = std::make_unique<MockAlkemioBackend>(true);
+        auto platform = std::make_unique<StubPlatformShim>();
+        AlkemioController ctrl(std::move(backend), std::move(platform));
+        ctrl.bootstrap();
+        ctrl.selectRoom(QStringLiteral("room-core-team"));
+
+#ifdef ALKEMIO_HAS_CPP_BRIDGE
+        // 1. Real 2,295-emoji Rust catalog
+        const QStringList cats = ctrl.emojiCategories();
+        QVERIFY2(cats.size() >= 8, "Expected full Rust emoji categories");
+        const QVariantList smileys = ctrl.emojisInCategory(cats.first());
+        QVERIFY(smileys.size() > 20);
+        const QVariantList rockets = ctrl.searchEmojis(QStringLiteral("rocket"), 12);
+        QVERIFY(!rockets.isEmpty());
+        bool foundRocket = false;
+        for (const auto &r : rockets) {
+            if (r.toMap().value(QStringLiteral("emoji")).toString() == QStringLiteral("\U0001F680")) {
+                foundRocket = true;
+            }
+        }
+        QVERIFY(foundRocket);
+
+        // 2. Rust :shortcode: trailing query + replacement
+        const QVariantMap sc = ctrl.trailingEmojiShortcode(QStringLiteral("Ship it :rock"));
+        QCOMPARE(sc.value(QStringLiteral("hasQuery")).toBool(), true);
+        QCOMPARE(sc.value(QStringLiteral("query")).toString(), QStringLiteral("rock"));
+        const QString replacedEmoji = ctrl.applyEmojiShortcode(
+            QStringLiteral("Ship it :rock"), 13, QStringLiteral("\U0001F680"));
+        QCOMPARE(replacedEmoji, QStringLiteral("Ship it \U0001F680 "));
+
+        // 3. Rust @mention query + ranking + UTF-8 byte replacement
+        const QVariantMap mRes = ctrl.trailingMentionSuggestions(QStringLiteral("Hey @ma"), 8);
+        QCOMPARE(mRes.value(QStringLiteral("hasQuery")).toBool(), true);
+        const QVariantList cands = mRes.value(QStringLiteral("candidates")).toList();
+        QVERIFY(!cands.isEmpty());
+        QCOMPARE(cands.first().toMap().value(QStringLiteral("displayName")).toString(), QStringLiteral("Maya Lin"));
+        const QString replacedMention = ctrl.applyMentionSuggestion(
+            QStringLiteral("Hey @ma"), 7,
+            cands.first().toMap().value(QStringLiteral("insertLabel")).toString(),
+            mRes.value(QStringLiteral("startByte")).toInt());
+        QVERIFY(replacedMention.startsWith(QStringLiteral("Hey @Maya")));
+#endif
+    }
+
+    void slice6RichThreadRepliesAndSharedOpenStagingCleanup() {
+        auto backend = std::make_unique<MockAlkemioBackend>(true);
+        auto platform = std::make_unique<StubPlatformShim>();
+        AlkemioController ctrl(std::move(backend), std::move(platform));
+        ctrl.bootstrap();
+        ctrl.selectRoom(QStringLiteral("room-core-team"));
+
+        // 1. Rich thread replies with inline image, PDF file, and reactions
+        ctrl.openThread(QStringLiteral("msg-core-2"));
+        QCOMPARE(ctrl.inspectorMode(), QStringLiteral("thread"));
+        QCOMPARE(ctrl.threadReplies()->rowCount(), 3);
+        QCOMPARE(ctrl.threadReplies()->data(ctrl.threadReplies()->index(0, 0), TimelineModel::MediaKindRole).toString(),
+                 QStringLiteral("image"));
+        QCOMPARE(ctrl.threadReplies()->data(ctrl.threadReplies()->index(1, 0), TimelineModel::MediaKindRole).toString(),
+                 QStringLiteral("file"));
+
+        ctrl.sendThreadReply(QStringLiteral("Verified on Wayland and Windows!"));
+        QCOMPARE(ctrl.threadReplies()->rowCount(), 4);
+
+        // 2. Staged CacheLocation/shared-open/ files are pruned cleanly on sign-out!
+        QTemporaryDir tempDir;
+        QVERIFY(tempDir.isValid());
+        const QString srcFile = tempDir.filePath(QStringLiteral("doc.pdf"));
+        QFile f(srcFile);
+        QVERIFY(f.open(QIODevice::WriteOnly));
+        f.write("%PDF-1.7");
+        f.close();
+
+        bool safe = false;
+        const QString staged = AlkemioController::stageSharedFileForOpen(srcFile, QStringLiteral("doc.pdf"), &safe);
+        QVERIFY(safe && QFile::exists(staged));
+        QVERIFY(QDir(AlkemioController::sharedOpenStagingRoot()).exists());
+
+        ctrl.signOut();
+        QTRY_VERIFY_WITH_TIMEOUT(!QDir(AlkemioController::sharedOpenStagingRoot()).exists(), 3000);
+    }
+
 #ifdef Q_OS_LINUX
     void linuxSecureStoreFallbackAndAutostartRoundTrip() {
         QTemporaryDir tempDir;

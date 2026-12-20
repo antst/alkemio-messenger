@@ -57,6 +57,16 @@ public:
         return {};
     }
     virtual QVector<TimelineItemDto> cachedTimeline(const QString &roomId) const = 0;
+    virtual QVector<TimelineItemDto> cachedThreadReplies(const QString & /*roomId*/,
+                                                         const QString & /*rootMessageId*/) const {
+        return {};
+    }
+    virtual void sendThreadReply(const QString &roomId,
+                                 const QString &rootMessageId,
+                                 const QString &plainText,
+                                 std::function<void(BackendResult<TimelineItemDto>)> cb) {
+        sendTextMessage(roomId, plainText, rootMessageId, std::move(cb));
+    }
     virtual QVector<RoomMemberDto> cachedMembers(const QString &roomId) const = 0;
     virtual void refreshMembers(const QString & /*roomId*/) {}
 
