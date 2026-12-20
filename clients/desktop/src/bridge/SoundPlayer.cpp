@@ -43,7 +43,7 @@ void SoundPlayer::play(NotificationSound sound) {
     }
     if (!m_effect) {
         m_effect = std::make_unique<QSoundEffect>(this);
-        m_effect->setVolume(0.55);
+        m_effect->setVolume(0.55f);
     }
     m_effect->setSource(url);
     m_effect->play();

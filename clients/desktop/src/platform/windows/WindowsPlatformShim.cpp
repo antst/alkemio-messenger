@@ -9,8 +9,8 @@
 #include <QStyleHints>
 #include <QSystemTrayIcon>
 #include <QWindow>
-#include <dwmapi.h>
 #include <windows.h>
+#include <dwmapi.h>
 #include <wincred.h>
 
 namespace alkemio::platform {

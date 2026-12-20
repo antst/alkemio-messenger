@@ -131,6 +131,10 @@ if(UNIX AND NOT APPLE)
         target_link_libraries(alkemio_desktop_core PUBLIC PkgConfig::LIBPIPEWIRE)
     endif()
 elseif(WIN32)
+    target_compile_definitions(alkemio_desktop_core PUBLIC
+        NOMINMAX
+        WIN32_LEAN_AND_MEAN
+    )
     target_link_libraries(alkemio_desktop_core PUBLIC
         advapi32
         dwmapi
