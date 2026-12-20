@@ -6181,6 +6181,7 @@ impl LocalStore {
 
     /// Counts cached shared Media (images/videos), Files (files/audio), and external Links in a
     /// room using the lock-free WAL read connection inside a single deferred read transaction.
+    /// Uses SQL-side `LIKE` prefiltering so plain-text messages without URLs skip JSON decoding.
     pub fn room_shared_content_counts(&self, room_id: RoomId) -> DomainResult<SharedContentCounts> {
         let mut conn = self.lock_read()?;
         let tx = conn.transaction().map_err(sql_err)?;
@@ -6188,7 +6189,14 @@ impl LocalStore {
         {
             let mut stmt = tx
                 .prepare_cached(
-                    "SELECT item_json FROM messages WHERE room_id = ?1 ORDER BY timestamp_ms DESC",
+                    "SELECT item_json FROM messages \
+                     WHERE room_id = ?1 \
+                       AND (item_json LIKE '%\"Image\"%' \
+                            OR item_json LIKE '%\"Video\"%' \
+                            OR item_json LIKE '%\"File\"%' \
+                            OR item_json LIKE '%\"Audio\"%' \
+                            OR item_json LIKE '%http%') \
+                     ORDER BY timestamp_ms DESC",
                 )
                 .map_err(sql_err)?;
             let rows = stmt
@@ -6233,6 +6241,11 @@ impl LocalStore {
 
     /// Returns newest-first paged shared Media, Files, or Links for a room using the lock-free
     /// WAL read connection inside a single deferred read transaction.
+    ///
+    /// Boundary-safe pagination: once `limit` items have been collected, finishes emitting all
+    /// remaining items sharing the exact same `timestamp_ms` as the boundary item (including all
+    /// remaining links in the same message and any sibling same-timestamp messages), so the next
+    /// page's strict `timestamp_ms < last.timestamp_ms` cursor never drops items across pages.
     pub fn list_room_shared_content(
         &self,
         room_id: RoomId,
@@ -6247,27 +6260,44 @@ impl LocalStore {
         let tx = conn.transaction().map_err(sql_err)?;
         let mut results: Vec<SharedContentItem> = Vec::with_capacity(limit.min(64));
         let mut sender_ids: Vec<ActorId> = Vec::new();
+        let sql = match kind {
+            SharedContentKind::Media => {
+                "SELECT item_json FROM messages \
+                 WHERE room_id = ?1 AND (?2 IS NULL OR timestamp_ms < ?2) \
+                   AND (item_json LIKE '%\"Image\"%' OR item_json LIKE '%\"Video\"%') \
+                 ORDER BY timestamp_ms DESC, id DESC"
+            }
+            SharedContentKind::Files => {
+                "SELECT item_json FROM messages \
+                 WHERE room_id = ?1 AND (?2 IS NULL OR timestamp_ms < ?2) \
+                   AND (item_json LIKE '%\"File\"%' OR item_json LIKE '%\"Audio\"%') \
+                 ORDER BY timestamp_ms DESC, id DESC"
+            }
+            SharedContentKind::Links => {
+                "SELECT item_json FROM messages \
+                 WHERE room_id = ?1 AND (?2 IS NULL OR timestamp_ms < ?2) \
+                   AND item_json LIKE '%http%' \
+                 ORDER BY timestamp_ms DESC, id DESC"
+            }
+        };
         {
-            let mut stmt = tx
-                .prepare_cached(
-                    "SELECT item_json FROM messages \
-                     WHERE room_id = ?1 AND (?2 IS NULL OR timestamp_ms < ?2) \
-                     ORDER BY timestamp_ms DESC, id DESC",
-                )
-                .map_err(sql_err)?;
+            let mut stmt = tx.prepare_cached(sql).map_err(sql_err)?;
             let rows = stmt
                 .query_map(params![room_id.0.to_string(), before_ts_ms], |r| {
                     r.get::<_, String>(0)
                 })
                 .map_err(sql_err)?;
+            let mut boundary_ts_ms: Option<i64> = None;
             for row in rows {
-                if results.len() >= limit {
-                    break;
-                }
                 let raw = row.map_err(sql_err)?;
                 let Ok(item) = serde_json::from_str::<TimelineItem>(&raw) else {
                     continue;
                 };
+                if let Some(boundary_ts) = boundary_ts_ms
+                    && item.timestamp_ms < boundary_ts
+                {
+                    break;
+                }
                 match (kind, &item.content) {
                     (SharedContentKind::Media, MessageContent::Image { caption, media }) => {
                         sender_ids.push(item.sender_id);
@@ -6382,10 +6412,9 @@ impl LocalStore {
                             MessageContent::Call(_) | MessageContent::Redacted => None,
                         };
                         if let Some(body) = maybe_body {
+                            // Emit ALL links from this message so pagination on `timestamp_ms`
+                            // never truncates mid-message and drops trailing links.
                             for (url, domain) in extract_shared_links(body) {
-                                if results.len() >= limit {
-                                    break;
-                                }
                                 sender_ids.push(item.sender_id);
                                 results.push(SharedContentItem {
                                     message_id: item.id,
@@ -6414,6 +6443,9 @@ impl LocalStore {
                         }
                     }
                     _ => {}
+                }
+                if boundary_ts_ms.is_none() && results.len() >= limit {
+                    boundary_ts_ms = results.last().map(|r| r.timestamp_ms);
                 }
             }
         }
@@ -16633,5 +16665,46 @@ mod tests {
             .list_room_shared_content(room_id, SharedContentKind::Media, Some(1_000), 20)
             .unwrap();
         assert!(older_media.is_empty());
+
+        // Boundary-safe pagination: a message with 3 links at ts=5_000 plus an older link at
+        // ts=4_000 MUST NOT drop links 2 & 3 when `limit = 2`!
+        let mut older_link = sample_sent(
+            room_id,
+            MessageId(Uuid::new_v4()),
+            "Older https://alkem.io/older",
+        );
+        older_link.timestamp_ms = 4_000;
+        store.upsert_message(&older_link).unwrap();
+
+        let mut multi_link = sample_sent(
+            room_id,
+            MessageId(Uuid::new_v4()),
+            "Multi https://alkem.io/one https://alkem.io/two https://alkem.io/three",
+        );
+        multi_link.timestamp_ms = 5_000;
+        store.upsert_message(&multi_link).unwrap();
+
+        let page1 = store
+            .list_room_shared_content(room_id, SharedContentKind::Links, None, 2)
+            .unwrap();
+        assert_eq!(
+            page1.len(),
+            3,
+            "must finish all 3 links at boundary ts=5000"
+        );
+        let page2 = store
+            .list_room_shared_content(
+                room_id,
+                SharedContentKind::Links,
+                Some(page1.last().unwrap().timestamp_ms),
+                2,
+            )
+            .unwrap();
+        assert_eq!(page2.len(), 2, "must return ts=4000 and ts=3000 links");
+        assert_eq!(page2[0].url.as_deref(), Some("https://alkem.io/older"));
+        assert_eq!(
+            page2[1].url.as_deref(),
+            Some("https://alkem.io/hub/climate")
+        );
     }
 }

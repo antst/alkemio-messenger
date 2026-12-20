@@ -906,7 +906,7 @@ impl AlkemioGraphqlClient {
             allowed_mime: Vec<String>,
         }
 
-        let clean_name = sanitize_upload_filename(display_name);
+        let clean_name = sanitize_upload_filename(display_name, mime_trimmed);
         let data: Data = self
             .execute(
                 MUTATION,
@@ -958,7 +958,7 @@ impl AlkemioGraphqlClient {
         };
         let target_url = Url::parse(&target_str)
             .map_err(|e| DomainError::Protocol(format!("invalid upload target URL: {e}")))?;
-        let clean_name = sanitize_upload_filename(filename);
+        let clean_name = sanitize_upload_filename(filename, mime.trim());
         let disposition = format!("attachment; filename=\"{clean_name}\"");
 
         let resp = self
@@ -1523,7 +1523,7 @@ fn extract_avatar_file_id(facets: &[WireAboutFacet]) -> Option<Uuid> {
     Uuid::parse_str(raw).ok()
 }
 
-fn sanitize_upload_filename(raw: &str) -> String {
+fn sanitize_upload_filename(raw: &str, mime_type: &str) -> String {
     let cleaned: String = raw
         .trim()
         .chars()
@@ -1532,7 +1532,13 @@ fn sanitize_upload_filename(raw: &str) -> String {
         .collect();
     let trimmed = cleaned.trim();
     if trimmed.is_empty() {
-        "avatar.png".to_string()
+        let ext = match mime_type.trim().to_ascii_lowercase().as_str() {
+            "image/jpeg" | "image/jpg" => "jpg",
+            "image/webp" => "webp",
+            "image/gif" => "gif",
+            _ => "png",
+        };
+        format!("avatar.{ext}")
     } else {
         trimmed.to_string()
     }
