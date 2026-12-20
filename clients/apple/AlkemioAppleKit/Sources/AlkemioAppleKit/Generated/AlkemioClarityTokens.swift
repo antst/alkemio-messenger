@@ -106,6 +106,12 @@ public enum ClarityTokens {
             highContrastLight: (0.0431, 0.4471, 0.5216, 0.2200),
             highContrastDark: (0.1804, 0.7686, 0.8549, 0.3200)
         )
+        public static let surfaceOwn: Color = ClarityTokens.adaptiveColor(
+            light: (0.9333, 0.9608, 0.9647, 1.0000),
+            dark: (0.1176, 0.1843, 0.2039, 1.0000),
+            highContrastLight: (0.9020, 0.9333, 0.9412, 1.0000),
+            highContrastDark: (0.1176, 0.1961, 0.2196, 1.0000)
+        )
         public static let surfaceStage: Color = ClarityTokens.adaptiveColor(
             light: (0.0549, 0.0588, 0.0667, 1.0000),
             dark: (0.0549, 0.0588, 0.0667, 1.0000),
@@ -299,6 +305,14 @@ public enum ClarityTokens {
         public static let inspectorMaxWidth: CGFloat = 420
         public static let headerHeight: CGFloat = 52
         public static let timelineHorizontalPadding: CGFloat = 20
+        public static let timelineParagraphGap: CGFloat = 4
+        public static let timelineBurstGapDesktop: CGFloat = 8
+        public static let timelineBurstGapMobile: CGFloat = 10
+        public static let timelineTurnGapDesktop: CGFloat = 16
+        public static let timelineTurnGapMobile: CGFloat = 20
+        public static let timelineOwnPanelPaddingDesktop: CGFloat = 8
+        public static let timelineOwnPanelPaddingMobile: CGFloat = 10
+        public static let timelineOwnPanelBleed: CGFloat = 8
         public static let textMeasure: CGFloat = 680
         public static let mediaMaxWidth: CGFloat = 420
         public static let mediaMaxHeight: CGFloat = 320
