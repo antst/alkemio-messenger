@@ -120,17 +120,19 @@ public:
     bool isEnabled() const override {
         QSettings reg(QStringLiteral("HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Run"),
                       QSettings::NativeFormat);
-        return reg.contains(QStringLiteral("Alkemio"));
+        return reg.contains(QStringLiteral("Alkemio Messenger")) || reg.contains(QStringLiteral("Alkemio"));
     }
 
     bool setEnabled(bool enabled) override {
         QSettings reg(QStringLiteral("HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Run"),
                       QSettings::NativeFormat);
         if (enabled) {
+            reg.remove(QStringLiteral("Alkemio"));
             const QString nativeExe = QDir::toNativeSeparators(QCoreApplication::applicationFilePath());
-            reg.setValue(QStringLiteral("Alkemio"),
+            reg.setValue(QStringLiteral("Alkemio Messenger"),
                          QStringLiteral("\"%1\" --minimized").arg(nativeExe));
         } else {
+            reg.remove(QStringLiteral("Alkemio Messenger"));
             reg.remove(QStringLiteral("Alkemio"));
         }
         reg.sync();

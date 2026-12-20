@@ -1,6 +1,6 @@
 [Desktop Entry]
 Type=Application
-Name=Alkemio
+Name=Alkemio Messenger
 GenericName=Messenger
 Comment=Fast, calm messaging for Alkemio people and communities
 Exec=alkemio-desktop %u

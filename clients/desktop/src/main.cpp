@@ -31,6 +31,7 @@ int main(int argc, char *argv[]) {
     QApplication app(argc, argv);
     app.setOrganizationName(QStringLiteral("Alkemio"));
     app.setApplicationName(QStringLiteral("Alkemio"));
+    app.setApplicationDisplayName(QStringLiteral("Alkemio Messenger"));
     app.setDesktopFileName(QStringLiteral("io.alkem.messenger"));
 
     QCommandLineParser parser;

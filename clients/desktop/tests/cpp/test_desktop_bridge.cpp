@@ -590,7 +590,8 @@ private slots:
         ctrl.updatePreference(QStringLiteral("badgeMode"), QStringLiteral("off"));
         QCOMPARE(ctrl.effectiveBadgeCount(), 0);
         QCOMPARE(platformPtr->badgeRaw->unreadCount(), 0);
-        QCOMPARE(ctrl.windowTitle(), QStringLiteral("Alkemio"));
+        QCOMPARE(ctrl.windowTitle(), QStringLiteral("Alkemio Messenger"));
+        QCOMPARE(AppBadgeShim::formatWindowTitle(3), QStringLiteral("(3) Alkemio Messenger"));
 
         // Autostart & send-key preferences persist cleanly.
         ctrl.updatePreference(QStringLiteral("launchAtLogin"), true);
@@ -677,7 +678,7 @@ private slots:
         QCOMPARE(ctrl.activeNavSection(), QStringLiteral("chats"));
         QCOMPARE(ctrl.effectiveBadgeCount(), 0);
         QCOMPARE(platformPtr->badgeRaw->unreadCount(), 0);
-        QCOMPARE(ctrl.windowTitle(), QStringLiteral("Alkemio"));
+        QCOMPARE(ctrl.windowTitle(), QStringLiteral("Alkemio Messenger"));
     }
 
     void cliMinimizedParserTrayAvailabilityAndAutostartFailure() {

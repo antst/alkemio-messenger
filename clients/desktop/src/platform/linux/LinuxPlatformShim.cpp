@@ -260,7 +260,7 @@ void LinuxNotificationShim::showNotification(const QString &chatId,
         QStringLiteral("/org/freedesktop/Notifications"),
         QStringLiteral("org.freedesktop.Notifications"),
         QStringLiteral("Notify"));
-    msg << QStringLiteral("Alkemio") << replacesId << QStringLiteral("io.alkem.messenger")
+    msg << QStringLiteral("Alkemio Messenger") << replacesId << QStringLiteral("io.alkem.messenger")
         << title << body << actions << hints << (isIncomingCall ? 0 : -1);
 
     auto *watcher = new QDBusPendingCallWatcher(bus.asyncCall(msg), this);
@@ -354,10 +354,10 @@ void LinuxAppBadgeShim::initTrayIfAvailable() {
     m_trayIcon = std::make_unique<QSystemTrayIcon>(
         QIcon(QStringLiteral(":/qt/qml/Alkemio/Clarity/resources/branding/alkemio-icon-512.png")),
         this);
-    m_trayIcon->setToolTip(QStringLiteral("Alkemio"));
+    m_trayIcon->setToolTip(QStringLiteral("Alkemio Messenger"));
 
     m_trayMenu = std::make_unique<QMenu>();
-    QAction *openAction = m_trayMenu->addAction(QStringLiteral("Open Alkemio"));
+    QAction *openAction = m_trayMenu->addAction(QStringLiteral("Open Alkemio Messenger"));
     QAction *quitAction = m_trayMenu->addAction(QStringLiteral("Quit"));
     connect(openAction, &QAction::triggered, this, &AppBadgeShim::trayActivateRequested);
     connect(quitAction, &QAction::triggered, this, &AppBadgeShim::trayQuitRequested);
@@ -448,7 +448,7 @@ bool LinuxAutostartShim::setEnabled(bool enabled) {
     const QByteArray content = QStringLiteral(
         "[Desktop Entry]\n"
         "Type=Application\n"
-        "Name=Alkemio\n"
+        "Name=Alkemio Messenger\n"
         "Comment=Alkemio Messenger\n"
         "Exec=\"%1\" --minimized\n"
         "Icon=io.alkem.messenger\n"

@@ -65,7 +65,7 @@ signals:
     void callActionTriggered(const QString &chatId, bool accept);
 };
 
-/// App badge & tray icon shim (Clarity §7.4: taskbar/launcher count + tray + "(N) Alkemio" fallback).
+/// App badge & tray icon shim (Clarity §7.4: taskbar/launcher count + tray + "(N) Alkemio Messenger" fallback).
 class AppBadgeShim : public QObject {
     Q_OBJECT
 public:
@@ -76,8 +76,8 @@ public:
     virtual int unreadCount() const = 0;
     virtual bool isTrayAvailable() const { return false; }
 
-    /// Guaranteed cross-desktop fallback: `"(3) Alkemio"` when count > 0, `"Alkemio"` at zero.
-    static QString formatWindowTitle(int unreadCount, const QString &baseTitle = QStringLiteral("Alkemio")) {
+    /// Guaranteed cross-desktop fallback: `"(3) Alkemio Messenger"` when count > 0, `"Alkemio Messenger"` at zero.
+    static QString formatWindowTitle(int unreadCount, const QString &baseTitle = QStringLiteral("Alkemio Messenger")) {
         if (unreadCount <= 0) {
             return baseTitle;
         }
