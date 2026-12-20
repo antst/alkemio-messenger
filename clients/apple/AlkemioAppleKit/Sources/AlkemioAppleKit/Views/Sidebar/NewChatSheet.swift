@@ -141,7 +141,11 @@ public struct NewChatSheet: View {
             }
         }
         .padding(20)
+        #if os(iOS)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        #else
         .frame(minWidth: 420, minHeight: 420)
+        #endif
         .onAppear {
             isSearchFocused = true
         }

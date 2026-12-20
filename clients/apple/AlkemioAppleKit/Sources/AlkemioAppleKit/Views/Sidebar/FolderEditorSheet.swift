@@ -276,7 +276,11 @@ public struct FolderEditorSheet: View {
             .padding(.horizontal, 20)
             .padding(.vertical, 12)
         }
+        #if os(iOS)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        #else
         .frame(width: 440)
+        #endif
         .background(ClarityTokens.Colors.surfaceOverlay)
         .onAppear {
             if case .edit(let summary) = target {

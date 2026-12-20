@@ -142,9 +142,17 @@ public struct ForwardMessageSheet: View {
                     .padding(.vertical, 6)
                     .padding(.horizontal, 6)
                 }
+                #if os(iOS)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                #else
                 .frame(minHeight: 220, maxHeight: 340)
+                #endif
             }
         }
+        #if os(iOS)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        #else
         .frame(width: 360)
+        #endif
     }
 }

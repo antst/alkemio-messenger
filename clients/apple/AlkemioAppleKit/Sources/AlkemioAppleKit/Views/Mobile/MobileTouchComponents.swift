@@ -374,6 +374,13 @@ public struct TelegramLongPressOverlay: View {
                         store.beginReply(to: item)
                         onDismiss()
                     }
+                    if !item.bodyPlain.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        actionDivider
+                        actionRow(icon: .messageReply, title: "Quote") {
+                            store.beginQuotedReply(to: item, quote: item.bodyPlain)
+                            onDismiss()
+                        }
+                    }
                     actionDivider
                     actionRow(icon: .messageThread, title: ClarityStrings.composerPlaceholderThread) {
                         store.openThread(rootMessageId: item.threadRootId ?? item.id)

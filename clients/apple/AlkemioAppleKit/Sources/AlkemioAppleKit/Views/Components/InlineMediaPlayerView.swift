@@ -196,7 +196,12 @@ public struct InlineVideoPlayerView: View {
             ZStack(alignment: .topTrailing) {
                 if let player {
                     VideoPlayer(player: player)
+                        #if os(iOS)
+                        .frame(maxWidth: 360)
+                        .frame(height: 210)
+                        #else
                         .frame(width: 360, height: 210)
+                        #endif
                         .clipShape(RoundedRectangle(cornerRadius: ClarityTokens.Radius.r10, style: .continuous))
                         .overlay(
                             RoundedRectangle(cornerRadius: ClarityTokens.Radius.r10, style: .continuous)

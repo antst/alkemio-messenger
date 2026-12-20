@@ -89,7 +89,11 @@ public struct ActorProfileSheet: View {
             }
         }
         .padding(20)
+        #if os(iOS)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        #else
         .frame(width: 480, height: 630)
+        #endif
         .background(ClarityTokens.Colors.surfaceCanvas)
         .onAppear {
             if isEditing, editBaseline == nil, let profile = store.inspectedProfile {

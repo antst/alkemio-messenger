@@ -27,7 +27,7 @@ public struct RichMessageView: View {
         if blocks.isEmpty {
             Text(fallbackPlain)
                 .font(.system(size: fontSize))
-                .textSelection(.enabled)
+                .desktopTextSelectionEnabled()
         } else {
             VStack(alignment: .leading, spacing: 6) {
                 ForEach(Array(groupedSegments(from: blocks).enumerated()), id: \.offset) { _, segment in
@@ -107,7 +107,7 @@ public struct RichMessageView: View {
         let textView = Text(attributedProse(blocks: blocks, revealSpoilers: spoilersRevealed))
             .font(.system(size: fontSize))
             .foregroundStyle(.primary)
-            .textSelection(.enabled)
+            .desktopTextSelectionEnabled()
 
         if hasSpoiler && !spoilersRevealed {
             textView
@@ -171,7 +171,7 @@ public struct RichMessageView: View {
         let textView = Text(attributedSpans(spans: spans, revealSpoilers: spoilersRevealed))
             .font(.system(size: fontSize))
             .foregroundStyle(muted ? AnyShapeStyle(.secondary) : AnyShapeStyle(.primary))
-            .textSelection(.enabled)
+            .desktopTextSelectionEnabled()
 
         if hasSpoiler && !spoilersRevealed {
             textView
@@ -341,7 +341,7 @@ private struct CodeBlockCardView: View {
             ScrollView(.horizontal, showsIndicators: true) {
                 Text(code)
                     .font(.system(size: 12.5, design: .monospaced))
-                    .textSelection(.enabled)
+                    .desktopTextSelectionEnabled()
                     .padding(10)
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
@@ -399,5 +399,19 @@ public extension FfiTimelineItem {
                 return label
             }
         }.joined()
+    }
+}
+
+private extension View {
+    /// Enables inline mouse text selection on macOS while keeping iOS message text free of
+    /// UIKit's competing system long-press selector so long-pressing anywhere on a message reliably
+    /// opens `TelegramLongPressOverlay`.
+    @ViewBuilder
+    func desktopTextSelectionEnabled() -> some View {
+        #if os(macOS)
+        self.textSelection(.enabled)
+        #else
+        self
+        #endif
     }
 }

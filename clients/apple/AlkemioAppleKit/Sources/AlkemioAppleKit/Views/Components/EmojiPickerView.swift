@@ -300,7 +300,11 @@ public struct EmojiPickerView: View {
                 }
             }
         }
+        #if os(iOS)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        #else
         .frame(width: 344, height: 370)
+        #endif
     }
 }
 

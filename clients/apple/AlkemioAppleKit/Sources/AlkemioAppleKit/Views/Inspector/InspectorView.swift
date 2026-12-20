@@ -2406,7 +2406,11 @@ private struct AddMembersSheet: View {
             }
             .padding(ClarityTokens.Space.s16)
         }
+        #if os(iOS)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        #else
         .frame(width: 400, height: 420)
+        #endif
         .onDisappear {
             store.clearUserDirectorySearch()
         }

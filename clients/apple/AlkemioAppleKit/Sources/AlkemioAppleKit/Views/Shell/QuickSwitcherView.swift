@@ -129,7 +129,11 @@ public struct QuickSwitcherView: View {
             .padding(.vertical, 9)
             .background(ClarityTokens.Colors.surfaceSidebar.opacity(0.6))
         }
+        #if os(iOS)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        #else
         .frame(width: 640)
+        #endif
         .background(
             ClarityTokens.Colors.surfaceOverlay,
             in: RoundedRectangle(cornerRadius: ClarityTokens.Radius.r14, style: .continuous)
