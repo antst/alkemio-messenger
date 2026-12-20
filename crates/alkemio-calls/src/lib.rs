@@ -30,8 +30,25 @@ use tracing::warn;
 pub const MAX_VIDEO_FRAME_DIM: u32 = 7680;
 /// Maximum total pixel count per video frame (8K 16:9 = 7680×4320 = 33,177,600 px, ~126.5 MiB RGBA).
 pub const MAX_VIDEO_FRAME_PIXELS: u64 = 7680 * 4320;
-/// Bounded timeout for `Room::close()` so shutdown/logout/drop never stall on a dead network.
-const ROOM_CLOSE_TIMEOUT: Duration = Duration::from_secs(3);
+/// Default bounded timeout for `Room::close()` / `unpublish_track()` so shutdown/logout/hang-up
+/// never stall indefinitely on a dead network. Tunable via `CallMediaConfig` / `set_room_close_timeout`.
+pub const DEFAULT_ROOM_CLOSE_TIMEOUT: Duration = Duration::from_secs(3);
+/// Floor for `room_close_timeout` so a zero duration cannot accidentally break graceful Leave.
+const MIN_ROOM_CLOSE_TIMEOUT_MS: u64 = 100;
+
+/// Tunable runtime parameters for `CallMediaEngine`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CallMediaConfig {
+    pub room_close_timeout: Duration,
+}
+
+impl Default for CallMediaConfig {
+    fn default() -> Self {
+        Self {
+            room_close_timeout: DEFAULT_ROOM_CLOSE_TIMEOUT,
+        }
+    }
+}
 
 #[derive(Debug, Error)]
 pub enum CallMediaError {
@@ -243,6 +260,7 @@ pub struct CallMediaEngine {
     on_change: ChangeListenerSlot,
     session_gen: Arc<AtomicU64>,
     connect_cancel: Mutex<Option<watch::Sender<bool>>>,
+    room_close_timeout_ms: AtomicU64,
 }
 
 impl Default for CallMediaEngine {
@@ -253,13 +271,35 @@ impl Default for CallMediaEngine {
 
 impl CallMediaEngine {
     pub fn new() -> Self {
+        Self::with_config(CallMediaConfig::default())
+    }
+
+    pub fn with_config(config: CallMediaConfig) -> Self {
+        let timeout_ms = config
+            .room_close_timeout
+            .as_millis()
+            .clamp(u128::from(MIN_ROOM_CLOSE_TIMEOUT_MS), u128::from(u64::MAX))
+            as u64;
         Self {
             session: AsyncMutex::new(None),
             state: Arc::new(Mutex::new(SharedMediaState::default())),
             on_change: Arc::new(Mutex::new(None)),
             session_gen: Arc::new(AtomicU64::new(0)),
             connect_cancel: Mutex::new(None),
+            room_close_timeout_ms: AtomicU64::new(timeout_ms),
         }
+    }
+
+    pub fn room_close_timeout(&self) -> Duration {
+        Duration::from_millis(self.room_close_timeout_ms.load(Ordering::Acquire))
+    }
+
+    pub fn set_room_close_timeout(&self, timeout: Duration) {
+        let ms = timeout
+            .as_millis()
+            .clamp(u128::from(MIN_ROOM_CLOSE_TIMEOUT_MS), u128::from(u64::MAX))
+            as u64;
+        self.room_close_timeout_ms.store(ms, Ordering::Release);
     }
 
     /// Registers a lightweight callback invoked whenever call connection state, participants,
@@ -302,7 +342,7 @@ impl CallMediaEngine {
         self.session_gen.load(Ordering::Acquire) == gen_id
     }
 
-    async fn tear_down_session(sess: ActiveSession) {
+    async fn tear_down_session(sess: ActiveSession, close_timeout: Duration) {
         sess.event_task.abort();
         if let Ok(mut map) = sess.video_tasks.lock() {
             for (_, handle) in map.drain() {
@@ -311,7 +351,7 @@ impl CallMediaEngine {
         }
         if let Some(pub_track) = sess.screen_pub {
             let _ = tokio::time::timeout(
-                ROOM_CLOSE_TIMEOUT,
+                close_timeout,
                 sess.room
                     .local_participant()
                     .unpublish_track(&pub_track.sid()),
@@ -320,7 +360,7 @@ impl CallMediaEngine {
         }
         if let Some(pub_track) = sess.camera_pub {
             let _ = tokio::time::timeout(
-                ROOM_CLOSE_TIMEOUT,
+                close_timeout,
                 sess.room
                     .local_participant()
                     .unpublish_track(&pub_track.sid()),
@@ -329,7 +369,7 @@ impl CallMediaEngine {
         }
         if let Some(pub_track) = sess.mic_pub {
             let _ = tokio::time::timeout(
-                ROOM_CLOSE_TIMEOUT,
+                close_timeout,
                 sess.room
                     .local_participant()
                     .unpublish_track(&pub_track.sid()),
@@ -339,15 +379,19 @@ impl CallMediaEngine {
         if let Some(ref audio) = sess.platform_audio {
             let _ = audio.stop_recording();
         }
-        let _ = tokio::time::timeout(ROOM_CLOSE_TIMEOUT, sess.room.close()).await;
+        let _ = tokio::time::timeout(close_timeout, sess.room.close()).await;
         drop(sess.platform_audio);
     }
 
-    async fn close_aborted_room(room: &Room, platform_audio: Option<PlatformAudio>) {
+    async fn close_aborted_room(
+        room: &Room,
+        platform_audio: Option<PlatformAudio>,
+        close_timeout: Duration,
+    ) {
         if let Some(ref audio) = platform_audio {
             let _ = audio.stop_recording();
         }
-        let _ = tokio::time::timeout(ROOM_CLOSE_TIMEOUT, room.close()).await;
+        let _ = tokio::time::timeout(close_timeout, room.close()).await;
         drop(platform_audio);
     }
 
@@ -386,14 +430,15 @@ impl CallMediaEngine {
 
         // Supersede any in-flight connect and tear down any existing session cleanly.
         let (attempt_gen, mut cancel_rx) = self.bump_generation_and_cancel_connect();
+        let close_timeout = self.room_close_timeout();
         if let Some(prev) = self.session.lock().await.take() {
-            Self::tear_down_session(prev).await;
-        }
-        if !self.is_generation_current(attempt_gen) {
-            return Err(CallMediaError::Cancelled);
+            Self::tear_down_session(prev, close_timeout).await;
         }
 
         if let Ok(mut st) = self.state.lock() {
+            if !self.is_generation_current(attempt_gen) {
+                return Err(CallMediaError::Cancelled);
+            }
             st.snapshot.connection_state = CallConnectionState::Connecting;
             st.snapshot.error_message = None;
             st.snapshot.is_mic_enabled = enable_mic;
@@ -434,7 +479,7 @@ impl CallMediaEngine {
         let room = Arc::new(room);
 
         if !self.is_generation_current(attempt_gen) {
-            Self::close_aborted_room(&room, None).await;
+            Self::close_aborted_room(&room, None, self.room_close_timeout()).await;
             return Err(CallMediaError::Cancelled);
         }
 
@@ -483,7 +528,7 @@ impl CallMediaEngine {
         }
 
         if !self.is_generation_current(attempt_gen) {
-            Self::close_aborted_room(&room, platform_audio).await;
+            Self::close_aborted_room(&room, platform_audio, self.room_close_timeout()).await;
             return Err(CallMediaError::Cancelled);
         }
 
@@ -522,7 +567,7 @@ impl CallMediaEngine {
         }
 
         if !self.is_generation_current(attempt_gen) {
-            Self::close_aborted_room(&room, platform_audio).await;
+            Self::close_aborted_room(&room, platform_audio, self.room_close_timeout()).await;
             return Err(CallMediaError::Cancelled);
         }
 
@@ -673,7 +718,7 @@ impl CallMediaEngine {
             let mut guard = self.session.lock().await;
             if !self.is_generation_current(attempt_gen) {
                 drop(guard);
-                Self::tear_down_session(new_session).await;
+                Self::tear_down_session(new_session, self.room_close_timeout()).await;
                 return Err(CallMediaError::Cancelled);
             }
             let mic_live = new_session.mic_pub.as_ref().is_some_and(|p| !p.is_muted());
@@ -699,7 +744,7 @@ impl CallMediaEngine {
             guard.replace(new_session)
         };
         if let Some(prev) = replaced {
-            Self::tear_down_session(prev).await;
+            Self::tear_down_session(prev, self.room_close_timeout()).await;
         }
         Self::notify_changed(&self.on_change);
         Ok(())
@@ -709,7 +754,7 @@ impl CallMediaEngine {
         let _ = self.cancel_connect_only();
         let existing = self.session.lock().await.take();
         if let Some(sess) = existing {
-            Self::tear_down_session(sess).await;
+            Self::tear_down_session(sess, self.room_close_timeout()).await;
         }
 
         if let Ok(mut st) = self.state.lock() {
@@ -749,12 +794,18 @@ impl CallMediaEngine {
                     source: TrackSource::Microphone,
                     ..Default::default()
                 };
-                let publication = sess
+                let publication = match sess
                     .room
                     .local_participant()
                     .publish_track(LocalTrack::Audio(track), pub_opts)
                     .await
-                    .map_err(|e| CallMediaError::Room(e.to_string()))?;
+                {
+                    Ok(publication) => publication,
+                    Err(e) => {
+                        let _ = audio.stop_recording();
+                        return Err(CallMediaError::Room(e.to_string()));
+                    }
+                };
                 sess.mic_pub = Some(publication);
             }
         } else {
@@ -820,7 +871,7 @@ impl CallMediaEngine {
         } else {
             if let Some(publication) = sess.camera_pub.take() {
                 let _ = tokio::time::timeout(
-                    ROOM_CLOSE_TIMEOUT,
+                    self.room_close_timeout(),
                     sess.room
                         .local_participant()
                         .unpublish_track(&publication.sid()),
@@ -888,7 +939,7 @@ impl CallMediaEngine {
 
         if let Some(prev) = sess.screen_pub.take() {
             let _ = tokio::time::timeout(
-                ROOM_CLOSE_TIMEOUT,
+                self.room_close_timeout(),
                 sess.room.local_participant().unpublish_track(&prev.sid()),
             )
             .await;
@@ -973,7 +1024,7 @@ impl CallMediaEngine {
         };
         if let Some(publication) = sess.screen_pub.take() {
             let _ = tokio::time::timeout(
-                ROOM_CLOSE_TIMEOUT,
+                self.room_close_timeout(),
                 sess.room
                     .local_participant()
                     .unpublish_track(&publication.sid()),
@@ -1098,6 +1149,7 @@ impl CallMediaEngine {
         let session_gen = Arc::clone(session_gen);
         let handle = tokio::spawn(async move {
             let mut stream = NativeVideoStream::new(rtc_track);
+            let mut dropped_frames: u64 = 0;
             while let Some(frame) = stream.next().await {
                 if session_gen.load(Ordering::Acquire) != gen_id {
                     break;
@@ -1126,12 +1178,16 @@ impl CallMediaEngine {
                         Self::notify_changed(&on_change);
                     }
                     Err(err) => {
-                        warn!(
-                            error = %err,
-                            participant_id,
-                            is_screen_share,
-                            "Dropping oversized or malformed remote video frame"
-                        );
+                        dropped_frames = dropped_frames.saturating_add(1);
+                        if dropped_frames == 1 || dropped_frames.is_multiple_of(300) {
+                            warn!(
+                                error = %err,
+                                participant_id,
+                                is_screen_share,
+                                dropped_frames,
+                                "Dropping oversized or malformed remote video frame"
+                            );
+                        }
                     }
                 }
             }
@@ -1385,5 +1441,29 @@ mod tests {
         );
         assert!(engine.snapshot().participants.is_empty());
         assert!(!engine.snapshot().is_mic_enabled);
+    }
+
+    #[test]
+    fn room_close_timeout_is_tunable_via_config_and_setter() {
+        let default_engine = CallMediaEngine::new();
+        assert_eq!(
+            default_engine.room_close_timeout(),
+            DEFAULT_ROOM_CLOSE_TIMEOUT
+        );
+
+        let custom = CallMediaEngine::with_config(CallMediaConfig {
+            room_close_timeout: Duration::from_secs(7),
+        });
+        assert_eq!(custom.room_close_timeout(), Duration::from_secs(7));
+
+        custom.set_room_close_timeout(Duration::from_millis(1_500));
+        assert_eq!(custom.room_close_timeout(), Duration::from_millis(1_500));
+
+        // Zero is clamped to the safety floor so graceful Leave isn't broken.
+        custom.set_room_close_timeout(Duration::ZERO);
+        assert_eq!(
+            custom.room_close_timeout(),
+            Duration::from_millis(MIN_ROOM_CLOSE_TIMEOUT_MS)
+        );
     }
 }
