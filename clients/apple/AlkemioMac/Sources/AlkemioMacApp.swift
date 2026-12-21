@@ -187,6 +187,9 @@ struct AlkemioMacApp: App {
                     store.onOpenDocumentWindow = { docId in
                         openWindow(id: "document", value: docId)
                     }
+                    store.onOpenWhiteboardWindow = { docId in
+                        openWindow(id: "whiteboard", value: docId)
+                    }
                 }
         }
         .defaultSize(width: 1180, height: 760)
@@ -245,6 +248,18 @@ struct AlkemioMacApp: App {
             }
         }
         .defaultSize(width: 820, height: 740)
+
+        WindowGroup(id: "whiteboard", for: String.self) { $documentId in
+            if let documentId, !documentId.isEmpty {
+                WhiteboardWindowView(
+                    session: store.whiteboardSession(for: documentId),
+                    onClose: { store.closeWhiteboardSession(documentId: documentId) }
+                )
+                .frame(minWidth: 640, minHeight: 480)
+                .preferredColorScheme(Self.colorScheme(for: store.appPreferences.appearance))
+            }
+        }
+        .defaultSize(width: 1080, height: 760)
 
         Settings {
             SettingsSheetView(store: store, isEmbeddedWindow: true)

@@ -89,6 +89,7 @@ private actor AsyncGate {
 }
 
 private final class MockAlkemioClient: AlkemioClientProtocol, @unchecked Sendable {
+    private let stateLock = NSLock()
     var restoreResult: Bool = false
     var loginRequest = FfiLoginRequest(
         authorizeUrl: "https://alkem.io/oauth2/auth?state=state-12345678",
@@ -279,6 +280,12 @@ private final class MockAlkemioClient: AlkemioClientProtocol, @unchecked Sendabl
     func openMemo(id: String, intent: DocumentIntent, identity: CollabIdentity) async throws -> FfiMemoSession {
         FfiMemoSession(noHandle: .init())
     }
+    func openWhiteboard(id: String, intent: DocumentIntent) async throws -> FfiBoardSession {
+        FfiBoardSession(noHandle: .init())
+    }
+    func openWhiteboardWithIdentity(id: String, intent: DocumentIntent, identity: CollabIdentity) async throws -> FfiBoardSession {
+        FfiBoardSession(noHandle: .init())
+    }
     func renameDocument(id: String, title: String) async throws {}
     func resolveDocumentLink(url: String) async throws -> FfiDocumentInfo? { nil }
     func subscribeDocumentEvents(listener: FfiDocumentEventListener) async throws -> FfiSubscription {
@@ -447,7 +454,7 @@ private final class MockAlkemioClient: AlkemioClientProtocol, @unchecked Sendabl
     var trackedFetchTransferIds: [String] = []
     var fetchMediaError: Error?
     func fetchMediaPath(mxcUri: String, thumbWidth: UInt32?, thumbHeight: UInt32?) async throws -> String {
-        fetchMediaCount += 1
+        stateLock.withLock { fetchMediaCount += 1 }
         if let mediaFetchGate {
             await mediaFetchGate.enterAndWait()
         }
@@ -681,7 +688,8 @@ private final class MockAlkemioClient: AlkemioClientProtocol, @unchecked Sendabl
         loggedOut = true
     }
     func markRead(roomUuid: String, eventUuid: String, `private`: Bool, threadRootUuid: String?) async throws {
-        if let eventGate = markReadGatesByEventId.removeValue(forKey: eventUuid) {
+        let eventGate = stateLock.withLock { markReadGatesByEventId.removeValue(forKey: eventUuid) }
+        if let eventGate {
             await eventGate.enterAndWait()
         } else if let markReadGate {
             await markReadGate.enterAndWait()
@@ -689,21 +697,23 @@ private final class MockAlkemioClient: AlkemioClientProtocol, @unchecked Sendabl
         if let markReadError {
             throw markReadError
         }
-        markedReadCalls.append((roomUuid, eventUuid, threadRootUuid))
-        if let idx = rooms.firstIndex(where: { $0.id == roomUuid }) {
-            let latestSentId = timelines[roomUuid]?.last(where: { $0.sendState == .sent })?.id
-            let roomMarkerIsAheadOfCache = rooms[idx].fullyReadEventId.map { marker in
-                !(timelines[roomUuid]?.contains(where: { $0.id == marker }) ?? false)
-            } ?? false
-            // Monotonic fullyReadEventId & unreadCount: never regress once read state has
-            // advanced past the cached timeline or already covers latestSentId.
-            if !roomMarkerIsAheadOfCache {
-                if rooms[idx].fullyReadEventId != latestSentId {
-                    rooms[idx].fullyReadEventId = eventUuid
-                }
-                if !preserveUnreadOnMarkReadForOlderTail || latestSentId == nil || latestSentId == eventUuid {
-                    rooms[idx].unreadCount = 0
-                    rooms[idx].isMarkedUnread = false
+        stateLock.withLock {
+            markedReadCalls.append((roomUuid, eventUuid, threadRootUuid))
+            if let idx = rooms.firstIndex(where: { $0.id == roomUuid }) {
+                let latestSentId = timelines[roomUuid]?.last(where: { $0.sendState == .sent })?.id
+                let roomMarkerIsAheadOfCache = rooms[idx].fullyReadEventId.map { marker in
+                    !(timelines[roomUuid]?.contains(where: { $0.id == marker }) ?? false)
+                } ?? false
+                // Monotonic fullyReadEventId & unreadCount: never regress once read state has
+                // advanced past the cached timeline or already covers latestSentId.
+                if !roomMarkerIsAheadOfCache {
+                    if rooms[idx].fullyReadEventId != latestSentId {
+                        rooms[idx].fullyReadEventId = eventUuid
+                    }
+                    if !preserveUnreadOnMarkReadForOlderTail || latestSentId == nil || latestSentId == eventUuid {
+                        rooms[idx].unreadCount = 0
+                        rooms[idx].isMarkedUnread = false
+                    }
                 }
             }
         }
@@ -717,8 +727,10 @@ private final class MockAlkemioClient: AlkemioClientProtocol, @unchecked Sendabl
     }
     func resetPushBadge() async throws {}
     func refreshDirectPeerKind(roomUuid: String) async throws -> Bool {
-        refreshedDirectPeerRooms.append(roomUuid)
-        return rooms.first(where: { $0.id == roomUuid })?.isVirtualContributor ?? false
+        stateLock.withLock {
+            refreshedDirectPeerRooms.append(roomUuid)
+            return rooms.first(where: { $0.id == roomUuid })?.isVirtualContributor ?? false
+        }
     }
     func roomMembershipGen(roomUuid: String) throws -> Int64? {
         if let roomMembershipGenError {
@@ -732,7 +744,7 @@ private final class MockAlkemioClient: AlkemioClientProtocol, @unchecked Sendabl
         if let gate = markRoomAsReadGate {
             await gate.enterAndWait()
         }
-        markRoomAsReadCalls.append(roomUuid)
+        stateLock.withLock { markRoomAsReadCalls.append(roomUuid) }
         if let markReadError {
             throw markReadError
         }
@@ -742,12 +754,14 @@ private final class MockAlkemioClient: AlkemioClientProtocol, @unchecked Sendabl
         if preserveUnreadOnMarkReadForOlderTail {
             return false
         }
-        if let idx = rooms.firstIndex(where: { $0.id == roomUuid }) {
-            rooms[idx].unreadCount = 0
-            rooms[idx].isMarkedUnread = false
-            return true
+        return stateLock.withLock {
+            if let idx = rooms.firstIndex(where: { $0.id == roomUuid }) {
+                rooms[idx].unreadCount = 0
+                rooms[idx].isMarkedUnread = false
+                return true
+            }
+            return false
         }
-        return false
     }
     func resetVirtualContributorConversation(roomUuid: String) async throws {
         resetVCRooms.append(roomUuid)

@@ -521,10 +521,16 @@ public final class MessengerStore {
     /// Marked `@ObservationIgnored` so closing a Memo window never triggers a spurious `WindowGroup`
     /// re-evaluation that recreates a session for the closing document.
     @ObservationIgnored public private(set) var openMemoSessions: [String: MemoDocumentSession] = [:]
+    /// Active native Whiteboard viewer sessions keyed by `documentId` (`WP-COLLAB-2b`).
+    @ObservationIgnored public private(set) var openWhiteboardSessions: [String: WhiteboardDocumentSession] = [:]
     /// Active full-screen Memo document ID presented on iOS/iPadOS (`AdaptiveMessengerShellView`).
     public var activeMobileDocumentId: String? = nil
+    /// Active full-screen Whiteboard document ID presented on iOS/iPadOS (`AdaptiveMessengerShellView`).
+    public var activeMobileWhiteboardId: String? = nil
     /// macOS app hook bound by `AlkemioMacApp` to open or focus `WindowGroup(id: "document", for: String.self)`.
     @ObservationIgnored public var onOpenDocumentWindow: ((String) -> Void)?
+    /// macOS app hook bound by `AlkemioMacApp` to open or focus `WindowGroup(id: "whiteboard", for: String.self)`.
+    @ObservationIgnored public var onOpenWhiteboardWindow: ((String) -> Void)?
     private var activeSignOutTask: Task<Error?, Never>?
     private var signOutTaskEpoch: UInt64 = 0
     private var signOutCompletionWaiters: [UUID: CheckedContinuation<Bool, Never>] = [:]
@@ -1339,6 +1345,11 @@ public final class MessengerStore {
             }
             openMemoSessions.removeAll()
             activeMobileDocumentId = nil
+            for board in openWhiteboardSessions.values {
+                board.closeWindowNow()
+            }
+            openWhiteboardSessions.removeAll()
+            activeMobileWhiteboardId = nil
             inflightMediaTasks.removeAll()
             inflightMediaCallerCountByCacheKey.removeAll()
             reactionSendersCacheByEventId.removeAll()
@@ -8254,8 +8265,57 @@ public final class MessengerStore {
         }
     }
 
-    /// Opens a Memo natively (pop-out window on macOS, full-screen editor on iOS/iPadOS) or
-    /// falls back to the browser for Whiteboards (`WP-COLLAB-2`) and non-document URLs.
+    /// Returns an existing open `WhiteboardDocumentSession` for `documentId` or creates one bound
+    /// to the current authenticated Rust client (`WP-COLLAB-2b`).
+    public func whiteboardSession(
+        for documentId: String,
+        fallbackTitle: String? = nil,
+        fallbackUrl: String? = nil
+    ) -> WhiteboardDocumentSession {
+        if let existing = openWhiteboardSessions[documentId], !existing.isClosed {
+            if let fallbackTitle, !fallbackTitle.isEmpty {
+                existing.fallbackTitle = fallbackTitle
+            }
+            if let fallbackUrl, !fallbackUrl.isEmpty {
+                existing.fallbackUrl = fallbackUrl
+            }
+            return existing
+        }
+
+        let clientBox = ClientBox(client)
+        let session = WhiteboardDocumentSession(
+            documentId: documentId,
+            fallbackTitle: fallbackTitle ?? ClarityStrings.docKindWhiteboard,
+            fallbackUrl: fallbackUrl,
+            openHandler: { id, intent, identity in
+                guard let c = clientBox.client else {
+                    throw FfiError.Unauthenticated(message: "Sign in to open documents.")
+                }
+                return try await c.openWhiteboardWithIdentity(id: id, intent: intent, identity: identity)
+            },
+            infoHandler: { id in
+                guard let c = clientBox.client else { return nil }
+                return try await c.documentInfo(id: id)
+            },
+            identityProvider: { [weak self] in
+                self?.currentCollabIdentity() ?? CollabIdentity(name: "Alkemio Member", color: "#0B7285")
+            }
+        )
+        openWhiteboardSessions[documentId] = session
+        return session
+    }
+
+    public func closeWhiteboardSession(documentId: String) {
+        if let session = openWhiteboardSessions.removeValue(forKey: documentId) {
+            session.closeWindowNow()
+        }
+        if activeMobileWhiteboardId == documentId {
+            activeMobileWhiteboardId = nil
+        }
+    }
+
+    /// Opens a Memo or Whiteboard natively (pop-out window on macOS, full-screen viewer/editor on
+    /// iOS/iPadOS) — never embedded inside Column 3.
     public func openDocument(
         id: String,
         kind: DocumentKind,
@@ -8272,10 +8332,11 @@ public final class MessengerStore {
                 activeMobileDocumentId = id
             }
         case .whiteboard:
-            if let raw = fallbackUrl, let url = URL(string: raw),
-               let scheme = url.scheme?.lowercased(), scheme == "https" || scheme == "http"
-            {
-                openInBrowser(url)
+            _ = whiteboardSession(for: id, fallbackTitle: title, fallbackUrl: fallbackUrl)
+            if let onOpenWhiteboardWindow {
+                onOpenWhiteboardWindow(id)
+            } else {
+                activeMobileWhiteboardId = id
             }
         }
     }
@@ -8311,11 +8372,16 @@ public final class MessengerStore {
         if let sessionId {
             if let matching = openMemoSessions.values.first(where: { $0.sessionId == sessionId }) {
                 matching.refreshFromSession()
+            } else if let matchingBoard = openWhiteboardSessions.values.first(where: { $0.sessionId == sessionId }) {
+                matchingBoard.refreshFromSession()
             }
         } else {
-            // Lagged delivery: refresh every open document window with a full snapshot.
+            // Lagged delivery: refresh every open document & whiteboard window with a full snapshot.
             for session in openMemoSessions.values {
                 session.refreshFromSession(fullSnapshot: true)
+            }
+            for board in openWhiteboardSessions.values {
+                board.refreshFromSession(full: true)
             }
         }
     }

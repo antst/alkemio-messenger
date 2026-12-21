@@ -267,8 +267,8 @@ public struct AlkemioNotificationsFeedView: View {
     }
 
     private func trailingOpenGlyph(for item: FfiAlkemioNotificationItem) -> ClarityIcon {
-        if let target = item.documentTarget {
-            return target.kind == .memo ? .docPopOut : .messageExternalLink
+        if item.documentTarget != nil {
+            return .docPopOut
         }
         if store.matchedChatRoomId(for: item) != nil {
             return .navChats
@@ -417,6 +417,12 @@ public struct AlkemioNotificationsFeedView: View {
                     store.openNotificationTarget(item, openInBrowser: { openURL($0) }, forceBrowser: false)
                 } label: {
                     Label(ClarityStrings.feedOpenMemo, systemImage: "doc.text")
+                }
+            } else if let target = item.documentTarget, target.kind == .whiteboard {
+                Button {
+                    store.openNotificationTarget(item, openInBrowser: { openURL($0) }, forceBrowser: false)
+                } label: {
+                    Label(ClarityStrings.feedOpenWhiteboard, systemImage: "rectangle.on.rectangle")
                 }
             } else if store.matchedChatRoomId(for: item) != nil {
                 Button {

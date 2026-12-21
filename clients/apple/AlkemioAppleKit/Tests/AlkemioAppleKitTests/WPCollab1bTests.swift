@@ -326,7 +326,11 @@ final class WPCollab1bTests: XCTestCase {
         store.handleNotificationDocumentTap(memoItem, openInBrowser: { openedUrls.append($0) }, forceBrowser: true)
         XCTAssertEqual(openedUrls.map(\.absoluteString), ["https://alkem.io/memo/11111111-1111-1111-1111-111111111111"])
 
-        // Whiteboard target opens in browser cleanly until WP-COLLAB-2
+        // Whiteboard target now opens natively (WP-COLLAB-2b), and falls back to browser on forceBrowser
+        var openedBoardIds: [String] = []
+        store.onOpenWhiteboardWindow = { docId in
+            openedBoardIds.append(docId)
+        }
         let boardItem = FfiAlkemioNotificationItem(
             id: "notif-board",
             category: "DOCUMENTS",
@@ -349,6 +353,9 @@ final class WPCollab1bTests: XCTestCase {
         )
         store.handleNotificationDocumentTap(boardItem, openInBrowser: { openedUrls.append($0) }, forceBrowser: false)
         XCTAssertEqual(openedDocIds.count, 1)
+        XCTAssertEqual(openedBoardIds, ["22222222-2222-2222-2222-222222222222"])
+
+        store.handleNotificationDocumentTap(boardItem, openInBrowser: { openedUrls.append($0) }, forceBrowser: true)
         XCTAssertEqual(openedUrls.last?.absoluteString, "https://alkem.io/board/22222222-2222-2222-2222-222222222222")
     }
 

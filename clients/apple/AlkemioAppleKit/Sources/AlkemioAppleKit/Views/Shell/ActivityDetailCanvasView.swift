@@ -345,6 +345,12 @@ public struct ActivityDetailCanvasView: View {
                         forceBrowser: false
                     )
                 }
+                if let url = resolvedUrl(for: item) {
+                    secondaryActionButton(title: ClarityStrings.feedOpenInBrowserAction, icon: .messageExternalLink) {
+                        Task { await store.markAlkemioNotificationRead(id: item.id) }
+                        openURL(url)
+                    }
+                }
             } else if store.matchedChatRoomId(for: item) != nil {
                 primaryActionButton(title: ClarityStrings.feedOpenChat, icon: .navChats) {
                     store.openNotificationTarget(
@@ -469,8 +475,8 @@ public struct ActivityDetailCanvasView: View {
     }
 
     private func browserHint(for item: FfiAlkemioNotificationItem) -> String? {
-        if let target = item.documentTarget {
-            return target.kind == .whiteboard ? ClarityStrings.feedWhiteboardBrowserHint : nil
+        if item.documentTarget != nil {
+            return nil
         }
         if store.matchedChatRoomId(for: item) != nil {
             return nil

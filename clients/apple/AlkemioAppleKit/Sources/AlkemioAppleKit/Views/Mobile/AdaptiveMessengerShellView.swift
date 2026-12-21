@@ -44,6 +44,7 @@ public struct AdaptiveMessengerShellView: View {
     private let fixedCallElapsedSeconds: UInt64?
     private let onActiveRoomFocusChanged: ((String?) -> Void)?
 
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @State private var selectedTab: MobileRootTab = .chats
     @State private var compactNavigationPath: [String] = []
     @State private var compactActivityPath: [String] = []
@@ -194,6 +195,18 @@ public struct AdaptiveMessengerShellView: View {
             MemoEditorWindowView(
                 session: store.memoSession(for: target.id),
                 onClose: { store.closeMemoSession(documentId: target.id) }
+            )
+        }
+        .fullScreenCoverIfSupported(
+            item: Binding<IdentifiableDocumentID?>(
+                get: { store.activeMobileWhiteboardId.map(IdentifiableDocumentID.init) },
+                set: { store.activeMobileWhiteboardId = $0?.id }
+            )
+        ) { target in
+            WhiteboardWindowView(
+                session: store.whiteboardSession(for: target.id),
+                isCompactPhone: horizontalSizeClass == .compact,
+                onClose: { store.closeWhiteboardSession(documentId: target.id) }
             )
         }
         .alert(
