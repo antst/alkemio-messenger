@@ -129,6 +129,7 @@ enum class ClarityIcon(@DrawableRes val drawableRes: Int) {
     MemoRedo(R.drawable.ic_clarity_redo_2),
 
     BoardFit(R.drawable.ic_clarity_maximize),
+    BoardMinimap(R.drawable.ic_clarity_map),
     BoardFrames(R.drawable.ic_clarity_gallery_vertical),
     BoardFrame(R.drawable.ic_clarity_frame),
     BoardTimer(R.drawable.ic_clarity_timer),

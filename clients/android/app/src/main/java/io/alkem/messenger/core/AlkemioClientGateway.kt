@@ -6,11 +6,13 @@ import uniffi.alkemio_ffi.BoardCommand
 import uniffi.alkemio_ffi.BoardFrame
 import uniffi.alkemio_ffi.BoardImageSize
 import uniffi.alkemio_ffi.BoardImageUpload
+import uniffi.alkemio_ffi.BoardMinimap
 import uniffi.alkemio_ffi.BoardPoint
 import uniffi.alkemio_ffi.BoardPointerButton
 import uniffi.alkemio_ffi.BoardPointerSample
 import uniffi.alkemio_ffi.BoardPointerTool
 import uniffi.alkemio_ffi.BoardRect
+import uniffi.alkemio_ffi.BoardSearchHit
 import uniffi.alkemio_ffi.CollabIdentity
 import uniffi.alkemio_ffi.CollabStatus
 import uniffi.alkemio_ffi.DocumentIntent
@@ -114,6 +116,9 @@ interface BoardSessionGateway {
     fun setViewport(rect: BoardRect)
     fun setPointer(point: BoardPoint?, button: BoardPointerButton, tool: BoardPointerTool)
     fun follow(clientId: ULong?)
+    fun minimap(): BoardMinimap = BoardMinimap(null, null, emptyList())
+    fun findText(query: String): List<BoardSearchHit> = emptyList()
+    fun fitElement(id: String) {}
     fun fitScene()
     fun fitFrame(id: String)
     fun exportSvg(frameId: String?): String
@@ -121,6 +126,8 @@ interface BoardSessionGateway {
     suspend fun resolveAsset(storageId: String, size: BoardImageSize): String
     fun park()
     fun retry()
+    fun discardLocalEdits() {}
+    fun reloadSaved() {}
     fun closeWindow()
 }
 
@@ -143,6 +150,9 @@ class RealBoardSessionGateway(
     override fun setPointer(point: BoardPoint?, button: BoardPointerButton, tool: BoardPointerTool) =
         session.setPointer(point, button, tool)
     override fun follow(clientId: ULong?) = session.follow(clientId)
+    override fun minimap(): BoardMinimap = session.minimap()
+    override fun findText(query: String): List<BoardSearchHit> = session.findText(query)
+    override fun fitElement(id: String) = session.fitElement(id)
     override fun fitScene() = session.fitScene()
     override fun fitFrame(id: String) = session.fitFrame(id)
     override fun exportSvg(frameId: String?): String = session.exportSvg(frameId)
@@ -151,6 +161,8 @@ class RealBoardSessionGateway(
         session.resolveAsset(storageId, size)
     override fun park() = session.park()
     override fun retry() = session.retry()
+    override fun discardLocalEdits() = session.discardLocalEdits()
+    override fun reloadSaved() = session.reloadSaved()
     override fun closeWindow() {
         runCatching { session.closeWindow() }
         runCatching { session.close() }

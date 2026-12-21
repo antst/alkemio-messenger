@@ -44,10 +44,13 @@ import uniffi.alkemio_ffi.BoardEffect
 import uniffi.alkemio_ffi.BoardFrame
 import uniffi.alkemio_ffi.BoardFrameInfo
 import uniffi.alkemio_ffi.BoardImageUpload
+import uniffi.alkemio_ffi.BoardMinimap
+import uniffi.alkemio_ffi.BoardMinimapItem
 import uniffi.alkemio_ffi.BoardOverlay
 import uniffi.alkemio_ffi.BoardPointerPhase
 import uniffi.alkemio_ffi.BoardPointerSample
 import uniffi.alkemio_ffi.BoardRect
+import uniffi.alkemio_ffi.BoardSearchHit
 import uniffi.alkemio_ffi.BoardTextEditRequest
 import uniffi.alkemio_ffi.BoardTimer
 import uniffi.alkemio_ffi.BoardUiState
@@ -329,6 +332,12 @@ data class ActiveBoardState(
     val reactions: List<BoardFloatingReaction> = emptyList(),
     val statusMessage: String? = null,
     val exporting: Boolean = false,
+    val minimapVisible: Boolean = false,
+    val minimap: BoardMinimap? = null,
+    val findVisible: Boolean = false,
+    val findQuery: String = "",
+    val findHits: List<BoardSearchHit> = emptyList(),
+    val findActiveIndex: Int = -1,
 ) {
     /** True only when opened with Tablet EDIT intent AND server admitted edit access. */
     val isEditable: Boolean
@@ -3842,6 +3851,8 @@ class AlkemioStore(
         data class SendReaction(val emoji: String, val x: Double, val y: Double) : BoardMutation
         data class StartTimer(val durationSecs: UInt) : BoardMutation
         data object CancelTimer : BoardMutation
+        data object DiscardLocalEdits : BoardMutation
+        data object ReloadSaved : BoardMutation
     }
 
     private val openBoardSessions = java.util.concurrent.ConcurrentHashMap<String, BoardSessionGateway>()
@@ -4805,13 +4816,28 @@ class AlkemioStore(
         boardMutexFor(documentId).withLock {
             val currentState = _uiState.value.openBoards[documentId] ?: return@withLock
             val sinceRev = currentState.rev
+            val prevSelectedIds = currentState.ui?.selectedIds
+            val prevSelectionCount = currentState.ui?.selectionCount
             val pulled = withContext(ioDispatcher) {
                 runCatching {
                     try {
                         val sid = session.sessionId()
                         val status = session.status()
                         val frame = session.takeFrame(sinceRev)
-                        Triple(sid, status, frame)
+                        val sceneOrSelectionChanged = frame.full ||
+                            frame.upserts.isNotEmpty() ||
+                            frame.removes.isNotEmpty() ||
+                            frame.order != null ||
+                            frame.ui?.selectedIds != prevSelectedIds ||
+                            frame.ui?.selectionCount != prevSelectionCount
+                        val minimapSnap = if (currentState.minimapVisible &&
+                            (currentState.minimap == null || sceneOrSelectionChanged)
+                        ) {
+                            runCatching { session.minimap() }.getOrNull()
+                        } else {
+                            null
+                        }
+                        Triple(sid, status, frame) to minimapSnap
                     } finally {
                         // Always re-arm edge-triggered DocumentChanged signal after pull burst
                         runCatching { session.park() }
@@ -4819,11 +4845,12 @@ class AlkemioStore(
                 }
             }.getOrNull() ?: return@withLock
 
-            val (sid, status, frame) = pulled
+            val (coreTriple, minimapSnap) = pulled
+            val (sid, status, frame) = coreTriple
             val nowMs = System.currentTimeMillis()
             val addedReactionIds = mutableListOf<Long>()
             updateBoardState(documentId) { st ->
-                applyBoardFrame(
+                val updated = applyBoardFrame(
                     current = st,
                     status = status,
                     frame = frame,
@@ -4833,6 +4860,7 @@ class AlkemioStore(
                         boardReactionSeq.incrementAndGet().also { addedReactionIds.add(it) }
                     },
                 )
+                if (minimapSnap != null) updated.copy(minimap = minimapSnap) else updated
             }
 
             if (addedReactionIds.isNotEmpty()) {
@@ -5133,6 +5161,36 @@ class AlkemioStore(
                                 executedAny = true
                             }
                         }
+                        BoardMutation.DiscardLocalEdits -> {
+                            val res = withContext(ioDispatcher) {
+                                runCatching { session.discardLocalEdits() }
+                            }
+                            if (!isClosing) {
+                                res.onSuccess {
+                                    updateBoardState(documentId) { it.copy(statusMessage = null) }
+                                }.onFailure {
+                                    updateBoardState(documentId) {
+                                        it.copy(statusMessage = ClarityStrings.docBannerChangeRefused)
+                                    }
+                                }
+                                executedAny = true
+                            }
+                        }
+                        BoardMutation.ReloadSaved -> {
+                            if (!isClosing) {
+                                val res = withContext(ioDispatcher) {
+                                    runCatching { session.reloadSaved() }
+                                }
+                                res.onSuccess {
+                                    updateBoardState(documentId) { it.copy(statusMessage = null) }
+                                }.onFailure {
+                                    updateBoardState(documentId) {
+                                        it.copy(statusMessage = ClarityStrings.docBannerUnavailable)
+                                    }
+                                }
+                                executedAny = true
+                            }
+                        }
                     }
                 }
 
@@ -5323,6 +5381,215 @@ class AlkemioStore(
 
     fun boardSetFingerDrawEnabled(documentId: String, enabled: Boolean) {
         updateBoardState(documentId) { it.copy(fingerDrawEnabled = enabled) }
+    }
+
+    fun boardSetMinimapVisible(documentId: String, visible: Boolean) {
+        val current = _uiState.value.openBoards[documentId] ?: return
+        updateBoardState(documentId) { it.copy(minimapVisible = visible) }
+        if (!visible) return
+        if (_uiState.value.isDemoMode) {
+            if (current.minimap == null) {
+                val frameIds = current.frames.map { it.id }.toSet()
+                val selectedIds = current.ui?.selectedIds.orEmpty().toSet()
+                val items = current.itemsById.values.map { item ->
+                    val isFrame = item.id in frameIds || item.id.startsWith("el-frame-")
+                    BoardMinimapItem(
+                        id = item.id,
+                        bounds = item.bounds,
+                        fillColor = if (isFrame) "#FFFFFF" else "#0B728522",
+                        strokeColor = if (isFrame) "#475569" else "#0B7285",
+                        isFrame = isFrame,
+                        isSelected = item.id in selectedIds,
+                    )
+                }
+                updateBoardState(documentId) {
+                    it.copy(minimap = BoardMinimap(current.sceneBounds, null, items))
+                }
+            }
+            return
+        }
+        val session = openBoardSessions[documentId] ?: return
+        viewModelScope.launch {
+            val snap = withContext(ioDispatcher) { runCatching { session.minimap() }.getOrNull() }
+            if (snap != null) {
+                updateBoardState(documentId) { st ->
+                    if (st.minimapVisible) st.copy(minimap = snap) else st
+                }
+            }
+        }
+    }
+
+    fun boardSetFindVisible(documentId: String, visible: Boolean) {
+        updateBoardState(documentId) { st ->
+            if (visible) {
+                st.copy(findVisible = true)
+            } else {
+                st.copy(
+                    findVisible = false,
+                    findQuery = "",
+                    findHits = emptyList(),
+                    findActiveIndex = -1,
+                )
+            }
+        }
+    }
+
+    fun boardFindText(documentId: String, query: String) {
+        val current = _uiState.value.openBoards[documentId] ?: return
+        val trimmed = query.trim()
+        if (trimmed.isEmpty()) {
+            updateBoardState(documentId) {
+                it.copy(findQuery = query, findHits = emptyList(), findActiveIndex = -1)
+            }
+            return
+        }
+        updateBoardState(documentId) { it.copy(findQuery = query) }
+        if (_uiState.value.isDemoMode) {
+            val needle = trimmed.lowercase()
+            val hits = mutableListOf<BoardSearchHit>()
+            for (frame in current.frames) {
+                if (frame.name.lowercase().contains(needle)) {
+                    hits.add(
+                        BoardSearchHit(
+                            elementId = frame.id,
+                            snippet = frame.name,
+                            bounds = BoardRect(frame.x, frame.y, frame.width, frame.height),
+                            isFrame = true,
+                        ),
+                    )
+                }
+            }
+            for (item in current.itemsById.values) {
+                val ops = runCatching { io.alkem.messenger.ui.collab.AkdlDecoder.decode(item.ops) }.getOrNull().orEmpty()
+                val matchLine = ops.filterIsInstance<io.alkem.messenger.ui.collab.AkdlOp.TextLine>()
+                    .firstOrNull { it.text.lowercase().contains(needle) }
+                if (matchLine != null) {
+                    hits.add(
+                        BoardSearchHit(
+                            elementId = item.id,
+                            snippet = matchLine.text,
+                            bounds = item.bounds,
+                            isFrame = false,
+                        ),
+                    )
+                }
+            }
+            val nextIdx = if (hits.isNotEmpty()) 0 else -1
+            updateBoardState(documentId) {
+                it.copy(findHits = hits, findActiveIndex = nextIdx)
+            }
+            if (nextIdx >= 0) {
+                boardFitElement(documentId, hits[nextIdx].elementId)
+            }
+            return
+        }
+        val session = openBoardSessions[documentId] ?: return
+        viewModelScope.launch {
+            val hits = withContext(ioDispatcher) {
+                runCatching { session.findText(trimmed) }.getOrDefault(emptyList())
+            }
+            // Drop stale async search results if query changed while running
+            val latestQuery = _uiState.value.openBoards[documentId]?.findQuery?.trim()
+            if (latestQuery != trimmed) return@launch
+            val nextIdx = if (hits.isNotEmpty()) 0 else -1
+            updateBoardState(documentId) {
+                it.copy(findHits = hits, findActiveIndex = nextIdx)
+            }
+            if (nextIdx >= 0) {
+                boardFitElement(documentId, hits[nextIdx].elementId)
+            }
+        }
+    }
+
+    fun boardStepFindHit(documentId: String, delta: Int) {
+        val current = _uiState.value.openBoards[documentId] ?: return
+        val hits = current.findHits
+        if (hits.isEmpty()) return
+        val baseIdx = if (current.findActiveIndex in hits.indices) current.findActiveIndex else 0
+        val nextIdx = ((baseIdx + delta) % hits.size + hits.size) % hits.size
+        updateBoardState(documentId) { it.copy(findActiveIndex = nextIdx) }
+        boardFitElement(documentId, hits[nextIdx].elementId)
+    }
+
+    fun boardFitElement(documentId: String, elementId: String) {
+        val current = _uiState.value.openBoards[documentId] ?: return
+        if (_uiState.value.isDemoMode) {
+            val rect = current.findHits.firstOrNull { it.elementId == elementId }?.bounds
+                ?: current.itemsById[elementId]?.bounds
+                ?: current.frames.firstOrNull { it.id == elementId }?.let {
+                    BoardRect(it.x, it.y, it.width, it.height)
+                }
+                ?: return
+            updateBoardState(documentId) { st ->
+                st.copy(
+                    pendingCameraRequest = BoardCameraRequest.FitRect(rect),
+                    cameraRequestNonce = st.cameraRequestNonce + 1L,
+                )
+            }
+            return
+        }
+        val session = openBoardSessions[documentId] ?: return
+        viewModelScope.launch {
+            withContext(ioDispatcher) { runCatching { session.fitElement(elementId) } }
+            pullBoardFrame(documentId)
+        }
+    }
+
+    fun boardFitSelection(documentId: String) {
+        val current = _uiState.value.openBoards[documentId] ?: return
+        val selIds = current.ui?.selectedIds.orEmpty()
+        if (selIds.size == 1 && !_uiState.value.isDemoMode) {
+            boardFitElement(documentId, selIds.first())
+            return
+        }
+        val rect = current.overlay?.selectionBox?.bounds
+            ?: selIds.mapNotNull { current.itemsById[it]?.bounds }.takeIf { it.isNotEmpty() }?.let { rects ->
+                val minX = rects.minOf { it.x }
+                val minY = rects.minOf { it.y }
+                val maxX = rects.maxOf { it.x + it.width }
+                val maxY = rects.maxOf { it.y + it.height }
+                BoardRect(minX, minY, (maxX - minX).coerceAtLeast(1.0), (maxY - minY).coerceAtLeast(1.0))
+            }
+            ?: return
+        updateBoardState(documentId) { st ->
+            st.copy(
+                pendingCameraRequest = BoardCameraRequest.FitRect(rect),
+                cameraRequestNonce = st.cameraRequestNonce + 1L,
+            )
+        }
+    }
+
+    fun boardDiscardLocalEdits(documentId: String) {
+        if (_uiState.value.isDemoMode) {
+            updateBoardState(documentId) { st ->
+                st.copy(
+                    status = st.status.copy(banner = null, hasUnsavedEdits = false, save = CollabSaveState.SAVED),
+                    statusMessage = null,
+                )
+            }
+            return
+        }
+        if (!openBoardSessions.containsKey(documentId)) return
+        enqueueBoardMutation(documentId, BoardMutation.DiscardLocalEdits)
+    }
+
+    fun boardReloadSaved(documentId: String) {
+        if (_uiState.value.isDemoMode) {
+            updateBoardState(documentId) { st ->
+                st.copy(
+                    status = st.status.copy(
+                        phase = CollabPhase.LIVE,
+                        banner = null,
+                        hasUnsavedEdits = false,
+                        save = CollabSaveState.SAVED,
+                    ),
+                    statusMessage = null,
+                )
+            }
+            return
+        }
+        if (!openBoardSessions.containsKey(documentId)) return
+        enqueueBoardMutation(documentId, BoardMutation.ReloadSaved)
     }
 
     fun boardSetStatusMessage(documentId: String, message: String) {

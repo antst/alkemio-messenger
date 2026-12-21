@@ -142,9 +142,10 @@ fun WhiteboardViewerScreen(
     // Keep textEditController synchronized with the active BoardTextEditRequest
     textEditController.tokenFor(if (canEdit) board.textEdit else null)
 
-    // Keep board root focused when no inline text editor or sheet/dialog is active so tablet keyboard shortcuts work
+    // Keep board root focused when no inline text editor, find bar, or sheet/dialog is active so tablet keyboard shortcuts work
     LaunchedEffect(
         board.textEdit,
+        board.findVisible,
         showReactionsSheet,
         showTimerSheet,
         showFramesSheet,
@@ -154,6 +155,7 @@ fun WhiteboardViewerScreen(
     ) {
         if (isTablet &&
             board.textEdit == null &&
+            !board.findVisible &&
             !showReactionsSheet &&
             !showTimerSheet &&
             !showFramesSheet &&
@@ -329,6 +331,7 @@ fun WhiteboardViewerScreen(
                     store.boardCommand(board.documentId, BoardCommand.CommitTextEdit(elementId, text))
                 }
             }
+            board.findVisible -> store.boardSetFindVisible(board.documentId, false)
             showReactionsSheet -> showReactionsSheet = false
             showTimerSheet -> showTimerSheet = false
             showFramesSheet -> showFramesSheet = false
@@ -353,8 +356,19 @@ fun WhiteboardViewerScreen(
             .focusRequester(rootFocusRequester)
             .focusable()
             .onPreviewKeyEvent { event ->
-                // Suppress board shortcuts while inline text editor or any modal sheet/dialog is active
+                if (event.type != KeyEventType.KeyDown || event.isMetaPressed) {
+                    return@onPreviewKeyEvent false
+                }
+                // Ctrl+F always opens Find on Canvas (except while modal dialogs/inline text edit own input)
+                if (event.isCtrlPressed && !event.isAltPressed && !event.isShiftPressed && event.key == Key.F &&
+                    board.textEdit == null && !showUnsavedDialog
+                ) {
+                    store.boardSetFindVisible(board.documentId, true)
+                    return@onPreviewKeyEvent true
+                }
+                // Suppress board shortcuts while inline text editor, Find bar, or any modal sheet/dialog is active
                 if (board.textEdit != null ||
+                    board.findVisible ||
                     showReactionsSheet ||
                     showTimerSheet ||
                     showFramesSheet ||
@@ -364,13 +378,16 @@ fun WhiteboardViewerScreen(
                 ) {
                     return@onPreviewKeyEvent false
                 }
-                if (event.type != KeyEventType.KeyDown || event.isMetaPressed) {
-                    return@onPreviewKeyEvent false
-                }
 
                 // View & navigation shortcuts (available to both viewers & editors)
                 if (!event.isAltPressed) {
                     when {
+                        event.isCtrlPressed && event.isShiftPressed && event.key == Key.E -> {
+                            store.boardExportPdf(board.documentId, frameId = null) { bytes ->
+                                shareExportedFile("${sanitizedSlug(board.title)}.pdf", "application/pdf", bytes)
+                            }
+                            return@onPreviewKeyEvent true
+                        }
                         event.isCtrlPressed && (
                             event.key == Key.Equals ||
                                 event.key == Key.Plus ||
@@ -396,6 +413,10 @@ fun WhiteboardViewerScreen(
                         event.isShiftPressed && !event.isCtrlPressed && event.key == Key.One -> {
                             board.sceneBounds?.let { fitRectNow(it, maxAutoZoom = 1.5 * densityScale) }
                             store.boardFitScene(board.documentId)
+                            return@onPreviewKeyEvent true
+                        }
+                        event.isShiftPressed && !event.isCtrlPressed && event.key == Key.Two -> {
+                            store.boardFitSelection(board.documentId)
                             return@onPreviewKeyEvent true
                         }
                         !event.isCtrlPressed && event.key == Key.PageDown -> {
@@ -759,6 +780,43 @@ fun WhiteboardViewerScreen(
                     DropdownMenuItem(
                         text = {
                             Text(
+                                text = ClarityStrings.boardFind,
+                                style = type.bodySmall,
+                                color = colors.textPrimary,
+                            )
+                        },
+                        leadingIcon = {
+                            ClarityIconView(icon = ClarityIcon.ActionSearch, size = 16.dp, tint = colors.textPrimary)
+                        },
+                        onClick = {
+                            showOverflowMenu = false
+                            store.boardSetFindVisible(board.documentId, !board.findVisible)
+                        },
+                    )
+                    DropdownMenuItem(
+                        text = {
+                            Text(
+                                text = if (board.minimapVisible) "${ClarityStrings.boardViewMinimap} ✓" else ClarityStrings.boardViewMinimap,
+                                style = type.bodySmall,
+                                color = colors.textPrimary,
+                            )
+                        },
+                        leadingIcon = {
+                            ClarityIconView(
+                                icon = ClarityIcon.BoardMinimap,
+                                size = 16.dp,
+                                tint = if (board.minimapVisible) colors.accent else colors.textPrimary,
+                            )
+                        },
+                        onClick = {
+                            showOverflowMenu = false
+                            store.boardSetMinimapVisible(board.documentId, !board.minimapVisible)
+                        },
+                    )
+                    HorizontalDivider(color = colors.separator)
+                    DropdownMenuItem(
+                        text = {
+                            Text(
                                 text = if (isTablet) ClarityStrings.docExportPdf else ClarityStrings.boardSharePdf,
                                 style = type.bodySmall,
                                 color = colors.textPrimary,
@@ -992,6 +1050,8 @@ fun WhiteboardViewerScreen(
                 }
             },
             onRetry = { store.boardRetry(board.documentId) },
+            onReloadSaved = { store.boardReloadSaved(board.documentId) },
+            onDiscardLocalEdits = { store.boardDiscardLocalEdits(board.documentId) },
             onOpenBrowser = { safeBrowserUrl?.let { openSafeBrowserUrl(context, it) } },
             onClose = onClose,
             onDismiss = {
@@ -1036,6 +1096,8 @@ fun WhiteboardViewerScreen(
                 fingerDrawEnabled = board.fingerDrawEnabled,
                 textEdit = if (canEdit) board.textEdit else null,
                 textEditController = textEditController,
+                findHits = board.findHits,
+                findActiveIndex = board.findActiveIndex,
                 onPointerBatch = { samples, ffiCam ->
                     store.boardPointerBatch(board.documentId, samples, ffiCam)
                 },
@@ -1081,9 +1143,13 @@ fun WhiteboardViewerScreen(
 
                 // Contextual floating Style Inspector (left card, visible ONLY when selected or drawing tool active)
                 if (shouldShowBoardStyleInspector(boardUi)) {
+                    val selectedImageSize = boardUi.selectedImageId?.let { id ->
+                        board.itemsById[id]?.let { it.width to it.height }
+                    }
                     FloatingBoardStyleInspector(
                         ui = boardUi,
                         fingerDrawEnabled = board.fingerDrawEnabled,
+                        selectedImageSize = selectedImageSize,
                         onCommand = { cmd -> store.boardCommand(board.documentId, cmd) },
                         onToggleFingerDraw = { enabled -> store.boardSetFingerDrawEnabled(board.documentId, enabled) },
                         modifier = Modifier
@@ -1092,6 +1158,22 @@ fun WhiteboardViewerScreen(
                             .heightIn(max = 640.dp),
                     )
                 }
+            }
+
+            // Floating Find on Canvas bar (top-right below header & tool palette, clear of Style Inspector)
+            if (board.findVisible && !board.isLoading) {
+                FloatingBoardFindBar(
+                    query = board.findQuery,
+                    hitCount = board.findHits.size,
+                    activeIndex = board.findActiveIndex,
+                    onQueryChange = { q -> store.boardFindText(board.documentId, q) },
+                    onPrevHit = { store.boardStepFindHit(board.documentId, -1) },
+                    onNextHit = { store.boardStepFindHit(board.documentId, +1) },
+                    onDismiss = { store.boardSetFindVisible(board.documentId, false) },
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .padding(top = 58.dp, end = 12.dp),
+                )
             }
 
             if (board.isLoading) {
@@ -1131,7 +1213,37 @@ fun WhiteboardViewerScreen(
                 }
             }
 
-            // Floating Zoom HUD (bottom-right)
+            // Toggleable Drag-Frozen Minimap (bottom-right above Zoom HUD)
+            if (board.minimapVisible && !board.isLoading) {
+                FloatingBoardMinimap(
+                    minimap = board.minimap,
+                    backgroundColor = board.backgroundColor,
+                    sceneBounds = board.sceneBounds,
+                    camera = camera,
+                    viewportWidthPx = viewportWidthPx,
+                    viewportHeightPx = viewportHeightPx,
+                    onPanCameraLocal = { next ->
+                        camera = next
+                        if (board.followedClientId != null) {
+                            store.boardFollow(board.documentId, null, null)
+                        }
+                    },
+                    onCommitCamera = { finalCam ->
+                        camera = finalCam
+                        if (viewportWidthPx > 1f && viewportHeightPx > 1f) {
+                            store.boardSetViewport(
+                                board.documentId,
+                                finalCam.visibleSceneRect(viewportWidthPx, viewportHeightPx),
+                            )
+                        }
+                    },
+                    modifier = Modifier
+                        .align(Alignment.BottomEnd)
+                        .padding(end = ClaritySpace.s16.dp, bottom = 68.dp),
+                )
+            }
+
+            // Floating Zoom HUD (bottom-right, with Minimap toggle on Tablet)
             FloatingZoomHud(
                 zoomPercent = (camera.zoom / densityScale * 100.0).roundToInt().coerceIn(10, 1000),
                 onZoomOut = {
@@ -1153,6 +1265,9 @@ fun WhiteboardViewerScreen(
                     board.sceneBounds?.let { fitRectNow(it, maxAutoZoom = 1.25 * densityScale) }
                     store.boardFitScene(board.documentId)
                 },
+                showMinimapToggle = isTablet,
+                minimapVisible = board.minimapVisible,
+                onToggleMinimap = { store.boardSetMinimapVisible(board.documentId, !board.minimapVisible) },
                 modifier = Modifier
                     .align(Alignment.BottomEnd)
                     .padding(ClaritySpace.s16.dp),
@@ -1432,6 +1547,7 @@ fun WhiteboardViewerScreen(
                 TextButton(
                     onClick = {
                         showUnsavedDialog = false
+                        store.boardDiscardLocalEdits(board.documentId)
                         onClose()
                     },
                 ) {
@@ -1510,6 +1626,9 @@ private fun FloatingZoomHud(
     onResetZoom: () -> Unit,
     onZoomIn: () -> Unit,
     onZoomToFit: () -> Unit,
+    showMinimapToggle: Boolean = false,
+    minimapVisible: Boolean = false,
+    onToggleMinimap: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val colors = ClarityTheme.colors
@@ -1577,6 +1696,31 @@ private fun FloatingZoomHud(
                 .semantics { contentDescription = ClarityStrings.boardZoomFit },
         ) {
             ClarityIconView(icon = ClarityIcon.BoardFit, size = 16.dp, tint = colors.textPrimary)
+        }
+        if (showMinimapToggle) {
+            Spacer(Modifier.width(2.dp))
+            Box(
+                contentAlignment = Alignment.Center,
+                modifier = Modifier
+                    .size(36.dp)
+                    .clip(RoundedCornerShape(ClarityRadius.r6.dp))
+                    .background(if (minimapVisible) colors.surfaceSelected else Color.Transparent)
+                    .then(
+                        if (minimapVisible) {
+                            Modifier.border(1.dp, colors.accent.copy(alpha = 0.55f), RoundedCornerShape(ClarityRadius.r6.dp))
+                        } else {
+                            Modifier
+                        },
+                    )
+                    .clickable(onClick = onToggleMinimap)
+                    .semantics { contentDescription = ClarityStrings.boardViewMinimap },
+            ) {
+                ClarityIconView(
+                    icon = ClarityIcon.BoardMinimap,
+                    size = 16.dp,
+                    tint = if (minimapVisible) colors.accent else colors.textPrimary,
+                )
+            }
         }
     }
 }

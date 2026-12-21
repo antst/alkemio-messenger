@@ -102,6 +102,7 @@ import uniffi.alkemio_ffi.BoardPointerDevice
 import uniffi.alkemio_ffi.BoardPointerPhase
 import uniffi.alkemio_ffi.BoardPointerSample
 import uniffi.alkemio_ffi.BoardRect
+import uniffi.alkemio_ffi.BoardSearchHit
 import uniffi.alkemio_ffi.BoardSelectionBox
 import uniffi.alkemio_ffi.BoardSnapGuide
 import uniffi.alkemio_ffi.BoardTextEditRequest
@@ -273,6 +274,8 @@ fun WhiteboardCanvas(
     fingerDrawEnabled: Boolean = true,
     textEdit: BoardTextEditRequest? = null,
     textEditController: BoardTextEditController = remember { BoardTextEditController() },
+    findHits: List<BoardSearchHit> = emptyList(),
+    findActiveIndex: Int = -1,
     onPointerBatch: (List<BoardPointerSample>, BoardCamera) -> Unit = { _, _ -> },
     onStylusEraserToolOverride: (active: Boolean) -> Unit = {},
     onCommitTextEdit: (elementId: String, text: String) -> Unit = { _, _ -> },
@@ -604,6 +607,8 @@ fun WhiteboardCanvas(
                             }
                         },
                         reactions = reactions,
+                        findHits = findHits,
+                        findActiveIndex = findActiveIndex,
                         surfaceRaisedArgb = surfaceRaisedArgb,
                         separatorArgb = separatorArgb,
                         textPrimaryArgb = textPrimaryArgb,
@@ -1418,6 +1423,8 @@ private class BoardNativeRenderer(
         bitmaps: BoardImageDecodeCoordinator<Bitmap>,
         onImageCacheMiss: (String) -> Unit,
         reactions: List<BoardFloatingReaction>,
+        findHits: List<BoardSearchHit> = emptyList(),
+        findActiveIndex: Int = -1,
         surfaceRaisedArgb: Int,
         separatorArgb: Int,
         textPrimaryArgb: Int,
@@ -1493,6 +1500,10 @@ private class BoardNativeRenderer(
 
         overlay?.selectionBox?.let { selBox ->
             drawSelectionBox(canvas, selBox, camera, density, boardAccentArgb)
+        }
+
+        if (findHits.isNotEmpty()) {
+            drawFindHits(canvas, findHits, findActiveIndex, camera, density)
         }
 
         overlay?.eraserTrail?.takeIf { it.size >= 2 }?.let { trail ->
@@ -1619,6 +1630,43 @@ private class BoardNativeRenderer(
         overlayStrokePaint.strokeWidth = 1.5f * density
         overlayStrokePaint.pathEffect = null
         canvas.drawRect(dstRectF, overlayStrokePaint)
+    }
+
+    /**
+     * Draws Find on Canvas highlights: crisp amber `#CE630B` (`>= 3.8:1` on light canvas) ring on
+     * the active hit and subtle translucent amber outline on other hits (`WP-COLLAB-4b`).
+     */
+    private fun drawFindHits(
+        canvas: AndroidCanvas,
+        hits: List<BoardSearchHit>,
+        activeIndex: Int,
+        camera: BoardCameraState,
+        density: Float,
+    ) {
+        val amberArgb = 0xFFCE630B.toInt()
+        for (i in hits.indices) {
+            val hit = hits[i]
+            val isActive = i == activeIndex
+            val pad = (if (isActive) 6f else 4f) * density
+            val left = camera.sceneToScreenX(hit.bounds.x) - pad
+            val top = camera.sceneToScreenY(hit.bounds.y) - pad
+            val right = camera.sceneToScreenX(hit.bounds.x + hit.bounds.width) + pad
+            val bottom = camera.sceneToScreenY(hit.bounds.y + hit.bounds.height) + pad
+            dstRectF.set(left, top, right, bottom)
+            val corner = 8f * density
+            if (isActive) {
+                overlayFillPaint.color = (amberArgb and 0x00FFFFFF) or 0x29000000
+                canvas.drawRoundRect(dstRectF, corner, corner, overlayFillPaint)
+                overlayStrokePaint.color = amberArgb
+                overlayStrokePaint.strokeWidth = 2.5f * density
+            } else {
+                overlayStrokePaint.color = (amberArgb and 0x00FFFFFF) or 0x73000000
+                overlayStrokePaint.strokeWidth = 1.5f * density
+            }
+            overlayStrokePaint.strokeCap = Paint.Cap.BUTT
+            overlayStrokePaint.pathEffect = null
+            canvas.drawRoundRect(dstRectF, corner, corner, overlayStrokePaint)
+        }
     }
 
     private fun drawSnapGuides(
@@ -2310,7 +2358,7 @@ internal fun bestContrastTextArgb(bgArgb: Int): Int {
     return if (contrastDark >= contrastWhite) darkInk else AndroidColor.WHITE
 }
 
-private fun isLightArgb(argb: Int): Boolean = relativeLuminance(argb) > 0.35
+internal fun isLightArgb(argb: Int): Boolean = relativeLuminance(argb) > 0.35
 
 /**
  * Picks high-contrast selection/marquee/binding overlay accent from the BOARD background luminance

@@ -2477,4 +2477,194 @@ class AlkemioStoreTest {
         advanceUntilIdle()
         assertEquals(listOf("CMD:CommitTextEdit", "CLOSE_WINDOW"), executionLog)
     }
+
+    @Test
+    fun whiteboardMinimapLazyFetchFindTextFitElementCropElbowAndRecoveryWork() = runTest(testDispatcher) {
+        var minimapCalls = 0
+        val findQueries = mutableListOf<String>()
+        val fitElementIds = mutableListOf<String>()
+        val commands = mutableListOf<uniffi.alkemio_ffi.BoardCommand>()
+        val recoveryLog = mutableListOf<String>()
+        var nextUpserts = emptyList<uniffi.alkemio_ffi.BoardDrawItem>()
+
+        val advBoard = object : BoardSessionGateway {
+            override fun sessionId(): String = "board-adv-1"
+            override fun documentId(): String = "doc-adv"
+            override fun status(): uniffi.alkemio_ffi.CollabStatus = uniffi.alkemio_ffi.CollabStatus(
+                phase = uniffi.alkemio_ffi.CollabPhase.LIVE,
+                save = uniffi.alkemio_ffi.CollabSaveState.SAVED,
+                banner = null,
+                users = 1u,
+                editable = true,
+                viewOnly = false,
+                hasUnsavedEdits = false,
+            )
+            override fun takeFrame(sinceRev: ULong?): uniffi.alkemio_ffi.BoardFrame {
+                val upserts = nextUpserts
+                nextUpserts = emptyList()
+                return uniffi.alkemio_ffi.BoardFrame(
+                    rev = (sinceRev ?: 0uL) + 1uL,
+                    full = sinceRev == null,
+                    upserts = upserts,
+                    removes = emptyList(),
+                    order = null,
+                    backgroundColor = "#F8F9FA",
+                    sceneBounds = uniffi.alkemio_ffi.BoardRect(0.0, 0.0, 800.0, 400.0),
+                    frames = emptyList(),
+                    overlay = null,
+                    cameraRequest = null,
+                    effects = emptyList(),
+                    assetRequests = emptyList(),
+                )
+            }
+            override fun minimap(): uniffi.alkemio_ffi.BoardMinimap {
+                minimapCalls += 1
+                return uniffi.alkemio_ffi.BoardMinimap(
+                    sceneBounds = uniffi.alkemio_ffi.BoardRect(0.0, 0.0, 800.0, 400.0),
+                    viewport = null,
+                    items = listOf(
+                        uniffi.alkemio_ffi.BoardMinimapItem(
+                            id = "el-1",
+                            bounds = uniffi.alkemio_ffi.BoardRect(10.0, 10.0, 120.0, 60.0),
+                            fillColor = "#0B728522",
+                            strokeColor = "#0B7285",
+                            isFrame = false,
+                            isSelected = true,
+                        ),
+                    ),
+                )
+            }
+            override fun findText(query: String): List<uniffi.alkemio_ffi.BoardSearchHit> {
+                findQueries.add(query)
+                return listOf(
+                    uniffi.alkemio_ffi.BoardSearchHit("el-hit-1", "Sync Gate", uniffi.alkemio_ffi.BoardRect(10.0, 10.0, 100.0, 50.0), false),
+                    uniffi.alkemio_ffi.BoardSearchHit("el-hit-2", "Sync Core", uniffi.alkemio_ffi.BoardRect(200.0, 10.0, 100.0, 50.0), false),
+                )
+            }
+            override fun fitElement(id: String) {
+                fitElementIds.add(id)
+            }
+            override fun command(command: uniffi.alkemio_ffi.BoardCommand) {
+                commands.add(command)
+            }
+            override fun discardLocalEdits() {
+                recoveryLog.add("DISCARD_LOCAL_EDITS")
+            }
+            override fun reloadSaved() {
+                recoveryLog.add("RELOAD_SAVED")
+            }
+            override fun setViewport(rect: uniffi.alkemio_ffi.BoardRect) {}
+            override fun setPointer(
+                point: uniffi.alkemio_ffi.BoardPoint?,
+                button: uniffi.alkemio_ffi.BoardPointerButton,
+                tool: uniffi.alkemio_ffi.BoardPointerTool,
+            ) {}
+            override fun follow(clientId: ULong?) {}
+            override fun fitScene() {}
+            override fun fitFrame(id: String) {}
+            override fun exportSvg(frameId: String?): String = "<svg/>"
+            override suspend fun exportPdf(frameId: String?): ByteArray = "%PDF".toByteArray()
+            override suspend fun resolveAsset(storageId: String, size: uniffi.alkemio_ffi.BoardImageSize): String = ""
+            override fun park() {}
+            override fun retry() {}
+            override fun closeWindow() {
+                recoveryLog.add("CLOSE_WINDOW")
+            }
+        }
+
+        val liveGateway = object : AlkemioClientGateway by FakeGateway(restoreResult = true) {
+            override suspend fun subscribeDocumentEvents(
+                listener: uniffi.alkemio_ffi.FfiDocumentEventListener,
+            ): EventSubscriptionHandle = object : EventSubscriptionHandle {
+                override fun cancel() {}
+            }
+            override suspend fun openWhiteboard(
+                id: String,
+                intent: uniffi.alkemio_ffi.DocumentIntent,
+                identity: uniffi.alkemio_ffi.CollabIdentity,
+            ): BoardSessionGateway = advBoard
+        }
+
+        val store = AlkemioStore(
+            dataDir = java.nio.file.Files.createTempDirectory("alkemio-board-adv").toFile().absolutePath,
+            secureStore = FakeSecureStore(),
+            oauthAuthorizer = FakeOAuthAuthorizer(),
+            localPrefs = InMemoryLocalPreferencesStore(),
+            clientFactory = { _, _ -> liveGateway },
+            ioDispatcher = testDispatcher,
+            appShutdownScope = this,
+        )
+        store.bootstrap()
+        advanceUntilIdle()
+        store.openWhiteboardDocument("doc-adv", intent = uniffi.alkemio_ffi.DocumentIntent.EDIT)
+        advanceUntilIdle()
+
+        // 1. Minimap hidden by default -> ZERO minimap() FFI calls!
+        assertEquals(0, minimapCalls)
+        store.boardSetMinimapVisible("doc-adv", true)
+        advanceUntilIdle()
+        assertEquals(1, minimapCalls)
+        assertEquals(1, store.uiState.value.openBoards["doc-adv"]?.minimap?.items?.size)
+
+        // Frame with NO scene/selection change does NOT redundantly re-fetch minimap()
+        store.boardFitScene("doc-adv")
+        advanceUntilIdle()
+        assertEquals(1, minimapCalls)
+
+        // Frame WITH scene upsert refreshes minimap() cleanly
+        nextUpserts = listOf(
+            uniffi.alkemio_ffi.BoardDrawItem(
+                id = "el-new",
+                epoch = 2uL,
+                x = 20.0,
+                y = 20.0,
+                width = 80.0,
+                height = 40.0,
+                angle = 0.0,
+                bounds = uniffi.alkemio_ffi.BoardRect(20.0, 20.0, 80.0, 40.0),
+                opacity = 1.0,
+                clip = null,
+                layer = uniffi.alkemio_ffi.BoardLayer.BASE,
+                ops = byteArrayOf(),
+            ),
+        )
+        store.boardFitScene("doc-adv")
+        advanceUntilIdle()
+        assertEquals(2, minimapCalls)
+
+        // 2. Find on Canvas -> findText + fitElement + step next/prev + dismiss
+        store.boardSetFindVisible("doc-adv", true)
+        store.boardFindText("doc-adv", "Sync")
+        advanceUntilIdle()
+        assertEquals(listOf("Sync"), findQueries)
+        assertEquals(listOf("el-hit-1"), fitElementIds)
+        assertEquals(0, store.uiState.value.openBoards["doc-adv"]?.findActiveIndex)
+
+        store.boardStepFindHit("doc-adv", +1)
+        advanceUntilIdle()
+        assertEquals(listOf("el-hit-1", "el-hit-2"), fitElementIds)
+        assertEquals(1, store.uiState.value.openBoards["doc-adv"]?.findActiveIndex)
+
+        store.boardSetFindVisible("doc-adv", false)
+        assertTrue(store.uiState.value.openBoards["doc-adv"]?.findHits.orEmpty().isEmpty())
+
+        // 3. SetImageCrop + multi-pin PinElbowSegment
+        val crop = uniffi.alkemio_ffi.BoardImageCrop(10.0, 10.0, 80.0, 80.0, 100.0, 100.0)
+        store.boardCommand("doc-adv", uniffi.alkemio_ffi.BoardCommand.SetImageCrop("el-img-1", crop))
+        store.boardCommand("doc-adv", uniffi.alkemio_ffi.BoardCommand.SetImageCrop("el-img-1", null))
+        store.boardCommand("doc-adv", uniffi.alkemio_ffi.BoardCommand.PinElbowSegment("el-elbow-1", 2uL, true))
+        store.boardCommand("doc-adv", uniffi.alkemio_ffi.BoardCommand.PinElbowSegment("el-elbow-1", 3uL, true))
+        store.boardCommand("doc-adv", uniffi.alkemio_ffi.BoardCommand.PinElbowSegment("el-elbow-1", 2uL, false))
+        store.boardCommand("doc-adv", uniffi.alkemio_ffi.BoardCommand.PinElbowSegment("el-elbow-1", 3uL, false))
+        advanceUntilIdle()
+        assertEquals(6, commands.size)
+
+        // 4. Real recovery: reloadSaved() + discardLocalEdits() flushed strictly before closeWindow()
+        store.boardReloadSaved("doc-adv")
+        advanceUntilIdle()
+        store.boardDiscardLocalEdits("doc-adv")
+        store.closeWhiteboardDocument("doc-adv")
+        advanceUntilIdle()
+        assertEquals(listOf("RELOAD_SAVED", "DISCARD_LOCAL_EDITS", "CLOSE_WINDOW"), recoveryLog)
+    }
 }
