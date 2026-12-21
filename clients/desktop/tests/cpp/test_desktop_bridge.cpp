@@ -112,7 +112,7 @@ public:
     void sendTextMessage(const QString &r, const QString &t, const QString &rep, std::function<void(BackendResult<TimelineItemDto>)> cb) override { m_inner.sendTextMessage(r, t, rep, std::move(cb)); }
     void toggleReaction(const QString &r, const QString &m, const QString &e, std::function<void(BackendResult<Unit>)> cb) override { m_inner.toggleReaction(r, m, e, std::move(cb)); }
     void fetchOlderHistory(const QString &r, std::function<void(BackendResult<QVector<TimelineItemDto>>)> cb) override { m_inner.fetchOlderHistory(r, std::move(cb)); }
-    void markRoomRead(const QString &r, std::function<void(BackendResult<Unit>)> cb) override { m_inner.markRoomRead(r, std::move(cb)); }
+    void markRoomRead(const QString &r, std::function<void(BackendResult<bool>)> cb) override { m_inner.markRoomRead(r, std::move(cb)); }
     void setRoomMuted(const QString &r, bool m, std::function<void(BackendResult<Unit>)> cb) override { m_inner.setRoomMuted(r, m, std::move(cb)); }
     void setRoomPinned(const QString &r, bool p, std::function<void(BackendResult<Unit>)> cb) override { m_inner.setRoomPinned(r, p, std::move(cb)); }
     void openOrCreateDirect(const QString &p, std::function<void(BackendResult<QString>)> cb) override { m_inner.openOrCreateDirect(p, std::move(cb)); }
@@ -156,9 +156,11 @@ public:
     bool emitRoomsOnMarkRead = true;
     struct PendingMarkRead {
         QString roomId;
-        std::function<void(BackendResult<Unit>)> cb;
+        std::function<void(BackendResult<bool>)> cb;
     };
     QVector<PendingMarkRead> pendingMarkReads;
+
+    void emitSessionChanged(bool authenticated) { emit sessionChanged(authenticated); }
 
     void injectUnreadMessage(const QString &roomId, const QString &msgId, const QString &body) {
         auto &tl = m_timelines[roomId];
@@ -213,16 +215,16 @@ public:
     void emitRoomsOnly() { emit roomsUpdated(m_rooms); }
     void emitTimelineOnly(const QString &roomId) { emit timelineUpdated(roomId); }
 
-    void flushNextMarkRead(bool ok = true, bool alsoEmitClearedRooms = true) {
+    void flushNextMarkRead(bool ok = true, bool alsoEmitClearedRooms = true, bool markedValue = true) {
         if (pendingMarkReads.isEmpty()) return;
         auto req = pendingMarkReads.takeFirst();
-        if (ok && alsoEmitClearedRooms) {
+        if (ok && markedValue && alsoEmitClearedRooms) {
             clearRoomUnreadAndEmit(req.roomId);
         }
         if (ok) {
-            req.cb(BackendResult<Unit>::ok(Unit{}));
+            req.cb(BackendResult<bool>::ok(markedValue));
         } else {
-            req.cb(BackendResult<Unit>::err(BackendError{ErrorKind::Network, QStringLiteral("offline"), 0}));
+            req.cb(BackendResult<bool>::err(BackendError{ErrorKind::Network, QStringLiteral("offline"), 0}));
         }
     }
 
@@ -249,7 +251,7 @@ public:
     void sendTextMessage(const QString &r, const QString &t, const QString &rep, std::function<void(BackendResult<TimelineItemDto>)> cb) override { m_inner.sendTextMessage(r, t, rep, std::move(cb)); }
     void toggleReaction(const QString &r, const QString &m, const QString &e, std::function<void(BackendResult<Unit>)> cb) override { m_inner.toggleReaction(r, m, e, std::move(cb)); }
     void fetchOlderHistory(const QString &r, std::function<void(BackendResult<QVector<TimelineItemDto>>)> cb) override { m_inner.fetchOlderHistory(r, std::move(cb)); }
-    void markRoomRead(const QString &r, std::function<void(BackendResult<Unit>)> cb) override {
+    void markRoomRead(const QString &r, std::function<void(BackendResult<bool>)> cb) override {
         markRoomReadCalls.append(r);
         if (deferMarkRead) {
             pendingMarkReads.append(PendingMarkRead{r, std::move(cb)});
@@ -258,7 +260,7 @@ public:
         if (emitRoomsOnMarkRead) {
             clearRoomUnreadAndEmit(r);
         }
-        cb(BackendResult<Unit>::ok(Unit{}));
+        cb(BackendResult<bool>::ok(true));
     }
     void setRoomMuted(const QString &r, bool m, std::function<void(BackendResult<Unit>)> cb) override { m_inner.setRoomMuted(r, m, std::move(cb)); }
     void setRoomPinned(const QString &r, bool p, std::function<void(BackendResult<Unit>)> cb) override { m_inner.setRoomPinned(r, p, std::move(cb)); }
@@ -4084,11 +4086,30 @@ private slots:
         QCOMPARE(spy->markRoomReadCalls.size(), 8);
         QCOMPARE(spy->pendingMarkReads.size(), 1);
 
+        // 7b. Ok(false) (e.g. room reset mid-flight / preserved manual unread) MUST NOT poison dedup
+        //     or dismiss notifications; next activation retries cleanly.
+        notifier->clearedChats.clear();
+        spy->flushNextMarkRead(/*ok=*/true, /*alsoEmitClearedRooms=*/false, /*markedValue=*/false);
+        QVERIFY(!notifier->clearedChats.contains(unreadRoom));
+        controller.setWindowActive(false);
+        controller.setWindowActive(true);
+        QCOMPARE(spy->markRoomReadCalls.size(), 9);
+        QCOMPARE(spy->pendingMarkReads.size(), 1);
+
+        // 7c. Double sessionChanged(true) while a markRoomRead is in flight MUST clear in-flight/dedup
+        //     maps so the room is never permanently stuck, and immediately retry for the active unread room.
+        spy->emitSessionChanged(true);
+        QCOMPARE(spy->markRoomReadCalls.size(), 10);
+        QCOMPARE(spy->pendingMarkReads.size(), 2);
+        // Drain the stale pre-sessionChanged(true) callback -> ignored by m_sessionGen fence.
+        spy->flushNextMarkRead(/*ok=*/true, /*alsoEmitClearedRooms=*/false, /*markedValue=*/true);
+        QCOMPARE(spy->markRoomReadCalls.size(), 10);
+
         // 8. Session generation fence: signOut before callback resolves drops stale completion safely.
         controller.signOut();
         QCOMPARE(controller.authState(), QStringLiteral("signed_out"));
-        spy->flushNextMarkRead(/*ok=*/true, /*alsoEmitClearedRooms=*/false);
-        QCOMPARE(spy->markRoomReadCalls.size(), 8);
+        spy->flushNextMarkRead(/*ok=*/true, /*alsoEmitClearedRooms=*/false, /*markedValue=*/true);
+        QCOMPARE(spy->markRoomReadCalls.size(), 10);
     }
 };
 

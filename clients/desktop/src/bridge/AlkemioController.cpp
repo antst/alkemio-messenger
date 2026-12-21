@@ -323,6 +323,8 @@ AlkemioController::AlkemioController(std::unique_ptr<AlkemioBackend> backend,
                 [this](bool authenticated) {
                     if (authenticated) {
                         ++m_sessionGen;
+                        m_markReadInFlightByRoom.clear();
+                        m_lastMarkedReadEventByRoom.clear();
                         m_pendingAuthorizeUrl.clear();
                         m_pendingLoginState.clear();
                         setAuthState(QStringLiteral("ready"));
@@ -627,15 +629,16 @@ void AlkemioController::maybeMarkActiveRoomRead() {
     m_markReadInFlightByRoom.insert(targetRoomId, dedupKey);
     const std::uint64_t sessionGen = m_sessionGen;
     QPointer<AlkemioController> self(this);
-    m_backend->markRoomRead(targetRoomId, [self, sessionGen, targetRoomId, dedupKey](BackendResult<Unit> result) {
+    m_backend->markRoomRead(targetRoomId, [self, sessionGen, targetRoomId, dedupKey](BackendResult<bool> result) {
         if (!self || sessionGen != self->m_sessionGen) {
             return;
         }
         if (self->m_markReadInFlightByRoom.value(targetRoomId) == dedupKey) {
             self->m_markReadInFlightByRoom.remove(targetRoomId);
         }
-        if (!result.isOk()) {
-            // Silent failure for background read markers; next sync/focus/scroll retries.
+        if (!result.isOk() || !*result.value) {
+            // Silent skip on error or when Rust returns Ok(false) (e.g. room reset mid-flight /
+            // preserved newer manual unread mark): never poison dedup or dismiss notifications.
             return;
         }
         // Only hold the dedup key while the room still appears unread before RoomsUpdated arrives.
@@ -3394,7 +3397,9 @@ void AlkemioController::leaveCall() {
 
     emit callStateChanged();
     emit callElapsedChanged();
-    maybeMarkActiveRoomRead();
+    if (m_authState == QLatin1String("ready")) {
+        maybeMarkActiveRoomRead();
+    }
 }
 
 void AlkemioController::minimizeCallStage() {

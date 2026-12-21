@@ -1026,7 +1026,7 @@ Item {
                             property bool pinnedToBottom: true
                             property bool _adjustingGeometry: false
                             property int _pinRetryCount: 0
-                            property string _lastRoomId: root.appController ? root.appController.selectedRoomId : ""
+                            property string _lastRoomId: ""
 
                             function syncTimelineAtBottom() {
                                 if (root.appController && typeof root.appController.setTimelineAtBottom === "function") {
@@ -1126,6 +1126,7 @@ Item {
                                 Qt.callLater(pinIfSticky)
                             }
                             Component.onCompleted: {
+                                _lastRoomId = root.appController ? root.appController.selectedRoomId : ""
                                 syncTimelineAtBottom()
                                 Qt.callLater(scrollToBottom)
                             }

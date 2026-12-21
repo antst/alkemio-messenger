@@ -145,7 +145,7 @@ public:
     void sendTextMessage(const QString &r, const QString &t, const QString &rep, std::function<void(alkemio::bridge::BackendResult<alkemio::bridge::TimelineItemDto>)> cb) override { m_inner.sendTextMessage(r, t, rep, std::move(cb)); }
     void toggleReaction(const QString &r, const QString &m, const QString &e, std::function<void(alkemio::bridge::BackendResult<alkemio::bridge::Unit>)> cb) override { m_inner.toggleReaction(r, m, e, std::move(cb)); }
     void fetchOlderHistory(const QString &r, std::function<void(alkemio::bridge::BackendResult<QVector<alkemio::bridge::TimelineItemDto>>)> cb) override { m_inner.fetchOlderHistory(r, std::move(cb)); }
-    void markRoomRead(const QString &r, std::function<void(alkemio::bridge::BackendResult<alkemio::bridge::Unit>)> cb) override {
+    void markRoomRead(const QString &r, std::function<void(alkemio::bridge::BackendResult<bool>)> cb) override {
         m_inner.markRoomRead(r, std::move(cb));
     }
     void setRoomMuted(const QString &r, bool m, std::function<void(alkemio::bridge::BackendResult<alkemio::bridge::Unit>)> cb) override { m_inner.setRoomMuted(r, m, std::move(cb)); }
@@ -199,6 +199,17 @@ public:
     Q_INVOKABLE void emitSameRoomRoomsUpdated() {
         if (m_backend) {
             m_backend->emitSameRoomRoomsUpdated();
+        }
+    }
+    Q_INVOKABLE void selectAlternateHydratedRoom(int intermediateCount) {
+        if (!m_backend || !m_controller) return;
+        const auto rooms = m_backend->cachedConversations();
+        for (const auto &r : rooms) {
+            if (r.id != m_controller->selectedRoomId()) {
+                m_backend->hydrateGapFill(r.id, intermediateCount);
+                m_controller->selectRoom(r.id);
+                return;
+            }
         }
     }
 

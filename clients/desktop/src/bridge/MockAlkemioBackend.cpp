@@ -1427,17 +1427,19 @@ void MockAlkemioBackend::fetchOlderHistory(const QString &roomId,
 }
 
 void MockAlkemioBackend::markRoomRead(const QString &roomId,
-                                      std::function<void(BackendResult<Unit>)> cb) {
+                                      std::function<void(BackendResult<bool>)> cb) {
+    bool found = false;
     for (auto &room : m_rooms) {
         if (room.id == roomId) {
             room.unreadCount = 0;
             room.highlightCount = 0;
             room.isMarkedUnread = false;
+            found = true;
             emit roomsUpdated(m_rooms);
             break;
         }
     }
-    cb(BackendResult<Unit>::ok(Unit{}));
+    cb(BackendResult<bool>::ok(found));
 }
 
 void MockAlkemioBackend::setRoomMuted(const QString &roomId,
