@@ -267,7 +267,7 @@ public final class MemoDocumentSession: Identifiable {
                     icon: .docSaveDelayed,
                     tone: .warning
                 )
-            case .saving, .unconfirmed where status.hasUnsavedEdits:
+            case .saving where status.hasUnsavedEdits, .unconfirmed where status.hasUnsavedEdits:
                 return MemoStatusPillPresentation(
                     label: ClarityStrings.docStatusSaving,
                     icon: .docSaving,
