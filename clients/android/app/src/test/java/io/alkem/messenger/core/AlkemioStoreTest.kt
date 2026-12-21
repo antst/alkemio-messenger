@@ -1137,4 +1137,48 @@ class AlkemioStoreTest {
         assertEquals("room-sofia", store.uiState.value.selectedRoomId)
         assertEquals("04:14", CallContractHelpers.formatCallElapsedDuration(254L))
     }
+
+    @Test
+    fun notificationsContainTypedDocumentTargetsAndMemoLifecycleWorks() = runTest(testDispatcher) {
+        val store = AlkemioStore(
+            dataDir = "/tmp/alkemio-memo-test",
+            secureStore = FakeSecureStore(),
+            oauthAuthorizer = FakeOAuthAuthorizer(),
+            localPrefs = InMemoryLocalPreferencesStore(),
+            demoScene = "phone-activity",
+            ioDispatcher = testDispatcher,
+            appShutdownScope = this,
+        )
+        val notifications = store.uiState.value.alkemioNotifications
+        assertEquals(3, notifications.size)
+        val memoTarget = notifications[0].documentTarget
+        assertEquals("doc-memo-policy", memoTarget?.id)
+        assertEquals(uniffi.alkemio_ffi.DocumentKind.MEMO, memoTarget?.kind)
+        val boardTarget = notifications[1].documentTarget
+        assertEquals("doc-board-system", boardTarget?.id)
+        assertEquals(uniffi.alkemio_ffi.DocumentKind.WHITEBOARD, boardTarget?.kind)
+        assertNull(notifications[2].documentTarget)
+
+        // Open native Memo document, edit, search, export Markdown, and close cleanly
+        store.openMemoDocument(
+            documentId = memoTarget!!.id,
+            title = memoTarget.title,
+            browserUrl = memoTarget.url,
+            openInlineInPhoneShell = true,
+        )
+        assertEquals("doc-memo-policy", store.uiState.value.activePhoneMemoId)
+        val opened = store.uiState.value.openMemos["doc-memo-policy"]
+        assertEquals("Climate Lab Policy Sprint", opened?.title)
+
+        store.memoReplace("doc-memo-policy", 0, null, 0, 0, "[Mobile] ")
+        val md = store.memoExportMarkdown("doc-memo-policy")
+        assertTrue(md.contains("[Mobile] "))
+
+        store.memoSetFindQuery("doc-memo-policy", "Clarity")
+        assertTrue(store.memoFindNext("doc-memo-policy") >= 0)
+
+        store.closeMemoDocument("doc-memo-policy")
+        assertNull(store.uiState.value.activePhoneMemoId)
+        assertTrue(store.uiState.value.openMemos.isEmpty())
+    }
 }

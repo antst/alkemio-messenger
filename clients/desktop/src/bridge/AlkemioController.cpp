@@ -206,6 +206,14 @@ AlkemioController::AlkemioController(std::unique_ptr<AlkemioBackend> backend,
                         emit selectedRoomChanged();
                     }
                 });
+        connect(m_backend.get(), &AlkemioBackend::documentChanged, this,
+                [this](const QString &sessionId, bool refreshAll) {
+                    for (auto *docCtrl : std::as_const(m_documentControllers)) {
+                        if (docCtrl) {
+                            docCtrl->handleDocumentEvent(sessionId, refreshAll);
+                        }
+                    }
+                });
         connect(m_backend.get(), &AlkemioBackend::syncStatusChanged, this,
                 [this](SyncStatusDto status) {
                     m_syncStatus = status;
@@ -258,6 +266,7 @@ AlkemioController::AlkemioController(std::unique_ptr<AlkemioBackend> backend,
                         m_myProfileSaving = false;
                         m_myAvatarUploading = false;
                         m_sharedCounts = SharedContentCountsDto{};
+                        closeAllDocumentWindows();
                         m_sharedContentTab.clear();
                         m_sharedContent.clear();
                         m_activeThreadMessageId.clear();
@@ -1351,16 +1360,131 @@ void AlkemioController::refreshNotificationsFeed(bool loadMore) {
     });
 }
 
-void AlkemioController::openNotificationItem(const QString &notificationId, const QString &browserUrl) {
+void AlkemioController::openNotificationItem(const QString &notificationId,
+                                             const QString &browserUrl,
+                                             bool hasDocumentTarget,
+                                             const QString &documentId,
+                                             const QString &documentKind,
+                                             const QString &documentTitle,
+                                             const QString &documentUrl,
+                                             bool forceBrowser) {
     if (!notificationId.isEmpty()) {
         m_notifications.markIdsReadLocally({notificationId});
         if (m_backend) {
             m_backend->markAlkemioNotificationsRead({notificationId}, [](BackendResult<int>) {});
         }
     }
-    if (!browserUrl.isEmpty()) {
-        handlePushUrl(browserUrl);
+    const QString effectiveUrl = !documentUrl.trimmed().isEmpty() ? documentUrl.trimmed() : browserUrl.trimmed();
+    if (!forceBrowser && hasDocumentTarget && !documentId.trimmed().isEmpty()) {
+        if (documentKind == QLatin1String("memo")) {
+            openDocument(documentId.trimmed(), documentKind, documentTitle, effectiveUrl);
+            return;
+        }
+        // Whiteboards open in the system browser until WP-COLLAB-2 lands native viewer.
     }
+    if (!effectiveUrl.isEmpty()) {
+        handlePushUrl(effectiveUrl);
+    }
+}
+
+void AlkemioController::openDocument(const QString &documentId,
+                                     const QString &documentKind,
+                                     const QString &title,
+                                     const QString &browserUrl) {
+    const QString docId = documentId.trimmed();
+    if (docId.isEmpty()) {
+        return;
+    }
+    if (documentKind != QLatin1String("memo")) {
+        if (!browserUrl.trimmed().isEmpty()) {
+            openExternalUrl(browserUrl);
+        }
+        return;
+    }
+    if (m_documentControllers.contains(docId)) {
+        emit documentWindowRequested(docId);
+        return;
+    }
+    auto *ctrl = new MemoDocumentController(m_backend.get(), docId, title, browserUrl, this);
+    connect(ctrl, &MemoDocumentController::openInBrowserRequested, this, &AlkemioController::openExternalUrl);
+    connect(ctrl, &MemoDocumentController::documentDeletedCloseRequested, this, [this, docId]() {
+        closeDocumentWindow(docId);
+    });
+    m_documentControllers.insert(docId, ctrl);
+    emit openDocumentIdsChanged();
+    emit documentWindowRequested(docId);
+
+    if (!m_backend) {
+        return;
+    }
+
+    QString userName = m_myProfile.value(QStringLiteral("displayName")).toString().trimmed();
+    if (userName.isEmpty()) {
+        userName = QStringLiteral("You");
+    }
+    const QString userColor = QStringLiteral("#0B7285");
+
+    QPointer<AlkemioController> self(this);
+    QPointer<MemoDocumentController> ctrlPtr(ctrl);
+    m_backend->documentInfo(docId, [ctrlPtr](BackendResult<DocumentInfoDto> res) {
+        if (ctrlPtr && res.isOk()) {
+            ctrlPtr->applyDocumentInfo(*res.value);
+        }
+    });
+    m_backend->openMemo(
+        docId, QStringLiteral("edit"), userName, userColor,
+        [self, ctrlPtr](BackendResult<std::shared_ptr<MemoSessionBridge>> res) {
+            if (!self || !ctrlPtr) {
+                return;
+            }
+            if (!res.isOk()) {
+                ctrlPtr->setOpenFailed(*res.error);
+                return;
+            }
+            ctrlPtr->attachSession(*res.value);
+        });
+}
+
+QObject *AlkemioController::documentController(const QString &documentId) const {
+    return m_documentControllers.value(documentId, nullptr);
+}
+
+QStringList AlkemioController::openDocumentIds() const {
+    return m_documentControllers.keys();
+}
+
+bool AlkemioController::hasUnsavedOpenDocuments() const {
+    for (auto *ctrl : std::as_const(m_documentControllers)) {
+        if (ctrl && ctrl->hasUnsavedEdits()) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void AlkemioController::closeDocumentWindow(const QString &documentId) {
+    auto *ctrl = m_documentControllers.take(documentId);
+    if (!ctrl) {
+        return;
+    }
+    ctrl->drainAndClose();
+    emit documentWindowClosed(documentId);
+    emit openDocumentIdsChanged();
+    ctrl->deleteLater();
+}
+
+void AlkemioController::closeAllDocumentWindows() {
+    const QStringList ids = m_documentControllers.keys();
+    for (const QString &id : ids) {
+        closeDocumentWindow(id);
+    }
+}
+
+QString AlkemioController::promptSaveDocumentFile(const QString &defaultFilename,
+                                                  const QString &filter) {
+    const QString docsDir = QStandardPaths::writableLocation(QStandardPaths::DocumentsLocation);
+    const QString suggested = QDir(docsDir.isEmpty() ? QDir::homePath() : docsDir).filePath(defaultFilename);
+    return QFileDialog::getSaveFileName(nullptr, QStringLiteral("Export Document"), suggested, filter);
 }
 
 void AlkemioController::markAllNotificationsRead() {

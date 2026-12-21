@@ -15,9 +15,61 @@ ApplicationWindow {
     color: ClarityTokens.surfaceCanvas
 
     property bool explicitQuitRequested: false
+    property bool quitSavingDialogVisible: false
+    property var openDocumentWindows: ({})
+
+    Component {
+        id: documentWindowComponent
+        DocumentWindow {}
+    }
+
+    function openOrFocusDocumentWindow(docId) {
+        if (!docId || !AlkemioApp) return
+        if (openDocumentWindows[docId]) {
+            const existing = openDocumentWindows[docId]
+            existing.show()
+            existing.raise()
+            existing.requestActivate()
+            return
+        }
+        const ctrl = AlkemioApp.documentController(docId)
+        if (!ctrl) return
+        const win = documentWindowComponent.createObject(null, {
+            appController: AlkemioApp,
+            docController: ctrl,
+            documentId: docId
+        })
+        if (!win) return
+        const nextMap = Object.assign({}, openDocumentWindows)
+        nextMap[docId] = win
+        openDocumentWindows = nextMap
+        win.show()
+        win.raise()
+        win.requestActivate()
+    }
+
+    function destroyDocumentWindow(docId) {
+        if (!openDocumentWindows[docId]) return
+        const win = openDocumentWindows[docId]
+        const nextMap = Object.assign({}, openDocumentWindows)
+        delete nextMap[docId]
+        openDocumentWindows = nextMap
+        win.destroy()
+    }
+
+    function requestQuitWithGuard() {
+        if (AlkemioApp && AlkemioApp.hasUnsavedOpenDocuments()) {
+            quitSavingDialog.open()
+            return
+        }
+        window.explicitQuitRequested = true
+        settingsWindow.close()
+        if (AlkemioApp) AlkemioApp.closeAllDocumentWindows()
+        Qt.quit()
+    }
 
     // Close-to-tray behavior ONLY when a real system tray icon is available (Slice 4 / WP-UI4).
-    // On real close/exit, also close standalone SettingsWindow so no orphan window remains.
+    // Document windows are independent of the main window (spec §1.2) and stay open on close-to-tray.
     onClosing: (close) => {
         if (!explicitQuitRequested && AlkemioApp && AlkemioApp.authState === "ready" &&
             AlkemioApp.closeToTray && AlkemioApp.trayAvailable) {
@@ -46,9 +98,13 @@ ApplicationWindow {
             window.requestActivate()
         }
         function onAppQuitRequested() {
-            window.explicitQuitRequested = true
-            settingsWindow.close()
-            Qt.quit()
+            window.requestQuitWithGuard()
+        }
+        function onDocumentWindowRequested(documentId) {
+            window.openOrFocusDocumentWindow(documentId)
+        }
+        function onDocumentWindowClosed(documentId) {
+            window.destroyDocumentWindow(documentId)
         }
     }
 
@@ -69,9 +125,11 @@ ApplicationWindow {
         value: AlkemioApp ? AlkemioApp.reducedMotion : false
     }
 
-    // Cross-platform desktop shortcuts bound directly from generated `ClarityCommands`
+    // Cross-platform desktop `app`-scoped shortcuts (`Qt.WindowShortcut` so focused Memo windows
+    // own `memo`-scoped chords like `Ctrl+K`/`Ctrl+E`/`Ctrl+F` with zero conflict).
     Shortcut {
         sequence: ClarityCommands.chord_quickSwitcher
+        context: Qt.WindowShortcut
         onActivated: {
             if (!AlkemioApp || AlkemioApp.authState !== "ready") return
             if (quickSwitcherOverlay.open) quickSwitcherOverlay.hide()
@@ -80,10 +138,12 @@ ApplicationWindow {
     }
     Shortcut {
         sequence: ClarityCommands.chord_nextFolder
+        context: Qt.WindowShortcut
         onActivated: if (AlkemioApp && AlkemioApp.authState === "ready") AlkemioApp.stepFolder(1)
     }
     Shortcut {
         sequence: ClarityCommands.chord_previousFolder
+        context: Qt.WindowShortcut
         onActivated: if (AlkemioApp && AlkemioApp.authState === "ready") AlkemioApp.stepFolder(-1)
     }
     Shortcut {
@@ -141,10 +201,8 @@ ApplicationWindow {
     }
     Shortcut {
         sequence: ClarityCommands.chord_quitApp
-        onActivated: {
-            window.explicitQuitRequested = true
-            Qt.quit()
-        }
+        context: Qt.WindowShortcut
+        onActivated: window.requestQuitWithGuard()
     }
 
     SignInView {
@@ -274,10 +332,61 @@ ApplicationWindow {
             shellView.showVisualQaReorderedFolders()
         } else if (AlkemioInitialScene === "notifications-feed") {
             shellView.showVisualQaNotificationsFeed()
+        } else if (AlkemioInitialScene === "memo-popout") {
+            if (AlkemioApp) {
+                AlkemioApp.openDocument(
+                    "doc-memo-policy",
+                    "memo",
+                    "Climate Lab Policy Sprint",
+                    "https://alkem.io/climate-lab/collaboration/policy-sprint")
+            }
         } else if (AlkemioInitialScene === "contact-info") {
             shellView.showVisualQaContactInfo()
         } else if (AlkemioInitialScene === "group-info") {
             shellView.showVisualQaGroupInfo()
+        }
+    }
+
+    // Non-blocking Quit-while-saving guard (spec §1.7: no hidden timeout; user decides)
+    ClarityDialog {
+        id: quitSavingDialog
+        width: 400
+        title: ClarityStrings.docQuitSaving
+
+        Column {
+            width: parent.width
+            spacing: ClarityTokens.space_s16
+
+            Text {
+                width: parent.width
+                text: ClarityStrings.docQuitHint
+                color: ClarityTokens.textSecondary
+                font.pixelSize: ClarityTokens.fontSize_bodySmall
+                wrapMode: Text.Wrap
+            }
+
+            Row {
+                anchors.right: parent.right
+                spacing: ClarityTokens.space_s8
+
+                ClarityButton {
+                    variant: "secondary"
+                    text: ClarityStrings.signinCancel
+                    onClicked: quitSavingDialog.close()
+                }
+
+                ClarityButton {
+                    variant: "primary"
+                    text: ClarityStrings.docQuitNow
+                    onClicked: {
+                        quitSavingDialog.close()
+                        window.explicitQuitRequested = true
+                        settingsWindow.close()
+                        if (AlkemioApp) AlkemioApp.closeAllDocumentWindows()
+                        Qt.quit()
+                    }
+                }
+            }
         }
     }
 

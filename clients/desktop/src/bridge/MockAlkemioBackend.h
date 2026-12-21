@@ -144,6 +144,22 @@ public:
                                                         bool isInActiveCall) const override;
     PushRouteTargetDto routePushUrl(const QString &rawUrl, const QString &homeserverUrl) const override;
 
+    // WP-COLLAB-1b: Demo & test collaborative Memo sessions
+    void documentInfo(const QString &id,
+                      std::function<void(BackendResult<DocumentInfoDto>)> cb) override;
+    void resolveDocumentLink(const QString &url,
+                             std::function<void(BackendResult<DocumentInfoDto>)> cb) override;
+    void renameDocument(const QString &id,
+                        const QString &title,
+                        std::function<void(BackendResult<Unit>)> cb) override;
+    void deleteDocument(const QString &id,
+                        std::function<void(BackendResult<Unit>)> cb) override;
+    void openMemo(const QString &id,
+                  const QString &intent,
+                  const QString &userName,
+                  const QString &userColor,
+                  std::function<void(BackendResult<std::shared_ptr<MemoSessionBridge>>)> cb) override;
+
     void setNextError(std::optional<BackendError> error) { m_nextError = std::move(error); }
     void registerMediaFixture(const QString &mxcUri, const QString &localPath) {
         m_mediaPaths.insert(mxcUri, localPath);
@@ -171,6 +187,8 @@ private:
     QHash<QString, ActorProfileDto> m_actorProfiles;
     QHash<QString, QVector<SharedContentItemDto>> m_sharedContent;
     QHash<QString, int> m_reactionUsageCounts;
+    QHash<QString, DocumentInfoDto> m_documents;
+    QHash<QString, std::shared_ptr<MemoSessionBridge>> m_mockMemos;
     int m_avatarUploadSeq = 0;
 };
 

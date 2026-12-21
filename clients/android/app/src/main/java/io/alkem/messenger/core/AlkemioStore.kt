@@ -32,6 +32,12 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import uniffi.alkemio_ffi.CollabBanner
+import uniffi.alkemio_ffi.CollabIdentity
+import uniffi.alkemio_ffi.CollabPhase
+import uniffi.alkemio_ffi.CollabSaveState
+import uniffi.alkemio_ffi.CollabStatus
+import uniffi.alkemio_ffi.DocumentIntent
 import uniffi.alkemio_ffi.FfiAccountPrivacySettings
 import uniffi.alkemio_ffi.FfiActorProfile
 import uniffi.alkemio_ffi.FfiAlkemioNotificationItem
@@ -46,10 +52,12 @@ import uniffi.alkemio_ffi.FfiChatFolder
 import uniffi.alkemio_ffi.FfiChatFolderKind
 import uniffi.alkemio_ffi.FfiChatFolderSummary
 import uniffi.alkemio_ffi.FfiCoreEvent
+import uniffi.alkemio_ffi.FfiDocumentEventListener
 import uniffi.alkemio_ffi.FfiEventListener
 import uniffi.alkemio_ffi.FfiInlineSpan
 import uniffi.alkemio_ffi.FfiMediaKind
 import uniffi.alkemio_ffi.FfiMessageReader
+import uniffi.alkemio_ffi.FfiNotificationDocumentTarget
 import uniffi.alkemio_ffi.FfiQuickSwitcherItem
 import uniffi.alkemio_ffi.FfiReactionGroup
 import uniffi.alkemio_ffi.FfiReactionSender
@@ -58,6 +66,16 @@ import uniffi.alkemio_ffi.FfiRoomKind
 import uniffi.alkemio_ffi.FfiRoomMember
 import uniffi.alkemio_ffi.FfiRoomSummary
 import uniffi.alkemio_ffi.FfiSearchHit
+import uniffi.alkemio_ffi.MemoAttributes
+import uniffi.alkemio_ffi.MemoCommand
+import uniffi.alkemio_ffi.MemoMark
+import uniffi.alkemio_ffi.MemoMarkKind
+import uniffi.alkemio_ffi.MemoNode
+import uniffi.alkemio_ffi.MemoNodeKind
+import uniffi.alkemio_ffi.MemoPoint
+import uniffi.alkemio_ffi.MemoSegment
+import uniffi.alkemio_ffi.MemoSelection
+import uniffi.alkemio_ffi.MemoSnapshot
 import uniffi.alkemio_ffi.FfiSecureStore
 import uniffi.alkemio_ffi.FfiSendMediaRequest
 import uniffi.alkemio_ffi.FfiSendState
@@ -177,6 +195,56 @@ data class IncomingCallRing(
     val expiresAtMs: Long,
 )
 
+data class ActiveMemoState(
+    val documentId: String,
+    val sessionId: String = "",
+    val title: String = "Memo",
+    val contextLine: String = "Memo",
+    val browserUrl: String? = null,
+    val canRename: Boolean = false,
+    val canDelete: Boolean = false,
+    val status: CollabStatus = CollabStatus(
+        phase = CollabPhase.CONNECTING,
+        save = CollabSaveState.UNCONFIRMED,
+        banner = null,
+        editable = false,
+        viewOnly = false,
+        hasUnsavedEdits = false,
+        users = 1u,
+    ),
+    val snapshot: MemoSnapshot = MemoSnapshot(
+        revision = 0u,
+        segments = emptyList(),
+        collaborators = emptyList(),
+        canUndo = false,
+        canRedo = false,
+    ),
+    val isLoading: Boolean = true,
+    val findQuery: String = "",
+    val findMatchOffsets: List<Int> = emptyList(),
+    val findCurrentIndex: Int = -1,
+    val statusMessage: String? = null,
+) {
+    val closingBlocked: Boolean
+        get() = when (status.banner) {
+            CollabBanner.EDITS_NOT_SAVED,
+            CollabBanner.SIZE_LIMIT,
+            CollabBanner.CONTENT_REFUSED,
+            CollabBanner.ACCESS_CHANGED_WITH_LOCAL_EDITS,
+            -> true
+            else -> false
+        }
+}
+
+/**
+ * Shared reference to the active process-level [AlkemioStore] so tablet [DocumentActivity]
+ * windows (one Android Recents entry per document) attach directly to the live Rust engine.
+ */
+object ActiveAlkemioStoreHolder {
+    @Volatile
+    var current: AlkemioStore? = null
+}
+
 data class AlkemioUiState(
     val sessionState: SessionState = SessionState.Restoring,
     val canCancelSignIn: Boolean = false,
@@ -238,6 +306,8 @@ data class AlkemioUiState(
     val alkemioNotificationsHasMore: Boolean = false,
     val isLoadingAlkemioNotifications: Boolean = false,
     val alkemioNotificationsError: String? = null,
+    val openMemos: Map<String, ActiveMemoState> = emptyMap(),
+    val activePhoneMemoId: String? = null,
     val appPreferences: FfiAppPreferences = DemoFixtureFactory.defaultPreferences(),
     val highContrastEnabled: Boolean = false,
     val mediaPathCache: Map<String, String> = emptyMap(),
@@ -3296,6 +3366,465 @@ class AlkemioStore(
         viewModelScope.launch {
             withContext(ioDispatcher) { runCatching { gw.saveDraft(roomId, text, replyToId) } }
         }
+    }
+
+    private val openMemoSessions = java.util.concurrent.ConcurrentHashMap<String, MemoSessionGateway>()
+    @Volatile
+    private var documentEventsSub: EventSubscriptionHandle? = null
+
+    fun openMemoDocument(
+        documentId: String,
+        title: String? = null,
+        browserUrl: String? = null,
+        openInlineInPhoneShell: Boolean = true,
+    ) {
+        val cleanId = documentId.trim()
+        if (cleanId.isEmpty()) return
+        val existing = _uiState.value.openMemos[cleanId]
+        if (existing != null) {
+            if (openInlineInPhoneShell) {
+                _uiState.update { it.copy(activePhoneMemoId = cleanId) }
+            }
+            return
+        }
+
+        if (_uiState.value.isDemoMode) {
+            val demoMemo = DemoFixtureFactory.sampleMemoState(
+                documentId = cleanId,
+                title = title?.takeIf { it.isNotBlank() } ?: "Climate Lab Policy Sprint",
+                browserUrl = browserUrl,
+            )
+            _uiState.update { st ->
+                st.copy(
+                    openMemos = st.openMemos + (cleanId to demoMemo),
+                    activePhoneMemoId = if (openInlineInPhoneShell) cleanId else st.activePhoneMemoId,
+                )
+            }
+            return
+        }
+
+        val initialState = ActiveMemoState(
+            documentId = cleanId,
+            title = title?.takeIf { it.isNotBlank() } ?: ClarityStrings.docKindMemo,
+            contextLine = ClarityStrings.docKindMemo,
+            browserUrl = browserUrl,
+            isLoading = true,
+        )
+        _uiState.update { st ->
+            st.copy(
+                openMemos = st.openMemos + (cleanId to initialState),
+                activePhoneMemoId = if (openInlineInPhoneShell) cleanId else st.activePhoneMemoId,
+            )
+        }
+
+        val gw = currentClient() ?: return
+        viewModelScope.launch {
+            ensureDocumentEventsSubscription(gw)
+            val info = withContext(ioDispatcher) { runCatching { gw.documentInfo(cleanId) }.getOrNull() }
+            if (info != null) {
+                updateMemoState(cleanId) { st ->
+                    st.copy(
+                        title = info.card.title.takeIf { it.isNotBlank() } ?: st.title,
+                        contextLine = info.card.context?.takeIf { it.isNotBlank() }
+                            ?.let { "${ClarityStrings.docKindMemo} · $it" } ?: st.contextLine,
+                        browserUrl = info.card.url ?: st.browserUrl,
+                        canRename = info.can.rename,
+                        canDelete = info.can.delete,
+                    )
+                }
+            }
+            val profileName = _uiState.value.myProfile?.displayName?.takeIf { it.isNotBlank() } ?: "You"
+            val identity = CollabIdentity(name = profileName, color = "#0B7285")
+            val opened = withContext(ioDispatcher) {
+                runCatching { gw.openMemo(cleanId, DocumentIntent.EDIT, identity) }
+            }
+            opened.onSuccess { session ->
+                if (session == null) {
+                    updateMemoState(cleanId) {
+                        it.copy(
+                            isLoading = false,
+                            status = it.status.copy(
+                                phase = CollabPhase.ENDED,
+                                editable = false,
+                                banner = CollabBanner.UNAVAILABLE,
+                            ),
+                        )
+                    }
+                    return@onSuccess
+                }
+                openMemoSessions[cleanId] = session
+                refreshMemoFromSession(cleanId)
+            }.onFailure { err ->
+                updateMemoState(cleanId) {
+                    it.copy(
+                        isLoading = false,
+                        status = it.status.copy(
+                            phase = CollabPhase.ENDED,
+                            editable = false,
+                            banner = CollabBanner.UNAVAILABLE,
+                        ),
+                        statusMessage = err.message ?: ClarityStrings.docUnavailableToast,
+                    )
+                }
+            }
+        }
+    }
+
+    private suspend fun ensureDocumentEventsSubscription(gw: AlkemioClientGateway) {
+        if (documentEventsSub != null) return
+        val sub = withContext(ioDispatcher) {
+            runCatching {
+                gw.subscribeDocumentEvents(
+                    object : FfiDocumentEventListener {
+                        override fun onDocumentChanged(sessionId: String?) {
+                            viewModelScope.launch {
+                                if (sessionId == null) {
+                                    openMemoSessions.keys.forEach { refreshMemoFromSession(it) }
+                                } else {
+                                    openMemoSessions.entries
+                                        .firstOrNull { (_, s) -> runCatching { s.sessionId() }.getOrNull() == sessionId }
+                                        ?.let { (docId, _) -> refreshMemoFromSession(docId) }
+                                }
+                            }
+                        }
+                    },
+                )
+            }.getOrNull()
+        }
+        if (sub != null) {
+            documentEventsSub = sub
+        }
+    }
+
+    private suspend fun refreshMemoFromSession(documentId: String) {
+        val session = openMemoSessions[documentId] ?: return
+        val fetched = withContext(ioDispatcher) {
+            runCatching {
+                Triple(session.sessionId(), session.status(), session.snapshot())
+            }
+        }.getOrNull() ?: return
+        val (sid, status, snapshot) = fetched
+        updateMemoState(documentId) { st ->
+            val updated = st.copy(
+                sessionId = sid,
+                status = status,
+                snapshot = snapshot,
+                isLoading = false,
+            )
+            recomputeMemoFindMatches(updated)
+        }
+    }
+
+    fun memoReplace(
+        documentId: String,
+        segment: Int,
+        cell: Int?,
+        anchorOffset: Int,
+        headOffset: Int,
+        text: String,
+    ) {
+        val st = _uiState.value.openMemos[documentId] ?: return
+        if (!st.status.editable) return
+        val session = openMemoSessions[documentId]
+        if (session == null) {
+            // Demo mode local flow edit
+            val flowSeg = st.snapshot.segments.getOrNull(segment) as? MemoSegment.Flow ?: return
+            val lo = minOf(anchorOffset, headOffset).coerceIn(0, flowSeg.flow.text.length)
+            val hi = maxOf(anchorOffset, headOffset).coerceIn(lo, flowSeg.flow.text.length)
+            val nextText = flowSeg.flow.text.replaceRange(lo, hi, text)
+            val nextSegs = st.snapshot.segments.toMutableList()
+            nextSegs[segment] = MemoSegment.Flow(flowSeg.flow.copy(text = nextText))
+            updateMemoState(documentId) {
+                recomputeMemoFindMatches(
+                    it.copy(
+                        snapshot = it.snapshot.copy(
+                            revision = it.snapshot.revision + 1u,
+                            segments = nextSegs,
+                            canUndo = true,
+                        ),
+                    ),
+                )
+            }
+            return
+        }
+        val sel = MemoSelection(
+            anchor = MemoPoint(segment.toUInt(), cell?.toUInt(), anchorOffset.coerceAtLeast(0).toUInt()),
+            head = MemoPoint(segment.toUInt(), cell?.toUInt(), headOffset.coerceAtLeast(0).toUInt()),
+        )
+        viewModelScope.launch {
+            withContext(ioDispatcher) {
+                runCatching { session.command(st.snapshot.revision, MemoCommand.Replace(sel, text)) }
+            }.onFailure { err ->
+                updateMemoState(documentId) { it.copy(statusMessage = err.message) }
+            }
+            refreshMemoFromSession(documentId)
+        }
+    }
+
+    fun memoToggleMark(
+        documentId: String,
+        segment: Int,
+        cell: Int?,
+        anchorOffset: Int,
+        headOffset: Int,
+        markKind: MemoMarkKind,
+        href: String? = null,
+    ) {
+        val st = _uiState.value.openMemos[documentId] ?: return
+        if (!st.status.editable) return
+        val session = openMemoSessions[documentId] ?: return
+        val lo = minOf(anchorOffset, headOffset).coerceAtLeast(0)
+        val hi = maxOf(anchorOffset, headOffset).coerceAtLeast(lo)
+        if (hi <= lo) return
+        val sel = MemoSelection(
+            anchor = MemoPoint(segment.toUInt(), cell?.toUInt(), lo.toUInt()),
+            head = MemoPoint(segment.toUInt(), cell?.toUInt(), hi.toUInt()),
+        )
+        val mark = MemoMark(kind = markKind, href = href?.takeIf { it.isNotBlank() })
+        val enabled = if (markKind == MemoMarkKind.LINK) !href.isNullOrBlank() else true
+        viewModelScope.launch {
+            withContext(ioDispatcher) {
+                runCatching { session.command(st.snapshot.revision, MemoCommand.Format(sel, mark, enabled)) }
+            }.onFailure { err ->
+                updateMemoState(documentId) { it.copy(statusMessage = err.message) }
+            }
+            refreshMemoFromSession(documentId)
+        }
+    }
+
+    fun memoApplyBlockStyle(
+        documentId: String,
+        segment: Int,
+        offset: Int,
+        kind: MemoNodeKind,
+        headingLevel: UInt? = null,
+    ) {
+        val st = _uiState.value.openMemos[documentId] ?: return
+        if (!st.status.editable) return
+        val session = openMemoSessions[documentId] ?: return
+        val flowSeg = st.snapshot.segments.getOrNull(segment) as? MemoSegment.Flow ?: return
+        val target = flowSeg.flow.paragraphs.firstOrNull { offset.toUInt() in it.start..it.end }
+            ?: flowSeg.flow.paragraphs.firstOrNull()
+            ?: return
+        val path = target.path
+        if (path.isEmpty()) return
+        val parent = path.dropLast(1)
+        val idx = path.last()
+        val attrs = MemoAttributes(
+            level = headingLevel,
+            start = if (kind == MemoNodeKind.ORDERED_LIST) 1 else null,
+            checked = null,
+            language = null,
+            src = null,
+            alt = null,
+            title = null,
+            width = null,
+            height = null,
+            colspan = null,
+            rowspan = null,
+            colwidth = emptyList(),
+        )
+        val emptyAttrs = MemoAttributes(null, null, null, null, null, null, null, null, null, null, null, emptyList())
+        val nodes = when (kind) {
+            MemoNodeKind.BULLET_LIST, MemoNodeKind.ORDERED_LIST -> listOf(
+                MemoNode(0u, kind, attrs, emptyList()),
+                MemoNode(1u, MemoNodeKind.LIST_ITEM, emptyAttrs, emptyList()),
+                MemoNode(2u, MemoNodeKind.PARAGRAPH, emptyAttrs, target.runs),
+            )
+            MemoNodeKind.BLOCKQUOTE -> listOf(
+                MemoNode(0u, MemoNodeKind.BLOCKQUOTE, emptyAttrs, emptyList()),
+                MemoNode(1u, MemoNodeKind.PARAGRAPH, emptyAttrs, target.runs),
+            )
+            else -> listOf(MemoNode(0u, kind, attrs, target.runs))
+        }
+        viewModelScope.launch {
+            withContext(ioDispatcher) {
+                runCatching { session.command(st.snapshot.revision, MemoCommand.Splice(parent, idx, 1u, nodes)) }
+            }.onFailure { err ->
+                updateMemoState(documentId) { it.copy(statusMessage = err.message) }
+            }
+            refreshMemoFromSession(documentId)
+        }
+    }
+
+    fun memoInsertTable(documentId: String, rows: Int = 3, cols: Int = 3) {
+        val st = _uiState.value.openMemos[documentId] ?: return
+        if (!st.status.editable) return
+        val session = openMemoSessions[documentId] ?: return
+        val emptyAttrs = MemoAttributes(null, null, null, null, null, null, null, null, null, null, null, emptyList())
+        val cellAttrs = emptyAttrs.copy(colspan = 1u, rowspan = 1u)
+        val nodes = buildList {
+            add(MemoNode(0u, MemoNodeKind.TABLE, emptyAttrs, emptyList()))
+            repeat(rows.coerceIn(1, 8)) { r ->
+                add(MemoNode(1u, MemoNodeKind.TABLE_ROW, emptyAttrs, emptyList()))
+                repeat(cols.coerceIn(1, 8)) {
+                    add(MemoNode(2u, if (r == 0) MemoNodeKind.TABLE_HEADER else MemoNodeKind.TABLE_CELL, cellAttrs, emptyList()))
+                    add(MemoNode(3u, MemoNodeKind.PARAGRAPH, emptyAttrs, emptyList()))
+                }
+            }
+        }
+        viewModelScope.launch {
+            withContext(ioDispatcher) {
+                runCatching { session.command(st.snapshot.revision, MemoCommand.Splice(emptyList(), 0u, 0u, nodes)) }
+            }
+            refreshMemoFromSession(documentId)
+        }
+    }
+
+    fun memoUndo(documentId: String) {
+        val st = _uiState.value.openMemos[documentId] ?: return
+        val session = openMemoSessions[documentId] ?: return
+        viewModelScope.launch {
+            withContext(ioDispatcher) { runCatching { session.command(st.snapshot.revision, MemoCommand.Undo) } }
+            refreshMemoFromSession(documentId)
+        }
+    }
+
+    fun memoRedo(documentId: String) {
+        val st = _uiState.value.openMemos[documentId] ?: return
+        val session = openMemoSessions[documentId] ?: return
+        viewModelScope.launch {
+            withContext(ioDispatcher) { runCatching { session.command(st.snapshot.revision, MemoCommand.Redo) } }
+            refreshMemoFromSession(documentId)
+        }
+    }
+
+    fun memoSetSelection(documentId: String, selection: MemoSelection?) {
+        val st = _uiState.value.openMemos[documentId] ?: return
+        val session = openMemoSessions[documentId] ?: return
+        viewModelScope.launch {
+            withContext(ioDispatcher) { runCatching { session.setSelection(st.snapshot.revision, selection) } }
+        }
+    }
+
+    fun memoRename(documentId: String, newTitle: String) {
+        val clean = newTitle.trim()
+        val st = _uiState.value.openMemos[documentId] ?: return
+        if (clean.isEmpty() || clean == st.title || !st.canRename) return
+        val prev = st.title
+        updateMemoState(documentId) { it.copy(title = clean) }
+        val gw = currentClient() ?: return
+        viewModelScope.launch {
+            withContext(ioDispatcher) { runCatching { gw.renameDocument(documentId, clean) } }
+                .onFailure { err ->
+                    updateMemoState(documentId) { it.copy(title = prev, statusMessage = err.message) }
+                }
+        }
+    }
+
+    fun memoRetry(documentId: String) {
+        val session = openMemoSessions[documentId] ?: return
+        viewModelScope.launch {
+            withContext(ioDispatcher) { runCatching { session.retry() } }
+            refreshMemoFromSession(documentId)
+        }
+    }
+
+    fun memoReloadSaved(documentId: String) {
+        val session = openMemoSessions[documentId] ?: return
+        viewModelScope.launch {
+            withContext(ioDispatcher) { runCatching { session.reloadSaved() } }
+            refreshMemoFromSession(documentId)
+        }
+    }
+
+    fun memoExportMarkdown(documentId: String): String {
+        val session = openMemoSessions[documentId]
+        if (session != null) {
+            return runCatching { session.exportMarkdown() }.getOrDefault("")
+        }
+        val st = _uiState.value.openMemos[documentId] ?: return ""
+        val body = st.snapshot.segments.filterIsInstance<MemoSegment.Flow>()
+            .joinToString("\n\n") { it.flow.text }
+        return "# ${st.title}\n\n$body\n"
+    }
+
+    fun memoExportPdf(documentId: String, onResult: (Result<ByteArray>) -> Unit) {
+        val session = openMemoSessions[documentId]
+        if (session == null) {
+            onResult(Result.success("%PDF-1.4\n% Alkemio Memo Demo Export\n%%EOF\n".toByteArray()))
+            return
+        }
+        viewModelScope.launch {
+            val res = withContext(ioDispatcher) { runCatching { session.exportPdf() } }
+            onResult(res)
+        }
+    }
+
+    fun memoSetFindQuery(documentId: String, query: String) {
+        updateMemoState(documentId) { recomputeMemoFindMatches(it.copy(findQuery = query)) }
+    }
+
+    fun memoFindNext(documentId: String): Int {
+        val st = _uiState.value.openMemos[documentId] ?: return -1
+        if (st.findMatchOffsets.isEmpty()) return -1
+        val next = (st.findCurrentIndex + 1) % st.findMatchOffsets.size
+        updateMemoState(documentId) { it.copy(findCurrentIndex = next) }
+        return st.findMatchOffsets[next]
+    }
+
+    fun memoFindPrev(documentId: String): Int {
+        val st = _uiState.value.openMemos[documentId] ?: return -1
+        if (st.findMatchOffsets.isEmpty()) return -1
+        val prev = (st.findCurrentIndex - 1 + st.findMatchOffsets.size) % st.findMatchOffsets.size
+        updateMemoState(documentId) { it.copy(findCurrentIndex = prev) }
+        return st.findMatchOffsets[prev]
+    }
+
+    fun memoClearStatusMessage(documentId: String) {
+        updateMemoState(documentId) { it.copy(statusMessage = null) }
+    }
+
+    fun closeMemoDocument(documentId: String) {
+        val session = openMemoSessions.remove(documentId)
+        _uiState.update { st ->
+            st.copy(
+                openMemos = st.openMemos - documentId,
+                activePhoneMemoId = if (st.activePhoneMemoId == documentId) null else st.activePhoneMemoId,
+            )
+        }
+        if (session != null) {
+            appShutdownScope.launch {
+                runCatching { session.persist() }
+                runCatching { session.closeWindow() }
+            }
+        }
+    }
+
+    /** Flushes local journals for all open memos on Android `onStop()` backgrounding (spec §1.7). */
+    fun flushOpenMemoJournals() {
+        val sessions = openMemoSessions.values.toList()
+        if (sessions.isEmpty()) return
+        appShutdownScope.launch {
+            sessions.forEach { session ->
+                runCatching { session.park() }
+                runCatching { session.persist() }
+            }
+        }
+    }
+
+    private fun updateMemoState(documentId: String, transform: (ActiveMemoState) -> ActiveMemoState) {
+        _uiState.update { st ->
+            val current = st.openMemos[documentId] ?: return@update st
+            st.copy(openMemos = st.openMemos + (documentId to transform(current)))
+        }
+    }
+
+    private fun recomputeMemoFindMatches(state: ActiveMemoState): ActiveMemoState {
+        val q = state.findQuery
+        if (q.isEmpty()) return state.copy(findMatchOffsets = emptyList(), findCurrentIndex = -1)
+        val text = (state.snapshot.segments.firstOrNull() as? MemoSegment.Flow)?.flow?.text.orEmpty()
+        val matches = buildList {
+            var idx = text.indexOf(q, startIndex = 0, ignoreCase = true)
+            while (idx >= 0) {
+                add(idx)
+                idx = text.indexOf(q, startIndex = idx + q.length.coerceAtLeast(1), ignoreCase = true)
+            }
+        }
+        return state.copy(
+            findMatchOffsets = matches,
+            findCurrentIndex = if (matches.isEmpty()) -1 else 0,
+        )
     }
 
     // MARK: - Demo Mode Helpers

@@ -31,6 +31,11 @@ public:
         IsReadRole,
         TimestampTextRole,
         BrowserUrlRole,
+        HasDocumentTargetRole,
+        DocumentIdRole,
+        DocumentKindRole,
+        DocumentTitleRole,
+        DocumentUrlRole,
     };
 
     explicit NotificationFeedModel(QObject *parent = nullptr);

@@ -74,6 +74,7 @@ int main(int argc, char *argv[]) {
                             scene == QLatin1String("unified-quote-reply") ||
                             scene == QLatin1String("reordered-folders") ||
                             scene == QLatin1String("notifications-feed") ||
+                            scene == QLatin1String("memo-popout") ||
                             scene == QLatin1String("contact-info") ||
                             scene == QLatin1String("group-info") ||
                             scene == QLatin1String("wide-timeline"));
@@ -160,11 +161,20 @@ int main(int argc, char *argv[]) {
             scene == QLatin1String("settings-general") ||
             scene == QLatin1String("settings-notifications") ||
             scene == QLatin1String("settings-privacy-account");
-        QTimer::singleShot(280, &app, [rootWindow, captureSettingsWin, capturePath]() {
+        const bool captureMemoWin = (scene == QLatin1String("memo-popout"));
+        QTimer::singleShot(320, &app, [rootWindow, captureSettingsWin, captureMemoWin, capturePath]() {
             QQuickWindow *targetWindow = rootWindow;
             if (captureSettingsWin) {
                 if (auto *sw = rootWindow->findChild<QQuickWindow *>(QStringLiteral("settingsWindow"))) {
                     targetWindow = sw;
+                }
+            } else if (captureMemoWin) {
+                for (QWindow *w : QGuiApplication::topLevelWindows()) {
+                    if (auto *qw = qobject_cast<QQuickWindow *>(w);
+                        qw && qw->objectName() == QLatin1String("documentWindow")) {
+                        targetWindow = qw;
+                        break;
+                    }
                 }
             }
             QDir().mkpath(QFileInfo(capturePath).path());

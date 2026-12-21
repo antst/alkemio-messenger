@@ -174,6 +174,12 @@ data class ClarityTypeScale(
     val caption: TextStyle,
     val badge: TextStyle,
     val mono: TextStyle,
+    val docBody: TextStyle,
+    val docH1: TextStyle,
+    val docH2: TextStyle,
+    val docH3: TextStyle,
+    val docH4: TextStyle,
+    val docCode: TextStyle,
 ) {
     companion object {
         private fun ClarityTypeToken.toTextStyle(): TextStyle = TextStyle(
@@ -198,6 +204,12 @@ data class ClarityTypeScale(
             caption = ClarityTypography.Mobile.caption.toTextStyle(),
             badge = ClarityTypography.Mobile.badge.toTextStyle(),
             mono = ClarityTypography.Mobile.mono.toTextStyle(),
+            docBody = ClarityTypography.Mobile.docBody.toTextStyle(),
+            docH1 = ClarityTypography.Mobile.docH1.toTextStyle(),
+            docH2 = ClarityTypography.Mobile.docH2.toTextStyle(),
+            docH3 = ClarityTypography.Mobile.docH3.toTextStyle(),
+            docH4 = ClarityTypography.Mobile.docH4.toTextStyle(),
+            docCode = ClarityTypography.Mobile.docCode.toTextStyle(),
         )
 
         val Desktop = ClarityTypeScale(
@@ -210,6 +222,12 @@ data class ClarityTypeScale(
             caption = ClarityTypography.Desktop.caption.toTextStyle(),
             badge = ClarityTypography.Desktop.badge.toTextStyle(),
             mono = ClarityTypography.Desktop.mono.toTextStyle(),
+            docBody = ClarityTypography.Desktop.docBody.toTextStyle(),
+            docH1 = ClarityTypography.Desktop.docH1.toTextStyle(),
+            docH2 = ClarityTypography.Desktop.docH2.toTextStyle(),
+            docH3 = ClarityTypography.Desktop.docH3.toTextStyle(),
+            docH4 = ClarityTypography.Desktop.docH4.toTextStyle(),
+            docCode = ClarityTypography.Desktop.docCode.toTextStyle(),
         )
     }
 }

@@ -3,6 +3,7 @@
 #include "bridge/AlkemioBackend.h"
 #include "bridge/FolderListModel.h"
 #include "bridge/MemberListModel.h"
+#include "bridge/MemoDocumentController.h"
 #include "bridge/NotificationFeedModel.h"
 #include "bridge/QuickSwitcherModel.h"
 #include "bridge/RoomListModel.h"
@@ -397,8 +398,26 @@ public:
     Q_INVOKABLE void updatePreference(const QString &key, const QVariant &value);
     Q_INVOKABLE void previewNotificationSound(const QString &soundKey);
     Q_INVOKABLE void refreshNotificationsFeed(bool loadMore = false);
-    Q_INVOKABLE void openNotificationItem(const QString &notificationId, const QString &browserUrl);
+    Q_INVOKABLE void openNotificationItem(const QString &notificationId,
+                                          const QString &browserUrl,
+                                          bool hasDocumentTarget = false,
+                                          const QString &documentId = QString(),
+                                          const QString &documentKind = QString(),
+                                          const QString &documentTitle = QString(),
+                                          const QString &documentUrl = QString(),
+                                          bool forceBrowser = false);
     Q_INVOKABLE void markAllNotificationsRead();
+    Q_INVOKABLE void openDocument(const QString &documentId,
+                                  const QString &documentKind = QStringLiteral("memo"),
+                                  const QString &title = QString(),
+                                  const QString &browserUrl = QString());
+    Q_INVOKABLE QObject *documentController(const QString &documentId) const;
+    Q_INVOKABLE QStringList openDocumentIds() const;
+    Q_INVOKABLE bool hasUnsavedOpenDocuments() const;
+    Q_INVOKABLE void closeDocumentWindow(const QString &documentId);
+    Q_INVOKABLE void closeAllDocumentWindows();
+    Q_INVOKABLE QString promptSaveDocumentFile(const QString &defaultFilename,
+                                               const QString &filter);
     Q_INVOKABLE void openExternalUrl(const QString &url);
     Q_INVOKABLE void handlePushUrl(const QString &rawUrl);
     Q_INVOKABLE NotificationDecisionDto evaluateAndDispatchIncomingAlert(const QString &roomId,
@@ -439,6 +458,9 @@ signals:
     void incomingCallChanged();
     void windowActivateRequested();
     void appQuitRequested();
+    void documentWindowRequested(const QString &documentId);
+    void documentWindowClosed(const QString &documentId);
+    void openDocumentIdsChanged();
 
 private:
     void setAuthState(const QString &state);
@@ -560,6 +582,7 @@ private:
     QString m_toastDetails;
     QTimer m_toastTimer;
     QThreadPool m_ioPool;
+    QHash<QString, MemoDocumentController *> m_documentControllers;
 };
 
 } // namespace alkemio::bridge

@@ -2462,6 +2462,102 @@ private slots:
         QVERIFY2(timer.elapsed() < 2000, "LiveAlkemioBackend::shutdownSync exceeded 2s after rapid server switches");
     }
 #endif
+
+    void notificationsTapToOpenNativeMemoAndMultiWindowLifecycle() {
+        auto mock = std::make_unique<MockAlkemioBackend>(true);
+        auto platform = createPlatformShim();
+        AlkemioController controller(std::move(mock), std::move(platform));
+        controller.setPersistLayoutEnabled(false);
+        controller.bootstrap();
+        controller.refreshNotificationsFeed(false);
+
+        auto *feed = controller.notifications();
+        QVERIFY(feed != nullptr);
+        QVERIFY(feed->rowCount() >= 4);
+
+        // Row 0 is a Memo notification target; Row 1 is a Whiteboard target; Row 2 is a Space invite.
+        QCOMPARE(feed->data(feed->index(0, 0), NotificationFeedModel::HasDocumentTargetRole).toBool(), true);
+        QCOMPARE(feed->data(feed->index(0, 0), NotificationFeedModel::DocumentKindRole).toString(), QStringLiteral("memo"));
+        QCOMPARE(feed->data(feed->index(0, 0), NotificationFeedModel::DocumentIdRole).toString(), QStringLiteral("doc-memo-policy"));
+        QCOMPARE(feed->data(feed->index(1, 0), NotificationFeedModel::HasDocumentTargetRole).toBool(), true);
+        QCOMPARE(feed->data(feed->index(1, 0), NotificationFeedModel::DocumentKindRole).toString(), QStringLiteral("whiteboard"));
+        QCOMPARE(feed->data(feed->index(2, 0), NotificationFeedModel::HasDocumentTargetRole).toBool(), false);
+
+        QSignalSpy openSpy(&controller, &AlkemioController::documentWindowRequested);
+        QSignalSpy closeSpy(&controller, &AlkemioController::documentWindowClosed);
+
+        // Tap Memo notification -> marks read + opens pop-out native Memo controller
+        controller.openNotificationItem(
+            QStringLiteral("notif-1"),
+            QStringLiteral("https://alkem.io/climate-lab/collaboration/policy-sprint"),
+            true,
+            QStringLiteral("doc-memo-policy"),
+            QStringLiteral("memo"),
+            QStringLiteral("Climate Lab Policy Sprint"),
+            QStringLiteral("https://alkem.io/climate-lab/collaboration/policy-sprint"),
+            false);
+        QCOMPARE(feed->data(feed->index(0, 0), NotificationFeedModel::IsReadRole).toBool(), true);
+        QCOMPARE(openSpy.count(), 1);
+        QCOMPARE(controller.openDocumentIds(), QStringList{QStringLiteral("doc-memo-policy")});
+
+        // Re-opening same document focuses existing window (one window per document)
+        controller.openDocument(QStringLiteral("doc-memo-policy"), QStringLiteral("memo"));
+        QCOMPARE(openSpy.count(), 2);
+        QCOMPARE(controller.openDocumentIds().size(), 1);
+
+        auto *docCtrl = qobject_cast<MemoDocumentController *>(
+            controller.documentController(QStringLiteral("doc-memo-policy")));
+        QVERIFY(docCtrl != nullptr);
+        QCOMPARE(docCtrl->title(), QStringLiteral("Climate Lab Policy Sprint"));
+        QCOMPARE(docCtrl->contextLine(), QStringLiteral("Memo · Climate Lab"));
+        QCOMPARE(docCtrl->editable(), true);
+        QVERIFY(docCtrl->segments().size() >= 2);
+        QCOMPARE(docCtrl->collaborators().size(), 1);
+
+        // Flow edit + Undo / Redo + Find
+        const QString beforeText = docCtrl->flowTextForSegment(0);
+        QVERIFY(docCtrl->replaceRange(0, -1, 0, 0, QStringLiteral("[Draft] ")));
+        QVERIFY(docCtrl->flowTextForSegment(0).startsWith(QStringLiteral("[Draft] ")));
+        QVERIFY(docCtrl->canUndo());
+        QVERIFY(docCtrl->undo());
+        QCOMPARE(docCtrl->flowTextForSegment(0), beforeText);
+        QVERIFY(docCtrl->canRedo());
+        QVERIFY(docCtrl->redo());
+        QVERIFY(docCtrl->flowTextForSegment(0).startsWith(QStringLiteral("[Draft] ")));
+
+        docCtrl->setFindQuery(QStringLiteral("Clarity"));
+        QVERIFY(docCtrl->findMatchCount() >= 1);
+        QVERIFY(docCtrl->findNext() >= 0);
+
+        // Inline rename
+        docCtrl->renameTitle(QStringLiteral("Updated Policy Sprint"));
+        QCOMPARE(docCtrl->title(), QStringLiteral("Updated Policy Sprint"));
+
+        // Markdown & PDF export to temp dir
+        QTemporaryDir tempDir;
+        QVERIFY(tempDir.isValid());
+        const QString mdPath = tempDir.filePath(QStringLiteral("policy.md"));
+        QVERIFY(docCtrl->exportMarkdownToFile(mdPath));
+        QVERIFY(QFileInfo::exists(mdPath));
+        const QString pdfPath = tempDir.filePath(QStringLiteral("policy.pdf"));
+        docCtrl->exportPdfToFile(pdfPath);
+        QVERIFY(QFileInfo::exists(pdfPath));
+
+        // Banners 3-6 block blind close; singleEditor / offline do not
+        docCtrl->setSimulatedBannerForTest(QStringLiteral("singleEditor"));
+        QCOMPARE(docCtrl->editable(), false);
+        QCOMPARE(docCtrl->closingBlocked(), false);
+        docCtrl->setSimulatedBannerForTest(QStringLiteral("editsNotSaved"));
+        QCOMPARE(docCtrl->closingBlocked(), true);
+        QCOMPARE(controller.hasUnsavedOpenDocuments(), true);
+        docCtrl->reloadSaved();
+        QCOMPARE(docCtrl->closingBlocked(), false);
+
+        // Close document window cleanly
+        controller.closeDocumentWindow(QStringLiteral("doc-memo-policy"));
+        QCOMPARE(closeSpy.count(), 1);
+        QVERIFY(controller.openDocumentIds().isEmpty());
+    }
 };
 
 QTEST_MAIN(DesktopBridgeTest)

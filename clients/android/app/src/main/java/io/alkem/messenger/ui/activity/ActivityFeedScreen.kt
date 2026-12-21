@@ -51,7 +51,9 @@ import io.alkem.messenger.design.ClaritySpace
 import io.alkem.messenger.design.ClarityStrings
 import io.alkem.messenger.design.ClarityTheme
 import io.alkem.messenger.design.formatCompactTimestamp
+import uniffi.alkemio_ffi.DocumentKind
 import uniffi.alkemio_ffi.FfiAlkemioNotificationItem
+import uniffi.alkemio_ffi.FfiNotificationDocumentTarget
 
 enum class ActivityFeedFilter {
     All,
@@ -67,6 +69,7 @@ fun ActivityFeedScreen(
     onLoadMore: () -> Unit,
     onMarkRead: (String) -> Unit,
     onMarkAllRead: () -> Unit,
+    onOpenDocument: (FfiNotificationDocumentTarget) -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val colors = ClarityTheme.colors
@@ -261,7 +264,13 @@ fun ActivityFeedScreen(
                             avatarPath = item.actorAvatarMxc?.let { uiState.mediaPathCache[it] },
                             onClick = {
                                 onMarkRead(item.id)
-                                val url = item.browserUrl?.trim()
+                                val docTarget = item.documentTarget
+                                if (docTarget != null && docTarget.kind == DocumentKind.MEMO) {
+                                    onOpenDocument(docTarget)
+                                    return@NotificationCard
+                                }
+                                // Whiteboards fall back to browser until WP-COLLAB-2 lands native viewer.
+                                val url = (docTarget?.url ?: item.browserUrl)?.trim()
                                 if (!url.isNullOrEmpty() &&
                                     (url.startsWith("https://", ignoreCase = true) ||
                                         url.startsWith("http://", ignoreCase = true))
@@ -418,7 +427,38 @@ private fun NotificationCard(
                 )
             }
 
-            if (!item.browserUrl.isNullOrBlank()) {
+            val docTarget = item.documentTarget
+            if (docTarget != null) {
+                Spacer(Modifier.height(4.dp))
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                    modifier = Modifier
+                        .clip(CircleShape)
+                        .background(colors.surfaceRaised)
+                        .border(1.dp, colors.separator, CircleShape)
+                        .padding(horizontal = 10.dp, vertical = 4.dp),
+                ) {
+                    ClarityIconView(
+                        icon = if (docTarget.kind == DocumentKind.WHITEBOARD) {
+                            ClarityIcon.DocWhiteboard
+                        } else {
+                            ClarityIcon.DocMemo
+                        },
+                        size = 12.dp,
+                        tint = colors.accent,
+                    )
+                    Text(
+                        text = if (docTarget.kind == DocumentKind.WHITEBOARD) {
+                            ClarityStrings.feedOpenWhiteboard
+                        } else {
+                            ClarityStrings.feedOpenMemo
+                        },
+                        style = type.badge,
+                        color = colors.accent,
+                    )
+                }
+            } else if (!item.browserUrl.isNullOrBlank()) {
                 Spacer(Modifier.height(2.dp))
                 Row(
                     verticalAlignment = Alignment.CenterVertically,

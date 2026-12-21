@@ -22,6 +22,53 @@ struct BackendResult {
 
 struct Unit {};
 
+/// Abstract session handle bridging one open Memo window to either `alkemio-cpp-bridge`
+/// (`LiveAlkemioBackend`) or the in-memory fixture (`MockAlkemioBackend`).
+class MemoSessionBridge {
+public:
+    virtual ~MemoSessionBridge() = default;
+
+    virtual QString sessionId() const = 0;
+    virtual QString documentId() const = 0;
+    virtual BackendResult<CollabStatusDto> status() const = 0;
+    virtual BackendResult<QVariantMap> snapshotVariant() const = 0;
+    virtual BackendResult<Unit> replace(quint64 revision,
+                                        int segment,
+                                        int cell,
+                                        int anchorOffset,
+                                        int headOffset,
+                                        const QString &text) = 0;
+    virtual BackendResult<Unit> format(quint64 revision,
+                                       int segment,
+                                       int cell,
+                                       int anchorOffset,
+                                       int headOffset,
+                                       const QString &markKind,
+                                       const QString &href,
+                                       bool enabled) = 0;
+    virtual BackendResult<Unit> split(quint64 revision, int segment, int cell, int offset) = 0;
+    virtual BackendResult<Unit> splice(quint64 revision,
+                                       const QVector<quint32> &parent,
+                                       quint32 index,
+                                       quint32 deleteCount,
+                                       const QVariantList &nodes) = 0;
+    virtual BackendResult<Unit> undo(quint64 revision) = 0;
+    virtual BackendResult<Unit> redo(quint64 revision) = 0;
+    virtual BackendResult<Unit> setSelection(quint64 revision,
+                                             bool hasSelection,
+                                             int segment,
+                                             int cell,
+                                             int anchorOffset,
+                                             int headOffset) = 0;
+    virtual BackendResult<Unit> retry() = 0;
+    virtual BackendResult<Unit> reloadSaved() = 0;
+    virtual BackendResult<Unit> closeWindow() = 0;
+    virtual BackendResult<QString> exportMarkdown() const = 0;
+    virtual void persist(std::function<void(BackendResult<Unit>)> cb) = 0;
+    virtual void exportPdf(std::function<void(BackendResult<QByteArray>)> cb) = 0;
+    virtual void setSimulatedBannerForTest(const QString & /*banner*/) {}
+};
+
 /// Abstract backend interface mirrored directly from `alkemio-ffi`'s `AlkemioClient`.
 ///
 /// Today backed by `MockAlkemioBackend` for headless Qt tests & Clarity UI verification;
@@ -335,6 +382,33 @@ public:
         return {};
     }
 
+    // WP-COLLAB-1b: Collaborative Memos & Documents
+    virtual void documentInfo(const QString & /*id*/,
+                              std::function<void(BackendResult<DocumentInfoDto>)> cb) {
+        cb(BackendResult<DocumentInfoDto>::ok(DocumentInfoDto{}));
+    }
+    virtual void resolveDocumentLink(const QString & /*url*/,
+                                     std::function<void(BackendResult<DocumentInfoDto>)> cb) {
+        cb(BackendResult<DocumentInfoDto>::ok(DocumentInfoDto{}));
+    }
+    virtual void renameDocument(const QString & /*id*/,
+                                const QString & /*title*/,
+                                std::function<void(BackendResult<Unit>)> cb) {
+        cb(BackendResult<Unit>::err(BackendError{ErrorKind::Unavailable, QStringLiteral("rename unavailable"), 0}));
+    }
+    virtual void deleteDocument(const QString & /*id*/,
+                                std::function<void(BackendResult<Unit>)> cb) {
+        cb(BackendResult<Unit>::err(BackendError{ErrorKind::Unavailable, QStringLiteral("delete unavailable"), 0}));
+    }
+    virtual void openMemo(const QString & /*id*/,
+                          const QString & /*intent*/,
+                          const QString & /*userName*/,
+                          const QString & /*userColor*/,
+                          std::function<void(BackendResult<std::shared_ptr<MemoSessionBridge>>)> cb) {
+        cb(BackendResult<std::shared_ptr<MemoSessionBridge>>::err(
+            BackendError{ErrorKind::Unavailable, QStringLiteral("collaborative memos unavailable"), 0}));
+    }
+
 signals:
     void syncStatusChanged(SyncStatusDto status);
     void roomsUpdated(const QVector<RoomSummaryDto> &rooms);
@@ -348,6 +422,7 @@ signals:
     void incomingCallReceived(const alkemio::bridge::IncomingCallDto &incoming);
     void callDeclinedReceived(const QString &roomId, const QString &callId, const QString &declinerId);
     void callMediaChanged();
+    void documentChanged(const QString &sessionId, bool refreshAll);
 };
 
 } // namespace alkemio::bridge

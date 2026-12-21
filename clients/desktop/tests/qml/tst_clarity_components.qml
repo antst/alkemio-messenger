@@ -923,5 +923,33 @@ Item {
             ClarityTokens.dark = savedDark
             ClarityTokens.highContrast = savedHc
         }
+
+        function test_memo_commands_scope_isolation_and_doc_tokens() {
+            // Memo-scoped commands exist alongside app-scoped commands without collision
+            compare(ClarityCommands.chord_quickSwitcher, "Ctrl+K")
+            compare(ClarityCommands.chord_memoLink, "Ctrl+K")
+            compare(ClarityCommands.chord_toggleCamera, "Ctrl+E")
+            compare(ClarityCommands.chord_memoInlineCode, "Ctrl+E")
+            compare(ClarityCommands.chord_memoFind, "Ctrl+F")
+
+            let foundAppK = false
+            let foundMemoK = false
+            for (let i = 0; i < ClarityCommands.all.length; ++i) {
+                const c = ClarityCommands.all[i]
+                if (c.id === "quick_switcher" && c.scope === "app") foundAppK = true
+                if (c.id === "memo_link" && c.scope === "memo") foundMemoK = true
+            }
+            verify(foundAppK)
+            verify(foundMemoK)
+
+            // New doc typography & icon tokens generated cleanly
+            compare(ClarityTokens.fontSize_docBody, 15)
+            compare(ClarityTokens.fontSize_docH1, 24)
+            compare(ClarityTokens.layout_docBannerHeight, 36)
+            compare(ClarityIcons.docMemo, "qrc:/Alkemio/icons/lucide/file-text.svg")
+            compare(ClarityIcons.docWhiteboard, "qrc:/Alkemio/icons/lucide/presentation.svg")
+            compare(ClarityStrings.feedOpenMemo, "Open Memo")
+            compare(ClarityStrings.feedOpenWhiteboard, "Open Whiteboard")
+        }
     }
 }

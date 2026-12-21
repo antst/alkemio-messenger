@@ -87,6 +87,8 @@ add_library(alkemio_desktop_core STATIC
     src/bridge/QuickSwitcherModel.cpp
     src/bridge/NotificationFeedModel.h
     src/bridge/NotificationFeedModel.cpp
+    src/bridge/MemoDocumentController.h
+    src/bridge/MemoDocumentController.cpp
     src/bridge/SharedContentModel.h
     src/bridge/SharedContentModel.cpp
     src/bridge/RustCoreHelpers.h
@@ -290,6 +292,8 @@ qt_add_qml_module(alkemio_app_qml
         qml/Settings/SettingsDialog.qml
         qml/Settings/ProfileEditorDialog.qml
         qml/Notifications/NotificationsFeedPane.qml
+        qml/Documents/DocumentWindow.qml
+        qml/Documents/MemoEditorView.qml
         qml/Timeline/ComposerBar.qml
         qml/Timeline/EmojiPickerPopover.qml
         qml/Timeline/HoverToolbar.qml

@@ -7,6 +7,7 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
+import io.alkem.messenger.core.ActiveAlkemioStoreHolder
 import io.alkem.messenger.core.AlkemioStore
 import io.alkem.messenger.platform.CallForegroundService
 import io.alkem.messenger.platform.CustomTabsOAuthAuthorizer
@@ -60,6 +61,7 @@ class MainActivity : ComponentActivity() {
         }
 
         store = ViewModelProvider(this, factory)[AlkemioStore::class.java]
+        ActiveAlkemioStoreHolder.current = store
         val activeStore = store
         CallForegroundService.onLeaveCallRequested = { activeStore.leaveActiveCall() }
         handleOAuthIntentIfPresent(intent)
@@ -80,6 +82,13 @@ class MainActivity : ComponentActivity() {
         super.onResume()
         if (::store.isInitialized) {
             store.onAppResumed()
+        }
+    }
+
+    override fun onStop() {
+        super.onStop()
+        if (::store.isInitialized) {
+            store.flushOpenMemoJournals()
         }
     }
 

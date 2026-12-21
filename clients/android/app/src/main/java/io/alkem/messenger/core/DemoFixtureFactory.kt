@@ -2,6 +2,11 @@ package io.alkem.messenger.core
 
 import io.alkem.messenger.platform.CallAudioRoute
 import io.alkem.messenger.platform.CallParticipantSnapshot
+import uniffi.alkemio_ffi.CollabPhase
+import uniffi.alkemio_ffi.CollabSaveState
+import uniffi.alkemio_ffi.CollabStatus
+import uniffi.alkemio_ffi.Collaborator
+import uniffi.alkemio_ffi.DocumentKind
 import uniffi.alkemio_ffi.FfiAccountPrivacySettings
 import uniffi.alkemio_ffi.FfiActorCapabilities
 import uniffi.alkemio_ffi.FfiActorKind
@@ -20,6 +25,7 @@ import uniffi.alkemio_ffi.FfiInlineSpan
 import uniffi.alkemio_ffi.FfiMediaKind
 import uniffi.alkemio_ffi.FfiMemberRole
 import uniffi.alkemio_ffi.FfiMessageReader
+import uniffi.alkemio_ffi.FfiNotificationDocumentTarget
 import uniffi.alkemio_ffi.FfiNotificationScope
 import uniffi.alkemio_ffi.FfiNotificationSound
 import uniffi.alkemio_ffi.FfiPresenceState
@@ -40,6 +46,19 @@ import uniffi.alkemio_ffi.FfiTimelineItem
 import uniffi.alkemio_ffi.FfiUrlPreview
 import uniffi.alkemio_ffi.FfiUserContactPolicy
 import uniffi.alkemio_ffi.FfiUserDirectoryEntry
+import uniffi.alkemio_ffi.MemoAttributes
+import uniffi.alkemio_ffi.MemoCell
+import uniffi.alkemio_ffi.MemoFlow
+import uniffi.alkemio_ffi.MemoListLevel
+import uniffi.alkemio_ffi.MemoMark
+import uniffi.alkemio_ffi.MemoMarkKind
+import uniffi.alkemio_ffi.MemoNodeKind
+import uniffi.alkemio_ffi.MemoParagraph
+import uniffi.alkemio_ffi.MemoPoint
+import uniffi.alkemio_ffi.MemoRun
+import uniffi.alkemio_ffi.MemoSegment
+import uniffi.alkemio_ffi.MemoSelection
+import uniffi.alkemio_ffi.MemoSnapshot
 
 /**
  * Synthetic, zero-PII Demo/Fixture data factory used for interactive Demo Mode and
@@ -895,31 +914,43 @@ object DemoFixtureFactory {
     fun notifications(): List<FfiAlkemioNotificationItem> = listOf(
         FfiAlkemioNotificationItem(
             id = "notif-1",
-            category = "space",
-            kind = "callout_update",
-            title = "Climate Lab · Policy Proposals",
-            body = "Marcus Chen published an updated milestone brief for Q3.",
+            category = "Memo",
+            kind = "mention",
+            title = "Marcus Chen · Climate Lab Policy Sprint",
+            body = "Can we include the 2026 accessibility benchmarks before Friday's stakeholder review?",
             actorName = "Marcus Chen",
             actorAvatarMxc = null,
             actorAvatarMonogram = "MC",
             actorAvatarColorIndex = 1u,
             isRead = false,
             createdAtMs = BASE_TS_MS - 300_000L,
-            browserUrl = "https://example.org/spaces/climate-lab",
+            browserUrl = "https://example.org/climate-lab/collaboration/policy-sprint",
+            documentTarget = FfiNotificationDocumentTarget(
+                id = "doc-memo-policy",
+                kind = DocumentKind.MEMO,
+                title = "Climate Lab Policy Sprint",
+                url = "https://example.org/climate-lab/collaboration/policy-sprint",
+            ),
         ),
         FfiAlkemioNotificationItem(
             id = "notif-2",
-            category = "challenge",
-            kind = "mention",
-            title = "Design Systems Community",
-            body = "Sofia Lind mentioned you in Clarity Mobile Accessibility checklist.",
+            category = "Whiteboard",
+            kind = "post_published",
+            title = "Sofia Lind · Clarity Mobile System Map",
+            body = "Published a new whiteboard mapping adaptive breakpoints and stylus workflows.",
             actorName = "Sofia Lind",
             actorAvatarMxc = null,
             actorAvatarMonogram = "SL",
             actorAvatarColorIndex = 4u,
             isRead = false,
             createdAtMs = BASE_TS_MS - 2_400_000L,
-            browserUrl = "https://example.org/challenges/design-systems",
+            browserUrl = "https://example.org/design-systems/collaboration/system-map",
+            documentTarget = FfiNotificationDocumentTarget(
+                id = "doc-board-system",
+                kind = DocumentKind.WHITEBOARD,
+                title = "Clarity Mobile System Map",
+                url = "https://example.org/design-systems/collaboration/system-map",
+            ),
         ),
         FfiAlkemioNotificationItem(
             id = "notif-3",
@@ -934,7 +965,188 @@ object DemoFixtureFactory {
             isRead = true,
             createdAtMs = BASE_TS_MS - 10_800_000L,
             browserUrl = "https://example.org/posts/android-roadmap",
+            documentTarget = null,
         ),
+    )
+
+    private fun emptyAttrs(
+        level: UInt? = null,
+        start: Int? = null,
+        language: String? = null,
+        colspan: UInt? = null,
+        rowspan: UInt? = null,
+    ) = MemoAttributes(
+        level = level,
+        start = start,
+        checked = null,
+        language = language,
+        src = null,
+        alt = null,
+        title = null,
+        width = null,
+        height = null,
+        colspan = colspan,
+        rowspan = rowspan,
+        colwidth = emptyList(),
+    )
+
+    fun sampleMemoSnapshot(): MemoSnapshot {
+        val p0 = "Climate Lab Policy Sprint — 2026 Brief"
+        val p1 = "Align municipal climate benchmarks and native Clarity accessibility checks before Friday's stakeholder review."
+        val p2 = "Key deliverables"
+        val p3 = "Verify contrast ratios across Light, Dark, and High Contrast tokens"
+        val p4 = "Confirm live Memo collaboration with zero WebView overhead"
+        val p5 = "Shared decisions stay grounded in real community workflows."
+        val p6 = "./gradlew testDebugUnitTest --warning-mode all"
+        val flowText = listOf(p0, p1, p2, p3, p4, p5, p6).joinToString("\n")
+        var pos = 0u
+        fun para(
+            idx: UInt,
+            kind: MemoNodeKind,
+            line: String,
+            runs: List<MemoRun>,
+            attrs: MemoAttributes = emptyAttrs(),
+            list: List<MemoListLevel> = emptyList(),
+            quoteDepth: UInt = 0u,
+        ): MemoParagraph {
+            val start = pos
+            val end = pos + line.length.toUInt()
+            pos = end + 1u
+            return MemoParagraph(
+                path = listOf(idx),
+                kind = kind,
+                attributes = attrs,
+                start = start,
+                end = end,
+                list = list,
+                showMarker = list.isNotEmpty(),
+                quoteDepth = quoteDepth,
+                runs = runs,
+            )
+        }
+        fun run(text: String, marks: List<MemoMark> = emptyList()) = MemoRun(
+            text = text,
+            marks = marks,
+            attachment = null,
+            attributes = emptyAttrs(),
+        )
+        val paragraphs = listOf(
+            para(0u, MemoNodeKind.HEADING, p0, listOf(run(p0)), emptyAttrs(level = 1u)),
+            para(
+                1u,
+                MemoNodeKind.PARAGRAPH,
+                p1,
+                listOf(
+                    run("Align municipal climate benchmarks and "),
+                    run("native Clarity accessibility checks", listOf(MemoMark(MemoMarkKind.BOLD, null))),
+                    run(" before Friday's "),
+                    run("stakeholder review", listOf(MemoMark(MemoMarkKind.HIGHLIGHT, null))),
+                    run("."),
+                ),
+            ),
+            para(2u, MemoNodeKind.HEADING, p2, listOf(run(p2)), emptyAttrs(level = 2u)),
+            para(
+                3u,
+                MemoNodeKind.PARAGRAPH,
+                p3,
+                listOf(run(p3)),
+                list = listOf(MemoListLevel(MemoNodeKind.BULLET_LIST, 0u, 1, null)),
+            ),
+            para(
+                4u,
+                MemoNodeKind.PARAGRAPH,
+                p4,
+                listOf(run(p4)),
+                list = listOf(MemoListLevel(MemoNodeKind.BULLET_LIST, 1u, 1, null)),
+            ),
+            para(
+                5u,
+                MemoNodeKind.PARAGRAPH,
+                p5,
+                listOf(run(p5, listOf(MemoMark(MemoMarkKind.ITALIC, null)))),
+                quoteDepth = 1u,
+            ),
+            para(6u, MemoNodeKind.CODE_BLOCK, p6, listOf(run(p6)), emptyAttrs(language = "bash")),
+        )
+        val tableValues = listOf(
+            listOf("Milestone", "Owner", "Status"),
+            listOf("Accessibility audit", "Marcus Chen", "Ready"),
+            listOf("Native Memo editor", "Anton", "In review"),
+        )
+        val tableCells = buildList {
+            tableValues.forEachIndexed { r, rowVals ->
+                rowVals.forEachIndexed { c, txt ->
+                    add(
+                        MemoCell(
+                            path = listOf(7u, r.toUInt(), c.toUInt()),
+                            row = r.toUInt(),
+                            column = c.toUInt(),
+                            header = r == 0,
+                            attributes = emptyAttrs(colspan = 1u, rowspan = 1u),
+                            flow = MemoFlow(
+                                text = txt,
+                                paragraphs = listOf(
+                                    MemoParagraph(
+                                        path = listOf(0u),
+                                        kind = MemoNodeKind.PARAGRAPH,
+                                        attributes = emptyAttrs(),
+                                        start = 0u,
+                                        end = txt.length.toUInt(),
+                                        list = emptyList(),
+                                        showMarker = false,
+                                        quoteDepth = 0u,
+                                        runs = listOf(run(txt)),
+                                    ),
+                                ),
+                            ),
+                        ),
+                    )
+                }
+            }
+        }
+        val caretPt = MemoPoint(segment = 0u, cell = null, offset = 46u)
+        return MemoSnapshot(
+            revision = 1u,
+            segments = listOf(
+                MemoSegment.Flow(MemoFlow(text = flowText, paragraphs = paragraphs)),
+                MemoSegment.Table(path = listOf(7u), cells = tableCells),
+            ),
+            collaborators = listOf(
+                Collaborator(
+                    clientId = 4201u,
+                    name = "Marcus Chen",
+                    color = "#2B6CB0",
+                    selection = MemoSelection(anchor = caretPt, head = caretPt),
+                ),
+            ),
+            canUndo = false,
+            canRedo = false,
+        )
+    }
+
+    fun sampleMemoState(
+        documentId: String = "doc-memo-policy",
+        title: String = "Climate Lab Policy Sprint",
+        browserUrl: String? = "https://example.org/climate-lab/collaboration/policy-sprint",
+    ): ActiveMemoState = ActiveMemoState(
+        documentId = documentId,
+        sessionId = "demo-memo-session-$documentId",
+        title = title,
+        contextLine = "Memo · Climate Lab",
+        browserUrl = browserUrl,
+        canRename = true,
+        canDelete = true,
+        status = CollabStatus(
+            phase = CollabPhase.LIVE,
+            save = CollabSaveState.SAVED,
+            banner = null,
+            editable = true,
+            viewOnly = false,
+            hasUnsavedEdits = false,
+            users = 2u,
+        ),
+        snapshot = sampleMemoSnapshot(),
+        isLoading = false,
     )
 
     fun sampleReaders(): List<FfiMessageReader> = listOf(
@@ -1151,6 +1363,12 @@ object DemoFixtureFactory {
             topReactionEmojis = listOf("👍", "❤️", "😂", "🔥", "👀", "🚀"),
             alkemioNotifications = notifications,
             alkemioNotificationsUnreadCount = notifications.count { !it.isRead }.toUInt(),
+            openMemos = if (scene == "phone-memo" || scene == "tablet-memo") {
+                mapOf("doc-memo-policy" to sampleMemoState())
+            } else {
+                emptyMap()
+            },
+            activePhoneMemoId = if (scene == "phone-memo" || scene == "tablet-memo") "doc-memo-policy" else null,
             appPreferences = prefs,
             activeCompactTab = selectedTab,
             inspectorMode = inspectorMode,

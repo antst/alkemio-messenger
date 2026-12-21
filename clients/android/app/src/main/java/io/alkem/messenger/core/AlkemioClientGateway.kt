@@ -1,6 +1,9 @@
 package io.alkem.messenger.core
 
 import uniffi.alkemio_ffi.AlkemioClient
+import uniffi.alkemio_ffi.CollabIdentity
+import uniffi.alkemio_ffi.CollabStatus
+import uniffi.alkemio_ffi.DocumentIntent
 import uniffi.alkemio_ffi.FfiAccountPrivacySettings
 import uniffi.alkemio_ffi.FfiActorProfile
 import uniffi.alkemio_ffi.FfiAlkemioNotificationsPage
@@ -9,11 +12,14 @@ import uniffi.alkemio_ffi.FfiBadgeSummary
 import uniffi.alkemio_ffi.FfiChatFilter
 import uniffi.alkemio_ffi.FfiChatFolder
 import uniffi.alkemio_ffi.FfiChatFolderSummary
+import uniffi.alkemio_ffi.FfiDocumentEventListener
+import uniffi.alkemio_ffi.FfiDocumentInfo
 import uniffi.alkemio_ffi.FfiEngineConfig
 import uniffi.alkemio_ffi.FfiEventListener
 import uniffi.alkemio_ffi.FfiLinkSpan
 import uniffi.alkemio_ffi.FfiLiveKitJoin
 import uniffi.alkemio_ffi.FfiLoginRequest
+import uniffi.alkemio_ffi.FfiMemoSession
 import uniffi.alkemio_ffi.FfiMentionSpan
 import uniffi.alkemio_ffi.FfiMessageReader
 import uniffi.alkemio_ffi.FfiOutboxReceipt
@@ -34,9 +40,52 @@ import uniffi.alkemio_ffi.FfiTimelinePage
 import uniffi.alkemio_ffi.FfiUpdateActorProfileInput
 import uniffi.alkemio_ffi.FfiUrlPreview
 import uniffi.alkemio_ffi.FfiUserDirectoryEntry
+import uniffi.alkemio_ffi.MemoChanges
+import uniffi.alkemio_ffi.MemoCommand
+import uniffi.alkemio_ffi.MemoSelection
+import uniffi.alkemio_ffi.MemoSnapshot
 
 interface EventSubscriptionHandle {
     fun cancel()
+}
+
+interface MemoSessionGateway {
+    fun sessionId(): String
+    fun documentId(): String
+    fun status(): CollabStatus
+    fun snapshot(): MemoSnapshot
+    fun takeChanges(): MemoChanges
+    fun command(revision: ULong, command: MemoCommand)
+    fun setSelection(revision: ULong, selection: MemoSelection?)
+    fun park()
+    fun retry()
+    fun reloadSaved()
+    fun closeWindow()
+    fun exportMarkdown(): String
+    suspend fun persist()
+    suspend fun exportPdf(): ByteArray
+}
+
+class RealMemoSessionGateway(
+    private val session: FfiMemoSession,
+) : MemoSessionGateway {
+    override fun sessionId(): String = session.sessionId()
+    override fun documentId(): String = session.documentId()
+    override fun status(): CollabStatus = session.status()
+    override fun snapshot(): MemoSnapshot = session.snapshot()
+    override fun takeChanges(): MemoChanges = session.takeChanges()
+    override fun command(revision: ULong, command: MemoCommand) = session.command(revision, command)
+    override fun setSelection(revision: ULong, selection: MemoSelection?) = session.setSelection(revision, selection)
+    override fun park() = session.park()
+    override fun retry() = session.retry()
+    override fun reloadSaved() = session.reloadSaved()
+    override fun closeWindow() {
+        runCatching { session.closeWindow() }
+        runCatching { session.close() }
+    }
+    override fun exportMarkdown(): String = session.exportMarkdown()
+    override suspend fun persist() = session.persist()
+    override suspend fun exportPdf(): ByteArray = session.exportPdf()
 }
 
 /**
@@ -203,6 +252,14 @@ interface AlkemioClientGateway {
     // Push Registration & Badge Reset
     suspend fun registerPushToken(transport: FfiPushTransport, deviceToken: String, userAgent: String?): String
     suspend fun resetPushBadge()
+
+    // Collaborative Memos & Documents (WP-COLLAB-1b)
+    suspend fun subscribeDocumentEvents(listener: FfiDocumentEventListener): EventSubscriptionHandle? = null
+    suspend fun documentInfo(id: String): FfiDocumentInfo? = null
+    suspend fun resolveDocumentLink(url: String): FfiDocumentInfo? = null
+    suspend fun renameDocument(id: String, title: String) {}
+    suspend fun deleteDocument(id: String) {}
+    suspend fun openMemo(id: String, intent: DocumentIntent, identity: CollabIdentity): MemoSessionGateway? = null
 
     fun close()
 }
@@ -446,6 +503,25 @@ class RealAlkemioClientGateway(
         userAgent: String?,
     ): String = client.registerPushToken(transport, deviceToken, userAgent)
     override suspend fun resetPushBadge() = client.resetPushBadge()
+
+    override suspend fun subscribeDocumentEvents(listener: FfiDocumentEventListener): EventSubscriptionHandle {
+        val sub: FfiSubscription = client.subscribeDocumentEvents(listener)
+        return object : EventSubscriptionHandle {
+            override fun cancel() {
+                sub.cancel()
+                sub.close()
+            }
+        }
+    }
+    override suspend fun documentInfo(id: String): FfiDocumentInfo? = client.documentInfo(id)
+    override suspend fun resolveDocumentLink(url: String): FfiDocumentInfo? = client.resolveDocumentLink(url)
+    override suspend fun renameDocument(id: String, title: String) = client.renameDocument(id, title)
+    override suspend fun deleteDocument(id: String) = client.deleteDocument(id)
+    override suspend fun openMemo(
+        id: String,
+        intent: DocumentIntent,
+        identity: CollabIdentity,
+    ): MemoSessionGateway = RealMemoSessionGateway(client.openMemo(id, intent, identity))
 
     override fun close() = client.close()
 

@@ -221,11 +221,28 @@ public:
     CallMediaSnapshotDto callMediaSnapshot() const override;
     QVector<CallVideoFrameDto> pollCallVideoFrames() override;
 
+    // WP-COLLAB-1b: Collaborative Memos & Documents via `alkemio-cpp-bridge`
+    void documentInfo(const QString &id,
+                      std::function<void(BackendResult<DocumentInfoDto>)> cb) override;
+    void resolveDocumentLink(const QString &url,
+                             std::function<void(BackendResult<DocumentInfoDto>)> cb) override;
+    void renameDocument(const QString &id,
+                        const QString &title,
+                        std::function<void(BackendResult<Unit>)> cb) override;
+    void deleteDocument(const QString &id,
+                        std::function<void(BackendResult<Unit>)> cb) override;
+    void openMemo(const QString &id,
+                  const QString &intent,
+                  const QString &userName,
+                  const QString &userColor,
+                  std::function<void(BackendResult<std::shared_ptr<MemoSessionBridge>>)> cb) override;
+
     /// Cleanly drains worker tasks, signals Rust shutdown, and joins the event pump thread.
     void shutdownSync();
 
 private:
 #ifdef ALKEMIO_HAS_CPP_BRIDGE
+    friend class LiveMemoSessionBridge;
     struct ClientInstance {
         rust::Box<alkemio::cpp_bridge::CppAlkemioClient> client;
     };
@@ -247,6 +264,7 @@ private:
     std::atomic<bool> m_shuttingDown{false};
     std::atomic<bool> m_stopEventPump{false};
     std::unique_ptr<QThread> m_eventThread;
+    std::unique_ptr<QThread> m_docEventThread;
     QThreadPool m_workerPool;
     QThreadPool m_callMediaPool; // Single-threaded FIFO queue for all LiveKit media commands
 

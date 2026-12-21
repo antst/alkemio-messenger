@@ -242,4 +242,20 @@ class VisualQaScreenshotTest {
     @Test
     @Config(sdk = [34], qualifiers = "w393dp-h852dp-xxhdpi")
     fun captureCallIncomingDark() = captureScene("call-incoming", FfiAppearancePreference.DARK, 393, "call-incoming-dark.png")
+
+    @Test
+    @Config(sdk = [34], qualifiers = "w393dp-h852dp-xxhdpi")
+    fun capturePhoneMemoLight() = captureScene("phone-memo", FfiAppearancePreference.LIGHT, 393, "phone-memo-light.png")
+
+    @Test
+    @Config(sdk = [34], qualifiers = "w393dp-h852dp-xxhdpi")
+    fun capturePhoneMemoDark() = captureScene("phone-memo", FfiAppearancePreference.DARK, 393, "phone-memo-dark.png")
+
+    @Test
+    @Config(sdk = [34], qualifiers = "w1280dp-h800dp-xhdpi")
+    fun captureTabletMemoLight() = captureScene("tablet-memo", FfiAppearancePreference.LIGHT, 1280, "tablet-memo-light.png")
+
+    @Test
+    @Config(sdk = [34], qualifiers = "w1280dp-h800dp-xhdpi")
+    fun captureTabletMemoDark() = captureScene("tablet-memo", FfiAppearancePreference.DARK, 1280, "tablet-memo-dark.png")
 }

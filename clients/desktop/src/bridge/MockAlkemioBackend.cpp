@@ -4,6 +4,7 @@
 #include <QDateTime>
 #include <QDir>
 #include <QFile>
+#include <QPointer>
 #include <QUuid>
 
 namespace alkemio::bridge {
@@ -416,29 +417,39 @@ void MockAlkemioBackend::seedDemoData() {
     m_alkemioNotifications = {
         AlkemioNotificationItemDto{
             .id = QStringLiteral("notif-1"),
-            .category = QStringLiteral("Challenge"),
-            .kind = QStringLiteral("COMMENT_MENTION"),
-            .title = QStringLiteral("Maya Lin mentioned you in Climate Lab Policy Sprint"),
+            .category = QStringLiteral("Memo"),
+            .kind = QStringLiteral("mention"),
+            .title = QStringLiteral("Maya Lin · Climate Lab Policy Sprint"),
             .body = QStringLiteral("Can we include the 2026 desktop accessibility benchmarks before Friday's stakeholder review?"),
             .actorName = QStringLiteral("Maya Lin"),
             .actorAvatarMonogram = QStringLiteral("ML"),
             .actorAvatarColorIndex = 1,
             .isRead = false,
             .createdAtMs = now - 8 * min,
-            .browserUrl = QStringLiteral("https://alkem.io/climate-lab/challenges/policy-sprint"),
+            .browserUrl = QStringLiteral("https://alkem.io/climate-lab/collaboration/policy-sprint"),
+            .hasDocumentTarget = true,
+            .documentId = QStringLiteral("doc-memo-policy"),
+            .documentKind = QStringLiteral("memo"),
+            .documentTitle = QStringLiteral("Climate Lab Policy Sprint"),
+            .documentUrl = QStringLiteral("https://alkem.io/climate-lab/collaboration/policy-sprint"),
         },
         AlkemioNotificationItemDto{
             .id = QStringLiteral("notif-2"),
-            .category = QStringLiteral("Space"),
-            .kind = QStringLiteral("OPPORTUNITY_PUBLISHED"),
-            .title = QStringLiteral("New contribution opportunity in Circular Cities Hub"),
-            .body = QStringLiteral("Open call for urban mobility datasets and regional partner feedback."),
+            .category = QStringLiteral("Whiteboard"),
+            .kind = QStringLiteral("post_published"),
+            .title = QStringLiteral("Liam Patel · Circular Mobility System Map"),
+            .body = QStringLiteral("Published a new whiteboard mapping urban mobility datasets and regional partner feedback."),
             .actorName = QStringLiteral("Liam Patel"),
             .actorAvatarMonogram = QStringLiteral("LP"),
             .actorAvatarColorIndex = 2,
             .isRead = false,
             .createdAtMs = now - 45 * min,
-            .browserUrl = QStringLiteral("https://alkem.io/circular-cities/opportunities/mobility-data"),
+            .browserUrl = QStringLiteral("https://alkem.io/circular-cities/collaboration/mobility-map"),
+            .hasDocumentTarget = true,
+            .documentId = QStringLiteral("doc-board-mobility"),
+            .documentKind = QStringLiteral("whiteboard"),
+            .documentTitle = QStringLiteral("Circular Mobility System Map"),
+            .documentUrl = QStringLiteral("https://alkem.io/circular-cities/collaboration/mobility-map"),
         },
         AlkemioNotificationItemDto{
             .id = QStringLiteral("notif-3"),
@@ -467,6 +478,35 @@ void MockAlkemioBackend::seedDemoData() {
             .browserUrl = QStringLiteral("https://alkem.io/alkemio/updates/clarity-milestone"),
         },
     };
+
+    m_documents.insert(
+        QStringLiteral("doc-memo-policy"),
+        DocumentInfoDto{
+            .found = true,
+            .id = QStringLiteral("doc-memo-policy"),
+            .kind = QStringLiteral("memo"),
+            .title = QStringLiteral("Climate Lab Policy Sprint"),
+            .url = QStringLiteral("https://alkem.io/climate-lab/collaboration/policy-sprint"),
+            .previewUrl = QString(),
+            .context = QStringLiteral("Climate Lab"),
+            .can = DocumentCanDto{.read = true, .edit = true, .rename = true, .canDelete = true, .share = true, .sign = false},
+            .updatedAt = QStringLiteral("2026-12-21T03:00:00Z"),
+            .draftExpiresAt = QString(),
+        });
+    m_documents.insert(
+        QStringLiteral("doc-board-mobility"),
+        DocumentInfoDto{
+            .found = true,
+            .id = QStringLiteral("doc-board-mobility"),
+            .kind = QStringLiteral("whiteboard"),
+            .title = QStringLiteral("Circular Mobility System Map"),
+            .url = QStringLiteral("https://alkem.io/circular-cities/collaboration/mobility-map"),
+            .previewUrl = QString(),
+            .context = QStringLiteral("Circular Cities Hub"),
+            .can = DocumentCanDto{.read = true, .edit = true, .rename = true, .canDelete = false, .share = true, .sign = false},
+            .updatedAt = QStringLiteral("2026-12-21T02:15:00Z"),
+            .draftExpiresAt = QString(),
+        });
 
     m_actorProfiles.insert(
         QStringLiteral("actor-maya"),
@@ -1773,6 +1813,465 @@ void MockAlkemioBackend::fetchMediaPath(const QString &mxcUri,
         return;
     }
     cb(BackendResult<QString>::err(BackendError{ErrorKind::NotFound, QStringLiteral("media not cached"), 0}));
+}
+
+namespace {
+
+QVariantMap makeMockRun(const QString &text, const QVariantList &marks = {}) {
+    QVariantMap run;
+    run.insert(QStringLiteral("text"), text);
+    run.insert(QStringLiteral("marks"), marks);
+    run.insert(QStringLiteral("attributes"), QVariantMap{});
+    return run;
+}
+
+QVariantMap makeMockMark(const QString &kind, const QString &href = {}) {
+    QVariantMap m;
+    m.insert(QStringLiteral("kind"), kind);
+    if (!href.isEmpty()) {
+        m.insert(QStringLiteral("href"), href);
+    }
+    return m;
+}
+
+QVariantMap makeMockParagraph(int idx,
+                              const QString &kind,
+                              const QVariantList &runs,
+                              int start,
+                              int end,
+                              const QVariantMap &attrs = {},
+                              const QVariantList &list = {},
+                              int quoteDepth = 0) {
+    QVariantMap p;
+    p.insert(QStringLiteral("path"), QVariantList{idx});
+    p.insert(QStringLiteral("kind"), kind);
+    p.insert(QStringLiteral("attributes"), attrs);
+    p.insert(QStringLiteral("start"), start);
+    p.insert(QStringLiteral("end"), end);
+    p.insert(QStringLiteral("list"), list);
+    p.insert(QStringLiteral("showMarker"), !list.isEmpty());
+    p.insert(QStringLiteral("quoteDepth"), quoteDepth);
+    p.insert(QStringLiteral("runs"), runs);
+    return p;
+}
+
+class MockMemoSessionBridge final : public MemoSessionBridge {
+public:
+    MockMemoSessionBridge(QString docId, QString title, bool viewOnly, MockAlkemioBackend *owner)
+        : m_sessionId(QStringLiteral("mock-session-%1").arg(docId)),
+          m_docId(std::move(docId)),
+          m_title(std::move(title)),
+          m_owner(owner) {
+        m_status.phase = QStringLiteral("live");
+        m_status.save = QStringLiteral("saved");
+        m_status.editable = !viewOnly;
+        m_status.viewOnly = viewOnly;
+        m_status.users = 2;
+        seedInitialBlocks();
+    }
+
+    QString sessionId() const override { return m_sessionId; }
+    QString documentId() const override { return m_docId; }
+    BackendResult<CollabStatusDto> status() const override { return BackendResult<CollabStatusDto>::ok(m_status); }
+
+    BackendResult<QVariantMap> snapshotVariant() const override {
+        QVariantMap snap;
+        snap.insert(QStringLiteral("revision"), static_cast<qulonglong>(m_revision));
+        snap.insert(QStringLiteral("segments"), buildSegments());
+        snap.insert(QStringLiteral("collaborators"), buildCollaborators());
+        snap.insert(QStringLiteral("canUndo"), !m_undoStack.isEmpty());
+        snap.insert(QStringLiteral("canRedo"), !m_redoStack.isEmpty());
+        return BackendResult<QVariantMap>::ok(snap);
+    }
+
+    BackendResult<Unit> replace(quint64 /*revision*/,
+                                int segment,
+                                int cell,
+                                int anchorOffset,
+                                int headOffset,
+                                const QString &text) override {
+        if (!m_status.editable) {
+            return BackendResult<Unit>::err(BackendError{ErrorKind::Forbidden, QStringLiteral("read-only"), 0});
+        }
+        pushUndo();
+        if (segment == 0 && cell < 0) {
+            const int lo = qBound(0, qMin(anchorOffset, headOffset), m_flowText.size());
+            const int hi = qBound(lo, qMax(anchorOffset, headOffset), m_flowText.size());
+            m_flowText.replace(lo, hi - lo, text);
+            rebuildParagraphsFromText();
+        } else if (segment == 1 && cell >= 0 && cell < m_tableCells.size()) {
+            QString &cellText = m_tableCells[cell];
+            const int lo = qBound(0, qMin(anchorOffset, headOffset), cellText.size());
+            const int hi = qBound(lo, qMax(anchorOffset, headOffset), cellText.size());
+            cellText.replace(lo, hi - lo, text);
+        }
+        bumpRevision();
+        return BackendResult<Unit>::ok(Unit{});
+    }
+
+    BackendResult<Unit> format(quint64 /*revision*/,
+                               int /*segment*/,
+                               int /*cell*/,
+                               int /*anchorOffset*/,
+                               int /*headOffset*/,
+                               const QString & /*markKind*/,
+                               const QString & /*href*/,
+                               bool /*enabled*/) override {
+        if (!m_status.editable) {
+            return BackendResult<Unit>::err(BackendError{ErrorKind::Forbidden, QStringLiteral("read-only"), 0});
+        }
+        pushUndo();
+        bumpRevision();
+        return BackendResult<Unit>::ok(Unit{});
+    }
+
+    BackendResult<Unit> split(quint64 revision, int segment, int cell, int offset) override {
+        return replace(revision, segment, cell, offset, offset, QStringLiteral("\n"));
+    }
+
+    BackendResult<Unit> splice(quint64 /*revision*/,
+                               const QVector<quint32> & /*parent*/,
+                               quint32 /*index*/,
+                               quint32 /*deleteCount*/,
+                               const QVariantList &nodes) override {
+        if (!m_status.editable) {
+            return BackendResult<Unit>::err(BackendError{ErrorKind::Forbidden, QStringLiteral("read-only"), 0});
+        }
+        pushUndo();
+        for (const auto &v : nodes) {
+            const QVariantMap nm = v.toMap();
+            const QString kind = nm.value(QStringLiteral("kind")).toString();
+            if (kind == QLatin1String("table")) {
+                m_hasTable = true;
+            } else if (kind == QLatin1String("divider")) {
+                m_flowText.append(QStringLiteral("\n\uFFFC"));
+                rebuildParagraphsFromText();
+            } else {
+                QString line;
+                for (const auto &rv : nm.value(QStringLiteral("runs")).toList()) {
+                    line.append(rv.toMap().value(QStringLiteral("text")).toString());
+                }
+                if (!line.isEmpty()) {
+                    if (!m_flowText.isEmpty()) {
+                        m_flowText.append(QLatin1Char('\n'));
+                    }
+                    m_flowText.append(line);
+                    rebuildParagraphsFromText();
+                }
+            }
+        }
+        bumpRevision();
+        return BackendResult<Unit>::ok(Unit{});
+    }
+
+    BackendResult<Unit> undo(quint64 /*revision*/) override {
+        if (m_undoStack.isEmpty()) {
+            return BackendResult<Unit>::ok(Unit{});
+        }
+        m_redoStack.append(m_flowText);
+        m_flowText = m_undoStack.takeLast();
+        rebuildParagraphsFromText();
+        bumpRevision();
+        return BackendResult<Unit>::ok(Unit{});
+    }
+
+    BackendResult<Unit> redo(quint64 /*revision*/) override {
+        if (m_redoStack.isEmpty()) {
+            return BackendResult<Unit>::ok(Unit{});
+        }
+        m_undoStack.append(m_flowText);
+        m_flowText = m_redoStack.takeLast();
+        rebuildParagraphsFromText();
+        bumpRevision();
+        return BackendResult<Unit>::ok(Unit{});
+    }
+
+    BackendResult<Unit> setSelection(quint64 /*revision*/,
+                                     bool /*hasSelection*/,
+                                     int /*segment*/,
+                                     int /*cell*/,
+                                     int /*anchorOffset*/,
+                                     int /*headOffset*/) override {
+        return BackendResult<Unit>::ok(Unit{});
+    }
+
+    BackendResult<Unit> retry() override {
+        m_status.phase = QStringLiteral("live");
+        m_status.save = QStringLiteral("saved");
+        m_status.banner.clear();
+        m_status.editable = !m_status.viewOnly;
+        emitChanged();
+        return BackendResult<Unit>::ok(Unit{});
+    }
+
+    BackendResult<Unit> reloadSaved() override {
+        seedInitialBlocks();
+        m_status.phase = QStringLiteral("live");
+        m_status.save = QStringLiteral("saved");
+        m_status.banner.clear();
+        m_status.hasUnsavedEdits = false;
+        m_status.editable = !m_status.viewOnly;
+        emitChanged();
+        return BackendResult<Unit>::ok(Unit{});
+    }
+
+    BackendResult<Unit> closeWindow() override {
+        m_status.phase = QStringLiteral("closed");
+        m_status.hasUnsavedEdits = false;
+        return BackendResult<Unit>::ok(Unit{});
+    }
+
+    BackendResult<QString> exportMarkdown() const override {
+        QString out = QStringLiteral("# %1\n\n%2\n").arg(m_title, m_flowText);
+        if (m_hasTable) {
+            out.append(QStringLiteral("\n| Milestone | Owner | Status |\n| --- | --- | --- |\n"
+                                      "| Accessibility audit | Maya Lin | Ready |\n"
+                                      "| Native Memo editor | Anton | In review |\n"));
+        }
+        return BackendResult<QString>::ok(out);
+    }
+
+    void persist(std::function<void(BackendResult<Unit>)> cb) override {
+        m_status.save = QStringLiteral("saved");
+        m_status.hasUnsavedEdits = false;
+        emitChanged();
+        cb(BackendResult<Unit>::ok(Unit{}));
+    }
+
+    void exportPdf(std::function<void(BackendResult<QByteArray>)> cb) override {
+        cb(BackendResult<QByteArray>::ok(QByteArray("%PDF-1.4\n% Alkemio Memo Demo Export\n%%EOF\n")));
+    }
+
+    void setSimulatedBannerForTest(const QString &banner) override {
+        m_status.banner = banner;
+        const bool blocksEditing =
+            banner == QLatin1String("documentDeleted") ||
+            banner == QLatin1String("unavailable") ||
+            banner == QLatin1String("editsNotSaved") ||
+            banner == QLatin1String("sizeLimit") ||
+            banner == QLatin1String("contentRefused") ||
+            banner == QLatin1String("accessChangedWithLocalEdits") ||
+            banner == QLatin1String("singleEditor") ||
+            banner == QLatin1String("noEditPermission") ||
+            banner == QLatin1String("roomFull");
+        m_status.editable = !m_status.viewOnly && !blocksEditing;
+        if (banner == QLatin1String("editsNotSaved") ||
+            banner == QLatin1String("sizeLimit") ||
+            banner == QLatin1String("accessChangedWithLocalEdits")) {
+            m_status.hasUnsavedEdits = true;
+            m_status.save = QStringLiteral("delayed");
+        }
+        emitChanged();
+    }
+
+private:
+    void seedInitialBlocks() {
+        const QString p0 = QStringLiteral("Climate Lab Policy Sprint — 2026 Brief");
+        const QString p1 = QStringLiteral("Align municipal climate benchmarks and native Clarity accessibility checks before Friday's stakeholder review.");
+        const QString p2 = QStringLiteral("Key deliverables");
+        const QString p3 = QStringLiteral("Verify contrast ratios across Light, Dark, and High Contrast tokens");
+        const QString p4 = QStringLiteral("Confirm live Memo collaboration with zero WebView overhead");
+        const QString p5 = QStringLiteral("Shared decisions stay grounded in real community workflows.");
+        const QString p6 = QStringLiteral("make ci && ctest --preset linux-offscreen-test");
+        m_flowText = QStringList{p0, p1, p2, p3, p4, p5, p6}.join(QLatin1Char('\n'));
+
+        int pos = 0;
+        m_paragraphs.clear();
+        auto addP = [&](int idx, const QString &kind, const QString &line, const QVariantList &runs,
+                        const QVariantMap &attrs = {}, const QVariantList &list = {}, int quoteDepth = 0) {
+            const int end = pos + line.size();
+            m_paragraphs.append(makeMockParagraph(idx, kind, runs, pos, end, attrs, list, quoteDepth));
+            pos = end + 1;
+        };
+        addP(0, QStringLiteral("heading"), p0, {makeMockRun(p0)}, {{QStringLiteral("level"), 1}});
+        addP(1, QStringLiteral("paragraph"), p1, {
+            makeMockRun(QStringLiteral("Align municipal climate benchmarks and ")),
+            makeMockRun(QStringLiteral("native Clarity accessibility checks"), {makeMockMark(QStringLiteral("bold"))}),
+            makeMockRun(QStringLiteral(" before Friday's ")),
+            makeMockRun(QStringLiteral("stakeholder review"), {makeMockMark(QStringLiteral("highlight"))}),
+            makeMockRun(QStringLiteral(".")),
+        });
+        addP(2, QStringLiteral("heading"), p2, {makeMockRun(p2)}, {{QStringLiteral("level"), 2}});
+        addP(3, QStringLiteral("paragraph"), p3, {makeMockRun(p3)}, {},
+             {QVariantMap{{QStringLiteral("kind"), QStringLiteral("bulletList")}, {QStringLiteral("index"), 0}, {QStringLiteral("start"), 1}}});
+        addP(4, QStringLiteral("paragraph"), p4, {makeMockRun(p4)}, {},
+             {QVariantMap{{QStringLiteral("kind"), QStringLiteral("bulletList")}, {QStringLiteral("index"), 1}, {QStringLiteral("start"), 1}}});
+        addP(5, QStringLiteral("paragraph"), p5, {makeMockRun(p5, {makeMockMark(QStringLiteral("italic"))})}, {}, {}, 1);
+        addP(6, QStringLiteral("codeBlock"), p6, {makeMockRun(p6)}, {{QStringLiteral("language"), QStringLiteral("bash")}});
+
+        m_hasTable = true;
+        m_tableCells = {
+            QStringLiteral("Milestone"), QStringLiteral("Owner"), QStringLiteral("Status"),
+            QStringLiteral("Accessibility audit"), QStringLiteral("Maya Lin"), QStringLiteral("Ready"),
+            QStringLiteral("Native Memo editor"), QStringLiteral("Anton"), QStringLiteral("In review"),
+        };
+    }
+
+    void rebuildParagraphsFromText() {
+        const QStringList lines = m_flowText.split(QLatin1Char('\n'));
+        m_paragraphs.clear();
+        int pos = 0;
+        for (int i = 0; i < lines.size(); ++i) {
+            const QString &line = lines.at(i);
+            const int end = pos + line.size();
+            const QString kind = (i == 0) ? QStringLiteral("heading") : QStringLiteral("paragraph");
+            const QVariantMap attrs = (i == 0) ? QVariantMap{{QStringLiteral("level"), 1}} : QVariantMap{};
+            m_paragraphs.append(makeMockParagraph(i, kind, {makeMockRun(line)}, pos, end, attrs));
+            pos = end + 1;
+        }
+    }
+
+    QVariantList buildSegments() const {
+        QVariantMap flow;
+        flow.insert(QStringLiteral("text"), m_flowText);
+        flow.insert(QStringLiteral("paragraphs"), m_paragraphs);
+        QVariantMap seg0;
+        seg0.insert(QStringLiteral("kind"), QStringLiteral("flow"));
+        seg0.insert(QStringLiteral("flow"), flow);
+        QVariantList segs{seg0};
+
+        if (m_hasTable) {
+            QVariantList cells;
+            for (int r = 0; r < 3; ++r) {
+                for (int c = 0; c < 3; ++c) {
+                    const int idx = r * 3 + c;
+                    const QString txt = (idx < m_tableCells.size()) ? m_tableCells.at(idx) : QString();
+                    QVariantMap cellFlow;
+                    cellFlow.insert(QStringLiteral("text"), txt);
+                    cellFlow.insert(QStringLiteral("paragraphs"), QVariantList{
+                        makeMockParagraph(0, QStringLiteral("paragraph"), {makeMockRun(txt)}, 0, txt.size())
+                    });
+                    QVariantMap cm;
+                    cm.insert(QStringLiteral("path"), QVariantList{7, r, c});
+                    cm.insert(QStringLiteral("row"), r);
+                    cm.insert(QStringLiteral("column"), c);
+                    cm.insert(QStringLiteral("header"), r == 0);
+                    cm.insert(QStringLiteral("attributes"), QVariantMap{{QStringLiteral("colspan"), 1}, {QStringLiteral("rowspan"), 1}});
+                    cm.insert(QStringLiteral("flow"), cellFlow);
+                    cells.append(cm);
+                }
+            }
+            QVariantMap seg1;
+            seg1.insert(QStringLiteral("kind"), QStringLiteral("table"));
+            seg1.insert(QStringLiteral("path"), QVariantList{7});
+            seg1.insert(QStringLiteral("cells"), cells);
+            segs.append(seg1);
+        }
+        return segs;
+    }
+
+    QVariantList buildCollaborators() const {
+        QVariantMap anchor;
+        anchor.insert(QStringLiteral("segment"), 0);
+        anchor.insert(QStringLiteral("cell"), -1);
+        anchor.insert(QStringLiteral("offset"), qMin(48, m_flowText.size()));
+        QVariantMap col;
+        col.insert(QStringLiteral("clientId"), QStringLiteral("4201"));
+        col.insert(QStringLiteral("name"), QStringLiteral("Maya Lin"));
+        col.insert(QStringLiteral("color"), QStringLiteral("#2B6CB0"));
+        col.insert(QStringLiteral("hasSelection"), true);
+        col.insert(QStringLiteral("anchor"), anchor);
+        col.insert(QStringLiteral("head"), anchor);
+        return {col};
+    }
+
+    void pushUndo() {
+        m_undoStack.append(m_flowText);
+        m_redoStack.clear();
+    }
+
+    void bumpRevision() {
+        ++m_revision;
+        m_status.save = QStringLiteral("saved");
+        m_status.hasUnsavedEdits = false;
+        emitChanged();
+    }
+
+    void emitChanged() {
+        if (m_owner) {
+            emit m_owner->documentChanged(m_sessionId, false);
+        }
+    }
+
+    QString m_sessionId;
+    QString m_docId;
+    QString m_title;
+    QPointer<MockAlkemioBackend> m_owner;
+    CollabStatusDto m_status;
+    quint64 m_revision = 1;
+    QString m_flowText;
+    QVariantList m_paragraphs;
+    bool m_hasTable = true;
+    QStringList m_tableCells;
+    QStringList m_undoStack;
+    QStringList m_redoStack;
+};
+
+} // namespace
+
+void MockAlkemioBackend::documentInfo(const QString &id,
+                                      std::function<void(BackendResult<DocumentInfoDto>)> cb) {
+    if (m_nextError) {
+        auto err = *m_nextError;
+        m_nextError.reset();
+        cb(BackendResult<DocumentInfoDto>::err(err));
+        return;
+    }
+    if (m_documents.contains(id)) {
+        cb(BackendResult<DocumentInfoDto>::ok(m_documents.value(id)));
+        return;
+    }
+    cb(BackendResult<DocumentInfoDto>::ok(DocumentInfoDto{}));
+}
+
+void MockAlkemioBackend::resolveDocumentLink(const QString &url,
+                                             std::function<void(BackendResult<DocumentInfoDto>)> cb) {
+    for (const auto &doc : m_documents) {
+        if (!doc.url.isEmpty() && doc.url == url) {
+            cb(BackendResult<DocumentInfoDto>::ok(doc));
+            return;
+        }
+    }
+    cb(BackendResult<DocumentInfoDto>::ok(DocumentInfoDto{}));
+}
+
+void MockAlkemioBackend::renameDocument(const QString &id,
+                                        const QString &title,
+                                        std::function<void(BackendResult<Unit>)> cb) {
+    if (m_documents.contains(id)) {
+        m_documents[id].title = title.trimmed();
+    }
+    cb(BackendResult<Unit>::ok(Unit{}));
+}
+
+void MockAlkemioBackend::deleteDocument(const QString &id,
+                                        std::function<void(BackendResult<Unit>)> cb) {
+    m_documents.remove(id);
+    if (auto memo = m_mockMemos.value(id)) {
+        memo->setSimulatedBannerForTest(QStringLiteral("documentDeleted"));
+    }
+    cb(BackendResult<Unit>::ok(Unit{}));
+}
+
+void MockAlkemioBackend::openMemo(
+    const QString &id,
+    const QString &intent,
+    const QString & /*userName*/,
+    const QString & /*userColor*/,
+    std::function<void(BackendResult<std::shared_ptr<MemoSessionBridge>>)> cb) {
+    if (m_nextError) {
+        auto err = *m_nextError;
+        m_nextError.reset();
+        cb(BackendResult<std::shared_ptr<MemoSessionBridge>>::err(err));
+        return;
+    }
+    auto existing = m_mockMemos.value(id);
+    if (!existing) {
+        const QString title = m_documents.contains(id) ? m_documents.value(id).title : QStringLiteral("Untitled Memo");
+        existing = std::make_shared<MockMemoSessionBridge>(id, title, intent == QLatin1String("view"), this);
+        m_mockMemos.insert(id, existing);
+    }
+    cb(BackendResult<std::shared_ptr<MemoSessionBridge>>::ok(existing));
 }
 
 } // namespace alkemio::bridge
