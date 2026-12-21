@@ -2132,4 +2132,349 @@ class AlkemioStoreTest {
         assertNull(recovered.status.banner)
         assertEquals("doc-retry", store.uiState.value.activePhoneBoardId)
     }
+
+    @Test
+    fun whiteboardEditLifecycleRoutesPointerBatchCommandsMixedStyleTextEditReactionsTimerUploadAndExcalidraw() =
+        runTest(testDispatcher) {
+            val capturedIntents = mutableListOf<uniffi.alkemio_ffi.DocumentIntent>()
+            val capturedCommands = mutableListOf<uniffi.alkemio_ffi.BoardCommand>()
+            val capturedBatches = mutableListOf<List<uniffi.alkemio_ffi.BoardPointerSample>>()
+            val capturedReactions = mutableListOf<Triple<String, Double, Double>>()
+            val capturedTimers = mutableListOf<UInt?>()
+            val capturedUploads = mutableListOf<uniffi.alkemio_ffi.BoardImageUpload>()
+            var exportExcalidrawCalls = 0
+            var viewOnlyMode = false
+            var activeTextEdit: uniffi.alkemio_ffi.BoardTextEditRequest? = uniffi.alkemio_ffi.BoardTextEditRequest(
+                elementId = "el-txt-1",
+                containerId = null,
+                text = "Hello",
+                bounds = uniffi.alkemio_ffi.BoardRect(10.0, 20.0, 120.0, 36.0),
+                angle = 0.0,
+                fontFamily = 2u,
+                fontSize = 18.0,
+            )
+
+            val fakeEditBoard = object : BoardSessionGateway {
+                override fun sessionId(): String = "board-edit-1"
+                override fun documentId(): String = "doc-board-edit"
+                override fun status(): uniffi.alkemio_ffi.CollabStatus = uniffi.alkemio_ffi.CollabStatus(
+                    phase = uniffi.alkemio_ffi.CollabPhase.LIVE,
+                    save = uniffi.alkemio_ffi.CollabSaveState.SAVED,
+                    banner = null,
+                    users = 2u,
+                    editable = !viewOnlyMode,
+                    viewOnly = viewOnlyMode,
+                    hasUnsavedEdits = false,
+                )
+                override fun takeFrame(sinceRev: ULong?): uniffi.alkemio_ffi.BoardFrame = uniffi.alkemio_ffi.BoardFrame(
+                    rev = (sinceRev ?: 0uL) + 1uL,
+                    full = sinceRev == null,
+                    upserts = emptyList(),
+                    removes = emptyList(),
+                    order = emptyList(),
+                    backgroundColor = "#ffffff",
+                    sceneBounds = null,
+                    frames = emptyList(),
+                    overlay = null,
+                    cameraRequest = null,
+                    effects = emptyList(),
+                    assetRequests = emptyList(),
+                    ui = if (viewOnlyMode) {
+                        null
+                    } else {
+                        uniffi.alkemio_ffi.BoardUiState(
+                            tool = uniffi.alkemio_ffi.BoardTool.RECTANGLE,
+                            toolLocked = false,
+                            selectionCount = 2uL,
+                            locked = false,
+                            grouped = false,
+                            style = uniffi.alkemio_ffi.BoardStyleSummary(
+                                values = io.alkem.messenger.ui.collab.emptyStylePatch().copy(strokeColor = "#0B7285"),
+                                mixed = listOf(uniffi.alkemio_ffi.BoardStyleField.BACKGROUND_COLOR),
+                            ),
+                            canUndo = true,
+                            canRedo = false,
+                            gridEnabled = true,
+                            snapEnabled = true,
+                            cursorKind = uniffi.alkemio_ffi.BoardCursorKind.CROSSHAIR,
+                        )
+                    },
+                    textEdit = activeTextEdit,
+                )
+                override fun pointerBatch(
+                    samples: List<uniffi.alkemio_ffi.BoardPointerSample>,
+                    camera: uniffi.alkemio_ffi.BoardCamera,
+                ) {
+                    capturedBatches.add(samples)
+                }
+                override fun command(command: uniffi.alkemio_ffi.BoardCommand) {
+                    capturedCommands.add(command)
+                    if (command is uniffi.alkemio_ffi.BoardCommand.CommitTextEdit ||
+                        command == uniffi.alkemio_ffi.BoardCommand.CancelTextEdit
+                    ) {
+                        activeTextEdit = null
+                    }
+                }
+                override fun sendReaction(emoji: String, x: Double, y: Double) {
+                    capturedReactions.add(Triple(emoji, x, y))
+                }
+                override fun startTimer(durationSecs: UInt) {
+                    capturedTimers.add(durationSecs)
+                }
+                override fun cancelTimer() {
+                    capturedTimers.add(null)
+                }
+                override suspend fun uploadBoardImage(input: uniffi.alkemio_ffi.BoardImageUpload): String {
+                    capturedUploads.add(input)
+                    return "el-img-1"
+                }
+                override suspend fun exportExcalidrawJson(): String {
+                    exportExcalidrawCalls += 1
+                    return """{"type":"excalidraw","version":2,"elements":[]}"""
+                }
+                override fun setViewport(rect: uniffi.alkemio_ffi.BoardRect) {}
+                override fun setPointer(
+                    point: uniffi.alkemio_ffi.BoardPoint?,
+                    button: uniffi.alkemio_ffi.BoardPointerButton,
+                    tool: uniffi.alkemio_ffi.BoardPointerTool,
+                ) {}
+                override fun follow(clientId: ULong?) {}
+                override fun fitScene() {}
+                override fun fitFrame(id: String) {}
+                override fun exportSvg(frameId: String?): String = "<svg/>"
+                override suspend fun exportPdf(frameId: String?): ByteArray = "%PDF".toByteArray()
+                override suspend fun resolveAsset(
+                    storageId: String,
+                    size: uniffi.alkemio_ffi.BoardImageSize,
+                ): String = ""
+                override fun park() {}
+                override fun retry() {}
+                override fun closeWindow() {}
+            }
+
+            val liveGateway = object : AlkemioClientGateway by FakeGateway(restoreResult = true) {
+                override suspend fun subscribeDocumentEvents(
+                    listener: uniffi.alkemio_ffi.FfiDocumentEventListener,
+                ): EventSubscriptionHandle = object : EventSubscriptionHandle {
+                    override fun cancel() {}
+                }
+                override suspend fun openWhiteboard(
+                    id: String,
+                    intent: uniffi.alkemio_ffi.DocumentIntent,
+                    identity: uniffi.alkemio_ffi.CollabIdentity,
+                ): BoardSessionGateway {
+                    capturedIntents.add(intent)
+                    return fakeEditBoard
+                }
+            }
+
+            val store = AlkemioStore(
+                dataDir = java.nio.file.Files.createTempDirectory("alkemio-board-edit").toFile().absolutePath,
+                secureStore = FakeSecureStore(),
+                oauthAuthorizer = FakeOAuthAuthorizer(),
+                localPrefs = InMemoryLocalPreferencesStore(),
+                clientFactory = { _, _ -> liveGateway },
+                ioDispatcher = testDispatcher,
+                appShutdownScope = this,
+            )
+
+            // Signed-out guard: openMemoDocument / openWhiteboardDocument must not insert loading placeholders
+            store.openMemoDocument("doc-signedout-memo")
+            store.openWhiteboardDocument("doc-signedout-board", intent = uniffi.alkemio_ffi.DocumentIntent.EDIT)
+            assertTrue(store.uiState.value.openMemos.isEmpty())
+            assertTrue(store.uiState.value.openBoards.isEmpty())
+
+            store.bootstrap()
+            advanceUntilIdle()
+
+            // Tablet opens with EDIT intent; phone opens with VIEW intent
+            store.openWhiteboardDocument(
+                documentId = "doc-board-edit",
+                title = "Editable Map",
+                openInlineInPhoneShell = true,
+                intent = uniffi.alkemio_ffi.DocumentIntent.EDIT,
+            )
+            advanceUntilIdle()
+            assertEquals(listOf(uniffi.alkemio_ffi.DocumentIntent.EDIT), capturedIntents)
+            val editableState = store.uiState.value.openBoards["doc-board-edit"]!!
+            assertTrue(editableState.isEditable)
+            assertEquals(
+                listOf(uniffi.alkemio_ffi.BoardStyleField.BACKGROUND_COLOR),
+                editableState.ui?.style?.mixed,
+            )
+            assertEquals("el-txt-1", editableState.textEdit?.elementId)
+
+            // Pointer batch + CommitTextEdit + SetStyle + Reactions + Timer + Image upload + Excalidraw export
+            val sample = uniffi.alkemio_ffi.BoardPointerSample(
+                position = uniffi.alkemio_ffi.BoardPoint(40.0, 50.0),
+                phase = uniffi.alkemio_ffi.BoardPointerPhase.DOWN,
+                device = uniffi.alkemio_ffi.BoardPointerDevice.PEN,
+                modifiers = uniffi.alkemio_ffi.BoardModifiers(false, false, false),
+                pressure = 0.75,
+                predicted = false,
+                clickCount = 1u,
+            )
+            val cam = uniffi.alkemio_ffi.BoardCamera(uniffi.alkemio_ffi.BoardPoint(0.0, 0.0), 1.0)
+            store.boardPointerBatch("doc-board-edit", listOf(sample), cam)
+            store.boardCommand("doc-board-edit", uniffi.alkemio_ffi.BoardCommand.CommitTextEdit("el-txt-1", "Updated"))
+            store.boardSendReaction("doc-board-edit", "🚀", 100.0, 200.0)
+            store.boardStartTimer("doc-board-edit", 180u)
+            store.boardCancelTimer("doc-board-edit")
+            store.boardUploadImage("doc-board-edit", "diagram.png", "image/png", byteArrayOf(1, 2, 3), 10.0, 20.0, 200.0, 100.0)
+            var exportedJson = ""
+            store.boardExportExcalidrawJson("doc-board-edit") { exportedJson = it }
+            advanceUntilIdle()
+
+            assertEquals(1, capturedBatches.size)
+            assertEquals(1, capturedCommands.size)
+            assertNull(store.uiState.value.openBoards["doc-board-edit"]?.textEdit)
+            assertEquals(listOf(Triple("🚀", 100.0, 200.0)), capturedReactions)
+            assertEquals(listOf<UInt?>(180u, null), capturedTimers)
+            assertEquals(1, capturedUploads.size)
+            assertEquals(1, exportExcalidrawCalls)
+            assertTrue(exportedJson.contains("\"excalidraw\""))
+
+            // Server downgrade to view-only hides edit mode automatically
+            viewOnlyMode = true
+            store.boardCommand("doc-board-edit", uniffi.alkemio_ffi.BoardCommand.Undo)
+            advanceUntilIdle()
+            val readOnlyAfterDowngrade = store.uiState.value.openBoards["doc-board-edit"]!!
+            assertFalse(readOnlyAfterDowngrade.isEditable)
+            assertNull(readOnlyAfterDowngrade.ui)
+        }
+
+    @Test
+    fun whiteboardSerialMutationQueuePreservesStrictFifoOrderAndCoalescesMoveBatches() = runTest(testDispatcher) {
+        val executionLog = mutableListOf<String>()
+        var framePulls = 0
+
+        val serialBoard = object : BoardSessionGateway {
+            override fun sessionId(): String = "board-serial-1"
+            override fun documentId(): String = "doc-serial"
+            override fun status(): uniffi.alkemio_ffi.CollabStatus = uniffi.alkemio_ffi.CollabStatus(
+                phase = uniffi.alkemio_ffi.CollabPhase.LIVE,
+                save = uniffi.alkemio_ffi.CollabSaveState.SAVED,
+                banner = null,
+                users = 1u,
+                editable = true,
+                viewOnly = false,
+                hasUnsavedEdits = false,
+            )
+            override fun takeFrame(sinceRev: ULong?): uniffi.alkemio_ffi.BoardFrame {
+                framePulls += 1
+                return uniffi.alkemio_ffi.BoardFrame(
+                    rev = (sinceRev ?: 0uL) + 1uL,
+                    full = sinceRev == null,
+                    upserts = emptyList(),
+                    removes = emptyList(),
+                    order = emptyList(),
+                    backgroundColor = "#ffffff",
+                    sceneBounds = null,
+                    frames = emptyList(),
+                    overlay = null,
+                    cameraRequest = null,
+                    effects = emptyList(),
+                    assetRequests = emptyList(),
+                )
+            }
+            override fun pointerBatch(
+                samples: List<uniffi.alkemio_ffi.BoardPointerSample>,
+                camera: uniffi.alkemio_ffi.BoardCamera,
+            ) {
+                executionLog.add(
+                    "BATCH(z=${camera.zoom.toInt()}):" + samples.joinToString(",") { "${it.phase.name}@${it.position.x.toInt()}" },
+                )
+            }
+            override fun command(command: uniffi.alkemio_ffi.BoardCommand) {
+                executionLog.add("CMD:${command::class.simpleName}")
+            }
+            override fun setViewport(rect: uniffi.alkemio_ffi.BoardRect) {}
+            override fun setPointer(
+                point: uniffi.alkemio_ffi.BoardPoint?,
+                button: uniffi.alkemio_ffi.BoardPointerButton,
+                tool: uniffi.alkemio_ffi.BoardPointerTool,
+            ) {}
+            override fun follow(clientId: ULong?) {}
+            override fun fitScene() {}
+            override fun fitFrame(id: String) {}
+            override fun exportSvg(frameId: String?): String = "<svg/>"
+            override suspend fun exportPdf(frameId: String?): ByteArray = "%PDF".toByteArray()
+            override suspend fun resolveAsset(storageId: String, size: uniffi.alkemio_ffi.BoardImageSize): String = ""
+            override fun park() {}
+            override fun retry() {}
+            override fun closeWindow() {
+                executionLog.add("CLOSE_WINDOW")
+            }
+        }
+
+        val liveGateway = object : AlkemioClientGateway by FakeGateway(restoreResult = true) {
+            override suspend fun subscribeDocumentEvents(
+                listener: uniffi.alkemio_ffi.FfiDocumentEventListener,
+            ): EventSubscriptionHandle = object : EventSubscriptionHandle {
+                override fun cancel() {}
+            }
+            override suspend fun openWhiteboard(
+                id: String,
+                intent: uniffi.alkemio_ffi.DocumentIntent,
+                identity: uniffi.alkemio_ffi.CollabIdentity,
+            ): BoardSessionGateway = serialBoard
+        }
+
+        val store = AlkemioStore(
+            dataDir = java.nio.file.Files.createTempDirectory("alkemio-board-serial").toFile().absolutePath,
+            secureStore = FakeSecureStore(),
+            oauthAuthorizer = FakeOAuthAuthorizer(),
+            localPrefs = InMemoryLocalPreferencesStore(),
+            clientFactory = { _, _ -> liveGateway },
+            ioDispatcher = testDispatcher,
+            appShutdownScope = this,
+        )
+        store.bootstrap()
+        advanceUntilIdle()
+        store.openWhiteboardDocument("doc-serial", intent = uniffi.alkemio_ffi.DocumentIntent.EDIT)
+        advanceUntilIdle()
+        val pullsAfterOpen = framePulls
+
+        fun mkSample(phase: uniffi.alkemio_ffi.BoardPointerPhase, x: Double) = uniffi.alkemio_ffi.BoardPointerSample(
+            position = uniffi.alkemio_ffi.BoardPoint(x, 10.0),
+            phase = phase,
+            device = uniffi.alkemio_ffi.BoardPointerDevice.PEN,
+            modifiers = uniffi.alkemio_ffi.BoardModifiers(false, false, false),
+            pressure = 0.5,
+            predicted = false,
+            clickCount = 1u,
+        )
+        val cam1 = uniffi.alkemio_ffi.BoardCamera(uniffi.alkemio_ffi.BoardPoint(0.0, 0.0), 1.0)
+        val cam2 = uniffi.alkemio_ffi.BoardCamera(uniffi.alkemio_ffi.BoardPoint(0.0, 0.0), 2.0)
+
+        // Rapid burst: DOWN -> MOVE 1 (cam1) -> MOVE 2 (cam1) -> MOVE 3 (cam2) -> UP -> CommitTextEdit
+        // Camera-change boundary splits MOVE 3 from MOVE 1..2 so earlier samples are never re-projected!
+        store.boardPointerBatch("doc-serial", listOf(mkSample(uniffi.alkemio_ffi.BoardPointerPhase.DOWN, 1.0)), cam1)
+        store.boardPointerBatch("doc-serial", listOf(mkSample(uniffi.alkemio_ffi.BoardPointerPhase.MOVE, 2.0)), cam1)
+        store.boardPointerBatch("doc-serial", listOf(mkSample(uniffi.alkemio_ffi.BoardPointerPhase.MOVE, 3.0)), cam1)
+        store.boardPointerBatch("doc-serial", listOf(mkSample(uniffi.alkemio_ffi.BoardPointerPhase.MOVE, 4.0)), cam2)
+        store.boardPointerBatch("doc-serial", listOf(mkSample(uniffi.alkemio_ffi.BoardPointerPhase.UP, 5.0)), cam2)
+        store.boardCommand("doc-serial", uniffi.alkemio_ffi.BoardCommand.CommitTextEdit("el-1", "Done"))
+        advanceUntilIdle()
+
+        assertEquals(
+            listOf(
+                "BATCH(z=1):DOWN@1",
+                "BATCH(z=1):MOVE@2,MOVE@3",
+                "BATCH(z=2):MOVE@4",
+                "BATCH(z=2):UP@5",
+                "CMD:CommitTextEdit",
+            ),
+            executionLog,
+        )
+        // Consolidated single pull after burst drains
+        assertEquals(pullsAfterOpen + 1, framePulls)
+
+        // Flushing a final CommitTextEdit right before closeWhiteboardDocument executes BEFORE closeWindow()
+        executionLog.clear()
+        store.boardCommand("doc-serial", uniffi.alkemio_ffi.BoardCommand.CommitTextEdit("el-2", "Saved on close"))
+        store.closeWhiteboardDocument("doc-serial")
+        advanceUntilIdle()
+        assertEquals(listOf("CMD:CommitTextEdit", "CLOSE_WINDOW"), executionLog)
+    }
 }

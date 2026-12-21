@@ -1,8 +1,12 @@
 package io.alkem.messenger.ui
 
+import android.content.Context
+import android.os.Build
+import android.view.WindowManager
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import io.alkem.messenger.design.ClarityLayout
+import kotlin.math.min
 
 /**
  * Adaptive Clarity layout breakpoints locked from real phone & tablet dogfooding:
@@ -68,5 +72,23 @@ enum class ClarityBreakpoint {
         }
 
         fun fromWidth(width: Dp): ClarityBreakpoint = fromWidthDp(width.value.toInt())
+
+        /**
+         * ADR-0014 device-class check: uses maximum display window bounds (API 30+) so tablets
+         * remain editable even when resized into split-screen multi-window (< 600 dp current width),
+         * while phones (`< 600 dp` smallest display dimension) stay strictly view-only.
+         */
+        fun isTabletDeviceClass(context: Context): Boolean {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                val wm = context.getSystemService(WindowManager::class.java)
+                val bounds = wm?.maximumWindowMetrics?.bounds
+                val density = context.resources.displayMetrics.density
+                if (bounds != null && !bounds.isEmpty && density > 0f) {
+                    val smallestDp = min(bounds.width(), bounds.height()) / density
+                    return smallestDp >= MEDIUM_MIN_WIDTH_DP
+                }
+            }
+            return context.resources.configuration.smallestScreenWidthDp >= MEDIUM_MIN_WIDTH_DP
+        }
     }
 }
