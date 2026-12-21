@@ -330,68 +330,189 @@ class WhiteboardAkdlAndCameraTest {
     }
 
     @Test
-    fun gestureStateMachineRejectsPenPalmEnforces150msPinchWindowAndCancelsExactlyOnce() {
-        // 1. PEN stroke ignores resting TOUCH palm completely and finishes cleanly with UP
-        val penSm = BoardGestureStateMachine()
+    fun textEditControllerCommitsOnceAndNeverLeaksOldDraftIntoNewElement() {
+        val controller = BoardTextEditController()
+        val commits = mutableListOf<Pair<String, String>>()
+        var cancels = 0
+
+        val reqA = uniffi.alkemio_ffi.BoardTextEditRequest(
+            elementId = "el-A",
+            containerId = null,
+            text = "Initial A",
+            bounds = BoardRect(10.0, 20.0, 120.0, 32.0),
+            angle = 0.0,
+            fontFamily = 2u,
+            fontSize = 18.0,
+        )
+        val reqB = reqA.copy(elementId = "el-B", text = "Initial B")
+
+        // 1. Outside tap flushes A once; subsequent focus loss & onDispose produce ZERO extra commits
+        val tokenA1 = controller.tokenFor(reqA)!!
+        tokenA1.draft = "Edited A"
+        assertTrue(controller.flushActive { id, text -> commits.add(id to text) })
+        assertFalse(controller.commitOnce(tokenA1) { id, text -> commits.add(id to text) }) // focus loss
+        assertFalse(controller.commitOnce(tokenA1) { id, text -> commits.add(id to text) }) // onDispose
+        assertEquals(listOf("el-A" to "Edited A"), commits)
+
+        // 2. Rust switches directly from A to B before A settles -> A's onDispose commits to el-A, NEVER el-B!
+        commits.clear()
+        val controller2 = BoardTextEditController()
+        val tokenA2 = controller2.tokenFor(reqA)!!
+        tokenA2.draft = "Old Draft A"
+        val tokenB = controller2.tokenFor(reqB)!!
+        assertEquals("el-B", tokenB.elementId)
+        assertEquals("Initial B", tokenB.draft)
+        // Simulated DisposableEffect(tokenA2).onDispose running AFTER reqB arrived:
+        assertTrue(controller2.commitOnce(tokenA2) { id, text -> commits.add(id to text) })
+        assertEquals(listOf("el-A" to "Old Draft A"), commits)
+        assertFalse(tokenB.settled)
+
+        // 3. Explicit cancel blocks subsequent focus loss / onDispose / flushActive from committing
+        commits.clear()
+        assertTrue(controller2.cancelOnce(tokenB) { cancels += 1 })
+        assertEquals(1, cancels)
+        assertFalse(controller2.commitOnce(tokenB) { id, text -> commits.add(id to text) })
+        assertFalse(controller2.flushActive { id, text -> commits.add(id to text) })
+        assertTrue(commits.isEmpty())
+    }
+
+    @Test
+    fun gestureStateMachineHandlesPalmFirstRestingPalmPrimaryLiftAndZeroJumpPinch() {
+        val pen = uniffi.alkemio_ffi.BoardPointerDevice.PEN
+        val touch = uniffi.alkemio_ffi.BoardPointerDevice.TOUCH
+        val phaseDown = uniffi.alkemio_ffi.BoardPointerPhase.DOWN
+        val phaseUp = uniffi.alkemio_ffi.BoardPointerPhase.UP
+        val phaseCancel = uniffi.alkemio_ffi.BoardPointerPhase.CANCEL
+        val phaseHover = uniffi.alkemio_ffi.BoardPointerPhase.HOVER
+
+        // 1. Palm lands FIRST, then Stylus lands second -> cancels touch stroke once, promotes to PEN, ignores palm!
+        val sm1 = BoardGestureStateMachine()
+        val a1 = sm1.onPointerEvent(
+            pointers = listOf(PointerSnapshot(id = 1L, device = touch, x = 50f, y = 50f, pressed = true, uptimeMs = 1000L)),
+            hasActiveTextEdit = true,
+        )
+        assertEquals(listOf(phaseDown), a1.filterIsInstance<BoardGestureAction.EmitSample>().map { it.phase })
+        // Touch DOWN must NOT prematurely commit text (in case of palm or pinch)
+        assertFalse(a1.any { it is BoardGestureAction.CommitActiveTextEdit })
+
+        val a2 = sm1.onPointerEvent(
+            pointers = listOf(
+                PointerSnapshot(id = 1L, device = touch, x = 52f, y = 52f, pressed = true, uptimeMs = 1030L),
+                PointerSnapshot(id = 10L, device = pen, x = 200f, y = 200f, pressed = true, uptimeMs = 1030L),
+            ),
+            hasActiveTextEdit = true,
+        )
+        assertFalse(sm1.isLocalPanActive)
+        assertTrue(sm1.isEditStrokeActive)
         assertEquals(
-            GestureDecision.EmitDown,
-            penSm.onPrimaryDown(
-                device = uniffi.alkemio_ffi.BoardPointerDevice.PEN,
-                timestampMs = 1000L,
-                isEditable = true,
-                activeTool = uniffi.alkemio_ffi.BoardTool.DRAW,
-                fingerDrawEnabled = true,
+            listOf(phaseCancel to touch, phaseDown to pen),
+            a2.filterIsInstance<BoardGestureAction.EmitSample>().map { it.phase to it.device },
+        )
+        assertTrue(a2.any { it is BoardGestureAction.CommitActiveTextEdit })
+
+        // 2. Pen #10 lifts while Palm #1 STILL rests -> immediately emits UP, then Pen #11 starts 2nd stroke while Palm #1 rests!
+        val a3 = sm1.onPointerEvent(
+            pointers = listOf(
+                PointerSnapshot(id = 1L, device = touch, x = 54f, y = 54f, pressed = true, uptimeMs = 1100L),
+                PointerSnapshot(id = 10L, device = pen, x = 250f, y = 250f, pressed = false, uptimeMs = 1100L),
             ),
         )
-        assertTrue(penSm.shouldIgnoreTouchPointers())
-        assertEquals(GestureDecision.IgnoreSecondary, penSm.onSecondPointerDown(elapsedMs = 40L))
-        assertEquals(GestureDecision.EmitUp, penSm.onAllPointersUp(aborted = false))
-        assertEquals(GestureDecision.None, penSm.onCoroutineCancelled())
+        assertEquals(listOf(phaseUp to pen), a3.filterIsInstance<BoardGestureAction.EmitSample>().map { it.phase to it.device })
+        assertFalse(sm1.isEditStrokeActive)
 
-        // 2. TOUCH stroke + 2nd finger within 150ms emits exactly ONE CANCEL and transitions to local pinch/pan
-        val pinchSm = BoardGestureStateMachine()
-        assertEquals(
-            GestureDecision.EmitDown,
-            pinchSm.onPrimaryDown(
-                device = uniffi.alkemio_ffi.BoardPointerDevice.TOUCH,
-                timestampMs = 2000L,
-                isEditable = true,
-                activeTool = uniffi.alkemio_ffi.BoardTool.DRAW,
-                fingerDrawEnabled = true,
+        // Resting palm drifting alone does NOT start a touch stroke or pan
+        val aPalmDrift = sm1.onPointerEvent(
+            pointers = listOf(PointerSnapshot(id = 1L, device = touch, x = 60f, y = 60f, pressed = true, uptimeMs = 1150L)),
+        )
+        assertTrue(aPalmDrift.isEmpty())
+
+        // 2nd Pen #11 (with Eraser end!) lands while Palm #1 is STILL resting -> starts immediately!
+        val a4 = sm1.onPointerEvent(
+            pointers = listOf(
+                PointerSnapshot(id = 1L, device = touch, x = 60f, y = 60f, pressed = true, uptimeMs = 1200L),
+                PointerSnapshot(id = 11L, device = pen, isEraser = true, x = 300f, y = 300f, pressed = true, uptimeMs = 1200L),
             ),
         )
-        assertEquals(GestureDecision.EmitCancelAndPan, pinchSm.onSecondPointerDown(elapsedMs = 80L))
-        assertTrue(pinchSm.isLocalPanActive)
-        assertFalse(pinchSm.isEditStrokeActive)
-        assertEquals(GestureDecision.SyncCameraAfterPan, pinchSm.onAllPointersUp(aborted = false))
-        assertEquals(GestureDecision.None, pinchSm.onCoroutineCancelled())
+        assertTrue(a4.contains(BoardGestureAction.SetStylusEraserOverride(true)))
+        assertEquals(listOf(phaseDown to pen), a4.filterIsInstance<BoardGestureAction.EmitSample>().map { it.phase to it.device })
+        // Coroutine cancel mid-eraser emits single CANCEL + resets eraser override
+        val aCancel = sm1.onCoroutineCancelled()
+        assertEquals(listOf(phaseCancel to pen), aCancel.filterIsInstance<BoardGestureAction.EmitSample>().map { it.phase to it.device })
+        assertTrue(aCancel.contains(BoardGestureAction.SetStylusEraserOverride(false)))
+        assertTrue(sm1.onCoroutineCancelled().isEmpty())
 
-        // 3. TOUCH stroke + 2nd finger AFTER 150ms ignores secondary touch so deliberate stroke is not aborted
-        val lateTouchSm = BoardGestureStateMachine()
-        lateTouchSm.onPrimaryDown(
-            device = uniffi.alkemio_ffi.BoardPointerDevice.TOUCH,
-            timestampMs = 3000L,
-            isEditable = true,
-            activeTool = uniffi.alkemio_ffi.BoardTool.DRAW,
-            fingerDrawEnabled = true,
+        // 3. Primary drawing finger lifts while resting 2nd finger (past 150ms) remains down -> ends stroke cleanly!
+        val sm2 = BoardGestureStateMachine()
+        sm2.onPointerEvent(
+            pointers = listOf(PointerSnapshot(id = 1L, device = touch, x = 100f, y = 100f, pressed = true, uptimeMs = 2000L)),
         )
-        assertEquals(GestureDecision.IgnoreSecondary, lateTouchSm.onSecondPointerDown(elapsedMs = 240L))
-        assertTrue(lateTouchSm.isEditStrokeActive)
-        // Aborted release (ACTION_CANCEL / consumed) emits CANCEL once; finally emits None
-        assertEquals(GestureDecision.EmitCancel, lateTouchSm.onAllPointersUp(aborted = true))
-        assertEquals(GestureDecision.None, lateTouchSm.onCoroutineCancelled())
+        // 2nd finger lands at +240ms (> 150ms) -> ignored, finger #1 continues drawing
+        val bMove = sm2.onPointerEvent(
+            pointers = listOf(
+                PointerSnapshot(id = 1L, device = touch, x = 120f, y = 100f, pressed = true, uptimeMs = 2240L),
+                PointerSnapshot(id = 2L, device = touch, x = 400f, y = 400f, pressed = true, uptimeMs = 2240L),
+            ),
+        )
+        assertTrue(sm2.isEditStrokeActive)
+        assertEquals(1, bMove.filterIsInstance<BoardGestureAction.EmitMoveBatch>().size)
+        // Finger #1 lifts while Finger #2 is STILL pressed -> MUST emit UP at Finger #1, NEVER hand stroke to Finger #2!
+        val bUp = sm2.onPointerEvent(
+            pointers = listOf(
+                PointerSnapshot(id = 1L, device = touch, x = 130f, y = 100f, pressed = false, uptimeMs = 2300L),
+                PointerSnapshot(id = 2L, device = touch, x = 405f, y = 405f, pressed = true, uptimeMs = 2300L),
+            ),
+        )
+        assertEquals(listOf(phaseUp to touch), bUp.filterIsInstance<BoardGestureAction.EmitSample>().map { it.phase to it.device })
+        assertFalse(sm2.isEditStrokeActive)
+        // Finger #2 moving afterward while still resting is completely ignored
+        val bIgnoreRest = sm2.onPointerEvent(
+            pointers = listOf(PointerSnapshot(id = 2L, device = touch, x = 420f, y = 420f, pressed = true, uptimeMs = 2350L)),
+        )
+        assertTrue(bIgnoreRest.isEmpty())
 
-        // 4. Coroutine cancellation mid-stroke emits CANCEL exactly once
-        val cancelSm = BoardGestureStateMachine()
-        cancelSm.onPrimaryDown(
-            device = uniffi.alkemio_ffi.BoardPointerDevice.PEN,
-            timestampMs = 4000L,
-            isEditable = true,
-            activeTool = uniffi.alkemio_ffi.BoardTool.RECTANGLE,
-            fingerDrawEnabled = false,
+        // 4. 2-finger pinch within 150ms emits single CANCEL, does NOT commit text, and transitions 2->1 finger with ZERO jump!
+        val sm3 = BoardGestureStateMachine()
+        sm3.onPointerEvent(
+            pointers = listOf(PointerSnapshot(id = 1L, device = touch, x = 100f, y = 100f, pressed = true, uptimeMs = 3000L)),
+            hasActiveTextEdit = true,
         )
-        assertEquals(GestureDecision.EmitCancel, cancelSm.onCoroutineCancelled())
-        assertEquals(GestureDecision.None, cancelSm.onCoroutineCancelled())
+        val cPinch = sm3.onPointerEvent(
+            pointers = listOf(
+                PointerSnapshot(id = 1L, device = touch, x = 105f, y = 105f, pressed = true, uptimeMs = 3080L),
+                PointerSnapshot(id = 2L, device = touch, x = 205f, y = 205f, pressed = true, uptimeMs = 3080L),
+            ),
+            zoom = 1.2f,
+            panX = 10f,
+            panY = 5f,
+            centroidX = 155f,
+            centroidY = 155f,
+            hasActiveTextEdit = true,
+        )
+        assertEquals(listOf(phaseCancel to touch), cPinch.filterIsInstance<BoardGestureAction.EmitSample>().map { it.phase to it.device })
+        assertFalse(cPinch.any { it is BoardGestureAction.CommitActiveTextEdit })
+        assertTrue(sm3.isLocalPanActive)
+        // Finger #2 lifts leaving Finger #1 at (105, 105) -> re-anchors with ZERO PanCamera jump!
+        val cDropToOne = sm3.onPointerEvent(
+            pointers = listOf(
+                PointerSnapshot(id = 1L, device = touch, x = 105f, y = 105f, pressed = true, uptimeMs = 3150L),
+                PointerSnapshot(id = 2L, device = touch, x = 205f, y = 205f, pressed = false, uptimeMs = 3150L),
+            ),
+            hasActiveTextEdit = true,
+        )
+        assertTrue(cDropToOne.isEmpty())
+        // Next single-finger move pans smoothly by exact delta (+15, +20)
+        val cSmoothPan = sm3.onPointerEvent(
+            pointers = listOf(PointerSnapshot(id = 1L, device = touch, x = 120f, y = 125f, pressed = true, uptimeMs = 3180L)),
+            hasActiveTextEdit = true,
+        )
+        assertEquals(listOf(BoardGestureAction.PanCamera(15f, 20f)), cSmoothPan)
+        // Final lift emits HOVER camera sync and does NOT commit text after pinch
+        val cLift = sm3.onPointerEvent(
+            pointers = listOf(PointerSnapshot(id = 1L, device = touch, x = 120f, y = 125f, pressed = false, uptimeMs = 3220L)),
+            hasActiveTextEdit = true,
+        )
+        assertEquals(listOf(phaseHover to touch), cLift.filterIsInstance<BoardGestureAction.EmitSample>().map { it.phase to it.device })
+        assertFalse(cLift.any { it is BoardGestureAction.CommitActiveTextEdit })
     }
 
     @Test

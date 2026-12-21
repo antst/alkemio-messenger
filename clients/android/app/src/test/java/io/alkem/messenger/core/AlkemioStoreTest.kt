@@ -2381,7 +2381,9 @@ class AlkemioStoreTest {
                 samples: List<uniffi.alkemio_ffi.BoardPointerSample>,
                 camera: uniffi.alkemio_ffi.BoardCamera,
             ) {
-                executionLog.add("BATCH:" + samples.joinToString(",") { "${it.phase.name}@${it.position.x.toInt()}" })
+                executionLog.add(
+                    "BATCH(z=${camera.zoom.toInt()}):" + samples.joinToString(",") { "${it.phase.name}@${it.position.x.toInt()}" },
+                )
             }
             override fun command(command: uniffi.alkemio_ffi.BoardCommand) {
                 executionLog.add("CMD:${command::class.simpleName}")
@@ -2400,7 +2402,9 @@ class AlkemioStoreTest {
             override suspend fun resolveAsset(storageId: String, size: uniffi.alkemio_ffi.BoardImageSize): String = ""
             override fun park() {}
             override fun retry() {}
-            override fun closeWindow() {}
+            override fun closeWindow() {
+                executionLog.add("CLOSE_WINDOW")
+            }
         }
 
         val liveGateway = object : AlkemioClientGateway by FakeGateway(restoreResult = true) {
@@ -2440,27 +2444,37 @@ class AlkemioStoreTest {
             predicted = false,
             clickCount = 1u,
         )
-        val cam = uniffi.alkemio_ffi.BoardCamera(uniffi.alkemio_ffi.BoardPoint(0.0, 0.0), 1.0)
+        val cam1 = uniffi.alkemio_ffi.BoardCamera(uniffi.alkemio_ffi.BoardPoint(0.0, 0.0), 1.0)
+        val cam2 = uniffi.alkemio_ffi.BoardCamera(uniffi.alkemio_ffi.BoardPoint(0.0, 0.0), 2.0)
 
-        // Rapid burst: DOWN -> MOVE 1 -> MOVE 2 -> MOVE 3 -> UP -> CommitTextEdit
-        store.boardPointerBatch("doc-serial", listOf(mkSample(uniffi.alkemio_ffi.BoardPointerPhase.DOWN, 1.0)), cam)
-        store.boardPointerBatch("doc-serial", listOf(mkSample(uniffi.alkemio_ffi.BoardPointerPhase.MOVE, 2.0)), cam)
-        store.boardPointerBatch("doc-serial", listOf(mkSample(uniffi.alkemio_ffi.BoardPointerPhase.MOVE, 3.0)), cam)
-        store.boardPointerBatch("doc-serial", listOf(mkSample(uniffi.alkemio_ffi.BoardPointerPhase.MOVE, 4.0)), cam)
-        store.boardPointerBatch("doc-serial", listOf(mkSample(uniffi.alkemio_ffi.BoardPointerPhase.UP, 5.0)), cam)
+        // Rapid burst: DOWN -> MOVE 1 (cam1) -> MOVE 2 (cam1) -> MOVE 3 (cam2) -> UP -> CommitTextEdit
+        // Camera-change boundary splits MOVE 3 from MOVE 1..2 so earlier samples are never re-projected!
+        store.boardPointerBatch("doc-serial", listOf(mkSample(uniffi.alkemio_ffi.BoardPointerPhase.DOWN, 1.0)), cam1)
+        store.boardPointerBatch("doc-serial", listOf(mkSample(uniffi.alkemio_ffi.BoardPointerPhase.MOVE, 2.0)), cam1)
+        store.boardPointerBatch("doc-serial", listOf(mkSample(uniffi.alkemio_ffi.BoardPointerPhase.MOVE, 3.0)), cam1)
+        store.boardPointerBatch("doc-serial", listOf(mkSample(uniffi.alkemio_ffi.BoardPointerPhase.MOVE, 4.0)), cam2)
+        store.boardPointerBatch("doc-serial", listOf(mkSample(uniffi.alkemio_ffi.BoardPointerPhase.UP, 5.0)), cam2)
         store.boardCommand("doc-serial", uniffi.alkemio_ffi.BoardCommand.CommitTextEdit("el-1", "Done"))
         advanceUntilIdle()
 
         assertEquals(
             listOf(
-                "BATCH:DOWN@1",
-                "BATCH:MOVE@2,MOVE@3,MOVE@4",
-                "BATCH:UP@5",
+                "BATCH(z=1):DOWN@1",
+                "BATCH(z=1):MOVE@2,MOVE@3",
+                "BATCH(z=2):MOVE@4",
+                "BATCH(z=2):UP@5",
                 "CMD:CommitTextEdit",
             ),
             executionLog,
         )
         // Consolidated single pull after burst drains
         assertEquals(pullsAfterOpen + 1, framePulls)
+
+        // Flushing a final CommitTextEdit right before closeWhiteboardDocument executes BEFORE closeWindow()
+        executionLog.clear()
+        store.boardCommand("doc-serial", uniffi.alkemio_ffi.BoardCommand.CommitTextEdit("el-2", "Saved on close"))
+        store.closeWhiteboardDocument("doc-serial")
+        advanceUntilIdle()
+        assertEquals(listOf("CMD:CommitTextEdit", "CLOSE_WINDOW"), executionLog)
     }
 }

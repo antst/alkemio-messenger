@@ -205,6 +205,9 @@ internal fun BoardStatusBanner(
                 }
             }
             CollabBanner.CONTENT_REFUSED -> {
+                TextButton(onClick = onExportMyVersion) {
+                    Text(ClarityStrings.docActionExportMine, style = type.caption.copy(fontWeight = FontWeight.SemiBold), color = colors.accent)
+                }
                 TextButton(onClick = onDismiss) {
                     Text(ClarityStrings.inspectorClose, style = type.caption, color = colors.textSecondary)
                 }

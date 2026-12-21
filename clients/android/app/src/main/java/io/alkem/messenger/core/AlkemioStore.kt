@@ -5050,6 +5050,7 @@ class AlkemioStore(
      * Consecutive pure-MOVE batches are coalesced in order without reordering non-MOVE events.
      */
     private fun enqueueBoardMutation(documentId: String, mutation: BoardMutation) {
+        val initialSession = openBoardSessions[documentId] ?: return
         val queue = boardMutationQueues.computeIfAbsent(documentId) { Channel(Channel.UNLIMITED) }
         queue.trySend(mutation)
         if (boardMutationWorkers[documentId]?.isActive == true) return
@@ -5059,70 +5060,85 @@ class AlkemioStore(
                 val first = carryOver ?: queue.receiveCatching().getOrNull() ?: break
                 carryOver = null
 
-                val session = openBoardSessions[documentId] ?: continue
+                val activeSession = openBoardSessions[documentId]
+                val isClosing = activeSession == null
+                val session = activeSession ?: initialSession
                 var executedAny = false
 
-                // Drain a coalesced unit while preserving strict FIFO ordering
+                // Drain a coalesced unit while preserving strict FIFO ordering and camera-change boundaries
                 if (first is BoardMutation.PointerBatch && first.samples.all { it.phase == BoardPointerPhase.MOVE }) {
                     val mergedSamples = ArrayList<BoardPointerSample>(first.samples)
-                    var latestCamera = first.camera
                     while (true) {
                         val next = queue.tryReceive().getOrNull() ?: break
-                        if (next is BoardMutation.PointerBatch && next.samples.all { it.phase == BoardPointerPhase.MOVE }) {
+                        if (next is BoardMutation.PointerBatch &&
+                            next.camera == first.camera &&
+                            next.samples.all { it.phase == BoardPointerPhase.MOVE }
+                        ) {
                             mergedSamples.addAll(next.samples)
-                            latestCamera = next.camera
                         } else {
                             carryOver = next
                             break
                         }
                     }
-                    withContext(ioDispatcher) {
-                        runCatching { session.pointerBatch(mergedSamples, latestCamera) }
+                    if (!isClosing) {
+                        withContext(ioDispatcher) {
+                            runCatching { session.pointerBatch(mergedSamples, first.camera) }
+                        }
+                        executedAny = true
                     }
-                    executedAny = true
                 } else {
                     when (first) {
                         is BoardMutation.PointerBatch -> {
-                            withContext(ioDispatcher) {
-                                runCatching { session.pointerBatch(first.samples, first.camera) }
+                            if (!isClosing) {
+                                withContext(ioDispatcher) {
+                                    runCatching { session.pointerBatch(first.samples, first.camera) }
+                                }
+                                executedAny = true
                             }
-                            executedAny = true
                         }
                         is BoardMutation.Command -> {
                             val res = withContext(ioDispatcher) {
                                 runCatching { session.command(first.command) }
                             }
-                            res.onFailure {
-                                updateBoardState(documentId) {
-                                    it.copy(statusMessage = ClarityStrings.docBannerChangeRefused)
+                            if (!isClosing) {
+                                res.onFailure {
+                                    updateBoardState(documentId) {
+                                        it.copy(statusMessage = ClarityStrings.docBannerChangeRefused)
+                                    }
                                 }
+                                executedAny = true
                             }
-                            executedAny = true
                         }
                         is BoardMutation.SendReaction -> {
-                            withContext(ioDispatcher) {
-                                runCatching { session.sendReaction(first.emoji, first.x, first.y) }
+                            if (!isClosing) {
+                                withContext(ioDispatcher) {
+                                    runCatching { session.sendReaction(first.emoji, first.x, first.y) }
+                                }
+                                executedAny = true
                             }
-                            executedAny = true
                         }
                         is BoardMutation.StartTimer -> {
-                            withContext(ioDispatcher) {
-                                runCatching { session.startTimer(first.durationSecs) }
+                            if (!isClosing) {
+                                withContext(ioDispatcher) {
+                                    runCatching { session.startTimer(first.durationSecs) }
+                                }
+                                executedAny = true
                             }
-                            executedAny = true
                         }
                         BoardMutation.CancelTimer -> {
-                            withContext(ioDispatcher) {
-                                runCatching { session.cancelTimer() }
+                            if (!isClosing) {
+                                withContext(ioDispatcher) {
+                                    runCatching { session.cancelTimer() }
+                                }
+                                executedAny = true
                             }
-                            executedAny = true
                         }
                     }
                 }
 
                 // Pull one consolidated frame whenever no immediately-queued follow-up mutation is waiting,
-                // or after any non-MOVE command/completion so UI chrome reflects the update immediately.
-                if (executedAny && carryOver == null) {
+                // skipping frame pulls if the board is closing.
+                if (executedAny && !isClosing && carryOver == null) {
                     val peeked = queue.tryReceive().getOrNull()
                     if (peeked != null) {
                         carryOver = peeked
@@ -5321,8 +5337,10 @@ class AlkemioStore(
         boardOpenTokens.remove(documentId)
         val session = openBoardSessions.remove(documentId)
         boardPullMutexes.remove(documentId)
+        // Close the queue without cancelling the worker so any already-received/queued final
+        // BoardMutation.Command (e.g. CommitTextEdit flushed on Close) drains cleanly before closeWindow().
         boardMutationQueues.remove(documentId)?.close()
-        boardMutationWorkers.remove(documentId)?.cancel()
+        val worker = boardMutationWorkers.remove(documentId)
         boardViewportJobs.remove(documentId)?.cancel()
         boardPendingViewports.remove(documentId)
         _uiState.update { st ->
@@ -5333,6 +5351,9 @@ class AlkemioStore(
         }
         if (session != null) {
             appShutdownScope.launch(ioDispatcher) {
+                if (worker != null) {
+                    runCatching { worker.join() }
+                }
                 runCatching { session.closeWindow() }
             }
         }

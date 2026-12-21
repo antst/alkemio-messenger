@@ -132,13 +132,15 @@ fun WhiteboardViewerScreen(
     var showTimerSheet by remember { mutableStateOf(false) }
     var showUnsavedDialog by remember { mutableStateOf(false) }
     var activeFrameIndex by remember(board.documentId) { mutableIntStateOf(-1) }
-    var activeInlineTextDraft by remember(board.textEdit?.elementId) { mutableStateOf(board.textEdit?.text.orEmpty()) }
+    val textEditController = remember(board.documentId) { BoardTextEditController() }
     var preEraserTool by remember(board.documentId) { mutableStateOf<BoardTool?>(null) }
     var dismissedBanner by remember(board.documentId, board.status.banner) { mutableStateOf(false) }
     val rootFocusRequester = remember { FocusRequester() }
 
     val canEdit = isTablet && board.isEditable
     val boardUi = board.ui
+    // Keep textEditController synchronized with the active BoardTextEditRequest
+    textEditController.tokenFor(if (canEdit) board.textEdit else null)
 
     // Keep board root focused when no inline text editor or sheet/dialog is active so tablet keyboard shortcuts work
     LaunchedEffect(
@@ -169,6 +171,9 @@ fun WhiteboardViewerScreen(
     var hasInitialFit by remember(board.documentId) { mutableStateOf(false) }
 
     fun handleBackOrClose() {
+        textEditController.flushActive { elementId, text ->
+            store.boardCommand(board.documentId, BoardCommand.CommitTextEdit(elementId, text))
+        }
         if (board.closingBlocked) {
             showUnsavedDialog = true
         } else {
@@ -183,12 +188,8 @@ fun WhiteboardViewerScreen(
         scope.launch {
             val payload = withContext(Dispatchers.IO) {
                 runCatching {
-                    val maxUploadBytes = 20L * 1024L * 1024L
-                    // Pre-check file length when known before loading bytes into RAM
-                    val declaredLen = context.contentResolver.openAssetFileDescriptor(uri, "r")?.use { it.length } ?: -1L
-                    if (declaredLen > maxUploadBytes) return@runCatching null
-
-                    // Pre-validate decodable image bounds before reading entire byte buffer
+                    // Pre-validate decodable image bounds to reject non-images cleanly;
+                    // server/Rust upload grant enforces max file size (no client-invented cap).
                     val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
                     context.contentResolver.openInputStream(uri)?.use { stream ->
                         BitmapFactory.decodeStream(stream, null, opts)
@@ -196,19 +197,8 @@ fun WhiteboardViewerScreen(
                     if (opts.outWidth <= 0 || opts.outHeight <= 0) return@runCatching null
 
                     val mime = context.contentResolver.getType(uri) ?: "image/png"
-                    val bytes = context.contentResolver.openInputStream(uri)?.use { stream ->
-                        val out = java.io.ByteArrayOutputStream()
-                        val buf = ByteArray(16 * 1024)
-                        var total = 0L
-                        while (true) {
-                            val n = stream.read(buf)
-                            if (n <= 0) break
-                            total += n
-                            if (total > maxUploadBytes) return@use null
-                            out.write(buf, 0, n)
-                        }
-                        out.toByteArray()
-                    } ?: return@runCatching null
+                    val bytes = context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+                        ?: return@runCatching null
                     val rawW = opts.outWidth.toDouble()
                     val rawH = opts.outHeight.toDouble()
                     val scale = minOf(1.0, 420.0 / maxOf(rawW, rawH))
@@ -334,10 +324,11 @@ fun WhiteboardViewerScreen(
     BackHandler {
         val activeEdit = board.textEdit
         when {
-            activeEdit != null -> store.boardCommand(
-                board.documentId,
-                BoardCommand.CommitTextEdit(activeEdit.elementId, activeInlineTextDraft),
-            )
+            activeEdit != null -> {
+                textEditController.flushActive { elementId, text ->
+                    store.boardCommand(board.documentId, BoardCommand.CommitTextEdit(elementId, text))
+                }
+            }
             showReactionsSheet -> showReactionsSheet = false
             showTimerSheet -> showTimerSheet = false
             showFramesSheet -> showFramesSheet = false
@@ -1044,6 +1035,7 @@ fun WhiteboardViewerScreen(
                 activeTool = boardUi?.tool ?: BoardTool.SELECT,
                 fingerDrawEnabled = board.fingerDrawEnabled,
                 textEdit = if (canEdit) board.textEdit else null,
+                textEditController = textEditController,
                 onPointerBatch = { samples, ffiCam ->
                     store.boardPointerBatch(board.documentId, samples, ffiCam)
                 },
@@ -1062,7 +1054,6 @@ fun WhiteboardViewerScreen(
                         }
                     }
                 },
-                onTextDraftChanged = { activeInlineTextDraft = it },
                 onCommitTextEdit = { elementId, text ->
                     store.boardCommand(board.documentId, BoardCommand.CommitTextEdit(elementId, text))
                 },
