@@ -243,12 +243,18 @@ AlkemioController::AlkemioController(std::unique_ptr<AlkemioBackend> backend,
         connect(m_backend.get(), &AlkemioBackend::roomsUpdated, this,
                 [this](const QVector<RoomSummaryDto> &rooms) {
                     dispatchIncomingRoomAlerts(rooms);
+                    for (const auto &r : rooms) {
+                        if (r.unreadCount == 0 && !r.isMarkedUnread) {
+                            m_lastMarkedReadEventByRoom.remove(r.id);
+                        }
+                    }
                     m_rooms.setRooms(rooms);
                     refreshFoldersAndBadges();
                     if (m_selectedRoomId.isEmpty() && m_rooms.rowCount() > 0) {
                         selectRoom(m_rooms.roomIdAt(0));
                     } else {
                         emit selectedRoomChanged();
+                        maybeMarkActiveRoomRead();
                     }
                 });
         connect(m_backend.get(), &AlkemioBackend::chatFoldersChanged, this,
@@ -272,6 +278,7 @@ AlkemioController::AlkemioController(std::unique_ptr<AlkemioBackend> backend,
                         if (m_inspectorMode == QLatin1String("info")) {
                             refreshSharedContentCounts();
                         }
+                        maybeMarkActiveRoomRead();
                     }
                 });
         connect(m_backend.get(), &AlkemioBackend::membersUpdated, this,
@@ -331,6 +338,12 @@ AlkemioController::AlkemioController(std::unique_ptr<AlkemioBackend> backend,
                         m_lastSeenMessageByRoom.clear();
                         m_lastSeenUnreadByRoom.clear();
                         m_lastSeenHighlightByRoom.clear();
+                        m_markReadInFlightByRoom.clear();
+                        m_lastMarkedReadEventByRoom.clear();
+                        if (!m_timelineAtBottom) {
+                            m_timelineAtBottom = true;
+                            emit timelineAtBottomChanged();
+                        }
                         m_prefsWritePending = false;
                         m_accountPrivacyWriteInFlight = false;
                         m_accountPrivacyWritePending = false;
@@ -544,7 +557,103 @@ void AlkemioController::setActiveNavSection(const QString &section) {
                 m_activityDwellTimer.start();
             }
         }
+    } else if (m_activeNavSection == QLatin1String("chats")) {
+        maybeMarkActiveRoomRead();
     }
+}
+
+void AlkemioController::setWindowActive(bool active) {
+    if (m_windowActive == active) {
+        return;
+    }
+    m_windowActive = active;
+    emit windowActiveChanged();
+    if (m_windowActive) {
+        maybeMarkActiveRoomRead();
+    }
+}
+
+void AlkemioController::setTimelineAtBottom(bool atBottom) {
+    if (m_timelineAtBottom == atBottom) {
+        return;
+    }
+    m_timelineAtBottom = atBottom;
+    emit timelineAtBottomChanged();
+    if (m_timelineAtBottom) {
+        maybeMarkActiveRoomRead();
+    }
+}
+
+void AlkemioController::maybeMarkActiveRoomRead() {
+    if (!m_backend || m_authState != QLatin1String("ready")) {
+        return;
+    }
+    // FR-018b: Mark active room as read ONLY when ALL visibility invariants hold so an
+    // unattended, minimized, or scrolled-up window never suppresses push/digest alerts:
+    //   1. Chats section active (and not covered by full-window call stage) with a room selected
+    //   2. App window is active/focused and visible
+    //   3. Timeline is scrolled to the bottom
+    //   4. Room actually needs marking read (unreadCount > 0 || isMarkedUnread)
+    if (m_activeNavSection != QLatin1String("chats") || m_selectedRoomId.isEmpty()) {
+        return;
+    }
+    if (m_callSession.active && m_callSession.surfaceMode == CallSurfaceMode::Stage) {
+        return;
+    }
+    if (!m_windowActive || !m_timelineAtBottom) {
+        return;
+    }
+    const auto room = m_rooms.roomById(m_selectedRoomId);
+    if (!room || (room->unreadCount == 0 && !room->isMarkedUnread)) {
+        return;
+    }
+
+    QString latestSentId = m_timeline.latestSentMessageId();
+    if (latestSentId.isEmpty()) {
+        latestSentId = room->lastMessageId;
+    }
+    const QString dedupKey = latestSentId.isEmpty() ? QStringLiteral("__room__") : latestSentId;
+    const QString targetRoomId = m_selectedRoomId;
+
+    // Never fire concurrent markRoomRead calls for the same room, or duplicate a call for
+    // the exact same latest sent message before RoomsUpdated clears unread.
+    if (m_markReadInFlightByRoom.contains(targetRoomId)) {
+        return;
+    }
+    if (m_lastMarkedReadEventByRoom.value(targetRoomId) == dedupKey) {
+        return;
+    }
+
+    m_markReadInFlightByRoom.insert(targetRoomId, dedupKey);
+    const std::uint64_t sessionGen = m_sessionGen;
+    QPointer<AlkemioController> self(this);
+    m_backend->markRoomRead(targetRoomId, [self, sessionGen, targetRoomId, dedupKey](BackendResult<Unit> result) {
+        if (!self || sessionGen != self->m_sessionGen) {
+            return;
+        }
+        if (self->m_markReadInFlightByRoom.value(targetRoomId) == dedupKey) {
+            self->m_markReadInFlightByRoom.remove(targetRoomId);
+        }
+        if (!result.isOk()) {
+            // Silent failure for background read markers; next sync/focus/scroll retries.
+            return;
+        }
+        // Only hold the dedup key while the room still appears unread before RoomsUpdated arrives.
+        const auto curRoom = self->m_rooms.roomById(targetRoomId);
+        if (curRoom && (curRoom->unreadCount > 0 || curRoom->isMarkedUnread)) {
+            self->m_lastMarkedReadEventByRoom.insert(targetRoomId, dedupKey);
+        } else {
+            self->m_lastMarkedReadEventByRoom.remove(targetRoomId);
+        }
+        if (self->m_platform && self->m_platform->notifier) {
+            self->m_platform->notifier->clearChatNotifications(targetRoomId);
+        }
+        self->refreshFoldersAndBadges();
+        // If a newer sent message arrived while this request was in flight, flush it now.
+        if (targetRoomId == self->m_selectedRoomId) {
+            self->maybeMarkActiveRoomRead();
+        }
+    });
 }
 
 void AlkemioController::setActivityDwellMsForTest(int ms) {
@@ -1081,7 +1190,12 @@ void AlkemioController::selectRoom(const QString &roomId) {
     if (m_inspectorMode == QLatin1String("info")) {
         refreshSelectedContactProfile();
     }
+    if (!m_timelineAtBottom) {
+        m_timelineAtBottom = true;
+        emit timelineAtBottomChanged();
+    }
     emit selectedRoomChanged();
+    maybeMarkActiveRoomRead();
 }
 
 void AlkemioController::selectNextRoom(int delta) {
@@ -2148,8 +2262,11 @@ void AlkemioController::refreshRoomsAndSelection() {
     refreshNotificationsFeed(false);
     if (m_selectedRoomId.isEmpty() && m_rooms.rowCount() > 0) {
         selectRoom(m_rooms.roomIdAt(0));
-    } else if (!m_selectedRoomId.isEmpty() && m_inspectorMode == QLatin1String("info")) {
-        refreshSharedContentCounts();
+    } else {
+        if (!m_selectedRoomId.isEmpty() && m_inspectorMode == QLatin1String("info")) {
+            refreshSharedContentCounts();
+        }
+        maybeMarkActiveRoomRead();
     }
 }
 
@@ -3277,6 +3394,7 @@ void AlkemioController::leaveCall() {
 
     emit callStateChanged();
     emit callElapsedChanged();
+    maybeMarkActiveRoomRead();
 }
 
 void AlkemioController::minimizeCallStage() {
@@ -3286,6 +3404,7 @@ void AlkemioController::minimizeCallStage() {
     m_callSession.stageExpanded = false;
     m_callSession.surfaceMode = RustCoreHelpers::resolveCallSurface(true, false);
     emit callStateChanged();
+    maybeMarkActiveRoomRead();
 }
 
 void AlkemioController::expandCallStage() {

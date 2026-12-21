@@ -218,6 +218,15 @@ QVariantMap TimelineModel::messageInfo(const QString &messageId) const {
     };
 }
 
+QString TimelineModel::latestSentMessageId() const {
+    for (auto it = m_items.crbegin(); it != m_items.crend(); ++it) {
+        if (it->sendState == SendState::Sent && !it->id.isEmpty()) {
+            return it->id;
+        }
+    }
+    return {};
+}
+
 void TimelineModel::recomputePresentation() {
     m_flags.resize(m_items.size());
     for (int i = 0; i < m_items.size(); ++i) {

@@ -138,6 +138,139 @@ private:
     MockAlkemioBackend m_inner;
 };
 
+/// Spy backend for deterministic FR-018b read-marker gating, deduplication, and session fencing tests.
+class ReadMarkerSpyBackend final : public AlkemioBackend {
+    Q_OBJECT
+public:
+    explicit ReadMarkerSpyBackend(QObject *parent = nullptr)
+        : AlkemioBackend(parent), m_inner(true) {
+        m_rooms = m_inner.cachedConversations();
+        for (const auto &r : m_rooms) {
+            m_timelines.insert(r.id, m_inner.cachedTimeline(r.id));
+        }
+        connect(&m_inner, &AlkemioBackend::sessionChanged, this, &AlkemioBackend::sessionChanged);
+    }
+
+    QStringList markRoomReadCalls;
+    bool deferMarkRead = false;
+    bool emitRoomsOnMarkRead = true;
+    struct PendingMarkRead {
+        QString roomId;
+        std::function<void(BackendResult<Unit>)> cb;
+    };
+    QVector<PendingMarkRead> pendingMarkReads;
+
+    void injectUnreadMessage(const QString &roomId, const QString &msgId, const QString &body) {
+        auto &tl = m_timelines[roomId];
+        TimelineItemDto item;
+        item.id = msgId;
+        item.roomId = roomId;
+        item.senderId = QStringLiteral("actor-maya");
+        item.senderName = QStringLiteral("Maya Lin");
+        item.senderAvatarMonogram = QStringLiteral("ML");
+        item.senderAvatarColorIndex = 1;
+        item.isSelf = false;
+        item.timestampMs = tl.isEmpty() ? 1'700'000'000'000LL : (tl.last().timestampMs + 60'000);
+        item.bodyPlain = body;
+        item.sendState = SendState::Sent;
+        tl.append(item);
+
+        for (auto &r : m_rooms) {
+            if (r.id == roomId) {
+                r.unreadCount += 1;
+                r.lastMessageId = msgId;
+                r.lastMessagePreview = body;
+                r.lastMessageTsMs = item.timestampMs;
+                break;
+            }
+        }
+        emit timelineUpdated(roomId);
+        emit roomsUpdated(m_rooms);
+    }
+
+    void setRoomMarkedUnread(const QString &roomId, bool marked) {
+        for (auto &r : m_rooms) {
+            if (r.id == roomId) {
+                r.isMarkedUnread = marked;
+                break;
+            }
+        }
+        emit roomsUpdated(m_rooms);
+    }
+
+    void clearRoomUnreadAndEmit(const QString &roomId) {
+        for (auto &r : m_rooms) {
+            if (r.id == roomId) {
+                r.unreadCount = 0;
+                r.highlightCount = 0;
+                r.isMarkedUnread = false;
+                break;
+            }
+        }
+        emit roomsUpdated(m_rooms);
+    }
+
+    void emitRoomsOnly() { emit roomsUpdated(m_rooms); }
+    void emitTimelineOnly(const QString &roomId) { emit timelineUpdated(roomId); }
+
+    void flushNextMarkRead(bool ok = true, bool alsoEmitClearedRooms = true) {
+        if (pendingMarkReads.isEmpty()) return;
+        auto req = pendingMarkReads.takeFirst();
+        if (ok && alsoEmitClearedRooms) {
+            clearRoomUnreadAndEmit(req.roomId);
+        }
+        if (ok) {
+            req.cb(BackendResult<Unit>::ok(Unit{}));
+        } else {
+            req.cb(BackendResult<Unit>::err(BackendError{ErrorKind::Network, QStringLiteral("offline"), 0}));
+        }
+    }
+
+    void restoreSession(std::function<void(BackendResult<bool>)> cb) override { m_inner.restoreSession(std::move(cb)); }
+    void beginLogin(const QString &u, std::function<void(BackendResult<LoginRequestDto>)> cb) override { m_inner.beginLogin(u, std::move(cb)); }
+    void cancelLogin() override { m_inner.cancelLogin(); }
+    void completeLogin(const QString &c, const QString &s, std::function<void(BackendResult<Unit>)> cb) override { m_inner.completeLogin(c, s, std::move(cb)); }
+    void logout(std::function<void(BackendResult<Unit>)> cb) override { m_inner.logout(std::move(cb)); }
+    QVector<RoomSummaryDto> cachedConversations() const override { return m_rooms; }
+    BadgeSummary badgeSummary() const override {
+        BadgeSummary s;
+        for (const auto &r : m_rooms) {
+            if (!r.isMuted && (r.unreadCount > 0 || r.isMarkedUnread)) {
+                ++s.unreadChats;
+                s.unreadMessages += static_cast<int>(r.unreadCount);
+                s.mentions += static_cast<int>(r.highlightCount);
+            }
+        }
+        return s;
+    }
+    QVector<ChatFolderSummaryDto> listChatFolders() const override { return m_inner.listChatFolders(); }
+    QVector<TimelineItemDto> cachedTimeline(const QString &r) const override { return m_timelines.value(r); }
+    QVector<RoomMemberDto> cachedMembers(const QString &r) const override { return m_inner.cachedMembers(r); }
+    void sendTextMessage(const QString &r, const QString &t, const QString &rep, std::function<void(BackendResult<TimelineItemDto>)> cb) override { m_inner.sendTextMessage(r, t, rep, std::move(cb)); }
+    void toggleReaction(const QString &r, const QString &m, const QString &e, std::function<void(BackendResult<Unit>)> cb) override { m_inner.toggleReaction(r, m, e, std::move(cb)); }
+    void fetchOlderHistory(const QString &r, std::function<void(BackendResult<QVector<TimelineItemDto>>)> cb) override { m_inner.fetchOlderHistory(r, std::move(cb)); }
+    void markRoomRead(const QString &r, std::function<void(BackendResult<Unit>)> cb) override {
+        markRoomReadCalls.append(r);
+        if (deferMarkRead) {
+            pendingMarkReads.append(PendingMarkRead{r, std::move(cb)});
+            return;
+        }
+        if (emitRoomsOnMarkRead) {
+            clearRoomUnreadAndEmit(r);
+        }
+        cb(BackendResult<Unit>::ok(Unit{}));
+    }
+    void setRoomMuted(const QString &r, bool m, std::function<void(BackendResult<Unit>)> cb) override { m_inner.setRoomMuted(r, m, std::move(cb)); }
+    void setRoomPinned(const QString &r, bool p, std::function<void(BackendResult<Unit>)> cb) override { m_inner.setRoomPinned(r, p, std::move(cb)); }
+    void openOrCreateDirect(const QString &p, std::function<void(BackendResult<QString>)> cb) override { m_inner.openOrCreateDirect(p, std::move(cb)); }
+    void fetchMediaPath(const QString &u, std::function<void(BackendResult<QString>)> cb) override { m_inner.fetchMediaPath(u, std::move(cb)); }
+
+private:
+    MockAlkemioBackend m_inner;
+    QVector<RoomSummaryDto> m_rooms;
+    QHash<QString, QVector<TimelineItemDto>> m_timelines;
+};
+
 class StubSecureStoreShim final : public SecureStoreShim {
 public:
     QHash<QString, QString> kv;
@@ -3850,6 +3983,112 @@ private slots:
             QCOMPARE(restartedOffline.selectedAudioOutputId(), QString());
             QCOMPARE(restartedOffline.effectiveAudioOutputId(), QStringLiteral("spk-builtin"));
         }
+    }
+
+    void readMarkerRespectsWindowFocusTimelineBottomAndDedup() {
+        auto backend = std::make_unique<ReadMarkerSpyBackend>();
+        auto *spy = backend.get();
+        auto platform = std::make_unique<StubPlatformShim>();
+        auto *notifier = platform->notifierRaw;
+
+        AlkemioController controller(std::move(backend), std::move(platform));
+        controller.setPersistLayoutEnabled(false);
+        controller.bootstrap();
+
+        // Find an unread room (room-maya has unreadCount > 0 in MockAlkemioBackend).
+        const QString unreadRoom = QStringLiteral("room-maya");
+        const auto initialRoom = controller.rooms()->roomById(unreadRoom);
+        QVERIFY(initialRoom.has_value());
+        QVERIFY(initialRoom->unreadCount > 0);
+
+        // 1. Default windowActive == false: selecting an unread room MUST NOT call markRoomRead.
+        QCOMPARE(controller.windowActive(), false);
+        controller.selectRoom(unreadRoom);
+        QCOMPARE(spy->markRoomReadCalls.size(), 0);
+        QVERIFY(controller.rooms()->roomById(unreadRoom)->unreadCount > 0);
+
+        // 2. Activating the window while in "chats" and at timeline bottom flushes markRoomRead ONCE.
+        notifier->clearedChats.clear();
+        controller.setWindowActive(true);
+        QCOMPARE(spy->markRoomReadCalls, QStringList{unreadRoom});
+        QCOMPARE(controller.rooms()->roomById(unreadRoom)->unreadCount, 0U);
+        QVERIFY(notifier->clearedChats.contains(unreadRoom));
+
+        // 3. Scrolled up (timelineAtBottom == false): new incoming message MUST NOT mark read.
+        controller.setTimelineAtBottom(false);
+        spy->injectUnreadMessage(unreadRoom, QStringLiteral("evt-scrolled-1"), QStringLiteral("While scrolled up"));
+        QCOMPARE(spy->markRoomReadCalls.size(), 1);
+        QCOMPARE(controller.rooms()->roomById(unreadRoom)->unreadCount, 1U);
+
+        // Scrolling back to bottom flushes markRoomRead ONCE.
+        controller.setTimelineAtBottom(true);
+        QCOMPARE(spy->markRoomReadCalls.size(), 2);
+        QCOMPARE(controller.rooms()->roomById(unreadRoom)->unreadCount, 0U);
+
+        // 4. Leaving "chats" for "notifications" blocks read markers until user returns to "chats".
+        controller.setActiveNavSection(QStringLiteral("notifications"));
+        spy->injectUnreadMessage(unreadRoom, QStringLiteral("evt-in-activity"), QStringLiteral("While in Activity"));
+        QCOMPARE(spy->markRoomReadCalls.size(), 2);
+        QCOMPARE(controller.rooms()->roomById(unreadRoom)->unreadCount, 1U);
+
+        controller.setActiveNavSection(QStringLiteral("chats"));
+        QCOMPARE(spy->markRoomReadCalls.size(), 3);
+        QCOMPARE(controller.rooms()->roomById(unreadRoom)->unreadCount, 0U);
+
+        // 5. Already active & at bottom in "chats": new sent message immediately marks read.
+        spy->injectUnreadMessage(unreadRoom, QStringLiteral("evt-live-1"), QStringLiteral("Live arrival"));
+        QCOMPARE(spy->markRoomReadCalls.size(), 4);
+        QCOMPARE(controller.rooms()->roomById(unreadRoom)->unreadCount, 0U);
+
+        // 6. In-flight deduplication + follow-up flush for newer event + async ordering safety.
+        spy->deferMarkRead = true;
+        spy->injectUnreadMessage(unreadRoom, QStringLiteral("evt-inflight-1"), QStringLiteral("First in-flight"));
+        QCOMPARE(spy->markRoomReadCalls.size(), 5);
+        QCOMPARE(spy->pendingMarkReads.size(), 1);
+
+        // Re-emitting rooms/timeline for the same event MUST NOT spawn a second call.
+        spy->emitRoomsOnly();
+        spy->emitTimelineOnly(unreadRoom);
+        QCOMPARE(spy->markRoomReadCalls.size(), 5);
+
+        // A newer message arrives while evt-inflight-1 is still in flight -> still 1 concurrent call.
+        spy->injectUnreadMessage(unreadRoom, QStringLiteral("evt-inflight-2"), QStringLiteral("Second while in-flight"));
+        QCOMPARE(spy->markRoomReadCalls.size(), 5);
+
+        // Complete first call WITHOUT clearing unread (new message evt-inflight-2 is still unread) ->
+        // callback sees dedupKey advanced to evt-inflight-2 and flushes immediately!
+        spy->flushNextMarkRead(/*ok=*/true, /*alsoEmitClearedRooms=*/false);
+        QCOMPARE(spy->markRoomReadCalls.size(), 6);
+        QCOMPARE(spy->pendingMarkReads.size(), 1);
+
+        // Complete second call BEFORE RoomsUpdated(unread=0) arrives (simulating live event lag):
+        // must NOT fire a duplicate call for evt-inflight-2!
+        spy->flushNextMarkRead(/*ok=*/true, /*alsoEmitClearedRooms=*/false);
+        QCOMPARE(spy->markRoomReadCalls.size(), 6);
+        spy->emitRoomsOnly();
+        QCOMPARE(spy->markRoomReadCalls.size(), 6);
+
+        // Now RoomsUpdated clears unread -> dedup entry is cleared, so a later manual unread mark works.
+        spy->clearRoomUnreadAndEmit(unreadRoom);
+        controller.setWindowActive(false);
+        spy->setRoomMarkedUnread(unreadRoom, true);
+        QCOMPARE(spy->markRoomReadCalls.size(), 6);
+        controller.setWindowActive(true);
+        QCOMPARE(spy->markRoomReadCalls.size(), 7);
+        QCOMPARE(spy->pendingMarkReads.size(), 1);
+
+        // 7. Network error does NOT poison dedup: next activation retries cleanly.
+        spy->flushNextMarkRead(/*ok=*/false, /*alsoEmitClearedRooms=*/false);
+        controller.setWindowActive(false);
+        controller.setWindowActive(true);
+        QCOMPARE(spy->markRoomReadCalls.size(), 8);
+        QCOMPARE(spy->pendingMarkReads.size(), 1);
+
+        // 8. Session generation fence: signOut before callback resolves drops stale completion safely.
+        controller.signOut();
+        QCOMPARE(controller.authState(), QStringLiteral("signed_out"));
+        spy->flushNextMarkRead(/*ok=*/true, /*alsoEmitClearedRooms=*/false);
+        QCOMPARE(spy->markRoomReadCalls.size(), 8);
     }
 };
 

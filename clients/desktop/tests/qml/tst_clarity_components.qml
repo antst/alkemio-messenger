@@ -698,6 +698,76 @@ Item {
             compare(stickyTimelineProbe.contentY, savedY)
         }
 
+        function test_gap_fill_hydration_keeps_timeline_pinned_and_scroll_state_synced() {
+            const shellComp = Qt.createComponent("qrc:/qt/qml/Alkemio/App/qml/Shell/MessengerShell.qml")
+            compare(shellComp.status, Component.Ready)
+            const shell = shellComp.createObject(testRoot, {
+                width: 960,
+                height: 600,
+                appController: GapFillHarness.controller
+            })
+            verify(shell !== null)
+            try {
+                const lv = findChild(shell, "timelineListView")
+                verify(lv !== null)
+
+                // 1. Seed 1 yesterday cached message + 1 today Sliding Sync message (unreadCount == 0)
+                GapFillHarness.seedGapState()
+                wait(30)
+                waitForRendering(lv)
+                compare(lv.count, 2)
+                compare(lv.pinnedToBottom, true)
+                compare(GapFillHarness.controller.timelineAtBottom, true)
+                verify(lv.atYEnd)
+
+                // 2. Gap-fill hydration inserts 24 intermediate variable-height messages via TimelineModel::setItems
+                //    (beginResetModel/endResetModel). Timeline MUST remain pinned to bottom (never jump to yesterday!).
+                GapFillHarness.hydrateGapFill(24)
+                wait(40)
+                waitForRendering(lv)
+                compare(lv.count, 26)
+                compare(lv.pinnedToBottom, true)
+                compare(GapFillHarness.controller.timelineAtBottom, true)
+                verify(lv.atYEnd)
+                verify(lv.contentHeight > lv.height)
+
+                // 3. Same-count modelReset (26 -> 26) MUST also remain pinned to bottom via onModelReset
+                GapFillHarness.replaceSameCount()
+                wait(40)
+                waitForRendering(lv)
+                compare(lv.count, 26)
+                compare(lv.pinnedToBottom, true)
+                verify(lv.atYEnd)
+
+                // 4. User scrolls up: timelineAtBottom flips false AND same-room roomsUpdated MUST NOT yank back down
+                lv.pinnedToBottom = false
+                lv.contentY = lv.originY + 24
+                wait(20)
+                waitForRendering(lv)
+                compare(lv.pinnedToBottom, false)
+                compare(GapFillHarness.controller.timelineAtBottom, false)
+                verify(!lv.atYEnd)
+                const scrolledY = lv.contentY
+
+                GapFillHarness.emitSameRoomRoomsUpdated()
+                wait(30)
+                waitForRendering(lv)
+                compare(lv.pinnedToBottom, false)
+                compare(GapFillHarness.controller.timelineAtBottom, false)
+                compare(lv.contentY, scrolledY)
+
+                // 5. Scrolling back to bottom re-pins and restores timelineAtBottom === true
+                lv.scrollToBottom()
+                wait(30)
+                waitForRendering(lv)
+                compare(lv.pinnedToBottom, true)
+                compare(GapFillHarness.controller.timelineAtBottom, true)
+                verify(lv.atYEnd)
+            } finally {
+                shell.destroy()
+            }
+        }
+
         function test_contact_info_vs_group_info_inspector_and_settings() {
             inspectorProbe.visible = true
             const header = findChild(inspectorProbe, "inspectorHeaderTitle")
