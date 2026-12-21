@@ -204,7 +204,7 @@ impl MatrixAdapter {
                 matrix_sdk::store::RoomLoadSettings::default(),
             )
             .await
-            .map_err(|e| DomainError::Unauthenticated(format!("restore matrix session: {e}")))?;
+            .map_err(|e| DomainError::Storage(format!("restore matrix session: {e}")))?;
         Ok(codec)
     }
 
@@ -300,7 +300,7 @@ impl MatrixAdapter {
                 matrix_sdk::store::RoomLoadSettings::default(),
             )
             .await
-            .map_err(|e| DomainError::Unauthenticated(format!("restore matrix session: {e}")))?;
+            .map_err(|e| DomainError::Storage(format!("restore matrix session: {e}")))?;
 
         let typing_map = self.typing_by_room.clone();
         let typing_dirty = self.typing_dirty_rooms.clone();
@@ -853,11 +853,6 @@ impl MatrixAdapter {
             let client = tokio::select! {
                 res = self.build_sdk_client(&active_token) => match res {
                     Ok(c) => c,
-                    Err(DomainError::Unauthenticated(msg)) => {
-                        warn!(error = %msg, "sliding sync client restore unauthenticated; stopping sync loop");
-                        on_status(SyncStatus::Disconnected);
-                        return SlidingSyncExit::SessionExpired(msg);
-                    }
                     Err(err) => {
                         warn!(error = %err, backoff_ms, "sliding sync client init failed");
                         on_status(SyncStatus::Backoff {
