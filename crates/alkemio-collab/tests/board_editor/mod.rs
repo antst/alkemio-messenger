@@ -6,6 +6,7 @@ use alkemio_collab::board::{Binding, Board, BoardElement, editor::Editor, hit, s
 use alkemio_domain::*;
 use serde_json::{Value, json};
 use yrs::{Map, ReadTxn, Transact};
+mod advanced;
 
 #[derive(Default)]
 struct Fixture {

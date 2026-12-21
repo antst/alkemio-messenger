@@ -403,6 +403,62 @@ pub struct BoardTextEditRequest {
     pub font_size: f64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BoardImageCrop {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+    pub natural_width: f64,
+    pub natural_height: f64,
+}
+
+impl BoardImageCrop {
+    pub fn is_valid(self) -> bool {
+        BoardRect {
+            x: self.x,
+            y: self.y,
+            width: self.width,
+            height: self.height,
+        }
+        .is_valid()
+            && self.x >= 0.0
+            && self.y >= 0.0
+            && self.width > 0.0
+            && self.height > 0.0
+            && self.natural_width.is_finite()
+            && self.natural_height.is_finite()
+            && self.x + self.width <= self.natural_width
+            && self.y + self.height <= self.natural_height
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct BoardMinimap {
+    pub scene_bounds: Option<BoardRect>,
+    pub viewport: Option<BoardRect>,
+    pub items: Vec<BoardMinimapItem>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BoardMinimapItem {
+    pub id: String,
+    pub bounds: BoardRect,
+    pub fill_color: Option<String>,
+    pub stroke_color: String,
+    pub is_frame: bool,
+    pub is_selected: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BoardSearchHit {
+    pub element_id: String,
+    pub snippet: String,
+    pub bounds: BoardRect,
+    pub is_frame: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum BoardCommand {
     SetTool {
@@ -441,6 +497,16 @@ pub enum BoardCommand {
         height: f64,
         x: f64,
         y: f64,
+    },
+    SetImageCrop {
+        element_id: String,
+        crop: Option<BoardImageCrop>,
+    },
+    /// The segment index is the one-based index of its end point.
+    PinElbowSegment {
+        element_id: String,
+        segment_index: u64,
+        pinned: bool,
     },
 }
 

@@ -11,7 +11,7 @@ use super::{
     Binding, Board, BoardElement, Fields, akdl,
     binding::{self, box_of},
     edit::Edit,
-    frame, geometry,
+    elbow, frame, geometry,
     hit::{self, center, contains, distance, point, rect, rotate, translate},
     index_between,
     model::Element,
@@ -605,14 +605,17 @@ impl Editor {
                 end = binding::endpoint(edit, &g.id, false, b, end, start);
             }
             binding::reconcile(edit, &g.id, None, |id| elements.iter().find(|e| e.id == id));
-            let coords = if elbow {
-                binding::elbows(start, end)
-            } else if tool == Tool::Arrow && self.arrow_type == BoardArrowType::Curved {
-                curve(start, end)
+            if elbow {
+                let obstacles = elbow::Obstacles::new(scene, edit);
+                elbow::reroute(edit, &g.id, None, &obstacles, [start, end], point(0., 0.));
             } else {
-                vec![start, end]
-            };
-            binding::set_points(edit, &g.id, &coords, elbow);
+                let coords = if tool == Tool::Arrow && self.arrow_type == BoardArrowType::Curved {
+                    curve(start, end)
+                } else {
+                    vec![start, end]
+                };
+                binding::set_points(edit, &g.id, &coords);
+            }
         }
         if !preview {
             let mut order = order(elements);
@@ -692,7 +695,10 @@ impl Editor {
             if let Some(e) = moved.first() {
                 self.drag_endpoint(edit, e, g, elements, scene);
             }
-            frame::track(elements, edit, scene, None, &ids);
+            let adopted = frame::track(elements, edit, scene, Some(g.at), &ids);
+            if !preview && !adopted.is_empty() {
+                reindex_adopted(elements, &adopted, edit)?;
+            }
             return Ok(());
         }
         let source = selection.bounds;
@@ -793,7 +799,10 @@ impl Editor {
                 edit.set(&e.id, key, value);
             }
         }
-        binding::track(elements, edit, scene, self.zoom, !g.modifiers.control)?;
+        if resized.is_some() {
+            reflow_resized_labels(edit, elements)?;
+        }
+        binding::track(elements, edit, scene, self.zoom, Some(!g.modifiers.control))?;
         let drop = matches!(g.mode, Mode::Move).then_some(g.at);
         let adopted = frame::track(elements, edit, scene, drop, &ids);
         if !preview && !adopted.is_empty() {
@@ -836,9 +845,18 @@ impl Editor {
         };
         let elbow = flag(e, "elbowed");
         if elbow {
-            points = binding::elbows(points[0], points[last]);
+            let obstacles = elbow::Obstacles::new(scene, edit);
+            elbow::reroute(
+                edit,
+                &e.id,
+                Some(e),
+                &obstacles,
+                [points[0], points[last]],
+                point(0., 0.),
+            );
+        } else {
+            binding::set_points(edit, &e.id, &points);
         }
-        binding::set_points(edit, &e.id, &points, elbow);
         if e.string("type") == Some("arrow") {
             binding::reconcile(edit, &e.id, Some(e), |id| {
                 elements.iter().find(|e| e.id == id)
@@ -990,25 +1008,23 @@ impl Editor {
                 *edit = self.delete(elements, &BTreeSet::from([id.into()]));
             }
         } else {
-            let limit = parent.map(|e| (box_of(e).width - 10.).max(1.));
-            let (wrapped, width, height) =
-                text::measure(&content, request.font_family, request.font_size, limit);
-            let target = parent.map_or(
-                BoardRect {
-                    width,
-                    height,
-                    ..request.bounds
-                },
-                |e| {
-                    let r = box_of(e);
+            let (wrapped, target) = if let Some(parent) = parent {
+                let (wrapped, target, bounds) =
+                    text::reflow(parent, &content, request.font_family, request.font_size)?;
+                apply_size(edit, parent, bounds);
+                (wrapped, target)
+            } else {
+                let (wrapped, width, height) =
+                    text::measure(&content, request.font_family, request.font_size, None)?;
+                (
+                    wrapped,
                     BoardRect {
-                        x: r.x + (r.width - width) / 2.,
-                        y: r.y + ((r.height - height) / 2.).max(5.),
                         width,
                         height,
-                    }
-                },
-            );
+                        ..request.bounds
+                    },
+                )
+            };
             let fields = [
                 ("text", json!(wrapped)),
                 ("originalText", json!(content)),
@@ -1116,6 +1132,8 @@ impl Editor {
         now: u64,
     ) -> DomainResult<()> {
         use BoardCommand::*;
+        let text_may_expand = matches!(command, CommitTextEdit { .. })
+            || matches!(&command,SetStyle{patch} if patch.font_family.is_some()||patch.font_size.is_some());
         let elements = board.elements();
         self.selected
             .retain(|id| elements.iter().any(|e| &e.id == id && alive(e)));
@@ -1185,7 +1203,12 @@ impl Editor {
                         && let Some(kind) = patch.arrow_type
                     {
                         for (key, value) in style::arrow(kind) {
-                            edit.set(&e.id, &key, value);
+                            if key != "fixedSegments"
+                                || kind != BoardArrowType::Elbow
+                                || !flag(e, "elbowed")
+                            {
+                                edit.set(&e.id, &key, value);
+                            }
                         }
                     }
                     if e.string("type") == Some("arrow")
@@ -1194,14 +1217,19 @@ impl Editor {
                         let points = binding::linear_points(e);
                         if let (Some(a), Some(b)) = (points.first(), points.last()) {
                             match kind {
-                                BoardArrowType::Elbow => binding::set_points(
-                                    &mut edit,
-                                    &e.id,
-                                    &binding::elbows(*a, *b),
-                                    true,
-                                ),
+                                BoardArrowType::Elbow if !flag(e, "elbowed") => {
+                                    let obstacles = elbow::Obstacles::new(scene, &edit);
+                                    elbow::reroute(
+                                        &mut edit,
+                                        &e.id,
+                                        Some(e),
+                                        &obstacles,
+                                        [*a, *b],
+                                        point(0., 0.),
+                                    );
+                                }
                                 BoardArrowType::Curved if points.len() == 2 => {
-                                    binding::set_points(&mut edit, &e.id, &curve(*a, *b), false)
+                                    binding::set_points(&mut edit, &e.id, &curve(*a, *b))
                                 }
                                 _ => {}
                             }
@@ -1214,22 +1242,34 @@ impl Editor {
                             .font_family
                             .unwrap_or(e.number("fontFamily", 2.) as u16);
                         let size = patch.font_size.unwrap_or(e.number("fontSize", 20.));
-                        let limit = e
+                        let content = e
+                            .string("originalText")
+                            .or_else(|| e.string("text"))
+                            .unwrap_or("");
+                        let parent = e
                             .string("containerId")
-                            .and_then(|id| elements.iter().find(|e| e.id == id))
-                            .map(|e| (box_of(e).width - 10.).max(1.));
-                        let (s, w, h) = text::measure(
-                            e.string("originalText")
-                                .or_else(|| e.string("text"))
-                                .unwrap_or(""),
-                            font,
-                            size,
-                            limit,
-                        );
+                            .and_then(|id| elements.iter().find(|e| e.id == id && alive(e)));
+                        let (s, bounds) = if let Some(parent) = parent {
+                            let (text, bounds, container) =
+                                text::reflow(parent, content, font, size)?;
+                            apply_size(&mut edit, parent, container);
+                            (text, bounds)
+                        } else {
+                            let (text, width, height) = text::measure(content, font, size, None)?;
+                            (
+                                text,
+                                BoardRect {
+                                    width,
+                                    height,
+                                    ..box_of(e)
+                                },
+                            )
+                        };
+                        for (key, value) in rect_fields(bounds) {
+                            edit.set(&e.id, key, value);
+                        }
                         for (key, value) in [
                             ("text", json!(s)),
-                            ("width", json!(w)),
-                            ("height", json!(h)),
                             (
                                 "lineHeight",
                                 json!(match font {
@@ -1260,6 +1300,28 @@ impl Editor {
                 self.commit_text(&mut edit, &elements, &element_id, text)?
             }
             CancelTextEdit => self.text = None,
+            SetImageCrop { element_id, crop } => {
+                let image = editable_element(&elements, &element_id)?;
+                if image.string("type") != Some("image")
+                    || crop.is_some_and(|crop| !crop.is_valid())
+                {
+                    return Err(protocol("invalid whiteboard image crop"));
+                }
+                edit.set(&element_id, "crop", json!(crop));
+            }
+            PinElbowSegment {
+                element_id,
+                segment_index,
+                pinned,
+            } => {
+                let arrow = editable_element(&elements, &element_id)?;
+                if arrow.string("type") != Some("arrow") || !flag(arrow, "elbowed") {
+                    return Err(protocol("only elbow arrows have pinned segments"));
+                }
+                let index = usize::try_from(segment_index).map_err(protocol)?;
+                let obstacles = elbow::Obstacles::new(scene, &edit);
+                elbow::set_pin(&mut edit, arrow, &obstacles, index, pinned)?;
+            }
             InsertImage {
                 file_id,
                 storage_id,
@@ -1295,6 +1357,9 @@ impl Editor {
                 edit.create.insert(id.clone(), fields);
                 self.selected = BTreeSet::from([id]);
             }
+        }
+        if text_may_expand {
+            binding::track(&elements, &mut edit, scene, self.zoom, None)?;
         }
         if !edit.is_empty() {
             board.edit(edit, now)?;
@@ -1376,6 +1441,67 @@ impl Editor {
         self.selected = ids;
         Ok(())
     }
+}
+
+fn apply_size(edit: &mut Edit, element: &BoardElement, bounds: BoardRect) {
+    let before = box_of(element);
+    if before.width != bounds.width {
+        edit.set(&element.id, "width", json!(bounds.width));
+    }
+    if before.height != bounds.height {
+        edit.set(&element.id, "height", json!(bounds.height));
+    }
+}
+
+fn reflow_resized_labels(edit: &mut Edit, elements: &[BoardElement]) -> DomainResult<()> {
+    let resized: BTreeMap<_, _> = elements
+        .iter()
+        .filter_map(|e| {
+            let next = edit.project(e)?;
+            let before = box_of(e);
+            let now = box_of(&next);
+            (before.width != now.width || before.height != now.height)
+                .then_some((e.id.as_str(), next))
+        })
+        .collect();
+    for label in elements
+        .iter()
+        .filter(|e| alive(e) && e.string("type") == Some("text"))
+    {
+        let Some(container) = label.string("containerId").and_then(|id| resized.get(id)) else {
+            continue;
+        };
+        let content = label
+            .string("originalText")
+            .or_else(|| label.string("text"))
+            .unwrap_or("");
+        let (wrapped, target, bounds) = text::reflow(
+            container,
+            content,
+            label.number("fontFamily", 2.) as u16,
+            label.number("fontSize", 20.),
+        )?;
+        apply_size(edit, container, bounds);
+        edit.set(&label.id, "text", json!(wrapped));
+        edit.set(&label.id, "angle", json!(container.number("angle", 0.)));
+        for (key, value) in rect_fields(target) {
+            edit.set(&label.id, key, value);
+        }
+    }
+    Ok(())
+}
+
+fn editable_element<'a>(elements: &'a [BoardElement], id: &str) -> DomainResult<&'a BoardElement> {
+    let element = elements
+        .iter()
+        .find(|e| e.id == id && alive(e))
+        .ok_or_else(|| DomainError::NotFound("whiteboard element not found".into()))?;
+    if locked(element) {
+        return Err(DomainError::Forbidden(
+            "whiteboard element is locked".into(),
+        ));
+    }
+    Ok(element)
 }
 
 fn alive(e: &BoardElement) -> bool {

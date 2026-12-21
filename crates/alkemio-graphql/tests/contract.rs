@@ -970,10 +970,10 @@ async fn graphql_avatar_upload_detach_and_account_privacy_settings_contracts() {
                         assert!(q.contains(r#"destination: "inline""#));
                         assert_eq!(
                             json_body["variables"],
-                            json!({"owner":board_id,"mime":"image/png","size":4,"displayName":"board.png"})
+                            json!({"owner":board_id,"mime":"image/avif","size":4,"displayName":"board.avif"})
                         );
                         json!({"data":{"requestUpload":{"token":"signed-board-grant","url":format!("/api/storage/{board_id}/files"),
-                            "expiresAt":"2026-12-20T14:00:00Z","maxSize":4,"allowedMime":["image/png"]}}})
+                            "expiresAt":"2026-12-20T14:00:00Z","maxSize":4,"allowedMime":[]}}})
                     } else if q.contains("AlkemioDetachAvatar") {
                         json!({
                             "data": { "detachFile": { "id": me.0.to_string() } }
@@ -1101,8 +1101,8 @@ async fn graphql_avatar_upload_detach_and_account_privacy_settings_contracts() {
     let board_asset = client
         .upload_board_image(
             alkemio_domain::DocumentId(board_id),
-            "image/png",
-            "board.png",
+            "image/avif",
+            "board.avif",
             vec![4, 3, 2, 1],
         )
         .await
@@ -1125,8 +1125,8 @@ async fn graphql_avatar_upload_detach_and_account_privacy_settings_contracts() {
         (
             format!("/api/storage/{board_id}/files"),
             Some("Bearer signed-board-grant".into()),
-            Some("image/png".into()),
-            Some("attachment; filename=\"board.png\"".into()),
+            Some("image/avif".into()),
+            Some("attachment; filename=\"board.avif\"".into()),
             vec![4, 3, 2, 1]
         )
     );
@@ -1214,7 +1214,7 @@ async fn collab_document_queries_and_mutations_send_exact_variables_and_auth() {
 }
 
 #[tokio::test]
-async fn memo_pdf_uses_bearer_only_and_returns_server_bytes() {
+async fn document_pdf_uses_bearer_only_and_returns_server_bytes() {
     use alkemio_domain::DocumentId;
 
     let id = Uuid::from_u128(4);
@@ -1230,6 +1230,8 @@ async fn memo_pdf_uses_bearer_only_and_returns_server_bytes() {
             ("200 OK", "text/html", "%PDF-1.7"),
             ("200 OK", "application/pdf", "not a PDF"),
             ("422 Unprocessable Entity", "application/json", "{}"),
+            ("501 Not Implemented", "application/json", "{}"),
+            ("404 Not Found", "application/json", "{}"),
         ] {
             let (mut socket, _) = listener.accept().await.unwrap();
             let mut request = Vec::new();
@@ -1263,7 +1265,10 @@ async fn memo_pdf_uses_bearer_only_and_returns_server_bytes() {
         url,
         Arc::new(StaticToken("fixture-token".into())),
     );
-    assert_eq!(client.memo_pdf(DocumentId(id)).await.unwrap(), b"%PDF-1.7");
+    assert_eq!(
+        client.document_pdf(DocumentId(id)).await.unwrap(),
+        b"%PDF-1.7"
+    );
     for _ in 0..2 {
         assert!(matches!(
             client.memo_pdf(DocumentId(id)).await,
@@ -1273,6 +1278,14 @@ async fn memo_pdf_uses_bearer_only_and_returns_server_bytes() {
     assert!(matches!(
         client.memo_pdf(DocumentId(id)).await,
         Err(DomainError::MemoPdfTooLarge)
+    ));
+    assert!(matches!(
+        client.document_pdf(DocumentId(id)).await,
+        Err(DomainError::Unavailable(_))
+    ));
+    assert!(matches!(
+        client.document_pdf(DocumentId(id)).await,
+        Err(DomainError::NotFound(_))
     ));
     server.await.unwrap();
 }

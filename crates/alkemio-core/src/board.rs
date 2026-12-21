@@ -8,9 +8,10 @@ use std::sync::{
 
 use alkemio_collab::{BoardSession, BoardViewer, board::PdfImage};
 use alkemio_domain::{
-    BoardCamera, BoardCommand, BoardFrame, BoardImageSize, BoardImageUpload, BoardPoint,
-    BoardPointerButton, BoardPointerSample, BoardPointerTool, BoardRect, CollabIdentity,
-    CollabPhase, CollabStatus, DocumentId, DocumentIntent, DomainError, DomainResult, MediaVariant,
+    BoardCamera, BoardCommand, BoardFrame, BoardImageSize, BoardImageUpload, BoardMinimap,
+    BoardPoint, BoardPointerButton, BoardPointerSample, BoardPointerTool, BoardRect,
+    BoardSearchHit, CollabIdentity, CollabPhase, CollabStatus, DocumentId, DocumentIntent,
+    DomainError, DomainResult, MediaVariant,
 };
 use tokio::sync::watch;
 use uuid::Uuid;
@@ -116,6 +117,18 @@ impl WhiteboardSession {
         self.active()?;
         self.viewer.follow(id)
     }
+    pub fn minimap(&self) -> DomainResult<BoardMinimap> {
+        self.active()?;
+        self.viewer.minimap()
+    }
+    pub fn find_text(&self, query: &str) -> DomainResult<Vec<BoardSearchHit>> {
+        self.active()?;
+        self.viewer.find_text(query)
+    }
+    pub fn fit_element(&self, id: &str) -> DomainResult<()> {
+        self.active()?;
+        self.viewer.fit_element(id)
+    }
     pub fn fit_scene(&self) -> DomainResult<()> {
         self.active()?;
         self.viewer.fit_scene()
@@ -129,6 +142,29 @@ impl WhiteboardSession {
         self.viewer.export_svg(id)
     }
     pub async fn export_pdf(&self, id: Option<&str>) -> DomainResult<Vec<u8>> {
+        self.active()?;
+        let status = self.viewer.status()?;
+        route_board_pdf(
+            status,
+            id,
+            || self.viewer.persist(),
+            || async {
+                let runtime = self.runtime.upgrade().ok_or_else(account_changed)?;
+                let mut cancel = self.cancel.clone();
+                let bytes = tokio::select! {
+                    biased;
+                    _=cancel.wait_for(|&stop|stop)=>return Err(account_changed()),
+                    response=runtime.graphql.document_pdf(self.document_id())=>response?,
+                };
+                self.active()?;
+                Ok(bytes)
+            },
+            || self.export_local_pdf(id),
+        )
+        .await
+    }
+
+    async fn export_local_pdf(&self, id: Option<&str>) -> DomainResult<Vec<u8>> {
         self.active()?;
         let scene = self.viewer.export_scene()?;
         let requests = scene.export_assets(id)?;
@@ -171,6 +207,29 @@ impl WhiteboardSession {
     }
     pub fn command(&self, command: BoardCommand) -> DomainResult<()> {
         self.active()?;
+        if let BoardCommand::InsertImage {
+            ref file_id,
+            ref storage_id,
+            ..
+        } = command
+        {
+            let valid_id = file_id.len() == 40
+                && file_id
+                    .bytes()
+                    .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase());
+            let matching = self
+                .viewer
+                .image_locator(file_id)?
+                .and_then(|id| Uuid::parse_str(&id).ok());
+            if !valid_id
+                || Uuid::parse_str(storage_id).ok().filter(|id| !id.is_nil()) != matching
+                || matching.is_none()
+            {
+                return Err(DomainError::Forbidden(
+                    "upload a whiteboard image before inserting its file locator".into(),
+                ));
+            }
+        }
         self.viewer.command(command)
     }
     pub fn send_reaction(&self, emoji: String, x: f64, y: f64) -> DomainResult<()> {
@@ -211,7 +270,7 @@ impl WhiteboardSession {
             || width <= 0.
             || height <= 0.
             || bytes.is_empty()
-            || !mime_type.trim().starts_with("image/")
+            || !mime_type.trim().to_ascii_lowercase().starts_with("image/")
         {
             return Err(DomainError::InvalidConfig(
                 "invalid whiteboard image upload".into(),
@@ -236,7 +295,8 @@ impl WhiteboardSession {
             }
         };
         // Finish the upload before publishing the image and its locator together.
-        self.command(BoardCommand::InsertImage {
+        self.active()?;
+        self.viewer.command(BoardCommand::InsertImage {
             file_id: file_id.clone(),
             storage_id,
             width,
@@ -250,34 +310,58 @@ impl WhiteboardSession {
         self.active()?;
         let (json, scene) = self.viewer.export_excalidraw_scene()?;
         let assets = scene.export_assets(None)?;
-        if assets.is_empty() {
-            return Ok(json);
-        }
-        let runtime = self.runtime.upgrade().ok_or_else(account_changed)?;
         let mut scene: serde_json::Value =
             serde_json::from_str(&json).map_err(|e| DomainError::Protocol(e.to_string()))?;
+        let runtime = if assets.is_empty() {
+            None
+        } else {
+            Some(self.runtime.upgrade().ok_or_else(account_changed)?)
+        };
+        let mut files = serde_json::Map::new();
         let mut cancel = self.cancel.clone();
         let exported_at = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_millis() as u64;
         for request in assets {
-            let id = Uuid::parse_str(&request.storage_id)
-                .map_err(|_| DomainError::InvalidId("invalid board image identifier".into()))?;
-            let (mime, bytes) = tokio::select! {
+            let bytes = async {
+                let id = Uuid::parse_str(&request.storage_id)
+                    .map_err(|_| DomainError::InvalidId("invalid board image identifier".into()))?;
+                runtime
+                    .as_ref()
+                    .expect("runtime for asset downloads")
+                    .graphql
+                    .board_image_with_type(id, BoardImageSize::Original)
+                    .await
+            };
+            let response = tokio::select! {
                 biased;
                 _=cancel.wait_for(|&stop|stop)=>return Err(account_changed()),
-                response=runtime.graphql.board_image_with_type(id,BoardImageSize::Original)=>response?,
+                response=bytes=>response,
             };
-            let data = tokio::task::spawn_blocking(move || {
-                (crate::board_image_id::data_url(&mime, &bytes), mime)
-            })
-            .await
-            .map_err(|_| {
-                DomainError::Unavailable("whiteboard asset export was interrupted".into())
-            })?;
-            scene["files"][&request.file_id] = serde_json::json!({"id":request.file_id,"mimeType":data.1,"dataURL":data.0,"created":exported_at,"lastRetrieved":exported_at});
+            if let Ok((mime, bytes)) = response
+                && let Ok(Some(url)) =
+                    tokio::task::spawn_blocking(move || export_image_url(&mime, &bytes)).await
+            {
+                files.insert(request.file_id.clone(),serde_json::json!({"id":request.file_id,"mimeType":url.1,"dataURL":url.0,"created":exported_at,"lastRetrieved":exported_at}));
+            }
         }
+        // Keep the placement so a reader can identify the missing image.
+        // Excalidraw treats an absent binary file as pending.
+        if let Some(elements) = scene["elements"].as_array_mut() {
+            for element in elements
+                .iter_mut()
+                .filter(|e| e["type"] == "image" && e["status"] == "saved")
+            {
+                if !element["fileId"]
+                    .as_str()
+                    .is_some_and(|id| files.contains_key(id))
+                {
+                    element["status"] = serde_json::json!("pending");
+                }
+            }
+        }
+        scene["files"] = serde_json::Value::Object(files);
         self.active()?;
         Ok(scene.to_string())
     }
@@ -406,6 +490,48 @@ impl MessengerEngine {
     }
 }
 
+async fn route_board_pdf(
+    status: CollabStatus,
+    frame: Option<&str>,
+    persist: impl AsyncFnOnce() -> DomainResult<()>,
+    canonical: impl AsyncFnOnce() -> DomainResult<Vec<u8>>,
+    local: impl AsyncFnOnce() -> DomainResult<Vec<u8>>,
+) -> DomainResult<Vec<u8>> {
+    if frame.is_none() && status.phase == CollabPhase::Live {
+        if !status.view_only && status.has_unsaved_edits {
+            persist().await?;
+        }
+        match canonical().await {
+            Err(DomainError::Unavailable(_) | DomainError::Network(_)) => {}
+            result => return result,
+        }
+    }
+    local().await
+}
+
+fn export_image_url(mime: &str, bytes: &[u8]) -> Option<(String, String)> {
+    if mime == "image/svg+xml" {
+        // SVGs are transported as vector data. The raster decoder has no SVG
+        // codec, so check the document type before embedding the original.
+        let svg = std::str::from_utf8(bytes).ok()?;
+        let root = svg.match_indices("<").find_map(|(i, _)| {
+            let next = &svg[i + 1..];
+            (!next.starts_with(['!', '?'])).then_some(next)
+        })?;
+        if !root.strip_prefix("svg").is_some_and(|rest| {
+            rest.starts_with(|c: char| c.is_whitespace() || c == '>' || c == '/')
+        }) {
+            return None;
+        }
+    } else {
+        image::load_from_memory(bytes).ok()?;
+    }
+    Some((
+        crate::board_image_id::data_url(mime, bytes),
+        mime.to_owned(),
+    ))
+}
+
 fn image_key(id: Uuid, size: BoardImageSize) -> String {
     format!("whiteboard-image:{id}/{size:?}")
 }
@@ -479,6 +605,166 @@ mod tests {
     use alkemio_auth::StaticTokenProvider;
     use alkemio_store::LocalStore;
     use std::time::Duration;
+
+    #[tokio::test]
+    async fn live_whole_board_pdf_persists_before_calling_document_service() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = url::Url::parse(&format!(
+            "http://{}/graphql",
+            listener.local_addr().unwrap()
+        ))
+        .unwrap();
+        let graphql = alkemio_graphql::AlkemioGraphqlClient::new(
+            reqwest::Client::new(),
+            url,
+            Arc::new(StaticTokenProvider::new("fixture-token")),
+        );
+        let id = DocumentId(Uuid::from_u128(75));
+        let saved = Arc::new(AtomicBool::new(false));
+        let server_saved = saved.clone();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            let mut bytes = [0u8; 1024];
+            while !request.ends_with(b"\r\n\r\n") {
+                let len = socket.read(&mut bytes).await.unwrap();
+                assert!(len > 0);
+                request.extend_from_slice(&bytes[..len]);
+            }
+            assert!(server_saved.load(Ordering::Acquire));
+            let request = String::from_utf8(request).unwrap();
+            assert_eq!(
+                request.lines().next().unwrap(),
+                format!("GET /api/private/rest/document/{}/pdf HTTP/1.1", id.0)
+            );
+            assert!(
+                request
+                    .lines()
+                    .any(|line| line.eq_ignore_ascii_case("authorization: Bearer fixture-token"))
+            );
+            socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/pdf\r\nContent-Length: 8\r\nConnection: close\r\n\r\n%PDF-1.7").await.unwrap();
+        });
+        let result = route_board_pdf(
+            pdf_status(CollabPhase::Live),
+            None,
+            async || {
+                saved.store(true, Ordering::Release);
+                Ok(())
+            },
+            async || graphql.document_pdf(id).await,
+            async || panic!("live whole-board export used the local renderer"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(result, b"%PDF-1.7");
+        server.await.unwrap();
+    }
+
+    fn pdf_status(phase: CollabPhase) -> CollabStatus {
+        CollabStatus {
+            phase,
+            save: alkemio_domain::CollabSaveState::Saving,
+            banner: None,
+            editable: true,
+            view_only: false,
+            has_unsaved_edits: true,
+            users: 1,
+        }
+    }
+
+    #[tokio::test]
+    async fn offline_or_single_frame_pdf_uses_local_vector_renderer() {
+        let board = alkemio_collab::board::Board::default();
+        board
+            .apply(include_bytes!(
+                "../../alkemio-collab/tests/fixtures/board-viewer.v1"
+            ))
+            .unwrap();
+        let mut scene = alkemio_collab::board::scene::Scene::default();
+        scene.refresh(&board);
+        let frame = &scene.frames()[0];
+        let media = format!("/MediaBox [0 0 {} {}]", frame.width, frame.height);
+        for (phase, id) in [
+            (CollabPhase::Offline, None),
+            (CollabPhase::Reconnecting, None),
+            (CollabPhase::Live, Some(frame.id.as_str())),
+        ] {
+            let output = route_board_pdf(
+                pdf_status(phase),
+                id,
+                async || panic!("local PDF tried to persist"),
+                async || panic!("local PDF contacted the document service"),
+                async || scene.export_pdf(id),
+            )
+            .await
+            .unwrap();
+            let pdf = String::from_utf8_lossy(&output);
+            assert!(pdf.starts_with("%PDF-1.4"));
+            assert!(pdf.contains("W n"));
+            if id.is_some() {
+                assert!(pdf.contains(&media));
+                assert_eq!(pdf.matches("/Type /Page ").count(), 1);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn whole_board_pdf_propagates_a_failed_durability_barrier() {
+        let result = route_board_pdf(
+            pdf_status(CollabPhase::Live),
+            None,
+            async || Err(DomainError::Storage("fixture journal failure".into())),
+            async || panic!("PDF requested before persisted reply"),
+            async || panic!("live export silently fell back to the local PDF"),
+        )
+        .await;
+        assert!(matches!(result, Err(DomainError::Storage(_))));
+    }
+
+    #[tokio::test]
+    async fn whole_board_pdf_falls_back_only_for_transient_canonical_failures() {
+        let saved = AtomicBool::new(false);
+        for error in [
+            DomainError::Unavailable("fixture HTTP 503".into()),
+            DomainError::Network("fixture connection lost".into()),
+        ] {
+            saved.store(false, Ordering::Relaxed);
+            let output = route_board_pdf(
+                pdf_status(CollabPhase::Live),
+                None,
+                async || {
+                    saved.store(true, Ordering::Relaxed);
+                    Ok(())
+                },
+                async || {
+                    assert!(saved.load(Ordering::Relaxed));
+                    Err(error)
+                },
+                async || Ok(b"%PDF-1.4".to_vec()),
+            )
+            .await
+            .unwrap();
+            assert_eq!(output, b"%PDF-1.4");
+        }
+        let denied = route_board_pdf(
+            pdf_status(CollabPhase::Live),
+            None,
+            async || Ok(()),
+            async || Err(DomainError::NotFound("fixture hidden document".into())),
+            async || panic!("the canonical endpoint can conceal a denied read with 404"),
+        )
+        .await;
+        assert!(matches!(denied, Err(DomainError::NotFound(_))));
+    }
+
+    #[test]
+    fn excalidraw_asset_export_does_not_embed_corrupt_images() {
+        assert!(export_image_url("image/png", b"not an image").is_none());
+        assert!(export_image_url("image/svg+xml", b"<html></html>").is_none());
+        assert!(export_image_url("image/svg+xml", b"<svg viewBox='0 0 1 1'></svg>").is_some());
+    }
 
     #[tokio::test]
     async fn writable_whiteboard_survives_offline_close_and_sqlite_reopen() {

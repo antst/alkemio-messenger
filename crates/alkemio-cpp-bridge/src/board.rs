@@ -404,6 +404,39 @@ impl CppBoardSession {
             .and_then(|w| w.follow(id.has_value.then_some(id.value)))
             .into()
     }
+    pub fn minimap(&self) -> CppBoardMinimapResult {
+        let (value, error) = value_or_error(
+            self.window().and_then(WhiteboardSession::minimap),
+            BoardMinimap::default,
+        );
+        CppBoardMinimapResult {
+            value: value.into(),
+            error,
+        }
+    }
+    pub fn find_text(&self, query: &str) -> CppBoardSearchResult {
+        let (hits, error) = value_or_error(
+            self.window().and_then(|window| window.find_text(query)),
+            Vec::new,
+        );
+        CppBoardSearchResult {
+            value: hits
+                .into_iter()
+                .map(|hit| CppBoardSearchHit {
+                    element_id: hit.element_id,
+                    snippet: hit.snippet,
+                    bounds: hit.bounds.into(),
+                    is_frame: hit.is_frame,
+                })
+                .collect(),
+            error,
+        }
+    }
+    pub fn fit_element(&self, id: &str) -> CppUnitResult {
+        self.window()
+            .and_then(|window| window.fit_element(id))
+            .into()
+    }
     pub fn fit_scene(&self) -> CppUnitResult {
         self.window().and_then(WhiteboardSession::fit_scene).into()
     }
@@ -804,6 +837,27 @@ impl TryFrom<CppBoardStylePatch> for BoardStylePatch {
         })
     }
 }
+impl From<BoardMinimap> for CppBoardMinimap {
+    fn from(minimap: BoardMinimap) -> Self {
+        Self {
+            scene_bounds: minimap.scene_bounds.into(),
+            viewport: minimap.viewport.into(),
+            items: minimap
+                .items
+                .into_iter()
+                .map(|item| CppBoardMinimapItem {
+                    id: item.id,
+                    bounds: item.bounds.into(),
+                    fill_color: item.fill_color.into(),
+                    stroke_color: item.stroke_color,
+                    is_frame: item.is_frame,
+                    is_selected: item.is_selected,
+                })
+                .collect(),
+        }
+    }
+}
+
 impl TryFrom<CppBoardCommand> for BoardCommand {
     type Error = DomainError;
     fn try_from(v: CppBoardCommand) -> DomainResult<Self> {
@@ -843,6 +897,22 @@ impl TryFrom<CppBoardCommand> for BoardCommand {
                 height: v.image.height,
                 x: v.image.x,
                 y: v.image.y,
+            },
+            Kind::SetImageCrop => Self::SetImageCrop {
+                element_id: v.element_id,
+                crop: v.has_crop.then_some(BoardImageCrop {
+                    x: v.crop.x,
+                    y: v.crop.y,
+                    width: v.crop.width,
+                    height: v.crop.height,
+                    natural_width: v.crop.natural_width,
+                    natural_height: v.crop.natural_height,
+                }),
+            },
+            Kind::PinElbowSegment => Self::PinElbowSegment {
+                element_id: v.element_id,
+                segment_index: v.segment_index,
+                pinned: v.pinned,
             },
             _ => {
                 return Err(DomainError::InvalidConfig(

@@ -4,12 +4,13 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use alkemio_domain::{
     BoardAssetRequest, BoardDrawItem, BoardFrame, BoardFrameInfo, BoardImageSize, BoardLayer,
-    BoardRect, DomainResult,
+    BoardMinimap, BoardMinimapItem, BoardRect, BoardSearchHit, DomainResult,
 };
 
 use super::{
     Binding, Board, akdl, export, geometry,
     model::{Element, Kind},
+    text,
 };
 
 #[derive(Clone)]
@@ -19,6 +20,15 @@ struct Entry {
     storage_id: Option<String>,
     draw: BoardDrawItem,
     rank: usize,
+    search: Option<(String, String)>,
+}
+
+impl Entry {
+    fn visible_bounds(&self) -> Option<BoardRect> {
+        self.draw.clip.map_or(Some(self.draw.bounds), |clip| {
+            intersection(self.draw.bounds, clip)
+        })
+    }
 }
 
 /// Geometry is retained separately from the Yjs state and from presence. The
@@ -31,6 +41,9 @@ pub struct Scene {
     order: Vec<String>,
     background: String,
     frames: Vec<BoardFrameInfo>,
+    minimap_items: Vec<BoardMinimapItem>,
+    obstacles: HashMap<String, super::elbow::Obstacle>,
+    obstacle_tree: SpatialTree,
     bounds: Option<BoardRect>,
     tree: SpatialTree,
     last: Delta,
@@ -52,6 +65,9 @@ impl Default for Scene {
             order: Vec::new(),
             background: "#ffffff".into(),
             frames: Vec::new(),
+            minimap_items: Vec::new(),
+            obstacles: HashMap::new(),
+            obstacle_tree: SpatialTree::default(),
             bounds: None,
             tree: SpatialTree::default(),
             last: Delta::default(),
@@ -66,6 +82,23 @@ impl Scene {
             .into_iter()
             .filter_map(Element::read)
             .collect();
+        let obstacles: HashMap<_, _> = elements
+            .iter()
+            .filter_map(|el| {
+                super::elbow::Obstacle::read(&el.raw).map(|obstacle| (el.raw.id.clone(), obstacle))
+            })
+            .collect();
+        if self.obstacles != obstacles {
+            // Use full padded bounds, independent of the display clip. The
+            // candidate query must also find a wide stroke at the window edge.
+            self.obstacle_tree = SpatialTree::new(
+                obstacles
+                    .iter()
+                    .map(|(id, obstacle)| (id.clone(), obstacle.padded))
+                    .collect(),
+            );
+            self.obstacles = obstacles;
+        }
         let by_id: HashMap<_, _> = elements.iter().map(|el| (el.raw.id.as_str(), el)).collect();
         let files = board.files();
         let state = board.app_state();
@@ -104,11 +137,11 @@ impl Scene {
                 && let Some(parent) = bound
                 && matches!(parent.kind, Kind::Rectangle | Kind::Ellipse | Kind::Diamond)
             {
-                let mut r = el.rect;
-                r.width = r.width.min((parent.rect.width - 10.0).max(0.0));
-                r.x = parent.rect.x + (parent.rect.width - r.width) / 2.0;
-                r.y = parent.rect.y + ((parent.rect.height - r.height) / 2.0).max(5.0);
-                r
+                text::position(
+                    parent.rect,
+                    el.rect.width.min(text::available_width(&parent.raw)),
+                    el.rect.height,
+                )
             } else {
                 el.rect
             };
@@ -168,6 +201,7 @@ impl Scene {
                     target,
                     storage_id,
                     rank: order.len() - 1,
+                    search: search_text(el).map(|text| (text.to_owned(), text.to_lowercase())),
                     draw: BoardDrawItem {
                         id: raw.id.clone(),
                         epoch: previous.map_or(self.rev + 1, |old| old.draw.epoch + 1),
@@ -201,18 +235,30 @@ impl Scene {
             self.tree = SpatialTree::new(
                 self.entries
                     .values()
-                    .filter_map(|entry| {
-                        let b = entry.draw.bounds;
-                        let visible = match entry.draw.clip {
-                            Some(clip) => intersection(b, clip)?,
-                            None => b,
-                        };
-                        Some((entry.draw.id.clone(), visible))
-                    })
+                    .filter_map(|entry| Some((entry.draw.id.clone(), entry.visible_bounds()?)))
                     .collect(),
             );
             self.bounds = self.tree.bounds();
         }
+        self.minimap_items = order
+            .iter()
+            .filter_map(|id| {
+                let entry = &self.entries[id];
+                let element = &entry.element;
+                Some(BoardMinimapItem {
+                    id: id.clone(),
+                    bounds: entry.visible_bounds()?,
+                    fill_color: color_field(&element.raw, "backgroundColor")
+                        .filter(|rgba| rgba[3] > 0)
+                        .map(hex_color),
+                    stroke_color: hex_color(
+                        color_field(&element.raw, "strokeColor").unwrap_or([30, 30, 30, 255]),
+                    ),
+                    is_frame: element.is_frame(),
+                    is_selected: false,
+                })
+            })
+            .collect();
         self.last = Delta {
             previous: Some(self.rev),
             changed,
@@ -281,6 +327,58 @@ impl Scene {
         }
     }
 
+    pub fn minimap<'a>(
+        &self,
+        viewport: Option<BoardRect>,
+        selection: impl IntoIterator<Item = &'a str>,
+    ) -> BoardMinimap {
+        let selection: HashSet<_> = selection.into_iter().collect();
+        let mut items = self.minimap_items.clone();
+        for item in &mut items {
+            item.is_selected = selection.contains(item.id.as_str());
+        }
+        BoardMinimap {
+            scene_bounds: self.bounds,
+            viewport,
+            items,
+        }
+    }
+
+    /// The retained order also gives search results a stable canvas order.
+    /// Bound labels are stored text elements, so each appears once.
+    pub fn find_text(&self, query: &str) -> Vec<BoardSearchHit> {
+        let query = query.trim().to_lowercase();
+        if query.is_empty() {
+            return Vec::new();
+        }
+        self.order
+            .iter()
+            .filter_map(|id| {
+                let entry = &self.entries[id];
+                let el = &entry.element;
+                let (source, folded) = entry.search.as_ref()?;
+                if !folded.contains(&query) {
+                    return None;
+                }
+                let snippet = source
+                    .lines()
+                    .find(|line| line.to_lowercase().contains(&query))
+                    .unwrap_or(source);
+                Some(BoardSearchHit {
+                    element_id: id.clone(),
+                    snippet: snippet.into(),
+                    bounds: entry.visible_bounds()?,
+                    is_frame: el.is_frame(),
+                })
+            })
+            .collect()
+    }
+
+    pub fn element_bounds(&self, id: &str) -> Option<BoardRect> {
+        let entry = self.entries.get(id)?;
+        entry.visible_bounds()
+    }
+
     pub fn bounds(&self) -> Option<BoardRect> {
         self.bounds
     }
@@ -289,6 +387,19 @@ impl Scene {
     }
     pub fn query(&self, rect: BoardRect) -> Vec<String> {
         self.tree.query(rect)
+    }
+
+    pub(super) fn obstacle_bounds(&self) -> Option<BoardRect> {
+        self.obstacle_tree.bounds()
+    }
+    pub(super) fn obstacle(&self, id: &str) -> Option<super::elbow::Obstacle> {
+        self.obstacles.get(id).copied()
+    }
+    pub(super) fn obstacle_element(&self, id: &str) -> Option<&super::BoardElement> {
+        Some(&self.entries.get(id)?.element.raw)
+    }
+    pub(super) fn query_obstacles(&self, area: BoardRect) -> Vec<String> {
+        self.obstacle_tree.query(area)
     }
 
     pub(super) fn query_draws(&self, area: BoardRect) -> Vec<&BoardDrawItem> {
@@ -365,6 +476,41 @@ impl Scene {
                 .then_some(e.storage_id.as_deref())
                 .flatten()
         })
+    }
+}
+
+fn color_field(element: &super::BoardElement, key: &str) -> Option<akdl::Color> {
+    let value = element.string(key)?.trim().to_ascii_lowercase();
+    geometry::color(&value)
+}
+
+fn hex_color([r, g, b, a]: akdl::Color) -> String {
+    if a == 255 {
+        format!("#{r:02X}{g:02X}{b:02X}")
+    } else {
+        format!("#{r:02X}{g:02X}{b:02X}{a:02X}")
+    }
+}
+
+fn search_text(element: &Element) -> Option<&str> {
+    if element.is_frame() {
+        Some(
+            element
+                .raw
+                .string("name")
+                .unwrap_or(if element.kind == Kind::MagicFrame {
+                    "Magic frame"
+                } else {
+                    "Frame"
+                }),
+        )
+    } else if element.kind == Kind::Text {
+        element
+            .raw
+            .string("originalText")
+            .or_else(|| element.raw.string("text"))
+    } else {
+        None
     }
 }
 

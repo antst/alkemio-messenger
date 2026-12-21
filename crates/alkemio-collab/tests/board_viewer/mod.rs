@@ -136,9 +136,8 @@ fn akdl_v2_tiles_match_an_independent_golden() {
 
 #[test]
 fn retained_hatches_scale_with_outline_complexity() {
-    // Map-style boards and closed regions retain the same vector tile count
-    // when their world coordinates are magnified. No tile is materialized
-    // as a scanline in the CRDT projection or the vector export.
+    // Scene and SVG tile counts are independent of world-space extent. PDF
+    // replaces microscopic tiles with their average ink coverage.
     let inspect = |size: f64| {
         let mut board = Board::default();
         let large_shapes = [
@@ -190,7 +189,13 @@ fn retained_hatches_scale_with_outline_complexity() {
         let svg = scene.export_svg(None).unwrap();
         assert_eq!(svg.matches("<pattern ").count(), 4);
         let pdf = String::from_utf8(scene.export_pdf(None).unwrap()).unwrap();
-        assert_eq!(pdf.matches("/PatternType 1").count(), 4);
+        assert_eq!(
+            pdf.matches("/PatternType 1").count(),
+            if size > 14400. { 0 } else { 4 }
+        );
+        if size > 14400. {
+            assert!(!pdf.contains("/Pattern cs"));
+        }
         let media = pdf
             .split_once("/MediaBox [0 0 ")
             .unwrap()

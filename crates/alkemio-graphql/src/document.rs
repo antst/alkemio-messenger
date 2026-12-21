@@ -230,13 +230,19 @@ impl AlkemioGraphqlClient {
     }
 
     pub async fn memo_pdf(&self, id: DocumentId) -> DomainResult<Vec<u8>> {
+        self.document_pdf(id).await
+    }
+
+    /// The document service selects the renderer for the persisted document.
+    pub async fn document_pdf(&self, id: DocumentId) -> DomainResult<Vec<u8>> {
         let url = self
             .endpoint
             .join(&format!("/api/private/rest/document/{}/pdf", id.0))
             .map_err(|_| DomainError::InvalidConfig("invalid PDF endpoint".into()))?;
         let token = self.tokens.access_token().await?;
         let send = |token: String| self.http.get(url.clone()).bearer_auth(token).send();
-        let network = |_: reqwest::Error| DomainError::Network("memo PDF request failed".into());
+        let network =
+            |_: reqwest::Error| DomainError::Network("document PDF request failed".into());
         let mut response = send(token.clone()).await.map_err(network)?;
         if response.status() == StatusCode::UNAUTHORIZED {
             response = send(self.tokens.refresh_rejected(&token).await?)
@@ -245,7 +251,7 @@ impl AlkemioGraphqlClient {
         }
         if response.url().origin() != url.origin() {
             return Err(DomainError::Protocol(
-                "memo PDF redirected to a different origin".into(),
+                "document PDF redirected to a different origin".into(),
             ));
         }
         match response.status() {
@@ -257,29 +263,41 @@ impl AlkemioGraphqlClient {
                     .and_then(|value| value.split(';').next());
                 if !mime.is_some_and(|value| value.trim().eq_ignore_ascii_case("application/pdf")) {
                     return Err(DomainError::Protocol(
-                        "memo PDF response has an unexpected content type".into(),
+                        "document PDF response has an unexpected content type".into(),
                     ));
                 }
                 let bytes = response.bytes().await.map_err(network)?;
                 if !bytes.starts_with(b"%PDF-") {
                     return Err(DomainError::Protocol(
-                        "memo PDF response has an invalid signature".into(),
+                        "document PDF response has an invalid signature".into(),
                     ));
                 }
                 Ok(bytes.to_vec())
             }
             StatusCode::UNPROCESSABLE_ENTITY => Err(DomainError::MemoPdfTooLarge),
-            StatusCode::TOO_MANY_REQUESTS | StatusCode::SERVICE_UNAVAILABLE => {
-                Err(DomainError::Unavailable("memo PDF service is busy".into()))
+            status
+                if status.is_server_error()
+                    || matches!(
+                        status,
+                        StatusCode::REQUEST_TIMEOUT | StatusCode::TOO_MANY_REQUESTS
+                    ) =>
+            {
+                Err(DomainError::Unavailable(format!(
+                    "document PDF service returned HTTP {status}"
+                )))
             }
             StatusCode::UNAUTHORIZED => Err(DomainError::Unauthenticated(
-                "memo PDF authorization failed".into(),
+                "document PDF authorization failed".into(),
             )),
-            StatusCode::FORBIDDEN => Err(DomainError::Forbidden("memo PDF access denied".into())),
-            StatusCode::NOT_FOUND => Err(DomainError::NotFound("memo PDF is unavailable".into())),
-            _ => Err(DomainError::Network(
-                "memo PDF service returned an error".into(),
-            )),
+            StatusCode::FORBIDDEN => {
+                Err(DomainError::Forbidden("document PDF access denied".into()))
+            }
+            StatusCode::NOT_FOUND => {
+                Err(DomainError::NotFound("document PDF is unavailable".into()))
+            }
+            status => Err(DomainError::Protocol(format!(
+                "unexpected document PDF HTTP status {status}"
+            ))),
         }
     }
 }

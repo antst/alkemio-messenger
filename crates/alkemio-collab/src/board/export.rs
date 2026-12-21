@@ -735,6 +735,21 @@ impl PdfCanvas {
                         .push_str(if rule == 0 { "f\n" } else { "f*\n" });
                 }
                 Op::TileFill(tile) => {
+                    // Below half a point the repeating lines cannot be resolved
+                    // reliably at normal page scale. Use the tile's average
+                    // ink coverage instead of making PDF readers replay it.
+                    if tile.size * self.page[0] < 0.5 {
+                        let half = tile.size / 2.;
+                        let length = 2. * half.hypot(tile.middle_y - tile.edge_y);
+                        let coverage = (tile.width / tile.size * length / tile.size).min(1.);
+                        let mut color = tile.color;
+                        color[3] = (f64::from(color[3]) * coverage).round() as u8;
+                        self.color(color, opacity, false);
+                        self.contents.push_str(&path);
+                        self.contents
+                            .push_str(if rule == 0 { "f\n" } else { "f*\n" });
+                        continue;
+                    }
                     let index = self.patterns.len();
                     // PDF patterns map to the page's default user space.
                     self.patterns
