@@ -28,14 +28,14 @@ bindings-swift-check:
 	cargo build -p alkemio-ffi
 	cargo run -p alkemio-ffi --bin uniffi-bindgen -- generate \
 		--library target/debug/libalkemio_ffi.so \
-		--language swift \
+		--language swift --no-format \
 		--out-dir target/uniffi-swift
 
 bindings-kotlin:
 	cargo build -p alkemio-ffi
 	cargo run -p alkemio-ffi --bin uniffi-bindgen -- generate \
 		--library target/debug/libalkemio_ffi.so \
-		--language kotlin \
+		--language kotlin $(UNIFFI_CHECK_FLAGS) \
 		--out-dir target/uniffi-kotlin
 
 UNAME_S := $(shell uname -s)
@@ -60,6 +60,7 @@ bindings-cpp:
 		-o target/cpp-bridge/cpp_smoke
 	./target/cpp-bridge/cpp_smoke
 
+bindings-check: UNIFFI_CHECK_FLAGS := --no-format
 bindings-check: bindings-swift-check bindings-kotlin bindings-cpp
 
 design-gen:
