@@ -251,10 +251,10 @@ shopt -s nullglob
 for fw in "$APP_BUNDLE/Contents/Frameworks"/*.framework; do
   # Sign embedded frameworks WITHOUT app entitlements so Hardened Runtime / AMFI
   # never rejects dynamic libraries carrying application-only entitlements.
-  codesign --force --timestamp --options runtime "${CODESIGN_EXTRA_ARGS[@]}" --sign "$SIGN_IDENTITY" "$fw"
+  codesign --force --timestamp --options runtime ${CODESIGN_EXTRA_ARGS[@]+"${CODESIGN_EXTRA_ARGS[@]}"} --sign "$SIGN_IDENTITY" "$fw"
 done
 shopt -u nullglob
-codesign --force --timestamp --options runtime "${CODESIGN_EXTRA_ARGS[@]}" \
+codesign --force --timestamp --options runtime ${CODESIGN_EXTRA_ARGS[@]+"${CODESIGN_EXTRA_ARGS[@]}"} \
   --entitlements "$RESOLVED_ENTITLEMENTS" \
   --sign "$SIGN_IDENTITY" \
   "$APP_BUNDLE"
@@ -295,7 +295,7 @@ if [[ "$CREATE_DMG" == "true" ]]; then
   rm -f "$DMG_PATH"
   echo "==> Creating $DMG_PATH..."
   hdiutil create -volname "Alkemio Messenger" -srcfolder "$DMG_STAGE" -ov -format UDZO "$DMG_PATH" >/dev/null
-  codesign --force --timestamp "${CODESIGN_EXTRA_ARGS[@]}" --sign "$SIGN_IDENTITY" "$DMG_PATH"
+  codesign --force --timestamp ${CODESIGN_EXTRA_ARGS[@]+"${CODESIGN_EXTRA_ARGS[@]}"} --sign "$SIGN_IDENTITY" "$DMG_PATH"
   if [[ "${#NOTARY_ARGS[@]}" -gt 0 ]]; then
     echo "==> Notarizing and stapling $DMG_PATH..."
     xcrun notarytool submit "$DMG_PATH" "${NOTARY_ARGS[@]}" --wait

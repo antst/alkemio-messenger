@@ -143,7 +143,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            flatpak flatpak-builder ca-certificates \
+            flatpak flatpak-builder elfutils ca-certificates \
             cmake ninja-build pkg-config libglib2.0-dev libxtst-dev
           flatpak remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
           flatpak install --user -y flathub \
