@@ -516,6 +516,99 @@ class WhiteboardAkdlAndCameraTest {
     }
 
     @Test
+    fun gestureStateMachineCoversTextToolPreDownCommitHandStylusMousePanConsumedCancelAndHeldPointers() {
+        val pen = uniffi.alkemio_ffi.BoardPointerDevice.PEN
+        val mouse = uniffi.alkemio_ffi.BoardPointerDevice.MOUSE
+        val touch = uniffi.alkemio_ffi.BoardPointerDevice.TOUCH
+        val phaseDown = uniffi.alkemio_ffi.BoardPointerPhase.DOWN
+        val phaseUp = uniffi.alkemio_ffi.BoardPointerPhase.UP
+        val phaseCancel = uniffi.alkemio_ffi.BoardPointerPhase.CANCEL
+        val phaseHover = uniffi.alkemio_ffi.BoardPointerPhase.HOVER
+
+        // 1. Finger tap with TEXT tool while editing commits open text strictly BEFORE DOWN, never again on UP!
+        val textSm = BoardGestureStateMachine()
+        val tDown = textSm.onPointerEvent(
+            pointers = listOf(PointerSnapshot(id = 1L, device = touch, x = 80f, y = 90f, pressed = true, uptimeMs = 1000L)),
+            activeTool = uniffi.alkemio_ffi.BoardTool.TEXT,
+            hasActiveTextEdit = true,
+        )
+        assertEquals(2, tDown.size)
+        assertEquals(BoardGestureAction.CommitActiveTextEdit, tDown[0])
+        assertEquals(phaseDown, (tDown[1] as BoardGestureAction.EmitSample).phase)
+        val tUp = textSm.onPointerEvent(
+            pointers = listOf(PointerSnapshot(id = 1L, device = touch, x = 80f, y = 90f, pressed = false, previousPressed = true, uptimeMs = 1060L)),
+            activeTool = uniffi.alkemio_ffi.BoardTool.TEXT,
+            hasActiveTextEdit = true,
+        )
+        assertEquals(listOf(phaseUp to touch), tUp.filterIsInstance<BoardGestureAction.EmitSample>().map { it.phase to it.device })
+        assertFalse(tUp.any { it is BoardGestureAction.CommitActiveTextEdit })
+
+        // 2. HAND tool pan works smoothly with both Stylus (ignoring resting palm) and Mouse
+        val handSm = BoardGestureStateMachine()
+        handSm.onPointerEvent(
+            pointers = listOf(PointerSnapshot(id = 10L, device = pen, x = 100f, y = 100f, pressed = true, uptimeMs = 2000L)),
+            activeTool = uniffi.alkemio_ffi.BoardTool.HAND,
+        )
+        assertTrue(handSm.isLocalPanActive)
+        val penPan = handSm.onPointerEvent(
+            pointers = listOf(
+                PointerSnapshot(id = 10L, device = pen, x = 135f, y = 120f, pressed = true, previousPressed = true, uptimeMs = 2020L),
+                PointerSnapshot(id = 1L, device = touch, x = 20f, y = 20f, pressed = true, uptimeMs = 2020L),
+            ),
+            activeTool = uniffi.alkemio_ffi.BoardTool.HAND,
+        )
+        assertEquals(listOf(BoardGestureAction.PanCamera(35f, 20f)), penPan)
+        val penEnd = handSm.onPointerEvent(
+            pointers = listOf(
+                PointerSnapshot(id = 10L, device = pen, x = 135f, y = 120f, pressed = false, previousPressed = true, uptimeMs = 2080L),
+                PointerSnapshot(id = 1L, device = touch, x = 20f, y = 20f, pressed = true, previousPressed = true, uptimeMs = 2080L),
+            ),
+            activeTool = uniffi.alkemio_ffi.BoardTool.HAND,
+        )
+        assertEquals(listOf(phaseHover to pen), penEnd.filterIsInstance<BoardGestureAction.EmitSample>().map { it.phase to it.device })
+        assertFalse(handSm.isLocalPanActive)
+
+        // Mouse HAND pan
+        handSm.onPointerEvent(
+            pointers = listOf(PointerSnapshot(id = 20L, device = mouse, x = 200f, y = 200f, pressed = true, uptimeMs = 2200L)),
+            activeTool = uniffi.alkemio_ffi.BoardTool.HAND,
+        )
+        val mousePan = handSm.onPointerEvent(
+            pointers = listOf(PointerSnapshot(id = 20L, device = mouse, x = 180f, y = 240f, pressed = true, previousPressed = true, uptimeMs = 2220L)),
+            activeTool = uniffi.alkemio_ffi.BoardTool.HAND,
+        )
+        assertEquals(listOf(BoardGestureAction.PanCamera(-20f, 40f)), mousePan)
+        val mouseEnd = handSm.onPointerEvent(
+            pointers = listOf(PointerSnapshot(id = 20L, device = mouse, x = 180f, y = 240f, pressed = false, previousPressed = true, uptimeMs = 2250L)),
+            activeTool = uniffi.alkemio_ffi.BoardTool.HAND,
+        )
+        assertEquals(listOf(phaseHover to mouse), mouseEnd.filterIsInstance<BoardGestureAction.EmitSample>().map { it.phase to it.device })
+
+        // 3. Consumed release (ACTION_CANCEL) emits CANCEL once and ends stroke cleanly
+        val cancelSm = BoardGestureStateMachine()
+        cancelSm.onPointerEvent(
+            pointers = listOf(PointerSnapshot(id = 30L, device = touch, x = 50f, y = 50f, pressed = true, uptimeMs = 3000L)),
+        )
+        val consumedRelease = cancelSm.onPointerEvent(
+            pointers = listOf(PointerSnapshot(id = 30L, device = touch, x = 55f, y = 55f, pressed = false, previousPressed = true, isConsumed = true, uptimeMs = 3050L)),
+        )
+        assertEquals(listOf(phaseCancel to touch), consumedRelease.filterIsInstance<BoardGestureAction.EmitSample>().map { it.phase to it.device })
+        assertTrue(cancelSm.onCoroutineCancelled().isEmpty())
+
+        // 4. Held pointers (previousPressed = true) on a fresh state machine are NEVER treated as new presses
+        val freshSm = BoardGestureStateMachine()
+        val heldEvents = freshSm.onPointerEvent(
+            pointers = listOf(
+                PointerSnapshot(id = 40L, device = pen, x = 100f, y = 100f, pressed = true, previousPressed = true, uptimeMs = 4000L),
+                PointerSnapshot(id = 41L, device = touch, x = 200f, y = 200f, pressed = true, previousPressed = true, uptimeMs = 4000L),
+            ),
+        )
+        assertTrue(heldEvents.isEmpty())
+        assertFalse(freshSm.isEditStrokeActive)
+        assertFalse(freshSm.isLocalPanActive)
+    }
+
+    @Test
     fun boardOverlayAccentUsesBoardLuminanceAndAll11BannersMapCleanly() {
         // Light board uses deep teal (#0B7285, 5.56:1 on white); dark board uses bright cyan (#2EC4DA)
         assertEquals(0xFF0B7285.toInt(), boardOverlayAccentArgb(0xFFF8F9FA.toInt()))

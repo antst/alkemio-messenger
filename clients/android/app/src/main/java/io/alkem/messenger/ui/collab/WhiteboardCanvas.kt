@@ -387,7 +387,7 @@ fun WhiteboardCanvas(
         val accentArgb = colors.accent.toArgb()
 
         val pointerModifier = if (isEditable) {
-            Modifier.pointerInput(viewportWidthPx, viewportHeightPx, densityScale) {
+            Modifier.pointerInput(densityScale) {
                 val invDensity = 1.0 / densityScale.toDouble().coerceAtLeast(1.0)
                 val sm = BoardGestureStateMachine(densityScale = densityScale)
 
@@ -497,6 +497,7 @@ fun WhiteboardCanvas(
                                     y = ch.position.y,
                                     pressure = ch.pressure,
                                     pressed = ch.pressed,
+                                    previousPressed = ch.previousPressed,
                                     isConsumed = ch.isConsumed,
                                     uptimeMs = ch.uptimeMillis,
                                     historical = if (ch.historical.isEmpty()) {
@@ -833,6 +834,7 @@ internal data class PointerSnapshot(
     val y: Float,
     val pressure: Float = 0.5f,
     val pressed: Boolean,
+    val previousPressed: Boolean = false,
     val isConsumed: Boolean = false,
     val uptimeMs: Long = 0L,
     val historical: List<Pair<Float, Float>> = emptyList(),
@@ -899,6 +901,7 @@ internal class BoardGestureStateMachine(
 
     private data class ActiveTouchPan(
         var anchorPointerId: Long?,
+        val anchorDevice: BoardPointerDevice,
         var lastX: Float,
         var lastY: Float,
         var wasMultiTouch: Boolean,
@@ -946,6 +949,7 @@ internal class BoardGestureStateMachine(
         //    even if a palm TOUCH landed first or a TouchPan/Touch stroke is currently active.
         val newlyPressedPen = pressed.firstOrNull { p ->
             p.device == BoardPointerDevice.PEN &&
+                !p.previousPressed &&
                 p.id != stroke?.pointerId &&
                 p.id !in previousPressedIds
         }
@@ -1045,6 +1049,7 @@ internal class BoardGestureStateMachine(
                         stroke = null
                         touchPan = ActiveTouchPan(
                             anchorPointerId = null,
+                            anchorDevice = BoardPointerDevice.TOUCH,
                             lastX = primary.x,
                             lastY = primary.y,
                             wasMultiTouch = true,
@@ -1097,9 +1102,51 @@ internal class BoardGestureStateMachine(
             return actions
         }
 
-        // 3. Active local TouchPan (HAND tool, fingerDraw=false, or 2-finger pinch/pan)
+        // 3. Active local Pan (HAND tool with Stylus/Mouse/Touch, fingerDraw=false, or 2-finger pinch/pan)
         val pan = touchPan
         if (pan != null) {
+            if (pan.anchorDevice != BoardPointerDevice.TOUCH) {
+                // Single-pointer HAND pan with Stylus or Mouse: follow anchorPointerId directly
+                // (ignoring any resting palm touches).
+                if (pan.anchorDevice == BoardPointerDevice.PEN) {
+                    for (p in pressed) {
+                        if (p.device == BoardPointerDevice.TOUCH) ignoredTouchIds.add(p.id)
+                    }
+                }
+                val anchor = pressed.firstOrNull { it.id == pan.anchorPointerId }
+                if (anchor != null) {
+                    val dx = anchor.x - pan.lastX
+                    val dy = anchor.y - pan.lastY
+                    pan.lastX = anchor.x
+                    pan.lastY = anchor.y
+                    if (hypot((anchor.x - pan.downX).toDouble(), (anchor.y - pan.downY).toDouble()) > 16.0 * densityScale) {
+                        pan.movedBeyondSlop = true
+                    }
+                    if (dx != 0f || dy != 0f) {
+                        actions.add(BoardGestureAction.PanCamera(dx, dy))
+                    }
+                } else {
+                    touchPan = null
+                    val wasCleanSingleTap = !pan.movedBeyondSlop &&
+                        !isExit &&
+                        (eventTimeMs - pan.downTimeMs) <= 350L
+                    if (hasActiveTextEdit && wasCleanSingleTap) {
+                        actions.add(BoardGestureAction.CommitActiveTextEdit)
+                    }
+                    actions.add(
+                        BoardGestureAction.EmitSample(
+                            phase = BoardPointerPhase.HOVER,
+                            device = pan.anchorDevice,
+                            x = pan.lastX,
+                            y = pan.lastY,
+                            pressure = 0f,
+                        ),
+                    )
+                }
+                updatePreviousPressed(pressedIds)
+                return actions
+            }
+
             val activeTouches = pressed.filter {
                 it.device == BoardPointerDevice.TOUCH && it.id !in ignoredTouchIds
             }
@@ -1163,9 +1210,10 @@ internal class BoardGestureStateMachine(
             return actions
         }
 
-        // 4. Idle state: inspect newly pressed non-ignored pointers
+        // 4. Idle state: inspect newly pressed non-ignored pointers (never treat held pointers as new presses)
         val eligibleNew = pressed.filter { p ->
-            p.id !in previousPressedIds &&
+            !p.previousPressed &&
+                p.id !in previousPressedIds &&
                 (p.device != BoardPointerDevice.TOUCH || p.id !in ignoredTouchIds)
         }
         if (eligibleNew.isEmpty()) {
@@ -1196,6 +1244,7 @@ internal class BoardGestureStateMachine(
             val first = activeTouches.first()
             touchPan = ActiveTouchPan(
                 anchorPointerId = null,
+                anchorDevice = BoardPointerDevice.TOUCH,
                 lastX = first.x,
                 lastY = first.y,
                 wasMultiTouch = true,
@@ -1252,10 +1301,13 @@ internal class BoardGestureStateMachine(
             if (pointer.isEraser) {
                 actions.add(BoardGestureAction.SetStylusEraserOverride(true))
             }
-            // PEN / MOUSE commit active text immediately on outside press;
-            // TOUCH defers commit so 2-finger pinch or resting palm never accidentally commits text.
+            // PEN / MOUSE always commit active text immediately on outside press.
+            // TOUCH commits BEFORE DOWN when DOWN itself would open/replace a text edit
+            // (TEXT tool or SELECT double-tap), and otherwise defers commit so pinch/palm never commits.
+            val willReplaceTextOnDown = effectiveTool == BoardTool.TEXT ||
+                (effectiveTool == BoardTool.SELECT && isDoubleClick)
             var committed = false
-            if (hasActiveTextEdit && pointer.device != BoardPointerDevice.TOUCH) {
+            if (hasActiveTextEdit && (pointer.device != BoardPointerDevice.TOUCH || willReplaceTextOnDown)) {
                 actions.add(BoardGestureAction.CommitActiveTextEdit)
                 committed = true
             }
@@ -1281,6 +1333,7 @@ internal class BoardGestureStateMachine(
         } else {
             touchPan = ActiveTouchPan(
                 anchorPointerId = pointer.id,
+                anchorDevice = pointer.device,
                 lastX = pointer.x,
                 lastY = pointer.y,
                 wasMultiTouch = false,

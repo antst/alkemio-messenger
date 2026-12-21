@@ -5061,8 +5061,8 @@ class AlkemioStore(
                 carryOver = null
 
                 val activeSession = openBoardSessions[documentId]
-                val isClosing = activeSession == null
-                val session = activeSession ?: initialSession
+                val isClosing = activeSession !== initialSession
+                val session = initialSession
                 var executedAny = false
 
                 // Drain a coalesced unit while preserving strict FIFO ordering and camera-change boundaries
