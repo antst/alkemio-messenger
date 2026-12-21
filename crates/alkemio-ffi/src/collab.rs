@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: EUPL-1.2
 
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use alkemio_core::{CoreEvent, MemoSession};
 use alkemio_domain::*;
@@ -330,7 +330,6 @@ fn document_id(id: &str) -> Result<DocumentId, FfiError> {
 #[derive(uniffi::Object)]
 pub struct FfiMemoSession {
     session: Arc<MemoSession>,
-    previous_snapshot: Mutex<Option<MemoSnapshot>>,
 }
 
 #[uniffi::export(callback_interface)]
@@ -394,10 +393,7 @@ impl AlkemioClient {
             .engine
             .open_memo(document_id(&id)?, intent, identity)
             .await?;
-        Ok(Arc::new(FfiMemoSession {
-            session,
-            previous_snapshot: Mutex::new(None),
-        }))
+        Ok(Arc::new(FfiMemoSession { session }))
     }
 }
 
@@ -416,24 +412,11 @@ impl FfiMemoSession {
     }
 
     pub fn snapshot(&self) -> Result<MemoSnapshot, FfiError> {
-        let mut previous = self
-            .previous_snapshot
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let snapshot = self.session.snapshot()?;
-        *previous = Some(snapshot.clone());
-        Ok(snapshot)
+        Ok(self.session.snapshot()?)
     }
 
     pub fn take_changes(&self) -> Result<MemoChanges, FfiError> {
-        let mut previous = self
-            .previous_snapshot
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let empty = MemoSnapshot::default();
-        let (snapshot, changes) = self.session.changes(previous.as_ref().unwrap_or(&empty))?;
-        *previous = Some(snapshot);
-        Ok(changes)
+        Ok(self.session.take_changes()?)
     }
 
     pub fn command(&self, revision: u64, command: MemoCommand) -> Result<(), FfiError> {

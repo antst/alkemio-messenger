@@ -249,10 +249,26 @@ impl AlkemioGraphqlClient {
             ));
         }
         match response.status() {
-            StatusCode::OK => response.bytes().await.map(|b| b.to_vec()).map_err(network),
-            StatusCode::UNPROCESSABLE_ENTITY => Err(DomainError::Protocol(
-                "memo is too large to export as PDF".into(),
-            )),
+            StatusCode::OK => {
+                let mime = response
+                    .headers()
+                    .get(reqwest::header::CONTENT_TYPE)
+                    .and_then(|value| value.to_str().ok())
+                    .and_then(|value| value.split(';').next());
+                if !mime.is_some_and(|value| value.trim().eq_ignore_ascii_case("application/pdf")) {
+                    return Err(DomainError::Protocol(
+                        "memo PDF response has an unexpected content type".into(),
+                    ));
+                }
+                let bytes = response.bytes().await.map_err(network)?;
+                if !bytes.starts_with(b"%PDF-") {
+                    return Err(DomainError::Protocol(
+                        "memo PDF response has an invalid signature".into(),
+                    ));
+                }
+                Ok(bytes.to_vec())
+            }
+            StatusCode::UNPROCESSABLE_ENTITY => Err(DomainError::MemoPdfTooLarge),
             StatusCode::TOO_MANY_REQUESTS | StatusCode::SERVICE_UNAVAILABLE => {
                 Err(DomainError::Unavailable("memo PDF service is busy".into()))
             }

@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: EUPL-1.2
 
-use std::fmt::Write as _;
+use alkemio_domain::{MemoFlow, MemoListLevel, MemoMarkKind, MemoNodeKind, MemoRun, MemoSegment};
 
-use alkemio_domain::{MemoFlow, MemoMarkKind, MemoNodeKind, MemoRun, MemoSegment};
+use super::schema::{allowed_image_source, allowed_link};
 
 pub fn export(segments: &[MemoSegment]) -> String {
     let mut rendered = Vec::new();
@@ -54,31 +54,20 @@ fn flow(flow: &MemoFlow) -> String {
         let list = paragraph.list.last();
         if !out.is_empty() {
             out.push('\n');
-            if list.is_none() || !previous_list {
+            if list.is_none() || !previous_list || !paragraph.show_marker {
                 out.push('\n');
             }
         }
         let mut prefix = "> ".repeat(paragraph.quote_depth as usize);
-        if let Some(level) = list {
-            prefix.push_str(&"    ".repeat(paragraph.list.len() - 1));
+        if let Some((level, ancestors)) = paragraph.list.split_last() {
+            for ancestor in ancestors {
+                prefix.push_str(&" ".repeat(marker(ancestor).len().max(4)));
+            }
+            let marker = marker(level);
             if paragraph.show_marker {
-                match level.kind {
-                    MemoNodeKind::OrderedList => {
-                        let _ = write!(
-                            prefix,
-                            "{}. ",
-                            i64::from(level.start) + i64::from(level.index)
-                        );
-                    }
-                    MemoNodeKind::TaskList => prefix.push_str(if level.checked == Some(true) {
-                        "- [x] "
-                    } else {
-                        "- [ ] "
-                    }),
-                    _ => prefix.push_str("- "),
-                }
+                prefix.push_str(&marker);
             } else {
-                prefix.push_str("    ");
+                prefix.push_str(&" ".repeat(marker.len().max(4)));
             }
         }
         let mut text = match paragraph.kind {
@@ -100,7 +89,20 @@ fn flow(flow: &MemoFlow) -> String {
                 format!("{fence}{language}\n{code}\n{fence}")
             }
             MemoNodeKind::Divider => "---".into(),
-            _ => paragraph.runs.iter().map(render_run).collect::<String>(),
+            _ => {
+                let mut line_start = true;
+                paragraph
+                    .runs
+                    .iter()
+                    .map(|run| {
+                        render_run(
+                            run,
+                            paragraph.kind == MemoNodeKind::Heading,
+                            &mut line_start,
+                        )
+                    })
+                    .collect()
+            }
         };
         if paragraph.kind == MemoNodeKind::Heading {
             text = format!(
@@ -121,24 +123,51 @@ fn flow(flow: &MemoFlow) -> String {
     out
 }
 
-fn render_run(run: &MemoRun) -> String {
-    if run.attachment == Some(MemoNodeKind::Image) {
-        return format!(
-            "![{}](<{}>)",
-            escape(run.attributes.alt.as_deref().unwrap_or_default()),
-            destination(run.attributes.src.as_deref().unwrap_or_default())
-        );
+fn marker(level: &MemoListLevel) -> String {
+    match level.kind {
+        MemoNodeKind::OrderedList => {
+            format!("{}. ", i64::from(level.start) + i64::from(level.index))
+        }
+        MemoNodeKind::TaskList if level.checked == Some(true) => "- [x] ".into(),
+        MemoNodeKind::TaskList => "- [ ] ".into(),
+        _ => "- ".into(),
     }
-    if run.attachment.is_some() {
-        return match run.attachment {
-            Some(MemoNodeKind::Embed) => run.attributes.src.as_ref().map_or_else(
-                || "[Embedded content]".into(),
-                |src| format!("[Embedded content](<{}>)", destination(src)),
-            ),
+}
+
+fn render_run(run: &MemoRun, heading: bool, line_start: &mut bool) -> String {
+    if let Some(attachment) = run.attachment {
+        *line_start = false;
+        return match attachment {
+            MemoNodeKind::Image => {
+                let label = escape(
+                    run.attributes.alt.as_deref().unwrap_or_default(),
+                    &mut false,
+                );
+                match run
+                    .attributes
+                    .src
+                    .as_deref()
+                    .filter(|src| allowed_image_source(src))
+                {
+                    Some(src) => format!("![{label}](<{}>)", destination(src)),
+                    None if !label.is_empty() => label,
+                    None => "[Image]".into(),
+                }
+            }
+            MemoNodeKind::Embed => match run
+                .attributes
+                .src
+                .as_deref()
+                .filter(|src| allowed_link(src))
+            {
+                Some(src) => format!("[Embedded content](<{}>)", destination(src)),
+                None => "[Embedded content]".into(),
+            },
             _ => "[Unsupported content]".into(),
         };
     }
-    let mut text = escape(&run.text).replace('\u{2028}', "  \n");
+    let mut text =
+        escape(&run.text, line_start).replace('\u{2028}', if heading { "<br>" } else { "  \n" });
     for mark in run.marks.iter().rev() {
         text = match mark.kind {
             MemoMarkKind::Bold => format!("**{text}**"),
@@ -150,10 +179,10 @@ fn render_run(run: &MemoRun) -> String {
             }
             MemoMarkKind::Underline => format!("<u>{text}</u>"),
             MemoMarkKind::Highlight => format!("=={text}=="),
-            MemoMarkKind::Link => format!(
-                "[{text}](<{}>)",
-                destination(mark.href.as_deref().unwrap_or_default())
-            ),
+            MemoMarkKind::Link => match mark.href.as_deref().filter(|href| allowed_link(href)) {
+                Some(href) => format!("[{text}](<{}>)", destination(href)),
+                None => text,
+            },
         };
     }
     text
@@ -162,18 +191,31 @@ fn render_run(run: &MemoRun) -> String {
 fn destination(value: &str) -> String {
     value
         .replace(['\n', '\r'], "")
+        .replace('\\', "%5C")
         .replace('<', "%3C")
         .replace('>', "%3E")
+        .replace('&', "&amp;")
         .replace(' ', "%20")
 }
 
-fn escape(text: &str) -> String {
+fn escape(text: &str, line_start: &mut bool) -> String {
     let mut escaped = String::new();
     for ch in text.chars() {
-        if "\\`*_{}[]<>#+-.!~=".contains(ch) {
-            escaped.push('\\');
+        match ch {
+            ' ' if *line_start => escaped.push_str("&#32;"),
+            '\t' if *line_start => escaped.push_str("&#9;"),
+            '\u{2028}' => {
+                escaped.push(ch);
+                *line_start = true;
+            }
+            _ => {
+                if "\\\x60*_{}[]<>()#+-.!~=&".contains(ch) {
+                    escaped.push('\\');
+                }
+                escaped.push(ch);
+                *line_start = false;
+            }
         }
-        escaped.push(ch);
     }
     escaped
 }
@@ -186,4 +228,58 @@ fn longest_backtick_run(text: &str) -> usize {
         longest = longest.max(run);
     }
     longest
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::memo::Memo;
+    use yrs::{
+        Any, Doc, ReadTxn, Text, Transact, Xml, XmlElementPrelim, XmlFragment, XmlTextPrelim,
+    };
+
+    #[test]
+    fn markdown_keeps_list_paragraphs_and_heading_breaks_and_filters_destinations() {
+        let doc = Doc::new();
+        let root = doc.get_or_insert_xml_fragment("default");
+        {
+            let tx = &mut doc.transact_mut();
+            let heading = root.push_back(tx, XmlElementPrelim::empty("heading"));
+            heading.insert_attribute(tx, "level", 2);
+            heading.push_back(tx, XmlTextPrelim::new("One"));
+            heading.push_back(tx, XmlElementPrelim::empty("hardBreak"));
+            heading.push_back(tx, XmlTextPrelim::new("Two"));
+            let bullet = root.push_back(tx, XmlElementPrelim::empty("bulletList"));
+            let item = bullet.push_back(tx, XmlElementPrelim::empty("listItem"));
+            item.push_back(tx, XmlElementPrelim::empty("paragraph"))
+                .push_back(tx, XmlTextPrelim::new("First"));
+            item.push_back(tx, XmlElementPrelim::empty("paragraph"))
+                .push_back(tx, XmlTextPrelim::new("Second"));
+            let para = root.push_back(tx, XmlElementPrelim::empty("paragraph"));
+            let text = para.push_back(tx, XmlTextPrelim::new(""));
+            text.insert_with_attributes(
+                tx,
+                0,
+                "    1) literal",
+                [(
+                    "link".into(),
+                    Any::from_json(r#"{"href":"javascript:fixture"}"#).unwrap(),
+                )]
+                .into(),
+            );
+            let image = para.push_back(tx, XmlElementPrelim::empty("image"));
+            image.insert_attribute(tx, "src", "data:image/svg+xml,fixture");
+            image.insert_attribute(tx, "alt", "Image label");
+        }
+        let mut memo = Memo::default();
+        memo.apply(
+            &doc.transact()
+                .encode_state_as_update_v1(&Default::default()),
+        )
+        .unwrap();
+        let markdown = memo.markdown();
+        assert!(markdown.starts_with("## One<br>Two\n\n- First\n\n    Second\n\n"));
+        assert!(markdown.contains("&#32;&#32;&#32;&#32;1\\) literalImage label"));
+        assert!(!markdown.contains("javascript:"));
+        assert!(!markdown.contains("data:image"));
+    }
 }

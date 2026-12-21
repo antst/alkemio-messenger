@@ -89,6 +89,7 @@ pub(crate) struct State {
     pub(crate) retry: u64,
     pub(crate) due: Option<Instant>,
     restored_banner_until: Option<Instant>,
+    checkpoint_due: Option<Instant>,
 }
 
 impl DocumentSession {
@@ -136,6 +137,7 @@ impl DocumentSession {
                 retry: 0,
                 due: None,
                 restored_banner_until: None,
+                checkpoint_due: None,
             }),
             store,
             id,
@@ -186,6 +188,12 @@ impl DocumentSession {
                 "this memo session cannot be edited".into(),
             ));
         }
+        state.memo.require_revision(revision)?;
+        // The accepted edit may reference structs from any buffered remote update.
+        // Persist its causal base before changing the document or appending the edit.
+        if state.checkpoint_due.is_some() {
+            self.shared.checkpoint(&mut state, None)?;
+        }
         let updates = Arc::new(Mutex::new(Vec::new()));
         let subscription = {
             let updates = updates.clone();
@@ -195,7 +203,7 @@ impl DocumentSession {
                 .observe_update_v1(move |_, e| updates.lock().unwrap().push(e.update.clone()))
                 .map_err(protocol)?
         };
-        state.memo.command(revision, command)?;
+        let result = state.memo.command(revision, command);
         drop(subscription);
         let updates = std::mem::take(&mut *updates.lock().unwrap());
         if !updates.is_empty() {
@@ -207,7 +215,7 @@ impl DocumentSession {
         } else {
             self.shared.wake();
         }
-        Ok(())
+        result
     }
 
     pub fn selection(&self, revision: u64, selection: Option<MemoSelection>) -> DomainResult<()> {
@@ -217,11 +225,7 @@ impl DocumentSession {
                 "memo session is closed or ended".into(),
             ));
         }
-        if state.memo.revision() != revision {
-            return Err(DomainError::Unavailable(
-                "memo revision changed, pull current document".into(),
-            ));
-        }
+        state.memo.require_revision(revision)?;
         let State { memo, presence, .. } = &mut *state;
         presence.set_selection(selection, memo);
         memo.selection_boundary();
@@ -273,6 +277,16 @@ impl DocumentSession {
         Ok(())
     }
 
+    /// Releases an abandoned window even when its last edit failed local storage.
+    /// Accepted edits are already durable in the journal.
+    pub fn close_abandoned(&self) {
+        let mut state = self.shared.lock();
+        if state.phase != CollabPhase::Closed {
+            state.closing = true;
+            self.shared.wake();
+        }
+    }
+
     /// Retakes a window's existing session while it is draining.
     pub fn reopen(&self) -> bool {
         let mut state = self.shared.lock();
@@ -321,6 +335,7 @@ impl DocumentSession {
         state.volatile = None;
         state.restored_through = None;
         state.restored_banner_until = None;
+        state.checkpoint_due = None;
         state.cached_writable = false;
         state.read_reason = None;
         state.save = CollabSaveState::Unconfirmed;
@@ -334,9 +349,7 @@ impl DocumentSession {
 
 impl Drop for DocumentSession {
     fn drop(&mut self) {
-        // The accepted edits have already been journaled. If a failed local write
-        // still needs recovery, keep the in-memory copy until runtime cancellation.
-        let _ = self.close();
+        self.close_abandoned();
     }
 }
 
@@ -382,6 +395,10 @@ impl State {
             })
             .into_iter()
             .chain(self.restored_banner_until)
+            .chain(
+                self.checkpoint_due
+                    .filter(|_| matches!(self.phase, CollabPhase::Live | CollabPhase::Draining)),
+            )
             .chain(self.barrier.as_ref().map(|barrier| barrier.deadline))
     }
 
@@ -432,7 +449,18 @@ impl Shared {
         Ok(())
     }
 
-    fn checkpoint(&self, state: &State, through: Option<u64>) -> DomainResult<()> {
+    fn apply_remote(&self, state: &mut State, bytes: &[u8]) -> DomainResult<()> {
+        if state.memo.apply_remote(bytes)? {
+            // Use the existing save interval as a batch window. Ongoing traffic
+            // keeps the first deadline so the offline cache still makes progress.
+            state
+                .checkpoint_due
+                .get_or_insert_with(|| Instant::now() + SAVE_DEBOUNCE);
+        }
+        Ok(())
+    }
+
+    fn checkpoint(&self, state: &mut State, through: Option<u64>) -> DomainResult<()> {
         if state.volatile.is_some() {
             return Err(DomainError::Storage(
                 "memo has an edit that has not been journaled".into(),
@@ -443,7 +471,9 @@ impl Shared {
             &state.memo.encode(),
             state.cached_writable,
             through,
-        )
+        )?;
+        state.checkpoint_due = None;
+        Ok(())
     }
 
     pub(crate) fn handle(&self, state: &mut State, frame: Frame) -> DomainResult<Incoming> {
@@ -458,7 +488,9 @@ impl Shared {
                     "read" => false,
                     _ => return Err(protocol("unknown collaboration admission mode")),
                 });
-                state.cached_writable = state.admitted == Some(true);
+                let writable = state.admitted == Some(true);
+                let access_changed = state.cached_writable != writable;
+                state.cached_writable = writable;
                 if matches!(
                     state.banner,
                     Some(CollabBanner::RoomFull | CollabBanner::Offline)
@@ -473,7 +505,10 @@ impl Shared {
                     });
                 }
                 state.phase = CollabPhase::Loading;
-                self.checkpoint(state, None)?;
+                if access_changed {
+                    // Record revocation before exposing any new offline edits.
+                    self.checkpoint(state, None)?;
+                }
                 let vector = state.memo.doc.transact().state_vector();
                 send(wire::sync(SyncMessage::SyncStep1(vector)))
             }
@@ -495,8 +530,7 @@ impl Shared {
                     return Err(protocol("sync before collaboration admission"));
                 }
                 if state.phase == CollabPhase::Loading {
-                    state.memo.apply(&bytes)?;
-                    self.checkpoint(state, None)?;
+                    self.apply_remote(state, &bytes)?;
                     if state.admitted == Some(false)
                         && self.intent == DocumentIntent::Edit
                         && state.has_edits()
@@ -520,8 +554,7 @@ impl Shared {
                         return send(frame);
                     }
                 } else {
-                    state.memo.apply(&bytes)?;
-                    self.checkpoint(state, None)?;
+                    self.apply_remote(state, &bytes)?;
                 }
                 Ok(Incoming::Continue)
             }
@@ -529,8 +562,7 @@ impl Shared {
                 if state.admitted.is_none() {
                     return Err(protocol("update before collaboration admission"));
                 }
-                state.memo.apply(&bytes)?;
-                self.checkpoint(state, None)?;
+                self.apply_remote(state, &bytes)?;
                 Ok(Incoming::Continue)
             }
             Frame::Awareness(update) => {
@@ -571,8 +603,15 @@ impl Shared {
                                 if state.closing {
                                     return Ok(Incoming::Finish);
                                 }
-                                // Explicit retry or a subsequent edit may request a new barrier.
-                                // A server failure can be permanent for this connection.
+                                // server-go's durability protocol puts lost-frame and
+                                // poisoned-session outcomes in the error string.
+                                if matches!(
+                                    msg.error.as_str(),
+                                    "an earlier update from this session was rejected; resync before requesting durability"
+                                        | "a previous update from this session was not accepted"
+                                ) {
+                                    return Ok(Incoming::Reconnect);
+                                }
                             }
                         }
                     }
@@ -695,6 +734,12 @@ impl Shared {
             }
         }
         let close = state.closing && (!write || !state.has_edits() && state.barrier.is_none());
+        if state
+            .checkpoint_due
+            .is_some_and(|due| close || due <= Instant::now())
+        {
+            self.checkpoint(state, None)?;
+        }
         if close {
             frames.extend(state.leave());
         } else {

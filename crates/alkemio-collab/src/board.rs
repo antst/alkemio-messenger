@@ -161,7 +161,7 @@ impl Board {
         fields(&self.deletions, &self.doc.transact())
     }
 
-    pub fn create(&mut self, id: &str, values: Fields) -> DomainResult<()> {
+    pub fn create(&mut self, id: &str, values: Fields, now_ms: u64) -> DomainResult<()> {
         if id.is_empty() || self.elements.contains_key(&self.doc.transact(), id) {
             return Err(protocol(
                 "whiteboard element id is empty or already present",
@@ -181,10 +181,16 @@ impl Board {
             map.insert(&mut tx, "id", id);
             map.insert(&mut tx, "boundElements", MapPrelim::default());
             map.insert(&mut tx, "isDeleted", true);
+            self.deletions
+                .insert(&mut tx, id, Any::Number(now_ms as f64));
             map
         };
         self.history.reset();
-        map.insert(&mut self.doc.transact_mut_with(LOCAL), "isDeleted", false);
+        {
+            let mut tx = self.doc.transact_mut_with(LOCAL);
+            map.insert(&mut tx, "isDeleted", false);
+            self.deletions.remove(&mut tx, id);
+        }
         self.history.reset();
         Ok(())
     }

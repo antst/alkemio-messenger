@@ -1003,27 +1003,38 @@ async fn memo_pdf_uses_bearer_only_and_returns_server_bytes() {
     ))
     .unwrap();
     let server = tokio::spawn(async move {
-        let (mut socket, _) = listener.accept().await.unwrap();
-        let mut request = Vec::new();
-        let mut buf = [0; 1024];
-        while !request.ends_with(b"\r\n\r\n") {
-            let count = socket.read(&mut buf).await.unwrap();
-            assert!(count > 0);
-            request.extend_from_slice(&buf[..count]);
+        for (status, mime, body) in [
+            ("200 OK", "application/pdf", "%PDF-1.7"),
+            ("200 OK", "text/html", "%PDF-1.7"),
+            ("200 OK", "application/pdf", "not a PDF"),
+            ("422 Unprocessable Entity", "application/json", "{}"),
+        ] {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            let mut buf = [0; 1024];
+            while !request.ends_with(b"\r\n\r\n") {
+                let count = socket.read(&mut buf).await.unwrap();
+                assert!(count > 0);
+                request.extend_from_slice(&buf[..count]);
+            }
+            let request = String::from_utf8(request).unwrap();
+            assert_eq!(
+                request.lines().next().unwrap(),
+                format!("GET /api/private/rest/document/{id}/pdf HTTP/1.1")
+            );
+            assert!(
+                request
+                    .lines()
+                    .any(|line| line.split_once(": ").is_some_and(|(key, value)| {
+                        key.eq_ignore_ascii_case("authorization") && value == "Bearer fixture-token"
+                    }))
+            );
+            let response = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len(),
+            );
+            socket.write_all(response.as_bytes()).await.unwrap();
         }
-        let request = String::from_utf8(request).unwrap();
-        assert_eq!(
-            request.lines().next().unwrap(),
-            format!("GET /api/private/rest/document/{id}/pdf HTTP/1.1")
-        );
-        assert!(
-            request
-                .lines()
-                .any(|line| line.split_once(": ").is_some_and(|(key, value)| {
-                    key.eq_ignore_ascii_case("authorization") && value == "Bearer fixture-token"
-                }))
-        );
-        socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/pdf\r\nContent-Length: 8\r\nConnection: close\r\n\r\n%PDF-1.7").await.unwrap();
     });
     let client = AlkemioGraphqlClient::new(
         reqwest::Client::new(),
@@ -1031,5 +1042,15 @@ async fn memo_pdf_uses_bearer_only_and_returns_server_bytes() {
         Arc::new(StaticToken("fixture-token".into())),
     );
     assert_eq!(client.memo_pdf(DocumentId(id)).await.unwrap(), b"%PDF-1.7");
+    for _ in 0..2 {
+        assert!(matches!(
+            client.memo_pdf(DocumentId(id)).await,
+            Err(DomainError::Protocol(_))
+        ));
+    }
+    assert!(matches!(
+        client.memo_pdf(DocumentId(id)).await,
+        Err(DomainError::MemoPdfTooLarge)
+    ));
     server.await.unwrap();
 }

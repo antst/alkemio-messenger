@@ -95,6 +95,9 @@ impl From<DomainError> for FfiError {
             DomainError::InvalidId(message) | DomainError::InvalidConfig(message) => {
                 Self::InvalidArgument { message }
             }
+            DomainError::MemoPdfTooLarge => Self::InvalidArgument {
+                message: err.to_string(),
+            },
             DomainError::Unauthenticated(message) => Self::Unauthenticated { message },
             DomainError::SecondFactorRequired => Self::SecondFactorRequired,
             DomainError::Forbidden(message) => Self::Forbidden { message },

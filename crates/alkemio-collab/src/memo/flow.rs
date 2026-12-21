@@ -75,6 +75,19 @@ fn block(
     flow: &mut MemoFlow,
     tx: &impl ReadTxn,
 ) {
+    if path.len() > schema::MAX_XML_DEPTH {
+        append(
+            flow,
+            path,
+            Unsupported,
+            Default::default(),
+            vec![attachment(Unsupported, Default::default())],
+            quote,
+            list,
+            marker,
+        );
+        return;
+    }
     let XmlOut::Element(node) = node else {
         append(
             flow,

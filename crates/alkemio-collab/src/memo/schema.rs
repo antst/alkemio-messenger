@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: EUPL-1.2
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -10,13 +11,37 @@ use url::Url;
 use yrs::types::Attrs;
 use yrs::{
     Any, Out, ReadTxn, Text, TransactionMut, Xml, XmlElementPrelim, XmlElementRef, XmlFragment,
-    XmlTextPrelim, XmlTextRef,
+    XmlOut, XmlTextPrelim, XmlTextRef,
 };
 
 use super::utf16_len;
 use crate::protocol;
 
 use MemoNodeKind::*;
+
+// Match server-go's Memo renderer depth budget. Native projection folds excess
+// remote nesting into an unsupported block and leaves the Yjs subtree intact.
+pub const MAX_XML_DEPTH: usize = 32;
+
+pub fn normalize_code_text(text: &str) -> Cow<'_, str> {
+    if text.contains(['\u{2028}', '\r']) {
+        Cow::Owned(text.replace("\r\n", "\n").replace(['\u{2028}', '\r'], "\n"))
+    } else {
+        Cow::Borrowed(text)
+    }
+}
+
+pub fn check_subtree_depth(node: XmlOut, tx: &impl ReadTxn, depth: usize) -> DomainResult<()> {
+    if depth > MAX_XML_DEPTH {
+        return Err(protocol("memo XML exceeds the editable nesting depth"));
+    }
+    if let XmlOut::Element(node) = node {
+        for child in node.children(tx) {
+            check_subtree_depth(child, tx, depth + 1)?;
+        }
+    }
+    Ok(())
+}
 
 pub fn name(kind: MemoNodeKind) -> &'static str {
     match kind {
@@ -83,21 +108,8 @@ pub fn mark_attrs(mark: &MemoMark, enabled: bool) -> DomainResult<(Arc<str>, Any
             .href
             .as_deref()
             .ok_or_else(|| protocol("link requires an address"))?;
-        let url = Url::parse(href).map_err(|_| protocol("invalid memo link"))?;
-        if !matches!(
-            url.scheme(),
-            "http"
-                | "https"
-                | "ftp"
-                | "ftps"
-                | "mailto"
-                | "tel"
-                | "callto"
-                | "sms"
-                | "cid"
-                | "xmpp"
-        ) {
-            return Err(protocol("unsupported memo link scheme"));
+        if !allowed_link(href) {
+            return Err(protocol("unsupported memo link address or scheme"));
         }
         attrs.extend([
             ("href".into(), Any::from(href)),
@@ -116,6 +128,31 @@ pub fn mark_attrs(mark: &MemoMark, enabled: bool) -> DomainResult<(Arc<str>, Any
             Any::Null
         },
     ))
+}
+
+pub fn allowed_link(value: &str) -> bool {
+    !value.contains(['\\', '\r', '\n', '\t'])
+        && Url::parse(value).is_ok_and(|url| {
+            matches!(
+                url.scheme(),
+                "http"
+                    | "https"
+                    | "ftp"
+                    | "ftps"
+                    | "mailto"
+                    | "tel"
+                    | "callto"
+                    | "sms"
+                    | "cid"
+                    | "xmpp"
+            )
+        })
+}
+
+pub fn allowed_image_source(value: &str) -> bool {
+    !value.contains(['\\', '\r', '\n'])
+        && (value.starts_with("/api/files/")
+            || Url::parse(value).is_ok_and(|url| matches!(url.scheme(), "http" | "https")))
 }
 
 pub fn read_marks(attrs: Option<&Attrs>) -> Vec<MemoMark> {
@@ -263,7 +300,13 @@ impl Node {
     }
 }
 
-pub fn parse_nodes(nodes: Vec<MemoNode>) -> DomainResult<Vec<Node>> {
+pub fn parse_nodes(nodes: Vec<MemoNode>, parent_depth: usize) -> DomainResult<Vec<Node>> {
+    if nodes
+        .iter()
+        .any(|node| node.depth as usize >= MAX_XML_DEPTH.saturating_sub(parent_depth))
+    {
+        return Err(protocol("memo XML exceeds the editable nesting depth"));
+    }
     fn parse(
         depth: u32,
         nodes: &mut std::iter::Peekable<impl Iterator<Item = MemoNode>>,
@@ -277,7 +320,12 @@ pub fn parse_nodes(nodes: Vec<MemoNode>) -> DomainResult<Vec<Node>> {
                 return Err(protocol("invalid memo node depth"));
             }
             let node = nodes.next().unwrap();
-            let children = parse(depth + 1, nodes)?;
+            let mut children = parse(depth + 1, nodes)?;
+            if node.kind == CodeBlock {
+                for run in children.iter_mut().flat_map(|child| &mut child.runs) {
+                    run.text = normalize_code_text(&run.text).into_owned();
+                }
+            }
             let node = Node {
                 kind: node.kind,
                 attrs: node.attributes,
@@ -313,6 +361,9 @@ fn validate_node(node: &Node) -> DomainResult<()> {
             return Err(protocol("memo text requires nonempty text runs"));
         }
         for run in &node.runs {
+            if run.marks.len() > 1 && run.marks.iter().any(|mark| mark.kind == MemoMarkKind::Code) {
+                return Err(protocol("memo inline code excludes other marks"));
+            }
             let mut used = Vec::new();
             for mark in &run.marks {
                 if used.contains(&mark.kind) {
@@ -354,10 +405,7 @@ fn validate_node(node: &Node) -> DomainResult<()> {
             return Err(protocol("memo image requires a source"));
         };
         // server-go's memo image contract allows bounded file references and HTTP(S) sources.
-        let absolute = Url::parse(src).is_ok_and(|url| matches!(url.scheme(), "http" | "https"));
-        if src.len() > 2048
-            || !(absolute || src.starts_with("/api/files/") && !src.contains(['\\', '\r', '\n']))
-        {
+        if src.len() > 2048 || !allowed_image_source(src) {
             return Err(protocol("invalid memo image source"));
         }
     }
@@ -372,9 +420,24 @@ fn validate_node(node: &Node) -> DomainResult<()> {
     Ok(())
 }
 
+/// Yrs 0.26 XML insertion at zero leaves both origins unset, so peers can
+/// order the new node after the existing root content by client ID. Use the
+/// same branch's indexed sequence to capture the right origin explicitly.
+pub fn insert_xml<V: yrs::types::xml::XmlPrelim>(
+    parent: &impl XmlFragment,
+    tx: &mut TransactionMut<'_>,
+    index: u32,
+    value: V,
+) -> V::Return {
+    use yrs::Array;
+    let fragment = yrs::XmlFragmentRef::from(yrs::branch::BranchPtr::from(parent.as_ref()));
+    let sequence: &yrs::ArrayRef = fragment.as_ref();
+    sequence.insert(tx, index, value)
+}
+
 pub fn insert(parent: &impl XmlFragment, tx: &mut TransactionMut<'_>, index: u32, node: &Node) {
     if node.kind == Text {
-        let text = parent.insert(tx, index, XmlTextPrelim::new(""));
+        let text = insert_xml(parent, tx, index, XmlTextPrelim::new(""));
         let mut offset = 0;
         for run in &node.runs {
             let attrs = run
@@ -387,11 +450,11 @@ pub fn insert(parent: &impl XmlFragment, tx: &mut TransactionMut<'_>, index: u32
         }
         return;
     }
-    let el = parent.insert(tx, index, XmlElementPrelim::empty(name(node.kind)));
+    let el = insert_xml(parent, tx, index, XmlElementPrelim::empty(name(node.kind)));
     let a = &node.attrs;
     let attrs: Vec<(&str, Any)> = match node.kind {
-        Heading => vec![("level", Any::from(a.level.unwrap()))],
-        OrderedList => vec![("start", Any::from(a.start.unwrap_or(1)))],
+        Heading => vec![("level", Any::Number(f64::from(a.level.unwrap())))],
+        OrderedList => vec![("start", Any::Number(f64::from(a.start.unwrap_or(1))))],
         CodeBlock => a
             .language
             .iter()
@@ -399,13 +462,20 @@ pub fn insert(parent: &impl XmlFragment, tx: &mut TransactionMut<'_>, index: u32
             .collect(),
         TableCell | TableHeader => {
             let mut pairs = vec![
-                ("colspan", Any::from(a.colspan.unwrap_or(1))),
-                ("rowspan", Any::from(a.rowspan.unwrap_or(1))),
+                ("colspan", Any::Number(f64::from(a.colspan.unwrap_or(1)))),
+                ("rowspan", Any::Number(f64::from(a.rowspan.unwrap_or(1)))),
             ];
             if !a.colwidth.is_empty() {
                 pairs.push((
                     "colwidth",
-                    Any::Array(a.colwidth.iter().copied().map(Any::from).collect()),
+                    Any::Array(
+                        a.colwidth
+                            .iter()
+                            .copied()
+                            .map(f64::from)
+                            .map(Any::Number)
+                            .collect(),
+                    ),
                 ));
             }
             pairs
@@ -420,7 +490,7 @@ pub fn insert(parent: &impl XmlFragment, tx: &mut TransactionMut<'_>, index: u32
             pairs.extend(
                 [("width", a.width), ("height", a.height)]
                     .into_iter()
-                    .filter_map(|(key, value)| Some((key, Any::from(value?)))),
+                    .filter_map(|(key, value)| Some((key, Any::Number(f64::from(value?))))),
             );
             pairs
         }

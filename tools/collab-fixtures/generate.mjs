@@ -5,6 +5,8 @@ import * as Y from 'yjs';
 import * as encoding from 'lib0/encoding';
 import * as sync from 'y-protocols/sync';
 import * as awareness from 'y-protocols/awareness';
+import { splitBlock } from '@tiptap/pm/commands';
+import { EditorState, TextSelection } from '@tiptap/pm/state';
 import { getSchema } from '@tiptap/core';
 import StarterKit from '@tiptap/starter-kit';
 import Image from '@tiptap/extension-image';
@@ -17,7 +19,7 @@ import { TableHeader } from '@tiptap/extension-table-header';
 import TaskList from '@tiptap/extension-task-list';
 import TaskItem from '@tiptap/extension-task-item';
 import { initProseMirrorDoc, prosemirrorJSONToYXmlFragment } from '@tiptap/y-tiptap';
-import { elementToYMap, writeAssetLocators, writeAppState, writeChangedKeys, yMapToElement } from '@excalidraw-yjs/element/headless';
+import { decodeSnapshot, elementToYMap, writeAssetLocators, writeAppState, writeChangedKeys, yMapToElement } from '@excalidraw-yjs/element/headless';
 import { generateKeyBetween } from 'fractional-indexing';
 
 const extensions = [
@@ -96,6 +98,31 @@ if (process.argv[2] === '--verify-rust') {
   assert.deepEqual(Y.encodeStateAsUpdate(doc), before, 'TipTap modified the Yjs tree');
   assert.match(pm.textContent, /Collaboration web/);
   assert.match(pm.textContent, /Rust/);
+  const source = initProseMirrorDoc(memo.getXmlFragment('default'), schema).doc;
+  for (const [position, file] of [[1, 'heading-start.v1'], [7, 'heading-middle.v1'], [14, 'heading-end.v1']]) {
+    const state = EditorState.create({ doc: source, selection: TextSelection.create(source, position) });
+    let expected;
+    assert.equal(splitBlock(state, tr => { expected = tr.doc; }), true);
+    const actual = initProseMirrorDoc(receive(file).getXmlFragment('default'), schema).doc;
+    actual.check();
+    assert.deepEqual(actual.toJSON(), expected.toJSON());
+  }
+  const edited = receive('memo-edits.v1').getXmlFragment('default');
+  const level = edited.get(0).getAttribute('level');
+  const start = edited.get(2).getAttribute('start');
+  const cellAttrs = edited.get(5).get(0).get(1).getAttributes();
+  assert.equal(level, 4);
+  assert.equal(start, -2);
+  assert.equal(cellAttrs.colspan, 1);
+  assert.equal(cellAttrs.rowspan, 1);
+  assert.deepEqual(cellAttrs.colwidth, [120]);
+  const editedPM = initProseMirrorDoc(edited, schema).doc;
+  editedPM.check();
+  assert.equal(editedPM.child(4).textContent, 'alpha\nbeta\ngamma');
+  assert.match(editedPM.child(5).textContent, /Cell updated/);
+  const marks = initProseMirrorDoc(receive('memo-marks.v1').getXmlFragment('default'), schema).doc;
+  marks.check();
+  assert.deepEqual(marks.firstChild.lastChild.marks.map(mark => mark.type.name), ['code']);
   const boardDoc = receive('board-rust.v1');
   const rect = yMapToElement(boardDoc.getMap('elements').get('rect'));
   assert.equal(rect.futureFlag, 'retain');
@@ -104,6 +131,16 @@ if (process.argv[2] === '--verify-rust') {
   assert.deepEqual(rect.boundElements, [{ id: 'caption', type: 'text' }]);
   assert.equal(boardDoc.getMap('elements').get('native').get('isDeleted'), true);
   assert.deepEqual(boardDoc.getMap('appState').toJSON(), board.getMap('appState').toJSON());
+
+  const hydrated = decodeSnapshot(Y.encodeStateAsUpdateV2(boardDoc)).elements;
+  for (const id of ['rect', 'native']) {
+    const liveElement = hydrated.find(element => element.id === id);
+    assert.equal(boardDoc.getMap('elements').get(id).has('version'), false);
+    assert.equal(boardDoc.getMap('elements').get(id).has('versionNonce'), false);
+    assert.equal(typeof liveElement.version, 'number');
+    assert.equal(typeof liveElement.versionNonce, 'number');
+  }
+  assert.equal(hydrated.find(element => element.id === 'native').updated, 1700000000000);
 
   // Confirm why the native write guard is needed against this exact web stack.
   const malformed = new Y.Doc().getXmlFragment('default');

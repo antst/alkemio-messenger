@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: EUPL-1.2
 
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use alkemio_core::{CoreEvent, CoreEventReceiver, MemoSession};
 use alkemio_domain::*;
 
-use crate::{CppAlkemioClient, ffi::*};
+use crate::{CppAlkemioClient, ffi::*, map_error, no_error};
 
 impl From<DocumentKind> for CppDocumentKind {
     fn from(value: DocumentKind) -> Self {
@@ -680,19 +680,32 @@ fn document_id(id: &str) -> DomainResult<DocumentId> {
         .map_err(|_| invalid("invalid document identifier"))
 }
 
-pub struct CppDocumentEvents(tokio::sync::Mutex<CoreEventReceiver>);
+pub struct CppDocumentEvents(Option<tokio::sync::Mutex<CoreEventReceiver>>);
 
-pub struct CppMemoSession {
-    session: Arc<MemoSession>,
-    previous_snapshot: Mutex<Option<MemoSnapshot>>,
+pub struct CppMemoSession(Option<Arc<MemoSession>>);
+
+fn value_or_error<T>(result: DomainResult<T>, empty: impl FnOnce() -> T) -> (T, CppError) {
+    match result {
+        Ok(value) => (value, no_error()),
+        Err(error) => (empty(), map_error(error)),
+    }
+}
+
+impl From<DomainResult<()>> for CppUnitResult {
+    fn from(result: DomainResult<()>) -> Self {
+        Self {
+            error: result.err().map_or_else(no_error, map_error),
+        }
+    }
 }
 
 impl CppAlkemioClient {
-    pub fn subscribe_document_events(&self) -> DomainResult<Box<CppDocumentEvents>> {
-        let receiver = self.engine.try_subscribe()?;
-        Ok(Box::new(CppDocumentEvents(tokio::sync::Mutex::new(
-            receiver,
-        ))))
+    pub fn subscribe_document_events(&self) -> CppDocumentEventsResult {
+        let (receiver, error) = value_or_error(self.engine.try_subscribe().map(Some), || None);
+        CppDocumentEventsResult {
+            events: Box::new(CppDocumentEvents(receiver.map(tokio::sync::Mutex::new))),
+            error,
+        }
     }
 
     pub fn wait_document_change(
@@ -701,60 +714,71 @@ impl CppAlkemioClient {
         timeout_ms: u32,
     ) -> CppDocumentChange {
         use tokio::sync::broadcast::error::RecvError;
+        let closed = || CppDocumentChange {
+            session: None.into(),
+            refresh_all: false,
+            closed: true,
+        };
+        let Some(events) = &events.0 else {
+            return closed();
+        };
+        let mut shutdown = self.shutdown_tx.subscribe();
         self.rt.block_on(async {
-            let empty = || CppDocumentChange {
-                session: None.into(),
-                refresh_all: false,
-            };
-            tokio::time::timeout(
-                std::time::Duration::from_millis(u64::from(timeout_ms)),
-                async {
-                    let mut events = events.0.lock().await;
-                    loop {
-                        match events.recv().await {
-                            Ok(CoreEvent::DocumentChanged { session_id }) => {
-                                return CppDocumentChange {
-                                    session: Some(session_id.to_string()).into(),
-                                    refresh_all: false,
-                                };
-                            }
-                            Err(RecvError::Lagged(_)) => {
-                                return CppDocumentChange {
-                                    session: None.into(),
-                                    refresh_all: true,
-                                };
-                            }
-                            Err(RecvError::Closed) => return empty(),
-                            _ => {}
+            let read = async {
+                let mut events = events.lock().await;
+                loop {
+                    match events.recv().await {
+                        Ok(CoreEvent::DocumentChanged { session_id }) => {
+                            return CppDocumentChange {
+                                session: Some(session_id.to_string()).into(), refresh_all: false, closed: false,
+                            };
                         }
+                        Err(RecvError::Lagged(_)) => return CppDocumentChange {
+                            session: None.into(), refresh_all: true, closed: false,
+                        },
+                        Err(RecvError::Closed) => return closed(),
+                        _ => {}
                     }
-                },
-            )
-            .await
-            .unwrap_or_else(|_| empty())
+                }
+            };
+            tokio::select! {
+                biased;
+                _ = shutdown.wait_for(|&stop| stop) => closed(),
+                result = tokio::time::timeout(std::time::Duration::from_millis(u64::from(timeout_ms)), read) => {
+                    result.unwrap_or_else(|_| CppDocumentChange { session: None.into(), refresh_all: false, closed: false })
+                }
+            }
         })
     }
 
-    pub fn document_info(&self, id: &str) -> DomainResult<CppDocumentInfo> {
-        self.rt
-            .block_on(self.engine.document_info(document_id(id)?))
-            .map(Into::into)
+    pub fn document_info(&self, id: &str) -> CppDocumentInfoResult {
+        let result = document_id(id).and_then(|id| self.rt.block_on(self.engine.document_info(id)));
+        let (value, error) = value_or_error(result, || None);
+        CppDocumentInfoResult {
+            value: value.into(),
+            error,
+        }
     }
 
-    pub fn resolve_document_link(&self, url: &str) -> DomainResult<CppDocumentInfo> {
-        self.rt
-            .block_on(self.engine.resolve_document_link(url))
-            .map(Into::into)
+    pub fn resolve_document_link(&self, url: &str) -> CppDocumentInfoResult {
+        let result = self.rt.block_on(self.engine.resolve_document_link(url));
+        let (value, error) = value_or_error(result, || None);
+        CppDocumentInfoResult {
+            value: value.into(),
+            error,
+        }
     }
 
-    pub fn rename_document(&self, id: &str, title: &str) -> DomainResult<()> {
-        self.rt
-            .block_on(self.engine.rename_document(document_id(id)?, title))
+    pub fn rename_document(&self, id: &str, title: &str) -> CppUnitResult {
+        document_id(id)
+            .and_then(|id| self.rt.block_on(self.engine.rename_document(id, title)))
+            .into()
     }
 
-    pub fn delete_document(&self, id: &str) -> DomainResult<()> {
-        self.rt
-            .block_on(self.engine.delete_document(document_id(id)?))
+    pub fn delete_document(&self, id: &str) -> CppUnitResult {
+        document_id(id)
+            .and_then(|id| self.rt.block_on(self.engine.delete_document(id)))
+            .into()
     }
 
     pub fn open_memo(
@@ -762,68 +786,106 @@ impl CppAlkemioClient {
         id: &str,
         intent: CppDocumentIntent,
         identity: CppCollabIdentity,
-    ) -> DomainResult<Box<CppMemoSession>> {
-        let session = self.rt.block_on(self.engine.open_memo(
-            document_id(id)?,
-            intent.try_into()?,
-            identity.into(),
-        ))?;
-        Ok(Box::new(CppMemoSession {
-            session,
-            previous_snapshot: Mutex::new(None),
-        }))
+    ) -> CppMemoOpenResult {
+        let result = self.rt.block_on(async {
+            self.engine
+                .open_memo(document_id(id)?, intent.try_into()?, identity.into())
+                .await
+        });
+        let (session, error) = value_or_error(result.map(Some), || None);
+        CppMemoOpenResult {
+            memo: Box::new(CppMemoSession(session)),
+            error,
+        }
     }
 
-    pub fn persist_memo(&self, memo: &CppMemoSession) -> DomainResult<()> {
-        self.rt.block_on(memo.session.persist())
+    pub fn persist_memo(&self, memo: &CppMemoSession) -> CppUnitResult {
+        memo.window()
+            .and_then(|window| self.rt.block_on(window.persist()))
+            .into()
     }
 
-    pub fn export_memo_pdf(&self, memo: &CppMemoSession) -> DomainResult<Vec<u8>> {
-        self.rt.block_on(memo.session.export_pdf())
+    pub fn export_memo_pdf(&self, memo: &CppMemoSession) -> CppMemoPdfResult {
+        let result = memo
+            .window()
+            .and_then(|window| self.rt.block_on(window.export_pdf()));
+        let (value, error) = value_or_error(result, Vec::new);
+        CppMemoPdfResult { value, error }
     }
 }
 
 impl CppMemoSession {
+    fn window(&self) -> DomainResult<&MemoSession> {
+        self.0
+            .as_deref()
+            .ok_or_else(|| DomainError::Unavailable("the memo window did not open".into()))
+    }
+
+    fn command(&self, revision: u64, command: MemoCommand) -> CppUnitResult {
+        self.window()
+            .and_then(|window| window.command(revision, command))
+            .into()
+    }
+
     pub fn session_id(&self) -> String {
-        self.session.id().to_string()
+        self.0
+            .as_ref()
+            .map_or_else(String::new, |window| window.id().to_string())
     }
 
     pub fn document_id(&self) -> String {
-        self.session.document_id().0.to_string()
+        self.0
+            .as_ref()
+            .map_or_else(String::new, |window| window.document_id().0.to_string())
     }
 
-    pub fn status(&self) -> DomainResult<CppCollabStatus> {
-        self.session.status().map(Into::into)
+    pub fn status(&self) -> CppCollabStatusResult {
+        let (value, error) = value_or_error(self.window().and_then(MemoSession::status), || {
+            CollabStatus {
+                phase: CollabPhase::Closed,
+                save: CollabSaveState::Unconfirmed,
+                banner: None,
+                editable: false,
+                view_only: false,
+                has_unsaved_edits: false,
+                users: 0,
+            }
+        });
+        CppCollabStatusResult {
+            value: value.into(),
+            error,
+        }
     }
 
-    pub fn snapshot(&self) -> DomainResult<CppMemoSnapshot> {
-        let mut previous = self
-            .previous_snapshot
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let snapshot = self.session.snapshot()?;
-        *previous = Some(snapshot.clone());
-        Ok(snapshot.into())
+    pub fn snapshot(&self) -> CppMemoSnapshotResult {
+        let (value, error) = value_or_error(
+            self.window().and_then(MemoSession::snapshot),
+            MemoSnapshot::default,
+        );
+        CppMemoSnapshotResult {
+            value: value.into(),
+            error,
+        }
     }
 
-    pub fn take_changes(&self) -> DomainResult<CppMemoChanges> {
-        let mut previous = self
-            .previous_snapshot
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let empty = MemoSnapshot::default();
-        let (snapshot, changes) = self.session.changes(previous.as_ref().unwrap_or(&empty))?;
-        *previous = Some(snapshot);
-        Ok(changes.into())
+    pub fn take_changes(&self) -> CppMemoChangesResult {
+        let (value, error) =
+            value_or_error(self.window().and_then(MemoSession::take_changes), || {
+                MemoChanges {
+                    revision: 0,
+                    patches: vec![],
+                    can_undo: false,
+                    can_redo: false,
+                }
+            });
+        CppMemoChangesResult {
+            value: value.into(),
+            error,
+        }
     }
 
-    pub fn replace(
-        &self,
-        revision: u64,
-        range: CppMemoSelection,
-        text: String,
-    ) -> DomainResult<()> {
-        self.session.command(
+    pub fn replace(&self, revision: u64, range: CppMemoSelection, text: String) -> CppUnitResult {
+        self.command(
             revision,
             MemoCommand::Replace {
                 range: range.into(),
@@ -838,19 +900,22 @@ impl CppMemoSession {
         range: CppMemoSelection,
         mark: CppMemoMark,
         enabled: bool,
-    ) -> DomainResult<()> {
-        self.session.command(
-            revision,
-            MemoCommand::Format {
-                range: range.into(),
-                mark: mark.try_into()?,
-                enabled,
-            },
-        )
+    ) -> CppUnitResult {
+        match mark.try_into() {
+            Ok(mark) => self.command(
+                revision,
+                MemoCommand::Format {
+                    range: range.into(),
+                    mark,
+                    enabled,
+                },
+            ),
+            Err(error) => Err(error).into(),
+        }
     }
 
-    pub fn split(&self, revision: u64, point: CppMemoPoint) -> DomainResult<()> {
-        self.session.command(
+    pub fn split(&self, revision: u64, point: CppMemoPoint) -> CppUnitResult {
+        self.command(
             revision,
             MemoCommand::Split {
                 point: point.into(),
@@ -865,58 +930,69 @@ impl CppMemoSession {
         index: u32,
         delete: u32,
         nodes: Vec<CppMemoNode>,
-    ) -> DomainResult<()> {
-        let nodes = nodes
+    ) -> CppUnitResult {
+        match nodes
             .into_iter()
             .map(TryInto::try_into)
-            .collect::<DomainResult<_>>()?;
-        self.session.command(
-            revision,
-            MemoCommand::Splice {
-                parent,
-                index,
-                delete,
-                nodes,
-            },
-        )
+            .collect::<DomainResult<_>>()
+        {
+            Ok(nodes) => self.command(
+                revision,
+                MemoCommand::Splice {
+                    parent,
+                    index,
+                    delete,
+                    nodes,
+                },
+            ),
+            Err(error) => Err(error).into(),
+        }
     }
 
-    pub fn undo(&self, revision: u64) -> DomainResult<()> {
-        self.session.command(revision, MemoCommand::Undo)
+    pub fn undo(&self, revision: u64) -> CppUnitResult {
+        self.command(revision, MemoCommand::Undo)
     }
 
-    pub fn redo(&self, revision: u64) -> DomainResult<()> {
-        self.session.command(revision, MemoCommand::Redo)
+    pub fn redo(&self, revision: u64) -> CppUnitResult {
+        self.command(revision, MemoCommand::Redo)
     }
 
     pub fn set_selection(
         &self,
         revision: u64,
         selection: CppOptionalMemoSelection,
-    ) -> DomainResult<()> {
-        self.session.set_selection(
-            revision,
-            selection.has_value.then(|| selection.value.into()),
-        )
+    ) -> CppUnitResult {
+        self.window()
+            .and_then(|window| {
+                window.set_selection(
+                    revision,
+                    selection.has_value.then(|| selection.value.into()),
+                )
+            })
+            .into()
     }
 
-    pub fn retry(&self) -> DomainResult<()> {
-        self.session.retry()
+    pub fn retry(&self) -> CppUnitResult {
+        self.window().and_then(MemoSession::retry).into()
     }
 
-    pub fn reload_saved(&self) -> DomainResult<()> {
-        self.session.reload_saved()
+    pub fn reload_saved(&self) -> CppUnitResult {
+        self.window().and_then(MemoSession::reload_saved).into()
     }
 
-    pub fn export_markdown(&self) -> DomainResult<String> {
-        self.session.export_markdown()
+    pub fn export_markdown(&self) -> CppStringResult {
+        let (value, error) = value_or_error(
+            self.window().and_then(MemoSession::export_markdown),
+            String::new,
+        );
+        CppStringResult { value, error }
     }
 
-    pub fn park(&self) {
-        self.session.park();
+    pub fn park(&self) -> CppUnitResult {
+        self.window().map(MemoSession::park).into()
     }
 
-    pub fn close(&self) -> DomainResult<()> {
-        self.session.close()
+    pub fn close(&self) -> CppUnitResult {
+        self.window().and_then(MemoSession::close).into()
     }
 }

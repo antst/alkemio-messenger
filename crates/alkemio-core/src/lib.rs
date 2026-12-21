@@ -996,7 +996,7 @@ struct ActiveRuntime {
     matrix: Arc<MatrixAdapter>,
     graphql: AlkemioGraphqlClient,
     collab_tokens: Arc<dyn TokenProvider>,
-    memos: StdMutex<HashMap<alkemio_domain::DocumentId, Arc<MemoSession>>>,
+    memos: StdMutex<HashMap<alkemio_domain::DocumentId, std::sync::Weak<collab::MemoDocument>>>,
     store: Arc<LocalStore>,
     actor_id: ActorId,
     /// Signalled (`true`) whenever this runtime is displaced by account switch, `logout()`,
@@ -9729,6 +9729,7 @@ fn user_facing_send_error(error: &DomainError) -> String {
         DomainError::InvalidId(_)
         | DomainError::InvalidConfig(_)
         | DomainError::Storage(_)
+        | DomainError::MemoPdfTooLarge
         | DomainError::Protocol(_) => "Couldn't send your message. Try again.".into(),
     }
 }

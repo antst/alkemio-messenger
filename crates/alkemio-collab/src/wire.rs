@@ -29,6 +29,8 @@ pub struct Control {
     #[serde(default)]
     pub request_id: String,
     #[serde(default)]
+    pub error: String,
+    #[serde(default)]
     pub users: u32,
 }
 

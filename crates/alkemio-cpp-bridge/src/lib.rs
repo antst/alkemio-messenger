@@ -1239,6 +1239,7 @@ pub mod ffi {
     pub struct CppDocumentChange {
         pub session: CppOptionalString,
         pub refresh_all: bool,
+        pub closed: bool,
     }
 
     #[derive(Debug, Clone)]
@@ -1253,6 +1254,41 @@ pub mod ffi {
         pub can: CppDocumentCan,
         pub updated_at: String,
         pub draft_expires_at: CppOptionalString,
+    }
+
+    pub struct CppDocumentEventsResult {
+        pub events: Box<CppDocumentEvents>,
+        pub error: CppError,
+    }
+
+    pub struct CppMemoOpenResult {
+        pub memo: Box<CppMemoSession>,
+        pub error: CppError,
+    }
+
+    pub struct CppDocumentInfoResult {
+        pub value: CppDocumentInfo,
+        pub error: CppError,
+    }
+
+    pub struct CppCollabStatusResult {
+        pub value: CppCollabStatus,
+        pub error: CppError,
+    }
+
+    pub struct CppMemoSnapshotResult {
+        pub value: CppMemoSnapshot,
+        pub error: CppError,
+    }
+
+    pub struct CppMemoChangesResult {
+        pub value: CppMemoChanges,
+        pub error: CppError,
+    }
+
+    pub struct CppMemoPdfResult {
+        pub value: Vec<u8>,
+        pub error: CppError,
     }
 
     unsafe extern "C++" {
@@ -1275,45 +1311,45 @@ pub mod ffi {
         type CppAlkemioClient;
 
         type CppDocumentEvents;
-        fn subscribe_document_events(self: &CppAlkemioClient) -> Result<Box<CppDocumentEvents>>;
+        fn subscribe_document_events(self: &CppAlkemioClient) -> CppDocumentEventsResult;
         fn wait_document_change(
             self: &CppAlkemioClient,
             events: &CppDocumentEvents,
             timeout_ms: u32,
         ) -> CppDocumentChange;
         type CppMemoSession;
-        fn document_info(self: &CppAlkemioClient, id: &str) -> Result<CppDocumentInfo>;
-        fn resolve_document_link(self: &CppAlkemioClient, url: &str) -> Result<CppDocumentInfo>;
-        fn rename_document(self: &CppAlkemioClient, id: &str, title: &str) -> Result<()>;
-        fn delete_document(self: &CppAlkemioClient, id: &str) -> Result<()>;
+        fn document_info(self: &CppAlkemioClient, id: &str) -> CppDocumentInfoResult;
+        fn resolve_document_link(self: &CppAlkemioClient, url: &str) -> CppDocumentInfoResult;
+        fn rename_document(self: &CppAlkemioClient, id: &str, title: &str) -> CppUnitResult;
+        fn delete_document(self: &CppAlkemioClient, id: &str) -> CppUnitResult;
         fn open_memo(
             self: &CppAlkemioClient,
             id: &str,
             intent: CppDocumentIntent,
             identity: CppCollabIdentity,
-        ) -> Result<Box<CppMemoSession>>;
-        fn persist_memo(self: &CppAlkemioClient, memo: &CppMemoSession) -> Result<()>;
-        fn export_memo_pdf(self: &CppAlkemioClient, memo: &CppMemoSession) -> Result<Vec<u8>>;
+        ) -> CppMemoOpenResult;
+        fn persist_memo(self: &CppAlkemioClient, memo: &CppMemoSession) -> CppUnitResult;
+        fn export_memo_pdf(self: &CppAlkemioClient, memo: &CppMemoSession) -> CppMemoPdfResult;
 
         fn session_id(self: &CppMemoSession) -> String;
         fn document_id(self: &CppMemoSession) -> String;
-        fn status(self: &CppMemoSession) -> Result<CppCollabStatus>;
-        fn snapshot(self: &CppMemoSession) -> Result<CppMemoSnapshot>;
-        fn take_changes(self: &CppMemoSession) -> Result<CppMemoChanges>;
+        fn status(self: &CppMemoSession) -> CppCollabStatusResult;
+        fn snapshot(self: &CppMemoSession) -> CppMemoSnapshotResult;
+        fn take_changes(self: &CppMemoSession) -> CppMemoChangesResult;
         fn replace(
             self: &CppMemoSession,
             revision: u64,
             selection: CppMemoSelection,
             text: String,
-        ) -> Result<()>;
+        ) -> CppUnitResult;
         fn format(
             self: &CppMemoSession,
             revision: u64,
             selection: CppMemoSelection,
             mark: CppMemoMark,
             enabled: bool,
-        ) -> Result<()>;
-        fn split(self: &CppMemoSession, revision: u64, point: CppMemoPoint) -> Result<()>;
+        ) -> CppUnitResult;
+        fn split(self: &CppMemoSession, revision: u64, point: CppMemoPoint) -> CppUnitResult;
         fn splice(
             self: &CppMemoSession,
             revision: u64,
@@ -1321,19 +1357,19 @@ pub mod ffi {
             index: u32,
             delete_count: u32,
             nodes: Vec<CppMemoNode>,
-        ) -> Result<()>;
-        fn undo(self: &CppMemoSession, revision: u64) -> Result<()>;
-        fn redo(self: &CppMemoSession, revision: u64) -> Result<()>;
+        ) -> CppUnitResult;
+        fn undo(self: &CppMemoSession, revision: u64) -> CppUnitResult;
+        fn redo(self: &CppMemoSession, revision: u64) -> CppUnitResult;
         fn set_selection(
             self: &CppMemoSession,
             revision: u64,
             selection: CppOptionalMemoSelection,
-        ) -> Result<()>;
-        fn retry(self: &CppMemoSession) -> Result<()>;
-        fn reload_saved(self: &CppMemoSession) -> Result<()>;
-        fn export_markdown(self: &CppMemoSession) -> Result<String>;
-        fn park(self: &CppMemoSession);
-        fn close(self: &CppMemoSession) -> Result<()>;
+        ) -> CppUnitResult;
+        fn retry(self: &CppMemoSession) -> CppUnitResult;
+        fn reload_saved(self: &CppMemoSession) -> CppUnitResult;
+        fn export_markdown(self: &CppMemoSession) -> CppStringResult;
+        fn park(self: &CppMemoSession) -> CppUnitResult;
+        fn close(self: &CppMemoSession) -> CppUnitResult;
 
         fn create_client(
             config: &CppEngineConfig,
@@ -1767,6 +1803,12 @@ fn map_error(err: DomainError) -> ffi::CppError {
             has_error: true,
             kind: ffi::CppErrorKind::InvalidArgument,
             message,
+            retry_after_ms: 0,
+        },
+        DomainError::MemoPdfTooLarge => ffi::CppError {
+            has_error: true,
+            kind: ffi::CppErrorKind::InvalidArgument,
+            message: err.to_string(),
             retry_after_ms: 0,
         },
         DomainError::Unauthenticated(message) => ffi::CppError {

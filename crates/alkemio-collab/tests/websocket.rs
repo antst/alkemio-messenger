@@ -35,6 +35,7 @@ struct MemoryStore(Mutex<MemoryState>);
 struct MemoryState {
     document: StoredDocument,
     sequence: u64,
+    checkpoints: usize,
 }
 
 impl JournalStore for MemoryStore {
@@ -66,6 +67,7 @@ impl JournalStore for MemoryStore {
     ) -> DomainResult<()> {
         assert_eq!(id, ID);
         let mut state = self.0.lock().unwrap();
+        state.checkpoints += 1;
         state.document.snapshot = Some(snapshot.into());
         state
             .document
@@ -442,4 +444,131 @@ async fn read_reasons_surface_without_sending_content_or_barriers() {
         assert_eq!(data(&mut ws).await[0], 1);
         assert!(matches!(read(&mut ws).await, Message::Close(_)));
     }
+}
+
+#[tokio::test]
+async fn reopening_during_drain_retains_the_transport_and_barrier() {
+    let (listener, origin) = listen().await;
+    let store = Arc::new(MemoryStore::default());
+    let cancel = watch::channel(false).0;
+    let session = open(&origin, store.clone(), &cancel);
+    let mut ws = accept(&listener).await;
+    handshake(&mut ws, "write", "", FIXTURE).await;
+    let baseline = request(&mut ws).await;
+    control(&mut ws, json!({"kind":"persisted","requestId":baseline})).await;
+    wait_for(&session, |s| s.save == CollabSaveState::Saved).await;
+    insert(&session, "draining ");
+    assert_eq!(&data(&mut ws).await[..2], &[0, 2]);
+    session.close().unwrap();
+    let barrier = request(&mut ws).await;
+    assert_eq!(session.status().phase, CollabPhase::Draining);
+    assert!(session.reopen());
+    assert_eq!(session.status().phase, CollabPhase::Live);
+    insert(&session, "new window ");
+    assert_eq!(&data(&mut ws).await[..2], &[0, 2]);
+    control(&mut ws, json!({"kind":"persisted","requestId":barrier})).await;
+    control(&mut ws, json!({"kind":"room-user-change","users":2})).await;
+    wait_for(&session, |s| s.users == 2).await;
+    assert!(session.status().editable);
+    assert_eq!(store.load(ID).unwrap().journal.len(), 1);
+    assert!(session.markdown().contains("new window"));
+}
+
+#[tokio::test]
+async fn a_poisoned_durability_barrier_reconnects_and_replays_the_journal() {
+    let (listener, origin) = listen().await;
+    let store = Arc::new(MemoryStore::default());
+    let cancel = watch::channel(false).0;
+    let session = Arc::new(open(&origin, store.clone(), &cancel));
+    let mut ws = accept(&listener).await;
+    handshake(&mut ws, "write", "", FIXTURE).await;
+    let baseline = request(&mut ws).await;
+    control(&mut ws, json!({"kind":"persisted","requestId":baseline})).await;
+    wait_for(&session, |s| s.save == CollabSaveState::Saved).await;
+    insert(&session, "replay ");
+    assert_eq!(&data(&mut ws).await[..2], &[0, 2]);
+    let flush = tokio::spawn({
+        let session = session.clone();
+        async move { session.persist().await }
+    });
+    let bad = request(&mut ws).await;
+    control(&mut ws, json!({
+        "kind":"persist-failed","requestId":bad,"error":"a previous update from this session was not accepted"
+    })).await;
+    assert!(flush.await.unwrap().is_err());
+    let mut ws = accept(&listener).await;
+    assert_eq!(store.load(ID).unwrap().journal.len(), 1);
+    let update = handshake(&mut ws, "write", "", FIXTURE).await;
+    let yrs::sync::Message::Sync(SyncMessage::SyncStep2(update)) =
+        yrs::sync::Message::decode_v1(&update).unwrap()
+    else {
+        panic!("expected handshake diff")
+    };
+    let mut server = Memo::default();
+    server.apply(&update).unwrap();
+    assert!(server.markdown().contains("replay"));
+    let fresh = request(&mut ws).await;
+    assert_ne!(bad, fresh);
+    control(&mut ws, json!({"kind":"persisted","requestId":fresh})).await;
+    wait_for(&session, |s| s.save == CollabSaveState::Saved).await;
+    assert!(store.load(ID).unwrap().journal.is_empty());
+}
+
+#[tokio::test]
+async fn remote_burst_checkpoints_once_before_a_dependent_local_edit() {
+    let (listener, origin) = listen().await;
+    let store = Arc::new(MemoryStore::default());
+    let cancel = watch::channel(false).0;
+    let session = open(&origin, store.clone(), &cancel);
+    let mut ws = accept(&listener).await;
+    handshake(&mut ws, "write", "", FIXTURE).await;
+    let baseline = request(&mut ws).await;
+    control(&mut ws, json!({"kind":"persisted","requestId":baseline})).await;
+    wait_for(&session, |s| s.save == CollabSaveState::Saved).await;
+    let before = store.0.lock().unwrap().checkpoints;
+    let mut peer = Memo::default();
+    peer.apply(FIXTURE).unwrap();
+    let at = MemoPoint {
+        segment: 0,
+        cell: None,
+        offset: 0,
+    };
+    for _ in 0..6 {
+        peer.command(
+            peer.snapshot().revision,
+            MemoCommand::Replace {
+                range: MemoSelection {
+                    anchor: at.clone(),
+                    head: at.clone(),
+                },
+                text: "web ".into(),
+            },
+        )
+        .unwrap();
+        send_sync(&mut ws, SyncMessage::Update(peer.encode())).await;
+    }
+    control(&mut ws, json!({"kind":"room-user-change","users":2})).await;
+    wait_for(&session, |s| s.users == 2).await;
+    assert_eq!(store.0.lock().unwrap().checkpoints, before);
+    let at = MemoPoint { offset: 4, ..at };
+    session
+        .command(
+            session.snapshot().revision,
+            MemoCommand::Replace {
+                range: MemoSelection {
+                    anchor: at.clone(),
+                    head: at,
+                },
+                text: "local ".into(),
+            },
+        )
+        .unwrap();
+    let stored = store.load(ID).unwrap();
+    assert_eq!(store.0.lock().unwrap().checkpoints, before + 1);
+    let mut replay = Memo::default();
+    replay.apply(&stored.snapshot.unwrap()).unwrap();
+    for (_, update) in stored.journal {
+        replay.apply(&update).unwrap();
+    }
+    assert_eq!(session.markdown(), replay.markdown());
 }

@@ -3,6 +3,7 @@
 
 #include <cassert>
 #include <filesystem>
+#include <future>
 #include <iostream>
 #include <string>
 
@@ -41,27 +42,29 @@ int main() {
     assert(badThread.error.kind == alkemio::cpp_bridge::CppErrorKind::InvalidArgument);
 
     auto documentEvents = client->subscribe_document_events();
-    auto change = client->wait_document_change(*documentEvents, 0);
-    assert(!change.session.has_value && !change.refresh_all);
+    assert(!documentEvents.error.has_error);
+    auto change = client->wait_document_change(*documentEvents.events, 0);
+    assert(!change.session.has_value && !change.refresh_all && !change.closed);
 
-    bool invalidMemoId = false;
-    try {
-        alkemio::cpp_bridge::CppCollabIdentity identity{};
-        identity.name = "Fixture";
-        identity.color = "#112233";
-        (void)client->open_memo("invalid-uuid", alkemio::cpp_bridge::CppDocumentIntent::Edit,
-                                std::move(identity));
-    } catch (const rust::Error &error) {
-        invalidMemoId = std::string(error.what()).find("invalid document identifier") != std::string::npos;
-    }
-    assert(invalidMemoId);
+    alkemio::cpp_bridge::CppCollabIdentity identity{};
+    identity.name = "Fixture";
+    identity.color = "#112233";
+    auto invalidMemo = client->open_memo("invalid-uuid", alkemio::cpp_bridge::CppDocumentIntent::Edit,
+                                        std::move(identity));
+    assert(invalidMemo.error.has_error);
+    assert(invalidMemo.error.kind == alkemio::cpp_bridge::CppErrorKind::InvalidArgument);
+    assert(invalidMemo.memo->status().error.kind == alkemio::cpp_bridge::CppErrorKind::Unavailable);
     auto unresolvedDocument = client->resolve_document_link("https://example.test/memos/sample");
-    assert(!unresolvedDocument.found);
+    assert(!unresolvedDocument.error.has_error && !unresolvedDocument.value.found);
 
     client->cancel_login();
-
+    auto wait = std::async(std::launch::async, [&] {
+        return client->wait_document_change(*documentEvents.events, 5000);
+    });
     auto shut = client->shutdown();
     assert(!shut.error.has_error);
+    assert(wait.wait_for(std::chrono::seconds(1)) == std::future_status::ready);
+    assert(wait.get().closed);
 
     auto evs = client->wait_next_events(2500);
     assert(evs.empty());

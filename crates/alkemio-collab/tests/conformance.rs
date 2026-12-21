@@ -203,8 +203,10 @@ fn four_root_board_convergence_preserves_unknowns_and_tombstones() {
                 ("index".into(), json!("a3")),
                 ("version".into(), json!(8)),
             ]),
+            1700000000000,
         )
         .unwrap();
+    assert!(!native.deletions().contains_key("native"));
     let before_undo = native.encode();
     let mut peer = Board::default();
     peer.apply(&before_undo).unwrap();
@@ -221,6 +223,7 @@ fn four_root_board_convergence_preserves_unknowns_and_tombstones() {
     assert_eq!(native_element.fields["isDeleted"], json!(true));
     assert_eq!(native_element.fields["x"], json!(19));
     assert!(!native_element.fields.contains_key("version"));
+    assert_eq!(native.deletions()["native"], json!(1700000000000_i64));
     peer.apply(&native.encode()).unwrap();
     assert_eq!(native.elements(), peer.elements());
     assert_eq!(native.elements()[0].fields["futureFlag"], json!("retain"));
@@ -337,4 +340,322 @@ fn typing_changes_only_the_affected_paragraph_and_rebases_following_offsets() {
         panic!("expected flow")
     };
     assert_eq!(flow.paragraphs[1].start, 18);
+}
+
+fn text_node(depth: u32, text: &str, marks: Vec<MemoMark>) -> MemoNode {
+    MemoNode {
+        runs: vec![MemoRun {
+            text: text.into(),
+            marks,
+            attachment: None,
+            attributes: MemoAttributes::default(),
+        }],
+        ..node(MemoNodeKind::Text, depth)
+    }
+}
+
+fn first_flow(snapshot: &alkemio_domain::MemoSnapshot) -> &alkemio_domain::MemoFlow {
+    let MemoSegment::Flow { flow } = &snapshot.segments[0] else {
+        panic!("expected flow")
+    };
+    flow
+}
+
+#[test]
+fn heading_split_matches_start_middle_and_end_in_prosemirror() {
+    use MemoNodeKind::{Heading, Paragraph};
+
+    for (offset, expected, fixture) in [
+        (
+            0,
+            [(Paragraph, ""), (Heading, "Collaboration")],
+            "heading-start.v1",
+        ),
+        (
+            6,
+            [(Heading, "Collab"), (Heading, "oration")],
+            "heading-middle.v1",
+        ),
+        (
+            13,
+            [(Heading, "Collaboration"), (Paragraph, "")],
+            "heading-end.v1",
+        ),
+    ] {
+        let mut memo = Memo::default();
+        memo.apply(MEMO).unwrap();
+        let before = memo.snapshot();
+        memo.command(
+            before.revision,
+            MemoCommand::Split {
+                point: point(offset),
+            },
+        )
+        .unwrap();
+        let after = memo.snapshot();
+        let flow = first_flow(&after);
+        for (paragraph, (kind, content)) in flow.paragraphs.iter().zip(expected) {
+            assert_eq!(paragraph.kind, kind, "{fixture}: {flow:#?}");
+            assert_eq!(paragraph.attributes.level, (kind == Heading).then_some(2));
+            assert_eq!(
+                paragraph
+                    .runs
+                    .iter()
+                    .map(|run| run.text.as_str())
+                    .collect::<String>(),
+                content
+            );
+        }
+        write_fixture(fixture, memo.encode());
+        memo.command(after.revision, MemoCommand::Undo).unwrap();
+        assert_eq!(memo.snapshot().segments, before.segments);
+    }
+}
+
+#[test]
+fn code_and_table_edits_and_valid_splices_round_trip_to_web() {
+    use MemoNodeKind::*;
+
+    let mut memo = Memo::default();
+    memo.apply(MEMO).unwrap();
+    let mut heading = node(Heading, 0);
+    heading.attributes.level = Some(4);
+    memo.command(
+        memo.snapshot().revision,
+        MemoCommand::Splice {
+            parent: vec![],
+            index: 0,
+            delete: 1,
+            nodes: vec![heading, text_node(1, "Numeric heading", vec![])],
+        },
+    )
+    .unwrap();
+    let mut list = node(OrderedList, 0);
+    list.attributes.start = Some(-2);
+    memo.command(
+        memo.snapshot().revision,
+        MemoCommand::Splice {
+            parent: vec![],
+            index: 2,
+            delete: 1,
+            nodes: vec![
+                list,
+                node(ListItem, 1),
+                node(Paragraph, 2),
+                text_node(3, "Ordered", vec![]),
+            ],
+        },
+    )
+    .unwrap();
+    let mut cell = node(TableCell, 0);
+    cell.attributes.colspan = Some(1);
+    cell.attributes.rowspan = Some(1);
+    cell.attributes.colwidth = vec![120];
+    memo.command(
+        memo.snapshot().revision,
+        MemoCommand::Splice {
+            parent: vec![5, 0],
+            index: 1,
+            delete: 1,
+            nodes: vec![cell, node(Paragraph, 1), text_node(2, "Cell", vec![])],
+        },
+    )
+    .unwrap();
+    let snapshot = memo.snapshot();
+    let code = first_flow(&snapshot)
+        .paragraphs
+        .iter()
+        .find(|p| p.kind == CodeBlock)
+        .unwrap();
+    memo.command(
+        snapshot.revision,
+        MemoCommand::Replace {
+            range: range(code.start, code.end),
+            text: "alpha\u{2028}beta\r\ngamma".into(),
+        },
+    )
+    .unwrap();
+    let cell_start = MemoPoint {
+        segment: 1,
+        cell: Some(1),
+        offset: 4,
+    };
+    memo.command(
+        memo.snapshot().revision,
+        MemoCommand::Replace {
+            range: MemoSelection {
+                anchor: cell_start.clone(),
+                head: cell_start,
+            },
+            text: " updated".into(),
+        },
+    )
+    .unwrap();
+    assert!(memo.markdown().contains("alpha\nbeta\ngamma"));
+    let mut reference = Memo::default();
+    reference.apply(&memo.encode()).unwrap();
+    assert_eq!(reference.snapshot().segments, memo.snapshot().segments);
+    write_fixture("memo-edits.v1", memo.encode());
+}
+
+#[test]
+fn inline_code_excludes_other_marks_and_validation_is_atomic() {
+    let mut memo = Memo::default();
+    let link = MemoMark {
+        kind: MemoMarkKind::Link,
+        href: Some("https://example.test/".into()),
+    };
+    let code = MemoMark {
+        kind: MemoMarkKind::Code,
+        href: None,
+    };
+    let bold = MemoMark {
+        kind: MemoMarkKind::Bold,
+        href: None,
+    };
+    assert!(
+        memo.command(
+            0,
+            MemoCommand::Splice {
+                parent: vec![],
+                index: 0,
+                delete: 0,
+                nodes: vec![
+                    node(MemoNodeKind::Paragraph, 0),
+                    text_node(1, "invalid", vec![link.clone(), code.clone()])
+                ],
+            }
+        )
+        .is_err()
+    );
+    assert_eq!(memo.snapshot().revision, 0);
+    memo.command(
+        0,
+        MemoCommand::Splice {
+            parent: vec![],
+            index: 0,
+            delete: 0,
+            nodes: vec![
+                node(MemoNodeKind::Paragraph, 0),
+                text_node(1, "pretty code", vec![bold.clone()]),
+            ],
+        },
+    )
+    .unwrap();
+    let format = |range, mark| MemoCommand::Format {
+        range,
+        mark,
+        enabled: true,
+    };
+    memo.command(memo.snapshot().revision, format(range(7, 11), code.clone()))
+        .unwrap();
+    memo.command(memo.snapshot().revision, format(range(0, 11), link.clone()))
+        .unwrap();
+    let before = memo.snapshot();
+    let runs = &first_flow(&before).paragraphs[0].runs;
+    assert_eq!(runs[0].marks, [link, bold.clone()]);
+    assert_eq!(runs[1].marks, [code]);
+    memo.command(before.revision, format(range(7, 11), bold))
+        .unwrap();
+    assert_eq!(memo.snapshot(), before);
+    let invalid = MemoMark {
+        kind: MemoMarkKind::Link,
+        href: Some("javascript:fixture".into()),
+    };
+    assert!(
+        memo.command(before.revision, format(range(0, 11), invalid))
+            .is_err()
+    );
+    assert_eq!(memo.snapshot(), before);
+    write_fixture("memo-marks.v1", memo.encode());
+}
+
+#[test]
+fn unrelated_and_repeated_updates_keep_the_edit_revision() {
+    use yrs::{Map, ReadTxn, Transact};
+
+    let mut memo = Memo::default();
+    memo.apply(MEMO).unwrap();
+    let before = memo.snapshot();
+    let peer = yrs::Doc::new();
+    peer.get_or_insert_map("metadata")
+        .insert(&mut peer.transact_mut(), "name", "fixture");
+    let update = peer
+        .transact()
+        .encode_state_as_update_v1(&Default::default());
+    memo.apply(&update).unwrap();
+    memo.apply(MEMO).unwrap();
+    memo.apply(&[0, 0]).unwrap();
+    assert_eq!(before, memo.snapshot());
+    memo.apply(MEMO_PEER).unwrap();
+    assert!(matches!(
+        memo.command(
+            before.revision,
+            MemoCommand::Replace {
+                range: range(0, 0),
+                text: "stale".into()
+            }
+        ),
+        Err(alkemio_domain::DomainError::Unavailable(_))
+    ));
+    let revision = memo.snapshot().revision;
+    memo.apply(MEMO_PEER).unwrap();
+    assert_eq!(memo.snapshot().revision, revision);
+}
+
+#[test]
+fn nesting_limit_preserves_the_remote_subtree_and_rejects_an_overdeep_splice() {
+    use MemoNodeKind::*;
+    use yrs::{ReadTxn, Transact, XmlElementPrelim, XmlFragment};
+
+    let peer = yrs::Doc::new();
+    let root = peer.get_or_insert_xml_fragment("default");
+    {
+        let mut tx = peer.transact_mut();
+        let mut quote = root.push_back(&mut tx, XmlElementPrelim::empty("blockquote"));
+        for _ in 1..33 {
+            quote = quote.push_back(&mut tx, XmlElementPrelim::empty("blockquote"));
+        }
+        quote.push_back(&mut tx, XmlElementPrelim::empty("paragraph"));
+        root.push_back(&mut tx, XmlElementPrelim::empty("paragraph"));
+    }
+    let bytes = peer
+        .transact()
+        .encode_state_as_update_v1(&Default::default());
+    let mut memo = Memo::default();
+    memo.apply(&bytes).unwrap();
+    let snapshot = memo.snapshot();
+    let flow = first_flow(&snapshot);
+    assert_eq!(flow.paragraphs[0].kind, Unsupported);
+    assert_eq!(flow.paragraphs[1].kind, Paragraph);
+    assert_eq!(memo.encode(), bytes);
+    assert!(
+        memo.command(
+            snapshot.revision,
+            MemoCommand::Splice {
+                parent: vec![],
+                index: 0,
+                delete: 1,
+                nodes: vec![],
+            }
+        )
+        .is_err()
+    );
+    let nested: Vec<_> = (0..33)
+        .map(|d| node(Blockquote, d))
+        .chain([node(Paragraph, 33)])
+        .collect();
+    assert!(
+        memo.command(
+            snapshot.revision,
+            MemoCommand::Splice {
+                parent: vec![],
+                index: 0,
+                delete: 0,
+                nodes: nested,
+            }
+        )
+        .is_err()
+    );
+    assert_eq!(memo.encode(), bytes);
 }

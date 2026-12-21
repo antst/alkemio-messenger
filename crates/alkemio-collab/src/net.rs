@@ -146,7 +146,7 @@ async fn reconnect(shared: &Shared, endpoint: Url, tokens: Arc<dyn TokenProvider
         };
         {
             let mut state = shared.lock();
-            if state.closing && !matches!(exit, Exit::Changed) || matches!(exit, Exit::Closed) {
+            if state.closing || matches!(exit, Exit::Closed) {
                 shared.finish(&mut state);
                 return;
             }
@@ -179,8 +179,9 @@ async fn reconnect(shared: &Shared, endpoint: Url, tokens: Arc<dyn TokenProvider
         if matches!(exit, Exit::End(_)) {
             loop {
                 shared.notify.notified().await;
-                let state = shared.lock();
+                let mut state = shared.lock();
                 if state.closing {
+                    shared.finish(&mut state);
                     return;
                 }
                 if state.retry != version {
@@ -201,8 +202,11 @@ async fn reconnect(shared: &Shared, endpoint: Url, tokens: Arc<dyn TokenProvider
             tokio::select! {
                 _ = sleep_until(next) => break,
                 _ = shared.notify.notified() => {
-                    let state = shared.lock();
-                    if state.closing { return; }
+                    let mut state = shared.lock();
+                    if state.closing {
+                        shared.finish(&mut state);
+                        return;
+                    }
                     if state.retry != version { attempt = 0; break; }
                 }
             }

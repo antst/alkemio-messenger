@@ -4,18 +4,26 @@ mod flow;
 mod markdown;
 mod schema;
 
+use std::borrow::Cow;
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering},
+};
+
 use alkemio_domain::{
-    DomainResult, MemoChanges, MemoCommand, MemoMark, MemoNodeKind, MemoPoint, MemoSelection,
-    MemoSnapshot,
+    DomainResult, MemoChanges, MemoCommand, MemoMark, MemoMarkKind, MemoNodeKind, MemoPoint,
+    MemoSelection, MemoSnapshot,
 };
 use yrs::types::{Attrs, text::YChange};
 use yrs::{
-    Any, Assoc, Doc, IndexedSequence, Out, ReadTxn, StickyIndex, Text, Transact, UndoManager, Xml,
-    XmlElementPrelim, XmlElementRef, XmlFragment, XmlFragmentRef, XmlOut, XmlTextPrelim,
-    XmlTextRef,
+    Any, Assoc, Doc, IndexedSequence, Out, ReadTxn, StickyIndex, Subscription, Text, Transact,
+    UndoManager, Update, Xml, XmlElementPrelim, XmlElementRef, XmlFragment, XmlFragmentRef, XmlOut,
+    XmlTextPrelim, XmlTextRef,
 };
 
-use crate::{LOCAL, apply_update, full_update, new_doc, protocol};
+use yrs::updates::decoder::Decode;
+
+use crate::{LOCAL, REMOTE, full_update, new_doc, protocol};
 
 use MemoNodeKind::{CodeBlock, Heading, Paragraph, Text as TextNode};
 
@@ -23,7 +31,8 @@ pub struct Memo {
     pub(crate) doc: Doc,
     root: XmlFragmentRef,
     history: UndoManager,
-    revision: u64,
+    revision: Arc<AtomicU64>,
+    _content_changes: Subscription,
 }
 
 impl Default for Memo {
@@ -37,37 +46,55 @@ impl Memo {
         let root = doc.get_or_insert_xml_fragment("default");
         let mut history = UndoManager::new(&doc, &root);
         history.include_origin(LOCAL);
+        let revision = Arc::new(AtomicU64::new(0));
+        let content_changes = {
+            let revision = revision.clone();
+            let root = XmlOut::Fragment(root.clone()).as_ptr();
+            doc.observe_after_transaction(move |tx| {
+                if tx.changed_parent_types().contains(&root) {
+                    revision.fetch_add(1, Ordering::Relaxed);
+                }
+            })
+            .expect("a new memo has no open transaction")
+        };
         Self {
             doc,
             root,
             history,
-            revision: 0,
+            revision,
+            _content_changes: content_changes,
         }
     }
 
     pub fn apply(&mut self, bytes: &[u8]) -> DomainResult<()> {
-        apply_update(&self.doc, bytes)?;
-        self.revision += 1;
-        Ok(())
+        self.apply_remote(bytes).map(|_| ())
+    }
+
+    /// Reports integrated changes in any Yjs root for snapshot persistence.
+    pub(crate) fn apply_remote(&self, bytes: &[u8]) -> DomainResult<bool> {
+        let update = Update::decode_v1(bytes).map_err(protocol)?;
+        let mut tx = self.doc.transact_mut_with(REMOTE);
+        tx.apply_update(update).map_err(protocol)?;
+        tx.commit();
+        Ok(tx.before_state() != tx.after_state() || !tx.delete_set().is_empty())
     }
 
     pub fn encode(&self) -> Vec<u8> {
         full_update(&self.doc)
     }
 
-    #[cfg(feature = "net")]
     pub(crate) fn revision(&self) -> u64 {
-        self.revision
+        self.revision.load(Ordering::Relaxed)
     }
 
     #[cfg(feature = "net")]
     pub(crate) fn advance_revision(&mut self, previous: u64) {
-        self.revision = previous + 1;
+        self.revision.store(previous + 1, Ordering::Relaxed);
     }
 
     pub fn snapshot(&self) -> MemoSnapshot {
         MemoSnapshot {
-            revision: self.revision,
+            revision: self.revision(),
             segments: flow::project(&self.root, &self.doc.transact()),
             collaborators: Vec::new(),
             can_undo: self.history.can_undo(),
@@ -83,12 +110,18 @@ impl Memo {
         markdown::export(&self.snapshot().segments)
     }
 
-    pub fn command(&mut self, base_revision: u64, command: MemoCommand) -> DomainResult<()> {
-        if self.revision != base_revision {
-            return Err(alkemio_domain::DomainError::Unavailable(
+    pub(crate) fn require_revision(&self, revision: u64) -> DomainResult<()> {
+        if self.revision() == revision {
+            Ok(())
+        } else {
+            Err(alkemio_domain::DomainError::Unavailable(
                 "memo revision changed, pull current document".into(),
-            ));
+            ))
         }
+    }
+
+    pub fn command(&mut self, base_revision: u64, command: MemoCommand) -> DomainResult<()> {
+        self.require_revision(base_revision)?;
         match command {
             MemoCommand::Undo => {
                 if !self.history.undo_blocking() {
@@ -106,7 +139,8 @@ impl Memo {
                 delete,
                 nodes,
             } => {
-                let nodes = schema::parse_nodes(nodes)?;
+                let parent_depth = parent.len();
+                let nodes = schema::parse_nodes(nodes, parent_depth)?;
                 self.history.reset();
                 let mut tx = self.doc.transact_mut_with(LOCAL);
                 let element = if parent.is_empty() {
@@ -143,6 +177,13 @@ impl Memo {
                     element.as_ref().map(|el| schema::kind(el.tag())),
                     &kinds,
                 )?;
+                for child in parent
+                    .children(&tx)
+                    .skip(index as usize)
+                    .take(delete as usize)
+                {
+                    schema::check_subtree_depth(child, &tx, parent_depth + 1)?;
+                }
                 parent.remove_range(&mut tx, index, delete);
                 for (i, node) in nodes.iter().enumerate() {
                     schema::insert(&parent, &mut tx, index + i as u32, node);
@@ -160,7 +201,6 @@ impl Memo {
             } => self.format(range, &mark, enabled)?,
             MemoCommand::Split { point } => self.split(&point)?,
         }
-        self.revision += 1;
         Ok(())
     }
 
@@ -214,6 +254,12 @@ impl Memo {
     fn replace(&self, range: MemoSelection, text: &str) -> DomainResult<()> {
         let mut tx = self.doc.transact_mut_with(LOCAL);
         let at = self.location(&tx, &range)?;
+        let text = if at.kind == CodeBlock {
+            schema::normalize_code_text(text)
+        } else {
+            Cow::Borrowed(text)
+        };
+        let text = text.as_ref();
         if text.contains(['\r', '\u{fffc}'])
             || at.kind != CodeBlock && text.contains(['\n', '\u{2028}'])
         {
@@ -223,8 +269,7 @@ impl Memo {
             return Ok(());
         }
         let el = at.element.unwrap_or_else(|| {
-            self.root
-                .insert(&mut tx, 0, XmlElementPrelim::empty("paragraph"))
+            schema::insert_xml(&self.root, &mut tx, 0, XmlElementPrelim::empty("paragraph"))
         });
         let spans = spans(&el, &tx);
         if let Some(span) = spans
@@ -268,7 +313,7 @@ impl Memo {
                 .iter()
                 .find(|span| span.start == at.start)
                 .map_or(el.len(&tx), |span| span.index);
-            el.insert(&mut tx, index, XmlTextPrelim::new(text));
+            schema::insert_xml(&el, &mut tx, index, XmlTextPrelim::new(text));
             return Ok(());
         }
         replace_inline(&mut tx, &el, &spans, at.start, at.end, text)
@@ -294,29 +339,52 @@ impl Memo {
                 continue;
             }
             if let Some(text) = span.text {
+                let start = start - span.start;
+                let end = end - span.start;
                 let original = schema::text_value(&text, &tx)?;
-                byte_offset(&original, start - span.start)?;
-                byte_offset(&original, end - span.start)?;
-                changes.push((text, start - span.start, end - start));
+                byte_offset(&original, start)?;
+                byte_offset(&original, end)?;
+                let mut offset = 0;
+                for change in text.diff(&tx, YChange::identity) {
+                    let Out::Any(Any::String(value)) = change.insert else {
+                        return Err(protocol("memo contains an unsupported embedded text value"));
+                    };
+                    let run_start = offset;
+                    offset += utf16_len(&value);
+                    let from = start.max(run_start);
+                    let to = end.min(offset);
+                    if from >= to {
+                        continue;
+                    }
+                    let existing = change.attributes.as_deref();
+                    let code = existing
+                        .and_then(|m| m.get("code"))
+                        .is_some_and(|v| matches!(v, Any::Map(_)));
+                    if enabled && mark.kind != MemoMarkKind::Code && code {
+                        continue;
+                    }
+                    let mut formats = Attrs::from([attrs.clone()]);
+                    if enabled
+                        && mark.kind == MemoMarkKind::Code
+                        && let Some(existing) = existing
+                    {
+                        formats.extend(
+                            existing
+                                .keys()
+                                .filter(|key| key.as_ref() != "code")
+                                .map(|key| (key.clone(), Any::Null)),
+                        );
+                    }
+                    if existing.and_then(|m| m.get(&attrs.0)).unwrap_or(&Any::Null) == &attrs.1
+                        && formats.len() == 1
+                    {
+                        continue;
+                    }
+                    changes.push((text.clone(), from, to - from, formats));
+                }
             }
         }
-        for (text, start, len) in changes {
-            let mut formats = yrs::types::Attrs::from([attrs.clone()]);
-            if enabled && mark.kind == alkemio_domain::MemoMarkKind::Code {
-                for kind in [
-                    alkemio_domain::MemoMarkKind::Bold,
-                    alkemio_domain::MemoMarkKind::Italic,
-                    alkemio_domain::MemoMarkKind::Strike,
-                    alkemio_domain::MemoMarkKind::Underline,
-                    alkemio_domain::MemoMarkKind::Link,
-                    alkemio_domain::MemoMarkKind::Highlight,
-                ] {
-                    let (key, value) = schema::mark_attrs(&MemoMark { kind, href: None }, false)?;
-                    formats.insert(key, value);
-                }
-            } else if enabled {
-                formats.insert("code".into(), Any::Null);
-            }
+        for (text, start, len, formats) in changes {
             text.format(&mut tx, start, len, formats);
         }
         Ok(())
@@ -331,10 +399,8 @@ impl Memo {
         };
         let at = self.location(&tx, &range)?;
         let Some(el) = at.element else {
-            self.root
-                .insert(&mut tx, 0, XmlElementPrelim::empty("paragraph"));
-            self.root
-                .insert(&mut tx, 1, XmlElementPrelim::empty("paragraph"));
+            schema::insert_xml(&self.root, &mut tx, 0, XmlElementPrelim::empty("paragraph"));
+            schema::insert_xml(&self.root, &mut tx, 1, XmlElementPrelim::empty("paragraph"));
             return Ok(());
         };
         if at.kind == CodeBlock {
@@ -345,6 +411,16 @@ impl Memo {
         let parent_node = el.parent().ok_or_else(|| protocol("no memo parent"))?;
         let parent = XmlFragmentRef::from(parent_node.as_ptr());
         let next = spans(&el, &tx);
+        if at.kind == Heading && at.start == 0 && next.last().is_some_and(|span| span.end > 0) {
+            // Keep the original heading and its Yjs anchors at the start of the right block.
+            schema::insert_xml(
+                &parent,
+                &mut tx,
+                index,
+                XmlElementPrelim::empty("paragraph"),
+            );
+            return Ok(());
+        }
         let first = next.iter().find(|span| at.start < span.end);
         let mut suffix = Vec::new();
         if let Some(first) = first {
@@ -368,7 +444,19 @@ impl Memo {
 
         // Enter at the end of a list item's final paragraph makes a new list
         // item. Nested content before the split stays anchored to its original item.
-        let after = if index + 1 == parent.len(&tx)
+        let heading_tail = at.kind == Heading && first.is_some();
+        let heading_attrs = if heading_tail {
+            el.attributes(&tx)
+                .filter_map(|(key, value)| match value {
+                    Out::Any(value) => Some((key.to_owned(), value)),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
+        let after = if at.kind == Paragraph
+            && index + 1 == parent.len(&tx)
             && matches!(&parent_node, XmlOut::Element(el) if schema::kind(el.tag()) == MemoNodeKind::ListItem)
             && let Some((&item_index, list_path)) = parent_path.split_last()
             && let Some(list) = self.element(&tx, list_path)
@@ -376,19 +464,30 @@ impl Memo {
                 schema::kind(list.tag()),
                 MemoNodeKind::BulletList | MemoNodeKind::OrderedList
             ) {
-            let item = list.insert(&mut tx, item_index + 1, XmlElementPrelim::empty("listItem"));
-            item.insert(&mut tx, 0, XmlElementPrelim::empty("paragraph"))
+            let item = schema::insert_xml(
+                &list,
+                &mut tx,
+                item_index + 1,
+                XmlElementPrelim::empty("listItem"),
+            );
+            schema::insert_xml(&item, &mut tx, 0, XmlElementPrelim::empty("paragraph"))
         } else {
-            parent.insert(&mut tx, index + 1, XmlElementPrelim::empty("paragraph"))
+            let tag = if heading_tail { "heading" } else { "paragraph" };
+            schema::insert_xml(&parent, &mut tx, index + 1, XmlElementPrelim::empty(tag))
         };
+        for (key, value) in heading_attrs {
+            after.insert_attribute(&mut tx, key, value);
+        }
         for (i, child) in suffix.into_iter().enumerate() {
             match child {
                 Inline::Text(runs) => {
-                    let text = after.insert(&mut tx, i as u32, XmlTextPrelim::new(""));
+                    let text =
+                        schema::insert_xml(&after, &mut tx, i as u32, XmlTextPrelim::new(""));
                     insert_runs(&text, &mut tx, 0, runs);
                 }
                 Inline::Atom(tag, attrs) => {
-                    let atom = after.insert(&mut tx, i as u32, XmlElementPrelim::empty(tag));
+                    let atom =
+                        schema::insert_xml(&after, &mut tx, i as u32, XmlElementPrelim::empty(tag));
                     for (key, value) in attrs {
                         atom.insert_attribute(&mut tx, key, value);
                     }
@@ -667,7 +766,7 @@ fn replace_inline(
     } else {
         el.remove_range(tx, from, to - from);
         if !replacement.is_empty() {
-            el.insert(tx, from, XmlTextPrelim::new(replacement));
+            schema::insert_xml(el, tx, from, XmlTextPrelim::new(replacement));
         }
     }
     Ok(())
