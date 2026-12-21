@@ -886,10 +886,12 @@ class AlkemioStore(
             documentEventsSub = null
             val activeMemos = openMemoSessions.values.toList()
             openMemoSessions.clear()
+            memoOpenTokens.clear()
             memoCommandMutexes.clear()
             memoEditSeqCounters.clear()
             val activeBoards = openBoardSessions.values.toList()
             openBoardSessions.clear()
+            boardOpenTokens.clear()
             boardPullMutexes.clear()
             boardViewportJobs.values.forEach { it.cancel() }
             boardViewportJobs.clear()
@@ -962,9 +964,11 @@ class AlkemioStore(
         documentEventsSub = null
         val activeMemos = openMemoSessions.values.toList()
         openMemoSessions.clear()
+        memoOpenTokens.clear()
         memoCommandMutexes.clear()
         val activeBoards = openBoardSessions.values.toList()
         openBoardSessions.clear()
+        boardOpenTokens.clear()
         boardPullMutexes.clear()
         boardViewportJobs.values.forEach { it.cancel() }
         boardViewportJobs.clear()
@@ -3787,14 +3791,17 @@ class AlkemioStore(
         get() = !storeCleared.get()
 
     private val openMemoSessions = java.util.concurrent.ConcurrentHashMap<String, MemoSessionGateway>()
+    private val memoOpenTokens = java.util.concurrent.ConcurrentHashMap<String, Long>()
     private val memoCommandMutexes = java.util.concurrent.ConcurrentHashMap<String, Mutex>()
     private val memoEditSeqCounters = java.util.concurrent.ConcurrentHashMap<String, AtomicLong>()
     private val openBoardSessions = java.util.concurrent.ConcurrentHashMap<String, BoardSessionGateway>()
+    private val boardOpenTokens = java.util.concurrent.ConcurrentHashMap<String, Long>()
     private val boardPullMutexes = java.util.concurrent.ConcurrentHashMap<String, Mutex>()
     private val boardViewportJobs = java.util.concurrent.ConcurrentHashMap<String, Job>()
     private val boardPendingViewports = java.util.concurrent.ConcurrentHashMap<String, BoardRect>()
     private val boardInFlightAssets = java.util.Collections.synchronizedSet(mutableSetOf<String>())
     private val boardReactionSeq = AtomicLong(0L)
+    private val docOpenSeq = AtomicLong(0L)
     private val pendingDocRefreshBeforeAttach = java.util.concurrent.atomic.AtomicBoolean(false)
     @Volatile
     private var documentEventsSub: EventSubscriptionHandle? = null
@@ -3869,9 +3876,18 @@ class AlkemioStore(
         }
 
         val gw = currentClient() ?: return
+        val epoch = sessionEpoch.get()
+        val openToken = docOpenSeq.incrementAndGet()
+        memoOpenTokens[cleanId] = openToken
         viewModelScope.launch {
             ensureDocumentEventsSubscription(gw)
             val info = withContext(ioDispatcher) { runCatching { gw.documentInfo(cleanId) }.getOrNull() }
+            if (sessionEpoch.get() != epoch ||
+                memoOpenTokens[cleanId] != openToken ||
+                !_uiState.value.openMemos.containsKey(cleanId)
+            ) {
+                return@launch
+            }
             if (info != null) {
                 updateMemoState(cleanId) { st ->
                     st.copy(
@@ -3888,6 +3904,15 @@ class AlkemioStore(
             val identity = CollabIdentity(name = profileName, color = "#0B7285")
             val opened = withContext(ioDispatcher) {
                 runCatching { gw.openMemo(cleanId, DocumentIntent.EDIT, identity) }
+            }
+            val stillOpen = sessionEpoch.get() == epoch &&
+                memoOpenTokens[cleanId] == openToken &&
+                _uiState.value.openMemos.containsKey(cleanId)
+            if (!stillOpen) {
+                opened.getOrNull()?.let { leaked ->
+                    withContext(NonCancellable + ioDispatcher) { runCatching { leaked.closeWindow() } }
+                }
+                return@launch
             }
             opened.onSuccess { session ->
                 if (session == null) {
@@ -4565,6 +4590,7 @@ class AlkemioStore(
     }
 
     fun closeMemoDocument(documentId: String) {
+        memoOpenTokens.remove(documentId)
         val session = openMemoSessions.remove(documentId)
         memoCommandMutexes.remove(documentId)
         _uiState.update { st ->
@@ -4649,10 +4675,17 @@ class AlkemioStore(
 
         val gw = currentClient() ?: return
         val epoch = sessionEpoch.get()
+        val openToken = docOpenSeq.incrementAndGet()
+        boardOpenTokens[cleanId] = openToken
         viewModelScope.launch {
             ensureDocumentEventsSubscription(gw)
             val info = withContext(ioDispatcher) { runCatching { gw.documentInfo(cleanId) }.getOrNull() }
-            if (sessionEpoch.get() != epoch) return@launch
+            if (sessionEpoch.get() != epoch ||
+                boardOpenTokens[cleanId] != openToken ||
+                !_uiState.value.openBoards.containsKey(cleanId)
+            ) {
+                return@launch
+            }
             if (info != null) {
                 updateBoardState(cleanId) { st ->
                     st.copy(
@@ -4668,8 +4701,13 @@ class AlkemioStore(
             val opened = withContext(ioDispatcher) {
                 runCatching { gw.openWhiteboard(cleanId, DocumentIntent.VIEW, identity) }
             }
-            if (sessionEpoch.get() != epoch) {
-                opened.getOrNull()?.let { s -> withContext(ioDispatcher) { runCatching { s.closeWindow() } } }
+            val stillOpen = sessionEpoch.get() == epoch &&
+                boardOpenTokens[cleanId] == openToken &&
+                _uiState.value.openBoards.containsKey(cleanId)
+            if (!stillOpen) {
+                opened.getOrNull()?.let { leaked ->
+                    withContext(NonCancellable + ioDispatcher) { runCatching { leaked.closeWindow() } }
+                }
                 return@launch
             }
             opened.onSuccess { session ->
@@ -4789,11 +4827,14 @@ class AlkemioStore(
         boardPendingViewports[documentId] = rect
         if (boardViewportJobs[documentId]?.isActive == true) return
         boardViewportJobs[documentId] = viewModelScope.launch {
-            delay(BOARD_VIEWPORT_THROTTLE_MS)
-            val latestRect = boardPendingViewports.remove(documentId) ?: return@launch
-            val session = openBoardSessions[documentId] ?: return@launch
-            withContext(ioDispatcher) {
-                runCatching { session.setViewport(latestRect) }
+            while (true) {
+                delay(BOARD_VIEWPORT_THROTTLE_MS)
+                val latestRect = boardPendingViewports.remove(documentId) ?: break
+                val session = openBoardSessions[documentId] ?: break
+                withContext(ioDispatcher) {
+                    runCatching { session.setViewport(latestRect) }
+                }
+                if (!boardPendingViewports.containsKey(documentId)) break
             }
         }
     }
@@ -4892,9 +4933,9 @@ class AlkemioStore(
             val res = withContext(ioDispatcher) { runCatching { session.exportPdf(frameId) } }
             updateBoardState(documentId) { it.copy(exporting = false) }
             res.onSuccess { bytes -> onReady(bytes) }
-                .onFailure { err ->
+                .onFailure {
                     updateBoardState(documentId) {
-                        it.copy(statusMessage = err.message ?: "Unable to export PDF")
+                        it.copy(statusMessage = ClarityStrings.docExportFailed)
                     }
                 }
         }
@@ -4917,20 +4958,38 @@ class AlkemioStore(
             val res = withContext(ioDispatcher) { runCatching { session.exportSvg(frameId) } }
             updateBoardState(documentId) { it.copy(exporting = false) }
             res.onSuccess { svg -> onReady(svg) }
-                .onFailure { err ->
+                .onFailure {
                     updateBoardState(documentId) {
-                        it.copy(statusMessage = err.message ?: "Unable to export SVG")
+                        it.copy(statusMessage = ClarityStrings.docExportFailed)
                     }
                 }
         }
     }
 
     fun boardRetry(documentId: String) {
-        val session = openBoardSessions[documentId] ?: return
+        val session = openBoardSessions[documentId]
+        if (session == null) {
+            // Re-attempt opening after an initial openWhiteboard failure
+            val current = _uiState.value.openBoards[documentId] ?: return
+            val wasInline = _uiState.value.activePhoneBoardId == documentId
+            boardOpenTokens.remove(documentId)
+            _uiState.update { st -> st.copy(openBoards = st.openBoards - documentId) }
+            openWhiteboardDocument(
+                documentId = documentId,
+                title = current.title,
+                browserUrl = current.browserUrl,
+                openInlineInPhoneShell = wasInline,
+            )
+            return
+        }
         viewModelScope.launch {
             withContext(ioDispatcher) { runCatching { session.retry() } }
             pullBoardFrame(documentId)
         }
+    }
+
+    fun boardSetStatusMessage(documentId: String, message: String) {
+        updateBoardState(documentId) { it.copy(statusMessage = message) }
     }
 
     fun boardClearStatusMessage(documentId: String) {
@@ -4938,6 +4997,7 @@ class AlkemioStore(
     }
 
     fun closeWhiteboardDocument(documentId: String) {
+        boardOpenTokens.remove(documentId)
         val session = openBoardSessions.remove(documentId)
         boardPullMutexes.remove(documentId)
         boardViewportJobs.remove(documentId)?.cancel()

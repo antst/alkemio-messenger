@@ -22,9 +22,10 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateMapOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
@@ -48,6 +49,7 @@ import kotlin.math.ceil
 import kotlin.math.floor
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.pow
 import kotlin.math.roundToInt
 
 /**
@@ -192,22 +194,33 @@ fun WhiteboardCanvas(
     val latestSceneBounds by rememberUpdatedState(sceneBounds)
     val latestOnCameraChange by rememberUpdatedState(onCameraChange)
 
-    val decodedCache = remember { LruCache<DecodedItemKey, List<AkdlOp>>(512) }
+    val decodedCache = remember { LruCache<DecodedItemKey, List<AkdlOp>>(2048) }
     val tileCache = remember { LruCache<TilePatternKey, CachedTileShader>(64) }
-    val assetBitmaps = remember { mutableStateMapOf<String, Bitmap>() }
+    val assetBitmapCache = remember {
+        object : LruCache<String, Bitmap>(32 * 1024) { // 32 MiB bounded image cache
+            override fun sizeOf(key: String, value: Bitmap): Int =
+                (value.allocationByteCount / 1024).coerceAtLeast(1)
+        }
+    }
+    var assetBitmapVersion by remember { mutableIntStateOf(0) }
 
     // Decode newly resolved board image assets off-main-thread (synchronous in Robolectric QA tests)
     LaunchedEffect(resolvedAssetPaths) {
+        var changed = false
         for ((fileId, path) in resolvedAssetPaths) {
-            if (assetBitmaps.containsKey(fileId)) continue
+            if (assetBitmapCache.get(fileId) != null) continue
             val bmp = if (LocalImageDecodePolicy.allowSynchronousDecodeForTests) {
                 decodeBoardBitmapBounded(path)
             } else {
                 withContext(Dispatchers.IO) { decodeBoardBitmapBounded(path) }
             }
             if (bmp != null) {
-                assetBitmaps[fileId] = bmp
+                assetBitmapCache.put(fileId, bmp)
+                changed = true
             }
+        }
+        if (changed) {
+            assetBitmapVersion += 1
         }
     }
 
@@ -264,28 +277,32 @@ fun WhiteboardCanvas(
                     )
                 },
         ) {
+            // Read assetBitmapVersion so newly decoded images trigger a redraw
+            val bitmapGen = assetBitmapVersion
             val w = size.width.coerceAtLeast(1f)
             val h = size.height.coerceAtLeast(1f)
-            drawIntoCanvas { composeCanvas ->
-                renderer.drawScene(
-                    canvas = composeCanvas.nativeCanvas,
-                    viewportW = w,
-                    viewportH = h,
-                    density = densityScale,
-                    backgroundArgb = boardBgArgb,
-                    camera = camera,
-                    itemsById = itemsById,
-                    order = order,
-                    frames = frames,
-                    overlay = overlay,
-                    bitmaps = assetBitmaps,
-                    reactions = reactions,
-                    surfaceRaisedArgb = surfaceRaisedArgb,
-                    separatorArgb = separatorArgb,
-                    textPrimaryArgb = textPrimaryArgb,
-                    textSecondaryArgb = textSecondaryArgb,
-                    accentArgb = accentArgb,
-                )
+            if (bitmapGen >= 0) {
+                drawIntoCanvas { composeCanvas ->
+                    renderer.drawScene(
+                        canvas = composeCanvas.nativeCanvas,
+                        viewportW = w,
+                        viewportH = h,
+                        density = densityScale,
+                        backgroundArgb = boardBgArgb,
+                        camera = camera,
+                        itemsById = itemsById,
+                        order = order,
+                        frames = frames,
+                        overlay = overlay,
+                        bitmaps = assetBitmapCache,
+                        reactions = reactions,
+                        surfaceRaisedArgb = surfaceRaisedArgb,
+                        separatorArgb = separatorArgb,
+                        textPrimaryArgb = textPrimaryArgb,
+                        textSecondaryArgb = textSecondaryArgb,
+                        accentArgb = accentArgb,
+                    )
+                }
             }
         }
     }
@@ -320,7 +337,7 @@ private class BoardNativeRenderer(
         order: List<String>,
         frames: List<BoardFrameInfo>,
         overlay: BoardOverlay?,
-        bitmaps: Map<String, Bitmap>,
+        bitmaps: LruCache<String, Bitmap>,
         reactions: List<BoardFloatingReaction>,
         surfaceRaisedArgb: Int,
         separatorArgb: Int,
@@ -452,7 +469,7 @@ private class BoardNativeRenderer(
         canvas: AndroidCanvas,
         item: BoardDrawItem,
         cameraZoom: Double,
-        bitmaps: Map<String, Bitmap>,
+        bitmaps: LruCache<String, Bitmap>,
         surfaceRaisedArgb: Int,
         separatorArgb: Int,
         textSecondaryArgb: Int,
@@ -574,7 +591,7 @@ private class BoardNativeRenderer(
                         drawImageOp(
                             canvas = canvas,
                             op = op,
-                            bitmap = bitmaps[op.fileId],
+                            bitmap = bitmaps.get(op.fileId),
                             surfaceRaisedArgb = surfaceRaisedArgb,
                             separatorArgb = separatorArgb,
                             textSecondaryArgb = textSecondaryArgb,
@@ -902,7 +919,7 @@ private class BoardNativeRenderer(
             overlayFillPaint.color = cursorColor
             canvas.drawRoundRect(dstRectF, 6f * density, 6f * density, overlayFillPaint)
 
-            overlayTextPaint.color = if (isLightArgb(cursorColor)) 0xFF141619.toInt() else AndroidColor.WHITE
+            overlayTextPaint.color = bestContrastTextArgb(cursorColor)
             canvas.drawText(name, left + padH, top + padV - fm.ascent, overlayTextPaint)
         }
     }
@@ -999,13 +1016,31 @@ internal fun parseBoardColor(raw: String?, fallbackArgb: Int): Int {
     }
 }
 
-private fun isLightArgb(argb: Int): Boolean {
-    val r = ((argb ushr 16) and 0xFF) / 255.0
-    val g = ((argb ushr 8) and 0xFF) / 255.0
-    val b = (argb and 0xFF) / 255.0
-    val luminance = 0.2126 * r + 0.7152 * g + 0.0722 * b
-    return luminance > 0.5
+internal fun relativeLuminance(argb: Int): Double {
+    fun linearize(channel: Int): Double {
+        val c = channel / 255.0
+        return if (c <= 0.04045) c / 12.92 else ((c + 0.055) / 1.055).pow(2.4)
+    }
+    val r = linearize((argb ushr 16) and 0xFF)
+    val g = linearize((argb ushr 8) and 0xFF)
+    val b = linearize(argb and 0xFF)
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b
 }
+
+/**
+ * Picks dark ink (`#141619`) or pure white (`#FFFFFF`) based on higher WCAG 2.1 contrast
+ * ratio against [bgArgb], guaranteeing optimal readability across teal, amber, and pastel pills.
+ */
+internal fun bestContrastTextArgb(bgArgb: Int): Int {
+    val bgLum = relativeLuminance(bgArgb)
+    val darkInk = 0xFF141619.toInt()
+    val darkLum = relativeLuminance(darkInk)
+    val contrastWhite = (1.0 + 0.05) / (bgLum + 0.05)
+    val contrastDark = (max(bgLum, darkLum) + 0.05) / (min(bgLum, darkLum) + 0.05)
+    return if (contrastDark >= contrastWhite) darkInk else AndroidColor.WHITE
+}
+
+private fun isLightArgb(argb: Int): Boolean = relativeLuminance(argb) > 0.35
 
 private fun decodeBoardBitmapBounded(path: String, maxDimension: Int = 2048): Bitmap? = runCatching {
     val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }

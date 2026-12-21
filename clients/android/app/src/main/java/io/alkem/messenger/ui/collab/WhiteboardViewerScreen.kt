@@ -38,6 +38,7 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -73,6 +74,9 @@ import io.alkem.messenger.design.ClarityStrings
 import io.alkem.messenger.design.ClarityTheme
 import io.alkem.messenger.ui.activity.isSafeHttpUrl
 import io.alkem.messenger.ui.timeline.openSafeBrowserUrl
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import uniffi.alkemio_ffi.BoardCameraRequest
 import uniffi.alkemio_ffi.BoardCursor
 import uniffi.alkemio_ffi.BoardFrameInfo
@@ -106,6 +110,7 @@ fun WhiteboardViewerScreen(
     val type = ClarityTheme.typography
     val context = LocalContext.current
     val clipboard = LocalClipboardManager.current
+    val scope = rememberCoroutineScope()
     val density = LocalDensity.current
     val densityScale = density.density.toDouble().coerceAtLeast(1.0)
     val fitPaddingPx = with(density) { (if (isTablet) 48.dp else 20.dp).toPx() }
@@ -168,23 +173,34 @@ fun WhiteboardViewerScreen(
     }
 
     fun shareExportedFile(filename: String, mimeType: String, bytes: ByteArray) {
-        runCatching {
-            val exportDir = File(context.cacheDir, "exports").apply { mkdirs() }
-            val outFile = File(exportDir, filename)
-            outFile.writeBytes(bytes)
-            val uri = FileProvider.getUriForFile(
-                context,
-                "${context.packageName}.fileprovider",
-                outFile,
-            )
-            val shareIntent = Intent(Intent.ACTION_SEND).apply {
-                this.type = mimeType
-                putExtra(Intent.EXTRA_STREAM, uri)
-                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        scope.launch {
+            val uriResult = withContext(Dispatchers.IO) {
+                runCatching {
+                    // Use `shared_exports` registered in `res/xml/file_paths.xml`
+                    val exportDir = File(context.cacheDir, "shared_exports").apply { mkdirs() }
+                    val outFile = File(exportDir, filename)
+                    outFile.writeBytes(bytes)
+                    FileProvider.getUriForFile(
+                        context,
+                        "${context.packageName}.fileprovider",
+                        outFile,
+                    )
+                }
             }
-            context.startActivity(Intent.createChooser(shareIntent, filename))
-        }.onFailure { err ->
-            store.setErrorBanner(err.message ?: "Unable to share exported file")
+            uriResult.onSuccess { uri ->
+                runCatching {
+                    val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                        this.type = mimeType
+                        putExtra(Intent.EXTRA_STREAM, uri)
+                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    }
+                    context.startActivity(Intent.createChooser(shareIntent, filename))
+                }.onFailure {
+                    store.boardSetStatusMessage(board.documentId, ClarityStrings.docExportFailed)
+                }
+            }.onFailure {
+                store.boardSetStatusMessage(board.documentId, ClarityStrings.docExportFailed)
+            }
         }
     }
 
@@ -649,7 +665,11 @@ fun WhiteboardViewerScreen(
                 )
                 if (board.status.banner == CollabBanner.OFFLINE || board.status.banner == CollabBanner.UNAVAILABLE) {
                     TextButton(onClick = { store.boardRetry(board.documentId) }) {
-                        Text(text = "Retry", style = type.caption.copy(fontWeight = FontWeight.SemiBold), color = colors.accent)
+                        Text(
+                            text = ClarityStrings.actionRetry,
+                            style = type.caption.copy(fontWeight = FontWeight.SemiBold),
+                            color = colors.accent,
+                        )
                     }
                 } else {
                     TextButton(onClick = { store.boardClearStatusMessage(board.documentId) }) {
@@ -796,18 +816,18 @@ fun WhiteboardViewerScreen(
                                 .border(1.dp, colors.separator, RoundedCornerShape(ClarityRadius.r10.dp))
                                 .padding(horizontal = 12.dp, vertical = 10.dp),
                         ) {
-                            val badgeColor = Color(parseBoardColor(cursor.color, 0xFF0B7285.toInt()))
+                            val badgeArgb = parseBoardColor(cursor.color, 0xFF0B7285.toInt())
                             Box(
                                 contentAlignment = Alignment.Center,
                                 modifier = Modifier
                                     .size(32.dp)
                                     .clip(CircleShape)
-                                    .background(badgeColor),
+                                    .background(Color(badgeArgb)),
                             ) {
                                 Text(
                                     text = cursorMonogram(cursor.displayName),
                                     style = type.badge.copy(fontWeight = FontWeight.SemiBold),
-                                    color = Color.White,
+                                    color = Color(bestContrastTextArgb(badgeArgb)),
                                 )
                             }
                             Text(
@@ -987,20 +1007,20 @@ private fun PresenceAvatarsPill(
             contentAlignment = Alignment.CenterStart,
         ) {
             shown.forEachIndexed { idx, cursor ->
-                val bg = Color(parseBoardColor(cursor.color, 0xFF0B7285.toInt()))
+                val bgArgb = parseBoardColor(cursor.color, 0xFF0B7285.toInt())
                 Box(
                     contentAlignment = Alignment.Center,
                     modifier = Modifier
                         .offset(x = (idx * 13).dp)
                         .size(20.dp)
                         .clip(CircleShape)
-                        .background(bg)
+                        .background(Color(bgArgb))
                         .border(1.5.dp, colors.surfaceSidebar, CircleShape),
                 ) {
                     Text(
                         text = cursorMonogram(cursor.displayName),
                         style = type.badge.copy(fontWeight = FontWeight.Bold),
-                        color = Color.White,
+                        color = Color(bestContrastTextArgb(bgArgb)),
                         maxLines = 1,
                     )
                 }

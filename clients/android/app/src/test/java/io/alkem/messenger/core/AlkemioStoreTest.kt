@@ -2018,4 +2018,118 @@ class AlkemioStoreTest {
         assertTrue(store.uiState.value.openBoards.isEmpty())
         assertNull(store.uiState.value.activePhoneBoardId)
     }
+
+    @Test
+    fun closingWhiteboardDuringSuspendedOpenClosesLeakedSessionAndRetryRecoversAfterFailure() = runTest(testDispatcher) {
+        val openGate = CompletableDeferred<Unit>()
+        var leakedCloseCalls = 0
+        var openAttempts = 0
+
+        val returnedBoard = object : BoardSessionGateway {
+            override fun sessionId(): String = "board-sess-race"
+            override fun documentId(): String = "doc-race"
+            override fun status(): uniffi.alkemio_ffi.CollabStatus = uniffi.alkemio_ffi.CollabStatus(
+                phase = uniffi.alkemio_ffi.CollabPhase.LIVE,
+                save = uniffi.alkemio_ffi.CollabSaveState.SAVED,
+                banner = null,
+                users = 1u,
+                editable = false,
+                viewOnly = true,
+                hasUnsavedEdits = false,
+            )
+            override fun takeFrame(sinceRev: ULong?): uniffi.alkemio_ffi.BoardFrame = uniffi.alkemio_ffi.BoardFrame(
+                rev = 1uL,
+                full = true,
+                upserts = emptyList(),
+                removes = emptyList(),
+                order = emptyList(),
+                backgroundColor = "#ffffff",
+                sceneBounds = null,
+                frames = emptyList(),
+                overlay = null,
+                cameraRequest = null,
+                effects = emptyList(),
+                assetRequests = emptyList(),
+            )
+            override fun setViewport(rect: uniffi.alkemio_ffi.BoardRect) {}
+            override fun setPointer(
+                point: uniffi.alkemio_ffi.BoardPoint?,
+                button: uniffi.alkemio_ffi.BoardPointerButton,
+                tool: uniffi.alkemio_ffi.BoardPointerTool,
+            ) {}
+            override fun follow(clientId: ULong?) {}
+            override fun fitScene() {}
+            override fun fitFrame(id: String) {}
+            override fun exportSvg(frameId: String?): String = "<svg/>"
+            override suspend fun exportPdf(frameId: String?): ByteArray = "%PDF".toByteArray()
+            override suspend fun resolveAsset(storageId: String, size: uniffi.alkemio_ffi.BoardImageSize): String = ""
+            override fun park() {}
+            override fun retry() {}
+            override fun closeWindow() {
+                leakedCloseCalls += 1
+            }
+        }
+
+        val liveGateway = object : AlkemioClientGateway by FakeGateway(restoreResult = true) {
+            override suspend fun subscribeDocumentEvents(
+                listener: uniffi.alkemio_ffi.FfiDocumentEventListener,
+            ): EventSubscriptionHandle = object : EventSubscriptionHandle {
+                override fun cancel() {}
+            }
+            override suspend fun openWhiteboard(
+                id: String,
+                intent: uniffi.alkemio_ffi.DocumentIntent,
+                identity: uniffi.alkemio_ffi.CollabIdentity,
+            ): BoardSessionGateway {
+                openAttempts += 1
+                if (id == "doc-race") {
+                    openGate.await()
+                    return returnedBoard
+                }
+                if (openAttempts == 2) {
+                    throw FfiException.Network("offline")
+                }
+                return returnedBoard
+            }
+        }
+
+        val store = AlkemioStore(
+            dataDir = java.nio.file.Files.createTempDirectory("alkemio-board-race").toFile().absolutePath,
+            secureStore = FakeSecureStore(),
+            oauthAuthorizer = FakeOAuthAuthorizer(),
+            localPrefs = InMemoryLocalPreferencesStore(),
+            clientFactory = { _, _ -> liveGateway },
+            ioDispatcher = testDispatcher,
+            appShutdownScope = this,
+        )
+        store.bootstrap()
+        advanceUntilIdle()
+
+        // 1. Close while openWhiteboard is suspended -> returned session MUST be closed immediately
+        store.openWhiteboardDocument("doc-race", title = "Race", openInlineInPhoneShell = true)
+        runCurrent()
+        assertTrue(store.uiState.value.openBoards.containsKey("doc-race"))
+        store.closeWhiteboardDocument("doc-race")
+        assertFalse(store.uiState.value.openBoards.containsKey("doc-race"))
+
+        openGate.complete(Unit)
+        advanceUntilIdle()
+        assertEquals(1, leakedCloseCalls)
+        assertFalse(store.uiState.value.openBoards.containsKey("doc-race"))
+
+        // 2. Failed initial open -> boardRetry re-invokes openWhiteboard and recovers cleanly
+        store.openWhiteboardDocument("doc-retry", title = "Retry Board", openInlineInPhoneShell = true)
+        advanceUntilIdle()
+        assertEquals(
+            uniffi.alkemio_ffi.CollabBanner.UNAVAILABLE,
+            store.uiState.value.openBoards["doc-retry"]?.status?.banner,
+        )
+
+        store.boardRetry("doc-retry")
+        advanceUntilIdle()
+        val recovered = store.uiState.value.openBoards["doc-retry"]!!
+        assertEquals(uniffi.alkemio_ffi.CollabPhase.LIVE, recovered.status.phase)
+        assertNull(recovered.status.banner)
+        assertEquals("doc-retry", store.uiState.value.activePhoneBoardId)
+    }
 }

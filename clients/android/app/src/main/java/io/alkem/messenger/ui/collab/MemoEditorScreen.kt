@@ -167,7 +167,7 @@ fun MemoEditorScreen(
 
     fun shareFile(filename: String, mimeType: String, bytes: ByteArray) {
         runCatching {
-            val exportDir = File(context.cacheDir, "exports").apply { mkdirs() }
+            val exportDir = File(context.cacheDir, "shared_exports").apply { mkdirs() }
             val outFile = File(exportDir, filename)
             outFile.writeBytes(bytes)
             val uri = FileProvider.getUriForFile(

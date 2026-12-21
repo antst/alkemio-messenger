@@ -142,6 +142,18 @@ class WhiteboardAkdlAndCameraTest {
                 ),
             ),
         )
+        // Rect coordinate overflow (x + width == Infinity)
+        assertFails(
+            AkdlEncoder.encode(
+                listOf(
+                    AkdlOp.Placeholder(
+                        kind = 2,
+                        rect = AkdlRect(Double.MAX_VALUE, 0.0, Double.MAX_VALUE, 10.0),
+                        label = "Overflow",
+                    ),
+                ),
+            ),
+        )
     }
 
     @Test
@@ -173,5 +185,9 @@ class WhiteboardAkdlAndCameraTest {
         assertEquals(0x80112233.toInt(), parseBoardColor("#11223380", 0))
         assertEquals(0xFF00FF00.toInt(), parseBoardColor("#0f0", 0))
         assertEquals(0xFF123456.toInt(), parseBoardColor("transparent", 0xFF123456.toInt()))
+
+        // WCAG contrast text color picker for collaborator pills
+        assertEquals(0xFF141619.toInt(), bestContrastTextArgb(0xFFC77700.toInt())) // Amber -> dark ink (~5.1:1)
+        assertEquals(0xFFFFFFFF.toInt(), bestContrastTextArgb(0xFF0B7285.toInt())) // Deep teal -> white ink (~5.5:1)
     }
 }

@@ -354,12 +354,16 @@ object AkdlDecoder {
             return value
         }
 
-        fun rect(): AkdlRect = AkdlRect(
-            x = f64(),
-            y = f64(),
-            width = nonnegativeF64(),
-            height = nonnegativeF64(),
-        )
+        fun rect(): AkdlRect {
+            val x = f64()
+            val y = f64()
+            val w = nonnegativeF64()
+            val h = nonnegativeF64()
+            if (!(x + w).isFinite() || !(y + h).isFinite()) {
+                throw AkdlDecodeException("non-finite AKDL rect bounds")
+            }
+            return AkdlRect(x = x, y = y, width = w, height = h)
+        }
 
         fun utf8String(): String {
             val len = u32Len()
