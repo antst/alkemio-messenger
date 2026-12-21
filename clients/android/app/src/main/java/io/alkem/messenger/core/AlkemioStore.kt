@@ -595,6 +595,31 @@ data class AlkemioUiState(
 }
 
 /**
+ * Extracts the canonical lowercase Alkemio actor UUID / localpart from a LiveKit call identity
+ * such as `@550e8400-e29b-41d4-a716-446655440000:alkem.io:DEV1` or `550e8400-...`.
+ */
+fun extractActorIdFromCallIdentity(identity: String): String =
+    identity.trim().removePrefix("@").substringBefore(":").lowercase()
+
+internal fun needsCallDisplayNameResolution(
+    displayName: String,
+    participantId: String,
+    actorId: String,
+): Boolean {
+    val trimmed = displayName.trim()
+    if (trimmed.isEmpty()) return true
+    if (trimmed.equals("Unknown person", ignoreCase = true) ||
+        trimmed.equals("Participant", ignoreCase = true)
+    ) {
+        return true
+    }
+    if (trimmed.startsWith("@")) return true
+    if (trimmed.equals(participantId.trim(), ignoreCase = true)) return true
+    if (actorId.isNotEmpty() && trimmed.equals(actorId, ignoreCase = true)) return true
+    return false
+}
+
+/**
  * Pure deterministic folder reorder helper moving `movingId` to the position of `targetId`
  * across all folders (built-ins + custom), preserving any hidden folders in relative order.
  */
@@ -756,6 +781,8 @@ class AlkemioStore(
     private val directorySearchSeq = AtomicLong(0L)
     private val inFlightMedia = mutableSetOf<String>()
     private val inFlightUrlPreviews = mutableSetOf<String>()
+    private val callRoomMembersByRoomId = java.util.concurrent.ConcurrentHashMap<String, List<FfiRoomMember>>()
+    private val callMemberFetchInFlight = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
     private val demoTimelines = mutableMapOf<String, MutableList<FfiTimelineItem>>()
     private val demoThreads = mutableMapOf<String, MutableList<FfiTimelineItem>>()
 
@@ -939,6 +966,8 @@ class AlkemioStore(
             boardViewportJobs.values.forEach { it.cancel() }
             boardViewportJobs.clear()
             boardInFlightAssets.clear()
+            callRoomMembersByRoomId.clear()
+            callMemberFetchInFlight.clear()
             withContext(ioDispatcher) {
                 if (activeCallSnapshot?.joinToken != null) {
                     runCatching {
@@ -1451,13 +1480,29 @@ class AlkemioStore(
                 }.getOrNull()
             } ?: return@launch
             if (sessionEpoch.get() != epoch || _uiState.value.selectedRoomId != roomId) return@launch
-            _uiState.update {
-                it.copy(
+            callRoomMembersByRoomId[roomId] = result.members
+            _uiState.update { st ->
+                val updatedCall = st.activeCall?.takeIf { it.roomId == roomId }?.let { call ->
+                    val resolved = resolveCallParticipants(
+                        participants = call.participants,
+                        roomId = call.roomId,
+                        state = st.copy(roomMembers = result.members),
+                    )
+                    val sharer = resolved.firstOrNull { it.hasScreenShare }
+                    call.copy(
+                        participants = resolved,
+                        sharingSourceTitle = sharer?.let {
+                            if (it.isLocal) "Your screen" else "${it.displayName}'s screen"
+                        },
+                    )
+                }
+                st.copy(
                     roomMembers = result.members,
                     sharedContentCounts = result.counts,
                     sharedMediaItems = result.media,
                     sharedFileItems = result.files,
                     sharedLinkItems = result.links,
+                    activeCall = updatedCall ?: st.activeCall,
                 )
             }
         }
@@ -3000,6 +3045,7 @@ class AlkemioStore(
                 ),
             )
         }
+        fetchCallRoomMembersIfNeeded(roomId)
 
         callJoinJob = viewModelScope.launch {
             // Tear down any previous call strictly via leaveCallAttempt(roomId, joinToken)
@@ -3333,9 +3379,26 @@ class AlkemioStore(
                 }
             }
             is CallTransportEvent.ParticipantsChanged -> {
+                var needsMemberFetchRoomId: String? = null
                 _uiState.update { st ->
                     val current = st.activeCall ?: return@update st
-                    val sharer = event.participants.firstOrNull { it.hasScreenShare }
+                    val resolvedParticipants = resolveCallParticipants(
+                        participants = event.participants,
+                        roomId = current.roomId,
+                        state = st,
+                    )
+                    if (!callRoomMembersByRoomId.containsKey(current.roomId) &&
+                        event.participants.any { p ->
+                            !p.isLocal && needsCallDisplayNameResolution(
+                                p.displayName,
+                                p.id,
+                                extractActorIdFromCallIdentity(p.id),
+                            )
+                        }
+                    ) {
+                        needsMemberFetchRoomId = current.roomId
+                    }
+                    val sharer = resolvedParticipants.firstOrNull { it.hasScreenShare }
                     // Auto-switch to SHARE_FOCUS only when a NEW sharer begins sharing, and back
                     // to GRID when sharing ends — never overwrite the user's manual layout toggle!
                     val nextLayout = when {
@@ -3354,12 +3417,15 @@ class AlkemioStore(
                     }
                     st.copy(
                         activeCall = current.copy(
-                            participants = event.participants,
+                            participants = resolvedParticipants,
                             layoutMode = nextLayout,
-                            sharingSourceTitle = sharer?.let { "${it.displayName}'s screen" },
+                            sharingSourceTitle = sharer?.let {
+                                if (it.isLocal) "Your screen" else "${it.displayName}'s screen"
+                            },
                         ),
                     )
                 }
+                needsMemberFetchRoomId?.let { fetchCallRoomMembersIfNeeded(it) }
             }
             is CallTransportEvent.AudioRoutesChanged -> {
                 _uiState.update { st ->
@@ -3382,6 +3448,129 @@ class AlkemioStore(
                     )
                 }
             }
+        }
+    }
+
+    private fun fetchCallRoomMembersIfNeeded(roomId: String) {
+        if (_uiState.value.isDemoMode) return
+        val gw = currentClient() ?: return
+        if (!callMemberFetchInFlight.add(roomId)) return
+        val epoch = sessionEpoch.get()
+        viewModelScope.launch {
+            try {
+                val members = withContext(ioDispatcher) {
+                    runCatching { gw.listMembers(roomId) }.getOrNull()
+                } ?: return@launch
+                if (sessionEpoch.get() != epoch) return@launch
+                callRoomMembersByRoomId[roomId] = members
+                _uiState.update { st ->
+                    val call = st.activeCall?.takeIf { it.roomId == roomId } ?: return@update st
+                    val resolved = resolveCallParticipants(call.participants, roomId, st)
+                    val sharer = resolved.firstOrNull { it.hasScreenShare }
+                    st.copy(
+                        activeCall = call.copy(
+                            participants = resolved,
+                            sharingSourceTitle = sharer?.let {
+                                if (it.isLocal) "Your screen" else "${it.displayName}'s screen"
+                            },
+                        ),
+                    )
+                }
+            } finally {
+                callMemberFetchInFlight.remove(roomId)
+            }
+        }
+    }
+
+    private fun resolveCallParticipants(
+        participants: List<CallParticipantSnapshot>,
+        roomId: String,
+        state: AlkemioUiState,
+    ): List<CallParticipantSnapshot> {
+        val members = buildList {
+            callRoomMembersByRoomId[roomId]?.let { addAll(it) }
+            if (state.selectedRoomId == roomId) addAll(state.roomMembers)
+        }
+        val callRoom = state.rooms.firstOrNull { it.id == roomId }
+        val isDirectRoom = callRoom?.kind == FfiRoomKind.DIRECT
+
+        return participants.map { participant ->
+            if (participant.isLocal) {
+                val profile = state.myProfile
+                val localActorId = extractActorIdFromCallIdentity(participant.id)
+                val needsLocalName = needsCallDisplayNameResolution(participant.displayName, participant.id, localActorId) ||
+                    participant.displayName.equals("You", ignoreCase = true)
+                val resolvedName = if (needsLocalName) {
+                    profile?.displayName?.takeIf { it.isNotBlank() } ?: ClarityStrings.callsLocalYou
+                } else {
+                    participant.displayName
+                }
+                return@map participant.copy(
+                    displayName = resolvedName,
+                    avatarMxc = participant.avatarMxc ?: profile?.avatarMxcUri,
+                    avatarMonogram = profile?.avatarMonogram?.takeIf { it.isNotBlank() }
+                        ?: UserFacingError.participantInitials(resolvedName),
+                    avatarColorIndex = profile?.avatarColorIndex ?: participant.avatarColorIndex,
+                )
+            }
+
+            val actorId = extractActorIdFromCallIdentity(participant.id)
+            val needsName = needsCallDisplayNameResolution(participant.displayName, participant.id, actorId)
+            val matchedMember = members.firstOrNull { m ->
+                extractActorIdFromCallIdentity(m.actorId) == actorId ||
+                    extractActorIdFromCallIdentity(m.matrixUserId) == actorId
+            }
+            val matchedDir = if (matchedMember == null) {
+                state.directorySearchResults.firstOrNull { u ->
+                    extractActorIdFromCallIdentity(u.actorId) == actorId ||
+                        extractActorIdFromCallIdentity(u.matrixUserId) == actorId
+                }
+            } else {
+                null
+            }
+            val matchedSender = if (matchedMember == null && matchedDir == null) {
+                state.timeline.firstOrNull { item ->
+                    extractActorIdFromCallIdentity(item.senderId) == actorId &&
+                        !item.senderName.isNullOrBlank()
+                }
+            } else {
+                null
+            }
+
+            val candidateName = matchedMember?.displayName?.takeIf { it.isNotBlank() }
+                ?: matchedDir?.displayName?.takeIf { it.isNotBlank() }
+                ?: matchedSender?.senderName?.takeIf { it.isNotBlank() }
+                ?: callRoom?.takeIf { isDirectRoom }?.title?.takeIf {
+                    it.isNotBlank() && !needsCallDisplayNameResolution(it, participant.id, actorId)
+                }
+
+            val finalName = when {
+                !needsName -> participant.displayName
+                candidateName != null -> candidateName
+                else -> "Participant"
+            }
+            val finalAvatarMxc = participant.avatarMxc
+                ?: matchedMember?.avatarMxc
+                ?: matchedDir?.avatarMxc
+                ?: matchedSender?.senderAvatarMxc
+                ?: callRoom?.takeIf { isDirectRoom }?.avatarMxc
+            val finalMonogram = matchedMember?.avatarMonogram?.takeIf { it.isNotBlank() }
+                ?: matchedDir?.avatarMonogram?.takeIf { it.isNotBlank() }
+                ?: matchedSender?.senderAvatarMonogram?.takeIf { it.isNotBlank() }
+                ?: callRoom?.takeIf { isDirectRoom }?.avatarMonogram?.takeIf { it.isNotBlank() }
+                ?: UserFacingError.participantInitials(finalName)
+            val finalColor = matchedMember?.avatarColorIndex
+                ?: matchedDir?.avatarColorIndex
+                ?: matchedSender?.senderAvatarColorIndex
+                ?: callRoom?.takeIf { isDirectRoom }?.avatarColorIndex
+                ?: participant.avatarColorIndex
+
+            participant.copy(
+                displayName = finalName,
+                avatarMxc = finalAvatarMxc,
+                avatarMonogram = finalMonogram,
+                avatarColorIndex = finalColor,
+            )
         }
     }
 
