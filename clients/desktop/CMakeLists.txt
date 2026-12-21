@@ -339,6 +339,10 @@ target_link_libraries(alkemio-desktop PRIVATE
 
 if(WIN32)
     set_target_properties(alkemio-desktop PROPERTIES WIN32_EXECUTABLE TRUE)
+    if(MSVC)
+        # `packaging/windows/alkemio-desktop.rc` already embeds `1 RT_MANIFEST "alkemio.manifest"`.
+        target_link_options(alkemio-desktop PRIVATE /MANIFEST:NO)
+    endif()
 endif()
 
 include(GNUInstallDirs)
