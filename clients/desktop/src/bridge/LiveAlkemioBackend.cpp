@@ -2030,6 +2030,40 @@ void LiveAlkemioBackend::markAlkemioNotificationsRead(const QStringList &ids,
     });
 }
 
+void LiveAlkemioBackend::markAlkemioNotificationsUnread(const QStringList &ids,
+                                                        std::function<void(BackendResult<int>)> cbFn) {
+    std::shared_ptr<ClientInstance> inst;
+    {
+        QMutexLocker locker(&m_clientMutex);
+        inst = m_client;
+    }
+    if (!inst) {
+        cbFn(BackendResult<int>::ok(0));
+        return;
+    }
+    QPointer<LiveAlkemioBackend> self(this);
+    m_workerPool.start([self, inst, ids, cbFn = std::move(cbFn)]() mutable {
+        std::vector<rust::String> rustIds;
+        rustIds.reserve(static_cast<std::size_t>(ids.size()));
+        for (const auto &id : ids) {
+            rustIds.emplace_back(id.toStdString());
+        }
+        const rust::Slice<const rust::String> slice(rustIds.data(), rustIds.size());
+        const auto res = inst->client->mark_alkemio_notifications_unread(slice);
+        if (res.error.has_error) {
+            const auto err = mapError(res.error);
+            QMetaObject::invokeMethod(
+                self, [cbFn = std::move(cbFn), err]() { cbFn(BackendResult<int>::err(err)); },
+                Qt::QueuedConnection);
+            return;
+        }
+        const int count = static_cast<int>(res.value);
+        QMetaObject::invokeMethod(
+            self, [cbFn = std::move(cbFn), count]() { cbFn(BackendResult<int>::ok(count)); },
+            Qt::QueuedConnection);
+    });
+}
+
 void LiveAlkemioBackend::getActorProfile(const QString &actorId,
                                          std::function<void(BackendResult<ActorProfileDto>)> cbFn) {
     std::shared_ptr<ClientInstance> inst;

@@ -292,6 +292,7 @@ qt_add_qml_module(alkemio_app_qml
         qml/Settings/SettingsDialog.qml
         qml/Settings/ProfileEditorDialog.qml
         qml/Notifications/NotificationsFeedPane.qml
+        qml/Notifications/ActivityDetailPane.qml
         qml/Documents/DocumentWindow.qml
         qml/Documents/MemoEditorView.qml
         qml/Timeline/ComposerBar.qml

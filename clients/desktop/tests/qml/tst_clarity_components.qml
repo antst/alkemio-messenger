@@ -1026,5 +1026,221 @@ Item {
                 mockCtrl.destroy()
             }
         }
+
+        function test_activity_master_detail_pane_and_filters() {
+            const mockActivity = Qt.createQmlObject(`
+                import QtQuick 6.8
+                QtObject {
+                    property string selectedNotificationId: ""
+                    property var selectedNotification: ({})
+                    property int openCount: 0
+                    property bool lastForceBrowser: false
+                    property int toggleReadCount: 0
+                    property string lastCopiedUrl: ""
+                    property int markAllReadCount: 0
+                    property ListModel notifications: ListModel {
+                        property string filter: "all"
+                        property int unreadCount: 3
+                        property bool hasNextPage: false
+                        property bool loading: false
+                        property bool loadFailed: false
+                        ListElement {
+                            notificationId: "notif-1"
+                            category: "Memo"
+                            title: "Maya Lin · Climate Lab Policy Sprint"
+                            body: "Can we include the 2026 desktop accessibility benchmarks?"
+                            actorName: "Maya Lin"
+                            actorAvatarMxc: ""
+                            actorAvatarMonogram: "ML"
+                            actorAvatarColorIndex: 1
+                            isRead: false
+                            timestampText: "8m ago"
+                            browserUrl: "https://alkem.io/climate-lab/collaboration/policy-sprint"
+                            hasDocumentTarget: true
+                            documentId: "doc-memo-policy"
+                            documentKind: "memo"
+                            documentTitle: "Climate Lab Policy Sprint"
+                            documentUrl: "https://alkem.io/climate-lab/collaboration/policy-sprint"
+                        }
+                    }
+                    function selectNotification(id) { selectedNotificationId = id }
+                    function openSelectedNotification(forceBrowser) { openCount += 1; lastForceBrowser = forceBrowser }
+                    function toggleSelectedNotificationRead() { toggleReadCount += 1 }
+                    function copyNotificationLink(url) { lastCopiedUrl = url }
+                    function markAllNotificationsRead() { markAllReadCount += 1 }
+                    function refreshNotificationsFeed(more) {}
+                    function notificationTargetType(id) { return "memo" }
+                }
+            `, testRoot)
+
+            const sidebar = Qt.createQmlObject(`
+                import QtQuick 6.8
+                import Alkemio.App
+                NotificationsFeedPane { width: 300; height: 600 }
+            `, testRoot)
+            const detail = Qt.createQmlObject(`
+                import QtQuick 6.8
+                import Alkemio.App
+                ActivityDetailPane { width: 760; height: 600 }
+            `, testRoot)
+
+            try {
+                sidebar.appController = mockActivity
+                detail.appController = mockActivity
+                waitForRendering(sidebar)
+                waitForRendering(detail)
+
+                // 1. All 4 filter chips present and update feedModel.filter cleanly
+                const chipAll = findChild(sidebar, "feedFilterAll")
+                const chipUnread = findChild(sidebar, "feedFilterUnread")
+                const chipMentions = findChild(sidebar, "feedFilterMentions")
+                const chipInvites = findChild(sidebar, "feedFilterInvitations")
+                verify(chipAll !== null && chipUnread !== null && chipMentions !== null && chipInvites !== null)
+                chipMentions.clicked()
+                compare(mockActivity.notifications.filter, "mentions")
+                chipInvites.clicked()
+                compare(mockActivity.notifications.filter, "invitations")
+                chipAll.clicked()
+                compare(mockActivity.notifications.filter, "all")
+
+                // 2. Empty Column 3 canvas renders Select a notification + unread count + Mark all read
+                const emptyBox = findChild(detail, "activityDetailEmptyState")
+                const emptyTitle = findChild(detail, "activityEmptyTitle")
+                const emptyUnread = findChild(detail, "activityEmptyUnreadCount")
+                const emptyMarkAll = findChild(detail, "activityEmptyMarkAllReadBtn")
+                verify(emptyBox !== null && emptyBox.visible)
+                compare(emptyTitle.text, ClarityStrings.feedSelectTitle)
+                compare(emptyUnread.text, "3 unread notifications")
+                emptyMarkAll.clicked()
+                compare(mockActivity.markAllReadCount, 1)
+
+                // 3. Memo detail card: Open Memo (primary) + Open in Browser (secondary) + Copy link + Mark as read
+                mockActivity.selectedNotificationId = "notif-1"
+                mockActivity.selectedNotification = {
+                    notificationId: "notif-1",
+                    category: "Memo",
+                    kind: "mention",
+                    title: "Maya Lin · Climate Lab Policy Sprint",
+                    body: "Can we include the 2026 desktop accessibility benchmarks?",
+                    actorName: "Maya Lin",
+                    actorAvatarMxc: "",
+                    actorAvatarMonogram: "ML",
+                    actorAvatarColorIndex: 1,
+                    isRead: false,
+                    timestampText: "8m ago",
+                    fullTimestampText: "Today · 14:25",
+                    effectiveUrl: "https://alkem.io/climate-lab/collaboration/policy-sprint",
+                    targetType: "memo",
+                    isInvitation: false,
+                    isMention: true,
+                    isSpaceUpdate: false
+                }
+                const primaryBtn = findChild(detail, "activityDetailPrimaryBtn")
+                const browserBtn = findChild(detail, "activityDetailBrowserBtn")
+                const copyBtn = findChild(detail, "activityDetailCopyLinkBtn")
+                const toggleBtn = findChild(detail, "activityDetailToggleReadBtn")
+                const kindBadge = findChild(detail, "activityDetailKindBadge")
+                compare(emptyBox.visible, false)
+                compare(kindBadge.text, ClarityStrings.feedKindMemo)
+                compare(primaryBtn.visible, true)
+                compare(primaryBtn.text, ClarityStrings.feedOpenMemo)
+                compare(browserBtn.visible, true)
+                compare(copyBtn.visible, true)
+                compare(toggleBtn.text, ClarityStrings.feedMarkRead)
+
+                primaryBtn.clicked()
+                compare(mockActivity.openCount, 1)
+                compare(mockActivity.lastForceBrowser, false)
+                browserBtn.clicked()
+                compare(mockActivity.openCount, 2)
+                compare(mockActivity.lastForceBrowser, true)
+                copyBtn.clicked()
+                compare(mockActivity.lastCopiedUrl, "https://alkem.io/climate-lab/collaboration/policy-sprint")
+                toggleBtn.clicked()
+                compare(mockActivity.toggleReadCount, 1)
+
+                // 4. Space update detail card: hint + Open in Browser primary + Mark as unread
+                mockActivity.selectedNotificationId = "notif-4"
+                mockActivity.selectedNotification = {
+                    notificationId: "notif-4",
+                    category: "Space",
+                    kind: "SPACE_POST",
+                    title: "Alkemio Clarity Design System milestone reached",
+                    body: "Cross-platform design tokens passed.",
+                    actorName: "Noah Kim",
+                    actorAvatarMxc: "",
+                    actorAvatarMonogram: "NK",
+                    actorAvatarColorIndex: 3,
+                    isRead: true,
+                    timestampText: "Yesterday",
+                    fullTimestampText: "Yesterday · 11:00",
+                    effectiveUrl: "https://alkem.io/alkemio/updates/clarity-milestone",
+                    targetType: "browser",
+                    isInvitation: false,
+                    isMention: false,
+                    isSpaceUpdate: true
+                }
+                const hintBox = findChild(detail, "activityDetailContextHint")
+                compare(kindBadge.text, ClarityStrings.feedKindSpace)
+                compare(primaryBtn.text, ClarityStrings.feedOpenInBrowserAction)
+                compare(browserBtn.visible, false)
+                compare(hintBox.visible, true)
+                compare(toggleBtn.text, ClarityStrings.feedMarkUnread)
+
+                // 5. Chat notification target shows Open Chat primary CTA
+                mockActivity.selectedNotificationId = "notif-chat"
+                mockActivity.selectedNotification = {
+                    notificationId: "notif-chat",
+                    category: "Mention",
+                    kind: "mention",
+                    title: "Maya mentioned you in Core Team",
+                    body: "Please check the release checklist.",
+                    actorName: "Maya Lin",
+                    actorAvatarMxc: "",
+                    actorAvatarMonogram: "ML",
+                    actorAvatarColorIndex: 1,
+                    isRead: false,
+                    timestampText: "2m ago",
+                    fullTimestampText: "Today · 14:30",
+                    effectiveUrl: "https://alkem.io/chat/room-core-team",
+                    targetType: "chat",
+                    isInvitation: false,
+                    isMention: true,
+                    isSpaceUpdate: false
+                }
+                compare(primaryBtn.text, ClarityStrings.feedOpenChat)
+
+                // 6. Invalid URL scheme hides Copy link & Open in Browser; a11y flags are set
+                compare(chipAll.Accessible.checkable, true)
+                compare(chipAll.Accessible.checked, true)
+                compare(toggleBtn.Accessible.checkable, true)
+                mockActivity.selectedNotificationId = "notif-bad-url"
+                mockActivity.selectedNotification = {
+                    notificationId: "notif-bad-url",
+                    category: "Memo",
+                    kind: "mention",
+                    title: "Untrusted scheme test",
+                    body: "Should hide browser & copy link buttons.",
+                    actorName: "Maya Lin",
+                    actorAvatarMxc: "",
+                    actorAvatarMonogram: "ML",
+                    actorAvatarColorIndex: 1,
+                    isRead: false,
+                    timestampText: "1m ago",
+                    fullTimestampText: "Today · 14:31",
+                    effectiveUrl: "javascript:alert(1)",
+                    targetType: "memo",
+                    isInvitation: false,
+                    isMention: true,
+                    isSpaceUpdate: false
+                }
+                compare(browserBtn.visible, false)
+                compare(copyBtn.visible, false)
+            } finally {
+                detail.destroy()
+                sidebar.destroy()
+                mockActivity.destroy()
+            }
+        }
     }
 }

@@ -2,6 +2,7 @@
 #include "bridge/RustCoreHelpers.h"
 #include "bridge/UserFacingError.h"
 
+#include <QClipboard>
 #include <QDateTime>
 #include <QDebug>
 #include <QDesktopServices>
@@ -20,6 +21,15 @@
 #include <QWindow>
 
 namespace alkemio::bridge {
+
+namespace {
+bool isValidHttpUrl(const QString &rawUrl) {
+    const QUrl parsed(rawUrl.trimmed());
+    return parsed.isValid() &&
+           (parsed.scheme() == QLatin1String("https") || parsed.scheme() == QLatin1String("http")) &&
+           !parsed.host().isEmpty();
+}
+} // namespace
 
 AlkemioController::AlkemioController(std::unique_ptr<AlkemioBackend> backend,
                                      std::unique_ptr<alkemio::platform::PlatformShim> platform,
@@ -132,6 +142,26 @@ AlkemioController::AlkemioController(std::unique_ptr<AlkemioBackend> backend,
     m_toastTimer.setSingleShot(true);
     m_toastTimer.setInterval(5000);
     connect(&m_toastTimer, &QTimer::timeout, this, &AlkemioController::dismissToast);
+
+    // ADR-0016: 1-second cancellable dwell timer marks an unread notification read only
+    // if the user stays on it inside Activity for the full dwell window.
+    m_activityDwellTimer.setSingleShot(true);
+    m_activityDwellTimer.setInterval(1000);
+    connect(&m_activityDwellTimer, &QTimer::timeout, this, [this]() {
+        if (m_activeNavSection != QLatin1String("notifications") ||
+            (m_callSession.active && m_callSession.surfaceMode == CallSurfaceMode::Stage) ||
+            m_selectedNotificationId.isEmpty() ||
+            m_selectedNotificationId != m_dwellNotificationId) {
+            m_dwellNotificationId.clear();
+            return;
+        }
+        const QString id = m_dwellNotificationId;
+        m_dwellNotificationId.clear();
+        const auto item = m_notifications.notificationById(id);
+        if (item && !item->isRead) {
+            markNotificationRead(id);
+        }
+    });
 
     connect(&m_rooms, &RoomListModel::badgeSummaryChanged, this, &AlkemioController::updateAppBadge);
 
@@ -307,6 +337,10 @@ AlkemioController::AlkemioController(std::unique_ptr<AlkemioBackend> backend,
                         }
                         m_timeline.setItems({});
                         m_members.setMembers({});
+                        m_activityDwellTimer.stop();
+                        m_dwellNotificationId.clear();
+                        const bool notifSelectionCleared = !m_selectedNotificationId.isEmpty();
+                        m_selectedNotificationId.clear();
                         m_notifications.clear();
                         const QStringList defaultEmojis = {
                             QStringLiteral("\U0001F44D"), QStringLiteral("\u2764\uFE0F"),
@@ -320,6 +354,9 @@ AlkemioController::AlkemioController(std::unique_ptr<AlkemioBackend> backend,
                         setAuthState(QStringLiteral("signed_out"));
                         updateAppBadge();
                         emit activeNavSectionChanged();
+                        if (notifSelectionCleared) {
+                            emit selectedNotificationChanged();
+                        }
                         if (folderChanged) {
                             emit selectedFolderChanged();
                         }
@@ -442,11 +479,120 @@ void AlkemioController::setActiveNavSection(const QString &section) {
     if (normalized == m_activeNavSection) {
         return;
     }
+    const bool leavingActivity = (m_activeNavSection == QLatin1String("notifications"));
     m_activeNavSection = normalized;
-    emit activeNavSectionChanged();
-    if (m_activeNavSection == QLatin1String("notifications") && m_notifications.rowCount() == 0) {
-        refreshNotificationsFeed(false);
+    if (leavingActivity) {
+        // ADR-0016: Cancel pending dwell timer when leaving Activity, while preserving
+        // `m_selectedNotificationId` so returning restores the exact Activity selection.
+        m_activityDwellTimer.stop();
+        m_dwellNotificationId.clear();
     }
+    emit activeNavSectionChanged();
+    if (m_activeNavSection == QLatin1String("notifications")) {
+        if (m_notifications.rowCount() == 0) {
+            refreshNotificationsFeed(false);
+        } else if (!m_selectedNotificationId.isEmpty() &&
+                   !(m_callSession.active && m_callSession.surfaceMode == CallSurfaceMode::Stage)) {
+            const auto item = m_notifications.notificationById(m_selectedNotificationId);
+            if (item && !item->isRead) {
+                m_dwellNotificationId = m_selectedNotificationId;
+                m_activityDwellTimer.start();
+            }
+        }
+    }
+}
+
+void AlkemioController::setActivityDwellMsForTest(int ms) {
+    m_activityDwellTimer.setInterval(qMax(1, ms));
+}
+
+QString AlkemioController::notificationTargetType(const QString &notificationId) const {
+    const auto item = m_notifications.notificationById(notificationId);
+    if (!item) {
+        return QStringLiteral("none");
+    }
+    if (item->hasDocumentTarget && !item->documentId.trimmed().isEmpty()) {
+        if (item->documentKind == QLatin1String("memo")) {
+            return QStringLiteral("memo");
+        }
+        if (item->documentKind == QLatin1String("whiteboard")) {
+            return QStringLiteral("whiteboard");
+        }
+    }
+    const QString effectiveUrl = !item->documentUrl.trimmed().isEmpty()
+                                     ? item->documentUrl.trimmed()
+                                     : item->browserUrl.trimmed();
+    if (!effectiveUrl.isEmpty() && m_backend) {
+        const PushRouteTargetDto route = m_backend->routePushUrl(effectiveUrl, m_serverUrl);
+        if (route.kind == PushRouteKind::OpenChat && !route.roomUuid.isEmpty() &&
+            m_rooms.roomById(route.roomUuid).has_value()) {
+            return QStringLiteral("chat");
+        }
+    }
+    if (!effectiveUrl.isEmpty()) {
+        return QStringLiteral("browser");
+    }
+    return QStringLiteral("none");
+}
+
+QVariantMap AlkemioController::selectedNotificationMap() const {
+    const auto item = m_notifications.notificationById(m_selectedNotificationId);
+    if (!item) {
+        return {};
+    }
+    const QString effectiveUrl = !item->documentUrl.trimmed().isEmpty()
+                                     ? item->documentUrl.trimmed()
+                                     : item->browserUrl.trimmed();
+    QString chatRoomId;
+    bool hasChatTarget = false;
+    if (!effectiveUrl.isEmpty() && m_backend) {
+        const PushRouteTargetDto route = m_backend->routePushUrl(effectiveUrl, m_serverUrl);
+        if (route.kind == PushRouteKind::OpenChat && !route.roomUuid.isEmpty() &&
+            m_rooms.roomById(route.roomUuid).has_value()) {
+            hasChatTarget = true;
+            chatRoomId = route.roomUuid;
+        }
+    }
+    const QString targetType = notificationTargetType(item->id);
+    const bool isInvitation = item->kind.contains(QLatin1String("invit"), Qt::CaseInsensitive) ||
+                              item->category.contains(QLatin1String("invit"), Qt::CaseInsensitive);
+    const bool isMention = item->kind.contains(QLatin1String("mention"), Qt::CaseInsensitive) ||
+                           item->category.contains(QLatin1String("mention"), Qt::CaseInsensitive);
+    const bool isSpaceUpdate = !item->hasDocumentTarget && !hasChatTarget && !isInvitation &&
+                               (item->category.contains(QLatin1String("space"), Qt::CaseInsensitive) ||
+                                item->kind.contains(QLatin1String("space"), Qt::CaseInsensitive) ||
+                                item->kind.contains(QLatin1String("post"), Qt::CaseInsensitive) ||
+                                item->kind.contains(QLatin1String("comment"), Qt::CaseInsensitive));
+    const bool hasCopyableLink = isValidHttpUrl(effectiveUrl);
+
+    return {
+        {QStringLiteral("notificationId"), item->id},
+        {QStringLiteral("category"), item->category},
+        {QStringLiteral("kind"), item->kind},
+        {QStringLiteral("title"), item->title},
+        {QStringLiteral("body"), item->body},
+        {QStringLiteral("actorName"), item->actorName},
+        {QStringLiteral("actorAvatarMxc"), item->actorAvatarMxc},
+        {QStringLiteral("actorAvatarMonogram"), item->actorAvatarMonogram},
+        {QStringLiteral("actorAvatarColorIndex"), item->actorAvatarColorIndex},
+        {QStringLiteral("isRead"), item->isRead},
+        {QStringLiteral("timestampText"), NotificationFeedModel::formatRelativeTimestamp(item->createdAtMs)},
+        {QStringLiteral("fullTimestampText"), NotificationFeedModel::formatFullTimestamp(item->createdAtMs)},
+        {QStringLiteral("browserUrl"), item->browserUrl},
+        {QStringLiteral("hasDocumentTarget"), item->hasDocumentTarget},
+        {QStringLiteral("documentId"), item->documentId},
+        {QStringLiteral("documentKind"), item->documentKind},
+        {QStringLiteral("documentTitle"), item->documentTitle},
+        {QStringLiteral("documentUrl"), item->documentUrl},
+        {QStringLiteral("effectiveUrl"), effectiveUrl},
+        {QStringLiteral("hasCopyableLink"), hasCopyableLink},
+        {QStringLiteral("hasChatTarget"), hasChatTarget},
+        {QStringLiteral("chatRoomId"), chatRoomId},
+        {QStringLiteral("targetType"), targetType},
+        {QStringLiteral("isInvitation"), isInvitation},
+        {QStringLiteral("isMention"), isMention},
+        {QStringLiteral("isSpaceUpdate"), isSpaceUpdate},
+    };
 }
 
 QString AlkemioController::sendKeyBehavior() const {
@@ -894,6 +1040,7 @@ void AlkemioController::selectRoom(const QString &roomId) {
 }
 
 void AlkemioController::selectNextRoom(int delta) {
+    setActiveNavSection(QStringLiteral("chats"));
     const int count = m_rooms.rowCount();
     if (count == 0) {
         return;
@@ -920,6 +1067,7 @@ void AlkemioController::selectFolder(const QString &folderId) {
 void AlkemioController::selectFolderByIndex(int index) {
     const QString fid = m_folders.folderIdAt(index);
     if (!fid.isEmpty()) {
+        setActiveNavSection(QStringLiteral("chats"));
         selectFolder(fid);
     }
 }
@@ -927,6 +1075,7 @@ void AlkemioController::selectFolderByIndex(int index) {
 void AlkemioController::stepFolder(int delta) {
     const int count = m_folders.rowCount();
     if (count <= 1) return;
+    setActiveNavSection(QStringLiteral("chats"));
     const int cur = m_folders.indexOfFolder(m_selectedFolderId);
     const int next = (cur < 0) ? 0 : ((cur + delta) % count + count) % count;
     selectFolder(m_folders.folderIdAt(next));
@@ -1021,6 +1170,7 @@ void AlkemioController::searchQuickSwitcher(const QString &query) {
 void AlkemioController::activateQuickSwitcherIndex(int index) {
     const auto item = m_quickSwitcher.itemAt(index);
     if (!item) return;
+    setActiveNavSection(QStringLiteral("chats"));
     if (item->kind == QuickSwitcherKind::Folder) {
         selectFolder(item->id);
     } else {
@@ -1357,7 +1507,78 @@ void AlkemioController::refreshNotificationsFeed(bool loadMore) {
             return;
         }
         self->m_notifications.setPage(*res.value, loadMore);
+        if (!self->m_selectedNotificationId.isEmpty()) {
+            if (!self->m_notifications.notificationById(self->m_selectedNotificationId).has_value()) {
+                self->m_activityDwellTimer.stop();
+                self->m_dwellNotificationId.clear();
+                self->m_selectedNotificationId.clear();
+            }
+            emit self->selectedNotificationChanged();
+        }
     });
+}
+
+void AlkemioController::selectNotification(const QString &notificationId) {
+    const QString trimmed = notificationId.trimmed();
+    m_activityDwellTimer.stop();
+    m_dwellNotificationId.clear();
+
+    if (trimmed.isEmpty()) {
+        clearNotificationSelection();
+        return;
+    }
+
+    const bool changed = (m_selectedNotificationId != trimmed);
+    m_selectedNotificationId = trimmed;
+    if (changed) {
+        emit selectedNotificationChanged();
+    }
+
+    if (m_activeNavSection == QLatin1String("notifications") &&
+        !(m_callSession.active && m_callSession.surfaceMode == CallSurfaceMode::Stage)) {
+        const auto item = m_notifications.notificationById(m_selectedNotificationId);
+        if (item && !item->isRead) {
+            m_dwellNotificationId = m_selectedNotificationId;
+            m_activityDwellTimer.start();
+        }
+    }
+}
+
+void AlkemioController::clearNotificationSelection() {
+    m_activityDwellTimer.stop();
+    m_dwellNotificationId.clear();
+    if (m_selectedNotificationId.isEmpty()) {
+        return;
+    }
+    m_selectedNotificationId.clear();
+    emit selectedNotificationChanged();
+}
+
+void AlkemioController::stepNotification(int delta) {
+    const int total = m_notifications.rowCount();
+    if (total <= 0) {
+        return;
+    }
+    const int current = m_notifications.visibleIndexOf(m_selectedNotificationId);
+    int targetRow = 0;
+    if (current < 0) {
+        targetRow = (delta >= 0) ? 0 : (total - 1);
+    } else {
+        targetRow = qBound(0, current + delta, total - 1);
+    }
+    const QString nextId = m_notifications.visibleNotificationIdAt(targetRow);
+    if (!nextId.isEmpty()) {
+        selectNotification(nextId);
+    }
+}
+
+void AlkemioController::openSelectedNotification(bool forceBrowser) {
+    const auto item = m_notifications.notificationById(m_selectedNotificationId);
+    if (!item) {
+        return;
+    }
+    openNotificationItem(item->id, item->browserUrl, item->hasDocumentTarget, item->documentId,
+                         item->documentKind, item->documentTitle, item->documentUrl, forceBrowser);
 }
 
 void AlkemioController::openNotificationItem(const QString &notificationId,
@@ -1369,10 +1590,7 @@ void AlkemioController::openNotificationItem(const QString &notificationId,
                                              const QString &documentUrl,
                                              bool forceBrowser) {
     if (!notificationId.isEmpty()) {
-        m_notifications.markIdsReadLocally({notificationId});
-        if (m_backend) {
-            m_backend->markAlkemioNotificationsRead({notificationId}, [](BackendResult<int>) {});
-        }
+        markNotificationRead(notificationId);
     }
     const QString effectiveUrl = !documentUrl.trimmed().isEmpty() ? documentUrl.trimmed() : browserUrl.trimmed();
     if (!forceBrowser && hasDocumentTarget && !documentId.trimmed().isEmpty()) {
@@ -1383,8 +1601,119 @@ void AlkemioController::openNotificationItem(const QString &notificationId,
         // Whiteboards open in the system browser until WP-COLLAB-2 lands native viewer.
     }
     if (!effectiveUrl.isEmpty()) {
-        handlePushUrl(effectiveUrl);
+        if (forceBrowser) {
+            openExternalUrl(effectiveUrl);
+        } else {
+            handlePushUrl(effectiveUrl);
+        }
     }
+}
+
+void AlkemioController::markNotificationRead(const QString &notificationId) {
+    const QString id = notificationId.trimmed();
+    if (id.isEmpty()) {
+        return;
+    }
+    if (m_dwellNotificationId == id) {
+        m_activityDwellTimer.stop();
+        m_dwellNotificationId.clear();
+    }
+    const auto item = m_notifications.notificationById(id);
+    if (item && item->isRead) {
+        return;
+    }
+    const int previousUnreadCount = m_notifications.unreadCount();
+    m_notifications.markIdsReadLocally({id});
+    if (m_selectedNotificationId == id) {
+        emit selectedNotificationChanged();
+    }
+    if (m_backend) {
+        const std::uint64_t gen = m_sessionGen;
+        QPointer<AlkemioController> self(this);
+        m_backend->markAlkemioNotificationsRead({id}, [self, gen, id, previousUnreadCount](BackendResult<int> res) {
+            if (!self || self->m_sessionGen != gen || self->m_authState != QLatin1String("ready")) {
+                return;
+            }
+            if (!res.isOk()) {
+                self->m_notifications.markIdsUnreadLocally({id});
+                self->m_notifications.setUnreadCount(previousUnreadCount);
+                if (self->m_selectedNotificationId == id) {
+                    emit self->selectedNotificationChanged();
+                }
+                self->showErrorToast(*res.error);
+                return;
+            }
+            self->m_notifications.setUnreadCount(*res.value);
+        });
+    }
+}
+
+void AlkemioController::markNotificationUnread(const QString &notificationId) {
+    const QString id = notificationId.trimmed();
+    if (id.isEmpty()) {
+        return;
+    }
+    if (m_dwellNotificationId == id || m_selectedNotificationId == id) {
+        m_activityDwellTimer.stop();
+        m_dwellNotificationId.clear();
+    }
+    const auto item = m_notifications.notificationById(id);
+    if (item && !item->isRead) {
+        return;
+    }
+    const int previousUnreadCount = m_notifications.unreadCount();
+    m_notifications.markIdsUnreadLocally({id});
+    if (m_selectedNotificationId == id) {
+        emit selectedNotificationChanged();
+    }
+    if (m_backend) {
+        const std::uint64_t gen = m_sessionGen;
+        QPointer<AlkemioController> self(this);
+        m_backend->markAlkemioNotificationsUnread({id}, [self, gen, id, previousUnreadCount](BackendResult<int> res) {
+            if (!self || self->m_sessionGen != gen || self->m_authState != QLatin1String("ready")) {
+                return;
+            }
+            if (!res.isOk()) {
+                self->m_notifications.markIdsReadLocally({id});
+                self->m_notifications.setUnreadCount(previousUnreadCount);
+                if (self->m_selectedNotificationId == id) {
+                    emit self->selectedNotificationChanged();
+                }
+                self->showErrorToast(*res.error);
+                return;
+            }
+            self->m_notifications.setUnreadCount(*res.value);
+        });
+    }
+}
+
+void AlkemioController::toggleNotificationRead(const QString &notificationId) {
+    const auto item = m_notifications.notificationById(notificationId.trimmed());
+    if (!item) {
+        return;
+    }
+    if (item->isRead) {
+        markNotificationUnread(item->id);
+    } else {
+        markNotificationRead(item->id);
+    }
+}
+
+void AlkemioController::toggleSelectedNotificationRead() {
+    if (!m_selectedNotificationId.isEmpty()) {
+        toggleNotificationRead(m_selectedNotificationId);
+    }
+}
+
+void AlkemioController::copyNotificationLink(const QString &url) {
+    const QString trimmed = url.trimmed();
+    if (!isValidHttpUrl(trimmed)) {
+        return;
+    }
+    if (auto *clipboard = QGuiApplication::clipboard()) {
+        clipboard->setText(trimmed);
+    }
+    showToastInternal(QStringLiteral("Link copied"));
 }
 
 void AlkemioController::openDocument(const QString &documentId,
@@ -1488,13 +1817,35 @@ QString AlkemioController::promptSaveDocumentFile(const QString &defaultFilename
 }
 
 void AlkemioController::markAllNotificationsRead() {
+    m_activityDwellTimer.stop();
+    m_dwellNotificationId.clear();
     const QStringList unreadIds = m_notifications.allUnreadIds();
     if (unreadIds.isEmpty()) {
         return;
     }
+    const int previousUnreadCount = m_notifications.unreadCount();
     m_notifications.markIdsReadLocally(unreadIds);
+    if (!m_selectedNotificationId.isEmpty()) {
+        emit selectedNotificationChanged();
+    }
     if (m_backend) {
-        m_backend->markAlkemioNotificationsRead(unreadIds, [](BackendResult<int>) {});
+        const std::uint64_t gen = m_sessionGen;
+        QPointer<AlkemioController> self(this);
+        m_backend->markAlkemioNotificationsRead(unreadIds, [self, gen, unreadIds, previousUnreadCount](BackendResult<int> res) {
+            if (!self || self->m_sessionGen != gen || self->m_authState != QLatin1String("ready")) {
+                return;
+            }
+            if (!res.isOk()) {
+                self->m_notifications.markIdsUnreadLocally(unreadIds);
+                self->m_notifications.setUnreadCount(previousUnreadCount);
+                if (!self->m_selectedNotificationId.isEmpty()) {
+                    emit self->selectedNotificationChanged();
+                }
+                self->showErrorToast(*res.error);
+                return;
+            }
+            self->m_notifications.setUnreadCount(*res.value);
+        });
     }
 }
 
@@ -2551,6 +2902,8 @@ void AlkemioController::joinRoomCall(const QString &roomId, bool withVideo) {
     m_callSession.errorMessage.clear();
     m_callSession.stageExpanded = true;
     m_callSession.surfaceMode = RustCoreHelpers::resolveCallSurface(true, true);
+    m_activityDwellTimer.stop();
+    m_dwellNotificationId.clear();
     m_callSession.layoutMode = CallLayoutMode::Grid;
     m_callSession.startedAtMs = QDateTime::currentMSecsSinceEpoch();
     m_callSession.elapsedSecs = 0;
@@ -2809,6 +3162,8 @@ void AlkemioController::expandCallStage() {
     }
     m_callSession.stageExpanded = true;
     m_callSession.surfaceMode = RustCoreHelpers::resolveCallSurface(true, true);
+    m_activityDwellTimer.stop();
+    m_dwellNotificationId.clear();
     emit callStateChanged();
 }
 

@@ -51,6 +51,8 @@ class AlkemioController final : public QObject {
     Q_PROPERTY(MemberListModel *members READ members CONSTANT)
 
     Q_PROPERTY(QString activeNavSection READ activeNavSection WRITE setActiveNavSection NOTIFY activeNavSectionChanged)
+    Q_PROPERTY(QString selectedNotificationId READ selectedNotificationId NOTIFY selectedNotificationChanged)
+    Q_PROPERTY(QVariantMap selectedNotification READ selectedNotificationMap NOTIFY selectedNotificationChanged)
     Q_PROPERTY(QVariantMap preferences READ preferencesMap NOTIFY preferencesChanged)
     Q_PROPERTY(bool closeToTray READ closeToTray NOTIFY preferencesChanged)
     Q_PROPERTY(bool trayAvailable READ trayAvailable CONSTANT)
@@ -187,6 +189,10 @@ public:
 
     QString activeNavSection() const { return m_activeNavSection; }
     void setActiveNavSection(const QString &section);
+
+    QString selectedNotificationId() const { return m_selectedNotificationId; }
+    QVariantMap selectedNotificationMap() const;
+    void setActivityDwellMsForTest(int ms);
 
     QVariantMap preferencesMap() const;
     AppPreferencesDto preferences() const { return m_preferences; }
@@ -398,6 +404,10 @@ public:
     Q_INVOKABLE void updatePreference(const QString &key, const QVariant &value);
     Q_INVOKABLE void previewNotificationSound(const QString &soundKey);
     Q_INVOKABLE void refreshNotificationsFeed(bool loadMore = false);
+    Q_INVOKABLE void selectNotification(const QString &notificationId);
+    Q_INVOKABLE void clearNotificationSelection();
+    Q_INVOKABLE void stepNotification(int delta);
+    Q_INVOKABLE void openSelectedNotification(bool forceBrowser = false);
     Q_INVOKABLE void openNotificationItem(const QString &notificationId,
                                           const QString &browserUrl,
                                           bool hasDocumentTarget = false,
@@ -406,7 +416,13 @@ public:
                                           const QString &documentTitle = QString(),
                                           const QString &documentUrl = QString(),
                                           bool forceBrowser = false);
+    Q_INVOKABLE void markNotificationRead(const QString &notificationId);
+    Q_INVOKABLE void markNotificationUnread(const QString &notificationId);
+    Q_INVOKABLE void toggleNotificationRead(const QString &notificationId);
+    Q_INVOKABLE void toggleSelectedNotificationRead();
     Q_INVOKABLE void markAllNotificationsRead();
+    Q_INVOKABLE void copyNotificationLink(const QString &url);
+    Q_INVOKABLE QString notificationTargetType(const QString &notificationId) const;
     Q_INVOKABLE void openDocument(const QString &documentId,
                                   const QString &documentKind = QStringLiteral("memo"),
                                   const QString &title = QString(),
@@ -437,6 +453,7 @@ signals:
     void syncStateChanged();
     void appearanceChanged();
     void activeNavSectionChanged();
+    void selectedNotificationChanged();
     void preferencesChanged();
     void selectedContactProfileChanged();
     void myProfileChanged();
@@ -524,6 +541,9 @@ private:
     QString m_localParticipantId;
 
     QString m_activeNavSection = QStringLiteral("chats");
+    QString m_selectedNotificationId;
+    QString m_dwellNotificationId;
+    QTimer m_activityDwellTimer;
     AppPreferencesDto m_preferences;
     bool m_prefsWriteInFlight = false;
     bool m_prefsWritePending = false;

@@ -466,10 +466,10 @@ void MockAlkemioBackend::seedDemoData() {
         },
         AlkemioNotificationItemDto{
             .id = QStringLiteral("notif-4"),
-            .category = QStringLiteral("Update"),
-            .kind = QStringLiteral("MILESTONE_COMPLETED"),
+            .category = QStringLiteral("Space"),
+            .kind = QStringLiteral("SPACE_POST"),
             .title = QStringLiteral("Alkemio Clarity Design System milestone reached"),
-            .body = QStringLiteral("Cross-platform design tokens and desktop accessibility checks passed."),
+            .body = QStringLiteral("Cross-platform design tokens, Activity master-detail guidelines, and desktop accessibility checks passed. Review the discussion notes in the Space hub."),
             .actorName = QStringLiteral("Noah Kim"),
             .actorAvatarMonogram = QStringLiteral("NK"),
             .actorAvatarColorIndex = 3,
@@ -1565,14 +1565,46 @@ void MockAlkemioBackend::listAlkemioNotifications(int first,
 
 void MockAlkemioBackend::markAlkemioNotificationsRead(const QStringList &ids,
                                                       std::function<void(BackendResult<int>)> cb) {
-    int updated = 0;
+    if (m_nextError) {
+        auto err = *m_nextError;
+        m_nextError.reset();
+        cb(BackendResult<int>::err(err));
+        return;
+    }
     for (auto &it : m_alkemioNotifications) {
         if (!it.isRead && ids.contains(it.id)) {
             it.isRead = true;
-            ++updated;
         }
     }
-    cb(BackendResult<int>::ok(updated));
+    int unreadRemaining = 0;
+    for (const auto &it : m_alkemioNotifications) {
+        if (!it.isRead) {
+            ++unreadRemaining;
+        }
+    }
+    cb(BackendResult<int>::ok(unreadRemaining));
+}
+
+void MockAlkemioBackend::markAlkemioNotificationsUnread(const QStringList &ids,
+                                                        std::function<void(BackendResult<int>)> cb) {
+    if (m_nextError) {
+        auto err = *m_nextError;
+        m_nextError.reset();
+        cb(BackendResult<int>::err(err));
+        return;
+    }
+    for (auto &it : m_alkemioNotifications) {
+        if (it.isRead && ids.contains(it.id)) {
+            it.isRead = false;
+        }
+    }
+    int unreadRemaining = 0;
+    for (const auto &it : m_alkemioNotifications) {
+        if (!it.isRead) {
+            ++unreadRemaining;
+        }
+    }
+    cb(BackendResult<int>::ok(unreadRemaining));
 }
 
 void MockAlkemioBackend::getActorProfile(const QString &actorId,

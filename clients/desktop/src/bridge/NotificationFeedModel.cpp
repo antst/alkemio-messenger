@@ -28,6 +28,7 @@ QVariant NotificationFeedModel::data(const QModelIndex &index, int role) const {
     case ActorAvatarColorIndexRole: return it.actorAvatarColorIndex;
     case IsReadRole: return it.isRead;
     case TimestampTextRole: return formatRelativeTimestamp(it.createdAtMs);
+    case FullTimestampTextRole: return formatFullTimestamp(it.createdAtMs);
     case BrowserUrlRole: return it.browserUrl;
     case HasDocumentTargetRole: return it.hasDocumentTarget;
     case DocumentIdRole: return it.documentId;
@@ -51,6 +52,7 @@ QHash<int, QByteArray> NotificationFeedModel::roleNames() const {
         {ActorAvatarColorIndexRole, "actorAvatarColorIndex"},
         {IsReadRole, "isRead"},
         {TimestampTextRole, "timestampText"},
+        {FullTimestampTextRole, "fullTimestampText"},
         {BrowserUrlRole, "browserUrl"},
         {HasDocumentTargetRole, "hasDocumentTarget"},
         {DocumentIdRole, "documentId"},
@@ -61,7 +63,14 @@ QHash<int, QByteArray> NotificationFeedModel::roleNames() const {
 }
 
 void NotificationFeedModel::setFilter(const QString &filter) {
-    const QString normalized = (filter == QLatin1String("unread")) ? QStringLiteral("unread") : QStringLiteral("all");
+    QString normalized = QStringLiteral("all");
+    if (filter == QLatin1String("unread")) {
+        normalized = QStringLiteral("unread");
+    } else if (filter == QLatin1String("mentions")) {
+        normalized = QStringLiteral("mentions");
+    } else if (filter == QLatin1String("invitations")) {
+        normalized = QStringLiteral("invitations");
+    }
     if (normalized == m_filter) {
         return;
     }
@@ -106,6 +115,15 @@ void NotificationFeedModel::setPage(const AlkemioNotificationsPageDto &page, boo
     emit pageChanged();
 }
 
+void NotificationFeedModel::setUnreadCount(int count) {
+    const int clamped = qMax(0, count);
+    if (m_unreadCount == clamped) {
+        return;
+    }
+    m_unreadCount = clamped;
+    emit unreadCountChanged();
+}
+
 void NotificationFeedModel::markIdsReadLocally(const QStringList &ids) {
     if (ids.isEmpty()) {
         return;
@@ -120,6 +138,25 @@ void NotificationFeedModel::markIdsReadLocally(const QStringList &ids) {
     }
     if (newlyRead > 0) {
         m_unreadCount = qMax(0, m_unreadCount - newlyRead);
+        emit unreadCountChanged();
+        rebuildVisible();
+    }
+}
+
+void NotificationFeedModel::markIdsUnreadLocally(const QStringList &ids) {
+    if (ids.isEmpty()) {
+        return;
+    }
+    const QSet<QString> idSet(ids.begin(), ids.end());
+    int newlyUnread = 0;
+    for (auto &it : m_allItems) {
+        if (it.isRead && idSet.contains(it.id)) {
+            it.isRead = false;
+            ++newlyUnread;
+        }
+    }
+    if (newlyUnread > 0) {
+        m_unreadCount += newlyUnread;
         emit unreadCountChanged();
         rebuildVisible();
     }
@@ -148,11 +185,57 @@ QStringList NotificationFeedModel::allUnreadIds() const {
     return out;
 }
 
+std::optional<AlkemioNotificationItemDto> NotificationFeedModel::notificationById(const QString &id) const {
+    if (id.isEmpty()) {
+        return std::nullopt;
+    }
+    for (const auto &it : m_allItems) {
+        if (it.id == id) {
+            return it;
+        }
+    }
+    return std::nullopt;
+}
+
+int NotificationFeedModel::visibleIndexOf(const QString &id) const {
+    if (id.isEmpty()) {
+        return -1;
+    }
+    for (int i = 0; i < m_visibleItems.size(); ++i) {
+        if (m_visibleItems.at(i).id == id) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+QString NotificationFeedModel::visibleNotificationIdAt(int row) const {
+    if (row < 0 || row >= m_visibleItems.size()) {
+        return {};
+    }
+    return m_visibleItems.at(row).id;
+}
+
+bool NotificationFeedModel::matchesFilter(const AlkemioNotificationItemDto &item, const QString &filter) {
+    if (filter == QLatin1String("unread")) {
+        return !item.isRead;
+    }
+    if (filter == QLatin1String("mentions")) {
+        return item.kind.contains(QLatin1String("mention"), Qt::CaseInsensitive) ||
+               item.category.contains(QLatin1String("mention"), Qt::CaseInsensitive);
+    }
+    if (filter == QLatin1String("invitations")) {
+        return item.kind.contains(QLatin1String("invit"), Qt::CaseInsensitive) ||
+               item.category.contains(QLatin1String("invit"), Qt::CaseInsensitive);
+    }
+    return true;
+}
+
 void NotificationFeedModel::rebuildVisible() {
     beginResetModel();
     m_visibleItems.clear();
     for (const auto &it : m_allItems) {
-        if (m_filter == QLatin1String("unread") && it.isRead) {
+        if (!matchesFilter(it, m_filter)) {
             continue;
         }
         m_visibleItems.append(it);
@@ -181,6 +264,21 @@ QString NotificationFeedModel::formatRelativeTimestamp(std::int64_t tsMs) {
         return QStringLiteral("Yesterday");
     }
     return dt.toString(QStringLiteral("d MMM"));
+}
+
+QString NotificationFeedModel::formatFullTimestamp(std::int64_t tsMs) {
+    if (tsMs <= 0) {
+        return {};
+    }
+    const QDateTime dt = QDateTime::fromMSecsSinceEpoch(tsMs);
+    const QDateTime now = QDateTime::currentDateTime();
+    if (dt.date() == now.date()) {
+        return QStringLiteral("Today \u00B7 %1").arg(dt.toString(QStringLiteral("HH:mm")));
+    }
+    if (dt.date().daysTo(now.date()) == 1) {
+        return QStringLiteral("Yesterday \u00B7 %1").arg(dt.toString(QStringLiteral("HH:mm")));
+    }
+    return dt.toString(QStringLiteral("d MMM yyyy \u00B7 HH:mm"));
 }
 
 } // namespace alkemio::bridge

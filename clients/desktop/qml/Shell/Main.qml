@@ -18,6 +18,19 @@ ApplicationWindow {
     property bool quitSavingDialogVisible: false
     property var openDocumentWindows: ({})
 
+    function isTextInputFocused() {
+        const item = window.activeFocusItem
+        if (!item) return false
+        return item instanceof TextInput || item instanceof TextEdit
+    }
+
+    readonly property bool activityShortcutsEnabled:
+        Boolean(AlkemioApp && AlkemioApp.authState === "ready" &&
+                AlkemioApp.activeNavSection === "notifications" &&
+                AlkemioApp.callSurfaceMode !== "stage" &&
+                !quickSwitcherOverlay.open && !rootLightbox.open &&
+                !isTextInputFocused())
+
     Component {
         id: documentWindowComponent
         DocumentWindow {}
@@ -204,6 +217,60 @@ ApplicationWindow {
         context: Qt.WindowShortcut
         onActivated: window.requestQuitWithGuard()
     }
+    Shortcut {
+        sequence: "Alt+1"
+        context: Qt.WindowShortcut
+        onActivated: if (AlkemioApp && AlkemioApp.authState === "ready") AlkemioApp.activeNavSection = "chats"
+    }
+    Shortcut {
+        sequence: "Alt+2"
+        context: Qt.WindowShortcut
+        onActivated: if (AlkemioApp && AlkemioApp.authState === "ready") AlkemioApp.activeNavSection = "notifications"
+    }
+
+    // ADR-0016 Activity keyboard triage (`scope: "activity"` — active ONLY in Activity without focused text input)
+    Shortcut {
+        sequences: ClarityCommands.chord_activityNext.split("|")
+        context: Qt.WindowShortcut
+        enabled: window.activityShortcutsEnabled
+        onActivated: if (AlkemioApp) AlkemioApp.stepNotification(1)
+    }
+    Shortcut {
+        sequences: ClarityCommands.chord_activityPrevious.split("|")
+        context: Qt.WindowShortcut
+        enabled: window.activityShortcutsEnabled
+        onActivated: if (AlkemioApp) AlkemioApp.stepNotification(-1)
+    }
+    Shortcut {
+        sequences: ["Return", ClarityCommands.chord_activityOpen]
+        context: Qt.WindowShortcut
+        enabled: window.activityShortcutsEnabled && AlkemioApp && AlkemioApp.selectedNotificationId.length > 0
+        onActivated: if (AlkemioApp) AlkemioApp.openSelectedNotification(false)
+    }
+    Shortcut {
+        sequences: ["Ctrl+Return", ClarityCommands.chord_activityOpenBrowser]
+        context: Qt.WindowShortcut
+        enabled: window.activityShortcutsEnabled && AlkemioApp && AlkemioApp.selectedNotificationId.length > 0
+        onActivated: if (AlkemioApp) AlkemioApp.openSelectedNotification(true)
+    }
+    Shortcut {
+        sequence: ClarityCommands.chord_activityToggleRead
+        context: Qt.WindowShortcut
+        enabled: window.activityShortcutsEnabled && AlkemioApp && AlkemioApp.selectedNotificationId.length > 0
+        onActivated: if (AlkemioApp) AlkemioApp.toggleSelectedNotificationRead()
+    }
+    Shortcut {
+        sequence: ClarityCommands.chord_activityMarkAllRead
+        context: Qt.WindowShortcut
+        enabled: window.activityShortcutsEnabled
+        onActivated: if (AlkemioApp) AlkemioApp.markAllNotificationsRead()
+    }
+    Shortcut {
+        sequence: ClarityCommands.chord_activityClearSelection
+        context: Qt.WindowShortcut
+        enabled: window.activityShortcutsEnabled && AlkemioApp && AlkemioApp.selectedNotificationId.length > 0
+        onActivated: if (AlkemioApp) AlkemioApp.clearNotificationSelection()
+    }
 
     SignInView {
         anchors.fill: parent
@@ -332,6 +399,12 @@ ApplicationWindow {
             shellView.showVisualQaReorderedFolders()
         } else if (AlkemioInitialScene === "notifications-feed") {
             shellView.showVisualQaNotificationsFeed()
+        } else if (AlkemioInitialScene === "activity-empty-canvas") {
+            shellView.showVisualQaActivityEmpty()
+        } else if (AlkemioInitialScene === "activity-detail-memo") {
+            shellView.showVisualQaActivityMemo()
+        } else if (AlkemioInitialScene === "activity-detail-space") {
+            shellView.showVisualQaActivitySpace()
         } else if (AlkemioInitialScene === "memo-popout") {
             if (AlkemioApp) {
                 AlkemioApp.openDocument(

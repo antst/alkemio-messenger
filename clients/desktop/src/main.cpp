@@ -74,6 +74,9 @@ int main(int argc, char *argv[]) {
                             scene == QLatin1String("unified-quote-reply") ||
                             scene == QLatin1String("reordered-folders") ||
                             scene == QLatin1String("notifications-feed") ||
+                            scene == QLatin1String("activity-empty-canvas") ||
+                            scene == QLatin1String("activity-detail-memo") ||
+                            scene == QLatin1String("activity-detail-space") ||
                             scene == QLatin1String("memo-popout") ||
                             scene == QLatin1String("contact-info") ||
                             scene == QLatin1String("group-info") ||

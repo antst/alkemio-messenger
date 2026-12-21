@@ -47,6 +47,30 @@ Item {
         }
     }
 
+    function showVisualQaActivityEmpty() {
+        if (root.appController) {
+            root.appController.activeNavSection = "notifications"
+            root.appController.refreshNotificationsFeed(false)
+            root.appController.clearNotificationSelection()
+        }
+    }
+
+    function showVisualQaActivityMemo() {
+        if (root.appController) {
+            root.appController.activeNavSection = "notifications"
+            root.appController.refreshNotificationsFeed(false)
+            root.appController.selectNotification("notif-1")
+        }
+    }
+
+    function showVisualQaActivitySpace() {
+        if (root.appController) {
+            root.appController.activeNavSection = "notifications"
+            root.appController.refreshNotificationsFeed(false)
+            root.appController.selectNotification("notif-4")
+        }
+    }
+
     function showVisualQaContactInfo() {
         if (root.appController) {
             root.appController.activeNavSection = "chats"
@@ -395,16 +419,59 @@ Item {
             }
         }
 
-        // Alkemio In-App Notifications Feed full-pane view when rail bell is active
-        NotificationsFeedPane {
+        // 2-3. ADR-0016 Section-Owned Activity Master-Detail SplitView (Activity Sidebar | Activity Detail Canvas)
+        SplitView {
+            id: activitySplitView
+            objectName: "activitySplitView"
             visible: root.appController && root.appController.activeNavSection === "notifications"
             Layout.fillWidth: true
             Layout.fillHeight: true
-            appController: root.appController
+            orientation: Qt.Horizontal
+
+            handle: Rectangle {
+                implicitWidth: 1
+                color: ClarityTokens.separator
+            }
+
+            NotificationsFeedPane {
+                id: activitySidebarPane
+                objectName: "activitySidebarPane"
+                SplitView.minimumWidth: ClarityTokens.layout_sidebarMinWidth
+                SplitView.preferredWidth: root.appController ? root.appController.sidebarWidth : ClarityTokens.layout_sidebarDefaultWidth
+                SplitView.maximumWidth: ClarityTokens.layout_sidebarMaxWidth
+                SplitView.fillHeight: true
+                appController: root.appController
+
+                onWidthChanged: {
+                    if (visible && root.appController && width >= ClarityTokens.layout_sidebarMinWidth) {
+                        activitySidebarWidthSaveTimer.restart()
+                    }
+                }
+
+                Timer {
+                    id: activitySidebarWidthSaveTimer
+                    interval: 150
+                    repeat: false
+                    onTriggered: {
+                        if (root.appController && activitySidebarPane.width >= ClarityTokens.layout_sidebarMinWidth) {
+                            root.appController.sidebarWidth = Math.round(activitySidebarPane.width)
+                        }
+                    }
+                }
+            }
+
+            ActivityDetailPane {
+                id: activityDetailCanvas
+                SplitView.fillWidth: true
+                SplitView.fillHeight: true
+                appController: root.appController
+            }
         }
 
-        // 2-4. Resizable SplitView (Sidebar | Active Canvas | Optional Inspector)
+        // 2-4. Resizable SplitView for Chats (Sidebar | Active Chat Canvas | Optional Inspector)
         SplitView {
+            id: chatsSplitView
+            objectName: "chatsSplitView"
             visible: !root.appController || root.appController.activeNavSection === "chats"
             Layout.fillWidth: true
             Layout.fillHeight: true

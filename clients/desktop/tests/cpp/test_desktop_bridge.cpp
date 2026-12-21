@@ -2625,6 +2625,174 @@ private slots:
 
         controller.closeDocumentWindow(QStringLiteral("doc-memo-policy"));
     }
+
+    void activitySectionOwnedStateFiltersDwellAndReadToggle() {
+        auto mock = std::make_unique<MockAlkemioBackend>(true);
+        auto platform = createPlatformShim();
+        AlkemioController controller(std::move(mock), std::move(platform));
+        controller.setPersistLayoutEnabled(false);
+        controller.setActivityDwellMsForTest(40);
+        controller.bootstrap();
+        controller.refreshNotificationsFeed(false);
+
+        auto *feed = controller.notifications();
+        QCOMPARE(feed->rowCount(), 4);
+        QCOMPARE(feed->unreadCount(), 3);
+
+        // 1. All / Unread / Mentions / Invitations filters
+        feed->setFilter(QStringLiteral("unread"));
+        QCOMPARE(feed->rowCount(), 3);
+        feed->setFilter(QStringLiteral("mentions"));
+        QCOMPARE(feed->rowCount(), 1);
+        QCOMPARE(feed->visibleNotificationIdAt(0), QStringLiteral("notif-1"));
+        feed->setFilter(QStringLiteral("invitations"));
+        QCOMPARE(feed->rowCount(), 1);
+        QCOMPARE(feed->visibleNotificationIdAt(0), QStringLiteral("notif-3"));
+        feed->setFilter(QStringLiteral("all"));
+        QCOMPARE(feed->rowCount(), 4);
+
+        // 2. Section-owned state: Chats owns selectedRoomId, Activity owns selectedNotificationId
+        controller.selectRoom(QStringLiteral("room-core-team"));
+        QCOMPARE(controller.selectedRoomId(), QStringLiteral("room-core-team"));
+        controller.setActiveNavSection(QStringLiteral("notifications"));
+        QCOMPARE(controller.activeNavSection(), QStringLiteral("notifications"));
+        QCOMPARE(controller.selectedNotificationId(), QString());
+
+        controller.selectNotification(QStringLiteral("notif-1"));
+        QCOMPARE(controller.selectedNotificationId(), QStringLiteral("notif-1"));
+        QCOMPARE(controller.selectedRoomId(), QStringLiteral("room-core-team"));
+        QCOMPARE(controller.selectedNotificationMap().value(QStringLiteral("targetType")).toString(),
+                 QStringLiteral("memo"));
+
+        // 3. Rapid skim before dwell completes cancels dwell on notif-1, then dwell marks notif-2 read
+        controller.stepNotification(1);
+        QCOMPARE(controller.selectedNotificationId(), QStringLiteral("notif-2"));
+        QCOMPARE(feed->notificationById(QStringLiteral("notif-1"))->isRead, false);
+        QCOMPARE(feed->notificationById(QStringLiteral("notif-2"))->isRead, false);
+
+        QTRY_COMPARE_WITH_TIMEOUT(feed->notificationById(QStringLiteral("notif-2"))->isRead, true, 500);
+        QCOMPARE(feed->notificationById(QStringLiteral("notif-1"))->isRead, false);
+        QCOMPARE(feed->unreadCount(), 2);
+        QCOMPARE(controller.selectedNotificationMap().value(QStringLiteral("isRead")).toBool(), true);
+
+        // 4. Leaving Activity before dwell completes cancels timer while preserving Activity selection
+        controller.selectNotification(QStringLiteral("notif-3"));
+        QCOMPARE(feed->notificationById(QStringLiteral("notif-3"))->isRead, false);
+        controller.setActiveNavSection(QStringLiteral("chats"));
+        QCOMPARE(controller.selectedRoomId(), QStringLiteral("room-core-team"));
+        QCOMPARE(controller.selectedNotificationId(), QStringLiteral("notif-3"));
+        QTest::qWait(90);
+        QCOMPARE(feed->notificationById(QStringLiteral("notif-3"))->isRead, false);
+
+        // Returning to Activity restores exact selection
+        controller.setActiveNavSection(QStringLiteral("notifications"));
+        QCOMPARE(controller.selectedNotificationId(), QStringLiteral("notif-3"));
+
+        // 5. Immediate mark-read on open (Memo pop-out)
+        controller.selectNotification(QStringLiteral("notif-1"));
+        QCOMPARE(feed->notificationById(QStringLiteral("notif-1"))->isRead, false);
+        QSignalSpy openDocSpy(&controller, &AlkemioController::documentWindowRequested);
+        controller.openSelectedNotification(false);
+        QCOMPARE(feed->notificationById(QStringLiteral("notif-1"))->isRead, true);
+        QCOMPARE(openDocSpy.count(), 1);
+        controller.closeDocumentWindow(QStringLiteral("doc-memo-policy"));
+
+        // 6. M toggle read <-> unread (explicitly marking unread cancels dwell so it stays unread)
+        controller.toggleSelectedNotificationRead();
+        QCOMPARE(feed->notificationById(QStringLiteral("notif-1"))->isRead, false);
+        QCOMPARE(controller.selectedNotificationMap().value(QStringLiteral("isRead")).toBool(), false);
+        QTest::qWait(90);
+        QCOMPARE(feed->notificationById(QStringLiteral("notif-1"))->isRead, false);
+        controller.toggleSelectedNotificationRead();
+        QCOMPARE(feed->notificationById(QStringLiteral("notif-1"))->isRead, true);
+
+        // 7. Copy link + Clear selection + Sign-out cleanup
+        controller.copyNotificationLink(QStringLiteral("https://alkem.io/climate-lab/collaboration/policy-sprint"));
+        QCOMPARE(controller.toastMessage(), QStringLiteral("Link copied"));
+        controller.clearNotificationSelection();
+        QCOMPARE(controller.selectedNotificationId(), QString());
+        QVERIFY(controller.selectedNotificationMap().isEmpty());
+
+        controller.selectNotification(QStringLiteral("notif-4"));
+        QCOMPARE(controller.selectedNotificationMap().value(QStringLiteral("isSpaceUpdate")).toBool(), true);
+        controller.signOut();
+        QCOMPARE(controller.selectedNotificationId(), QString());
+    }
+
+    void activityQuickSwitcherReturnsToChatsAndReadMutationRollback() {
+        auto mock = std::make_unique<MockAlkemioBackend>(true);
+        auto *mockRaw = mock.get();
+        auto platform = createPlatformShim();
+        AlkemioController controller(std::move(mock), std::move(platform));
+        controller.setPersistLayoutEnabled(false);
+        controller.setActivityDwellMsForTest(40);
+        controller.bootstrap();
+        controller.refreshNotificationsFeed(false);
+
+        auto *feed = controller.notifications();
+        QCOMPARE(feed->unreadCount(), 3);
+
+        // 1. Quick Switcher picking a chat while in Activity switches nav section back to "chats"
+        controller.setActiveNavSection(QStringLiteral("notifications"));
+        QCOMPARE(controller.activeNavSection(), QStringLiteral("notifications"));
+        controller.searchQuickSwitcher(QStringLiteral("Maya"));
+        QVERIFY(controller.quickSwitcher()->rowCount() >= 1);
+        controller.activateQuickSwitcherIndex(0);
+        QCOMPARE(controller.activeNavSection(), QStringLiteral("chats"));
+        QCOMPARE(controller.selectedRoomId(), QStringLiteral("room-maya"));
+
+        // 2. Alt+Down/Up (`selectNextRoom`) while in Activity switches nav section back to "chats"
+        controller.setActiveNavSection(QStringLiteral("notifications"));
+        controller.selectNextRoom(1);
+        QCOMPARE(controller.activeNavSection(), QStringLiteral("chats"));
+
+        // 3. Failing backend rolls back markNotificationRead & markNotificationUnread + shows error toast
+        controller.setActiveNavSection(QStringLiteral("notifications"));
+        controller.selectNotification(QStringLiteral("notif-1"));
+        QCOMPARE(feed->notificationById(QStringLiteral("notif-1"))->isRead, false);
+        mockRaw->setNextError(BackendError{ErrorKind::Network, QStringLiteral("offline"), 0});
+        controller.markNotificationRead(QStringLiteral("notif-1"));
+        QCOMPARE(feed->notificationById(QStringLiteral("notif-1"))->isRead, false);
+        QCOMPARE(feed->unreadCount(), 3);
+        QCOMPARE(controller.selectedNotificationMap().value(QStringLiteral("isRead")).toBool(), false);
+        QVERIFY(controller.hasToast());
+        controller.dismissToast();
+
+        // Successful mark read syncs authoritative server unread count, then failing markUnread rolls back
+        controller.markNotificationRead(QStringLiteral("notif-1"));
+        QCOMPARE(feed->notificationById(QStringLiteral("notif-1"))->isRead, true);
+        QCOMPARE(feed->unreadCount(), 2);
+
+        mockRaw->setNextError(BackendError{ErrorKind::Network, QStringLiteral("offline"), 0});
+        controller.markNotificationUnread(QStringLiteral("notif-1"));
+        QCOMPARE(feed->notificationById(QStringLiteral("notif-1"))->isRead, true);
+        QCOMPARE(feed->unreadCount(), 2);
+        QVERIFY(controller.hasToast());
+        controller.dismissToast();
+
+        // Failing markAllNotificationsRead rolls back all items and unreadCount
+        mockRaw->setNextError(BackendError{ErrorKind::Network, QStringLiteral("offline"), 0});
+        controller.markAllNotificationsRead();
+        QCOMPARE(feed->unreadCount(), 2);
+        QCOMPARE(feed->notificationById(QStringLiteral("notif-2"))->isRead, false);
+        QCOMPARE(feed->notificationById(QStringLiteral("notif-3"))->isRead, false);
+        QVERIFY(controller.hasToast());
+        controller.dismissToast();
+
+        // 4. Copy link rejects non-http(s) schemes
+        controller.copyNotificationLink(QStringLiteral("javascript:alert(1)"));
+        QCOMPARE(controller.hasToast(), false);
+        controller.copyNotificationLink(QStringLiteral("file:///etc/passwd"));
+        QCOMPARE(controller.hasToast(), false);
+
+        // 5. Full-screen CallStage gates dwell mark-as-read
+        controller.joinRoomCall(QStringLiteral("room-core-team"), false);
+        QCOMPARE(controller.callSurfaceMode(), QStringLiteral("stage"));
+        controller.selectNotification(QStringLiteral("notif-2"));
+        QTest::qWait(90);
+        QCOMPARE(feed->notificationById(QStringLiteral("notif-2"))->isRead, false);
+        controller.leaveCall();
+    }
 };
 
 QTEST_MAIN(DesktopBridgeTest)
