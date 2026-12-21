@@ -247,10 +247,36 @@ public enum ClarityStrings {
     public static let feedTitle = "Notifications"
     public static let feedTabAll = "All"
     public static let feedTabUnread = "Unread"
+    public static let feedTabMentions = "Mentions"
+    public static let feedTabInvitations = "Invitations"
     public static let feedMarkAllRead = "Mark all read"
+    public static let feedMarkRead = "Mark as read"
+    public static let feedMarkUnread = "Mark as unread"
+    public static let feedToggleRead = "Toggle read"
     public static let feedOpenInBrowser = "Open in Alkemio"
+    public static let feedOpenInBrowserAction = "Open in Browser"
     public static let feedOpenMemo = "Open Memo"
     public static let feedOpenWhiteboard = "Open Whiteboard"
+    public static let feedOpenChat = "Open Chat"
+    public static let feedCopyLink = "Copy link"
+    public static let feedSelectTitle = "Select a notification"
+    public static let feedSelectBody = "Choose an update from the list to preview its details or open it."
+    public static let feedUnreadCountOne = "1 unread notification"
+    public static let feedUnreadCountMany = "{count} unread notifications"
+    public static let feedKindMemo = "Memo"
+    public static let feedKindWhiteboard = "Whiteboard"
+    public static let feedKindSpace = "Space update"
+    public static let feedKindInvitation = "Invitation"
+    public static let feedKindMention = "Mention"
+    public static let feedKindUpdate = "Activity"
+    public static let feedStatusRead = "Read"
+    public static let feedStatusUnread = "Unread"
+    public static let feedWhiteboardBrowserHint = "Whiteboards open in your browser for now."
+    public static let feedSpaceBrowserHint = "Space posts and discussions open in Alkemio on the web."
+    public static let feedActivityNext = "Next notification"
+    public static let feedActivityPrev = "Previous notification"
+    public static let feedActivityOpen = "Open notification"
+    public static let feedActivityClear = "Clear selection"
     public static let feedEmptyTitle = "You're all caught up"
     public static let feedEmptyBody = "Updates from Alkemio spaces, challenges, and posts appear here."
     public static let feedLoadMore = "Load more"
@@ -648,10 +674,36 @@ public enum ClarityStrings {
         "feed.title": "Notifications",
         "feed.tab_all": "All",
         "feed.tab_unread": "Unread",
+        "feed.tab_mentions": "Mentions",
+        "feed.tab_invitations": "Invitations",
         "feed.mark_all_read": "Mark all read",
+        "feed.mark_read": "Mark as read",
+        "feed.mark_unread": "Mark as unread",
+        "feed.toggle_read": "Toggle read",
         "feed.open_in_browser": "Open in Alkemio",
+        "feed.open_in_browser_action": "Open in Browser",
         "feed.open_memo": "Open Memo",
         "feed.open_whiteboard": "Open Whiteboard",
+        "feed.open_chat": "Open Chat",
+        "feed.copy_link": "Copy link",
+        "feed.select_title": "Select a notification",
+        "feed.select_body": "Choose an update from the list to preview its details or open it.",
+        "feed.unread_count_one": "1 unread notification",
+        "feed.unread_count_many": "{count} unread notifications",
+        "feed.kind_memo": "Memo",
+        "feed.kind_whiteboard": "Whiteboard",
+        "feed.kind_space": "Space update",
+        "feed.kind_invitation": "Invitation",
+        "feed.kind_mention": "Mention",
+        "feed.kind_update": "Activity",
+        "feed.status_read": "Read",
+        "feed.status_unread": "Unread",
+        "feed.whiteboard_browser_hint": "Whiteboards open in your browser for now.",
+        "feed.space_browser_hint": "Space posts and discussions open in Alkemio on the web.",
+        "feed.activity_next": "Next notification",
+        "feed.activity_prev": "Previous notification",
+        "feed.activity_open": "Open notification",
+        "feed.activity_clear": "Clear selection",
         "feed.empty_title": "You're all caught up",
         "feed.empty_body": "Updates from Alkemio spaces, challenges, and posts appear here.",
         "feed.load_more": "Load more",

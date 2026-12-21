@@ -2822,6 +2822,17 @@ impl AlkemioClient {
         Ok(self.engine.mark_alkemio_notifications_read(&ids).await?)
     }
 
+    pub async fn mark_alkemio_notifications_unread(
+        &self,
+        notification_uuids: Vec<String>,
+    ) -> Result<u32, FfiError> {
+        let ids = notification_uuids
+            .iter()
+            .map(|raw| parse_uuid(raw, "notification_uuid"))
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(self.engine.mark_alkemio_notifications_unread(&ids).await?)
+    }
+
     pub fn list_chat_folders(&self) -> Result<Vec<FfiChatFolderSummary>, FfiError> {
         Ok(self
             .engine

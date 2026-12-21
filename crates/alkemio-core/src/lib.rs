@@ -4000,6 +4000,11 @@ impl MessengerEngine {
         rt.graphql.mark_notifications_read(ids).await
     }
 
+    pub async fn mark_alkemio_notifications_unread(&self, ids: &[Uuid]) -> DomainResult<u32> {
+        let rt = self.require_runtime().await?;
+        rt.graphql.mark_notifications_unread(ids).await
+    }
+
     pub fn list_chat_folders(&self) -> DomainResult<Vec<ChatFolderSummary>> {
         self.require_store()?.list_chat_folders()
     }

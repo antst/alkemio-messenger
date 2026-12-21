@@ -61,6 +61,13 @@ public enum ClarityCommands {
     public static let docUndo = ClarityCommand(id: "doc_undo", labelKey: "doc.undo", category: "document", macosChord: "Cmd+Z", desktopChord: "Ctrl+Z", scope: "memo")
     public static let docRedo = ClarityCommand(id: "doc_redo", labelKey: "doc.redo", category: "document", macosChord: "Cmd+Shift+Z", desktopChord: "Ctrl+Shift+Z|Ctrl+Y", scope: "memo")
     public static let docExportPdf = ClarityCommand(id: "doc_export_pdf", labelKey: "doc.export_pdf", category: "document", macosChord: "Cmd+Shift+E", desktopChord: "Ctrl+Shift+E", scope: "memo")
+    public static let activityNext = ClarityCommand(id: "activity_next", labelKey: "feed.activity_next", category: "activity", macosChord: "Down|J", desktopChord: "Down|J", scope: "activity")
+    public static let activityPrevious = ClarityCommand(id: "activity_previous", labelKey: "feed.activity_prev", category: "activity", macosChord: "Up|K", desktopChord: "Up|K", scope: "activity")
+    public static let activityOpen = ClarityCommand(id: "activity_open", labelKey: "feed.activity_open", category: "activity", macosChord: "Return", desktopChord: "Enter", scope: "activity")
+    public static let activityOpenBrowser = ClarityCommand(id: "activity_open_browser", labelKey: "feed.open_in_browser_action", category: "activity", macosChord: "Cmd+Return", desktopChord: "Ctrl+Enter", scope: "activity")
+    public static let activityToggleRead = ClarityCommand(id: "activity_toggle_read", labelKey: "feed.toggle_read", category: "activity", macosChord: "M", desktopChord: "M", scope: "activity")
+    public static let activityMarkAllRead = ClarityCommand(id: "activity_mark_all_read", labelKey: "feed.mark_all_read", category: "activity", macosChord: "Shift+M", desktopChord: "Shift+M", scope: "activity")
+    public static let activityClearSelection = ClarityCommand(id: "activity_clear_selection", labelKey: "feed.activity_clear", category: "activity", macosChord: "Escape", desktopChord: "Escape", scope: "activity")
 
     public static let all: [ClarityCommand] = [
         quickSwitcher,
@@ -109,5 +116,12 @@ public enum ClarityCommands {
         docUndo,
         docRedo,
         docExportPdf,
+        activityNext,
+        activityPrevious,
+        activityOpen,
+        activityOpenBrowser,
+        activityToggleRead,
+        activityMarkAllRead,
+        activityClearSelection,
     ]
 }

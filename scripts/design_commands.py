@@ -29,7 +29,7 @@ def validate_commands(commands: list[dict], strings: dict) -> list[str]:
             errors.append(f"command {cid!r} references missing label_key {label_key!r}")
 
         scope = entry.get("scope", "app")
-        if scope not in ("app", "memo", "board"):
+        if scope not in ("app", "memo", "board", "activity"):
             errors.append(f"command {cid!r} has invalid scope {scope!r}")
             continue
 

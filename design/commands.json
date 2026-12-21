@@ -339,6 +339,62 @@
       "category": "document",
       "macos": "Cmd+Shift+E",
       "desktop": "Ctrl+Shift+E"
+    },
+    {
+      "id": "activity_next",
+      "scope": "activity",
+      "label_key": "feed.activity_next",
+      "category": "activity",
+      "macos": "Down|J",
+      "desktop": "Down|J"
+    },
+    {
+      "id": "activity_previous",
+      "scope": "activity",
+      "label_key": "feed.activity_prev",
+      "category": "activity",
+      "macos": "Up|K",
+      "desktop": "Up|K"
+    },
+    {
+      "id": "activity_open",
+      "scope": "activity",
+      "label_key": "feed.activity_open",
+      "category": "activity",
+      "macos": "Return",
+      "desktop": "Enter"
+    },
+    {
+      "id": "activity_open_browser",
+      "scope": "activity",
+      "label_key": "feed.open_in_browser_action",
+      "category": "activity",
+      "macos": "Cmd+Return",
+      "desktop": "Ctrl+Enter"
+    },
+    {
+      "id": "activity_toggle_read",
+      "scope": "activity",
+      "label_key": "feed.toggle_read",
+      "category": "activity",
+      "macos": "M",
+      "desktop": "M"
+    },
+    {
+      "id": "activity_mark_all_read",
+      "scope": "activity",
+      "label_key": "feed.mark_all_read",
+      "category": "activity",
+      "macos": "Shift+M",
+      "desktop": "Shift+M"
+    },
+    {
+      "id": "activity_clear_selection",
+      "scope": "activity",
+      "label_key": "feed.activity_clear",
+      "category": "activity",
+      "macos": "Escape",
+      "desktop": "Escape"
     }
   ]
 }

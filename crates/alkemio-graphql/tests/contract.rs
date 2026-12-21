@@ -538,6 +538,17 @@ async fn notifications_list_resolve_refs_and_mark_read_contracts() {
                     }
                 }),
             )
+        } else if q.contains("AlkemioMarkNotificationsUnread") && q.contains("state: UNREAD") {
+            (
+                200,
+                json!({
+                    "data": {
+                        "markNotifications": {
+                            "unread": { "notifications": 1 }
+                        }
+                    }
+                }),
+            )
         } else {
             (400, json!({"errors":[{"message":"unexpected query"}]}))
         }
@@ -577,8 +588,11 @@ async fn notifications_list_resolve_refs_and_mark_read_contracts() {
     let remaining = client.mark_notifications_read(&[notif_id]).await.unwrap();
     assert_eq!(remaining, 0);
 
+    let after_unread = client.mark_notifications_unread(&[notif_id]).await.unwrap();
+    assert_eq!(after_unread, 1);
+
     let reqs = recorded.lock().unwrap();
-    assert_eq!(reqs.len(), 3);
+    assert_eq!(reqs.len(), 4);
     assert!(
         reqs.iter()
             .all(|r| r.auth.as_deref() == Some("Bearer gql-jwt-notifs"))

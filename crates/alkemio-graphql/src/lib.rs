@@ -717,10 +717,9 @@ impl AlkemioGraphqlClient {
     /// Marks specific Alkemio notifications as `READ` via `markNotifications(ids, state: READ)`
     /// and returns the server's updated `viewer.unread.notifications` count.
     pub async fn mark_notifications_read(&self, ids: &[Uuid]) -> DomainResult<u32> {
-        if ids.is_empty() {
-            return Ok(0);
-        }
-        const MUTATION: &str = r#"
+        self.mark_notifications_state(
+            ids,
+            r#"
             mutation AlkemioMarkNotificationsRead($ids: [UUID!]) {
                 markNotifications(ids: $ids, state: READ) {
                     unread {
@@ -728,7 +727,33 @@ impl AlkemioGraphqlClient {
                     }
                 }
             }
-        "#;
+        "#,
+        )
+        .await
+    }
+
+    /// Marks specific Alkemio notifications as `UNREAD` via `markNotifications(ids, state: UNREAD)`
+    /// and returns the server's updated `viewer.unread.notifications` count.
+    pub async fn mark_notifications_unread(&self, ids: &[Uuid]) -> DomainResult<u32> {
+        self.mark_notifications_state(
+            ids,
+            r#"
+            mutation AlkemioMarkNotificationsUnread($ids: [UUID!]) {
+                markNotifications(ids: $ids, state: UNREAD) {
+                    unread {
+                        notifications
+                    }
+                }
+            }
+        "#,
+        )
+        .await
+    }
+
+    async fn mark_notifications_state(&self, ids: &[Uuid], mutation: &str) -> DomainResult<u32> {
+        if ids.is_empty() {
+            return Ok(0);
+        }
 
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase")]
@@ -745,7 +770,7 @@ impl AlkemioGraphqlClient {
         }
 
         let id_strings: Vec<String> = ids.iter().map(Uuid::to_string).collect();
-        let data: Data = self.execute(MUTATION, json!({ "ids": id_strings })).await?;
+        let data: Data = self.execute(mutation, json!({ "ids": id_strings })).await?;
         Ok(data
             .mark_notifications
             .and_then(|v| v.unread)

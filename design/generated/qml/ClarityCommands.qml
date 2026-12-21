@@ -52,6 +52,13 @@ QtObject {
     readonly property string chord_docUndo: "Ctrl+Z"
     readonly property string chord_docRedo: "Ctrl+Shift+Z|Ctrl+Y"
     readonly property string chord_docExportPdf: "Ctrl+Shift+E"
+    readonly property string chord_activityNext: "Down|J"
+    readonly property string chord_activityPrevious: "Up|K"
+    readonly property string chord_activityOpen: "Enter"
+    readonly property string chord_activityOpenBrowser: "Ctrl+Enter"
+    readonly property string chord_activityToggleRead: "M"
+    readonly property string chord_activityMarkAllRead: "Shift+M"
+    readonly property string chord_activityClearSelection: "Escape"
 
     readonly property var all: [
         { id: "quick_switcher", labelKey: "quick_switcher.placeholder", category: "navigation", desktop: "Ctrl+K", macos: "Cmd+K", scope: "app" },
@@ -100,5 +107,12 @@ QtObject {
         { id: "doc_undo", labelKey: "doc.undo", category: "document", desktop: "Ctrl+Z", macos: "Cmd+Z", scope: "memo" },
         { id: "doc_redo", labelKey: "doc.redo", category: "document", desktop: "Ctrl+Shift+Z|Ctrl+Y", macos: "Cmd+Shift+Z", scope: "memo" },
         { id: "doc_export_pdf", labelKey: "doc.export_pdf", category: "document", desktop: "Ctrl+Shift+E", macos: "Cmd+Shift+E", scope: "memo" },
+        { id: "activity_next", labelKey: "feed.activity_next", category: "activity", desktop: "Down|J", macos: "Down|J", scope: "activity" },
+        { id: "activity_previous", labelKey: "feed.activity_prev", category: "activity", desktop: "Up|K", macos: "Up|K", scope: "activity" },
+        { id: "activity_open", labelKey: "feed.activity_open", category: "activity", desktop: "Enter", macos: "Return", scope: "activity" },
+        { id: "activity_open_browser", labelKey: "feed.open_in_browser_action", category: "activity", desktop: "Ctrl+Enter", macos: "Cmd+Return", scope: "activity" },
+        { id: "activity_toggle_read", labelKey: "feed.toggle_read", category: "activity", desktop: "M", macos: "M", scope: "activity" },
+        { id: "activity_mark_all_read", labelKey: "feed.mark_all_read", category: "activity", desktop: "Shift+M", macos: "Shift+M", scope: "activity" },
+        { id: "activity_clear_selection", labelKey: "feed.activity_clear", category: "activity", desktop: "Escape", macos: "Escape", scope: "activity" },
     ]
 }

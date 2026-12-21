@@ -1541,6 +1541,10 @@ pub mod ffi {
         ) -> CppAlkemioNotificationsPageResult;
         fn mark_alkemio_notifications_read(self: &CppAlkemioClient, ids: &[String])
         -> CppU32Result;
+        fn mark_alkemio_notifications_unread(
+            self: &CppAlkemioClient,
+            ids: &[String],
+        ) -> CppU32Result;
         fn get_actor_profile(self: &CppAlkemioClient, actor_id: &str) -> CppActorProfileResult;
         fn get_my_profile(self: &CppAlkemioClient) -> CppActorProfileResult;
         fn update_my_profile(
@@ -4494,6 +4498,14 @@ impl CppAlkemioClient {
     }
 
     pub fn mark_alkemio_notifications_read(&self, ids: &[String]) -> ffi::CppU32Result {
+        self.mark_alkemio_notifications_state(ids, true)
+    }
+
+    pub fn mark_alkemio_notifications_unread(&self, ids: &[String]) -> ffi::CppU32Result {
+        self.mark_alkemio_notifications_state(ids, false)
+    }
+
+    fn mark_alkemio_notifications_state(&self, ids: &[String], read: bool) -> ffi::CppU32Result {
         let mut parsed = Vec::with_capacity(ids.len());
         for raw in ids {
             match parse_uuid(raw, "notification_id") {
@@ -4506,10 +4518,14 @@ impl CppAlkemioClient {
                 }
             }
         }
-        match self
-            .rt
-            .block_on(self.engine.mark_alkemio_notifications_read(&parsed))
-        {
+        let outcome = if read {
+            self.rt
+                .block_on(self.engine.mark_alkemio_notifications_read(&parsed))
+        } else {
+            self.rt
+                .block_on(self.engine.mark_alkemio_notifications_unread(&parsed))
+        };
+        match outcome {
             Ok(unread_remaining) => ffi::CppU32Result {
                 value: unread_remaining,
                 error: no_error(),
