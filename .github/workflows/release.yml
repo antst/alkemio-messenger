@@ -51,7 +51,7 @@ jobs:
       VERSION: ${{ needs.prepare.outputs.version }}
       TAG: ${{ needs.prepare.outputs.tag }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@1.93.0
         with:
           targets: aarch64-apple-darwin,x86_64-apple-darwin
@@ -124,7 +124,7 @@ jobs:
           ./scripts/build-macos-app.sh "${ARGS[@]}"
           mkdir -p release-artifacts
           cp "clients/apple/dist/${DMG_NAME}" "release-artifacts/${DMG_NAME}"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: release-macos
           path: release-artifacts/*.dmg
@@ -138,7 +138,7 @@ jobs:
       VERSION: ${{ needs.prepare.outputs.version }}
       TAG: ${{ needs.prepare.outputs.tag }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Install Flatpak & native Rust build dependencies
         run: |
           sudo apt-get update
@@ -167,7 +167,7 @@ jobs:
           mkdir -p release-artifacts
           cp "clients/desktop/build/dist/Alkemio-Messenger-${TAG}-linux-x86_64.flatpak" \
             "release-artifacts/Alkemio-Messenger-${TAG}-linux-x86_64.flatpak"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: release-linux
           path: release-artifacts/*.flatpak
@@ -181,7 +181,7 @@ jobs:
       VERSION: ${{ needs.prepare.outputs.version }}
       TAG: ${{ needs.prepare.outputs.tag }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: ilammy/msvc-dev-cmd@v1
       - uses: jurplel/install-qt-action@v4
         with:
@@ -201,7 +201,7 @@ jobs:
           New-Item -ItemType Directory -Force -Path release-artifacts | Out-Null
           Copy-Item "clients\desktop\build\dist\Alkemio-Messenger-$env:TAG-win64-setup.exe" release-artifacts\
           Copy-Item "clients\desktop\build\dist\Alkemio-Messenger-$env:TAG-win64-portable.zip" release-artifacts\
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: release-windows
           path: |
@@ -217,8 +217,8 @@ jobs:
       VERSION: ${{ needs.prepare.outputs.version }}
       TAG: ${{ needs.prepare.outputs.tag }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-java@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: '17'
@@ -228,7 +228,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Cache cargo-ndk
         id: cache-cargo-ndk
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ~/.cargo/bin/cargo-ndk
           key: ${{ runner.os }}-cargo-ndk-4.1.2
@@ -243,7 +243,7 @@ jobs:
             (yes || true) | "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" "ndk;${NDK_VERSION}" > /dev/null
           fi
           echo "ANDROID_NDK_HOME=${NDK_PATH}" >> "${GITHUB_ENV}"
-      - uses: gradle/actions/setup-gradle@v4
+      - uses: gradle/actions/setup-gradle@v6
       - name: Configure Android release keystore (when secrets are provided)
         id: signing
         env:
@@ -279,7 +279,7 @@ jobs:
           fi
           cp clients/android/app/build/outputs/bundle/release/app-release.aab \
             "release-artifacts/Alkemio-Messenger-${TAG}-android.aab"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: release-android
           path: |
@@ -292,7 +292,7 @@ jobs:
     needs: [prepare, release-macos, release-linux, release-windows, release-android]
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           path: release-artifacts
           merge-multiple: true
@@ -302,7 +302,7 @@ jobs:
           sha256sum Alkemio-Messenger-* > SHA256SUMS.txt
           cat SHA256SUMS.txt
       - name: Create GitHub Release ${{ needs.prepare.outputs.tag }}
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ needs.prepare.outputs.tag }}
           name: Alkemio Messenger ${{ needs.prepare.outputs.tag }}
