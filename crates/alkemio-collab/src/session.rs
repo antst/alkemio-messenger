@@ -24,7 +24,7 @@ use crate::wire::{self, Frame};
 
 // Match client-web's SAVE_DEBOUNCE_MS (2s). Background durability runs quietly
 // without holding the connected header pill on "Saving…".
-const SAVE_DEBOUNCE: Duration = Duration::from_secs(2);
+pub(crate) const SAVE_DEBOUNCE: Duration = Duration::from_secs(2);
 // Match client-web's DURABILITY_TIMEOUT_MS. Silence never confirms storage.
 const DURABILITY_REPLY: Duration = Duration::from_secs(60);
 
@@ -64,10 +64,74 @@ pub(crate) struct Shared {
     identity: CollabIdentity,
 }
 
-struct Barrier {
-    id: String,
-    through: Option<u64>,
-    deadline: Instant,
+pub(crate) struct Barrier {
+    pub id: String,
+    pub through: Option<u64>,
+    pub deadline: Instant,
+}
+
+impl Barrier {
+    pub(crate) fn request(through: Option<u64>, frames: &mut Vec<Vec<u8>>) -> Self {
+        let id = Uuid::new_v4().to_string();
+        frames.push(wire::durability(&id));
+        Self {
+            id,
+            through,
+            deadline: Instant::now() + DURABILITY_REPLY,
+        }
+    }
+}
+
+pub(crate) fn capture_updates<T>(
+    doc: &yrs::Doc,
+    apply: impl FnOnce() -> T,
+) -> DomainResult<(T, Option<Vec<u8>>)> {
+    let updates = Arc::new(Mutex::new(Vec::new()));
+    let output = updates.clone();
+    let subscription = doc
+        .observe_update_v1(move |_, e| output.lock().unwrap().push(e.update.clone()))
+        .map_err(protocol)?;
+    let result = apply();
+    drop(subscription);
+    let updates = std::mem::take(&mut *updates.lock().unwrap());
+    let update = if updates.is_empty() {
+        None
+    } else {
+        Some(yrs::merge_updates_v1(updates).map_err(protocol)?)
+    };
+    Ok((result, update))
+}
+
+pub(crate) fn append_pending(
+    store: &dyn JournalStore,
+    id: DocumentId,
+    volatile: &mut Option<Vec<u8>>,
+    pending: &mut VecDeque<(u64, Vec<u8>)>,
+) -> DomainResult<bool> {
+    let Some(update) = volatile.as_deref() else {
+        return Ok(false);
+    };
+    let seq = store.append(id, update)?;
+    pending.push_back((seq, volatile.take().expect("journaled update")));
+    Ok(true)
+}
+
+pub(crate) fn send_pending(
+    pending: &VecDeque<(u64, Vec<u8>)>,
+    sent: &mut Option<u64>,
+    frames: &mut Vec<Vec<u8>>,
+) -> DomainResult<()> {
+    let unsent: Vec<_> = pending
+        .iter()
+        .filter(|(seq, _)| Some(*seq) > *sent)
+        .map(|(_, data)| data.as_slice())
+        .collect();
+    if !unsent.is_empty() {
+        let update = yrs::merge_updates_v1(unsent).map_err(protocol)?;
+        frames.push(wire::sync(SyncMessage::Update(update)));
+        *sent = pending.back().map(|(seq, _)| *seq);
+    }
+    Ok(())
 }
 
 type SaveWaiter = (Option<u64>, oneshot::Sender<DomainResult<()>>);
@@ -102,7 +166,7 @@ impl DocumentSession {
         identity: CollabIdentity,
         cancel: watch::Receiver<bool>,
     ) -> DomainResult<Self> {
-        let endpoint = crate::net::endpoint(origin, id, "memo")?;
+        let endpoint = crate::net::endpoint(origin, id, "memo", intent)?;
         let stored = store.load(id)?;
         let memo = load_memo(&stored)?;
         let presence = Presence::new(&memo, identity.clone());
@@ -190,20 +254,10 @@ impl DocumentSession {
         if state.checkpoint_due.is_some() {
             self.shared.checkpoint(&mut state, None)?;
         }
-        let updates = Arc::new(Mutex::new(Vec::new()));
-        let subscription = {
-            let updates = updates.clone();
-            state
-                .memo
-                .doc
-                .observe_update_v1(move |_, e| updates.lock().unwrap().push(e.update.clone()))
-                .map_err(protocol)?
-        };
-        let result = state.memo.command(revision, command);
-        drop(subscription);
-        let updates = std::mem::take(&mut *updates.lock().unwrap());
-        if !updates.is_empty() {
-            state.volatile = Some(yrs::merge_updates_v1(updates).map_err(protocol)?);
+        let doc = state.memo.doc.clone();
+        let (result, update) = capture_updates(&doc, || state.memo.command(revision, command))?;
+        if let Some(update) = update {
+            state.volatile = Some(update);
             state.save = CollabSaveState::Saving;
             let stored = self.shared.journal(&mut state);
             self.shared.wake();
@@ -439,18 +493,21 @@ impl Shared {
     }
 
     fn journal(&self, state: &mut State) -> DomainResult<()> {
-        if let Some(update) = &state.volatile {
-            let seq = match self.store.append(self.id, update) {
-                Ok(seq) => seq,
-                Err(err) => {
-                    state.save = CollabSaveState::Delayed;
-                    return Err(err);
-                }
-            };
-            let update = state.volatile.take().unwrap();
-            state.pending.push_back((seq, update));
-            state.due = Some(Instant::now() + SAVE_DEBOUNCE);
-            state.save = CollabSaveState::Saving;
+        match append_pending(
+            &*self.store,
+            self.id,
+            &mut state.volatile,
+            &mut state.pending,
+        ) {
+            Ok(true) => {
+                state.due = Some(Instant::now() + SAVE_DEBOUNCE);
+                state.save = CollabSaveState::Saving;
+            }
+            Ok(false) => {}
+            Err(error) => {
+                state.save = CollabSaveState::Delayed;
+                return Err(error);
+            }
         }
         Ok(())
     }
@@ -708,30 +765,14 @@ impl Shared {
         let write = state.admitted == Some(true) && self.intent == DocumentIntent::Edit;
         if write {
             self.journal(state)?;
-            let unsent: Vec<_> = state
-                .pending
-                .iter()
-                .filter(|(seq, _)| Some(*seq) > state.sent)
-                .map(|(_, bytes)| bytes.as_slice())
-                .collect();
-            if !unsent.is_empty() {
-                let update = yrs::merge_updates_v1(unsent).map_err(protocol)?;
-                frames.push(wire::sync(SyncMessage::Update(update)));
-                state.sent = state.pending.back().map(|(seq, _)| *seq);
-            }
+            send_pending(&state.pending, &mut state.sent, &mut frames)?;
             let explicit = state.waiters.iter().any(|(_, waiter)| !waiter.is_closed());
             if state.barrier.is_none()
                 && (explicit
                     || state.connection.closing && state.has_edits()
                     || state.due.is_some_and(|due| due <= Instant::now()))
             {
-                let id = Uuid::new_v4().to_string();
-                frames.push(wire::durability(&id));
-                state.barrier = Some(Barrier {
-                    id,
-                    through: state.sent,
-                    deadline: Instant::now() + DURABILITY_REPLY,
-                });
+                state.barrier = Some(Barrier::request(state.sent, &mut frames));
                 state.due = None;
             }
         }

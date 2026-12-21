@@ -18,6 +18,7 @@ struct Entry {
     target: BoardRect,
     storage_id: Option<String>,
     draw: BoardDrawItem,
+    rank: usize,
 }
 
 /// Geometry is retained separately from the Yjs state and from presence. The
@@ -142,7 +143,9 @@ impl Scene {
                 && old.target == target
                 && old.storage_id == storage_id
             {
-                entries.insert(raw.id.clone(), previous.unwrap());
+                let mut entry = previous.unwrap();
+                entry.rank = order.len() - 1;
+                entries.insert(raw.id.clone(), entry);
                 continue;
             }
             let ops = geometry::paint_ops(el, target, storage_id.as_deref());
@@ -164,6 +167,7 @@ impl Scene {
                     element: el.clone(),
                     target,
                     storage_id,
+                    rank: order.len() - 1,
                     draw: BoardDrawItem {
                         id: raw.id.clone(),
                         epoch: previous.map_or(self.rev + 1, |old| old.draw.epoch + 1),
@@ -287,6 +291,16 @@ impl Scene {
         self.tree.query(rect)
     }
 
+    pub(super) fn query_draws(&self, area: BoardRect) -> Vec<&BoardDrawItem> {
+        let mut entries: Vec<_> = self
+            .query(area)
+            .into_iter()
+            .map(|id| &self.entries[&id])
+            .collect();
+        entries.sort_unstable_by_key(|e| e.rank);
+        entries.into_iter().map(|e| &e.draw).collect()
+    }
+
     pub fn export_svg(&self, frame_id: Option<&str>) -> DomainResult<String> {
         export::svg(self, frame_id)
     }
@@ -330,7 +344,16 @@ impl Scene {
         Ok(assets)
     }
 
-    pub(super) fn items(&self) -> impl Iterator<Item = &BoardDrawItem> {
+    pub(crate) fn draw_item(&self, id: &str) -> Option<&BoardDrawItem> {
+        self.entries.get(id).map(|entry| &entry.draw)
+    }
+
+    #[cfg(feature = "net")]
+    pub(crate) fn order(&self) -> &[String] {
+        &self.order
+    }
+
+    pub(super) fn items(&self) -> impl DoubleEndedIterator<Item = &BoardDrawItem> {
         self.order.iter().map(|id| &self.entries[id].draw)
     }
     pub(super) fn background(&self) -> &str {

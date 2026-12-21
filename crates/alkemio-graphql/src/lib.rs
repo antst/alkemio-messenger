@@ -63,6 +63,36 @@ pub struct UploadGrant {
     pub allowed_mime: Vec<String>,
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct UploadGrantData {
+    request_upload: WireUploadToken,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct WireUploadToken {
+    token: String,
+    url: String,
+    #[serde(default)]
+    expires_at: String,
+    max_size: i64,
+    #[serde(default)]
+    allowed_mime: Vec<String>,
+}
+
+impl From<UploadGrantData> for UploadGrant {
+    fn from(data: UploadGrantData) -> Self {
+        let wire = data.request_upload;
+        Self {
+            token: wire.token,
+            url: wire.url,
+            expires_at: wire.expires_at,
+            max_size: wire.max_size.max(0) as u64,
+            allowed_mime: wire.allowed_mime,
+        }
+    }
+}
+
 /// Typed Alkemio GraphQL client sharing the same Bearer `TokenProvider` as `alkemio-matrix`.
 /// Covers viewer state, native APNs/FCM push subscriptions, room capabilities,
 /// virtual contributor conversation reset, and future non-chat Alkemio modules.
@@ -932,25 +962,8 @@ impl AlkemioGraphqlClient {
             }
         "#;
 
-        #[derive(Deserialize)]
-        #[serde(rename_all = "camelCase")]
-        struct Data {
-            request_upload: WireUploadToken,
-        }
-        #[derive(Deserialize)]
-        #[serde(rename_all = "camelCase")]
-        struct WireUploadToken {
-            token: String,
-            url: String,
-            #[serde(default)]
-            expires_at: String,
-            max_size: i64,
-            #[serde(default)]
-            allowed_mime: Vec<String>,
-        }
-
         let clean_name = sanitize_upload_filename(display_name, mime_trimmed);
-        let data: Data = self
+        let data: UploadGrantData = self
             .execute(
                 MUTATION,
                 json!({
@@ -963,13 +976,43 @@ impl AlkemioGraphqlClient {
             )
             .await?;
 
-        Ok(UploadGrant {
-            token: data.request_upload.token,
-            url: data.request_upload.url,
-            expires_at: data.request_upload.expires_at,
-            max_size: data.request_upload.max_size.max(0) as u64,
-            allowed_mime: data.request_upload.allowed_mime,
-        })
+        Ok(data.into())
+    }
+
+    /// The document owns its inline asset under the server's FILE_UPLOAD verdict.
+    pub async fn upload_board_image(
+        &self,
+        owner: alkemio_domain::DocumentId,
+        mime: &str,
+        filename: &str,
+        bytes: Vec<u8>,
+    ) -> DomainResult<Uuid> {
+        let mime = mime.trim();
+        if bytes.is_empty() || !mime.starts_with("image/") {
+            return Err(DomainError::InvalidConfig(
+                "whiteboard upload requires non-empty image bytes".into(),
+            ));
+        }
+        const MUTATION: &str = r#"
+            mutation AlkemioRequestWhiteboardImage($owner: UUID!, $mime: String!, $size: Long!, $displayName: String) {
+                requestUpload(owner: $owner, mime: $mime, size: $size, action: "CREATE_AND_ATTACH",
+                    destination: "inline", displayName: $displayName) { token url expiresAt maxSize allowedMime }
+            }
+        "#;
+        let display_name = sanitize_upload_filename(filename, mime);
+        let data:UploadGrantData=self.execute(MUTATION,json!({"owner":owner.0.to_string(),"mime":mime,"size":bytes.len(),"displayName":display_name})).await?;
+        let grant: UploadGrant = data.into();
+        if !grant
+            .allowed_mime
+            .iter()
+            .any(|allowed| allowed == mime || allowed == "image/*" || allowed == "*/*")
+        {
+            return Err(DomainError::InvalidConfig(
+                "whiteboard image format is not allowed by the upload grant".into(),
+            ));
+        }
+        self.upload_file_with_grant(&grant, &self.endpoint, mime, filename, bytes)
+            .await
     }
 
     /// Completes a signed `UploadGrant` with one raw HTTP `PUT` to `homeserver_url.join(grant.url)`,
@@ -1013,7 +1056,7 @@ impl AlkemioGraphqlClient {
             .body(bytes)
             .send()
             .await
-            .map_err(|e| DomainError::Network(format!("avatar upload PUT failed: {e}")))?;
+            .map_err(|e| DomainError::Network(format!("file upload PUT failed: {e}")))?;
 
         match resp.status().as_u16() {
             200 | 201 => {
@@ -1022,7 +1065,7 @@ impl AlkemioGraphqlClient {
                     id: Uuid,
                 }
                 let parsed: UploadResp = resp.json().await.map_err(|e| {
-                    DomainError::Protocol(format!("invalid avatar upload response JSON: {e}"))
+                    DomainError::Protocol(format!("invalid file upload response JSON: {e}"))
                 })?;
                 Ok(parsed.id)
             }
@@ -1030,17 +1073,15 @@ impl AlkemioGraphqlClient {
                 "upload grant token rejected".into(),
             )),
             403 => Err(DomainError::Forbidden(
-                "not authorized to upload avatar".into(),
+                "not authorized to upload this file".into(),
             )),
-            413 => Err(DomainError::InvalidConfig(
-                "avatar file is too large".into(),
-            )),
+            413 => Err(DomainError::InvalidConfig("file is too large".into())),
             502..=504 => Err(DomainError::Unavailable(format!(
                 "file server temporarily unavailable (HTTP {})",
                 resp.status().as_u16()
             ))),
             code => Err(DomainError::Protocol(format!(
-                "avatar upload failed with HTTP {code}"
+                "file upload failed with HTTP {code}"
             ))),
         }
     }

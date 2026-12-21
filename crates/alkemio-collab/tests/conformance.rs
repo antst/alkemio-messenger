@@ -12,6 +12,7 @@ use alkemio_domain::{
 };
 use serde_json::json;
 
+mod board_editor;
 mod board_viewer;
 
 const MEMO: &[u8] = include_bytes!("fixtures/memo.v1");

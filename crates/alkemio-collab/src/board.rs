@@ -1,7 +1,14 @@
 // SPDX-License-Identifier: EUPL-1.2
 
 pub mod akdl;
+mod binding;
+mod edit;
+pub mod editor;
 mod export;
+mod frame;
+pub mod hit;
+mod style;
+mod text;
 pub use export::PdfImage;
 mod freehand;
 mod geometry;
@@ -93,6 +100,17 @@ fn writable(key: &str) -> bool {
     )
 }
 
+fn validate_file_id(file_id: &str) -> DomainResult<()> {
+    if file_id.len() != 40
+        || !file_id
+            .bytes()
+            .all(|ch| ch.is_ascii_hexdigit() && !ch.is_ascii_uppercase())
+    {
+        return Err(protocol("invalid whiteboard file identifier"));
+    }
+    Ok(())
+}
+
 impl Board {
     pub fn apply(&self, bytes: &[u8]) -> DomainResult<()> {
         apply_update(&self.doc, bytes)
@@ -160,37 +178,13 @@ impl Board {
     }
 
     pub fn create(&mut self, id: &str, values: Fields, now_ms: u64) -> DomainResult<()> {
-        if id.is_empty() || self.elements.contains_key(&self.doc.transact(), id) {
-            return Err(protocol(
-                "whiteboard element id is empty or already present",
-            ));
-        }
-        let values = values
-            .into_iter()
-            .filter(|(key, _)| writable(key))
-            .map(|(key, value)| Ok((key, Any::from_json(&value.to_string()).map_err(protocol)?)))
-            .collect::<DomainResult<Vec<_>>>()?;
-        let map = {
-            let mut tx = self.doc.transact_mut_with("structural");
-            let map = self.elements.insert(&mut tx, id, MapPrelim::default());
-            for (key, value) in values {
-                map.insert(&mut tx, key, value);
-            }
-            map.insert(&mut tx, "id", id);
-            map.insert(&mut tx, "boundElements", MapPrelim::default());
-            map.insert(&mut tx, "isDeleted", true);
-            self.deletions
-                .insert(&mut tx, id, Any::Number(now_ms as f64));
-            map
-        };
-        self.history.reset();
-        {
-            let mut tx = self.doc.transact_mut_with(LOCAL);
-            map.insert(&mut tx, "isDeleted", false);
-            self.deletions.remove(&mut tx, id);
-        }
-        self.history.reset();
-        Ok(())
+        self.edit(
+            edit::Edit {
+                create: [(id.into(), values)].into(),
+                ..Default::default()
+            },
+            now_ms,
+        )
     }
 
     fn element(&self, txn: &impl ReadTxn, id: &str) -> DomainResult<MapRef> {
@@ -263,13 +257,7 @@ impl Board {
     }
 
     pub fn set_file(&self, file_id: &str, storage_id: Uuid) -> DomainResult<()> {
-        if file_id.len() != 40
-            || !file_id
-                .bytes()
-                .all(|ch| ch.is_ascii_hexdigit() && !ch.is_ascii_uppercase())
-        {
-            return Err(protocol("invalid whiteboard file identifier"));
-        }
+        validate_file_id(file_id)?;
         self.files.insert(
             &mut self.doc.transact_mut_with(LOCAL),
             file_id,

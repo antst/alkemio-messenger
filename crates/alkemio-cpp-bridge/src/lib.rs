@@ -1046,7 +1046,7 @@ pub mod ffi {
         pub value: bool,
     }
 
-    #[derive(Debug, Clone)]
+    #[derive(Debug, Clone, Default)]
     pub struct CppOptionalString {
         pub has_value: bool,
         pub value: String,
@@ -1425,6 +1425,330 @@ pub mod ffi {
         pub remaining_seconds: u32,
     }
 
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum CppBoardTool {
+        Select,
+        Hand,
+        Rectangle,
+        Diamond,
+        Ellipse,
+        Arrow,
+        Line,
+        Draw,
+        Text,
+        Frame,
+        Eraser,
+        Laser,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum CppBoardPointerPhase {
+        Down,
+        Move,
+        Up,
+        Cancel,
+        Hover,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum CppBoardPointerDevice {
+        Mouse,
+        Touch,
+        Pen,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum CppBoardHandleKind {
+        NorthWest,
+        North,
+        NorthEast,
+        East,
+        SouthEast,
+        South,
+        SouthWest,
+        West,
+        Rotate,
+        Start,
+        End,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum CppBoardStrokeStyle {
+        Solid,
+        Dashed,
+        Dotted,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum CppBoardFillStyle {
+        Solid,
+        Hachure,
+        CrossHatch,
+        Zigzag,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum CppBoardTextAlign {
+        Left,
+        Center,
+        Right,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum CppBoardArrowType {
+        Straight,
+        Curved,
+        Elbow,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum CppBoardArrowhead {
+        None,
+        Arrow,
+        Bar,
+        Dot,
+        Circle,
+        CircleOutline,
+        Triangle,
+        TriangleOutline,
+        Diamond,
+        DiamondOutline,
+        CardinalityOne,
+        CardinalityMany,
+        CardinalityOneOrMany,
+        CardinalityExactlyOne,
+        CardinalityZeroOrOne,
+        CardinalityZeroOrMany,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum CppBoardStyleField {
+        StrokeColor,
+        BackgroundColor,
+        StrokeWidth,
+        StrokeStyle,
+        FillStyle,
+        Roughness,
+        Rounded,
+        Opacity,
+        FontFamily,
+        FontSize,
+        TextAlign,
+        StartArrowhead,
+        EndArrowhead,
+        ArrowType,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum CppBoardCursorKind {
+        Default,
+        Crosshair,
+        Grab,
+        Grabbing,
+        Text,
+        Eraser,
+        Resize,
+        Rotate,
+    }
+
+    #[derive(Debug, Clone, Default)]
+    pub struct CppBoardCamera {
+        pub origin: CppBoardPoint,
+        pub zoom: f64,
+    }
+
+    #[derive(Debug, Clone, Default)]
+    pub struct CppBoardModifiers {
+        pub shift: bool,
+        pub alt: bool,
+        pub control: bool,
+    }
+
+    #[derive(Debug, Clone, Default)]
+    pub struct CppBoardPointerSample {
+        pub position: CppBoardPoint,
+        pub phase: CppBoardPointerPhase,
+        pub device: CppBoardPointerDevice,
+        pub modifiers: CppBoardModifiers,
+        pub pressure: f64,
+        pub predicted: bool,
+        pub click_count: u8,
+    }
+
+    #[derive(Debug, Clone, Default)]
+    pub struct CppBoardHandle {
+        pub kind: CppBoardHandleKind,
+        pub position: CppBoardPoint,
+    }
+
+    #[derive(Debug, Clone, Default)]
+    pub struct CppBoardSelectionBox {
+        pub bounds: CppBoardRect,
+        pub angle: f64,
+        pub handles: Vec<CppBoardHandle>,
+    }
+
+    #[derive(Debug, Clone, Default)]
+    pub struct CppBoardSnapGuide {
+        pub start: CppBoardPoint,
+        pub end: CppBoardPoint,
+    }
+
+    #[derive(Debug, Clone, Default)]
+    pub struct CppBoardUiState {
+        pub tool: CppBoardTool,
+        pub tool_locked: bool,
+        pub selection_count: u64,
+        pub locked: bool,
+        pub grouped: bool,
+        pub style: CppBoardStyleSummary,
+        pub can_undo: bool,
+        pub can_redo: bool,
+        pub grid_enabled: bool,
+        pub snap_enabled: bool,
+        pub cursor_kind: CppBoardCursorKind,
+    }
+
+    #[derive(Debug, Clone, Default)]
+    pub struct CppBoardTextEditRequest {
+        pub element_id: String,
+        pub container_id: CppOptionalString,
+        pub text: String,
+        pub bounds: CppBoardRect,
+        pub angle: f64,
+        pub font_family: u16,
+        pub font_size: f64,
+    }
+
+    #[derive(Debug, Clone, Default)]
+    pub struct CppBoardImageUpload {
+        pub filename: String,
+        pub mime_type: String,
+        pub bytes: Vec<u8>,
+        pub x: f64,
+        pub y: f64,
+        pub width: f64,
+        pub height: f64,
+    }
+
+    #[derive(Debug, Clone, Default)]
+    pub struct CppOptionalBoardF64 {
+        pub has_value: bool,
+        pub value: f64,
+    }
+
+    #[derive(Debug, Clone, Default)]
+    pub struct CppOptionalBoardBool {
+        pub has_value: bool,
+        pub value: bool,
+    }
+
+    #[derive(Debug, Clone, Default)]
+    pub struct CppOptionalBoardU16 {
+        pub has_value: bool,
+        pub value: u16,
+    }
+
+    #[derive(Debug, Clone, Default)]
+    pub struct CppOptionalBoardStrokeStyle {
+        pub has_value: bool,
+        pub value: CppBoardStrokeStyle,
+    }
+
+    #[derive(Debug, Clone, Default)]
+    pub struct CppOptionalBoardFillStyle {
+        pub has_value: bool,
+        pub value: CppBoardFillStyle,
+    }
+
+    #[derive(Debug, Clone, Default)]
+    pub struct CppOptionalBoardTextAlign {
+        pub has_value: bool,
+        pub value: CppBoardTextAlign,
+    }
+
+    #[derive(Debug, Clone, Default)]
+    pub struct CppOptionalBoardArrowhead {
+        pub has_value: bool,
+        pub value: CppBoardArrowhead,
+    }
+
+    #[derive(Debug, Clone, Default)]
+    pub struct CppOptionalBoardArrowType {
+        pub has_value: bool,
+        pub value: CppBoardArrowType,
+    }
+
+    #[derive(Debug, Clone, Default)]
+    pub struct CppBoardStylePatch {
+        pub stroke_color: CppOptionalString,
+        pub background_color: CppOptionalString,
+        pub stroke_width: CppOptionalBoardF64,
+        pub stroke_style: CppOptionalBoardStrokeStyle,
+        pub fill_style: CppOptionalBoardFillStyle,
+        pub roughness: CppOptionalBoardF64,
+        pub rounded: CppOptionalBoardBool,
+        pub opacity: CppOptionalBoardF64,
+        pub font_family: CppOptionalBoardU16,
+        pub font_size: CppOptionalBoardF64,
+        pub text_align: CppOptionalBoardTextAlign,
+        pub start_arrowhead: CppOptionalBoardArrowhead,
+        pub end_arrowhead: CppOptionalBoardArrowhead,
+        pub arrow_type: CppOptionalBoardArrowType,
+    }
+
+    #[derive(Debug, Clone, Default)]
+    pub struct CppBoardStyleSummary {
+        pub values: CppBoardStylePatch,
+        pub mixed: Vec<CppBoardStyleField>,
+    }
+
+    #[derive(Debug, Clone, Default)]
+    pub struct CppBoardImagePlacement {
+        pub file_id: String,
+        pub storage_id: String,
+        pub x: f64,
+        pub y: f64,
+        pub width: f64,
+        pub height: f64,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum CppBoardCommandKind {
+        SetTool,
+        SetToolLocked,
+        SelectAll,
+        ClearSelection,
+        DeleteSelection,
+        DuplicateSelection,
+        GroupSelection,
+        UngroupSelection,
+        BringForward,
+        SendBackward,
+        BringToFront,
+        SendToBack,
+        ToggleLockSelection,
+        ToggleGrid,
+        ToggleSnap,
+        SetStyle,
+        Undo,
+        Redo,
+        CommitTextEdit,
+        CancelTextEdit,
+        InsertImage,
+    }
+
+    #[derive(Debug, Clone)]
+    pub struct CppBoardCommand {
+        pub kind: CppBoardCommandKind,
+        pub tool: CppBoardTool,
+        pub locked: bool,
+        pub patch: CppBoardStylePatch,
+        pub element_id: String,
+        pub text: String,
+        pub image: CppBoardImagePlacement,
+    }
+
     #[derive(Debug, Clone, Default)]
     pub struct CppBoardOverlay {
         pub cursors: Vec<CppBoardCursor>,
@@ -1433,6 +1757,13 @@ pub mod ffi {
         pub timer: CppBoardTimer,
         pub frame_labels: Vec<CppBoardFrameInfo>,
         pub presenter: CppOptionalU64,
+        pub has_selection_box: bool,
+        pub selection_box: CppBoardSelectionBox,
+        pub marquee: CppOptionalBoardRect,
+        pub snap_guides: Vec<CppBoardSnapGuide>,
+        pub binding_halo: CppOptionalBoardRect,
+        pub eraser_trail: Vec<CppBoardPoint>,
+        pub grid_spacing: CppOptionalBoardF64,
     }
 
     #[derive(Debug, Clone)]
@@ -1464,6 +1795,10 @@ pub mod ffi {
         pub camera_request: CppBoardCameraRequest,
         pub effects: Vec<CppBoardEffect>,
         pub asset_requests: Vec<CppBoardAssetRequest>,
+        pub has_ui: bool,
+        pub ui: CppBoardUiState,
+        pub has_text_edit: bool,
+        pub text_edit: CppBoardTextEditRequest,
     }
 
     pub struct CppBoardOpenResult {
@@ -1521,6 +1856,20 @@ pub mod ffi {
         fn document_id(self: &CppBoardSession) -> String;
         fn status(self: &CppBoardSession) -> CppCollabStatusResult;
         fn take_frame(self: &CppBoardSession, since_rev: CppOptionalU64) -> CppBoardFrameResult;
+        fn pointer_batch(
+            self: &CppBoardSession,
+            samples: &[CppBoardPointerSample],
+            camera: CppBoardCamera,
+        ) -> CppUnitResult;
+        fn command(self: &CppBoardSession, command: CppBoardCommand) -> CppUnitResult;
+        fn send_reaction(self: &CppBoardSession, emoji: &str, x: f64, y: f64) -> CppUnitResult;
+        fn start_timer(self: &CppBoardSession, duration_secs: u32) -> CppUnitResult;
+        fn cancel_timer(self: &CppBoardSession) -> CppUnitResult;
+        fn upload_board_image(
+            self: &CppBoardSession,
+            input: CppBoardImageUpload,
+        ) -> CppStringResult;
+        fn export_excalidraw_json(self: &CppBoardSession) -> CppStringResult;
         fn set_viewport(self: &CppBoardSession, rect: CppBoardRect) -> CppUnitResult;
         fn set_pointer(
             self: &CppBoardSession,

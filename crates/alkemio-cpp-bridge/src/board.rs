@@ -132,6 +132,16 @@ impl From<BoardOverlay> for CppBoardOverlay {
             timer: v.timer.map(Into::into).unwrap_or_default(),
             frame_labels: v.frame_labels.into_iter().map(Into::into).collect(),
             presenter: v.presenter.into(),
+            has_selection_box: v.selection_box.is_some(),
+            selection_box: v.selection_box.map(Into::into).unwrap_or_default(),
+            marquee: v.marquee.into(),
+            snap_guides: v.snap_guides.into_iter().map(Into::into).collect(),
+            binding_halo: v.binding_halo.into(),
+            eraser_trail: v.eraser_trail.into_iter().map(Into::into).collect(),
+            grid_spacing: CppOptionalBoardF64 {
+                has_value: v.grid_spacing.is_some(),
+                value: v.grid_spacing.unwrap_or_default(),
+            },
         }
     }
 }
@@ -201,6 +211,10 @@ impl From<BoardFrame> for CppBoardFrame {
                 .unwrap_or_default(),
             effects: v.effects.into_iter().map(Into::into).collect(),
             asset_requests: v.asset_requests.into_iter().map(Into::into).collect(),
+            has_ui: v.ui.is_some(),
+            ui: v.ui.map(Into::into).unwrap_or_default(),
+            has_text_edit: v.text_edit.is_some(),
+            text_edit: v.text_edit.map(Into::into).unwrap_or_default(),
         }
     }
 }
@@ -290,6 +304,58 @@ impl CppBoardSession {
             value: value.into(),
             error,
         }
+    }
+    pub fn pointer_batch(
+        &self,
+        samples: &[CppBoardPointerSample],
+        camera: CppBoardCamera,
+    ) -> CppUnitResult {
+        self.window()
+            .and_then(|w| {
+                let samples = samples
+                    .iter()
+                    .cloned()
+                    .map(TryInto::try_into)
+                    .collect::<DomainResult<Vec<_>>>()?;
+                w.pointer_batch(&samples, camera.into())
+            })
+            .into()
+    }
+    pub fn command(&self, command: CppBoardCommand) -> CppUnitResult {
+        self.window()
+            .and_then(|w| w.command(command.try_into()?))
+            .into()
+    }
+    pub fn send_reaction(&self, emoji: &str, x: f64, y: f64) -> CppUnitResult {
+        self.window()
+            .and_then(|w| w.send_reaction(emoji.into(), x, y))
+            .into()
+    }
+    pub fn start_timer(&self, duration_secs: u32) -> CppUnitResult {
+        self.window()
+            .and_then(|w| w.start_timer(duration_secs))
+            .into()
+    }
+    pub fn cancel_timer(&self) -> CppUnitResult {
+        self.window()
+            .and_then(WhiteboardSession::cancel_timer)
+            .into()
+    }
+    pub fn upload_board_image(&self, input: CppBoardImageUpload) -> CppStringResult {
+        let (value, error) = value_or_error(
+            self.window()
+                .and_then(|w| self.runtime.block_on(w.upload_board_image(input.into()))),
+            String::new,
+        );
+        CppStringResult { value, error }
+    }
+    pub fn export_excalidraw_json(&self) -> CppStringResult {
+        let (value, error) = value_or_error(
+            self.window()
+                .and_then(|w| self.runtime.block_on(w.export_excalidraw_json())),
+            String::new,
+        );
+        CppStringResult { value, error }
     }
     pub fn set_viewport(&self, rect: CppBoardRect) -> CppUnitResult {
         self.window()
@@ -387,5 +453,402 @@ impl CppBoardSession {
     }
     pub fn close(&self) -> CppUnitResult {
         self.window().and_then(WhiteboardSession::close).into()
+    }
+}
+
+macro_rules! board_enum {
+    ($domain:ident,$cpp:ident,$first:ident $(,$case:ident)*)=>{
+        impl Default for $cpp {fn default()->Self {Self::$first}}
+        impl From<$domain> for $cpp {
+            fn from(value:$domain)->Self {
+                match value {$domain::$first=>Self::$first,$($domain::$case=>Self::$case,)*}
+            }
+        }
+        impl TryFrom<$cpp> for $domain {
+            type Error=DomainError;
+            fn try_from(value:$cpp)->DomainResult<Self> {
+                match value {$cpp::$first=>Ok(Self::$first),$($cpp::$case=>Ok(Self::$case),)*
+                    _=>Err(DomainError::InvalidConfig(concat!("invalid ",stringify!($domain)).into()))}
+            }
+        }
+    }
+}
+board_enum!(
+    BoardTool,
+    CppBoardTool,
+    Select,
+    Hand,
+    Rectangle,
+    Diamond,
+    Ellipse,
+    Arrow,
+    Line,
+    Draw,
+    Text,
+    Frame,
+    Eraser,
+    Laser
+);
+board_enum!(
+    BoardPointerPhase,
+    CppBoardPointerPhase,
+    Down,
+    Move,
+    Up,
+    Cancel,
+    Hover
+);
+board_enum!(BoardPointerDevice, CppBoardPointerDevice, Mouse, Touch, Pen);
+board_enum!(
+    BoardHandleKind,
+    CppBoardHandleKind,
+    NorthWest,
+    North,
+    NorthEast,
+    East,
+    SouthEast,
+    South,
+    SouthWest,
+    West,
+    Rotate,
+    Start,
+    End
+);
+board_enum!(BoardStrokeStyle, CppBoardStrokeStyle, Solid, Dashed, Dotted);
+board_enum!(
+    BoardFillStyle,
+    CppBoardFillStyle,
+    Solid,
+    Hachure,
+    CrossHatch,
+    Zigzag
+);
+board_enum!(BoardTextAlign, CppBoardTextAlign, Left, Center, Right);
+board_enum!(BoardArrowType, CppBoardArrowType, Straight, Curved, Elbow);
+board_enum!(
+    BoardArrowhead,
+    CppBoardArrowhead,
+    None,
+    Arrow,
+    Bar,
+    Dot,
+    Circle,
+    CircleOutline,
+    Triangle,
+    TriangleOutline,
+    Diamond,
+    DiamondOutline,
+    CardinalityOne,
+    CardinalityMany,
+    CardinalityOneOrMany,
+    CardinalityExactlyOne,
+    CardinalityZeroOrOne,
+    CardinalityZeroOrMany
+);
+board_enum!(
+    BoardStyleField,
+    CppBoardStyleField,
+    StrokeColor,
+    BackgroundColor,
+    StrokeWidth,
+    StrokeStyle,
+    FillStyle,
+    Roughness,
+    Rounded,
+    Opacity,
+    FontFamily,
+    FontSize,
+    TextAlign,
+    StartArrowhead,
+    EndArrowhead,
+    ArrowType
+);
+board_enum!(
+    BoardCursorKind,
+    CppBoardCursorKind,
+    Default,
+    Crosshair,
+    Grab,
+    Grabbing,
+    Text,
+    Eraser,
+    Resize,
+    Rotate
+);
+impl From<CppBoardCamera> for BoardCamera {
+    fn from(v: CppBoardCamera) -> Self {
+        Self {
+            origin: BoardPoint {
+                x: v.origin.x,
+                y: v.origin.y,
+            },
+            zoom: v.zoom,
+        }
+    }
+}
+impl From<CppBoardModifiers> for BoardModifiers {
+    fn from(v: CppBoardModifiers) -> Self {
+        Self {
+            shift: v.shift,
+            alt: v.alt,
+            control: v.control,
+        }
+    }
+}
+impl TryFrom<CppBoardPointerSample> for BoardPointerSample {
+    type Error = DomainError;
+    fn try_from(v: CppBoardPointerSample) -> DomainResult<Self> {
+        Ok(Self {
+            position: BoardPoint {
+                x: v.position.x,
+                y: v.position.y,
+            },
+            phase: v.phase.try_into()?,
+            device: v.device.try_into()?,
+            modifiers: v.modifiers.into(),
+            pressure: v.pressure,
+            predicted: v.predicted,
+            click_count: v.click_count,
+        })
+    }
+}
+impl From<BoardHandle> for CppBoardHandle {
+    fn from(v: BoardHandle) -> Self {
+        Self {
+            kind: v.kind.into(),
+            position: v.position.into(),
+        }
+    }
+}
+impl From<BoardSelectionBox> for CppBoardSelectionBox {
+    fn from(v: BoardSelectionBox) -> Self {
+        Self {
+            bounds: v.bounds.into(),
+            angle: v.angle,
+            handles: v.handles.into_iter().map(Into::into).collect(),
+        }
+    }
+}
+impl From<BoardSnapGuide> for CppBoardSnapGuide {
+    fn from(v: BoardSnapGuide) -> Self {
+        Self {
+            start: v.start.into(),
+            end: v.end.into(),
+        }
+    }
+}
+impl From<BoardUiState> for CppBoardUiState {
+    fn from(v: BoardUiState) -> Self {
+        Self {
+            tool: v.tool.into(),
+            tool_locked: v.tool_locked,
+            selection_count: v.selection_count,
+            locked: v.locked,
+            grouped: v.grouped,
+            style: v.style.into(),
+            can_undo: v.can_undo,
+            can_redo: v.can_redo,
+            grid_enabled: v.grid_enabled,
+            snap_enabled: v.snap_enabled,
+            cursor_kind: v.cursor_kind.into(),
+        }
+    }
+}
+impl From<BoardTextEditRequest> for CppBoardTextEditRequest {
+    fn from(v: BoardTextEditRequest) -> Self {
+        Self {
+            element_id: v.element_id,
+            container_id: v.container_id.into(),
+            text: v.text,
+            bounds: v.bounds.into(),
+            angle: v.angle,
+            font_family: v.font_family,
+            font_size: v.font_size,
+        }
+    }
+}
+impl From<CppBoardImageUpload> for BoardImageUpload {
+    fn from(v: CppBoardImageUpload) -> Self {
+        Self {
+            filename: v.filename,
+            mime_type: v.mime_type,
+            bytes: v.bytes,
+            x: v.x,
+            y: v.y,
+            width: v.width,
+            height: v.height,
+        }
+    }
+}
+impl From<BoardStyleSummary> for CppBoardStyleSummary {
+    fn from(v: BoardStyleSummary) -> Self {
+        Self {
+            values: v.values.into(),
+            mixed: v.mixed.into_iter().map(Into::into).collect(),
+        }
+    }
+}
+impl From<BoardStylePatch> for CppBoardStylePatch {
+    fn from(v: BoardStylePatch) -> Self {
+        Self {
+            stroke_color: CppOptionalString {
+                has_value: v.stroke_color.is_some(),
+                value: v.stroke_color.unwrap_or_default(),
+            },
+            background_color: CppOptionalString {
+                has_value: v.background_color.is_some(),
+                value: v.background_color.unwrap_or_default(),
+            },
+            stroke_width: CppOptionalBoardF64 {
+                has_value: v.stroke_width.is_some(),
+                value: v.stroke_width.unwrap_or_default(),
+            },
+            stroke_style: CppOptionalBoardStrokeStyle {
+                has_value: v.stroke_style.is_some(),
+                value: v.stroke_style.map(Into::into).unwrap_or_default(),
+            },
+            fill_style: CppOptionalBoardFillStyle {
+                has_value: v.fill_style.is_some(),
+                value: v.fill_style.map(Into::into).unwrap_or_default(),
+            },
+            roughness: CppOptionalBoardF64 {
+                has_value: v.roughness.is_some(),
+                value: v.roughness.unwrap_or_default(),
+            },
+            rounded: CppOptionalBoardBool {
+                has_value: v.rounded.is_some(),
+                value: v.rounded.unwrap_or_default(),
+            },
+            opacity: CppOptionalBoardF64 {
+                has_value: v.opacity.is_some(),
+                value: v.opacity.unwrap_or_default(),
+            },
+            font_family: CppOptionalBoardU16 {
+                has_value: v.font_family.is_some(),
+                value: v.font_family.unwrap_or_default(),
+            },
+            font_size: CppOptionalBoardF64 {
+                has_value: v.font_size.is_some(),
+                value: v.font_size.unwrap_or_default(),
+            },
+            text_align: CppOptionalBoardTextAlign {
+                has_value: v.text_align.is_some(),
+                value: v.text_align.map(Into::into).unwrap_or_default(),
+            },
+            start_arrowhead: CppOptionalBoardArrowhead {
+                has_value: v.start_arrowhead.is_some(),
+                value: v.start_arrowhead.map(Into::into).unwrap_or_default(),
+            },
+            end_arrowhead: CppOptionalBoardArrowhead {
+                has_value: v.end_arrowhead.is_some(),
+                value: v.end_arrowhead.map(Into::into).unwrap_or_default(),
+            },
+            arrow_type: CppOptionalBoardArrowType {
+                has_value: v.arrow_type.is_some(),
+                value: v.arrow_type.map(Into::into).unwrap_or_default(),
+            },
+        }
+    }
+}
+impl TryFrom<CppBoardStylePatch> for BoardStylePatch {
+    type Error = DomainError;
+    fn try_from(v: CppBoardStylePatch) -> DomainResult<Self> {
+        Ok(Self {
+            stroke_color: v.stroke_color.has_value.then_some(v.stroke_color.value),
+            background_color: v
+                .background_color
+                .has_value
+                .then_some(v.background_color.value),
+            stroke_width: v.stroke_width.has_value.then_some(v.stroke_width.value),
+            stroke_style: v
+                .stroke_style
+                .has_value
+                .then_some(v.stroke_style.value)
+                .map(TryInto::try_into)
+                .transpose()?,
+            fill_style: v
+                .fill_style
+                .has_value
+                .then_some(v.fill_style.value)
+                .map(TryInto::try_into)
+                .transpose()?,
+            roughness: v.roughness.has_value.then_some(v.roughness.value),
+            rounded: v.rounded.has_value.then_some(v.rounded.value),
+            opacity: v.opacity.has_value.then_some(v.opacity.value),
+            font_family: v.font_family.has_value.then_some(v.font_family.value),
+            font_size: v.font_size.has_value.then_some(v.font_size.value),
+            text_align: v
+                .text_align
+                .has_value
+                .then_some(v.text_align.value)
+                .map(TryInto::try_into)
+                .transpose()?,
+            start_arrowhead: v
+                .start_arrowhead
+                .has_value
+                .then_some(v.start_arrowhead.value)
+                .map(TryInto::try_into)
+                .transpose()?,
+            end_arrowhead: v
+                .end_arrowhead
+                .has_value
+                .then_some(v.end_arrowhead.value)
+                .map(TryInto::try_into)
+                .transpose()?,
+            arrow_type: v
+                .arrow_type
+                .has_value
+                .then_some(v.arrow_type.value)
+                .map(TryInto::try_into)
+                .transpose()?,
+        })
+    }
+}
+impl TryFrom<CppBoardCommand> for BoardCommand {
+    type Error = DomainError;
+    fn try_from(v: CppBoardCommand) -> DomainResult<Self> {
+        use CppBoardCommandKind as Kind;
+        Ok(match v.kind {
+            Kind::SetTool => Self::SetTool {
+                tool: v.tool.try_into()?,
+            },
+            Kind::SetToolLocked => Self::SetToolLocked { locked: v.locked },
+            Kind::SelectAll => Self::SelectAll,
+            Kind::ClearSelection => Self::ClearSelection,
+            Kind::DeleteSelection => Self::DeleteSelection,
+            Kind::DuplicateSelection => Self::DuplicateSelection,
+            Kind::GroupSelection => Self::GroupSelection,
+            Kind::UngroupSelection => Self::UngroupSelection,
+            Kind::BringForward => Self::BringForward,
+            Kind::SendBackward => Self::SendBackward,
+            Kind::BringToFront => Self::BringToFront,
+            Kind::SendToBack => Self::SendToBack,
+            Kind::ToggleLockSelection => Self::ToggleLockSelection,
+            Kind::ToggleGrid => Self::ToggleGrid,
+            Kind::ToggleSnap => Self::ToggleSnap,
+            Kind::SetStyle => Self::SetStyle {
+                patch: v.patch.try_into()?,
+            },
+            Kind::Undo => Self::Undo,
+            Kind::Redo => Self::Redo,
+            Kind::CommitTextEdit => Self::CommitTextEdit {
+                element_id: v.element_id,
+                text: v.text,
+            },
+            Kind::CancelTextEdit => Self::CancelTextEdit,
+            Kind::InsertImage => Self::InsertImage {
+                file_id: v.image.file_id,
+                storage_id: v.image.storage_id,
+                width: v.image.width,
+                height: v.image.height,
+                x: v.image.x,
+                y: v.image.y,
+            },
+            _ => {
+                return Err(DomainError::InvalidConfig(
+                    "invalid whiteboard command".into(),
+                ));
+            }
+        })
     }
 }

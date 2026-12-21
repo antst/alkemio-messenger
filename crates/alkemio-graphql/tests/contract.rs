@@ -885,7 +885,14 @@ async fn graphql_avatar_upload_detach_and_account_privacy_settings_contracts() {
     let me = ActorId(Uuid::new_v4());
     let uploaded_file_id = Uuid::new_v4();
 
-    type PutRecord = (Option<String>, Option<String>, Option<String>, Vec<u8>);
+    let board_id = Uuid::from_u128(55);
+    type PutRecord = (
+        String,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Vec<u8>,
+    );
     let put_reqs: Arc<Mutex<Vec<PutRecord>>> = Arc::new(Mutex::new(Vec::new()));
     let put_reqs_srv = put_reqs.clone();
 
@@ -923,6 +930,7 @@ async fn graphql_avatar_upload_detach_and_account_privacy_settings_contracts() {
 
                 let (status, resp_json) = if method == "PUT" && path.starts_with("/api/storage/") {
                     put_c.lock().unwrap().push((
+                        path.to_owned(),
                         find_hdr("authorization"),
                         find_hdr("content-type"),
                         find_hdr("content-disposition"),
@@ -952,6 +960,20 @@ async fn graphql_avatar_upload_detach_and_account_privacy_settings_contracts() {
                                 }
                             }
                         })
+                    } else if q.contains("AlkemioRequestWhiteboardImage") {
+                        assert_eq!(path, "/graphql");
+                        assert_eq!(
+                            find_hdr("authorization").as_deref(),
+                            Some("Bearer gql-jwt-slice5")
+                        );
+                        assert!(q.contains(r#"action: "CREATE_AND_ATTACH""#));
+                        assert!(q.contains(r#"destination: "inline""#));
+                        assert_eq!(
+                            json_body["variables"],
+                            json!({"owner":board_id,"mime":"image/png","size":4,"displayName":"board.png"})
+                        );
+                        json!({"data":{"requestUpload":{"token":"signed-board-grant","url":format!("/api/storage/{board_id}/files"),
+                            "expiresAt":"2026-12-20T14:00:00Z","maxSize":4,"allowedMime":["image/png"]}}})
                     } else if q.contains("AlkemioDetachAvatar") {
                         json!({
                             "data": { "detachFile": { "id": me.0.to_string() } }
@@ -1076,15 +1098,38 @@ async fn graphql_avatar_upload_detach_and_account_privacy_settings_contracts() {
         .await
         .unwrap();
 
+    let board_asset = client
+        .upload_board_image(
+            alkemio_domain::DocumentId(board_id),
+            "image/png",
+            "board.png",
+            vec![4, 3, 2, 1],
+        )
+        .await
+        .unwrap();
+    assert_eq!(board_asset, uploaded_file_id);
     let puts = put_reqs.lock().unwrap();
-    assert_eq!(puts.len(), 1);
-    assert_eq!(puts[0].0.as_deref(), Some("Bearer signed-upload-jws-123"));
-    assert_eq!(puts[0].1.as_deref(), Some("image/png"));
+    assert_eq!(puts.len(), 2);
     assert_eq!(
-        puts[0].2.as_deref(),
-        Some("attachment; filename=\"my avatar.png\"")
+        puts[0],
+        (
+            format!("/api/storage/{}/files", me.0),
+            Some("Bearer signed-upload-jws-123".into()),
+            Some("image/png".into()),
+            Some("attachment; filename=\"my avatar.png\"".into()),
+            vec![1, 2, 3, 4]
+        )
     );
-    assert_eq!(puts[0].3, vec![1, 2, 3, 4]);
+    assert_eq!(
+        puts[1],
+        (
+            format!("/api/storage/{board_id}/files"),
+            Some("Bearer signed-board-grant".into()),
+            Some("image/png".into()),
+            Some("attachment; filename=\"board.png\"".into()),
+            vec![4, 3, 2, 1]
+        )
+    );
     srv.abort();
 }
 
