@@ -26,6 +26,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -106,6 +107,29 @@ enum class MobileRootTab {
     Chats,
     Activity,
     Settings,
+}
+
+enum class ActivityFeedFilter {
+    All,
+    Unread,
+    Mentions,
+    Invitations,
+}
+
+fun filterAlkemioNotifications(
+    items: List<FfiAlkemioNotificationItem>,
+    filter: ActivityFeedFilter,
+): List<FfiAlkemioNotificationItem> = when (filter) {
+    ActivityFeedFilter.All -> items
+    ActivityFeedFilter.Unread -> items.filter { !it.isRead }
+    ActivityFeedFilter.Mentions -> items.filter {
+        it.kind.contains("mention", ignoreCase = true) ||
+            it.category.contains("mention", ignoreCase = true)
+    }
+    ActivityFeedFilter.Invitations -> items.filter {
+        it.kind.contains("invit", ignoreCase = true) ||
+            it.category.contains("invit", ignoreCase = true)
+    }
 }
 
 sealed class InspectorMode {
@@ -318,6 +342,8 @@ data class AlkemioUiState(
     val alkemioNotificationsHasMore: Boolean = false,
     val isLoadingAlkemioNotifications: Boolean = false,
     val alkemioNotificationsError: String? = null,
+    val activityFilter: ActivityFeedFilter = ActivityFeedFilter.All,
+    val selectedNotificationId: String? = null,
     val openMemos: Map<String, ActiveMemoState> = emptyMap(),
     val activePhoneMemoId: String? = null,
     val appPreferences: FfiAppPreferences = DemoFixtureFactory.defaultPreferences(),
@@ -337,6 +363,14 @@ data class AlkemioUiState(
     val selectedRoom: FfiRoomSummary?
         get() = selectedRoomId?.let { id ->
             rooms.firstOrNull { it.id == id } ?: allNonArchivedRooms.firstOrNull { it.id == id }
+        }
+
+    val filteredAlkemioNotifications: List<FfiAlkemioNotificationItem>
+        get() = filterAlkemioNotifications(alkemioNotifications, activityFilter)
+
+    val selectedNotification: FfiAlkemioNotificationItem?
+        get() = selectedNotificationId?.let { id ->
+            alkemioNotifications.firstOrNull { it.id == id }
         }
 
     val isSendingCurrentThread: Boolean
@@ -518,6 +552,8 @@ class AlkemioStore(
     private var directorySearchJob: Job? = null
     private var jumpLoadJob: Job? = null
     private var callJoinJob: Job? = null
+    private var notificationDwellJob: Job? = null
+    internal var notificationDwellDelayMs: Long = DEFAULT_NOTIFICATION_DWELL_MS
     private val callAttemptSeq = AtomicLong(0L)
     private var lastAutoFocusedSharerId: String? = null
     private var pendingDeepLinkRoomId: String? = null
@@ -666,6 +702,8 @@ class AlkemioStore(
         callAttemptSeq.incrementAndGet()
         callJoinJob?.cancel()
         callJoinJob = null
+        notificationDwellJob?.cancel()
+        notificationDwellJob = null
         lastAutoFocusedSharerId = null
         pendingDeepLinkRoomId = null
         pendingDeepLinkUrl = null
@@ -750,6 +788,7 @@ class AlkemioStore(
         ActiveAlkemioStoreHolder.clearIfSame(this)
         callAttemptSeq.incrementAndGet()
         callJoinJob?.cancel()
+        notificationDwellJob?.cancel()
         callServiceController.stopCallService()
         val (activeClient, activeSub) = synchronized(clientLock) {
             sessionEpoch.incrementAndGet()
@@ -781,6 +820,10 @@ class AlkemioStore(
     // MARK: - Navigation & Sheets
 
     fun selectCompactTab(tab: MobileRootTab) {
+        if (tab != MobileRootTab.Activity) {
+            notificationDwellJob?.cancel()
+            notificationDwellJob = null
+        }
         _uiState.update { it.copy(activeCompactTab = tab) }
         if (tab == MobileRootTab.Activity &&
             _uiState.value.alkemioNotifications.isEmpty() &&
@@ -793,6 +836,12 @@ class AlkemioStore(
     }
 
     fun setTabletActivityFeedVisible(visible: Boolean) {
+        if (!visible) {
+            // Cancel any pending 1s dwell timer when leaving Activity, while preserving
+            // `selectedNotificationId` so returning to Activity restores exact selection (ADR-0016).
+            notificationDwellJob?.cancel()
+            notificationDwellJob = null
+        }
         _uiState.update { it.copy(showTabletActivityFeed = visible) }
         if (visible &&
             _uiState.value.alkemioNotifications.isEmpty() &&
@@ -1036,6 +1085,8 @@ class AlkemioStore(
     // MARK: - Room Selection, Inspector & Actions
 
     fun selectRoom(roomId: String) {
+        notificationDwellJob?.cancel()
+        notificationDwellJob = null
         val currentState = _uiState.value
         val previousRoomId = currentState.selectedRoomId
         if (previousRoomId != null && previousRoomId != roomId && currentState.composerText.isNotBlank()) {
@@ -2353,7 +2404,81 @@ class AlkemioStore(
         }
     }
 
+    fun setActivityFilter(filter: ActivityFeedFilter) {
+        _uiState.update { it.copy(activityFilter = filter) }
+    }
+
+    /**
+     * Selects a notification in Activity (ADR-0016). When [startDwellTimer] is true and the item
+     * is unread, schedules a cancellable 1000 ms dwell timer before marking it read so fast
+     * skimming with `↓`/`↑`/`J`/`K` or switching sections never causes accidental reads.
+     */
+    fun selectNotification(id: String?, startDwellTimer: Boolean = true) {
+        notificationDwellJob?.cancel()
+        notificationDwellJob = null
+        _uiState.update { it.copy(selectedNotificationId = id) }
+        if (id == null || !startDwellTimer) return
+
+        val item = _uiState.value.alkemioNotifications.firstOrNull { it.id == id } ?: return
+        if (item.isRead) return
+
+        val epoch = sessionEpoch.get()
+        notificationDwellJob = viewModelScope.launch {
+            delay(notificationDwellDelayMs)
+            val current = _uiState.value
+            val stillInActivity = current.showTabletActivityFeed || current.activeCompactTab == MobileRootTab.Activity
+            val stillUnread = current.alkemioNotifications.firstOrNull { it.id == id }?.isRead == false
+            if (sessionEpoch.get() == epoch &&
+                stillInActivity &&
+                current.selectedNotificationId == id &&
+                stillUnread
+            ) {
+                markAlkemioNotificationRead(id)
+            }
+        }
+    }
+
+    fun clearNotificationSelection() {
+        notificationDwellJob?.cancel()
+        notificationDwellJob = null
+        _uiState.update { it.copy(selectedNotificationId = null) }
+    }
+
+    fun stepNotificationSelection(delta: Int) {
+        val items = _uiState.value.filteredAlkemioNotifications
+        if (items.isEmpty()) return
+        val currentIdx = _uiState.value.selectedNotificationId?.let { id ->
+            items.indexOfFirst { it.id == id }
+        } ?: -1
+        val nextIdx = when {
+            currentIdx < 0 && delta >= 0 -> 0
+            currentIdx < 0 -> items.lastIndex
+            else -> (currentIdx + delta).coerceIn(0, items.lastIndex)
+        }
+        selectNotification(items[nextIdx].id, startDwellTimer = true)
+    }
+
+    fun resolveNotificationChatRoomId(item: FfiAlkemioNotificationItem): String? {
+        val target = PushDeepLinkRouter.routeUrl(
+            rawUrl = item.browserUrl,
+            homeserverUrl = _uiState.value.connectionConfig.homeserverUrl,
+        )
+        val candidateRoomId = (target as? PushDeepLinkTarget.OpenChat)?.roomId ?: return null
+        val state = _uiState.value
+        val exists = state.allNonArchivedRooms.any { it.id == candidateRoomId } ||
+            state.rooms.any { it.id == candidateRoomId }
+        return if (exists) candidateRoomId else null
+    }
+
+    fun openChatFromNotification(roomId: String, notificationId: String) {
+        markAlkemioNotificationRead(notificationId)
+        selectRoom(roomId)
+    }
+
     fun markAlkemioNotificationRead(id: String) {
+        notificationDwellJob?.cancel()
+        notificationDwellJob = null
+        var changed = false
         _uiState.update { state ->
             var decremented = false
             val updated = state.alkemioNotifications.map { item ->
@@ -2364,6 +2489,7 @@ class AlkemioStore(
                     item
                 }
             }
+            changed = decremented
             state.copy(
                 alkemioNotifications = updated,
                 alkemioNotificationsUnreadCount = if (decremented && state.alkemioNotificationsUnreadCount > 0u) {
@@ -2373,14 +2499,92 @@ class AlkemioStore(
                 },
             )
         }
-        if (_uiState.value.isDemoMode) return
+        if (!changed || _uiState.value.isDemoMode) return
         val gw = currentClient() ?: return
+        val epoch = sessionEpoch.get()
         viewModelScope.launch {
-            runCatching { withContext(ioDispatcher) { gw.markAlkemioNotificationsRead(listOf(id)) } }
+            val result = runCatching { withContext(ioDispatcher) { gw.markAlkemioNotificationsRead(listOf(id)) } }
+            if (sessionEpoch.get() != epoch) return@launch
+            result.onSuccess { serverUnreadCount ->
+                _uiState.update { it.copy(alkemioNotificationsUnreadCount = serverUnreadCount) }
+            }.onFailure { err ->
+                _uiState.update { state ->
+                    state.copy(
+                        alkemioNotifications = state.alkemioNotifications.map {
+                            if (it.id == id) it.copy(isRead = false) else it
+                        },
+                        alkemioNotificationsUnreadCount = state.alkemioNotificationsUnreadCount + 1u,
+                        errorBanner = UserFacingError.message(err),
+                    )
+                }
+            }
         }
     }
 
+    fun markAlkemioNotificationUnread(id: String) {
+        // Cancel any pending dwell timer so explicitly marking unread is never undone.
+        notificationDwellJob?.cancel()
+        notificationDwellJob = null
+        var changed = false
+        _uiState.update { state ->
+            var incremented = false
+            val updated = state.alkemioNotifications.map { item ->
+                if (item.id == id && item.isRead) {
+                    incremented = true
+                    item.copy(isRead = false)
+                } else {
+                    item
+                }
+            }
+            changed = incremented
+            state.copy(
+                alkemioNotifications = updated,
+                alkemioNotificationsUnreadCount = if (incremented) {
+                    state.alkemioNotificationsUnreadCount + 1u
+                } else {
+                    state.alkemioNotificationsUnreadCount
+                },
+            )
+        }
+        if (!changed || _uiState.value.isDemoMode) return
+        val gw = currentClient() ?: return
+        val epoch = sessionEpoch.get()
+        viewModelScope.launch {
+            val result = runCatching { withContext(ioDispatcher) { gw.markAlkemioNotificationsUnread(listOf(id)) } }
+            if (sessionEpoch.get() != epoch) return@launch
+            result.onSuccess { serverUnreadCount ->
+                _uiState.update { it.copy(alkemioNotificationsUnreadCount = serverUnreadCount) }
+            }.onFailure { err ->
+                _uiState.update { state ->
+                    state.copy(
+                        alkemioNotifications = state.alkemioNotifications.map {
+                            if (it.id == id) it.copy(isRead = true) else it
+                        },
+                        alkemioNotificationsUnreadCount = if (state.alkemioNotificationsUnreadCount > 0u) {
+                            state.alkemioNotificationsUnreadCount - 1u
+                        } else {
+                            0u
+                        },
+                        errorBanner = UserFacingError.message(err),
+                    )
+                }
+            }
+        }
+    }
+
+    fun toggleNotificationRead(id: String) {
+        val item = _uiState.value.alkemioNotifications.firstOrNull { it.id == id } ?: return
+        if (item.isRead) markAlkemioNotificationUnread(id) else markAlkemioNotificationRead(id)
+    }
+
+    fun toggleSelectedNotificationRead() {
+        val id = _uiState.value.selectedNotificationId ?: return
+        toggleNotificationRead(id)
+    }
+
     fun markAllAlkemioNotificationsRead() {
+        notificationDwellJob?.cancel()
+        notificationDwellJob = null
         val unreadIds = _uiState.value.alkemioNotifications.filter { !it.isRead }.map { it.id }
         if (unreadIds.isEmpty()) return
         _uiState.update { state ->
@@ -2391,8 +2595,13 @@ class AlkemioStore(
         }
         if (_uiState.value.isDemoMode) return
         val gw = currentClient() ?: return
+        val epoch = sessionEpoch.get()
         viewModelScope.launch {
-            runCatching { withContext(ioDispatcher) { gw.markAlkemioNotificationsRead(unreadIds) } }
+            val result = runCatching { withContext(ioDispatcher) { gw.markAlkemioNotificationsRead(unreadIds) } }
+            if (sessionEpoch.get() != epoch) return@launch
+            result.onSuccess { serverUnreadCount ->
+                _uiState.update { it.copy(alkemioNotificationsUnreadCount = serverUnreadCount) }
+            }
         }
     }
 
@@ -4273,5 +4482,6 @@ class AlkemioStore(
     private companion object {
         const val DEFAULT_TIMELINE_LIMIT: UInt = 80u
         const val TIMELINE_PAGE_STEP: UInt = 80u
+        const val DEFAULT_NOTIFICATION_DWELL_MS: Long = 1_000L
     }
 }

@@ -1,11 +1,10 @@
 package io.alkem.messenger.ui.activity
 
-import android.content.Intent
-import android.net.Uri
-import androidx.browser.customtabs.CustomTabsIntent
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -19,6 +18,7 @@ import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -28,19 +28,18 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.saveable.rememberSaveable
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import io.alkem.messenger.core.ActivityFeedFilter
 import io.alkem.messenger.core.AlkemioUiState
 import io.alkem.messenger.design.ClarityAvatar
 import io.alkem.messenger.design.ClarityCountBadge
@@ -53,68 +52,90 @@ import io.alkem.messenger.design.ClarityTheme
 import io.alkem.messenger.design.formatCompactTimestamp
 import uniffi.alkemio_ffi.DocumentKind
 import uniffi.alkemio_ffi.FfiAlkemioNotificationItem
-import uniffi.alkemio_ffi.FfiNotificationDocumentTarget
 
-enum class ActivityFeedFilter {
-    All,
-    Unread,
-}
-
+/**
+ * ADR-0016 Activity List Pane:
+ * - Filter chips: `All`, `Unread`, `Mentions`, `Invitations` + `"Mark all read"` + Refresh.
+ * - Trailing open-type glyph per row (pop-out Memo / Whiteboard / Chat / Browser) + selected row
+ *   highlight on tablet.
+ * - Tablet (`isCompact == false`): single tap selects into Column 3 (1s dwell mark-read);
+ *   double-tap opens target immediately & marks read.
+ * - Phone (`isCompact == true`): tapping a Chat or Memo/Whiteboard opens directly (marking read
+ *   immediately); tapping other notification types pushes the full-screen [ActivityDetailCanvas].
+ */
 @Composable
 fun ActivityFeedScreen(
     uiState: AlkemioUiState,
+    isCompact: Boolean,
     showCloseButton: Boolean,
+    resolveChatRoomId: (FfiAlkemioNotificationItem) -> String?,
     onClose: () -> Unit,
     onRefresh: () -> Unit,
     onLoadMore: () -> Unit,
-    onMarkRead: (String) -> Unit,
+    onSelectFilter: (ActivityFeedFilter) -> Unit,
+    onSelectNotification: (String) -> Unit,
+    onOpenNotification: (FfiAlkemioNotificationItem) -> Unit,
     onMarkAllRead: () -> Unit,
-    onOpenDocument: (FfiNotificationDocumentTarget) -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val colors = ClarityTheme.colors
     val type = ClarityTheme.typography
-    val context = LocalContext.current
-    var filter by rememberSaveable { mutableStateOf(ActivityFeedFilter.All) }
-
-    val displayedItems = when (filter) {
-        ActivityFeedFilter.All -> uiState.alkemioNotifications
-        ActivityFeedFilter.Unread -> uiState.alkemioNotifications.filter { !it.isRead }
-    }
+    val displayedItems = uiState.filteredAlkemioNotifications
 
     Column(
         modifier = modifier
             .fillMaxSize()
             .background(colors.surfaceSidebar),
     ) {
-        // Locked-in mobile header: "Alkemio Activity" + Mark all read
+        // Header: 56 dp height matching Chats header — "Alkemio Activity" + Mark all read + Refresh
         Row(
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            horizontalArrangement = Arrangement.spacedBy(2.dp),
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = ClaritySpace.s16.dp, vertical = 12.dp),
+                .height(56.dp)
+                .padding(start = ClaritySpace.s16.dp, end = 6.dp),
         ) {
             Text(
                 text = "Alkemio Activity",
-                style = if (showCloseButton) type.title else type.display,
+                style = if (isCompact) type.display else type.title,
                 color = colors.textPrimary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f),
             )
             if (uiState.alkemioNotificationsUnreadCount > 0u) {
-                TextButton(onClick = onMarkAllRead) {
+                TextButton(
+                    onClick = onMarkAllRead,
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                ) {
                     Text(
                         text = ClarityStrings.feedMarkAllRead,
                         style = type.caption.copy(fontWeight = FontWeight.SemiBold),
                         color = colors.accent,
+                        maxLines = 1,
                     )
                 }
+            }
+            Box(
+                contentAlignment = Alignment.Center,
+                modifier = Modifier
+                    .minimumInteractiveComponentSize()
+                    .clip(CircleShape)
+                    .clickable(onClick = onRefresh),
+            ) {
+                ClarityIconView(
+                    icon = ClarityIcon.StatusRefresh,
+                    size = 16.dp,
+                    tint = colors.textSecondary,
+                    contentDescription = "Refresh",
+                )
             }
             if (showCloseButton) {
                 Box(
                     contentAlignment = Alignment.Center,
                     modifier = Modifier
-                        .size(34.dp)
+                        .minimumInteractiveComponentSize()
                         .clip(CircleShape)
                         .clickable(onClick = onClose),
                 ) {
@@ -130,39 +151,43 @@ fun ActivityFeedScreen(
 
         HorizontalDivider(color = colors.separator)
 
-        // Filter Bar (All / Unread + Refresh)
-        Row(
+        // Filter Chips Bar: uniform 32 dp equal-height chips vertically centered
+        LazyRow(
+            contentPadding = PaddingValues(horizontal = ClaritySpace.s16.dp, vertical = 8.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = ClaritySpace.s16.dp, vertical = 10.dp),
+            modifier = Modifier.fillMaxWidth(),
         ) {
-            ActivityFilterChip(
-                label = ClarityStrings.feedTabAll,
-                isSelected = filter == ActivityFeedFilter.All,
-                badgeCount = 0,
-                onClick = { filter = ActivityFeedFilter.All },
-            )
-            ActivityFilterChip(
-                label = ClarityStrings.feedTabUnread,
-                isSelected = filter == ActivityFeedFilter.Unread,
-                badgeCount = uiState.alkemioNotificationsUnreadCount.toInt(),
-                onClick = { filter = ActivityFeedFilter.Unread },
-            )
-            Spacer(Modifier.weight(1f))
-            Box(
-                contentAlignment = Alignment.Center,
-                modifier = Modifier
-                    .size(34.dp)
-                    .clip(CircleShape)
-                    .clickable(onClick = onRefresh),
-            ) {
-                ClarityIconView(
-                    icon = ClarityIcon.StatusRefresh,
-                    size = 16.dp,
-                    tint = colors.textSecondary,
-                    contentDescription = "Refresh",
+            item(key = "filter-all") {
+                ActivityFilterChip(
+                    label = ClarityStrings.feedTabAll,
+                    isSelected = uiState.activityFilter == ActivityFeedFilter.All,
+                    badgeCount = 0,
+                    onClick = { onSelectFilter(ActivityFeedFilter.All) },
+                )
+            }
+            item(key = "filter-unread") {
+                ActivityFilterChip(
+                    label = ClarityStrings.feedTabUnread,
+                    isSelected = uiState.activityFilter == ActivityFeedFilter.Unread,
+                    badgeCount = uiState.alkemioNotificationsUnreadCount.toInt(),
+                    onClick = { onSelectFilter(ActivityFeedFilter.Unread) },
+                )
+            }
+            item(key = "filter-mentions") {
+                ActivityFilterChip(
+                    label = ClarityStrings.feedTabMentions,
+                    isSelected = uiState.activityFilter == ActivityFeedFilter.Mentions,
+                    badgeCount = 0,
+                    onClick = { onSelectFilter(ActivityFeedFilter.Mentions) },
+                )
+            }
+            item(key = "filter-invitations") {
+                ActivityFilterChip(
+                    label = ClarityStrings.feedTabInvitations,
+                    isSelected = uiState.activityFilter == ActivityFeedFilter.Invitations,
+                    badgeCount = 0,
+                    onClick = { onSelectFilter(ActivityFeedFilter.Invitations) },
                 )
             }
         }
@@ -259,31 +284,30 @@ fun ActivityFeedScreen(
                     modifier = Modifier.fillMaxSize(),
                 ) {
                     items(items = displayedItems, key = { it.id }) { item ->
+                        val chatRoomId = resolveChatRoomId(item)
+                        val isSelectedRow = !isCompact && uiState.selectedNotificationId == item.id
                         NotificationCard(
                             item = item,
+                            isSelected = isSelectedRow,
+                            hasChatTarget = chatRoomId != null,
                             avatarPath = item.actorAvatarMxc?.let { uiState.mediaPathCache[it] },
                             onClick = {
-                                onMarkRead(item.id)
-                                val docTarget = item.documentTarget
-                                if (docTarget != null && docTarget.kind == DocumentKind.MEMO) {
-                                    onOpenDocument(docTarget)
-                                    return@NotificationCard
-                                }
-                                // Whiteboards fall back to browser until WP-COLLAB-2 lands native viewer.
-                                val url = (docTarget?.url ?: item.browserUrl)?.trim()
-                                if (!url.isNullOrEmpty() &&
-                                    (url.startsWith("https://", ignoreCase = true) ||
-                                        url.startsWith("http://", ignoreCase = true))
-                                ) {
-                                    runCatching {
-                                        CustomTabsIntent.Builder().build()
-                                            .launchUrl(context, Uri.parse(url))
-                                    }.onFailure {
-                                        runCatching {
-                                            context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
-                                        }
+                                if (isCompact) {
+                                    // Phone: Chat & Memo/Whiteboard open directly (marking read immediately);
+                                    // all other notifications push the full-screen Activity Detail screen.
+                                    if (item.documentTarget != null || chatRoomId != null) {
+                                        onOpenNotification(item)
+                                    } else {
+                                        onSelectNotification(item.id)
                                     }
+                                } else {
+                                    // Tablet: single tap selects into Column 3 (starts 1s dwell timer).
+                                    onSelectNotification(item.id)
                                 }
+                            },
+                            onDoubleClick = {
+                                // Double-tap opens target immediately & marks read.
+                                onOpenNotification(item)
                             },
                         )
                     }
@@ -328,20 +352,24 @@ private fun ActivityFilterChip(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(5.dp),
         modifier = Modifier
+            .height(32.dp)
             .clip(CircleShape)
             .background(if (isSelected) colors.surfaceSelected else colors.surfaceRaised)
             .border(
                 width = 1.dp,
-                color = if (isSelected) colors.accent.copy(alpha = 0.4f) else colors.separator,
+                color = if (isSelected) colors.accent.copy(alpha = 0.55f) else colors.separator,
                 shape = CircleShape,
             )
             .clickable(onClick = onClick)
-            .padding(horizontal = 12.dp, vertical = 6.dp),
+            .semantics { selected = isSelected }
+            .padding(horizontal = 10.dp),
     ) {
         Text(
             text = label,
             style = type.caption.copy(fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Medium),
-            color = if (isSelected) colors.accent else colors.textSecondary,
+            // High-contrast textPrimary on surfaceSelected (>= 7.9:1 Dark, >= 12.4:1 Light)
+            color = if (isSelected) colors.textPrimary else colors.textSecondary,
+            maxLines = 1,
         )
         if (badgeCount > 0) {
             ClarityCountBadge(count = badgeCount, isMuted = false)
@@ -349,24 +377,51 @@ private fun ActivityFilterChip(
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun NotificationCard(
     item: FfiAlkemioNotificationItem,
+    isSelected: Boolean,
+    hasChatTarget: Boolean,
     avatarPath: String?,
     onClick: () -> Unit,
+    onDoubleClick: () -> Unit,
 ) {
     val colors = ClarityTheme.colors
     val type = ClarityTheme.typography
+    val cardShape = RoundedCornerShape(ClarityRadius.r10.dp)
+    val cardBg = if (isSelected) colors.surfaceSelected else colors.surfaceCanvas
+    val cardBorder = if (isSelected) colors.accent else colors.separator
+    // Keep WCAG-AA >= 4.5:1 across all text & icons on surfaceSelected
+    val secondaryInk = if (isSelected) colors.textPrimary else colors.textSecondary
+
+    val docTarget = item.documentTarget
+    val trailingIcon = when {
+        docTarget?.kind == DocumentKind.MEMO -> ClarityIcon.DocPopOut
+        docTarget?.kind == DocumentKind.WHITEBOARD -> ClarityIcon.DocWhiteboard
+        hasChatTarget -> ClarityIcon.NavChats
+        !item.browserUrl.isNullOrBlank() -> ClarityIcon.MessageExternalLink
+        else -> null
+    }
+    val trailingTint = when {
+        isSelected -> colors.textPrimary
+        docTarget != null || hasChatTarget -> colors.accent
+        else -> colors.textSecondary
+    }
 
     Row(
         verticalAlignment = Alignment.Top,
         horizontalArrangement = Arrangement.spacedBy(10.dp),
         modifier = Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(ClarityRadius.r10.dp))
-            .background(colors.surfaceCanvas)
-            .border(1.dp, colors.separator, RoundedCornerShape(ClarityRadius.r10.dp))
-            .clickable(onClick = onClick)
+            .clip(cardShape)
+            .background(cardBg)
+            .border(1.dp, cardBorder, cardShape)
+            .semantics { selected = isSelected }
+            .combinedClickable(
+                onClick = onClick,
+                onDoubleClick = onDoubleClick,
+            )
             .padding(12.dp),
     ) {
         Box {
@@ -375,17 +430,16 @@ private fun NotificationCard(
                 colorIndex = item.actorAvatarColorIndex,
                 size = 38.dp,
                 localImagePath = avatarPath,
-                presenceBorderColor = colors.surfaceCanvas,
+                presenceBorderColor = cardBg,
             )
             if (!item.isRead) {
                 Box(
                     modifier = Modifier
                         .align(Alignment.TopStart)
-                        .offset(x = (-2).dp, y = (-2).dp)
-                        .size(9.dp)
+                        .offset(x = (-1).dp, y = (-1).dp)
+                        .size(6.dp)
                         .clip(CircleShape)
-                        .background(colors.accent)
-                        .border(1.5.dp, colors.surfaceCanvas, CircleShape),
+                        .background(colors.accent),
                 )
             }
         }
@@ -412,7 +466,7 @@ private fun NotificationCard(
                 Text(
                     text = formatCompactTimestamp(item.createdAtMs),
                     style = type.badge,
-                    color = colors.textSecondary,
+                    color = secondaryInk,
                     maxLines = 1,
                 )
             }
@@ -421,58 +475,41 @@ private fun NotificationCard(
                 Text(
                     text = item.body,
                     style = type.secondary,
-                    color = colors.textSecondary,
-                    maxLines = 3,
+                    color = secondaryInk,
+                    maxLines = 2,
                     overflow = TextOverflow.Ellipsis,
                 )
             }
 
-            val docTarget = item.documentTarget
-            if (docTarget != null) {
-                Spacer(Modifier.height(4.dp))
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(5.dp),
-                    modifier = Modifier
-                        .clip(CircleShape)
-                        .background(colors.surfaceRaised)
-                        .border(1.dp, colors.separator, CircleShape)
-                        .padding(horizontal = 10.dp, vertical = 4.dp),
-                ) {
-                    ClarityIconView(
-                        icon = if (docTarget.kind == DocumentKind.WHITEBOARD) {
-                            ClarityIcon.DocWhiteboard
-                        } else {
-                            ClarityIcon.DocMemo
-                        },
-                        size = 12.dp,
-                        tint = colors.accent,
-                    )
-                    Text(
-                        text = if (docTarget.kind == DocumentKind.WHITEBOARD) {
-                            ClarityStrings.feedOpenWhiteboard
-                        } else {
-                            ClarityStrings.feedOpenMemo
-                        },
-                        style = type.badge,
-                        color = colors.accent,
-                    )
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 3.dp),
+            ) {
+                val label = when {
+                    docTarget?.kind == DocumentKind.MEMO -> ClarityStrings.feedKindMemo
+                    docTarget?.kind == DocumentKind.WHITEBOARD -> ClarityStrings.feedKindWhiteboard
+                    hasChatTarget -> ClarityStrings.feedOpenChat
+                    else -> notificationKindLabel(item)
                 }
-            } else if (!item.browserUrl.isNullOrBlank()) {
-                Spacer(Modifier.height(2.dp))
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(4.dp),
-                ) {
+                Text(
+                    text = label,
+                    style = type.badge.copy(fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Medium),
+                    color = when {
+                        isSelected -> colors.textPrimary
+                        docTarget != null || hasChatTarget -> colors.accent
+                        else -> colors.textSecondary
+                    },
+                    maxLines = 1,
+                    modifier = Modifier.weight(1f),
+                )
+                if (trailingIcon != null) {
                     ClarityIconView(
-                        icon = ClarityIcon.MessageExternalLink,
-                        size = 12.dp,
-                        tint = colors.accent,
-                    )
-                    Text(
-                        text = ClarityStrings.feedOpenInBrowser,
-                        style = type.badge,
-                        color = colors.accent,
+                        icon = trailingIcon,
+                        size = 14.dp,
+                        tint = trailingTint,
                     )
                 }
             }

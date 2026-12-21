@@ -219,6 +219,7 @@ interface AlkemioClientGateway {
         afterCursor: String?,
     ): FfiAlkemioNotificationsPage
     suspend fun markAlkemioNotificationsRead(notificationUuids: List<String>): UInt
+    suspend fun markAlkemioNotificationsUnread(notificationUuids: List<String>): UInt
 
     suspend fun getMyProfile(): FfiActorProfile
     suspend fun updateMyProfile(input: FfiUpdateActorProfileInput): FfiActorProfile
@@ -452,6 +453,8 @@ class RealAlkemioClientGateway(
         client.listAlkemioNotifications(first, afterCursor)
     override suspend fun markAlkemioNotificationsRead(notificationUuids: List<String>): UInt =
         client.markAlkemioNotificationsRead(notificationUuids)
+    override suspend fun markAlkemioNotificationsUnread(notificationUuids: List<String>): UInt =
+        client.markAlkemioNotificationsUnread(notificationUuids)
 
     override suspend fun getMyProfile(): FfiActorProfile = client.getMyProfile()
     override suspend fun updateMyProfile(input: FfiUpdateActorProfileInput): FfiActorProfile =
