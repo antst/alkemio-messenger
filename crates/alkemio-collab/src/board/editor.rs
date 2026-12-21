@@ -11,7 +11,7 @@ use super::{
     Binding, Board, BoardElement, Fields, akdl,
     binding::{self, box_of},
     edit::Edit,
-    geometry,
+    frame, geometry,
     hit::{self, center, contains, distance, point, rect, rotate, translate},
     index_between,
     model::Element,
@@ -293,16 +293,21 @@ impl Editor {
                 }
             }
             if sample.phase == BoardPointerPhase::Up {
-                let elements = board.elements();
-                let mut edit = self.plan(&g, &elements, scene, false)?;
-                if matches!(g.mode, Mode::Erase) {
-                    edit = self.delete(&elements, &g.erased);
-                }
-                let created = edit.create.contains_key(&g.id);
-                if !edit.is_empty() {
-                    board.edit(edit, now)?;
-                    scene.refresh(board);
-                }
+                let result = (|| {
+                    let elements = board.elements();
+                    let mut edit = self.plan(&g, &elements, scene, false)?;
+                    if matches!(g.mode, Mode::Erase) {
+                        edit = self.delete(&elements, &g.erased);
+                    }
+                    let created = edit.create.contains_key(&g.id);
+                    if !edit.is_empty() {
+                        board.edit(edit, now)?;
+                        scene.refresh(board);
+                    }
+                    Ok(created)
+                })();
+                self.clear_gesture();
+                let created = result?;
                 match g.mode {
                     Mode::Create(_) => {
                         if created {
@@ -315,14 +320,19 @@ impl Editor {
                     Mode::Erase => self.selected.retain(|id| !g.erased.contains(id)),
                     _ => {}
                 }
-                self.clear_gesture();
             } else {
                 self.gesture = Some(g);
             }
         }
         if let Some(g) = self.gesture.take() {
             let elements = board.elements();
-            let edit = self.plan(&g, &elements, scene, true)?;
+            let edit = match self.plan(&g, &elements, scene, true) {
+                Ok(edit) => edit,
+                Err(error) => {
+                    self.clear_gesture();
+                    return Err(error);
+                }
+            };
             self.draw_preview(edit, &elements, scene);
             self.gesture = Some(g);
         }
@@ -409,26 +419,25 @@ impl Editor {
         });
     }
 
-    fn draw_preview(&mut self, edit: Edit, elements: &[BoardElement], scene: &Scene) {
+    fn draw_preview(&mut self, mut edit: Edit, elements: &[BoardElement], scene: &Scene) {
         self.preview_epoch += 1;
         self.preview.clear();
-        let modified = elements.iter().filter_map(|e| {
-            let fields = edit.patch.get(&e.id)?;
-            let mut owned = e.clone();
-            for (key, value) in fields {
-                if let Some(value) = value {
-                    owned.fields.insert(key.clone(), value.clone());
-                } else {
-                    owned.fields.remove(key);
-                }
-            }
-            Some(owned)
-        });
-        let additions = edit.create.into_iter().map(|(id, fields)| BoardElement {
-            id,
-            fields,
-            bound_elements: BTreeMap::new(),
-        });
+        let frame_rects: BTreeMap<_, _> = elements
+            .iter()
+            .filter(|e| alive(e) && frame::is_frame(e))
+            .map(|e| {
+                let projected = edit.project(e);
+                (e.id.as_str(), box_of(projected.as_ref().unwrap_or(e)))
+            })
+            .collect();
+        let additions = std::mem::take(&mut edit.create)
+            .into_iter()
+            .map(|(id, fields)| BoardElement {
+                id,
+                fields,
+                bound_elements: BTreeMap::new(),
+            });
+        let modified = elements.iter().filter_map(|e| edit.project(e));
         for el in modified.chain(additions).filter_map(Element::read) {
             let ops = geometry::paint_ops(
                 &el,
@@ -449,7 +458,10 @@ impl Editor {
                 angle: el.angle,
                 bounds,
                 opacity: el.opacity,
-                clip: scene.draw_item(&el.raw.id).and_then(|item| item.clip),
+                clip: el
+                    .raw
+                    .string("frameId")
+                    .and_then(|id| frame_rects.get(id).copied()),
                 layer: BoardLayer::Lifted,
                 ops: akdl::encode(&ops),
             });
@@ -485,7 +497,7 @@ impl Editor {
                 }
             }
             Mode::Move | Mode::Handle(_) if distance(g.start, g.at) > 2. / self.zoom => {
-                self.transform(&mut edit, g, elements, scene)
+                self.transform(&mut edit, g, elements, scene, preview)?;
             }
             _ => {}
         }
@@ -589,9 +601,10 @@ impl Editor {
                 let a = binding::target(scene, elements, start, self.zoom);
                 let b = binding::target(scene, elements, end, self.zoom);
                 self.halo = b.map(box_of);
-                start = binding::endpoint(edit, &g.id, None, true, a, start, end);
-                end = binding::endpoint(edit, &g.id, None, false, b, end, start);
+                start = binding::endpoint(edit, &g.id, true, a, start, end);
+                end = binding::endpoint(edit, &g.id, false, b, end, start);
             }
+            binding::reconcile(edit, &g.id, None, |id| elements.iter().find(|e| e.id == id));
             let coords = if elbow {
                 binding::elbows(start, end)
             } else if tool == Tool::Arrow && self.arrow_type == BoardArrowType::Curved {
@@ -653,29 +666,34 @@ impl Editor {
         g: &Gesture,
         elements: &[BoardElement],
         scene: &Scene,
-    ) {
+        preview: bool,
+    ) -> DomainResult<()> {
         let Some(selection) = self.selection_box(elements, scene) else {
-            return;
+            return Ok(());
         };
-        let mut ids = self.selected.clone();
+        let selected: BTreeSet<_> = elements
+            .iter()
+            .filter(|e| alive(e) && !locked(e) && self.selected.contains(&e.id))
+            .map(|e| e.id.clone())
+            .collect();
+        let mut ids = selected.clone();
+        let mut moved = Vec::new();
         for e in elements.iter().filter(|e| alive(e) && !locked(e)) {
-            if e.string("frameId")
-                .is_some_and(|id| self.selected.contains(id))
+            if selected.contains(&e.id)
+                || e.string("frameId").is_some_and(|id| selected.contains(id))
                 || e.string("containerId")
-                    .is_some_and(|id| self.selected.contains(id))
+                    .is_some_and(|id| selected.contains(id))
             {
                 ids.insert(e.id.clone());
+                moved.push(e);
             }
         }
-        let members: Vec<_> = elements
-            .iter()
-            .filter(|e| alive(e) && !locked(e) && ids.contains(&e.id))
-            .collect();
         if let Mode::Handle(Handle::Start | Handle::End) = g.mode {
-            if let Some(e) = members.first() {
+            if let Some(e) = moved.first() {
                 self.drag_endpoint(edit, e, g, elements, scene);
             }
-            return;
+            frame::track(elements, edit, scene, None, &ids);
+            return Ok(());
         }
         let source = selection.bounds;
         let c = center(source);
@@ -717,7 +735,7 @@ impl Editor {
             Mode::Handle(handle) => resized = Some(resize(source, selection.angle, handle, g)),
             _ => {}
         }
-        for e in members {
+        for e in moved {
             let r = box_of(e);
             let a = e.number("angle", 0.);
             let mut target = BoardRect {
@@ -775,7 +793,13 @@ impl Editor {
                 edit.set(&e.id, key, value);
             }
         }
-        binding::track(elements, edit);
+        binding::track(elements, edit, scene, self.zoom, !g.modifiers.control)?;
+        let drop = matches!(g.mode, Mode::Move).then_some(g.at);
+        let adopted = frame::track(elements, edit, scene, drop, &ids);
+        if !preview && !adopted.is_empty() {
+            reindex_adopted(elements, &adopted, edit)?;
+        }
+        Ok(())
     }
 
     fn drag_endpoint(
@@ -806,7 +830,7 @@ impl Editor {
                 binding::target(scene, elements, end, self.zoom)
             };
             self.halo = target.map(box_of);
-            binding::endpoint(edit, &e.id, Some(e), start, target, end, points[other])
+            binding::endpoint(edit, &e.id, start, target, end, points[other])
         } else {
             end
         };
@@ -815,6 +839,11 @@ impl Editor {
             points = binding::elbows(points[0], points[last]);
         }
         binding::set_points(edit, &e.id, &points, elbow);
+        if e.string("type") == Some("arrow") {
+            binding::reconcile(edit, &e.id, Some(e), |id| {
+                elements.iter().find(|e| e.id == id)
+            });
+        }
     }
 
     fn base(&self, kind: &str) -> Fields {
@@ -1550,6 +1579,32 @@ fn assign_order(
     }
     Ok(())
 }
+fn reindex_adopted(
+    elements: &[BoardElement],
+    adopted: &BTreeMap<String, Vec<String>>,
+    edit: &mut Edit,
+) -> DomainResult<()> {
+    let moved: BTreeSet<_> = adopted.values().flatten().cloned().collect();
+    let mut ordered: Vec<_> = order(elements)
+        .into_iter()
+        .filter(|id| !moved.contains(id))
+        .collect();
+    let parents: BTreeMap<_, _> = elements
+        .iter()
+        .filter_map(|e| e.string("frameId").map(|frame| (e.id.as_str(), frame)))
+        .collect();
+    for (frame, members) in adopted {
+        if let Some(index) = ordered
+            .iter()
+            .rposition(|id| id == frame || parents.get(id.as_str()) == Some(&frame.as_str()))
+        {
+            let at = index + usize::from(ordered[index] != *frame);
+            ordered.splice(at..at, members.iter().cloned());
+        }
+    }
+    assign_order(elements, &ordered, &moved, edit)
+}
+
 fn reorder(
     elements: &[BoardElement],
     selection: &BTreeSet<String>,

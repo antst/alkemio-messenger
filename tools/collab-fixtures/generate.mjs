@@ -19,7 +19,7 @@ import { TableHeader } from '@tiptap/extension-table-header';
 import TaskList from '@tiptap/extension-task-list';
 import TaskItem from '@tiptap/extension-task-item';
 import { initProseMirrorDoc, prosemirrorJSONToYXmlFragment } from '@tiptap/y-tiptap';
-import { decodeSnapshot, elementToYMap, writeAssetLocators, writeAppState, writeChangedKeys, yMapToElement } from '@excalidraw-yjs/element/headless';
+import { addElementsToFrame, decodeSnapshot, elementToYMap, updateFrameMembershipOfSelectedElements, writeAssetLocators, writeAppState, writeChangedKeys, yMapToElement } from '@excalidraw-yjs/element/headless';
 import { generateKeyBetween } from 'fractional-indexing';
 
 import { akdlPatternVector, akdlVector, viewerBoard, verifyDisplayList } from './board-viewer.mjs';
@@ -263,6 +263,54 @@ if (process.argv[2] === '--verify-rust') {
     assert.equal(elements.length, nativeScene.length);
     assert.equal(elements.find(el => el.id === nativeImage.id).isDeleted,deleted);
     assert.equal(board.getMap('elementDeletions').has(nativeImage.id),deleted);
+  }
+
+  const editedElements = (fixture) =>
+    decodeSnapshot(Y.encodeStateAsUpdateV2(receive(`board-editor-${fixture}.v1`))).elements;
+  const beforeDrop = editedElements('frame-exit');
+  const inside = editedElements('frame-enter');
+  const movedShape = inside.find(el => el.type === 'rectangle');
+  const movedLabel = inside.find(el => el.type === 'text');
+  const enclosingFrame = inside.find(el => el.type === 'frame');
+  const draggedOut = beforeDrop.find(el => el.id === movedShape.id);
+  assert.equal(draggedOut.frameId, null);
+  assert.equal(beforeDrop.find(el => el.id === movedLabel.id).frameId, null);
+
+  // Replay the web helpers with the same final geometry and pre-drop
+  // memberships. The app supplies the frame under the drop pointer.
+  const exitOnWeb = beforeDrop.map(el => ({...el, frameId:
+    [movedShape.id, movedLabel.id].includes(el.id) ? enclosingFrame.id : el.frameId}));
+  const selected = new Set([movedShape.id]);
+  updateFrameMembershipOfSelectedElements(exitOnWeb, {
+    selectedElementIds: {[movedShape.id]: true},
+    selectedElementsAreBeingDragged: true,
+    frameToHighlight: null,
+  }, {scene: {getSelectedElements: ({elements}) => elements.filter(el => selected.has(el.id))}});
+  assert.equal(exitOnWeb.find(el => el.id === movedShape.id).frameId, draggedOut.frameId);
+  assert.equal(exitOnWeb.find(el => el.id === movedLabel.id).frameId, null);
+
+  const enterOnWeb = inside.map(el => ({...el, frameId: null}));
+  const enterSorted = addElementsToFrame(
+    enterOnWeb, enterOnWeb.filter(el => selected.has(el.id)), enclosingFrame,
+  );
+  for (const id of [movedShape.id, movedLabel.id]) {
+    assert.equal(inside.find(el => el.id === id).frameId, enclosingFrame.id);
+    assert.equal(enterSorted.find(el => el.id === id).frameId, enclosingFrame.id);
+  }
+  assert.deepEqual(inside.map(el => el.id), enterSorted.map(el => el.id));
+
+  const detached = editedElements('arrow-detached');
+  const detachedArrow = detached.find(el => el.type === 'arrow');
+  assert.equal(detachedArrow.startBinding, null);
+  assert.equal(detachedArrow.endBinding, null);
+  assert.ok(detached.every(el => !el.boundElements?.some(b => b.id === detachedArrow.id)));
+  const rebound = editedElements('arrow-rebound');
+  const reboundArrow = rebound.find(el => el.id === detachedArrow.id);
+  assert.ok(reboundArrow.startBinding && reboundArrow.endBinding);
+  assert.notEqual(reboundArrow.startBinding.elementId,reboundArrow.endBinding.elementId);
+  for (const rect of rebound.filter(el => el.type === 'rectangle')) {
+    const expected = [reboundArrow.startBinding.elementId,reboundArrow.endBinding.elementId].includes(rect.id);
+    assert.equal(rect.boundElements?.some(b => b.id === reboundArrow.id && b.type === 'arrow') ?? false, expected);
   }
 
   const viewer = receive('board-viewer-rust.v1');

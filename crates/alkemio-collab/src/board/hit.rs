@@ -6,6 +6,8 @@ use alkemio_domain::{
 
 use super::{
     akdl::{self, Op},
+    geometry,
+    model::Element,
     scene::{Scene, intersection},
 };
 
@@ -202,17 +204,56 @@ fn hits(item: &BoardDrawItem, p: BoardPoint, q: BoardPoint, tolerance: f64) -> b
         width: item.width,
         height: item.height,
     };
-    let local = |v| translate(rotate(v, center(r), -item.angle), -r.x, -r.y);
-    let p = local(p);
-    let q = local(q);
     let Ok(ops) = akdl::decode(&item.ops) else {
         return false;
     };
+    hits_path(r, item.angle, &ops, p, q, tolerance)
+}
+
+/// Check the outline against the frame edges when neither bounds contains
+/// the other. The AABB alone would keep a rotated or diagonal child clipped
+/// even after its actual geometry left the frame.
+pub(super) fn overlaps_frame(element: &Element, bounds: BoardRect, frame: BoardRect) -> bool {
+    if intersection(bounds, frame).is_none() {
+        return false;
+    }
+    let corners = |r: BoardRect| {
+        [
+            point(r.x, r.y),
+            point(r.x + r.width, r.y),
+            point(r.x + r.width, r.y + r.height),
+            point(r.x, r.y + r.height),
+        ]
+    };
+    let edges = corners(frame);
+    if edges.iter().all(|p| contains(bounds, *p))
+        || corners(bounds).into_iter().all(|p| contains(frame, p))
+    {
+        return true;
+    }
+    let ops = geometry::paint_ops(element, element.rect, None);
+    edges
+        .iter()
+        .zip(edges.iter().cycle().skip(1))
+        .any(|(&a, &b)| hits_path(element.rect, element.angle, &ops, a, b, 0.))
+}
+
+fn hits_path(
+    r: BoardRect,
+    angle: f64,
+    ops: &[Op],
+    p: BoardPoint,
+    q: BoardPoint,
+    tolerance: f64,
+) -> bool {
+    let local = |v| translate(rotate(v, center(r), -angle), -r.x, -r.y);
+    let p = local(p);
+    let q = local(q);
     let mut paths: Vec<Vec<BoardPoint>> = Vec::new();
     let mut rule = 0;
     let mut at = point(0., 0.);
     for op in ops {
-        match op {
+        match *op {
             Op::PathBegin(fill) => {
                 paths.clear();
                 rule = fill;

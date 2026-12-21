@@ -5,6 +5,7 @@ mod binding;
 mod edit;
 pub mod editor;
 mod export;
+mod frame;
 pub mod hit;
 mod style;
 mod text;

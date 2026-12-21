@@ -409,3 +409,188 @@ fn edit_controls_resize_lock_group_stack_erase_and_pan() {
     f.command(BoardCommand::Undo);
     assert_eq!(f.get(&id).fields["isDeleted"], false);
 }
+
+#[test]
+fn dragging_into_and_out_of_frames_updates_clip_membership_and_bound_text() {
+    let mut f = Fixture::default();
+    f.tool(BoardTool::Frame);
+    let frame = f.drag(point(0., 0.), point(150., 150.));
+    f.tool(BoardTool::Rectangle);
+    let shape = f.drag(point(20., 20.), point(100., 100.));
+    f.click(point(60., 60.), 2, false);
+    let label = text(&mut f, "Frame label");
+    assert_eq!(f.get(&shape).fields["frameId"], frame);
+    assert_eq!(f.get(&label).fields["frameId"], frame);
+
+    f.command(BoardCommand::ClearSelection);
+    f.command(BoardCommand::ToggleSnap);
+    // Retain clipping while the shape is still partly visible from its
+    // original frame, even if the pointer has crossed the frame edge.
+    f.drag(point(60., 60.), point(156., 60.));
+    assert_eq!(f.get(&shape).fields["frameId"], frame);
+    assert_eq!(
+        hit::element_at(&f.scene, point(135., 25.), 1.).unwrap().id,
+        shape
+    );
+
+    f.input(&[
+        sample(BoardPointerPhase::Down, point(135., 25.)),
+        sample(BoardPointerPhase::Move, point(250., 25.)),
+    ]);
+    assert!(
+        f.editor
+            .preview()
+            .iter()
+            .any(|e| e.id == shape && e.clip.is_none())
+    );
+    assert_eq!(f.get(&shape).fields["frameId"], frame);
+    f.input(&[sample(BoardPointerPhase::Up, point(250., 25.))]);
+    assert!(f.get(&shape).fields["frameId"].is_null());
+    assert!(f.get(&label).fields["frameId"].is_null());
+    assert_eq!(
+        hit::element_at(&f.scene, point(250., 25.), 1.).unwrap().id,
+        shape
+    );
+    f.write("board-editor-frame-exit");
+
+    f.drag(point(250., 25.), point(50., 25.));
+    assert_eq!(f.get(&shape).fields["frameId"], frame);
+    assert_eq!(f.get(&label).fields["frameId"], frame);
+    let stored = f.board.elements();
+    let index = |id: &str| stored.iter().position(|e| e.id == id).unwrap();
+    assert!(index(&shape) < index(&label) && index(&label) < index(&frame));
+    f.write("board-editor-frame-enter");
+
+    f.command(BoardCommand::Undo);
+    assert!(f.get(&shape).fields["frameId"].is_null());
+    assert!(f.get(&label).fields["frameId"].is_null());
+    assert_eq!(
+        hit::element_at(&f.scene, point(250., 25.), 1.).unwrap().id,
+        shape
+    );
+    f.command(BoardCommand::Redo);
+    assert_eq!(f.get(&shape).fields["frameId"], frame);
+
+    f.command(BoardCommand::ClearSelection);
+    f.drag(point(0., 10.), point(430., 10.));
+    assert_eq!(f.get(&shape).fields["frameId"], frame);
+    assert_eq!(f.get(&label).fields["frameId"], frame);
+    assert_eq!(
+        hit::element_at(&f.scene, point(480., 25.), 1.).unwrap().id,
+        shape
+    );
+}
+
+fn world_ends(e: &BoardElement) -> [BoardPoint; 2] {
+    let points = points(e);
+    let origin = point(
+        e.fields["x"].as_f64().unwrap(),
+        e.fields["y"].as_f64().unwrap(),
+    );
+    assert_eq!(e.fields["angle"].as_f64(), Some(0.));
+    let resolve = |p: [f64; 2]| point(origin.x + p[0], origin.y + p[1]);
+    [resolve(points[0]), resolve(*points.last().unwrap())]
+}
+
+#[test]
+fn moving_an_arrow_reconciles_both_backrefs_and_tracks_the_new_shapes() {
+    let mut f = Fixture::default();
+    let mut shapes = Vec::new();
+    for y in [0., 300.] {
+        for x in [0., 260.] {
+            f.tool(BoardTool::Rectangle);
+            shapes.push(f.drag(point(x, y), point(x + 100., y + 100.)));
+        }
+    }
+    let [a, b, c, d] = shapes.try_into().unwrap();
+    f.tool(BoardTool::Arrow);
+    let arrow = f.drag(point(100., 50.), point(260., 50.));
+    assert_eq!(f.get(&arrow).fields["startBinding"]["elementId"], a);
+    assert_eq!(f.get(&arrow).fields["endBinding"]["elementId"], b);
+
+    f.command(BoardCommand::ToggleSnap);
+    f.drag(point(180., 50.), point(180., 190.));
+    let detached = f.get(&arrow);
+    for id in [&a, &b] {
+        assert!(!f.get(id).bound_elements.contains_key(&arrow));
+    }
+    assert!(detached.fields["startBinding"].is_null());
+    assert!(detached.fields["endBinding"].is_null());
+    f.write("board-editor-arrow-detached");
+
+    f.click(point(50., 50.), 1, false);
+    f.drag(point(50., 50.), point(50., 90.));
+    assert_eq!(world_ends(&f.get(&arrow)), world_ends(&detached));
+
+    f.click(point(180., 190.), 1, false);
+    f.drag(point(180., 190.), point(180., 350.));
+    let moved = f.get(&arrow);
+    assert_eq!(moved.fields["startBinding"]["elementId"], c);
+    assert_eq!(moved.fields["endBinding"]["elementId"], d);
+    for id in [&c, &d] {
+        assert_eq!(f.get(id).bound_elements[&arrow], Binding::Arrow);
+    }
+    f.write("board-editor-arrow-rebound");
+
+    let [start, end] = world_ends(&moved);
+    f.click(point(50., 350.), 1, false);
+    f.drag(point(50., 350.), point(70., 400.));
+    let [new_start, new_end] = world_ends(&f.get(&arrow));
+    assert!((new_start.x - start.x - 20.).abs() < 1e-8);
+    assert!((new_start.y - start.y - 50.).abs() < 1e-8);
+    assert_eq!(new_end, end);
+
+    f.command(BoardCommand::Undo);
+    assert_eq!(world_ends(&f.get(&arrow)), [start, end]);
+    f.command(BoardCommand::Undo);
+    let restored = f.get(&arrow);
+    assert_eq!(world_ends(&restored), world_ends(&detached));
+    assert!(restored.fields["startBinding"].is_null());
+    assert!(restored.fields["endBinding"].is_null());
+    for id in [&c, &d] {
+        assert!(!f.get(id).bound_elements.contains_key(&arrow));
+    }
+    f.command(BoardCommand::Redo);
+    assert_eq!(f.get(&arrow).fields["startBinding"]["elementId"], c);
+    assert_eq!(f.get(&c).bound_elements[&arrow], Binding::Arrow);
+}
+
+#[test]
+fn rotating_a_selection_detaches_connectors_from_unchanged_shapes() {
+    let mut f = Fixture::default();
+    f.tool(BoardTool::Rectangle);
+    let a = f.drag(point(0., 0.), point(100., 100.));
+    f.tool(BoardTool::Rectangle);
+    let b = f.drag(point(260., 0.), point(360., 100.));
+    f.tool(BoardTool::Arrow);
+    let arrow = f.drag(point(100., 50.), point(260., 50.));
+    f.tool(BoardTool::Rectangle);
+    f.drag(point(150., 300.), point(220., 370.));
+    f.click(point(180., 50.), 1, true);
+    let mut overlay = BoardOverlay::default();
+    f.editor.overlay(&f.board, &f.scene, &mut overlay);
+    let selection = overlay.selection_box.unwrap();
+    let center = point(
+        selection.bounds.x + selection.bounds.width / 2.,
+        selection.bounds.y + selection.bounds.height / 2.,
+    );
+    let rotation = selection
+        .handles
+        .iter()
+        .find(|h| h.kind == BoardHandleKind::Rotate)
+        .unwrap();
+    let end = point(center.x + (center.y - rotation.position.y), center.y);
+    f.input(&[
+        sample(BoardPointerPhase::Down, rotation.position),
+        sample(BoardPointerPhase::Up, end),
+    ]);
+    let edited = f.get(&arrow);
+    assert!((edited.fields["angle"].as_f64().unwrap() - std::f64::consts::FRAC_PI_2).abs() < 1e-8);
+    assert!(edited.fields["startBinding"].is_null() && edited.fields["endBinding"].is_null());
+    for id in [&a, &b] {
+        assert!(!f.get(id).bound_elements.contains_key(&arrow));
+    }
+    f.command(BoardCommand::Undo);
+    assert_eq!(f.get(&arrow).fields["startBinding"]["elementId"], a);
+    assert_eq!(f.get(&arrow).fields["endBinding"]["elementId"], b);
+}

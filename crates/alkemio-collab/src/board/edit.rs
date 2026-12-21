@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use alkemio_domain::DomainResult;
 use yrs::{Any, Map, MapPrelim, MapRef, Out, Transact};
 
-use super::{Binding, Board, Fields, writable};
+use super::{Binding, Board, BoardElement, Fields, writable};
 use crate::{LOCAL, protocol};
 
 pub(super) type Patch = BTreeMap<String, Option<serde_json::Value>>;
@@ -26,6 +26,19 @@ impl Edit {
             && self.delete.is_empty()
             && self.bindings.is_empty()
             && self.files.is_empty()
+    }
+
+    pub fn project(&self, element: &BoardElement) -> Option<BoardElement> {
+        let changes = self.patch.get(&element.id)?;
+        let mut projected = element.clone();
+        for (key, value) in changes {
+            if let Some(value) = value {
+                projected.fields.insert(key.clone(), value.clone());
+            } else {
+                projected.fields.remove(key);
+            }
+        }
+        Some(projected)
     }
 
     pub fn set(&mut self, id: &str, key: &str, value: serde_json::Value) {
