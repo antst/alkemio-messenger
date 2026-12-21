@@ -528,4 +528,118 @@ final class ClaritySlice6Tests: XCTestCase {
         XCTAssertEqual(CallStageView.cameraMirrorMode(isLocal: true), .auto)
         #endif
     }
+
+    func testGapFillAtBottomStaysPinnedWhileExplicitOlderPaginationAndScrolledUpPreserveAnchor() {
+        // 1. Gap-fill `[M1..M60, M80] -> [M1..M80]` while reader is already at bottom (`wasAtBottom = true`)
+        //    and update is NOT explicit older-history pagination (`isOlderHistoryPrepend = false`):
+        //    MUST NOT preserve old top anchor, MUST stay pinned at bottom!
+        XCTAssertFalse(
+            TimelineViewportPlanner.shouldPreserveScrollAnchor(
+                programmaticAnimationCount: 0,
+                didPrepend: true,
+                isOlderHistoryPrepend: false,
+                wasAtBottom: true,
+                layoutMutated: true
+            )
+        )
+        XCTAssertTrue(
+            TimelineViewportPlanner.shouldFollowTailOnUpdate(
+                didPrepend: true,
+                isOlderHistoryPrepend: false,
+                wasAtBottom: true,
+                programmaticAnimationCount: 0,
+                isAnimatingTailFollow: false
+            )
+        )
+
+        // 2. Explicit older-history pagination (`paginateOlder: true` -> `isOlderHistoryPrepend = true`)
+        //    MUST preserve top-edge anchor even when `wasAtBottom == true` (e.g. short <1-screen chat).
+        XCTAssertTrue(
+            TimelineViewportPlanner.shouldPreserveScrollAnchor(
+                programmaticAnimationCount: 0,
+                didPrepend: true,
+                isOlderHistoryPrepend: true,
+                wasAtBottom: true,
+                layoutMutated: true
+            )
+        )
+        XCTAssertFalse(
+            TimelineViewportPlanner.shouldFollowTailOnUpdate(
+                didPrepend: true,
+                isOlderHistoryPrepend: true,
+                wasAtBottom: true,
+                programmaticAnimationCount: 0,
+                isAnimatingTailFollow: false
+            )
+        )
+
+        // 3. Scrolled-up reader (`wasAtBottom == false`) receiving a gap-fill MUST still preserve anchor.
+        XCTAssertTrue(
+            TimelineViewportPlanner.shouldPreserveScrollAnchor(
+                programmaticAnimationCount: 0,
+                didPrepend: true,
+                isOlderHistoryPrepend: false,
+                wasAtBottom: false,
+                layoutMutated: true
+            )
+        )
+    }
+
+    func testConfirmedOwnMessageWithLocalEchoIdIsEditableAndDeletable() {
+        let makeItem: (String, String?, FfiSendState, String?, Bool) -> FfiTimelineItem = {
+            senderId, mediaMxc, sendState, localEchoId, isRedacted in
+            FfiTimelineItem(
+                id: "ev-1",
+                matrixEventId: "$ev-1",
+                roomId: "room-1",
+                senderId: senderId,
+                senderName: "Elena",
+                senderAvatarMxc: nil,
+                senderAvatarMonogram: "EL",
+                senderAvatarColorIndex: 1,
+                timestampMs: 1_700_000_000_000,
+                bodyPlain: "Just sent from iPhone",
+                bodyHtml: nil,
+                richBlocks: [],
+                mentionedUserIds: [],
+                mentionsRoom: false,
+                mediaMxcUri: mediaMxc,
+                mediaMimeType: mediaMxc == nil ? nil : "image/png",
+                mediaFilename: mediaMxc == nil ? nil : "photo.png",
+                isVoiceNote: false,
+                isRedacted: isRedacted,
+                isEdited: false,
+                replyToId: nil,
+                threadRootId: nil,
+                threadReplyCount: 0,
+                reactions: [],
+                sendState: sendState,
+                localEchoId: localEchoId,
+                serverTsObserved: true
+            )
+        }
+
+        // Confirmed own text message carrying SQLite `localEchoId` MUST be editable AND deletable.
+        let ownSentTextWithEcho = makeItem("actor-me", nil, .sent, "local-echo-123", false)
+        XCTAssertTrue(MessengerStore.canEditMessage(ownSentTextWithEcho, myActorId: "actor-me"))
+        XCTAssertTrue(MessengerStore.canDeleteMessage(ownSentTextWithEcho, myActorId: "actor-me"))
+
+        // Confirmed own media message with `localEchoId` is deletable, NOT text-editable.
+        let ownSentMediaWithEcho = makeItem("actor-me", "mxc://alkem.io/img1", .sent, "local-echo-456", false)
+        XCTAssertFalse(MessengerStore.canEditMessage(ownSentMediaWithEcho, myActorId: "actor-me"))
+        XCTAssertTrue(MessengerStore.canDeleteMessage(ownSentMediaWithEcho, myActorId: "actor-me"))
+
+        // Unconfirmed local-echo / failed / redacted / other-sender messages are neither editable nor deletable.
+        let ownLocalEcho = makeItem("actor-me", nil, .localEcho, "local-echo-789", false)
+        XCTAssertFalse(MessengerStore.canEditMessage(ownLocalEcho, myActorId: "actor-me"))
+        XCTAssertFalse(MessengerStore.canDeleteMessage(ownLocalEcho, myActorId: "actor-me"))
+
+        let ownFailed = makeItem("actor-me", nil, .failed, "local-echo-999", false)
+        XCTAssertFalse(MessengerStore.canEditMessage(ownFailed, myActorId: "actor-me"))
+        XCTAssertFalse(MessengerStore.canDeleteMessage(ownFailed, myActorId: "actor-me"))
+
+        let otherSent = makeItem("actor-other", nil, .sent, nil, false)
+        XCTAssertFalse(MessengerStore.canEditMessage(otherSent, myActorId: "actor-me"))
+        XCTAssertFalse(MessengerStore.canDeleteMessage(otherSent, myActorId: "actor-me"))
+    }
 }

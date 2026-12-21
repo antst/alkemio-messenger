@@ -465,6 +465,7 @@ public struct TimelineView: View {
             scrollToMessageId: store.scrollToMessageId,
             scrollToMessageNonce: store.scrollToMessageNonce,
             scrollToBottomTrigger: scrollToBottomTrigger,
+            paginationRestoreGeneration: store.paginationRestoreGeneration,
             pinnedSearchMessageId: store.pinnedSearchMessageId,
             onLoadOlderHistory: { reportedRoomId, reportedSelectionEpoch, reportedSessionEpoch in
                 guard store.selectedRoomId == reportedRoomId,
@@ -1908,7 +1909,8 @@ struct MessageRowView: View {
                     quickEmojis: quickEmojis,
                     fetchSeenReaders: { store.messageReaders(for: item) },
                     store: store,
-                    canEdit: isOutgoing,
+                    canEdit: MessengerStore.canEditMessage(item, myActorId: store.myActorId),
+                    canDelete: MessengerStore.canDeleteMessage(item, myActorId: store.myActorId),
                     canForward: !item.isRedacted && item.sendState == .sent,
                     hasReactions: !item.reactions.isEmpty,
                     bodyPlain: item.bodyPlain,
@@ -2103,6 +2105,7 @@ private struct MacMessageContextMenuOverlay: NSViewRepresentable {
     let fetchSeenReaders: () -> [FfiMessageReader]
     let store: MessengerStore
     let canEdit: Bool
+    let canDelete: Bool
     let canForward: Bool
     let hasReactions: Bool
     let bodyPlain: String
@@ -2135,6 +2138,7 @@ private struct MacMessageContextMenuOverlay: NSViewRepresentable {
         private var fetchSeenReaders: (() -> [FfiMessageReader])?
         private weak var store: MessengerStore?
         private var canEdit: Bool = false
+        private var canDelete: Bool = false
         private var canForward: Bool = false
         private var hasReactions: Bool = false
         private var bodyPlain: String = ""
@@ -2156,6 +2160,7 @@ private struct MacMessageContextMenuOverlay: NSViewRepresentable {
             fetchSeenReaders = parent.fetchSeenReaders
             store = parent.store
             canEdit = parent.canEdit
+            canDelete = parent.canDelete
             canForward = parent.canForward
             hasReactions = parent.hasReactions
             bodyPlain = parent.bodyPlain
@@ -2399,11 +2404,13 @@ private struct MacMessageContextMenuOverlay: NSViewRepresentable {
                 menu.addItem(editItem)
             }
 
-            menu.addItem(.separator())
+            if canDelete {
+                menu.addItem(.separator())
 
-            let deleteItem = NSMenuItem(title: "Delete Message", action: #selector(triggerDelete(_:)), keyEquivalent: "")
-            deleteItem.target = self
-            menu.addItem(deleteItem)
+                let deleteItem = NSMenuItem(title: "Delete Message", action: #selector(triggerDelete(_:)), keyEquivalent: "")
+                deleteItem.target = self
+                menu.addItem(deleteItem)
+            }
 
             return menu
         }
