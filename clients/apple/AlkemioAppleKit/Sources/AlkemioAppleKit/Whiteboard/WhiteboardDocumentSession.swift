@@ -184,36 +184,34 @@ public final class WhiteboardDocumentSession {
         canEdit && ((ui?.selectionCount ?? 0) > 0 || isDrawingToolActive)
     }
 
-    /// Returns the single selected element ID when `ui?.selectionCount == 1`, if resolvable.
-    public var selectedSingleElementId: String? {
-        guard ui?.selectionCount == 1 else { return nil }
-        if let selectedMini = minimap?.items.first(where: { $0.isSelected }) {
-            return selectedMini.id
+    // MARK: - Authoritative Selection Metadata (owned by Rust `BoardUiState`)
+
+    public var selectedIds: [String] { ui?.selectedIds ?? [] }
+    public var selectedImageId: String? { ui?.selectedImageId }
+    public var selectedImageCrop: BoardImageCrop? { ui?.selectedImageCrop }
+    public var selectedElbowId: String? { ui?.selectedElbowId }
+    public var selectedElbowInteriorSegments: [UInt64] { ui?.selectedElbowInteriorSegments ?? [] }
+    public var selectedElbowPinnedSegments: [UInt64] { ui?.selectedElbowPinnedSegments ?? [] }
+
+    /// Resolves natural pixel dimensions for the selected image from authoritative `selectedImageCrop`,
+    /// decoded `CGImage` cache, or element bounds fallback.
+    public func selectedImageNaturalSize(for elementId: String) -> CGSize {
+        if let crop = ui?.selectedImageCrop, crop.naturalWidth > 0, crop.naturalHeight > 0 {
+            return CGSize(width: crop.naturalWidth, height: crop.naturalHeight)
         }
-        guard let selBounds = overlay?.selectionBox?.bounds else { return nil }
-        let cx = selBounds.x + selBounds.width * 0.5
-        let cy = selBounds.y + selBounds.height * 0.5
-        var bestId: String?
-        var bestDist = Double.greatestFiniteMagnitude
-        for (id, item) in itemsById {
-            let ix = item.bounds.x + item.bounds.width * 0.5
-            let iy = item.bounds.y + item.bounds.height * 0.5
-            let d = hypot(cx - ix, cy - iy)
-            if d < bestDist {
-                bestDist = d
-                bestId = id
+        if let ops = decodedOpsById[elementId]?.ops {
+            for op in ops {
+                if case let .image(fileId, _, _, _, _) = op, let img = imagesByFileId[fileId],
+                   img.width > 0, img.height > 0
+                {
+                    return CGSize(width: Double(img.width), height: Double(img.height))
+                }
             }
         }
-        return bestDist <= 32.0 ? bestId : nil
-    }
-
-    /// True when the single selected element is an image item (enabling Image Crop controls).
-    public var isSingleImageSelected: Bool {
-        guard let id = selectedSingleElementId, let ops = decodedOpsById[id]?.ops else { return false }
-        return ops.contains { op in
-            if case .image = op { return true }
-            return false
+        if let item = itemsById[elementId], item.width > 0, item.height > 0 {
+            return CGSize(width: item.width, height: item.height)
         }
+        return CGSize(width: 320, height: 240)
     }
 
     /// Current local camera expressed in Rust's `BoardCamera` wire type (origin = top-left scene coord).
@@ -641,6 +639,23 @@ public final class WhiteboardDocumentSession {
         sendCommand(.pinElbowSegment(elementId: elementId, segmentIndex: segmentIndex, pinned: pinned))
     }
 
+    /// Pins the middle valid interior segment (`>= 2`) of the currently selected elbow arrow.
+    public func pinMiddleElbowSegment() {
+        guard let elbowId = selectedElbowId, !selectedElbowInteriorSegments.isEmpty else { return }
+        let midIdx = selectedElbowInteriorSegments[selectedElbowInteriorSegments.count / 2]
+        pinElbowSegment(elementId: elbowId, segmentIndex: midIdx, pinned: true)
+    }
+
+    /// Unpins EVERY currently pinned interior segment of the selected elbow arrow.
+    public func resetElbowPins() {
+        guard let elbowId = selectedElbowId else { return }
+        let pinned = selectedElbowPinnedSegments
+        guard !pinned.isEmpty else { return }
+        for segIdx in pinned {
+            pinElbowSegment(elementId: elbowId, segmentIndex: segIdx, pinned: false)
+        }
+    }
+
     // MARK: - Interactive Editing (Pointer Batch, Commands, Text, Images, Reactions & Timer)
 
     public func sendPointerBatch(_ samples: [BoardPointerSample]) {
@@ -693,7 +708,11 @@ public final class WhiteboardDocumentSession {
 
     public func sendCommand(_ command: BoardCommand) {
         guard canEdit, let ffiSession else { return }
-        try? ffiSession.command(command: command)
+        do {
+            try ffiSession.command(command: command)
+        } catch {
+            showTransientToast(UserFacingError.message(for: error))
+        }
         refreshFromSession()
     }
 
@@ -1025,7 +1044,32 @@ public final class WhiteboardDocumentSession {
     }
 
     public func retry() {
-        try? ffiSession?.retry()
+        guard let ffiSession else { return }
+        do {
+            try ffiSession.retry()
+        } catch {
+            showTransientToast(UserFacingError.message(for: error))
+        }
+        refreshFromSession(full: true)
+    }
+
+    public func discardLocalEdits() {
+        guard let ffiSession else { return }
+        do {
+            try ffiSession.discardLocalEdits()
+        } catch {
+            showTransientToast(UserFacingError.message(for: error))
+        }
+        refreshFromSession(full: true)
+    }
+
+    public func reloadSaved() {
+        guard let ffiSession else { return }
+        do {
+            try ffiSession.reloadSaved()
+        } catch {
+            showTransientToast(UserFacingError.message(for: error))
+        }
         refreshFromSession(full: true)
     }
 

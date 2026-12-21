@@ -248,6 +248,7 @@ public struct WhiteboardWindowView: View {
                 Task { await performExportExcalidrawJson() }
             }
             Button(ClarityStrings.docActionDiscardClose, role: .destructive) {
+                session.discardLocalEdits()
                 session.closeWindowNow()
                 onClose?()
             }
@@ -1058,17 +1059,14 @@ public struct WhiteboardWindowView: View {
             .buttonStyle(.bordered)
             .controlSize(.small)
         case .reloadSaved:
-            if let url = session.browserUrl {
-                Button(ClarityStrings.docOpenInBrowser) {
-                    openURL(url)
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
+            Button(ClarityStrings.docActionReloadSaved) {
+                session.reloadSaved()
             }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
         case .discard:
-            Button("Close") {
-                session.closeWindowNow()
-                onClose?()
+            Button(ClarityStrings.docActionDiscard) {
+                session.discardLocalEdits()
             }
             .buttonStyle(.bordered)
             .controlSize(.small)
@@ -1342,6 +1340,7 @@ private struct WhiteboardWindowHelper: NSViewRepresentable {
                 if response != .alertThirdButtonReturn {
                     return false
                 }
+                MainActor.assumeIsolated { session.discardLocalEdits() }
             }
             if let orig = originalDelegate, orig.responds(to: #selector(NSWindowDelegate.windowShouldClose(_:))) {
                 if orig.windowShouldClose?(sender) == false {

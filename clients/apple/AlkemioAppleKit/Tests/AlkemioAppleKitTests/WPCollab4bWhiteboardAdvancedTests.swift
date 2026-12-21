@@ -20,6 +20,9 @@ private final class AdvancedBoardSessionMock: FfiBoardSessionProtocol, @unchecke
     var commands: [BoardCommand] = []
     var viewportCalls: [BoardRect] = []
     var minimapCalls: Int = 0
+    var discardCalls: Int = 0
+    var reloadSavedCalls: Int = 0
+    var commandError: Error?
 
     init(
         sessionId: String = "adv-board-sess-1",
@@ -43,6 +46,9 @@ private final class AdvancedBoardSessionMock: FfiBoardSessionProtocol, @unchecke
     func takeFrame(sinceRev: UInt64?) throws -> BoardFrame { currentFrame }
     func pointerBatch(samples: [BoardPointerSample], camera: BoardCamera) throws {}
     func command(command: BoardCommand) throws {
+        if let err = commandError {
+            throw err
+        }
         commands.append(command)
         if case .cancelTextEdit = command {
             currentFrame.textEdit = nil
@@ -77,6 +83,8 @@ private final class AdvancedBoardSessionMock: FfiBoardSessionProtocol, @unchecke
     }
     func park() throws {}
     func retry() throws {}
+    func discardLocalEdits() throws { discardCalls += 1 }
+    func reloadSaved() throws { reloadSavedCalls += 1 }
     func closeWindow() throws {}
 }
 
@@ -218,6 +226,52 @@ final class WPCollab4bWhiteboardAdvancedTests: XCTestCase {
         session.commitOrCancelActiveTextEditIfNeeded(forElementId: "txt-new")
         XCTAssertNil(session.textEdit)
         XCTAssertEqual(mock.commands.last, .cancelTextEdit)
+
+        // Authoritative BoardUiState: selectedImageId / selectedImageCrop + selectedElbowId / interior segments (>= 2) / multi-pin reset
+        let authCrop = BoardImageCrop(x: 20, y: 10, width: 160, height: 90, naturalWidth: 400, naturalHeight: 300)
+        mock.currentFrame.ui = BoardUiState(
+            tool: .select,
+            toolLocked: false,
+            selectionCount: 1,
+            locked: false,
+            grouped: false,
+            style: BoardStyleSummary(values: WhiteboardStyleInspectorView.emptyPatch(), mixed: []),
+            canUndo: true,
+            canRedo: false,
+            gridEnabled: false,
+            snapEnabled: true,
+            cursorKind: .default,
+            selectedIds: ["elbow-9"],
+            selectedImageId: "img-9",
+            selectedImageCrop: authCrop,
+            selectedElbowId: "elbow-9",
+            selectedElbowInteriorSegments: [2, 3, 4],
+            selectedElbowPinnedSegments: [2, 4]
+        )
+        session.refreshFromSession()
+        XCTAssertEqual(session.selectedImageId, "img-9")
+        XCTAssertEqual(session.selectedImageNaturalSize(for: "img-9"), CGSize(width: 400, height: 300))
+
+        mock.commands.removeAll()
+        session.pinMiddleElbowSegment()
+        session.resetElbowPins()
+        XCTAssertEqual(mock.commands, [
+            .pinElbowSegment(elementId: "elbow-9", segmentIndex: 3, pinned: true),
+            .pinElbowSegment(elementId: "elbow-9", segmentIndex: 2, pinned: false),
+            .pinElbowSegment(elementId: "elbow-9", segmentIndex: 4, pinned: false),
+        ])
+
+        // sendCommand surfaces Rust errors cleanly via toastMessage instead of swallowing
+        mock.commandError = FfiError.NotFound(message: "invalid segment index")
+        session.sendCommand(.undo)
+        XCTAssertNotNil(session.toastMessage)
+        mock.commandError = nil
+
+        // Real WP-COLLAB-5a recovery: discardLocalEdits() & reloadSaved()
+        session.discardLocalEdits()
+        session.reloadSaved()
+        XCTAssertEqual(mock.discardCalls, 1)
+        XCTAssertEqual(mock.reloadSavedCalls, 1)
     }
 
     // MARK: - WP-COLLAB-4b Visual QA Capture (Minimap + Find on Canvas + Style Inspector, Light & Dark)

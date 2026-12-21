@@ -150,28 +150,29 @@ public struct WhiteboardStyleInspectorView: View {
                         arrowheadButton("Dot", head: .dot, active: values.endArrowhead == .dot)
                     }
 
-                    if values.arrowType == .elbow, let elId = session.selectedSingleElementId {
+                    if session.selectedElbowId != nil && !session.selectedElbowInteriorSegments.isEmpty {
                         sectionHeader("Elbow Segments", isMixed: false)
                         HStack(spacing: 6) {
                             chipButton("Pin Mid", active: false) {
-                                session.pinElbowSegment(elementId: elId, segmentIndex: 1, pinned: true)
+                                session.pinMiddleElbowSegment()
                             }
                             chipButton("Reset Pins", active: false) {
-                                session.pinElbowSegment(elementId: elId, segmentIndex: 1, pinned: false)
+                                session.resetElbowPins()
                             }
+                            .disabled(session.selectedElbowPinnedSegments.isEmpty)
+                            .opacity(session.selectedElbowPinnedSegments.isEmpty ? 0.45 : 1.0)
                         }
                     }
                 }
 
-                // 7b. Image Crop controls when a single image element is selected
-                if session.isSingleImageSelected, let imgId = session.selectedSingleElementId,
-                   let imgItem = session.itemsById[imgId]
-                {
+                // 7b. Image Crop controls driven by authoritative `BoardUiState.selectedImageId`
+                if let imgId = session.selectedImageId {
                     sectionHeader("Image Crop", isMixed: false)
                     HStack(spacing: 6) {
                         chipButton("Crop 80%", active: false) {
-                            let nw = max(1.0, imgItem.width)
-                            let nh = max(1.0, imgItem.height)
+                            let natural = session.selectedImageNaturalSize(for: imgId)
+                            let nw = max(1.0, Double(natural.width))
+                            let nh = max(1.0, Double(natural.height))
                             let crop = BoardImageCrop(
                                 x: nw * 0.1,
                                 y: nh * 0.1,
@@ -185,6 +186,8 @@ public struct WhiteboardStyleInspectorView: View {
                         chipButton("Reset Crop", active: false) {
                             session.setImageCrop(elementId: imgId, crop: nil)
                         }
+                        .disabled(session.selectedImageCrop == nil)
+                        .opacity(session.selectedImageCrop == nil ? 0.45 : 1.0)
                     }
                 }
 

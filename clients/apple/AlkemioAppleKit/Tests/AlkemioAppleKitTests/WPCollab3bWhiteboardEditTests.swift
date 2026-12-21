@@ -81,6 +81,8 @@ private final class EditableBoardSessionMock: FfiBoardSessionProtocol, @unchecke
     }
     func park() throws { parkCount += 1 }
     func retry() throws {}
+    func discardLocalEdits() throws {}
+    func reloadSaved() throws {}
     func closeWindow() throws { closeCount += 1 }
 }
 

@@ -64,6 +64,8 @@ private final class InMemoryBoardSessionMock: FfiBoardSessionProtocol, @unchecke
     }
     func park() throws { parkCount += 1 }
     func retry() throws {}
+    func discardLocalEdits() throws {}
+    func reloadSaved() throws {}
     func closeWindow() throws { closeCount += 1 }
     func pointerBatch(samples: [BoardPointerSample], camera: BoardCamera) throws {}
     func command(command: BoardCommand) throws {}

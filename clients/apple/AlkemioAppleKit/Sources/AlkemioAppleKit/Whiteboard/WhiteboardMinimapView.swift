@@ -59,6 +59,9 @@ public struct WhiteboardMinimapView: View {
     @Bindable public var session: WhiteboardDocumentSession
     public let viewportSize: CGSize
 
+    @Environment(\.colorScheme) private var colorScheme
+    @State private var dragFrozenProjection: WhiteboardMinimapProjection?
+
     private let minimapSize = CGSize(width: 196, height: 128)
 
     public init(session: WhiteboardDocumentSession, viewportSize: CGSize) {
@@ -87,7 +90,14 @@ public struct WhiteboardMinimapView: View {
             width: max(1, unionMaxX - unionMinX + 48),
             height: max(1, unionMaxY - unionMinY + 48)
         )
-        let proj = WhiteboardMinimapProjection(sceneBounds: bounds, viewSize: minimapSize)
+        let proj = dragFrozenProjection ?? WhiteboardMinimapProjection(sceneBounds: bounds, viewSize: minimapSize)
+        let canvasIsDark = AKDLRenderer.isDarkBackground(fromHex: session.backgroundColor, fallbackIsDark: false)
+        let frameStrokeColor = canvasIsDark
+            ? Color(red: 203.0 / 255.0, green: 213.0 / 255.0, blue: 225.0 / 255.0) // #CBD5E1 (>= 5.9:1 on dark)
+            : Color(red: 71.0 / 255.0, green: 85.0 / 255.0, blue: 105.0 / 255.0)   // #475569 (>= 5.9:1 on light)
+        let cardBorderColor = colorScheme == .dark
+            ? Color(red: 148.0 / 255.0, green: 163.0 / 255.0, blue: 184.0 / 255.0).opacity(0.75)
+            : ClarityTokens.Colors.separator
 
         ZStack(alignment: .topLeading) {
             Canvas { context, size in
@@ -102,12 +112,12 @@ public struct WhiteboardMinimapView: View {
                         let fill = Color(cgColor: AKDLRenderer.cgColor(fromHex: fillHex, fallbackIsDark: false))
                         context.fill(path, with: .color(fill.opacity(0.85)))
                     }
-                    let strokeHex = item.isSelected ? "#0b7285" : item.strokeColor
-                    let strokeColor = Color(cgColor: AKDLRenderer.cgColor(fromHex: strokeHex, fallbackIsDark: false))
                     if item.isFrame {
-                        context.stroke(path, with: .color(strokeColor.opacity(0.7)), style: StrokeStyle(lineWidth: 1, dash: [3, 2]))
+                        context.stroke(path, with: .color(frameStrokeColor), style: StrokeStyle(lineWidth: 1.25, dash: [3, 2]))
                     } else {
-                        context.stroke(path, with: .color(strokeColor.opacity(item.isSelected ? 1.0 : 0.75)), style: StrokeStyle(lineWidth: item.isSelected ? 1.5 : 0.9))
+                        let strokeHex = item.isSelected ? "#0b7285" : item.strokeColor
+                        let strokeColor = Color(cgColor: AKDLRenderer.cgColor(fromHex: strokeHex, fallbackIsDark: false))
+                        context.stroke(path, with: .color(strokeColor.opacity(item.isSelected ? 1.0 : 0.85)), style: StrokeStyle(lineWidth: item.isSelected ? 1.5 : 0.9))
                     }
                 }
 
@@ -122,15 +132,25 @@ public struct WhiteboardMinimapView: View {
             .gesture(
                 DragGesture(minimumDistance: 0)
                     .onChanged { value in
-                        let scenePt = proj.miniToScene(value.location)
+                        let activeProj: WhiteboardMinimapProjection
+                        if let frozen = dragFrozenProjection {
+                            activeProj = frozen
+                        } else {
+                            dragFrozenProjection = proj
+                            activeProj = proj
+                        }
+                        let scenePt = activeProj.miniToScene(value.location)
                         session.panCameraCenter(toScenePoint: scenePt, viewportSize: viewportSize)
+                    }
+                    .onEnded { _ in
+                        dragFrozenProjection = nil
                     }
             )
         }
         .background(ClarityTokens.Colors.surfaceOverlay, in: RoundedRectangle(cornerRadius: ClarityTokens.Radius.r10, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: ClarityTokens.Radius.r10, style: .continuous)
-                .strokeBorder(ClarityTokens.Colors.separator, lineWidth: 1)
+                .strokeBorder(cardBorderColor, lineWidth: 1)
         )
         .shadow(color: ClarityTokens.Elevation.e1.color, radius: ClarityTokens.Elevation.e1.radius, x: 0, y: 2)
         .accessibilityLabel(ClarityStrings.boardViewMinimap)

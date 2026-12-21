@@ -259,19 +259,25 @@ public struct WhiteboardCanvasView: View {
                 }
             }
 
-            // 1c. Find on Canvas active hit highlight
-            if let hitBounds = session.highlightedSearchBounds {
-                let tl = cam.sceneToView(CGPoint(x: hitBounds.x, y: hitBounds.y))
-                let w = max(12, hitBounds.width * cam.zoom)
-                let h = max(12, hitBounds.height * cam.zoom)
-                RoundedRectangle(cornerRadius: 6, style: .continuous)
-                    .fill(Color(red: 245.0 / 255.0, green: 158.0 / 255.0, blue: 11.0 / 255.0).opacity(0.16))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 6, style: .continuous)
-                            .strokeBorder(Color(red: 217.0 / 255.0, green: 119.0 / 255.0, blue: 6.0 / 255.0), lineWidth: 2.5)
-                    )
-                    .frame(width: w + 10, height: h + 10)
-                    .position(x: tl.x + w * 0.5, y: tl.y + h * 0.5)
+            // 1c. Find on Canvas highlights (subtle tint on ALL matches, prominent border on active match)
+            if session.isFindVisible && !session.findHits.isEmpty {
+                ForEach(Array(session.findHits.enumerated()), id: \.offset) { idx, hit in
+                    let isActive = idx == session.activeFindIndex
+                    let tl = cam.sceneToView(CGPoint(x: hit.bounds.x, y: hit.bounds.y))
+                    let w = max(12, hit.bounds.width * cam.zoom)
+                    let h = max(12, hit.bounds.height * cam.zoom)
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .fill(Color(red: 245.0 / 255.0, green: 158.0 / 255.0, blue: 11.0 / 255.0).opacity(isActive ? 0.18 : 0.08))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                .strokeBorder(
+                                    Color(red: 217.0 / 255.0, green: 119.0 / 255.0, blue: 6.0 / 255.0).opacity(isActive ? 1.0 : 0.55),
+                                    lineWidth: isActive ? 2.5 : 1.5
+                                )
+                        )
+                        .frame(width: w + 10, height: h + 10)
+                        .position(x: tl.x + w * 0.5, y: tl.y + h * 0.5)
+                }
             }
 
             // 2. Laser trails (use canvas luminance so crimson laser stays saturated on white boards under Dark chrome)
@@ -980,7 +986,8 @@ private final class IOSWhiteboardUIView: UIView {
 
     @objc private func handlePinch(_ gr: UIPinchGestureRecognizer) {
         MainActor.assumeIsolated {
-            if activeStrokeTouch?.type == .pencil {
+            // Suppress camera pinch while ANY edit stroke (Pencil or finger) is active.
+            if activeStrokeTouch != nil {
                 gr.scale = 1.0
                 return
             }
