@@ -285,7 +285,12 @@ internal fun shouldAutoScrollTimelineToBottom(
     ownMessageSent: Boolean,
     wasPinnedToBottom: Boolean,
     scrollToTopForPreview: Boolean,
-): Boolean = !scrollToTopForPreview && (roomChanged || ownMessageSent || wasPinnedToBottom)
+    isJumpingToMessage: Boolean = false,
+    hasJumpTarget: Boolean = false,
+): Boolean = !scrollToTopForPreview &&
+    !isJumpingToMessage &&
+    !hasJumpTarget &&
+    (roomChanged || ownMessageSent || wasPinnedToBottom)
 
 private fun firstHttpUrlInItem(item: FfiTimelineItem): String? {
     val blocks = item.displayRichBlocks.ifEmpty { item.richBlocks }
@@ -445,24 +450,28 @@ fun TimelinePane(
         longPressedItem = null
     }
 
-    // Jump to searched/replied message: start highlight clear timeout ONLY after scrolling the
-    // loaded target into view. Keyed strictly on (jumpToMessageNonce, isJumpingToMessage) so
-    // unrelated incoming messages during the 2s highlight never re-trigger scroll!
-    LaunchedEffect(uiState.jumpToMessageNonce, uiState.isJumpingToMessage) {
+    val newestItemId = uiState.timeline.lastOrNull()?.id
+    var lastScrolledRoomId by remember { mutableStateOf<String?>(null) }
+    var lastHandledSendNonce by remember { mutableLongStateOf(uiState.ownSendNonce) }
+    var wasPinnedToBottom by remember(uiState.selectedRoomId) { mutableStateOf(true) }
+    val latestOnTimelineAtBottomChanged by rememberUpdatedState(onTimelineAtBottomChanged)
+
+    // Jump to searched/replied message: immediately unpin from bottom while loading/jumping so
+    // paginating older turns (which changes turns.size) never cancels the jump and pulls back to bottom!
+    LaunchedEffect(uiState.jumpToMessageNonce, uiState.isJumpingToMessage, uiState.jumpToMessageId) {
+        if (uiState.isJumpingToMessage || uiState.jumpToMessageId != null) {
+            wasPinnedToBottom = false
+        }
         if (uiState.isJumpingToMessage) return@LaunchedEffect
         val targetId = uiState.jumpToMessageId ?: uiState.highlightedMessageId ?: return@LaunchedEffect
         val turnIdx = turns.indexOfFirst { turn -> turn.items.any { it.id == targetId } }
         if (turnIdx >= 0) {
+            wasPinnedToBottom = false
             listState.animateScrollToItem(turnIdx)
         }
         delay(2000L)
         onClearHighlightedMessage()
     }
-
-    val newestItemId = uiState.timeline.lastOrNull()?.id
-    var lastScrolledRoomId by remember { mutableStateOf<String?>(null) }
-    var lastHandledSendNonce by remember { mutableLongStateOf(uiState.ownSendNonce) }
-    var wasPinnedToBottom by remember(uiState.selectedRoomId) { mutableStateOf(true) }
 
     val isAtBottom by remember {
         derivedStateOf {
@@ -490,12 +499,30 @@ fun TimelinePane(
 
     LaunchedEffect(uiState.selectedRoomId, isAtBottom) {
         val rid = uiState.selectedRoomId ?: return@LaunchedEffect
-        onTimelineAtBottomChanged(rid, isAtBottom)
+        latestOnTimelineAtBottomChanged(rid, isAtBottom)
+    }
+
+    // Reset bottom visibility when TimelinePane leaves composition (e.g. Activity Feed, Settings, Call Stage)
+    DisposableEffect(uiState.selectedRoomId) {
+        val rid = uiState.selectedRoomId
+        onDispose {
+            if (rid != null) {
+                latestOnTimelineAtBottomChanged(rid, false)
+            }
+        }
     }
 
     // Include `turns.size` in keys so gap-fill hydration (where `newestItemId` stays unchanged
     // while missing middle messages M61..M79 hydrate) re-pins cleanly to the bottom!
-    LaunchedEffect(uiState.selectedRoomId, newestItemId, turns.size, uiState.ownSendNonce, uiState.scrollToTopForPreview) {
+    LaunchedEffect(
+        uiState.selectedRoomId,
+        newestItemId,
+        turns.size,
+        uiState.ownSendNonce,
+        uiState.scrollToTopForPreview,
+        uiState.isJumpingToMessage,
+        uiState.jumpToMessageId,
+    ) {
         if (turns.isEmpty()) return@LaunchedEffect
         if (uiState.scrollToTopForPreview) {
             listState.scrollToItem(0)
@@ -512,6 +539,8 @@ fun TimelinePane(
                 ownMessageSent = ownMessageSent,
                 wasPinnedToBottom = wasPinnedToBottom,
                 scrollToTopForPreview = false,
+                isJumpingToMessage = uiState.isJumpingToMessage,
+                hasJumpTarget = uiState.jumpToMessageId != null,
             )
         ) {
             listState.scrollToItem(turns.size)
@@ -693,9 +722,6 @@ fun TimelinePane(
                                         wasPinnedToBottom = true
                                         scope.launch {
                                             listState.animateScrollToItem(turns.size)
-                                        }
-                                        uiState.selectedRoomId?.let { rid ->
-                                            onTimelineAtBottomChanged(rid, true)
                                         }
                                     }
                                     .semantics { contentDescription = "Jump to latest messages" },
