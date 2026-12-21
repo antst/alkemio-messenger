@@ -31,6 +31,26 @@ build-options:
     # `packaging/flatpak/webrtc/`) points `livekit-sys` at the pinned checksummed WebRTC archive.
 
 modules:
+  # 0. Build libsecret-1 into /app (org.kde.Sdk//6.8 keeps libsecret-1.pc but strips /usr/include/libsecret-1).
+  #    /app/lib/pkgconfig takes precedence over /usr/lib/pkgconfig during alkemio-desktop's CMake configure.
+  - name: libsecret
+    buildsystem: meson
+    config-opts:
+      - -Dmanpage=false
+      - -Dvapi=false
+      - -Dgtk_doc=false
+      - -Dintrospection=false
+      - -Dbash_completion=disabled
+      - -Dcrypto=libgcrypt
+    sources:
+      - type: archive
+        url: https://download.gnome.org/sources/libsecret/0.21/libsecret-0.21.6.tar.xz
+        sha256: 747b8c175be108c880d3adfb9c3537ea66e520e4ad2dccf5dce58003aeeca090
+    cleanup:
+      - /bin/secret-tool
+      - /include
+      - /lib/pkgconfig
+
   # 1. Build the shared Rust core (`alkemio-cpp-bridge` + `alkemio-calls`) and stage C++20 headers + static lib.
   - name: alkemio-cpp-bridge
     buildsystem: simple
