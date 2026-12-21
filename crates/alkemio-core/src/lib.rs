@@ -999,8 +999,8 @@ struct ActiveRuntime {
     matrix: Arc<MatrixAdapter>,
     graphql: AlkemioGraphqlClient,
     collab_tokens: Arc<dyn TokenProvider>,
-    boards: StdMutex<HashMap<alkemio_domain::DocumentId, std::sync::Weak<board::BoardDocument>>>,
-    memos: StdMutex<HashMap<alkemio_domain::DocumentId, std::sync::Weak<collab::MemoDocument>>>,
+    documents: StdMutex<HashMap<alkemio_domain::DocumentId, collab::RegisteredDocument>>,
+    collab_journal_changed: Arc<Notify>,
     store: Arc<LocalStore>,
     actor_id: ActorId,
     /// Signalled (`true`) whenever this runtime is displaced by account switch, `logout()`,
@@ -2774,8 +2774,8 @@ impl MessengerEngine {
                 matrix,
                 graphql,
                 collab_tokens: scoped_tokens,
-                boards: StdMutex::new(HashMap::new()),
-                memos: StdMutex::new(HashMap::new()),
+                documents: StdMutex::new(HashMap::new()),
+                collab_journal_changed: Arc::new(Notify::new()),
                 store: store.clone(),
                 actor_id: committed_session.actor_id,
                 cancel_tx: watch::channel(false).0,
@@ -2968,6 +2968,7 @@ impl MessengerEngine {
                     let _ = hb.join.await;
                 }
             }
+            collab::start_journal_drain(&rt, graphql_url.clone(), events.clone());
             if !spawn_outbox_worker(
                 &outbox_worker,
                 &outbox_notify,

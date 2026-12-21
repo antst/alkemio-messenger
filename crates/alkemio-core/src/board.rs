@@ -11,12 +11,15 @@ use alkemio_domain::{
     BoardCamera, BoardCommand, BoardFrame, BoardImageSize, BoardImageUpload, BoardMinimap,
     BoardPoint, BoardPointerButton, BoardPointerSample, BoardPointerTool, BoardRect,
     BoardSearchHit, CollabIdentity, CollabPhase, CollabStatus, DocumentId, DocumentIntent,
-    DomainError, DomainResult, MediaVariant,
+    DocumentKind, DomainError, DomainResult, MediaVariant,
 };
 use tokio::sync::watch;
 use uuid::Uuid;
 
-use crate::{ActiveRuntime, CoreEvent, CoreEventBus, MessengerEngine, collab::SqliteJournal};
+use crate::{
+    ActiveRuntime, CoreEvent, CoreEventBus, MessengerEngine,
+    collab::{RegisteredDocument, SqliteJournal},
+};
 
 pub(crate) struct BoardDocument {
     id: Uuid,
@@ -38,6 +41,10 @@ pub struct WhiteboardSession {
 }
 
 impl BoardDocument {
+    pub(crate) fn phase(&self) -> CollabPhase {
+        self.session.status().phase
+    }
+
     fn signal(&self) {
         if !self.pending.swap(true, Ordering::AcqRel) {
             self.events.send_for_session(
@@ -49,8 +56,12 @@ impl BoardDocument {
         }
     }
 
-    fn window(self: &Arc<Self>, runtime: &Arc<ActiveRuntime>) -> Option<Arc<WhiteboardSession>> {
-        let viewer = self.session.attach()?;
+    fn window(
+        self: &Arc<Self>,
+        runtime: &Arc<ActiveRuntime>,
+        identity: Option<CollabIdentity>,
+    ) -> Option<Arc<WhiteboardSession>> {
+        let viewer = self.session.attach_with_identity(identity)?;
         self.pending.store(false, Ordering::Release);
         self.signal();
         Some(Arc::new(WhiteboardSession {
@@ -369,6 +380,14 @@ impl WhiteboardSession {
         self.active()?;
         self.viewer.retry()
     }
+    pub fn discard_local_edits(&self) -> DomainResult<()> {
+        self.active()?;
+        self.viewer.discard_local_edits()
+    }
+    pub fn reload_saved(&self) -> DomainResult<()> {
+        self.active()?;
+        self.viewer.reload_saved()
+    }
     pub fn close(&self) -> DomainResult<()> {
         self.viewer.close()
     }
@@ -408,76 +427,14 @@ impl MessengerEngine {
         identity: Option<CollabIdentity>,
     ) -> DomainResult<Arc<WhiteboardSession>> {
         let runtime = self.require_runtime().await?;
-        let mut sessions = runtime.boards.lock().unwrap_or_else(|e| e.into_inner());
-        if *runtime.cancel_tx.borrow() {
-            return Err(account_changed());
-        }
-        if let Some(board) = sessions.get(&id).and_then(std::sync::Weak::upgrade) {
-            if board.intent == intent {
-                if let Some(view) = board.window(&runtime) {
-                    return Ok(view);
-                }
-            } else if board.session.status().phase != CollabPhase::Closed {
-                return Err(DomainError::Unavailable(
-                    "whiteboard already open with a different viewing intent".into(),
-                ));
-            }
-        }
-        let identity = match identity {
-            Some(identity) => identity,
-            None => CollabIdentity {
-                name: runtime
-                    .store
-                    .get_actor_profiles(&[runtime.actor_id])?
-                    .remove(&runtime.actor_id)
-                    .and_then(|profile| profile.display_name)
-                    .unwrap_or_default(),
-                color: "#5c7cfa".into(),
-            },
-        };
-        let session = BoardSession::open(
-            id,
-            intent,
-            &self.config.graphql_url,
-            runtime.collab_tokens.clone(),
-            Arc::new(SqliteJournal(runtime.store.clone())),
-            identity,
-            runtime.cancel_tx.subscribe(),
-        )?;
-        let board = Arc::new(BoardDocument {
-            id: Uuid::new_v4(),
-            document_id: id,
-            intent,
-            session,
-            pending: AtomicBool::new(false),
-            events: self.events.clone(),
-            epoch: runtime.session_epoch,
-        });
-        let view = board.window(&runtime).ok_or_else(account_changed)?;
-        sessions.insert(id, Arc::downgrade(&board));
-        let weak_runtime = Arc::downgrade(&runtime);
-        let mut changed = board.session.subscribe();
-        tokio::spawn(async move {
-            loop {
-                board.signal();
-                if board.session.status().phase == CollabPhase::Closed {
-                    if let Some(runtime) = weak_runtime.upgrade() {
-                        let mut sessions = runtime.boards.lock().unwrap_or_else(|e| e.into_inner());
-                        if sessions
-                            .get(&id)
-                            .is_some_and(|entry| entry.ptr_eq(&Arc::downgrade(&board)))
-                        {
-                            sessions.remove(&id);
-                        }
-                    }
-                    break;
-                }
-                if changed.changed().await.is_err() {
-                    break;
-                }
-            }
-        });
-        Ok(view)
+        let origin = self.config.graphql_url.clone();
+        let events = self.events.clone();
+        tokio::task::spawn_blocking(move || {
+            open_board_document(&runtime, &origin, &events, id, intent, identity, false)?
+                .ok_or_else(account_changed)
+        })
+        .await
+        .map_err(|_| DomainError::Unavailable("opening the whiteboard was interrupted".into()))?
     }
 
     pub async fn resolve_board_image_asset(
@@ -490,6 +447,119 @@ impl MessengerEngine {
     }
 }
 
+pub(crate) fn open_board_document(
+    runtime: &Arc<ActiveRuntime>,
+    origin: &url::Url,
+    events: &CoreEventBus,
+    id: DocumentId,
+    intent: DocumentIntent,
+    identity: Option<CollabIdentity>,
+    background: bool,
+) -> DomainResult<Option<Arc<WhiteboardSession>>> {
+    let identity = if background {
+        None
+    } else {
+        let identity = match identity {
+            Some(identity) => identity,
+            None => CollabIdentity {
+                name: runtime
+                    .store
+                    .get_actor_profiles(&[runtime.actor_id])?
+                    .remove(&runtime.actor_id)
+                    .and_then(|profile| profile.display_name)
+                    .unwrap_or_default(),
+                color: "#5c7cfa".into(),
+            },
+        };
+        Some(identity)
+    };
+    let mut sessions = runtime.documents.lock().unwrap_or_else(|e| e.into_inner());
+    if *runtime.cancel_tx.borrow() {
+        return Err(account_changed());
+    }
+    if let Some(existing) = sessions.get(&id).filter(|entry| entry.active()) {
+        if background {
+            return Ok(None);
+        }
+        if let RegisteredDocument::Whiteboard(document) = existing {
+            if let Some(board) = document.upgrade() {
+                if board.intent == intent {
+                    if let Some(window) = board.window(runtime, identity.clone()) {
+                        return Ok(Some(window));
+                    }
+                } else if !board.session.release_background() {
+                    return Err(DomainError::Unavailable(
+                        "whiteboard already open with a different viewing intent".into(),
+                    ));
+                }
+            }
+        } else {
+            return Err(DomainError::Unavailable(
+                "the document already has a memo session".into(),
+            ));
+        }
+    }
+    let store = Arc::new(SqliteJournal(
+        runtime.store.clone(),
+        DocumentKind::Whiteboard,
+    ));
+    let cancel = runtime.cancel_tx.subscribe();
+    let session = if background {
+        BoardSession::open_background(id, origin, runtime.collab_tokens.clone(), store, cancel)?
+    } else {
+        BoardSession::open(
+            id,
+            intent,
+            origin,
+            runtime.collab_tokens.clone(),
+            store,
+            identity.expect("interactive sessions have an identity"),
+            cancel,
+        )?
+    };
+    let board = Arc::new(BoardDocument {
+        id: Uuid::new_v4(),
+        document_id: id,
+        intent,
+        session,
+        pending: AtomicBool::new(false),
+        events: events.clone(),
+        epoch: runtime.session_epoch,
+    });
+    let view = if background {
+        None
+    } else {
+        board.window(runtime, None)
+    };
+    sessions.insert(id, RegisteredDocument::Whiteboard(Arc::downgrade(&board)));
+    let weak_runtime = Arc::downgrade(runtime);
+    let mut changed = board.session.subscribe();
+    tokio::spawn(async move {
+        let mut interactive = !background;
+        loop {
+            interactive |= board.session.has_windows();
+            if interactive {
+                board.signal();
+            }
+            if board.phase() == CollabPhase::Closed {
+                if let Some(runtime) = weak_runtime.upgrade() {
+                    let mut sessions = runtime.documents.lock().unwrap_or_else(|e| e.into_inner());
+                    if matches!(sessions.get(&id),Some(RegisteredDocument::Whiteboard(entry)) if entry.ptr_eq(&Arc::downgrade(&board)))
+                    {
+                        sessions.remove(&id);
+                    }
+                    runtime.collab_journal_changed.notify_one();
+                }
+                break;
+            }
+            if changed.changed().await.is_err() {
+                break;
+            }
+        }
+    });
+    Ok(view)
+}
+
 async fn route_board_pdf(
     status: CollabStatus,
     frame: Option<&str>,
@@ -499,7 +569,11 @@ async fn route_board_pdf(
 ) -> DomainResult<Vec<u8>> {
     if frame.is_none() && status.phase == CollabPhase::Live {
         if !status.view_only && status.has_unsaved_edits {
-            persist().await?;
+            match persist().await {
+                Ok(()) => {}
+                Err(DomainError::Unavailable(_) | DomainError::Network(_)) => return local().await,
+                Err(error) => return Err(error),
+            }
         }
         match canonical().await {
             Err(DomainError::Unavailable(_) | DomainError::Network(_)) => {}
@@ -724,6 +798,40 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn live_export_falls_back_when_the_save_confirmation_is_unavailable() {
+        for error in [
+            DomainError::Unavailable("fixture durability timeout".into()),
+            DomainError::Network("fixture connection lost".into()),
+        ] {
+            let pdf = route_board_pdf(
+                pdf_status(CollabPhase::Live),
+                None,
+                async || Err(error),
+                async || panic!("canonical export requires save confirmation"),
+                async || Ok(b"%PDF-1.4".to_vec()),
+            )
+            .await
+            .unwrap();
+            assert_eq!(pdf, b"%PDF-1.4");
+        }
+        for error in [
+            DomainError::NotFound("fixture missing document".into()),
+            DomainError::Forbidden("fixture denied document".into()),
+        ] {
+            let expected = error.to_string();
+            let result = route_board_pdf(
+                pdf_status(CollabPhase::Live),
+                None,
+                async || Err(error),
+                async || panic!("canonical export requires save confirmation"),
+                async || panic!("denied export must surface the error"),
+            )
+            .await;
+            assert_eq!(result.unwrap_err().to_string(), expected);
+        }
+    }
+
+    #[tokio::test]
     async fn whole_board_pdf_falls_back_only_for_transient_canonical_failures() {
         let saved = AtomicBool::new(false);
         for error in [
@@ -780,7 +888,7 @@ mod tests {
                 DocumentIntent::Edit,
                 &origin,
                 Arc::new(StaticTokenProvider::new("fixture-token")),
-                Arc::new(SqliteJournal(store)),
+                Arc::new(SqliteJournal(store, DocumentKind::Whiteboard)),
                 CollabIdentity {
                     name: "Fixture".into(),
                     color: "#222222".into(),
@@ -838,6 +946,13 @@ mod tests {
         );
         assert!(window.status().unwrap().has_unsaved_edits);
         assert_eq!(store.load_collab(id).unwrap().journal.len(), 1);
+        store
+            .set_collab_blocked(id, Some(alkemio_domain::CollabBanner::ContentRefused))
+            .unwrap();
+        window.discard_local_edits().unwrap();
+        let cleared = store.load_collab(id).unwrap();
+        assert!(cleared.journal.is_empty() && cleared.snapshot.is_none());
+        assert_eq!(store.collab_blocked(id).unwrap(), None);
         window.close().unwrap();
     }
 }

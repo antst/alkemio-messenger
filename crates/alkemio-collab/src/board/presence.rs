@@ -79,6 +79,15 @@ pub(crate) struct Presence {
 }
 
 impl Presence {
+    pub(crate) fn identity(&self) -> &CollabIdentity {
+        &self.identity
+    }
+
+    pub(crate) fn set_identity(&mut self, identity: CollabIdentity) {
+        self.identity = identity;
+        self.dirty = true;
+    }
+
     pub(crate) fn new(client: ClientID, identity: CollabIdentity) -> Self {
         Self {
             client,

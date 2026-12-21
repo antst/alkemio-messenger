@@ -373,6 +373,18 @@ pub struct BoardUiState {
     pub grid_enabled: bool,
     pub snap_enabled: bool,
     pub cursor_kind: BoardCursorKind,
+    #[uniffi(default = [])]
+    pub selected_ids: Vec<String>,
+    #[uniffi(default = None)]
+    pub selected_image_id: Option<String>,
+    #[uniffi(default = None)]
+    pub selected_image_crop: Option<BoardImageCrop>,
+    #[uniffi(default = None)]
+    pub selected_elbow_id: Option<String>,
+    #[uniffi(default = [])]
+    pub selected_elbow_interior_segments: Vec<u64>,
+    #[uniffi(default = [])]
+    pub selected_elbow_pinned_segments: Vec<u64>,
 }
 
 #[uniffi::remote(Record)]
@@ -600,6 +612,12 @@ impl FfiBoardSession {
     }
     pub fn retry(&self) -> Result<(), FfiError> {
         Ok(self.0.retry()?)
+    }
+    pub fn discard_local_edits(&self) -> Result<(), FfiError> {
+        Ok(self.0.discard_local_edits()?)
+    }
+    pub fn reload_saved(&self) -> Result<(), FfiError> {
+        Ok(self.0.reload_saved()?)
     }
     pub fn close_window(&self) -> Result<(), FfiError> {
         Ok(self.0.close()?)

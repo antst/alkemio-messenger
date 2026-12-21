@@ -14,7 +14,7 @@ use crate::protocol;
 
 use super::{
     BoardElement,
-    binding::{box_of, linear_points, set_points},
+    binding::{box_of, linear_points, set_points, world_point},
     edit::Edit,
     geometry,
     hit::{center, inflate, point, rect, translate},
@@ -220,21 +220,27 @@ struct Pin {
     heading: Heading,
 }
 
-fn pins(arrow: &BoardElement, delta: BoardPoint) -> Vec<(usize, Pin)> {
-    let origin = position(arrow);
-    let angle = arrow.number("angle", 0.);
-    let pivot = center(box_of(arrow));
-    let resolve = |[x, y]: [f64; 2]| {
-        let world = super::hit::rotate(translate(origin, x, y), pivot, angle);
-        translate(world, delta.x, delta.y)
-    };
-    let mut pins: Vec<_> = arrow
+fn stored_segments(arrow: &BoardElement) -> Vec<Segment> {
+    let mut segments: Vec<Segment> = arrow
         .value("fixedSegments")
         .and_then(Value::as_array)
         .into_iter()
         .flatten()
-        .filter_map(|raw| {
-            let segment: Segment = serde_json::from_value(raw.clone()).ok()?;
+        .filter_map(|raw| serde_json::from_value(raw.clone()).ok())
+        .collect();
+    segments.sort_by_key(|segment| segment.index);
+    segments.dedup_by_key(|segment| segment.index);
+    segments
+}
+
+fn pins(arrow: &BoardElement, delta: BoardPoint) -> Vec<(usize, Pin)> {
+    let resolve = |raw| {
+        let p = world_point(arrow, raw);
+        translate(p, delta.x, delta.y)
+    };
+    stored_segments(arrow)
+        .into_iter()
+        .filter_map(|segment| {
             let start = resolve(segment.start);
             let end = resolve(segment.end);
             let heading = Heading::between(start, end)?;
@@ -247,14 +253,22 @@ fn pins(arrow: &BoardElement, delta: BoardPoint) -> Vec<(usize, Pin)> {
                 },
             ))
         })
-        .collect();
-    pins.sort_by_key(|(index, _)| *index);
-    pins.dedup_by_key(|(index, _)| *index);
-    pins
+        .collect()
 }
 
-fn position(element: &BoardElement) -> BoardPoint {
-    point(element.number("x", 0.), element.number("y", 0.))
+/// Report the same interior orthogonal spans that can be pinned by set_pin.
+pub(super) fn inspect_segments(arrow: &BoardElement) -> (Vec<u64>, Vec<u64>) {
+    let points = linear_points(arrow);
+    let valid = (2..points.len().saturating_sub(1))
+        .filter(|&index| Heading::between(points[index - 1], points[index]).is_some())
+        .map(|index| index as u64)
+        .collect::<Vec<_>>();
+    let pinned = stored_segments(arrow)
+        .into_iter()
+        .map(|segment| segment.index as u64)
+        .filter(|index| valid.binary_search(index).is_ok())
+        .collect();
+    (valid, pinned)
 }
 
 pub(super) fn set_pin(
@@ -268,47 +282,37 @@ pub(super) fn set_pin(
     if index <= 1 || index >= points.len().saturating_sub(1) {
         return Err(protocol("only interior elbow segments can be pinned"));
     }
-    let start = points[index - 1];
-    let end = points[index];
-    let heading = Heading::between(start, end)
-        .ok_or_else(|| protocol("only orthogonal elbow segments can be pinned"))?;
-    let old = pins(arrow, point(0., 0.));
-    if old.iter().any(|(i, _)| *i == index) == pinned {
+    if Heading::between(points[index - 1], points[index]).is_none() {
+        return Err(protocol("only orthogonal elbow segments can be pinned"));
+    }
+    let mut segments = stored_segments(arrow);
+    if segments.iter().any(|segment| segment.index == index) == pinned {
         return Ok(());
     }
-    let mut next = old;
-    next.retain(|(i, _)| *i != index);
     if pinned {
-        next.push((
+        // Store the original local endpoints. Rotating to world and back
+        // risks losing orthogonality or shifting a nonzero first point.
+        let local = arrow.points();
+        segments.push(Segment {
+            start: local[index - 1],
+            end: local[index],
             index,
-            Pin {
-                start,
-                end,
-                heading,
-            },
-        ));
-        next.sort_by_key(|(i, _)| *i);
-        // Pin the segment the user sees, without moving any geometry.
-        let origin = position(arrow);
-        let pivot = center(box_of(arrow));
-        let angle = arrow.number("angle", 0.);
-        let fixed: Vec<_> = next
-            .into_iter()
-            .map(|(index, mut pin)| {
-                pin.start = super::hit::rotate(pin.start, pivot, -angle);
-                pin.end = super::hit::rotate(pin.end, pivot, -angle);
-                relative(pin, index, origin)
-            })
-            .collect();
-        edit.set(&arrow.id, "fixedSegments", json!(fixed));
+        });
+        segments.sort_by_key(|segment| segment.index);
+        edit.set(&arrow.id, "fixedSegments", json!(segments));
     } else {
+        let next = pins(arrow, point(0., 0.))
+            .into_iter()
+            .filter(|(i, _)| *i != index)
+            .map(|(_, pin)| pin)
+            .collect();
         write_route(
             edit,
             &arrow.id,
             Some(arrow),
             obstacles,
             [points[0], *points.last().unwrap()],
-            next.into_iter().map(|(_, pin)| pin).collect(),
+            next,
         );
     }
     Ok(())
@@ -958,6 +962,43 @@ impl Grid {
 mod tests {
     use super::*;
     use crate::board::Board;
+
+    #[test]
+    fn pin_endpoints_use_element_origin_even_if_first_point_is_offset() {
+        for angle in [0., std::f64::consts::FRAC_PI_2] {
+            let arrow = BoardElement {
+                id: "arrow".into(),
+                fields: [
+                    ("type".into(), json!("arrow")),
+                    ("elbowed".into(), json!(true)),
+                    ("x".into(), json!(100.)),
+                    ("y".into(), json!(200.)),
+                    ("width".into(), json!(90.)),
+                    ("height".into(), json!(40.)),
+                    ("angle".into(), json!(angle)),
+                    (
+                        "points".into(),
+                        json!([[15., 10.], [45., 10.], [45., 50.], [105., 50.]]),
+                    ),
+                ]
+                .into(),
+                bound_elements: Default::default(),
+            };
+            let mut edit = Edit::default();
+            let scene = Scene::default();
+            let base = Edit::default();
+            let obstacles = Obstacles::new(&scene, &base);
+            set_pin(&mut edit, &arrow, &obstacles, 2, true).unwrap();
+            let pinned = edit.project(&arrow).unwrap();
+            let [(_, pin)] = pins(&pinned, point(0., 0.))
+                .try_into()
+                .unwrap_or_else(|_| panic!("expected one pin"));
+            let points = linear_points(&arrow);
+            assert_eq!([pin.start, pin.end], [points[1], points[2]]);
+            assert_eq!(stored_segments(&pinned)[0].start, [45., 10.]);
+            assert_eq!(stored_segments(&pinned)[0].end, [45., 50.]);
+        }
+    }
 
     fn shape(board: &mut Board, id: &str, x: f64, y: f64, width: f64, height: f64) {
         board

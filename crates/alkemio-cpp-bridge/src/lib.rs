@@ -1607,6 +1607,12 @@ pub mod ffi {
         pub grid_enabled: bool,
         pub snap_enabled: bool,
         pub cursor_kind: CppBoardCursorKind,
+        pub selected_ids: Vec<String>,
+        pub selected_image_id: CppOptionalString,
+        pub selected_image_crop: CppOptionalBoardImageCrop,
+        pub selected_elbow_id: CppOptionalString,
+        pub selected_elbow_interior_segments: Vec<u64>,
+        pub selected_elbow_pinned_segments: Vec<u64>,
     }
 
     #[derive(Debug, Clone, Default)]
@@ -1721,6 +1727,12 @@ pub mod ffi {
         pub height: f64,
         pub natural_width: f64,
         pub natural_height: f64,
+    }
+
+    #[derive(Debug, Clone, Copy, Default)]
+    pub struct CppOptionalBoardImageCrop {
+        pub has_value: bool,
+        pub value: CppBoardImageCrop,
     }
 
     #[derive(Debug, Clone)]
@@ -1942,6 +1954,8 @@ pub mod ffi {
             size: CppBoardImageSize,
         ) -> CppStringResult;
         fn park(self: &CppBoardSession) -> CppUnitResult;
+        fn discard_local_edits(self: &CppBoardSession) -> CppUnitResult;
+        fn reload_saved(self: &CppBoardSession) -> CppUnitResult;
         fn retry(self: &CppBoardSession) -> CppUnitResult;
         fn close(self: &CppBoardSession) -> CppUnitResult;
 

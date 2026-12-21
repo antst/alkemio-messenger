@@ -23,7 +23,10 @@ use crate::{
     board::{Board, editor::Editor, presence::Presence, scene::Scene},
     net::{self, Connection, ConnectionState, Incoming, Outgoing, Transport},
     protocol,
-    session::{Barrier, SAVE_DEBOUNCE, append_pending, capture_updates, send_pending},
+    session::{
+        Barrier, SAVE_DEBOUNCE, append_pending, capture_updates, connection_from_journal,
+        drain_identity, record_blocked, send_pending,
+    },
     wire::{self, Frame},
 };
 
@@ -43,7 +46,6 @@ struct Shared {
     state: Mutex<State>,
     store: Arc<dyn JournalStore>,
     id: DocumentId,
-    identity: CollabIdentity,
 }
 struct State {
     connection: Connection,
@@ -55,6 +57,7 @@ struct State {
     admitted: Option<bool>,
     read_reason: Option<CollabBanner>,
     cached_writable: bool,
+    was_editable: bool,
     pending: VecDeque<(u64, Vec<u8>)>,
     volatile: Option<Vec<u8>>,
     sent: Option<u64>,
@@ -98,6 +101,38 @@ impl BoardSession {
         identity: CollabIdentity,
         cancel: watch::Receiver<bool>,
     ) -> DomainResult<Self> {
+        Self::open_mode(id, intent, origin, tokens, store, Some(identity), cancel)
+    }
+
+    pub fn open_background(
+        id: DocumentId,
+        origin: &Url,
+        tokens: Arc<dyn TokenProvider>,
+        store: Arc<dyn JournalStore>,
+        cancel: watch::Receiver<bool>,
+    ) -> DomainResult<Self> {
+        Self::open_mode(
+            id,
+            DocumentIntent::Edit,
+            origin,
+            tokens,
+            store,
+            None,
+            cancel,
+        )
+    }
+
+    fn open_mode(
+        id: DocumentId,
+        intent: DocumentIntent,
+        origin: &Url,
+        tokens: Arc<dyn TokenProvider>,
+        store: Arc<dyn JournalStore>,
+        identity: Option<CollabIdentity>,
+        cancel: watch::Receiver<bool>,
+    ) -> DomainResult<Self> {
+        let connection = connection_from_journal(&*store, id, intent, identity.is_none())?;
+        let identity = identity.unwrap_or_else(drain_identity);
         let endpoint = net::endpoint(origin, id, "whiteboard", intent)?;
         let board = Board::default();
         let stored = store.load(id)?;
@@ -109,7 +144,7 @@ impl BoardSession {
         for (_, update) in &pending {
             board.apply(update)?;
         }
-        let presence = Presence::new(board.doc.client_id(), identity.clone());
+        let presence = Presence::new(board.doc.client_id(), identity);
         let mut scene = Scene::default();
         scene.refresh(&board);
         let shared = Arc::new(Shared {
@@ -117,9 +152,8 @@ impl BoardSession {
             changed: watch::channel(0).0,
             store,
             id,
-            identity,
             state: Mutex::new(State {
-                connection: Connection::default(),
+                connection,
                 board,
                 scene,
                 presence,
@@ -128,6 +162,7 @@ impl BoardSession {
                 admitted: None,
                 read_reason: None,
                 cached_writable: stored.writable,
+                was_editable: stored.writable && intent == DocumentIntent::Edit,
                 pending,
                 volatile: None,
                 sent: None,
@@ -152,12 +187,26 @@ impl BoardSession {
         Ok(Self(shared))
     }
 
+    pub fn release_background(&self) -> bool {
+        self.0.release_background()
+    }
+
     pub fn attach(&self) -> Option<BoardViewer> {
+        self.attach_with_identity(None)
+    }
+
+    pub fn attach_with_identity(&self, identity: Option<CollabIdentity>) -> Option<BoardViewer> {
         let mut state = self.0.lock();
         if state.connection.phase == CollabPhase::Closed {
             return None;
         }
         state.connection.closing = false;
+        if state.connection.background
+            && let Some(identity) = identity
+        {
+            state.presence.set_identity(identity);
+        }
+        state.connection.background = false;
         if state.connection.phase == CollabPhase::Draining {
             state.connection.phase = CollabPhase::Live;
         }
@@ -169,6 +218,10 @@ impl BoardSession {
             shared: self.0.clone(),
             id,
         })
+    }
+
+    pub fn has_windows(&self) -> bool {
+        !self.0.lock().views.is_empty()
     }
 
     pub fn subscribe(&self) -> watch::Receiver<u64> {
@@ -319,10 +372,38 @@ impl BoardViewer {
         samples: &[BoardPointerSample],
         camera: BoardCamera,
     ) -> DomainResult<()> {
+        if samples
+            .iter()
+            .any(|sample| !sample.predicted && sample.phase == BoardPointerPhase::Cancel)
+        {
+            let handled = self.with(|state| {
+                if state.editable()
+                    && !samples
+                        .iter()
+                        .all(|sample| sample.predicted || sample.phase == BoardPointerPhase::Cancel)
+                {
+                    return Ok(false);
+                }
+                state
+                    .views
+                    .get_mut(&self.id)
+                    .unwrap()
+                    .editor
+                    .clear_gesture();
+                state.presence.pointer(None);
+                self.shared.signal();
+                self.shared.notify.notify_one();
+                Ok(true)
+            })?;
+            if handled {
+                return Ok(());
+            }
+        }
         let commit = samples
             .iter()
             .any(|sample| !sample.predicted && sample.phase == BoardPointerPhase::Up);
         self.mutate(commit, |state, editor, now| {
+            state.was_editable = true;
             let result =
                 editor.pointer_batch(&mut state.board, &mut state.scene, samples, camera, now);
             if let Some(origin) = editor.take_pan() {
@@ -406,6 +487,7 @@ impl BoardViewer {
                 state.volatile = Some(update);
             }
             let stored = self.shared.journal(state);
+            state.clear_disabled_gestures();
             self.shared.signal();
             self.shared.notify.notify_one();
             stored?;
@@ -464,7 +546,7 @@ impl BoardViewer {
         }
         self.with(|state|{
             state.require_live_writer()?;
-            let identity=&self.shared.identity;
+            let identity=state.presence.identity();
             let reaction=json!({"type":"EMOJI_REACTION","payload":{"emoji":emoji,"x":x,"y":y,"senderName":identity.name,"color":identity.color}});
             self.shared.event(state,reaction);
             self.shared.notify.notify_one();
@@ -482,7 +564,7 @@ impl BoardViewer {
                 next: now + TIMER_TICK,
             });
             self.shared
-                .event(state, self.shared.timer(duration_secs, true));
+                .event(state, Shared::timer(state, duration_secs, true));
             self.shared.notify.notify_one();
             Ok(())
         })
@@ -492,7 +574,7 @@ impl BoardViewer {
         self.with(|state| {
             state.require_live_writer()?;
             state.timer = None;
-            self.shared.event(state, self.shared.timer(0, false));
+            self.shared.event(state, Shared::timer(state, 0, false));
             self.shared.notify.notify_one();
             Ok(())
         })
@@ -586,9 +668,78 @@ impl BoardViewer {
 
     pub fn retry(&self) -> DomainResult<()> {
         self.with(|state| {
+            if state.connection.phase == CollabPhase::Ended
+                && state
+                    .connection
+                    .banner
+                    .is_some_and(|banner| banner != CollabBanner::Unavailable)
+            {
+                return Err(DomainError::Unavailable(
+                    "reload the saved whiteboard to recover this session".into(),
+                ));
+            }
             self.shared.journal(state)?;
+            if state.connection.phase == CollabPhase::Ended {
+                self.shared.store.set_blocked(self.shared.id, None)?;
+            }
             state.connection.retry += 1;
+            state.connection.phase = CollabPhase::Connecting;
             state.connection.banner = None;
+            self.shared.notify.notify_one();
+            self.shared.signal();
+            Ok(())
+        })
+    }
+
+    /// Forget the local journal and cached snapshot and leave the room.
+    /// The window can be closed or explicitly reloaded afterwards.
+    pub fn discard_local_edits(&self) -> DomainResult<()> {
+        self.reset_local(false)
+    }
+
+    /// Drop the local recovery copy and connect with an empty state vector.
+    pub fn reload_saved(&self) -> DomainResult<()> {
+        self.reset_local(true)
+    }
+
+    fn reset_local(&self, reconnect: bool) -> DomainResult<()> {
+        self.with(|state| {
+            if state.intent == DocumentIntent::View && (!reconnect || state.has_edits()) {
+                return Err(DomainError::Forbidden(
+                    "open the whiteboard for editing to recover local changes".into(),
+                ));
+            }
+            // The snapshot may already contain journaled edits. Clear both
+            // under the store's transaction before the next handshake.
+            self.shared.store.discard(self.shared.id)?;
+            state.disconnected();
+            state.board = Board::default();
+            state.scene.refresh(&state.board);
+            state.presence = Presence::new(
+                state.board.doc.client_id(),
+                state.presence.identity().clone(),
+            );
+            state.pending.clear();
+            state.volatile = None;
+            state.restored_through = None;
+            state.restored_until = None;
+            state.checkpoint = None;
+            state.cached_writable = false;
+            state.save = CollabSaveState::Unconfirmed;
+            for view in state.views.values_mut() {
+                let viewport = view.viewport;
+                *view = Cursor {
+                    viewport,
+                    ..Cursor::default()
+                };
+            }
+            state.connection.banner = None;
+            state.connection.phase = if reconnect {
+                CollabPhase::Connecting
+            } else {
+                CollabPhase::Ended
+            };
+            state.connection.retry += 1;
             self.shared.notify.notify_one();
             self.shared.signal();
             Ok(())
@@ -658,6 +809,17 @@ impl State {
                 _ => false,
             }
     }
+    fn clear_disabled_gestures(&mut self) {
+        let editable = self.editable();
+        if self.was_editable && !editable {
+            for view in self.views.values_mut() {
+                view.editor.clear_gesture();
+            }
+            self.presence.pointer(None);
+        }
+        self.was_editable = editable;
+    }
+
     fn status(&self) -> CollabStatus {
         CollabStatus {
             phase: self.connection.phase,
@@ -735,7 +897,11 @@ impl ConnectionState for State {
             .chain(self.restored_until)
     }
     fn leave(&self) -> Vec<Vec<u8>> {
-        self.presence.leave().into_iter().collect()
+        if self.connection.background {
+            Vec::new()
+        } else {
+            self.presence.leave().into_iter().collect()
+        }
     }
 }
 
@@ -747,8 +913,8 @@ impl Shared {
         }
         state.events.push_back(event);
     }
-    fn timer(&self, seconds: u32, active: bool) -> Value {
-        json!({"type":"COUNTDOWN_TIMER","payload":{"remainingSeconds":seconds,"startedBy":self.identity.name,"active":active}})
+    fn timer(state: &State, seconds: u32, active: bool) -> Value {
+        json!({"type":"COUNTDOWN_TIMER","payload":{"remainingSeconds":seconds,"startedBy":state.presence.identity().name,"active":active}})
     }
     fn journal(&self, state: &mut State) -> DomainResult<()> {
         match append_pending(
@@ -847,6 +1013,27 @@ impl Transport for Shared {
     fn changed(&self) -> &watch::Sender<u64> {
         &self.changed
     }
+    fn state_changed(&self, state: &mut State) {
+        state.clear_disabled_gestures();
+    }
+    fn ended(&self, state: &mut State, banner: CollabBanner) -> bool {
+        let failure = match banner {
+            CollabBanner::DocumentDeleted => {
+                Some(DomainError::NotFound("the whiteboard was deleted".into()))
+            }
+            CollabBanner::AccessChangedWithLocalEdits => Some(DomainError::Forbidden(
+                "whiteboard editing is no longer allowed".into(),
+            )),
+            _ => None,
+        };
+        if let Some(error) = failure {
+            for (_, reply) in state.waiters.drain(..) {
+                let _ = reply.send(Err(error.clone()));
+            }
+        }
+        record_blocked(&*self.store, self.id, !state.pending.is_empty(), banner)
+    }
+
     fn signal_incoming(&self) {}
 
     fn handle(&self, state: &mut State, frame: Frame) -> DomainResult<Incoming> {
@@ -882,7 +1069,10 @@ impl Transport for Shared {
                 Err(protocol("whiteboard sync before admission"))
             }
             Frame::Sync(SyncMessage::SyncStep1(vector)) => {
-                if state.admitted != Some(true) || state.volatile.is_some() {
+                if state.admitted != Some(true)
+                    || state.volatile.is_some()
+                    || state.connection.background && !state.has_edits()
+                {
                     return Ok(Incoming::Send(wire::EMPTY_SYNC_STEP_2.to_vec()));
                 }
                 let update = state
@@ -900,11 +1090,18 @@ impl Transport for Shared {
                         && state.admitted == Some(false)
                         && state.has_edits()
                     {
+                        if state.connection.background
+                            && state.read_reason == Some(CollabBanner::SingleEditor)
+                        {
+                            return Ok(Incoming::Reconnect);
+                        }
                         return Ok(Incoming::End(CollabBanner::AccessChangedWithLocalEdits));
                     }
                     state.connection.phase = CollabPhase::Live;
                     if state.admitted == Some(true)
-                        && (state.has_edits() || state.save == CollabSaveState::Unconfirmed)
+                        && (state.has_edits()
+                            || state.save == CollabSaveState::Unconfirmed
+                                && !state.connection.background)
                     {
                         state.due = Some(Instant::now());
                     }
@@ -1041,15 +1238,16 @@ impl Transport for Shared {
                 } else {
                     timer.next = now + TIMER_TICK;
                 }
-                self.event(state, self.timer(seconds, true));
+                self.event(state, Self::timer(state, seconds, true));
             }
             if state.connection.closing && state.timer.take().is_some() {
-                self.event(state, self.timer(0, false));
+                self.event(state, Self::timer(state, 0, false));
             }
             frames.extend(state.events.drain(..).map(|event| wire::ephemeral(&event)));
         }
-        let close =
-            state.connection.closing && (!write || !state.has_edits() && state.barrier.is_none());
+        let close = state.connection.closing
+            && (!write || !state.has_edits() && state.barrier.is_none())
+            || state.connection.background && !state.has_edits() && state.barrier.is_none();
         if state.checkpoint.is_some_and(|at| close || at <= now) {
             self.checkpoint(state, None)?;
         }
@@ -1063,7 +1261,9 @@ impl Transport for Shared {
             if changed {
                 self.signal();
             }
-            frames.extend(state.presence.frame(renew));
+            if !state.connection.background {
+                frames.extend(state.presence.frame(renew));
+            }
         }
         Ok(Outgoing { frames, close })
     }

@@ -36,6 +36,7 @@ struct MemoryState {
     document: StoredDocument,
     sequence: u64,
     checkpoints: usize,
+    blocked: Option<CollabBanner>,
 }
 
 impl JournalStore for MemoryStore {
@@ -83,6 +84,18 @@ impl JournalStore for MemoryStore {
         state.document.snapshot = None;
         state.document.journal.clear();
         state.document.writable = false;
+        state.blocked = None;
+        Ok(())
+    }
+
+    fn blocked(&self, id: DocumentId) -> DomainResult<Option<CollabBanner>> {
+        assert_eq!(id, ID);
+        Ok(self.0.lock().unwrap().blocked)
+    }
+
+    fn set_blocked(&self, id: DocumentId, banner: Option<CollabBanner>) -> DomainResult<()> {
+        assert_eq!(id, ID);
+        self.0.lock().unwrap().blocked = banner;
         Ok(())
     }
 }
@@ -1092,4 +1105,218 @@ async fn whiteboard_explicit_persist_waits_for_the_covering_reply() {
     assert!(store.load(ID).unwrap().journal.is_empty());
     assert_eq!(view.status().unwrap().save, CollabSaveState::Saved);
     view.close().unwrap();
+}
+
+#[tokio::test]
+async fn whiteboard_discard_and_reload_replace_the_unsaveable_document_for_all_windows() {
+    use alkemio_domain::*;
+    let (listener, origin) = listen().await;
+    let store = Arc::new(MemoryStore::default());
+    store.0.lock().unwrap().document.writable = true;
+    let cancel = watch::channel(false).0;
+    let session = edit_board(&origin, store.clone(), &cancel);
+    let first = session.attach().unwrap();
+    let second = session.attach().unwrap();
+    board_rectangle(&first);
+    let before = second.take_frame(None).unwrap();
+    assert_eq!(before.upserts.len(), 1);
+    let mut ws = accept_for(&listener, "type=whiteboard").await;
+    assert_eq!(
+        handshake(&mut ws, "read", "no-edit-permission", &[0, 0]).await,
+        [0, 1, 2, 0, 0]
+    );
+    board_status(&session, |s| {
+        s.banner == Some(CollabBanner::AccessChangedWithLocalEdits)
+    })
+    .await;
+    assert_eq!(
+        store.blocked(ID).unwrap(),
+        Some(CollabBanner::AccessChangedWithLocalEdits)
+    );
+    assert!(store.load(ID).unwrap().snapshot.is_some());
+
+    first.discard_local_edits().unwrap();
+    let rows = store.load(ID).unwrap();
+    assert!(rows.snapshot.is_none() && rows.journal.is_empty());
+    assert_eq!(store.blocked(ID).unwrap(), None);
+    assert!(!first.status().unwrap().has_unsaved_edits);
+    let empty = second.take_frame(Some(before.rev)).unwrap();
+    assert!(empty.full && empty.upserts.is_empty());
+
+    first.reload_saved().unwrap();
+    let mut ws = accept_for(&listener, "type=whiteboard").await;
+    assert_eq!(
+        handshake(
+            &mut ws,
+            "write",
+            "",
+            include_bytes!("fixtures/board-viewer.v1")
+        )
+        .await,
+        [0, 1, 2, 0, 0]
+    );
+    let barrier = request(&mut ws).await;
+    control(&mut ws, json!({"kind":"persisted","requestId":barrier})).await;
+    board_status(&session, |s| s.save == CollabSaveState::Saved).await;
+    let authoritative = second.take_frame(None).unwrap();
+    assert!(authoritative.upserts.iter().any(|item| item.id == "rect"));
+    assert!(
+        authoritative
+            .upserts
+            .iter()
+            .all(|item| item.id != before.upserts[0].id)
+    );
+    assert!(store.load(ID).unwrap().journal.is_empty());
+}
+
+#[tokio::test]
+async fn losing_editability_removes_lifted_items_before_disabled_cancel() {
+    use alkemio_domain::*;
+    let (listener, origin) = listen().await;
+    let store = Arc::new(MemoryStore::default());
+    store.0.lock().unwrap().document.writable = true;
+    let cancel = watch::channel(false).0;
+    let session = edit_board(&origin, store.clone(), &cancel);
+    let view = session.attach().unwrap();
+    view.command(BoardCommand::SetTool {
+        tool: BoardTool::Draw,
+    })
+    .unwrap();
+    let sample = |phase, x| BoardPointerSample {
+        position: BoardPoint { x, y: x },
+        phase,
+        device: BoardPointerDevice::Pen,
+        modifiers: BoardModifiers::default(),
+        pressure: 0.5,
+        predicted: false,
+        click_count: 1,
+    };
+    let camera = BoardCamera {
+        origin: BoardPoint { x: 0., y: 0. },
+        zoom: 1.,
+    };
+    view.pointer_batch(
+        &[
+            sample(BoardPointerPhase::Down, 5.),
+            sample(BoardPointerPhase::Move, 25.),
+        ],
+        camera,
+    )
+    .unwrap();
+    let preview = view.take_frame(None).unwrap();
+    assert!(
+        preview
+            .upserts
+            .iter()
+            .any(|item| item.layer == BoardLayer::Lifted)
+    );
+    let mut ws = accept_for(&listener, "type=whiteboard").await;
+    handshake(&mut ws, "read", "no-edit-permission", &[0, 0]).await;
+    board_status(&session, |s| s.phase == CollabPhase::Live && !s.editable).await;
+    let after = view.take_frame(Some(preview.rev)).unwrap();
+    assert!(after.upserts.is_empty());
+    let retained = view.take_frame(None).unwrap();
+    assert!(retained.upserts.is_empty());
+    assert!(matches!(
+        view.pointer_batch(&[sample(BoardPointerPhase::Up, 25.)], camera),
+        Err(DomainError::Forbidden(_))
+    ));
+    for _ in 0..2 {
+        view.pointer_batch(&[sample(BoardPointerPhase::Cancel, 25.)], camera)
+            .unwrap();
+    }
+    assert!(store.load(ID).unwrap().journal.is_empty());
+}
+
+#[tokio::test]
+async fn closed_memo_and_whiteboard_replay_after_connectivity_returns() {
+    use alkemio_collab::{BoardSession, board::Board};
+    enum Drain {
+        Memo(DocumentSession),
+        Board(BoardSession),
+    }
+    for kind in ["memo", "whiteboard"] {
+        let (listener, origin) = listen().await;
+        let addr = listener.local_addr().unwrap();
+        drop(listener);
+        let store = Arc::new(MemoryStore::default());
+        store.0.lock().unwrap().document.writable = true;
+        let cancel = watch::channel(false).0;
+        let drain = if kind == "memo" {
+            store.checkpoint(ID, FIXTURE, true, None).unwrap();
+            let session = open(&origin, store.clone(), &cancel);
+            insert(&session, "pending memo");
+            session.close().unwrap();
+            wait_for(&session, |s| s.phase == CollabPhase::Closed).await;
+            drop(session);
+            Drain::Memo(
+                DocumentSession::open_background(
+                    ID,
+                    &origin,
+                    Arc::new(StaticTokenProvider::new("fixture-bearer")),
+                    store.clone(),
+                    cancel.subscribe(),
+                )
+                .unwrap(),
+            )
+        } else {
+            let session = edit_board(&origin, store.clone(), &cancel);
+            let view = session.attach().unwrap();
+            board_rectangle(&view);
+            view.close().unwrap();
+            board_status(&session, |s| s.phase == CollabPhase::Closed).await;
+            drop(session);
+            Drain::Board(
+                BoardSession::open_background(
+                    ID,
+                    &origin,
+                    Arc::new(StaticTokenProvider::new("fixture-bearer")),
+                    store.clone(),
+                    cancel.subscribe(),
+                )
+                .unwrap(),
+            )
+        };
+        match &drain {
+            Drain::Memo(s) => wait_for(s, |s| s.phase == CollabPhase::Offline).await,
+            Drain::Board(s) => board_status(s, |s| s.phase == CollabPhase::Offline).await,
+        }
+        assert_eq!(store.load(ID).unwrap().journal.len(), 1);
+        let listener = TcpListener::bind(addr).await.unwrap();
+        let mut ws = accept_for(&listener, &format!("type={kind}")).await;
+        let reply = handshake(&mut ws, "write", "", &[0, 0]).await;
+        let yrs::sync::Message::Sync(SyncMessage::SyncStep2(update)) =
+            yrs::sync::Message::decode_v1(&reply).unwrap()
+        else {
+            panic!("expected journal replay in SyncStep2");
+        };
+        if kind == "memo" {
+            let mut memo = Memo::default();
+            memo.apply(&update).unwrap();
+            assert!(memo.markdown().contains("pending memo"));
+        } else {
+            let board = Board::default();
+            board.apply(&update).unwrap();
+            assert_eq!(board.elements().len(), 1);
+        }
+        let bytes = data(&mut ws).await;
+        assert_eq!(
+            bytes[0], 4,
+            "a headless session does not announce awareness"
+        );
+        let barrier: Value = serde_json::from_slice(&bytes[1..]).unwrap();
+        assert_eq!(store.load(ID).unwrap().journal.len(), 1);
+        control(
+            &mut ws,
+            json!({"kind":"persisted","requestId":barrier["requestId"]}),
+        )
+        .await;
+        match &drain {
+            Drain::Memo(s) => wait_for(s, |s| s.phase == CollabPhase::Closed).await,
+            Drain::Board(s) => board_status(s, |s| s.phase == CollabPhase::Closed).await,
+        }
+        let rows = store.load(ID).unwrap();
+        assert!(rows.journal.is_empty());
+        assert!(rows.snapshot.is_some());
+    }
 }
