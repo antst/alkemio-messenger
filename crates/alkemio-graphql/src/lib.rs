@@ -781,7 +781,7 @@ impl AlkemioGraphqlClient {
             query.push_str(") { readMeta(ids: $ids) { id meta { displayName } }");
             for idx in 0..chunk.len() {
                 query.push_str(&format!(
-                    " n{idx}: node(id: $n{idx}) {{ __typename ... on Actor {{ url }} ... on Space {{ url about {{ displayName }} }} ... on Document {{ id docType engine url about {{ displayName }} }} ... on Post {{ url about {{ displayName }} content {{ __typename ... on DocumentContent {{ document {{ id docType engine url about {{ displayName }} }} }} }} }} }}"
+                    " n{idx}: node(id: $n{idx}) {{ __typename ... on Actor {{ url }} ... on Space {{ url about {{ displayName }} }} ... on Document {{ id docType engine url docAbout: about {{ displayName }} }} ... on Post {{ url about {{ displayName }} content {{ __typename ... on DocumentContent {{ document {{ id docType engine url about {{ displayName }} }} }} }} }} }}"
                 ));
             }
             query.push_str(" }");
@@ -835,6 +835,7 @@ impl AlkemioGraphqlClient {
                 }
                 let node_about_name = node
                     .get("about")
+                    .or_else(|| node.get("docAbout"))
                     .and_then(|a| trimmed_non_empty(a.get("displayName")));
                 if entry.display_name.is_none()
                     && let Some(name) = node_about_name
@@ -1564,6 +1565,7 @@ fn parse_resolved_notification_document(
     };
     let title = doc
         .get("about")
+        .or_else(|| doc.get("docAbout"))
         .and_then(|a| trimmed_non_empty(a.get("displayName")))
         .or(fallback_title)
         .map(str::to_string);

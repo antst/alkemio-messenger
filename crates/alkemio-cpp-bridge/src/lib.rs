@@ -432,6 +432,7 @@ pub mod ffi {
         pub browser_url: String,
         pub has_document_target: bool,
         pub document_id: String,
+        /// Only meaningful when `has_document_target` is `true` (defaults to `Memo` otherwise).
         pub document_kind: CppDocumentKind,
         pub document_title: String,
         pub document_url: String,

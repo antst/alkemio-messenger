@@ -669,7 +669,11 @@ async fn graphql_resolve_notification_refs_resolves_yjs_documents_and_filters_no
         assert_eq!(req.auth.as_deref(), Some("Bearer gql-jwt-docs"));
         let body: Value = serde_json::from_str(&req.body).unwrap_or_default();
         let query = body["query"].as_str().unwrap_or("");
-        assert!(query.contains("... on Document { id docType engine url about { displayName } }"));
+        assert!(
+            query.contains(
+                "... on Document { id docType engine url docAbout: about { displayName } }"
+            )
+        );
         assert!(query.contains("... on DocumentContent { document { id docType engine url about { displayName } } }"));
 
         (
@@ -714,14 +718,16 @@ async fn graphql_resolve_notification_refs_resolves_yjs_documents_and_filters_no
                             }
                         }
                     },
-                    // Standalone Document with own about & url
+                    // Standalone Document with own aliased docAbout & url (avoids GraphQL
+                    // OverlappingFieldsCanBeMerged conflict between Document.about: About and
+                    // Space.about / Post.about: About!)
                     "n2": {
                         "__typename": "Document",
                         "id": standalone_doc_id.to_string(),
                         "docType": "RICHTEXT",
                         "engine": "yjs",
                         "url": "/hub/climate/memos/standalone-notes",
-                        "about": { "displayName": "Standalone Notes" }
+                        "docAbout": { "displayName": "Standalone Notes" }
                     },
                     // WOPI / Office document MUST NOT resolve as a native Yjs target
                     "n3": {
