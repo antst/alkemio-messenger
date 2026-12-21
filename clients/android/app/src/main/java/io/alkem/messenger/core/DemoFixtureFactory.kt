@@ -7,8 +7,12 @@ import io.alkem.messenger.ui.collab.AkdlEncoder
 import io.alkem.messenger.ui.collab.AkdlOp
 import io.alkem.messenger.ui.collab.AkdlRect
 import uniffi.alkemio_ffi.BoardCursor
+import uniffi.alkemio_ffi.BoardCursorKind
 import uniffi.alkemio_ffi.BoardDrawItem
+import uniffi.alkemio_ffi.BoardFillStyle
 import uniffi.alkemio_ffi.BoardFrameInfo
+import uniffi.alkemio_ffi.BoardHandle
+import uniffi.alkemio_ffi.BoardHandleKind
 import uniffi.alkemio_ffi.BoardLaserTrail
 import uniffi.alkemio_ffi.BoardLayer
 import uniffi.alkemio_ffi.BoardOverlay
@@ -16,11 +20,21 @@ import uniffi.alkemio_ffi.BoardPoint
 import uniffi.alkemio_ffi.BoardPointerButton
 import uniffi.alkemio_ffi.BoardPointerTool
 import uniffi.alkemio_ffi.BoardRect
+import uniffi.alkemio_ffi.BoardSelectionBox
+import uniffi.alkemio_ffi.BoardSnapGuide
+import uniffi.alkemio_ffi.BoardStrokeStyle
+import uniffi.alkemio_ffi.BoardStyleField
+import uniffi.alkemio_ffi.BoardStylePatch
+import uniffi.alkemio_ffi.BoardStyleSummary
+import uniffi.alkemio_ffi.BoardTextAlign
 import uniffi.alkemio_ffi.BoardTimer
+import uniffi.alkemio_ffi.BoardTool
+import uniffi.alkemio_ffi.BoardUiState
 import uniffi.alkemio_ffi.CollabPhase
 import uniffi.alkemio_ffi.CollabSaveState
 import uniffi.alkemio_ffi.CollabStatus
 import uniffi.alkemio_ffi.Collaborator
+import uniffi.alkemio_ffi.DocumentIntent
 import uniffi.alkemio_ffi.DocumentKind
 import uniffi.alkemio_ffi.FfiAccountPrivacySettings
 import uniffi.alkemio_ffi.FfiActorCapabilities
@@ -1438,15 +1452,19 @@ object DemoFixtureFactory {
                 emptyMap()
             },
             activePhoneMemoId = if (scene == "phone-memo" || scene == "tablet-memo") "doc-memo-policy" else null,
-            openBoards = if (scene == "phone-whiteboard-viewer" || scene == "tablet-whiteboard-viewer") {
-                mapOf("doc-board-system" to sampleBoardState())
-            } else {
-                emptyMap()
+            openBoards = when (scene) {
+                "tablet-whiteboard-edit" -> mapOf("doc-board-system" to sampleBoardState(editable = true))
+                "phone-whiteboard-viewer",
+                "tablet-whiteboard-viewer",
+                -> mapOf("doc-board-system" to sampleBoardState(editable = false))
+                else -> emptyMap()
             },
-            activePhoneBoardId = if (scene == "phone-whiteboard-viewer" || scene == "tablet-whiteboard-viewer") {
-                "doc-board-system"
-            } else {
-                null
+            activePhoneBoardId = when (scene) {
+                "tablet-whiteboard-edit",
+                "phone-whiteboard-viewer",
+                "tablet-whiteboard-viewer",
+                -> "doc-board-system"
+                else -> null
             },
             appPreferences = prefs,
             activeCompactTab = selectedTab,
@@ -1468,6 +1486,7 @@ object DemoFixtureFactory {
         documentId: String = "doc-board-system",
         title: String = "Clarity Mobile System Map",
         browserUrl: String? = "https://example.org/spaces/product-design/whiteboards/doc-board-system",
+        editable: Boolean = false,
     ): ActiveBoardState {
         fun rectItem(
             id: String,
@@ -1713,6 +1732,38 @@ object DemoFixtureFactory {
             ),
         )
 
+        val editSelectionBox = if (editable) {
+            val sx = 76.0
+            val sy = 104.0
+            val sw = 210.0
+            val sh = 104.0
+            BoardSelectionBox(
+                bounds = BoardRect(sx, sy, sw, sh),
+                angle = 0.0,
+                handles = listOf(
+                    BoardHandle(BoardHandleKind.NORTH_WEST, BoardPoint(sx, sy)),
+                    BoardHandle(BoardHandleKind.NORTH, BoardPoint(sx + sw * 0.5, sy)),
+                    BoardHandle(BoardHandleKind.NORTH_EAST, BoardPoint(sx + sw, sy)),
+                    BoardHandle(BoardHandleKind.EAST, BoardPoint(sx + sw, sy + sh * 0.5)),
+                    BoardHandle(BoardHandleKind.SOUTH_EAST, BoardPoint(sx + sw, sy + sh)),
+                    BoardHandle(BoardHandleKind.SOUTH, BoardPoint(sx + sw * 0.5, sy + sh)),
+                    BoardHandle(BoardHandleKind.SOUTH_WEST, BoardPoint(sx, sy + sh)),
+                    BoardHandle(BoardHandleKind.WEST, BoardPoint(sx, sy + sh * 0.5)),
+                    BoardHandle(BoardHandleKind.ROTATE, BoardPoint(sx + sw * 0.5, sy - 24.0)),
+                ),
+            )
+        } else {
+            null
+        }
+        val editSnapGuides = if (editable) {
+            listOf(
+                BoardSnapGuide(BoardPoint(76.0, 60.0), BoardPoint(76.0, 440.0)),
+                BoardSnapGuide(BoardPoint(40.0, 156.0), BoardPoint(560.0, 156.0)),
+            )
+        } else {
+            emptyList()
+        }
+
         val overlay = BoardOverlay(
             cursors = listOf(
                 BoardCursor(
@@ -1755,7 +1806,49 @@ object DemoFixtureFactory {
             timer = BoardTimer(startedBy = "Sofia Lind", remainingSeconds = 165u),
             frameLabels = listOf(frame1, frame2),
             presenter = 101uL,
+            selectionBox = editSelectionBox,
+            marquee = null,
+            snapGuides = editSnapGuides,
+            bindingHalo = null,
+            eraserTrail = emptyList(),
+            gridSpacing = if (editable) 24.0 else null,
         )
+
+        val demoUi = if (editable) {
+            BoardUiState(
+                tool = BoardTool.SELECT,
+                toolLocked = false,
+                selectionCount = 2uL,
+                locked = false,
+                grouped = false,
+                style = BoardStyleSummary(
+                    values = BoardStylePatch(
+                        strokeColor = "#0B7285",
+                        backgroundColor = null,
+                        strokeWidth = 2.0,
+                        strokeStyle = BoardStrokeStyle.SOLID,
+                        fillStyle = BoardFillStyle.HACHURE,
+                        roughness = 1.0,
+                        rounded = true,
+                        opacity = 100.0,
+                        fontFamily = 2u,
+                        fontSize = 16.0,
+                        textAlign = BoardTextAlign.CENTER,
+                        startArrowhead = null,
+                        endArrowhead = null,
+                        arrowType = null,
+                    ),
+                    mixed = listOf(BoardStyleField.BACKGROUND_COLOR),
+                ),
+                canUndo = true,
+                canRedo = false,
+                gridEnabled = true,
+                snapEnabled = true,
+                cursorKind = BoardCursorKind.DEFAULT,
+            )
+        } else {
+            null
+        }
 
         return ActiveBoardState(
             documentId = documentId,
@@ -1763,12 +1856,13 @@ object DemoFixtureFactory {
             title = title,
             contextLine = "Whiteboard · Product Design",
             browserUrl = browserUrl,
+            intent = if (editable) DocumentIntent.EDIT else DocumentIntent.VIEW,
             status = CollabStatus(
                 phase = CollabPhase.LIVE,
                 save = CollabSaveState.SAVED,
                 banner = null,
-                editable = false,
-                viewOnly = true,
+                editable = editable,
+                viewOnly = !editable,
                 hasUnsavedEdits = false,
                 users = 3u,
             ),
@@ -1780,6 +1874,7 @@ object DemoFixtureFactory {
             sceneBounds = BoardRect(20.0, 30.0, 1050.0, 430.0),
             frames = listOf(frame1, frame2),
             overlay = overlay,
+            ui = demoUi,
             reactions = listOf(
                 BoardFloatingReaction(
                     id = 1L,

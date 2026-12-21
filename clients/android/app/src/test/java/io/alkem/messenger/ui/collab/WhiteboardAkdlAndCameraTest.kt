@@ -235,4 +235,70 @@ class WhiteboardAkdlAndCameraTest {
         )
         assertEquals(8, sample)
     }
+
+    @Test
+    fun dpCameraConversionStatusPillAndStyleInspectorVisibilityMatchSpec() {
+        // BoardCameraState.toFfiCamera(density) preserves exact world coordinate mapping in dp space
+        val cam = BoardCameraState(offsetX = -200.0, offsetY = 120.0, zoom = 3.0)
+        val density = 2.0f
+        val ffiCam = cam.toFfiCamera(density)
+        val px = 440.0
+        val py = 260.0
+        val worldLocalX = cam.screenToSceneX(px)
+        val worldLocalY = cam.screenToSceneY(py)
+        val worldFfiX = ffiCam.origin.x + (px / density) / ffiCam.zoom
+        val worldFfiY = ffiCam.origin.y + (py / density) / ffiCam.zoom
+        assertEquals(worldLocalX, worldFfiX, 1e-9)
+        assertEquals(worldLocalY, worldFfiY, 1e-9)
+        assertEquals(1.5, ffiCam.zoom, 1e-9)
+
+        // Calm status pill matches MemoEditorScreen & client-web 1:1
+        val liveSaved = uniffi.alkemio_ffi.CollabStatus(
+            phase = uniffi.alkemio_ffi.CollabPhase.LIVE,
+            save = uniffi.alkemio_ffi.CollabSaveState.SAVED,
+            banner = null,
+            users = 2u,
+            editable = true,
+            viewOnly = false,
+            hasUnsavedEdits = false,
+        )
+        assertEquals(ClarityStrings.docStatusSaved, resolveBoardStatusPill(liveSaved, isEditable = true, closingBlocked = false).label)
+        assertEquals(ClarityStrings.boardViewOnly, resolveBoardStatusPill(liveSaved, isEditable = false, closingBlocked = false).label)
+        assertEquals(
+            ClarityStrings.docStatusSaving,
+            resolveBoardStatusPill(liveSaved.copy(save = uniffi.alkemio_ffi.CollabSaveState.SAVING), isEditable = true, closingBlocked = false).label,
+        )
+        assertEquals(
+            ClarityStrings.docStatusSaveDelayed,
+            resolveBoardStatusPill(liveSaved.copy(save = uniffi.alkemio_ffi.CollabSaveState.DELAYED), isEditable = true, closingBlocked = false).label,
+        )
+        assertEquals(
+            ClarityStrings.docStatusOffline,
+            resolveBoardStatusPill(liveSaved.copy(phase = uniffi.alkemio_ffi.CollabPhase.OFFLINE), isEditable = true, closingBlocked = false).label,
+        )
+        assertEquals(
+            ClarityStrings.docStatusProblem,
+            resolveBoardStatusPill(liveSaved, isEditable = true, closingBlocked = true).label,
+        )
+
+        // Contextual Style Inspector visibility
+        val baseUi = uniffi.alkemio_ffi.BoardUiState(
+            tool = uniffi.alkemio_ffi.BoardTool.SELECT,
+            toolLocked = false,
+            selectionCount = 0uL,
+            locked = false,
+            grouped = false,
+            style = uniffi.alkemio_ffi.BoardStyleSummary(emptyStylePatch(), emptyList()),
+            canUndo = false,
+            canRedo = false,
+            gridEnabled = false,
+            snapEnabled = false,
+            cursorKind = uniffi.alkemio_ffi.BoardCursorKind.DEFAULT,
+        )
+        assertFalse(shouldShowBoardStyleInspector(baseUi))
+        assertFalse(shouldShowBoardStyleInspector(baseUi.copy(tool = uniffi.alkemio_ffi.BoardTool.HAND)))
+        assertTrue(shouldShowBoardStyleInspector(baseUi.copy(selectionCount = 1uL)))
+        assertTrue(shouldShowBoardStyleInspector(baseUi.copy(tool = uniffi.alkemio_ffi.BoardTool.RECTANGLE)))
+        assertTrue(shouldShowBoardStyleInspector(baseUi.copy(tool = uniffi.alkemio_ffi.BoardTool.DRAW)))
+    }
 }

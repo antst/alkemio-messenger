@@ -35,13 +35,20 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import uniffi.alkemio_ffi.BoardCamera
 import uniffi.alkemio_ffi.BoardCameraRequest
+import uniffi.alkemio_ffi.BoardCommand
 import uniffi.alkemio_ffi.BoardDrawItem
 import uniffi.alkemio_ffi.BoardEffect
 import uniffi.alkemio_ffi.BoardFrame
 import uniffi.alkemio_ffi.BoardFrameInfo
+import uniffi.alkemio_ffi.BoardImageUpload
 import uniffi.alkemio_ffi.BoardOverlay
+import uniffi.alkemio_ffi.BoardPointerSample
 import uniffi.alkemio_ffi.BoardRect
+import uniffi.alkemio_ffi.BoardTextEditRequest
+import uniffi.alkemio_ffi.BoardTimer
+import uniffi.alkemio_ffi.BoardUiState
 import uniffi.alkemio_ffi.CollabBanner
 import uniffi.alkemio_ffi.CollabIdentity
 import uniffi.alkemio_ffi.CollabPhase
@@ -290,6 +297,7 @@ data class ActiveBoardState(
     val title: String = "Whiteboard",
     val contextLine: String = "Whiteboard",
     val browserUrl: String? = null,
+    val intent: DocumentIntent = DocumentIntent.VIEW,
     val status: CollabStatus = CollabStatus(
         phase = CollabPhase.CONNECTING,
         save = CollabSaveState.SAVED,
@@ -307,6 +315,9 @@ data class ActiveBoardState(
     val sceneBounds: BoardRect? = null,
     val frames: List<BoardFrameInfo> = emptyList(),
     val overlay: BoardOverlay? = null,
+    val ui: BoardUiState? = null,
+    val textEdit: BoardTextEditRequest? = null,
+    val fingerDrawEnabled: Boolean = true,
     val pendingCameraRequest: BoardCameraRequest? = null,
     val cameraRequestNonce: Long = 0L,
     val followedClientId: ULong? = null,
@@ -316,7 +327,22 @@ data class ActiveBoardState(
     val reactions: List<BoardFloatingReaction> = emptyList(),
     val statusMessage: String? = null,
     val exporting: Boolean = false,
-)
+) {
+    /** True only when opened with Tablet EDIT intent AND server admitted edit access. */
+    val isEditable: Boolean
+        get() = intent == DocumentIntent.EDIT && status.editable && !status.viewOnly
+
+    /** Confirm before closing ONLY on unsaveable error banners (matches MemoEditorScreen). */
+    val closingBlocked: Boolean
+        get() = when (status.banner) {
+            CollabBanner.EDITS_NOT_SAVED,
+            CollabBanner.SIZE_LIMIT,
+            CollabBanner.CONTENT_REFUSED,
+            CollabBanner.ACCESS_CHANGED_WITH_LOCAL_EDITS,
+            -> true
+            else -> false
+        }
+}
 
 /**
  * Pure deterministic reducer applying a Rust [BoardFrame] (full or incremental delta)
@@ -407,6 +433,8 @@ internal fun applyBoardFrame(
         sceneBounds = frame.sceneBounds,
         frames = frame.frames,
         overlay = nextOverlay,
+        ui = frame.ui,
+        textEdit = frame.textEdit,
         pendingCameraRequest = nextCameraRequest,
         cameraRequestNonce = nextCameraNonce,
         followedClientId = nextFollowedId,
@@ -3861,6 +3889,7 @@ class AlkemioStore(
             return
         }
 
+        val gw = currentClient() ?: return
         val initialState = ActiveMemoState(
             documentId = cleanId,
             title = title?.takeIf { it.isNotBlank() } ?: ClarityStrings.docKindMemo,
@@ -3875,7 +3904,6 @@ class AlkemioStore(
             )
         }
 
-        val gw = currentClient() ?: return
         val epoch = sessionEpoch.get()
         val openToken = docOpenSeq.incrementAndGet()
         memoOpenTokens[cleanId] = openToken
@@ -4626,13 +4654,14 @@ class AlkemioStore(
         }
     }
 
-    // MARK: - Collaborative Whiteboards (WP-COLLAB-2b, Read-Only Viewer)
+    // MARK: - Collaborative Whiteboards (WP-COLLAB-2b / WP-COLLAB-3b)
 
     fun openWhiteboardDocument(
         documentId: String,
         title: String? = null,
         browserUrl: String? = null,
         openInlineInPhoneShell: Boolean = true,
+        intent: DocumentIntent = DocumentIntent.VIEW,
     ) {
         val cleanId = documentId.trim()
         if (cleanId.isEmpty()) return
@@ -4649,6 +4678,7 @@ class AlkemioStore(
                 documentId = cleanId,
                 title = title?.takeIf { it.isNotBlank() } ?: "Clarity Mobile System Map",
                 browserUrl = browserUrl,
+                editable = intent == DocumentIntent.EDIT,
             )
             _uiState.update { st ->
                 st.copy(
@@ -4665,6 +4695,7 @@ class AlkemioStore(
             title = title?.takeIf { it.isNotBlank() } ?: ClarityStrings.docKindWhiteboard,
             contextLine = ClarityStrings.docKindWhiteboard,
             browserUrl = browserUrl,
+            intent = intent,
             isLoading = true,
         )
         _uiState.update { st ->
@@ -4699,7 +4730,7 @@ class AlkemioStore(
             val profileName = _uiState.value.myProfile?.displayName?.takeIf { it.isNotBlank() } ?: "You"
             val identity = CollabIdentity(name = profileName, color = "#0B7285")
             val opened = withContext(ioDispatcher) {
-                runCatching { gw.openWhiteboard(cleanId, DocumentIntent.VIEW, identity) }
+                runCatching { gw.openWhiteboard(cleanId, intent, identity) }
             }
             val stillOpen = sessionEpoch.get() == epoch &&
                 boardOpenTokens[cleanId] == openToken &&
@@ -4969,7 +5000,7 @@ class AlkemioStore(
     fun boardRetry(documentId: String) {
         val session = openBoardSessions[documentId]
         if (session == null) {
-            // Re-attempt opening after an initial openWhiteboard failure
+            // Re-attempt opening after an initial openWhiteboard failure, preserving device-class intent
             val current = _uiState.value.openBoards[documentId] ?: return
             val wasInline = _uiState.value.activePhoneBoardId == documentId
             boardOpenTokens.remove(documentId)
@@ -4979,6 +5010,7 @@ class AlkemioStore(
                 title = current.title,
                 browserUrl = current.browserUrl,
                 openInlineInPhoneShell = wasInline,
+                intent = current.intent,
             )
             return
         }
@@ -4986,6 +5018,203 @@ class AlkemioStore(
             withContext(ioDispatcher) { runCatching { session.retry() } }
             pullBoardFrame(documentId)
         }
+    }
+
+    fun boardPointerBatch(
+        documentId: String,
+        samples: List<BoardPointerSample>,
+        camera: BoardCamera,
+    ) {
+        if (samples.isEmpty() || _uiState.value.isDemoMode) return
+        val session = openBoardSessions[documentId] ?: return
+        viewModelScope.launch {
+            withContext(ioDispatcher) {
+                runCatching { session.pointerBatch(samples, camera) }
+            }
+            pullBoardFrame(documentId)
+        }
+    }
+
+    fun boardCommand(documentId: String, command: BoardCommand) {
+        if (_uiState.value.isDemoMode) {
+            updateBoardState(documentId) { st ->
+                val ui = st.ui ?: return@updateBoardState st
+                when (command) {
+                    is BoardCommand.SetTool -> st.copy(ui = ui.copy(tool = command.tool))
+                    is BoardCommand.SetToolLocked -> st.copy(ui = ui.copy(toolLocked = command.locked))
+                    BoardCommand.ToggleGrid -> st.copy(ui = ui.copy(gridEnabled = !ui.gridEnabled))
+                    BoardCommand.ToggleSnap -> st.copy(ui = ui.copy(snapEnabled = !ui.snapEnabled))
+                    BoardCommand.ClearSelection -> st.copy(
+                        ui = ui.copy(selectionCount = 0uL),
+                        overlay = st.overlay?.copy(selectionBox = null, snapGuides = emptyList()),
+                    )
+                    BoardCommand.CancelTextEdit,
+                    is BoardCommand.CommitTextEdit,
+                    -> st.copy(textEdit = null)
+                    is BoardCommand.SetStyle -> {
+                        val p = command.patch
+                        val cur = ui.style.values
+                        val merged = cur.copy(
+                            strokeColor = p.strokeColor ?: cur.strokeColor,
+                            backgroundColor = p.backgroundColor ?: cur.backgroundColor,
+                            strokeWidth = p.strokeWidth ?: cur.strokeWidth,
+                            strokeStyle = p.strokeStyle ?: cur.strokeStyle,
+                            fillStyle = p.fillStyle ?: cur.fillStyle,
+                            roughness = p.roughness ?: cur.roughness,
+                            rounded = p.rounded ?: cur.rounded,
+                            opacity = p.opacity ?: cur.opacity,
+                            fontFamily = p.fontFamily ?: cur.fontFamily,
+                            fontSize = p.fontSize ?: cur.fontSize,
+                            textAlign = p.textAlign ?: cur.textAlign,
+                            startArrowhead = p.startArrowhead ?: cur.startArrowhead,
+                            endArrowhead = p.endArrowhead ?: cur.endArrowhead,
+                            arrowType = p.arrowType ?: cur.arrowType,
+                        )
+                        st.copy(ui = ui.copy(style = ui.style.copy(values = merged)))
+                    }
+                    else -> st
+                }
+            }
+            return
+        }
+        val session = openBoardSessions[documentId] ?: return
+        viewModelScope.launch {
+            val res = withContext(ioDispatcher) { runCatching { session.command(command) } }
+            res.onFailure { err ->
+                updateBoardState(documentId) {
+                    it.copy(statusMessage = err.message ?: ClarityStrings.docBannerChangeRefused)
+                }
+            }
+            pullBoardFrame(documentId)
+        }
+    }
+
+    fun boardSendReaction(documentId: String, emoji: String, x: Double, y: Double) {
+        if (_uiState.value.isDemoMode) {
+            val reactionId = boardReactionSeq.incrementAndGet()
+            val name = _uiState.value.myProfile?.displayName ?: "You"
+            updateBoardState(documentId) { st ->
+                st.copy(
+                    reactions = (
+                        st.reactions + BoardFloatingReaction(
+                            id = reactionId,
+                            emoji = emoji,
+                            x = x,
+                            y = y,
+                            senderName = name,
+                            color = "#0B7285",
+                            createdAtMs = System.currentTimeMillis(),
+                        )
+                        ).takeLast(16),
+                )
+            }
+            viewModelScope.launch {
+                delay(2_500L)
+                updateBoardState(documentId) { st ->
+                    st.copy(reactions = st.reactions.filterNot { it.id == reactionId })
+                }
+            }
+            return
+        }
+        val session = openBoardSessions[documentId] ?: return
+        viewModelScope.launch {
+            withContext(ioDispatcher) { runCatching { session.sendReaction(emoji, x, y) } }
+            pullBoardFrame(documentId)
+        }
+    }
+
+    fun boardStartTimer(documentId: String, durationSecs: UInt) {
+        if (_uiState.value.isDemoMode) {
+            val name = _uiState.value.myProfile?.displayName ?: "You"
+            updateBoardState(documentId) { st ->
+                val ov = st.overlay ?: BoardOverlay(emptyList(), emptyList(), null, st.frames, null)
+                st.copy(overlay = ov.copy(timer = BoardTimer(startedBy = name, remainingSeconds = durationSecs)))
+            }
+            return
+        }
+        val session = openBoardSessions[documentId] ?: return
+        viewModelScope.launch {
+            withContext(ioDispatcher) { runCatching { session.startTimer(durationSecs) } }
+            pullBoardFrame(documentId)
+        }
+    }
+
+    fun boardCancelTimer(documentId: String) {
+        if (_uiState.value.isDemoMode) {
+            updateBoardState(documentId) { st ->
+                st.copy(overlay = st.overlay?.copy(timer = null))
+            }
+            return
+        }
+        val session = openBoardSessions[documentId] ?: return
+        viewModelScope.launch {
+            withContext(ioDispatcher) { runCatching { session.cancelTimer() } }
+            pullBoardFrame(documentId)
+        }
+    }
+
+    fun boardUploadImage(
+        documentId: String,
+        filename: String,
+        mimeType: String,
+        bytes: ByteArray,
+        x: Double,
+        y: Double,
+        width: Double,
+        height: Double,
+    ) {
+        if (_uiState.value.isDemoMode) return
+        val session = openBoardSessions[documentId] ?: return
+        viewModelScope.launch {
+            val res = withContext(ioDispatcher) {
+                runCatching {
+                    session.uploadBoardImage(
+                        BoardImageUpload(
+                            filename = filename,
+                            mimeType = mimeType,
+                            bytes = bytes,
+                            x = x,
+                            y = y,
+                            width = width,
+                            height = height,
+                        ),
+                    )
+                }
+            }
+            res.onFailure {
+                updateBoardState(documentId) {
+                    it.copy(statusMessage = ClarityStrings.boardImageFailed)
+                }
+            }
+            pullBoardFrame(documentId)
+        }
+    }
+
+    fun boardExportExcalidrawJson(
+        documentId: String,
+        onReady: (String) -> Unit,
+    ) {
+        val current = _uiState.value.openBoards[documentId] ?: return
+        if (_uiState.value.isDemoMode) {
+            onReady("""{"type":"excalidraw","version":2,"source":"alkemio-android","elements":[],"appState":{"viewBackgroundColor":"${current.backgroundColor}"}}""")
+            return
+        }
+        val session = openBoardSessions[documentId] ?: return
+        updateBoardState(documentId) { it.copy(exporting = true, statusMessage = null) }
+        viewModelScope.launch {
+            val res = withContext(ioDispatcher) { runCatching { session.exportExcalidrawJson() } }
+            updateBoardState(documentId) { it.copy(exporting = false) }
+            res.onSuccess { json -> onReady(json) }
+                .onFailure {
+                    updateBoardState(documentId) {
+                        it.copy(statusMessage = ClarityStrings.docExportFailed)
+                    }
+                }
+        }
+    }
+
+    fun boardSetFingerDrawEnabled(documentId: String, enabled: Boolean) {
+        updateBoardState(documentId) { it.copy(fingerDrawEnabled = enabled) }
     }
 
     fun boardSetStatusMessage(documentId: String, message: String) {

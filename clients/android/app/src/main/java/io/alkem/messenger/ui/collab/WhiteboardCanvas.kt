@@ -15,25 +15,62 @@ import android.graphics.Shader
 import android.graphics.Typeface
 import android.util.LruCache
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.calculateCentroid
+import androidx.compose.foundation.gestures.calculatePan
+import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectTransformGestures
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
 import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.isCtrlPressed
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
+import androidx.compose.ui.input.pointer.PointerEventType
+import androidx.compose.ui.input.pointer.PointerType
+import androidx.compose.ui.input.pointer.isAltPressed
+import androidx.compose.ui.input.pointer.isCtrlPressed
+import androidx.compose.ui.input.pointer.isShiftPressed
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import io.alkem.messenger.core.BoardFloatingReaction
+import io.alkem.messenger.design.ClarityRadius
 import io.alkem.messenger.design.ClarityStrings
 import io.alkem.messenger.design.ClarityTheme
 import io.alkem.messenger.ui.timeline.LocalImageDecodePolicy
@@ -41,14 +78,26 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
+import uniffi.alkemio_ffi.BoardCamera
 import uniffi.alkemio_ffi.BoardDrawItem
 import uniffi.alkemio_ffi.BoardFrameInfo
+import uniffi.alkemio_ffi.BoardHandleKind
 import uniffi.alkemio_ffi.BoardLayer
+import uniffi.alkemio_ffi.BoardModifiers
 import uniffi.alkemio_ffi.BoardOverlay
+import uniffi.alkemio_ffi.BoardPoint
+import uniffi.alkemio_ffi.BoardPointerDevice
+import uniffi.alkemio_ffi.BoardPointerPhase
+import uniffi.alkemio_ffi.BoardPointerSample
 import uniffi.alkemio_ffi.BoardRect
+import uniffi.alkemio_ffi.BoardSelectionBox
+import uniffi.alkemio_ffi.BoardSnapGuide
+import uniffi.alkemio_ffi.BoardTextEditRequest
+import uniffi.alkemio_ffi.BoardTool
 import kotlin.math.PI
 import kotlin.math.ceil
 import kotlin.math.floor
+import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.pow
@@ -72,6 +121,19 @@ data class BoardCameraState(
 
     fun screenToSceneX(px: Double): Double = (px - offsetX) / zoom
     fun screenToSceneY(py: Double): Double = (py - offsetY) / zoom
+
+    /**
+     * Converts local camera to Rust [BoardCamera] in logical dp coordinates so
+     * `origin + (px / density) / (zoom / density)` equals the exact scene coordinate
+     * while Rust's handle hit-test radii remain consistent in logical dp across all DPIs.
+     */
+    fun toFfiCamera(density: Float): BoardCamera {
+        val d = density.toDouble().coerceAtLeast(1.0)
+        return BoardCamera(
+            origin = BoardPoint(x = -offsetX / zoom, y = -offsetY / zoom),
+            zoom = zoom / d,
+        )
+    }
 
     fun visibleSceneRect(viewportWidthPx: Float, viewportHeightPx: Float): BoardRect {
         val w = viewportWidthPx.toDouble().coerceAtLeast(1.0)
@@ -128,20 +190,26 @@ data class BoardCameraState(
             viewportHeightPx: Float,
             paddingPx: Float,
             maxAutoZoom: Double = 2.0,
+            leftInsetPx: Float = 0f,
+            topInsetPx: Float = 0f,
         ): BoardCameraState {
             val vw = viewportWidthPx.toDouble().coerceAtLeast(1.0)
             val vh = viewportHeightPx.toDouble().coerceAtLeast(1.0)
-            val pad = paddingPx.toDouble().coerceIn(0.0, min(vw, vh) * 0.35)
-            val availW = (vw - pad * 2.0).coerceAtLeast(1.0)
-            val availH = (vh - pad * 2.0).coerceAtLeast(1.0)
+            val insetL = leftInsetPx.toDouble().coerceIn(0.0, vw * 0.45)
+            val insetT = topInsetPx.toDouble().coerceIn(0.0, vh * 0.3)
+            val effW = (vw - insetL).coerceAtLeast(1.0)
+            val effH = (vh - insetT).coerceAtLeast(1.0)
+            val pad = paddingPx.toDouble().coerceIn(0.0, min(effW, effH) * 0.35)
+            val availW = (effW - pad * 2.0).coerceAtLeast(1.0)
+            val availH = (effH - pad * 2.0).coerceAtLeast(1.0)
             val rw = rect.width.coerceAtLeast(1.0)
             val rh = rect.height.coerceAtLeast(1.0)
             val zoom = min(availW / rw, availH / rh).coerceIn(MIN_ZOOM, maxAutoZoom)
             val cx = rect.x + rw * 0.5
             val cy = rect.y + rh * 0.5
             return BoardCameraState(
-                offsetX = vw * 0.5 - cx * zoom,
-                offsetY = vh * 0.5 - cy * zoom,
+                offsetX = insetL + effW * 0.5 - cx * zoom,
+                offsetY = insetT + effH * 0.5 - cy * zoom,
                 zoom = zoom,
             )
         }
@@ -173,6 +241,7 @@ private data class CachedTileShader(
  * - Frustum-culls draw items against the visible scene rectangle.
  * - Draws constant screen-size overlays (frame labels, laser trails, remote cursors, reactions).
  */
+@OptIn(ExperimentalComposeUiApi::class)
 @Composable
 fun WhiteboardCanvas(
     backgroundColor: String,
@@ -187,6 +256,13 @@ fun WhiteboardCanvas(
     onCameraChange: (BoardCameraState, userInitiated: Boolean) -> Unit,
     onViewportSizeChange: (Float, Float) -> Unit,
     modifier: Modifier = Modifier,
+    isEditable: Boolean = false,
+    activeTool: BoardTool = BoardTool.SELECT,
+    fingerDrawEnabled: Boolean = true,
+    textEdit: BoardTextEditRequest? = null,
+    onPointerBatch: (List<BoardPointerSample>, BoardCamera) -> Unit = { _, _ -> },
+    onCommitTextEdit: (elementId: String, text: String) -> Unit = { _, _ -> },
+    onCancelTextEdit: () -> Unit = {},
 ) {
     val colors = ClarityTheme.colors
     val density = LocalDensity.current
@@ -196,6 +272,10 @@ fun WhiteboardCanvas(
     val latestSceneBounds by rememberUpdatedState(sceneBounds)
     val latestOnCameraChange by rememberUpdatedState(onCameraChange)
     val latestResolvedPaths by rememberUpdatedState(resolvedAssetPaths)
+    val latestIsEditable by rememberUpdatedState(isEditable)
+    val latestActiveTool by rememberUpdatedState(activeTool)
+    val latestFingerDraw by rememberUpdatedState(fingerDrawEnabled)
+    val latestOnPointerBatch by rememberUpdatedState(onPointerBatch)
 
     val decodedCache = remember { LruCache<DecodedItemKey, List<AkdlOp>>(2048) }
     val tileCache = remember { LruCache<TilePatternKey, CachedTileShader>(64) }
@@ -288,10 +368,177 @@ fun WhiteboardCanvas(
         val textSecondaryArgb = colors.textSecondary.toArgb()
         val accentArgb = colors.accent.toArgb()
 
-        Canvas(
-            modifier = Modifier
-                .fillMaxSize()
-                .clipToBounds()
+        val pointerModifier = if (isEditable) {
+            Modifier.pointerInput(viewportWidthPx, viewportHeightPx, densityScale) {
+                var lastDownTimeMs = 0L
+                var lastDownPos = Offset.Zero
+                val invDensity = 1.0 / densityScale.toDouble().coerceAtLeast(1.0)
+
+                fun toDevice(type: PointerType): BoardPointerDevice = when (type) {
+                    PointerType.Stylus,
+                    PointerType.Eraser,
+                    -> BoardPointerDevice.PEN
+                    PointerType.Mouse -> BoardPointerDevice.MOUSE
+                    else -> BoardPointerDevice.TOUCH
+                }
+
+                fun toModifiers(event: androidx.compose.ui.input.pointer.PointerEvent): BoardModifiers =
+                    BoardModifiers(
+                        shift = event.keyboardModifiers.isShiftPressed,
+                        alt = event.keyboardModifiers.isAltPressed,
+                        control = event.keyboardModifiers.isCtrlPressed,
+                    )
+
+                fun makeSample(
+                    posPx: Offset,
+                    phase: BoardPointerPhase,
+                    device: BoardPointerDevice,
+                    modifiers: BoardModifiers,
+                    pressure: Float,
+                    clickCount: Int = 1,
+                ) = BoardPointerSample(
+                    position = BoardPoint(posPx.x * invDensity, posPx.y * invDensity),
+                    phase = phase,
+                    device = device,
+                    modifiers = modifiers,
+                    pressure = pressure.toDouble().coerceIn(0.0, 1.0),
+                    predicted = false,
+                    clickCount = clickCount.coerceIn(0, 255).toUByte(),
+                )
+
+                awaitEachGesture {
+                    val firstDown = awaitFirstDown(requireUnconsumed = false)
+                    val firstDevice = toDevice(firstDown.type)
+                    val firstEvent = currentEvent
+                    val firstMods = toModifiers(firstEvent)
+                    val nowMs = firstDown.uptimeMillis
+                    val isDoubleClick = (nowMs - lastDownTimeMs) <= 320L &&
+                        hypot(
+                            (firstDown.position.x - lastDownPos.x).toDouble(),
+                            (firstDown.position.y - lastDownPos.y).toDouble(),
+                        ) <= (24.0 * densityScale)
+                    lastDownTimeMs = nowMs
+                    lastDownPos = firstDown.position
+
+                    // Decide whether this single-pointer gesture pans locally or edits via Rust
+                    val handPanOnly = latestActiveTool == BoardTool.HAND ||
+                        (firstDevice == BoardPointerDevice.TOUCH && !latestFingerDraw)
+
+                    var activeStrokeSent = false
+                    var inMultiTouchPan = false
+                    var lastSinglePos = firstDown.position
+                    val strokeStartMs = nowMs
+
+                    if (!handPanOnly && latestIsEditable) {
+                        activeStrokeSent = true
+                        val downSample = makeSample(
+                            posPx = firstDown.position,
+                            phase = BoardPointerPhase.DOWN,
+                            device = firstDevice,
+                            modifiers = firstMods,
+                            pressure = firstDown.pressure,
+                            clickCount = if (isDoubleClick) 2 else 1,
+                        )
+                        latestOnPointerBatch(listOf(downSample), latestCamera.toFfiCamera(densityScale))
+                    }
+
+                    while (true) {
+                        val event = awaitPointerEvent()
+                        val pressedChanges = event.changes.filter { it.pressed }
+                        val mods = toModifiers(event)
+
+                        if (pressedChanges.size >= 2) {
+                            // 2nd finger landed -> cancel active touch stroke (especially within 150 ms)
+                            // and transition smoothly to 100% local pinch/pan with zero FFI calls.
+                            if (activeStrokeSent) {
+                                val elapsed = (event.changes.firstOrNull()?.uptimeMillis ?: strokeStartMs) - strokeStartMs
+                                if (firstDevice == BoardPointerDevice.TOUCH || elapsed <= 150L) {
+                                    val cancelSample = makeSample(
+                                        posPx = lastSinglePos,
+                                        phase = BoardPointerPhase.CANCEL,
+                                        device = firstDevice,
+                                        modifiers = mods,
+                                        pressure = 0f,
+                                    )
+                                    latestOnPointerBatch(listOf(cancelSample), latestCamera.toFfiCamera(densityScale))
+                                }
+                                activeStrokeSent = false
+                            }
+                            inMultiTouchPan = true
+                            val zoom = event.calculateZoom()
+                            val pan = event.calculatePan()
+                            val centroid = event.calculateCentroid(useCurrent = true)
+                            var next = latestCamera.panBy(pan.x, pan.y)
+                            if (zoom != 1f && zoom.isFinite() && zoom > 0f && centroid != Offset.Unspecified) {
+                                next = next.zoomAround(zoom.toDouble(), centroid.x, centroid.y)
+                            }
+                            latestOnCameraChange(next, true)
+                            event.changes.forEach { it.consume() }
+                            continue
+                        }
+
+                        if (pressedChanges.isEmpty()) {
+                            // Pointer lifted / cancelled
+                            if (activeStrokeSent) {
+                                val endChange = event.changes.firstOrNull { it.id == firstDown.id }
+                                    ?: event.changes.firstOrNull()
+                                val endPos = endChange?.position ?: lastSinglePos
+                                val phase = if (event.type == PointerEventType.Exit) {
+                                    BoardPointerPhase.CANCEL
+                                } else {
+                                    BoardPointerPhase.UP
+                                }
+                                val upSample = makeSample(
+                                    posPx = endPos,
+                                    phase = phase,
+                                    device = firstDevice,
+                                    modifiers = mods,
+                                    pressure = endChange?.pressure ?: 0f,
+                                )
+                                latestOnPointerBatch(listOf(upSample), latestCamera.toFfiCamera(densityScale))
+                            }
+                            break
+                        }
+
+                        val primary = pressedChanges.firstOrNull { it.id == firstDown.id } ?: pressedChanges.first()
+                        val delta = primary.position - lastSinglePos
+                        lastSinglePos = primary.position
+
+                        if (inMultiTouchPan || handPanOnly) {
+                            if (delta != Offset.Zero) {
+                                latestOnCameraChange(latestCamera.panBy(delta.x, delta.y), true)
+                            }
+                            primary.consume()
+                        } else if (activeStrokeSent) {
+                            val samples = ArrayList<BoardPointerSample>(primary.historical.size + 1)
+                            for (hist in primary.historical) {
+                                samples.add(
+                                    makeSample(
+                                        posPx = hist.position,
+                                        phase = BoardPointerPhase.MOVE,
+                                        device = firstDevice,
+                                        modifiers = mods,
+                                        pressure = primary.pressure,
+                                    ),
+                                )
+                            }
+                            samples.add(
+                                makeSample(
+                                    posPx = primary.position,
+                                    phase = BoardPointerPhase.MOVE,
+                                    device = firstDevice,
+                                    modifiers = mods,
+                                    pressure = primary.pressure,
+                                ),
+                            )
+                            latestOnPointerBatch(samples, latestCamera.toFfiCamera(densityScale))
+                            primary.consume()
+                        }
+                    }
+                }
+            }
+        } else {
+            Modifier
                 .pointerInput(Unit) {
                     detectTransformGestures { centroid, pan, zoom, _ ->
                         var next = latestCamera.panBy(pan.x, pan.y)
@@ -306,7 +553,7 @@ fun WhiteboardCanvas(
                         onDoubleTap = { tapOffset ->
                             val cur = latestCamera
                             val bounds = latestSceneBounds
-                            val next = if (cur.zoom > 1.35 && bounds != null) {
+                            val next = if (cur.zoom > 1.35 * densityScale && bounds != null) {
                                 BoardCameraState.fitRect(
                                     rect = bounds,
                                     viewportWidthPx = viewportWidthPx,
@@ -319,7 +566,14 @@ fun WhiteboardCanvas(
                             latestOnCameraChange(next, true)
                         },
                     )
-                },
+                }
+        }
+
+        Canvas(
+            modifier = Modifier
+                .fillMaxSize()
+                .clipToBounds()
+                .then(pointerModifier),
         ) {
             // Read assetBitmapVersion so newly decoded images trigger a redraw
             val bitmapGen = assetBitmapVersion
@@ -355,6 +609,80 @@ fun WhiteboardCanvas(
                 }
             }
         }
+
+        // Inline Text Edit overlay positioned at scene bounds whenever Rust opens textEdit
+        if (isEditable && textEdit != null) {
+            InlineBoardTextEditor(
+                request = textEdit,
+                camera = camera,
+                density = densityScale,
+                onCommit = { committed -> onCommitTextEdit(textEdit.elementId, committed) },
+                onCancel = onCancelTextEdit,
+            )
+        }
+    }
+}
+
+@Composable
+private fun InlineBoardTextEditor(
+    request: BoardTextEditRequest,
+    camera: BoardCameraState,
+    density: Float,
+    onCommit: (String) -> Unit,
+    onCancel: () -> Unit,
+) {
+    val colors = ClarityTheme.colors
+    var draft by remember(request.elementId, request.text) { mutableStateOf(request.text) }
+    val focusRequester = remember { FocusRequester() }
+    LaunchedEffect(request.elementId) {
+        runCatching { focusRequester.requestFocus() }
+    }
+
+    val screenX = camera.sceneToScreenX(request.bounds.x).roundToInt()
+    val screenY = camera.sceneToScreenY(request.bounds.y).roundToInt()
+    val minWidthDp = ((request.bounds.width * camera.zoom) / density).coerceAtLeast(80.0).dp
+    val minHeightDp = ((request.bounds.height * camera.zoom) / density).coerceAtLeast(32.0).dp
+    val scaledSp = ((request.fontSize * camera.zoom) / density).coerceIn(11.0, 72.0).sp
+    val family = when (request.fontFamily.toInt()) {
+        3, 8 -> FontFamily.Monospace
+        1, 4 -> FontFamily.Serif
+        else -> FontFamily.SansSerif
+    }
+
+    Box(
+        modifier = Modifier
+            .offset { IntOffset(screenX, screenY) }
+            .defaultMinSize(minWidth = minWidthDp, minHeight = minHeightDp)
+            .background(colors.surfaceOverlay.copy(alpha = 0.94f), RoundedCornerShape(ClarityRadius.r6.dp))
+            .border(1.5.dp, colors.accent, RoundedCornerShape(ClarityRadius.r6.dp))
+            .padding(horizontal = 6.dp, vertical = 4.dp),
+    ) {
+        BasicTextField(
+            value = draft,
+            onValueChange = { draft = it },
+            textStyle = TextStyle(
+                color = colors.textPrimary,
+                fontSize = scaledSp,
+                fontFamily = family,
+            ),
+            cursorBrush = SolidColor(colors.accent),
+            modifier = Modifier
+                .focusRequester(focusRequester)
+                .onPreviewKeyEvent { event ->
+                    if (event.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
+                    when {
+                        event.key == Key.Escape -> {
+                            onCancel()
+                            true
+                        }
+                        event.key == Key.Enter && event.isCtrlPressed -> {
+                            onCommit(draft)
+                            true
+                        }
+                        else -> false
+                    }
+                },
+        )
     }
 }
 
@@ -400,8 +728,17 @@ private class BoardNativeRenderer(
         overlayFillPaint.color = backgroundArgb
         canvas.drawRect(0f, 0f, viewportW, viewportH, overlayFillPaint)
 
-        // 2. Subtle reference dot grid at readable zoom levels
-        drawSubtleDotGrid(canvas, viewportW, viewportH, camera, backgroundArgb)
+        // 2. Subtle reference dot grid (uses overlay.gridSpacing when explicitly enabled, else calm 24-unit dots)
+        val gridSpacing = overlay?.gridSpacing?.takeIf { it > 0.0 } ?: 24.0
+        drawSubtleDotGrid(
+            canvas = canvas,
+            viewportW = viewportW,
+            viewportH = viewportH,
+            camera = camera,
+            backgroundArgb = backgroundArgb,
+            spacingScene = gridSpacing,
+            prominent = overlay?.gridSpacing != null,
+        )
 
         // 3. World-space retained items (frustum culled, Base then Lifted in z-order)
         val visibleRect = camera.visibleSceneRect(viewportW, viewportH)
@@ -438,7 +775,27 @@ private class BoardNativeRenderer(
         }
         canvas.restore()
 
-        // 4. Constant screen-size overlays
+        // 4. Constant screen-size overlays (editing chrome + collaborative presence)
+        overlay?.bindingHalo?.let { halo ->
+            drawBindingHalo(canvas, halo, camera, density, accentArgb)
+        }
+
+        overlay?.snapGuides?.takeIf { it.isNotEmpty() }?.let { guides ->
+            drawSnapGuides(canvas, guides, camera, density)
+        }
+
+        overlay?.marquee?.let { marquee ->
+            drawMarquee(canvas, marquee, camera, density, accentArgb)
+        }
+
+        overlay?.selectionBox?.let { selBox ->
+            drawSelectionBox(canvas, selBox, camera, density, accentArgb)
+        }
+
+        overlay?.eraserTrail?.takeIf { it.size >= 2 }?.let { trail ->
+            drawEraserTrail(canvas, trail, camera, density)
+        }
+
         val frameLabels = overlay?.frameLabels?.takeIf { it.isNotEmpty() } ?: frames
         drawFrameLabels(
             canvas = canvas,
@@ -487,10 +844,11 @@ private class BoardNativeRenderer(
         viewportH: Float,
         camera: BoardCameraState,
         backgroundArgb: Int,
+        spacingScene: Double = 24.0,
+        prominent: Boolean = false,
     ) {
-        val spacingScene = 24.0
         val spacingPx = spacingScene * camera.zoom
-        if (spacingPx < 14.0 || spacingPx > 140.0) return
+        if (spacingPx < 12.0 || spacingPx > 160.0) return
         val visible = camera.visibleSceneRect(viewportW, viewportH)
         val startX = floor(visible.x / spacingScene) * spacingScene
         val endX = ceil((visible.x + visible.width) / spacingScene) * spacingScene
@@ -502,8 +860,13 @@ private class BoardNativeRenderer(
         if (cols <= 0 || rows <= 0 || cols * rows > 3600) return
 
         val isLightBg = isLightArgb(backgroundArgb)
-        overlayFillPaint.color = if (isLightBg) 0x1A000000 else 0x1EFFFFFF
-        val radius = (1.1f * (camera.zoom.toFloat().coerceIn(0.6f, 1.5f)))
+        overlayFillPaint.color = when {
+            prominent && isLightBg -> 0x2E000000
+            prominent -> 0x33FFFFFF
+            isLightBg -> 0x1A000000
+            else -> 0x1EFFFFFF
+        }
+        val radius = (if (prominent) 1.4f else 1.1f) * camera.zoom.toFloat().coerceIn(0.6f, 1.5f)
         var y = startY
         while (y <= endY) {
             val sy = camera.sceneToScreenY(y)
@@ -514,6 +877,149 @@ private class BoardNativeRenderer(
                 x += spacingScene
             }
             y += spacingScene
+        }
+    }
+
+    private fun drawBindingHalo(
+        canvas: AndroidCanvas,
+        halo: BoardRect,
+        camera: BoardCameraState,
+        density: Float,
+        accentArgb: Int,
+    ) {
+        val left = camera.sceneToScreenX(halo.x) - 4f * density
+        val top = camera.sceneToScreenY(halo.y) - 4f * density
+        val right = camera.sceneToScreenX(halo.x + halo.width) + 4f * density
+        val bottom = camera.sceneToScreenY(halo.y + halo.height) + 4f * density
+        dstRectF.set(left, top, right, bottom)
+        overlayStrokePaint.color = (accentArgb and 0x00FFFFFF) or 0x66000000
+        overlayStrokePaint.strokeWidth = 4f * density
+        overlayStrokePaint.pathEffect = null
+        canvas.drawRoundRect(dstRectF, 8f * density, 8f * density, overlayStrokePaint)
+    }
+
+    private fun drawMarquee(
+        canvas: AndroidCanvas,
+        marquee: BoardRect,
+        camera: BoardCameraState,
+        density: Float,
+        accentArgb: Int,
+    ) {
+        val left = camera.sceneToScreenX(marquee.x)
+        val top = camera.sceneToScreenY(marquee.y)
+        val right = camera.sceneToScreenX(marquee.x + marquee.width)
+        val bottom = camera.sceneToScreenY(marquee.y + marquee.height)
+        dstRectF.set(min(left, right), min(top, bottom), max(left, right), max(top, bottom))
+        overlayFillPaint.color = (accentArgb and 0x00FFFFFF) or 0x1F000000
+        canvas.drawRect(dstRectF, overlayFillPaint)
+        overlayStrokePaint.color = accentArgb
+        overlayStrokePaint.strokeWidth = 1.5f * density
+        overlayStrokePaint.pathEffect = null
+        canvas.drawRect(dstRectF, overlayStrokePaint)
+    }
+
+    private fun drawSnapGuides(
+        canvas: AndroidCanvas,
+        guides: List<BoardSnapGuide>,
+        camera: BoardCameraState,
+        density: Float,
+    ) {
+        overlayStrokePaint.color = 0xFFE11D48.toInt()
+        overlayStrokePaint.strokeWidth = 1.25f * density
+        overlayStrokePaint.pathEffect = DashPathEffect(floatArrayOf(5f * density, 4f * density), 0f)
+        for (guide in guides) {
+            canvas.drawLine(
+                camera.sceneToScreenX(guide.start.x),
+                camera.sceneToScreenY(guide.start.y),
+                camera.sceneToScreenX(guide.end.x),
+                camera.sceneToScreenY(guide.end.y),
+                overlayStrokePaint,
+            )
+        }
+        overlayStrokePaint.pathEffect = null
+    }
+
+    private fun drawEraserTrail(
+        canvas: AndroidCanvas,
+        points: List<BoardPoint>,
+        camera: BoardCameraState,
+        density: Float,
+    ) {
+        overlayPath.reset()
+        overlayPath.moveTo(camera.sceneToScreenX(points[0].x), camera.sceneToScreenY(points[0].y))
+        for (i in 1 until points.size) {
+            overlayPath.lineTo(camera.sceneToScreenX(points[i].x), camera.sceneToScreenY(points[i].y))
+        }
+        overlayStrokePaint.color = 0x66D92D20
+        overlayStrokePaint.strokeWidth = 10f * density
+        overlayStrokePaint.strokeCap = Paint.Cap.ROUND
+        overlayStrokePaint.strokeJoin = Paint.Join.ROUND
+        overlayStrokePaint.pathEffect = null
+        canvas.drawPath(overlayPath, overlayStrokePaint)
+    }
+
+    private fun drawSelectionBox(
+        canvas: AndroidCanvas,
+        box: BoardSelectionBox,
+        camera: BoardCameraState,
+        density: Float,
+        accentArgb: Int,
+    ) {
+        val left = camera.sceneToScreenX(box.bounds.x)
+        val top = camera.sceneToScreenY(box.bounds.y)
+        val right = camera.sceneToScreenX(box.bounds.x + box.bounds.width)
+        val bottom = camera.sceneToScreenY(box.bounds.y + box.bounds.height)
+        val cx = (left + right) * 0.5f
+        val cy = (top + bottom) * 0.5f
+
+        canvas.save()
+        if (box.angle != 0.0) {
+            canvas.rotate((box.angle * 180.0 / PI).toFloat(), cx, cy)
+        }
+        dstRectF.set(left, top, right, bottom)
+        overlayStrokePaint.color = accentArgb
+        overlayStrokePaint.strokeWidth = 1.5f * density
+        overlayStrokePaint.pathEffect = null
+        canvas.drawRect(dstRectF, overlayStrokePaint)
+        canvas.restore()
+
+        // Stem connecting North edge handle to Rotate handle
+        val north = box.handles.firstOrNull { it.kind == BoardHandleKind.NORTH }
+        val rotate = box.handles.firstOrNull { it.kind == BoardHandleKind.ROTATE }
+        if (north != null && rotate != null) {
+            overlayStrokePaint.color = accentArgb
+            overlayStrokePaint.strokeWidth = 1.25f * density
+            canvas.drawLine(
+                camera.sceneToScreenX(north.position.x),
+                camera.sceneToScreenY(north.position.y),
+                camera.sceneToScreenX(rotate.position.x),
+                camera.sceneToScreenY(rotate.position.y),
+                overlayStrokePaint,
+            )
+        }
+
+        // Constant screen-size resize & rotation handles
+        val halfHandle = 4.2f * density
+        for (handle in box.handles) {
+            val hx = camera.sceneToScreenX(handle.position.x)
+            val hy = camera.sceneToScreenY(handle.position.y)
+            overlayFillPaint.color = AndroidColor.WHITE
+            overlayStrokePaint.color = accentArgb
+            overlayStrokePaint.strokeWidth = 1.5f * density
+            when (handle.kind) {
+                BoardHandleKind.ROTATE,
+                BoardHandleKind.START,
+                BoardHandleKind.END,
+                -> {
+                    canvas.drawCircle(hx, hy, halfHandle, overlayFillPaint)
+                    canvas.drawCircle(hx, hy, halfHandle, overlayStrokePaint)
+                }
+                else -> {
+                    dstRectF.set(hx - halfHandle, hy - halfHandle, hx + halfHandle, hy + halfHandle)
+                    canvas.drawRoundRect(dstRectF, 2f * density, 2f * density, overlayFillPaint)
+                    canvas.drawRoundRect(dstRectF, 2f * density, 2f * density, overlayStrokePaint)
+                }
+            }
         }
     }
 

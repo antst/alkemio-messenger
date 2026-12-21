@@ -1,7 +1,11 @@
 package io.alkem.messenger.ui.collab
 
 import android.content.Intent
+import android.graphics.BitmapFactory
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -13,6 +17,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -21,6 +26,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -78,9 +84,11 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import uniffi.alkemio_ffi.BoardCameraRequest
+import uniffi.alkemio_ffi.BoardCommand
 import uniffi.alkemio_ffi.BoardCursor
 import uniffi.alkemio_ffi.BoardFrameInfo
 import uniffi.alkemio_ffi.BoardRect
+import uniffi.alkemio_ffi.BoardTool
 import uniffi.alkemio_ffi.CollabBanner
 import uniffi.alkemio_ffi.CollabPhase
 import java.io.File
@@ -119,12 +127,77 @@ fun WhiteboardViewerScreen(
     var showPresenceSheet by remember { mutableStateOf(false) }
     var showFramesSheet by remember { mutableStateOf(false) }
     var showExportFrameSheet by remember { mutableStateOf(false) }
+    var showReactionsSheet by remember { mutableStateOf(false) }
+    var showTimerSheet by remember { mutableStateOf(false) }
+    var showUnsavedDialog by remember { mutableStateOf(false) }
     var activeFrameIndex by remember(board.documentId) { mutableIntStateOf(-1) }
+
+    val canEdit = isTablet && board.isEditable
+    val boardUi = board.ui
 
     var viewportWidthPx by remember { mutableFloatStateOf(0f) }
     var viewportHeightPx by remember { mutableFloatStateOf(0f) }
     var camera by remember(board.documentId) { mutableStateOf(BoardCameraState()) }
     var hasInitialFit by remember(board.documentId) { mutableStateOf(false) }
+
+    fun handleBackOrClose() {
+        if (board.closingBlocked) {
+            showUnsavedDialog = true
+        } else {
+            onClose()
+        }
+    }
+
+    val imagePickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.PickVisualMedia(),
+    ) { uri ->
+        if (uri == null || !canEdit) return@rememberLauncherForActivityResult
+        scope.launch {
+            val payload = withContext(Dispatchers.IO) {
+                runCatching {
+                    val mime = context.contentResolver.getType(uri) ?: "image/png"
+                    val bytes = context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+                        ?: return@runCatching null
+                    val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                    BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
+                    val rawW = opts.outWidth.coerceAtLeast(1).toDouble()
+                    val rawH = opts.outHeight.coerceAtLeast(1).toDouble()
+                    val scale = minOf(1.0, 420.0 / maxOf(rawW, rawH))
+                    Triple(mime, bytes, (rawW * scale) to (rawH * scale))
+                }.getOrNull()
+            }
+            if (payload == null) {
+                store.boardSetStatusMessage(board.documentId, ClarityStrings.boardImageFailed)
+                return@launch
+            }
+            val (mime, bytes, dims) = payload
+            val ext = if (mime.contains("jpeg", true) || mime.contains("jpg", true)) "jpg" else "png"
+            val centerX = camera.screenToSceneX(viewportWidthPx * 0.5) - dims.first * 0.5
+            val centerY = camera.screenToSceneY(viewportHeightPx * 0.5) - dims.second * 0.5
+            store.boardUploadImage(
+                documentId = board.documentId,
+                filename = "board-image.$ext",
+                mimeType = mime,
+                bytes = bytes,
+                x = centerX,
+                y = centerY,
+                width = dims.first,
+                height = dims.second,
+            )
+        }
+    }
+
+    fun launchImagePicker() {
+        if (!canEdit) return
+        imagePickerLauncher.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+    }
+
+    val inspectorLeftInsetPx = with(density) {
+        if (canEdit && boardUi != null && shouldShowBoardStyleInspector(boardUi)) 244.dp.toPx() else 0f
+    }
+    val paletteTopInsetPx = with(density) {
+        if (canEdit && boardUi != null) 54.dp.toPx() else 0f
+    }
 
     fun fitRectNow(rect: BoardRect, maxAutoZoom: Double = 1.5 * densityScale) {
         if (viewportWidthPx <= 1f || viewportHeightPx <= 1f) return
@@ -134,6 +207,8 @@ fun WhiteboardViewerScreen(
             viewportHeightPx = viewportHeightPx,
             paddingPx = fitPaddingPx,
             maxAutoZoom = maxAutoZoom,
+            leftInsetPx = inspectorLeftInsetPx,
+            topInsetPx = paletteTopInsetPx,
         )
         camera = next
         store.boardSetViewport(board.documentId, next.visibleSceneRect(viewportWidthPx, viewportHeightPx))
@@ -209,11 +284,14 @@ fun WhiteboardViewerScreen(
 
     BackHandler {
         when {
+            board.textEdit != null -> store.boardCommand(board.documentId, BoardCommand.CancelTextEdit)
+            showReactionsSheet -> showReactionsSheet = false
+            showTimerSheet -> showTimerSheet = false
             showFramesSheet -> showFramesSheet = false
             showPresenceSheet -> showPresenceSheet = false
             showExportFrameSheet -> showExportFrameSheet = false
             board.followedClientId != null -> store.boardFollow(board.documentId, null, null)
-            else -> onClose()
+            else -> handleBackOrClose()
         }
     }
 
@@ -229,53 +307,187 @@ fun WhiteboardViewerScreen(
             .fillMaxSize()
             .background(colors.surfaceCanvas)
             .onPreviewKeyEvent { event ->
-                if (event.type != KeyEventType.KeyDown || event.isAltPressed || event.isMetaPressed) {
+                // Suppress board shortcuts while inline text editor or any modal sheet/dialog is active
+                if (board.textEdit != null ||
+                    showReactionsSheet ||
+                    showTimerSheet ||
+                    showFramesSheet ||
+                    showPresenceSheet ||
+                    showExportFrameSheet ||
+                    showUnsavedDialog
+                ) {
                     return@onPreviewKeyEvent false
                 }
-                when {
-                    event.isCtrlPressed && (
-                        event.key == Key.Equals ||
-                            event.key == Key.Plus ||
-                            event.key == Key.NumPadAdd
-                        ) -> {
-                        val next = camera.withZoomAtCenter(camera.zoom * 1.25, viewportWidthPx, viewportHeightPx)
-                        camera = next
-                        store.boardSetViewport(board.documentId, next.visibleSceneRect(viewportWidthPx, viewportHeightPx))
-                        true
-                    }
-                    event.isCtrlPressed && (event.key == Key.Minus || event.key == Key.NumPadSubtract) -> {
-                        val next = camera.withZoomAtCenter(camera.zoom / 1.25, viewportWidthPx, viewportHeightPx)
-                        camera = next
-                        store.boardSetViewport(board.documentId, next.visibleSceneRect(viewportWidthPx, viewportHeightPx))
-                        true
-                    }
-                    event.isCtrlPressed && event.key == Key.Zero -> {
-                        val next = camera.withZoomAtCenter(densityScale, viewportWidthPx, viewportHeightPx)
-                        camera = next
-                        store.boardSetViewport(board.documentId, next.visibleSceneRect(viewportWidthPx, viewportHeightPx))
-                        true
-                    }
-                    event.isShiftPressed && !event.isCtrlPressed && event.key == Key.One -> {
-                        board.sceneBounds?.let { fitRectNow(it, maxAutoZoom = 1.5 * densityScale) }
-                        store.boardFitScene(board.documentId)
-                        true
-                    }
-                    !event.isCtrlPressed && event.key == Key.PageDown -> {
-                        stepFrame(+1)
-                        true
-                    }
-                    !event.isCtrlPressed && event.key == Key.PageUp -> {
-                        stepFrame(-1)
-                        true
-                    }
-                    event.key == Key.Escape -> {
-                        when {
-                            board.followedClientId != null -> {
-                                store.boardFollow(board.documentId, null, null)
-                                true
-                            }
-                            else -> false
+                if (event.type != KeyEventType.KeyDown || event.isMetaPressed) {
+                    return@onPreviewKeyEvent false
+                }
+
+                // View & navigation shortcuts (available to both viewers & editors)
+                if (!event.isAltPressed) {
+                    when {
+                        event.isCtrlPressed && (
+                            event.key == Key.Equals ||
+                                event.key == Key.Plus ||
+                                event.key == Key.NumPadAdd
+                            ) -> {
+                            val next = camera.withZoomAtCenter(camera.zoom * 1.25, viewportWidthPx, viewportHeightPx)
+                            camera = next
+                            store.boardSetViewport(board.documentId, next.visibleSceneRect(viewportWidthPx, viewportHeightPx))
+                            return@onPreviewKeyEvent true
                         }
+                        event.isCtrlPressed && (event.key == Key.Minus || event.key == Key.NumPadSubtract) -> {
+                            val next = camera.withZoomAtCenter(camera.zoom / 1.25, viewportWidthPx, viewportHeightPx)
+                            camera = next
+                            store.boardSetViewport(board.documentId, next.visibleSceneRect(viewportWidthPx, viewportHeightPx))
+                            return@onPreviewKeyEvent true
+                        }
+                        event.isCtrlPressed && event.key == Key.Zero -> {
+                            val next = camera.withZoomAtCenter(densityScale, viewportWidthPx, viewportHeightPx)
+                            camera = next
+                            store.boardSetViewport(board.documentId, next.visibleSceneRect(viewportWidthPx, viewportHeightPx))
+                            return@onPreviewKeyEvent true
+                        }
+                        event.isShiftPressed && !event.isCtrlPressed && event.key == Key.One -> {
+                            board.sceneBounds?.let { fitRectNow(it, maxAutoZoom = 1.5 * densityScale) }
+                            store.boardFitScene(board.documentId)
+                            return@onPreviewKeyEvent true
+                        }
+                        !event.isCtrlPressed && event.key == Key.PageDown -> {
+                            stepFrame(+1)
+                            return@onPreviewKeyEvent true
+                        }
+                        !event.isCtrlPressed && event.key == Key.PageUp -> {
+                            stepFrame(-1)
+                            return@onPreviewKeyEvent true
+                        }
+                        event.key == Key.Escape -> {
+                            when {
+                                board.followedClientId != null -> {
+                                    store.boardFollow(board.documentId, null, null)
+                                    return@onPreviewKeyEvent true
+                                }
+                                canEdit && (boardUi?.selectionCount ?: 0uL) > 0uL -> {
+                                    store.boardCommand(board.documentId, BoardCommand.ClearSelection)
+                                    return@onPreviewKeyEvent true
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Tablet editing `scope: "board"` shortcuts (`design/commands.json`)
+                if (!canEdit) return@onPreviewKeyEvent false
+                when {
+                    event.isAltPressed && !event.isCtrlPressed && event.key == Key.S -> {
+                        store.boardCommand(board.documentId, BoardCommand.ToggleSnap)
+                        true
+                    }
+                    event.isCtrlPressed && !event.isAltPressed -> when {
+                        event.key == Key.Z && event.isShiftPressed -> {
+                            store.boardCommand(board.documentId, BoardCommand.Redo)
+                            true
+                        }
+                        event.key == Key.Z -> {
+                            store.boardCommand(board.documentId, BoardCommand.Undo)
+                            true
+                        }
+                        event.key == Key.Y -> {
+                            store.boardCommand(board.documentId, BoardCommand.Redo)
+                            true
+                        }
+                        event.key == Key.G && event.isShiftPressed -> {
+                            store.boardCommand(board.documentId, BoardCommand.UngroupSelection)
+                            true
+                        }
+                        event.key == Key.G -> {
+                            store.boardCommand(board.documentId, BoardCommand.GroupSelection)
+                            true
+                        }
+                        event.key == Key.RightBracket -> {
+                            store.boardCommand(board.documentId, BoardCommand.BringForward)
+                            true
+                        }
+                        event.key == Key.LeftBracket -> {
+                            store.boardCommand(board.documentId, BoardCommand.SendBackward)
+                            true
+                        }
+                        event.key == Key.D -> {
+                            store.boardCommand(board.documentId, BoardCommand.DuplicateSelection)
+                            true
+                        }
+                        event.key == Key.A -> {
+                            store.boardCommand(board.documentId, BoardCommand.SelectAll)
+                            true
+                        }
+                        event.key == Key.Apostrophe -> {
+                            store.boardCommand(board.documentId, BoardCommand.ToggleGrid)
+                            true
+                        }
+                        else -> false
+                    }
+                    !event.isCtrlPressed && !event.isAltPressed && !event.isShiftPressed -> when (event.key) {
+                        Key.V, Key.One -> {
+                            store.boardCommand(board.documentId, BoardCommand.SetTool(BoardTool.SELECT))
+                            true
+                        }
+                        Key.H -> {
+                            store.boardCommand(board.documentId, BoardCommand.SetTool(BoardTool.HAND))
+                            true
+                        }
+                        Key.R, Key.Two -> {
+                            store.boardCommand(board.documentId, BoardCommand.SetTool(BoardTool.RECTANGLE))
+                            true
+                        }
+                        Key.D, Key.Three -> {
+                            store.boardCommand(board.documentId, BoardCommand.SetTool(BoardTool.DIAMOND))
+                            true
+                        }
+                        Key.O, Key.Four -> {
+                            store.boardCommand(board.documentId, BoardCommand.SetTool(BoardTool.ELLIPSE))
+                            true
+                        }
+                        Key.A, Key.Five -> {
+                            store.boardCommand(board.documentId, BoardCommand.SetTool(BoardTool.ARROW))
+                            true
+                        }
+                        Key.L, Key.Six -> {
+                            store.boardCommand(board.documentId, BoardCommand.SetTool(BoardTool.LINE))
+                            true
+                        }
+                        Key.P, Key.Seven -> {
+                            store.boardCommand(board.documentId, BoardCommand.SetTool(BoardTool.DRAW))
+                            true
+                        }
+                        Key.T, Key.Eight -> {
+                            store.boardCommand(board.documentId, BoardCommand.SetTool(BoardTool.TEXT))
+                            true
+                        }
+                        Key.Nine -> {
+                            launchImagePicker()
+                            true
+                        }
+                        Key.F -> {
+                            store.boardCommand(board.documentId, BoardCommand.SetTool(BoardTool.FRAME))
+                            true
+                        }
+                        Key.E, Key.Zero -> {
+                            store.boardCommand(board.documentId, BoardCommand.SetTool(BoardTool.ERASER))
+                            true
+                        }
+                        Key.K -> {
+                            store.boardCommand(board.documentId, BoardCommand.SetTool(BoardTool.LASER))
+                            true
+                        }
+                        Key.Q -> {
+                            val nextLocked = !(boardUi?.toolLocked ?: false)
+                            store.boardCommand(board.documentId, BoardCommand.SetToolLocked(nextLocked))
+                            true
+                        }
+                        Key.Delete, Key.Backspace -> {
+                            store.boardCommand(board.documentId, BoardCommand.DeleteSelection)
+                            true
+                        }
+                        else -> false
                     }
                     else -> false
                 }
@@ -296,7 +508,7 @@ fun WhiteboardViewerScreen(
                 modifier = Modifier
                     .minimumInteractiveComponentSize()
                     .clip(CircleShape)
-                    .clickable(onClick = onClose)
+                    .clickable(onClick = ::handleBackOrClose)
                     .semantics { contentDescription = "Back" },
             ) {
                 ClarityIconView(
@@ -323,32 +535,15 @@ fun WhiteboardViewerScreen(
                 modifier = Modifier.weight(1f),
             )
 
-            // View-only status pill on tablet (phone shows dedicated board.view_only_phone strip below header)
+            // Calm status pill on tablet (Saved / Saving… / View only / Offline; phone shows view-only strip below)
             if (isTablet) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(5.dp),
-                    modifier = Modifier
-                        .height(28.dp)
-                        .clip(CircleShape)
-                        .background(colors.surfaceSelected)
-                        .border(1.dp, colors.accent.copy(alpha = 0.55f), CircleShape)
-                        .padding(horizontal = 9.dp),
-                ) {
-                    ClarityIconView(
-                        icon = ClarityIcon.DocViewOnly,
-                        size = 13.dp,
-                        tint = colors.textPrimary,
-                    )
-                    Text(
-                        text = ClarityStrings.boardViewOnly,
-                        style = type.badge.copy(fontWeight = FontWeight.SemiBold),
-                        color = colors.textPrimary,
-                        maxLines = 1,
-                    )
-                }
+                BoardStatusPill(
+                    status = board.status,
+                    isEditable = canEdit,
+                    closingBlocked = board.closingBlocked,
+                )
 
-                // Active countdown timer pill (tablet header; phone renders in the strip below)
+                // Active countdown timer pill (tappable on editable tablets to open Timer sheet)
                 if (timer != null) {
                     val timerText = formatBoardTimer(timer.remainingSeconds)
                     Row(
@@ -359,6 +554,7 @@ fun WhiteboardViewerScreen(
                             .clip(CircleShape)
                             .background(colors.surfaceRaised)
                             .border(1.dp, colors.separator, CircleShape)
+                            .then(if (canEdit) Modifier.clickable { showTimerSheet = true } else Modifier)
                             .padding(horizontal = 9.dp),
                     ) {
                         ClarityIconView(
@@ -371,6 +567,39 @@ fun WhiteboardViewerScreen(
                             style = type.badge.copy(fontWeight = FontWeight.SemiBold),
                             color = colors.textPrimary,
                             maxLines = 1,
+                        )
+                    }
+                } else if (canEdit) {
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .clip(CircleShape)
+                            .clickable { showTimerSheet = true }
+                            .semantics { contentDescription = ClarityStrings.boardTimer },
+                    ) {
+                        ClarityIconView(
+                            icon = ClarityIcon.BoardTimer,
+                            size = 18.dp,
+                            tint = colors.textSecondary,
+                        )
+                    }
+                }
+
+                // Reactions sheet trigger on editable tablets
+                if (canEdit) {
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .clip(CircleShape)
+                            .clickable { showReactionsSheet = true }
+                            .semantics { contentDescription = ClarityStrings.boardReactions },
+                    ) {
+                        ClarityIconView(
+                            icon = ClarityIcon.BoardReaction,
+                            size = 18.dp,
+                            tint = colors.textSecondary,
                         )
                     }
                 }
@@ -438,6 +667,41 @@ fun WhiteboardViewerScreen(
                     onDismissRequest = { showOverflowMenu = false },
                     containerColor = colors.surfaceOverlay,
                 ) {
+                    if (canEdit && boardUi != null) {
+                        DropdownMenuItem(
+                            text = { Text(ClarityStrings.docUndo, style = type.bodySmall, color = colors.textPrimary) },
+                            leadingIcon = { ClarityIconView(ClarityIcon.MemoUndo, size = 16.dp, tint = colors.textPrimary) },
+                            enabled = boardUi.canUndo,
+                            onClick = {
+                                showOverflowMenu = false
+                                store.boardCommand(board.documentId, BoardCommand.Undo)
+                            },
+                        )
+                        DropdownMenuItem(
+                            text = { Text(ClarityStrings.docRedo, style = type.bodySmall, color = colors.textPrimary) },
+                            leadingIcon = { ClarityIconView(ClarityIcon.MemoRedo, size = 16.dp, tint = colors.textPrimary) },
+                            enabled = boardUi.canRedo,
+                            onClick = {
+                                showOverflowMenu = false
+                                store.boardCommand(board.documentId, BoardCommand.Redo)
+                            },
+                        )
+                        DropdownMenuItem(
+                            text = {
+                                Text(
+                                    text = if (board.fingerDrawEnabled) "${ClarityStrings.boardViewFingerDraw} ✓" else ClarityStrings.boardViewFingerDraw,
+                                    style = type.bodySmall,
+                                    color = colors.textPrimary,
+                                )
+                            },
+                            leadingIcon = { ClarityIconView(ClarityIcon.BoardDraw, size = 16.dp, tint = colors.textPrimary) },
+                            onClick = {
+                                showOverflowMenu = false
+                                store.boardSetFingerDrawEnabled(board.documentId, !board.fingerDrawEnabled)
+                            },
+                        )
+                        HorizontalDivider(color = colors.separator)
+                    }
                     DropdownMenuItem(
                         text = {
                             Text(
@@ -503,6 +767,28 @@ fun WhiteboardViewerScreen(
                                     "${sanitizedSlug(board.title)}.svg",
                                     "image/svg+xml",
                                     svg.toByteArray(Charsets.UTF_8),
+                                )
+                            }
+                        },
+                    )
+                    DropdownMenuItem(
+                        text = {
+                            Text(
+                                text = "Export .excalidraw…",
+                                style = type.bodySmall,
+                                color = colors.textPrimary,
+                            )
+                        },
+                        leadingIcon = {
+                            ClarityIconView(icon = ClarityIcon.DocExport, size = 16.dp, tint = colors.textPrimary)
+                        },
+                        onClick = {
+                            showOverflowMenu = false
+                            store.boardExportExcalidrawJson(board.documentId) { json ->
+                                shareExportedFile(
+                                    "${sanitizedSlug(board.title)}.excalidraw",
+                                    "application/json",
+                                    json.toByteArray(Charsets.UTF_8),
                                 )
                             }
                         },
@@ -680,7 +966,7 @@ fun WhiteboardViewerScreen(
             HorizontalDivider(color = colors.separator)
         }
 
-        // Main Canvas Viewport + Floating Zoom HUD
+        // Main Canvas Viewport + Tablet Floating Tool Palette, Style Inspector & Zoom HUD
         Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
             WhiteboardCanvas(
                 backgroundColor = board.backgroundColor,
@@ -708,8 +994,52 @@ fun WhiteboardViewerScreen(
                     viewportWidthPx = w
                     viewportHeightPx = h
                 },
+                isEditable = canEdit,
+                activeTool = boardUi?.tool ?: BoardTool.SELECT,
+                fingerDrawEnabled = board.fingerDrawEnabled,
+                textEdit = if (canEdit) board.textEdit else null,
+                onPointerBatch = { samples, ffiCam ->
+                    store.boardPointerBatch(board.documentId, samples, ffiCam)
+                },
+                onCommitTextEdit = { elementId, text ->
+                    store.boardCommand(board.documentId, BoardCommand.CommitTextEdit(elementId, text))
+                },
+                onCancelTextEdit = {
+                    store.boardCommand(board.documentId, BoardCommand.CancelTextEdit)
+                },
                 modifier = Modifier.fillMaxSize(),
             )
+
+            // Single floating Tool Palette centered 8 dp below the 56 dp header on editable tablets
+            if (canEdit && boardUi != null && !board.isLoading) {
+                FloatingBoardToolPalette(
+                    ui = boardUi,
+                    onSelectTool = { tool -> store.boardCommand(board.documentId, BoardCommand.SetTool(tool)) },
+                    onPickImage = ::launchImagePicker,
+                    onToggleToolLocked = {
+                        store.boardCommand(board.documentId, BoardCommand.SetToolLocked(!boardUi.toolLocked))
+                    },
+                    onUndo = { store.boardCommand(board.documentId, BoardCommand.Undo) },
+                    onRedo = { store.boardCommand(board.documentId, BoardCommand.Redo) },
+                    modifier = Modifier
+                        .align(Alignment.TopCenter)
+                        .padding(top = 8.dp, start = 12.dp, end = 12.dp),
+                )
+
+                // Contextual floating Style Inspector (left card, visible ONLY when selected or drawing tool active)
+                if (shouldShowBoardStyleInspector(boardUi)) {
+                    FloatingBoardStyleInspector(
+                        ui = boardUi,
+                        fingerDrawEnabled = board.fingerDrawEnabled,
+                        onCommand = { cmd -> store.boardCommand(board.documentId, cmd) },
+                        onToggleFingerDraw = { enabled -> store.boardSetFingerDrawEnabled(board.documentId, enabled) },
+                        modifier = Modifier
+                            .align(Alignment.TopStart)
+                            .padding(start = 12.dp, top = 58.dp, bottom = 16.dp)
+                            .heightIn(max = 640.dp),
+                    )
+                }
+            }
 
             if (board.isLoading) {
                 Box(
@@ -975,6 +1305,70 @@ fun WhiteboardViewerScreen(
                 Spacer(Modifier.height(12.dp))
             }
         }
+    }
+
+    // Reactions Sheet
+    if (showReactionsSheet && canEdit) {
+        ModalBottomSheet(
+            onDismissRequest = { showReactionsSheet = false },
+            sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+            containerColor = colors.surfaceOverlay,
+        ) {
+            BoardReactionsSheetContent(
+                onPickEmoji = { emoji ->
+                    showReactionsSheet = false
+                    val cx = camera.screenToSceneX(viewportWidthPx * 0.5)
+                    val cy = camera.screenToSceneY(viewportHeightPx * 0.5)
+                    store.boardSendReaction(board.documentId, emoji, cx, cy)
+                },
+            )
+        }
+    }
+
+    // Countdown Timer Sheet
+    if (showTimerSheet && canEdit) {
+        ModalBottomSheet(
+            onDismissRequest = { showTimerSheet = false },
+            sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+            containerColor = colors.surfaceOverlay,
+        ) {
+            BoardTimerSheetContent(
+                activeTimer = timer,
+                onStartTimer = { secs ->
+                    showTimerSheet = false
+                    store.boardStartTimer(board.documentId, secs)
+                },
+                onCancelTimer = {
+                    showTimerSheet = false
+                    store.boardCancelTimer(board.documentId)
+                },
+            )
+        }
+    }
+
+    // Unsaved-close confirmation dialog (shown ONLY on unsaveable error banners)
+    if (showUnsavedDialog) {
+        AlertDialog(
+            onDismissRequest = { showUnsavedDialog = false },
+            containerColor = colors.surfaceOverlay,
+            title = { Text(ClarityStrings.docUnsavedTitle, style = type.title, color = colors.textPrimary) },
+            text = { Text(ClarityStrings.docUnsavedBody, style = type.bodySmall, color = colors.textSecondary) },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        showUnsavedDialog = false
+                        onClose()
+                    },
+                ) {
+                    Text(ClarityStrings.docActionDiscardClose, color = colors.danger)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showUnsavedDialog = false }) {
+                    Text(ClarityStrings.signinCancel, color = colors.textPrimary)
+                }
+            },
+        )
     }
 }
 

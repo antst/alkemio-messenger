@@ -49,12 +49,14 @@ class DocumentActivity : ComponentActivity() {
             return
         }
 
+        val isTablet = resources.configuration.smallestScreenWidthDp >= 600
         if (documentKind == DocumentKind.WHITEBOARD) {
             store.openWhiteboardDocument(
                 documentId = documentId,
                 title = initialTitle,
                 browserUrl = initialUrl,
                 openInlineInPhoneShell = false,
+                intent = if (isTablet) uniffi.alkemio_ffi.DocumentIntent.EDIT else uniffi.alkemio_ffi.DocumentIntent.VIEW,
             )
         } else {
             store.openMemoDocument(
@@ -65,7 +67,6 @@ class DocumentActivity : ComponentActivity() {
             )
         }
 
-        val isTablet = resources.configuration.smallestScreenWidthDp >= 600
         setContent {
             val uiState by store.uiState.collectAsState()
             val memo = uiState.openMemos[documentId]

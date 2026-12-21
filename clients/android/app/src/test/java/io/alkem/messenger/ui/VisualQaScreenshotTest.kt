@@ -298,4 +298,12 @@ class VisualQaScreenshotTest {
     @Test
     @Config(sdk = [34], qualifiers = "w393dp-h852dp-xxhdpi")
     fun capturePhoneWhiteboardViewerDark() = captureScene("phone-whiteboard-viewer", FfiAppearancePreference.DARK, 393, "phone-whiteboard-viewer-dark.png")
+
+    @Test
+    @Config(sdk = [34], qualifiers = "w1280dp-h800dp-xhdpi")
+    fun captureTabletWhiteboardEditLight() = captureScene("tablet-whiteboard-edit", FfiAppearancePreference.LIGHT, 1280, "tablet-whiteboard-edit-light.png")
+
+    @Test
+    @Config(sdk = [34], qualifiers = "w1280dp-h800dp-xhdpi")
+    fun captureTabletWhiteboardEditDark() = captureScene("tablet-whiteboard-edit", FfiAppearancePreference.DARK, 1280, "tablet-whiteboard-edit-dark.png")
 }

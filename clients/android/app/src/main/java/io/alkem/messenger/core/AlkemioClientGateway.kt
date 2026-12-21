@@ -1,10 +1,14 @@
 package io.alkem.messenger.core
 
 import uniffi.alkemio_ffi.AlkemioClient
+import uniffi.alkemio_ffi.BoardCamera
+import uniffi.alkemio_ffi.BoardCommand
 import uniffi.alkemio_ffi.BoardFrame
 import uniffi.alkemio_ffi.BoardImageSize
+import uniffi.alkemio_ffi.BoardImageUpload
 import uniffi.alkemio_ffi.BoardPoint
 import uniffi.alkemio_ffi.BoardPointerButton
+import uniffi.alkemio_ffi.BoardPointerSample
 import uniffi.alkemio_ffi.BoardPointerTool
 import uniffi.alkemio_ffi.BoardRect
 import uniffi.alkemio_ffi.CollabIdentity
@@ -100,6 +104,13 @@ interface BoardSessionGateway {
     fun documentId(): String
     fun status(): CollabStatus
     fun takeFrame(sinceRev: ULong?): BoardFrame
+    fun pointerBatch(samples: List<BoardPointerSample>, camera: BoardCamera) {}
+    fun command(command: BoardCommand) {}
+    fun sendReaction(emoji: String, x: Double, y: Double) {}
+    fun startTimer(durationSecs: UInt) {}
+    fun cancelTimer() {}
+    suspend fun uploadBoardImage(input: BoardImageUpload): String = ""
+    suspend fun exportExcalidrawJson(): String = "{}"
     fun setViewport(rect: BoardRect)
     fun setPointer(point: BoardPoint?, button: BoardPointerButton, tool: BoardPointerTool)
     fun follow(clientId: ULong?)
@@ -120,6 +131,14 @@ class RealBoardSessionGateway(
     override fun documentId(): String = session.documentId()
     override fun status(): CollabStatus = session.status()
     override fun takeFrame(sinceRev: ULong?): BoardFrame = session.takeFrame(sinceRev)
+    override fun pointerBatch(samples: List<BoardPointerSample>, camera: BoardCamera) =
+        session.pointerBatch(samples, camera)
+    override fun command(command: BoardCommand) = session.command(command)
+    override fun sendReaction(emoji: String, x: Double, y: Double) = session.sendReaction(emoji, x, y)
+    override fun startTimer(durationSecs: UInt) = session.startTimer(durationSecs)
+    override fun cancelTimer() = session.cancelTimer()
+    override suspend fun uploadBoardImage(input: BoardImageUpload): String = session.uploadBoardImage(input)
+    override suspend fun exportExcalidrawJson(): String = session.exportExcalidrawJson()
     override fun setViewport(rect: BoardRect) = session.setViewport(rect)
     override fun setPointer(point: BoardPoint?, button: BoardPointerButton, tool: BoardPointerTool) =
         session.setPointer(point, button, tool)

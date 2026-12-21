@@ -57,6 +57,7 @@ import androidx.compose.ui.input.key.isShiftPressed
 import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
@@ -183,6 +184,9 @@ private fun SignedInAdaptiveWorkspace(
 ) {
     val colors = ClarityTheme.colors
     val context = LocalContext.current
+    // ADR-0014 device-class rule: Tablets (sw >= 600dp) open Whiteboards with EDIT intent (even in split-screen);
+    // Phones (sw < 600dp) are strictly VIEW-only.
+    val isTabletDevice = LocalConfiguration.current.smallestScreenWidthDp >= 600
     // Hoisted chat-list LazyListState so pushing into a chat and returning preserves exact scroll position
     val chatListState = rememberLazyListState()
 
@@ -267,6 +271,11 @@ private fun SignedInAdaptiveWorkspace(
 
     fun openDocumentTarget(target: FfiNotificationDocumentTarget) {
         val isWhiteboard = target.kind == DocumentKind.WHITEBOARD
+        val boardIntent = if (isTabletDevice) {
+            uniffi.alkemio_ffi.DocumentIntent.EDIT
+        } else {
+            uniffi.alkemio_ffi.DocumentIntent.VIEW
+        }
         if (breakpoint.isCompact || uiState.isDemoMode) {
             if (isWhiteboard) {
                 store.openWhiteboardDocument(
@@ -274,6 +283,7 @@ private fun SignedInAdaptiveWorkspace(
                     title = target.title,
                     browserUrl = target.url,
                     openInlineInPhoneShell = true,
+                    intent = boardIntent,
                 )
             } else {
                 store.openMemoDocument(
@@ -299,6 +309,7 @@ private fun SignedInAdaptiveWorkspace(
                         title = target.title,
                         browserUrl = target.url,
                         openInlineInPhoneShell = true,
+                        intent = boardIntent,
                     )
                 } else {
                     store.openMemoDocument(
@@ -1031,7 +1042,7 @@ private fun SignedInAdaptiveWorkspace(
                 WhiteboardViewerScreen(
                     board = activeBoard,
                     store = store,
-                    isTablet = breakpoint != ClarityBreakpoint.Compact,
+                    isTablet = isTabletDevice,
                     onClose = { store.closeWhiteboardDocument(activeBoard.documentId) },
                 )
             }
