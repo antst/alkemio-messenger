@@ -4,7 +4,7 @@ mod flow;
 mod markdown;
 mod schema;
 
-use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{
     Arc,
     atomic::{AtomicU64, Ordering},
@@ -12,7 +12,7 @@ use std::sync::{
 
 use alkemio_domain::{
     DomainResult, MemoChanges, MemoCommand, MemoMark, MemoMarkKind, MemoNodeKind, MemoPoint,
-    MemoSelection, MemoSnapshot,
+    MemoSegment, MemoSelection, MemoSnapshot,
 };
 use yrs::types::{Attrs, text::YChange};
 use yrs::{
@@ -204,6 +204,16 @@ impl Memo {
     }
 
     fn location(&self, tx: &impl ReadTxn, range: &MemoSelection) -> DomainResult<Location> {
+        let segments = flow::project(&self.root, tx);
+        self.location_in(tx, &segments, range)
+    }
+
+    fn location_in(
+        &self,
+        tx: &impl ReadTxn,
+        segments: &[MemoSegment],
+        range: &MemoSelection,
+    ) -> DomainResult<Location> {
         let start = range.anchor.offset.min(range.head.offset);
         let end = range.anchor.offset.max(range.head.offset);
         let invalid = || protocol("memo edit range must be within one editable paragraph");
@@ -223,8 +233,7 @@ impl Memo {
                 end: 0,
             });
         }
-        let segments = flow::project(&self.root, tx);
-        let para = flow::paragraph(&segments, &range.anchor).ok_or_else(invalid)?;
+        let para = flow::paragraph(segments, &range.anchor).ok_or_else(invalid)?;
         if !matches!(para.kind, Paragraph | Heading | CodeBlock)
             || start < para.start
             || end > para.end
@@ -241,27 +250,49 @@ impl Memo {
         })
     }
 
-    fn replace(&self, range: MemoSelection, text: &str) -> DomainResult<()> {
-        let mut tx = self.doc.transact_mut_with(LOCAL);
-        let at = self.location(&tx, &range)?;
-        let text = if at.kind == CodeBlock {
-            schema::normalize_code_text(text)
-        } else {
-            Cow::Borrowed(text)
-        };
-        let text = text.as_ref();
-        if text.contains(['\r', '\u{fffc}'])
-            || at.kind != CodeBlock && text.contains(['\n', '\u{2028}'])
-        {
-            return Err(protocol("memo line breaks require a structural edit"));
+    fn replace(&mut self, range: MemoSelection, text: &str) -> DomainResult<()> {
+        if text.contains('\u{fffc}') {
+            return Err(protocol("memo attachments require a structural edit"));
         }
+        let normalized;
+        let text = if text.contains('\r') {
+            normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+            &normalized
+        } else {
+            text
+        };
+        let mut tx = self.doc.transact_mut_with(LOCAL);
+        let segments = flow::project(&self.root, &tx);
+        let at = self.location_in(&tx, &segments, &range);
+        if let Ok(at) = at
+            && (at.kind == CodeBlock || !text.contains(['\n', '\u{2028}']))
+        {
+            let code = (at.kind == CodeBlock).then(|| schema::normalize_code_text(text));
+            return self.replace_text(&mut tx, at, code.as_deref().unwrap_or(text));
+        }
+
+        let edit = self.plan_structural_replace(&tx, &segments, &range, text)?;
+        // A paste or join has its own Undo step, even between ordinary typing edits.
+        self.history.reset();
+        edit.apply(&mut tx);
+        tx.commit();
+        self.history.reset();
+        Ok(())
+    }
+
+    fn replace_text(
+        &self,
+        tx: &mut yrs::TransactionMut<'_>,
+        at: Location,
+        text: &str,
+    ) -> DomainResult<()> {
         if at.start == at.end && text.is_empty() {
             return Ok(());
         }
         let el = at.element.unwrap_or_else(|| {
-            schema::insert_xml(&self.root, &mut tx, 0, XmlElementPrelim::empty("paragraph"))
+            schema::insert_xml(&self.root, tx, 0, XmlElementPrelim::empty("paragraph"))
         });
-        let spans = spans(&el, &tx);
+        let spans = spans(&el, tx);
         if let Some(span) = spans
             .iter()
             .find(|s| s.text.is_some() && s.start <= at.start && at.end <= s.end)
@@ -269,31 +300,19 @@ impl Memo {
             let target = span.text.as_ref().unwrap();
             let start = at.start - span.start;
             let end = at.end - span.start;
-            let original = schema::text_value(target, &tx)?;
+            let original = schema::text_value(target, tx)?;
             byte_offset(&original, start)?;
             byte_offset(&original, end)?;
             if start == 0 && end == utf16_len(&original) && text.is_empty() {
-                el.remove(&mut tx, span.index);
+                el.remove(tx, span.index);
             } else {
                 // Inherit exactly the format at the leading edge before deleting the selection.
-                let mut offset = 0;
-                let attrs = target
-                    .diff(&tx, YChange::identity)
-                    .into_iter()
-                    .find_map(|d| {
-                        let len = match d.insert {
-                            Out::Any(Any::String(s)) => utf16_len(&s),
-                            _ => 1,
-                        };
-                        offset += len;
-                        (start <= offset).then_some(d.attributes.unwrap_or_default())
-                    })
-                    .unwrap_or_default();
+                let attrs = leading_marks(target, tx, start);
                 if end > start {
-                    target.remove_range(&mut tx, start, end - start);
+                    target.remove_range(tx, start, end - start);
                 }
                 if !text.is_empty() {
-                    target.insert_with_attributes(&mut tx, start, text, *attrs);
+                    target.insert_with_attributes(tx, start, text, attrs);
                 }
             }
             return Ok(());
@@ -302,11 +321,207 @@ impl Memo {
             let index = spans
                 .iter()
                 .find(|span| span.start == at.start)
-                .map_or(el.len(&tx), |span| span.index);
-            schema::insert_xml(&el, &mut tx, index, XmlTextPrelim::new(text));
+                .map_or(el.len(tx), |span| span.index);
+            schema::insert_xml(&el, tx, index, XmlTextPrelim::new(text));
             return Ok(());
         }
-        replace_inline(&mut tx, &el, &spans, at.start, at.end, text)
+        replace_inline(tx, &el, &spans, at.start, at.end, text)
+    }
+
+    fn plan_structural_replace(
+        &self,
+        tx: &impl ReadTxn,
+        segments: &[MemoSegment],
+        range: &MemoSelection,
+        text: &str,
+    ) -> DomainResult<StructuralReplace> {
+        let first = &range.anchor;
+        let last = &range.head;
+        let invalid = || protocol("memo edit crosses an unsupported block or segment");
+        if first.segment != last.segment || first.cell != last.cell {
+            return Err(invalid());
+        }
+        let (start, end) = if first.offset <= last.offset {
+            (first.offset, last.offset)
+        } else {
+            (last.offset, first.offset)
+        };
+        if self.root.len(tx) == 0 && first.segment == 0 && first.cell.is_none() && end == 0 {
+            return Ok(StructuralReplace {
+                parent: self.root.clone(),
+                index: 0,
+                first: None,
+                cut: None,
+                lines: replacement_lines(text, &Attrs::new()),
+                leading_paragraphs: 0,
+                following_heading: None,
+                removals: Vec::new(),
+            });
+        }
+
+        let segment = segments.get(first.segment as usize).ok_or_else(invalid)?;
+        let selected: Vec<_> = flow::paragraphs(segment)
+            .filter(|(cell, p)| *cell == first.cell && start <= p.end && p.start <= end)
+            .map(|(_, p)| p)
+            .collect();
+        let start_block = selected.first().ok_or_else(invalid)?;
+        let end_block = selected.last().ok_or_else(invalid)?;
+        let joins = selected.len() > 1;
+        let code = start_block.kind == CodeBlock;
+        if start < start_block.start
+            || end > end_block.end
+            || !editable_block(start_block.kind)
+            || !editable_block(end_block.kind)
+            || code != (end_block.kind == CodeBlock)
+            || joins && first.cell.is_some()
+        {
+            return Err(invalid());
+        }
+        for block in &selected {
+            if !editable_block(block.kind) && block.kind != MemoNodeKind::Divider {
+                return Err(invalid());
+            }
+            // Task lists project for reading. Structural edits in their wrappers
+            // are outside the write schema.
+            let mut parent = self.element(tx, &block.path).ok_or_else(invalid)?.parent();
+            while let Some(XmlOut::Element(ancestor)) = parent {
+                if matches!(
+                    schema::kind(ancestor.tag()),
+                    MemoNodeKind::TaskList | MemoNodeKind::TaskItem
+                ) {
+                    return Err(invalid());
+                }
+                parent = ancestor.parent();
+            }
+        }
+        let first = self.element(tx, &start_block.path).ok_or_else(invalid)?;
+        let last = self.element(tx, &end_block.path).ok_or_else(invalid)?;
+        let parent = first.parent().ok_or_else(invalid)?;
+        let parent = XmlFragmentRef::from(parent.as_ptr());
+        let index = *start_block.path.last().ok_or_else(invalid)?;
+        let start = start - start_block.start;
+        let end = end - end_block.start;
+        let leading = spans(&first, tx);
+        let cut = InlineCut::at(&first, tx, &leading, start)?;
+        let marks = leading
+            .iter()
+            .find_map(|span| {
+                let target = span.text.as_ref()?;
+                (span.start <= start && start <= span.end)
+                    .then(|| leading_marks(target, tx, start - span.start))
+            })
+            .unwrap_or_default();
+        let suffix = inline_suffix(&last, tx, &spans(&last, tx), end)?;
+        if code
+            && (!marks.is_empty()
+                || suffix.iter().any(|node| match node {
+                    Inline::Text(runs) => runs.iter().any(|(_, attrs)| !attrs.is_empty()),
+                    Inline::Atom(..) => true,
+                }))
+        {
+            return Err(invalid());
+        }
+        let mut lines = if code {
+            let mut line = Vec::new();
+            if !text.is_empty() {
+                append_inline_text(
+                    &mut line,
+                    vec![(schema::normalize_code_text(text).into_owned(), Attrs::new())],
+                );
+            }
+            vec![line]
+        } else {
+            replacement_lines(text, &marks)
+        };
+        let following_heading =
+            (start_block.kind == Heading && !suffix.is_empty() && lines.len() > 1)
+                .then(|| xml_attributes(&first, tx))
+                .transpose()?;
+        let mut leading_paragraphs = 0;
+        if following_heading.is_some() && start == 0 {
+            // Splitting at offset zero puts the blank paragraph before the
+            // original heading so its anchors remain with the heading text.
+            leading_paragraphs = lines
+                .iter()
+                .take(lines.len() - 1)
+                .take_while(|line| line.is_empty())
+                .count();
+            lines.drain(..leading_paragraphs);
+        }
+        let keep_original_heading = leading_paragraphs > 0
+            && !joins
+            && start == end
+            && lines.len() == 1
+            && lines[0].is_empty();
+        if !keep_original_heading {
+            append_inlines(lines.last_mut().unwrap(), suffix);
+        }
+        let cut = (!keep_original_heading).then_some(cut);
+        let removals = self.plan_block_removals(tx, &selected[1..])?;
+        Ok(StructuralReplace {
+            parent,
+            index,
+            first: Some(first),
+            cut,
+            lines,
+            leading_paragraphs: leading_paragraphs as u32,
+            following_heading,
+            removals,
+        })
+    }
+
+    fn plan_block_removals(
+        &self,
+        tx: &impl ReadTxn,
+        blocks: &[&alkemio_domain::MemoParagraph],
+    ) -> DomainResult<Vec<BlockRemoval>> {
+        let mut pending = BTreeMap::<Vec<u32>, BTreeSet<u32>>::new();
+        for block in blocks {
+            let (&index, path) = block.path.split_last().unwrap();
+            pending.entry(path.to_vec()).or_default().insert(index);
+        }
+        let mut removals = Vec::new();
+        while let Some((path, indices)) = pending.pop_last() {
+            let invalid = || protocol("memo deletion would invalidate a block wrapper");
+            let (parent, kind) = if path.is_empty() {
+                (self.root.clone(), None)
+            } else {
+                let el = self.element(tx, &path).ok_or_else(invalid)?;
+                let kind = schema::kind(el.tag());
+                (
+                    XmlFragmentRef::from(XmlOut::Element(el).as_ptr()),
+                    Some(kind),
+                )
+            };
+            let mut remaining: Vec<_> = parent
+                .children(tx)
+                .enumerate()
+                .filter(|(i, _)| !indices.contains(&(*i as u32)))
+                .map(|(_, child)| match child {
+                    XmlOut::Element(el) => schema::kind(el.tag()),
+                    XmlOut::Text(_) => TextNode,
+                    _ => MemoNodeKind::Unsupported,
+                })
+                .collect();
+            if remaining.is_empty()
+                && let Some((&index, container)) = path.split_last()
+            {
+                pending.entry(container.to_vec()).or_default().insert(index);
+                continue;
+            }
+            let restore_leading_paragraph =
+                kind == Some(MemoNodeKind::ListItem) && remaining.first() != Some(&Paragraph);
+            if restore_leading_paragraph {
+                remaining.insert(0, Paragraph);
+            }
+            schema::validate_children(kind, &remaining)?;
+            removals.push(BlockRemoval {
+                parent,
+                indices,
+                restore_leading_paragraph,
+            });
+        }
+        Ok(removals)
     }
 
     fn format(&mut self, range: MemoSelection, mark: &MemoMark, enabled: bool) -> DomainResult<()> {
@@ -411,37 +626,14 @@ impl Memo {
             );
             return Ok(());
         }
-        let first = next.iter().find(|span| at.start < span.end);
-        let mut suffix = Vec::new();
-        if let Some(first) = first {
-            for span in &next[first.index as usize..] {
-                if let Some(text) = &span.text {
-                    let runs = text_suffix(text, &tx, at.start.saturating_sub(span.start))?;
-                    append_inline_text(&mut suffix, runs);
-                } else {
-                    let atom = supported_atom(&el, &tx, span.index)?;
-                    let attrs = atom
-                        .attributes(&tx)
-                        .map(|(key, value)| match value {
-                            Out::Any(value) => Ok((key.to_owned(), value)),
-                            _ => Err(protocol("unsupported memo attachment attributes")),
-                        })
-                        .collect::<DomainResult<_>>()?;
-                    suffix.push(Inline::Atom(atom.tag().clone(), attrs));
-                }
-            }
-        }
+        let suffix = inline_suffix(&el, &tx, &next, at.start)?;
+        let cut = InlineCut::at(&el, &tx, &next, at.start)?;
 
         // Enter at the end of a list item's final paragraph makes a new list
         // item. Nested content before the split stays anchored to its original item.
-        let heading_tail = at.kind == Heading && first.is_some();
+        let heading_tail = at.kind == Heading && !suffix.is_empty();
         let heading_attrs = if heading_tail {
-            el.attributes(&tx)
-                .filter_map(|(key, value)| match value {
-                    Out::Any(value) => Some((key.to_owned(), value)),
-                    _ => None,
-                })
-                .collect::<Vec<_>>()
+            xml_attributes(&el, &tx)?
         } else {
             Vec::new()
         };
@@ -468,31 +660,8 @@ impl Memo {
         for (key, value) in heading_attrs {
             after.insert_attribute(&mut tx, key, value);
         }
-        for (i, child) in suffix.into_iter().enumerate() {
-            match child {
-                Inline::Text(runs) => {
-                    let text =
-                        schema::insert_xml(&after, &mut tx, i as u32, XmlTextPrelim::new(""));
-                    insert_runs(&text, &mut tx, 0, runs);
-                }
-                Inline::Atom(tag, attrs) => {
-                    let atom =
-                        schema::insert_xml(&after, &mut tx, i as u32, XmlElementPrelim::empty(tag));
-                    for (key, value) in attrs {
-                        atom.insert_attribute(&mut tx, key, value);
-                    }
-                }
-            }
-        }
-        if let Some(first) = first {
-            let keep = at.start > first.start;
-            if keep && let Some(text) = &first.text {
-                text.remove_range(&mut tx, at.start - first.start, first.end - at.start);
-            }
-            let cut = first.index + u32::from(keep);
-            let len = el.len(&tx);
-            el.remove_range(&mut tx, cut, len - cut);
-        }
+        write_inlines(&after, &mut tx, suffix);
+        cut.apply(&el, &mut tx);
         Ok(())
     }
 
@@ -625,6 +794,226 @@ fn append_inline_text(suffix: &mut Vec<Inline>, mut text: Vec<(String, Attrs)>) 
         previous.append(&mut text);
     } else {
         suffix.push(Inline::Text(text));
+    }
+}
+
+fn editable_block(kind: MemoNodeKind) -> bool {
+    matches!(kind, Paragraph | Heading | CodeBlock)
+}
+
+struct BlockRemoval {
+    parent: XmlFragmentRef,
+    indices: BTreeSet<u32>,
+    restore_leading_paragraph: bool,
+}
+
+struct StructuralReplace {
+    parent: XmlFragmentRef,
+    index: u32,
+    first: Option<XmlElementRef>,
+    cut: Option<InlineCut>,
+    lines: Vec<Vec<Inline>>,
+    leading_paragraphs: u32,
+    following_heading: Option<Vec<(String, Any)>>,
+    removals: Vec<BlockRemoval>,
+}
+
+impl StructuralReplace {
+    fn apply(self, tx: &mut yrs::TransactionMut<'_>) {
+        let Self {
+            parent,
+            mut index,
+            first,
+            cut,
+            lines,
+            leading_paragraphs,
+            following_heading,
+            removals,
+        } = self;
+        for removal in removals {
+            for index in removal.indices.into_iter().rev() {
+                schema::remove_nodes(&removal.parent, tx, index, 1);
+            }
+            if removal.restore_leading_paragraph {
+                schema::insert_xml(&removal.parent, tx, 0, XmlElementPrelim::empty("paragraph"));
+            }
+        }
+        for _ in 0..leading_paragraphs {
+            schema::insert_xml(&parent, tx, index, XmlElementPrelim::empty("paragraph"));
+            index += 1;
+        }
+        let first = first.unwrap_or_else(|| {
+            schema::insert_xml(&parent, tx, index, XmlElementPrelim::empty("paragraph"))
+        });
+        if let Some(cut) = cut {
+            cut.apply(&first, tx);
+        }
+        let mut lines = lines.into_iter();
+        write_inlines(
+            &first,
+            tx,
+            lines.next().expect("replacement has a first line"),
+        );
+        for (offset, line) in lines.enumerate() {
+            let tag = if following_heading.is_some() {
+                "heading"
+            } else {
+                "paragraph"
+            };
+            let after = schema::insert_xml(
+                &parent,
+                tx,
+                index + offset as u32 + 1,
+                XmlElementPrelim::empty(tag),
+            );
+            if let Some(attrs) = &following_heading {
+                for (key, value) in attrs {
+                    after.insert_attribute(tx, key.as_str(), value.clone());
+                }
+            }
+            write_inlines(&after, tx, line);
+        }
+    }
+}
+
+struct InlineCut {
+    from: u32,
+    tail: Option<(XmlTextRef, u32, u32)>,
+}
+
+impl InlineCut {
+    fn at(
+        el: &XmlElementRef,
+        tx: &impl ReadTxn,
+        spans: &[Span],
+        offset: u32,
+    ) -> DomainResult<Self> {
+        for span in spans
+            .iter()
+            .filter(|span| span.end > offset && span.text.is_none())
+        {
+            supported_atom(el, tx, span.index)?;
+        }
+        let Some(span) = spans.iter().find(|span| span.end > offset) else {
+            return Ok(Self {
+                from: el.len(tx),
+                tail: None,
+            });
+        };
+        let tail = if offset > span.start {
+            let text = span
+                .text
+                .as_ref()
+                .ok_or_else(|| protocol("offset splits a memo attachment"))?;
+            let from = offset - span.start;
+            byte_offset(&schema::text_value(text, tx)?, from)?;
+            Some((text.clone(), from, span.end - offset))
+        } else {
+            None
+        };
+        Ok(Self {
+            from: span.index + u32::from(tail.is_some()),
+            tail,
+        })
+    }
+
+    fn apply(self, el: &XmlElementRef, tx: &mut yrs::TransactionMut<'_>) {
+        if let Some((text, start, count)) = self.tail {
+            text.remove_range(tx, start, count);
+        }
+        el.remove_range(tx, self.from, el.len(tx) - self.from);
+    }
+}
+
+fn leading_marks(text: &XmlTextRef, tx: &impl ReadTxn, start: u32) -> Attrs {
+    let mut offset = 0;
+    text.diff(tx, YChange::identity)
+        .into_iter()
+        .find_map(|run| {
+            offset += match run.insert {
+                Out::Any(Any::String(value)) => utf16_len(&value),
+                _ => 1,
+            };
+            (start <= offset).then(|| *run.attributes.unwrap_or_default())
+        })
+        .unwrap_or_default()
+}
+
+fn xml_attributes(el: &XmlElementRef, tx: &impl ReadTxn) -> DomainResult<Vec<(String, Any)>> {
+    el.attributes(tx)
+        .map(|(key, value)| match value {
+            Out::Any(value) => Ok((key.to_owned(), value)),
+            _ => Err(protocol("unsupported memo XML attributes")),
+        })
+        .collect()
+}
+
+fn inline_suffix(
+    el: &XmlElementRef,
+    tx: &impl ReadTxn,
+    spans: &[Span],
+    offset: u32,
+) -> DomainResult<Vec<Inline>> {
+    let mut suffix = Vec::new();
+    for span in spans.iter().filter(|span| span.end > offset) {
+        if let Some(text) = &span.text {
+            append_inline_text(
+                &mut suffix,
+                text_suffix(text, tx, offset.saturating_sub(span.start))?,
+            );
+        } else {
+            let atom = supported_atom(el, tx, span.index)?;
+            suffix.push(Inline::Atom(atom.tag().clone(), xml_attributes(&atom, tx)?));
+        }
+    }
+    Ok(suffix)
+}
+
+fn replacement_lines(text: &str, marks: &Attrs) -> Vec<Vec<Inline>> {
+    text.split('\n')
+        .map(|line| {
+            let mut inlines = Vec::new();
+            for (index, text) in line.split('\u{2028}').enumerate() {
+                if index != 0 {
+                    inlines.push(Inline::Atom("hardBreak".into(), Vec::new()));
+                }
+                if !text.is_empty() {
+                    append_inline_text(&mut inlines, vec![(text.to_owned(), marks.clone())]);
+                }
+            }
+            inlines
+        })
+        .collect()
+}
+
+fn append_inlines(inlines: &mut Vec<Inline>, suffix: Vec<Inline>) {
+    for node in suffix {
+        match node {
+            Inline::Text(runs) => append_inline_text(inlines, runs),
+            atom => inlines.push(atom),
+        }
+    }
+}
+
+fn write_inlines(el: &XmlElementRef, tx: &mut yrs::TransactionMut<'_>, inlines: Vec<Inline>) {
+    for node in inlines {
+        let index = el.len(tx);
+        match node {
+            Inline::Text(runs) => {
+                let text = index
+                    .checked_sub(1)
+                    .and_then(|i| el.get(tx, i))
+                    .and_then(XmlOut::into_xml_text)
+                    .unwrap_or_else(|| schema::insert_xml(el, tx, index, XmlTextPrelim::new("")));
+                insert_runs(&text, tx, text.len(tx), runs);
+            }
+            Inline::Atom(tag, attrs) => {
+                let atom = schema::insert_xml(el, tx, index, XmlElementPrelim::empty(tag));
+                for (key, value) in attrs {
+                    atom.insert_attribute(tx, key, value);
+                }
+            }
+        }
     }
 }
 
@@ -781,4 +1170,44 @@ fn byte_offset(text: &str, unit: u32) -> DomainResult<usize> {
         return Ok(text.len());
     }
     Err(protocol("offset is not a UTF-16 character boundary"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn structural_replace_emits_one_update_and_keeps_the_leading_block() {
+        let mut memo = Memo::default();
+        let point = |offset| MemoPoint {
+            segment: 0,
+            cell: None,
+            offset,
+        };
+        let replace = |start, end, text: &str| MemoCommand::Replace {
+            range: MemoSelection {
+                anchor: point(start),
+                head: point(end),
+            },
+            text: text.into(),
+        };
+        memo.command(0, replace(0, 0, "left\nright")).unwrap();
+        let leading = memo.root.get(&memo.doc.transact(), 0).unwrap().as_ptr();
+        let updates = Arc::new(AtomicU64::new(0));
+        let observed = updates.clone();
+        let _watch = memo
+            .doc
+            .observe_update_v1(move |_, _| {
+                observed.fetch_add(1, Ordering::Relaxed);
+            })
+            .unwrap();
+        memo.command(memo.revision(), replace(2, 8, "a\nb"))
+            .unwrap();
+        assert_eq!(updates.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            memo.root.get(&memo.doc.transact(), 0).unwrap().as_ptr(),
+            leading
+        );
+        assert_eq!(memo.markdown(), "lea\n\nbht\n");
+    }
 }

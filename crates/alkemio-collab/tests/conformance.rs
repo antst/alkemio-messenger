@@ -409,6 +409,16 @@ fn heading_split_matches_start_middle_and_end_in_prosemirror() {
         write_fixture(fixture, memo.encode());
         memo.command(after.revision, MemoCommand::Undo).unwrap();
         assert_eq!(memo.snapshot().segments, before.segments);
+
+        let mut replacement = Memo::default();
+        replacement.apply(MEMO).unwrap();
+        let anchor = replacement.relative_position(&point(2)).unwrap();
+        replace(&mut replacement, offset, offset, "\n");
+        assert_eq!(replacement.snapshot().segments, after.segments);
+        if offset == 0 {
+            assert_eq!(replacement.resolve_position(&anchor), Some(point(3)));
+        }
+        write_fixture(&format!("replace-{fixture}"), replacement.encode());
     }
 }
 
@@ -686,4 +696,316 @@ fn deeply_nested_web_content_projects_and_supports_native_edits() {
     let mut reopened = Memo::default();
     reopened.apply(&memo.encode()).unwrap();
     assert_eq!(reopened.snapshot().segments, native.segments);
+}
+
+fn replace(memo: &mut Memo, start: u32, end: u32, text: &str) {
+    memo.command(
+        memo.snapshot().revision,
+        MemoCommand::Replace {
+            range: range(start, end),
+            text: text.into(),
+        },
+    )
+    .unwrap();
+}
+
+fn with_blocks(nodes: Vec<MemoNode>) -> Memo {
+    let mut memo = Memo::default();
+    memo.command(
+        0,
+        MemoCommand::Splice {
+            parent: vec![],
+            index: 0,
+            delete: 0,
+            nodes,
+        },
+    )
+    .unwrap();
+    memo
+}
+
+fn marked(kind: MemoMarkKind) -> Vec<MemoMark> {
+    vec![MemoMark { kind, href: None }]
+}
+
+#[test]
+fn backspace_and_delete_join_paragraphs_with_inline_content_and_peer_edits() {
+    use MemoNodeKind::*;
+
+    let mut image = node(Image, 1);
+    image.attributes.src = Some("https://example.test/memo.png".into());
+    image.attributes.alt = Some("Attachment".into());
+    let source = with_blocks(vec![
+        node(Paragraph, 0),
+        text_node(1, "alpha", marked(MemoMarkKind::Bold)),
+        node(Paragraph, 0),
+        text_node(1, "beta", marked(MemoMarkKind::Italic)),
+        node(HardBreak, 1),
+        image,
+        text_node(1, "gamma", vec![]),
+    ]);
+    let initial = source.snapshot();
+    let bytes = source.encode();
+    // Both keys delete the separator. Also exercise the reversed selection.
+    for (offsets, filename) in [
+        ((5, 6), "replace-backspace.v1"),
+        ((6, 5), "replace-delete.v1"),
+    ] {
+        let mut memo = Memo::default();
+        memo.apply(&bytes).unwrap();
+        let anchor = memo.relative_position(&point(2)).unwrap();
+        replace(&mut memo, offsets.0, offsets.1, "");
+        let joined = memo.snapshot();
+        let flow = first_flow(&joined);
+        assert_eq!(flow.text, "alphabeta\u{2028}\u{fffc}gamma\n");
+        assert_eq!(flow.paragraphs[0].runs[0].marks, marked(MemoMarkKind::Bold));
+        assert_eq!(
+            flow.paragraphs[0].runs[1].marks,
+            marked(MemoMarkKind::Italic)
+        );
+        assert_eq!(flow.paragraphs[0].runs[3].attachment, Some(Image));
+        assert_eq!(memo.resolve_position(&anchor), Some(point(2)));
+        write_fixture(filename, memo.encode());
+        memo.command(joined.revision, MemoCommand::Undo).unwrap();
+        assert_eq!(memo.snapshot().segments, initial.segments);
+        memo.command(memo.snapshot().revision, MemoCommand::Redo)
+            .unwrap();
+        assert_eq!(memo.snapshot().segments, joined.segments);
+    }
+
+    let mut memo = Memo::default();
+    let mut peer = Memo::default();
+    memo.apply(&bytes).unwrap();
+    peer.apply(&bytes).unwrap();
+    replace(&mut peer, 1, 1, "!");
+    replace(&mut memo, 5, 6, "");
+    memo.apply(&peer.encode()).unwrap();
+    peer.apply(&memo.encode()).unwrap();
+    let merged = memo.snapshot();
+    assert_eq!(merged.segments, peer.snapshot().segments);
+    assert_eq!(
+        first_flow(&merged).text,
+        "a!lphabeta\u{2028}\u{fffc}gamma\n"
+    );
+    memo.command(merged.revision, MemoCommand::Undo).unwrap();
+    assert_eq!(
+        first_flow(&memo.snapshot()).text,
+        "a!lpha\nbeta\u{2028}\u{fffc}gamma\n"
+    );
+}
+
+#[test]
+fn partial_replacements_prune_covered_wrappers_and_undo_as_one_edit() {
+    use MemoNodeKind::*;
+
+    let source = with_blocks(vec![
+        node(Paragraph, 0),
+        text_node(1, "left", vec![]),
+        node(Blockquote, 0),
+        node(BulletList, 1),
+        node(ListItem, 2),
+        node(Paragraph, 3),
+        text_node(4, "middle", vec![]),
+        node(Paragraph, 0),
+        text_node(1, "right", marked(MemoMarkKind::Underline)),
+    ]);
+    let bytes = source.encode();
+    for (end, content, expected, fixture) in [
+        (7, "", "leddle\nright\n", "replace-partial-two.v1"),
+        (14, "X", "leXght\n", "replace-partial-three.v1"),
+        (14, "a\nb\nc", "lea\nb\ncght\n", "replace-partial-paste.v1"),
+    ] {
+        let mut memo = Memo::default();
+        memo.apply(&bytes).unwrap();
+        // A preceding typing update must remain a separate Undo step.
+        replace(&mut memo, 0, 0, "!");
+        let before = memo.snapshot();
+        replace(&mut memo, 3, end + 1, content);
+        let after = memo.snapshot();
+        assert_eq!(after.revision, before.revision + 1);
+        let flow = first_flow(&after);
+        assert_eq!(flow.text, format!("!{expected}"));
+        assert!(flow.paragraphs.iter().all(|block| block.path.len() == 1));
+        if end == 14 {
+            assert_eq!(
+                flow.paragraphs.last().unwrap().runs.last().unwrap().marks,
+                marked(MemoMarkKind::Underline)
+            );
+        }
+        write_fixture(fixture, memo.encode());
+        memo.command(after.revision, MemoCommand::Undo).unwrap();
+        assert_eq!(memo.snapshot().segments, before.segments);
+        memo.command(memo.snapshot().revision, MemoCommand::Redo)
+            .unwrap();
+        assert_eq!(memo.snapshot().segments, after.segments);
+    }
+
+    let mut memo = with_blocks(vec![
+        node(Paragraph, 0),
+        text_node(1, "first", vec![]),
+        node(BulletList, 0),
+        node(ListItem, 1),
+        node(Paragraph, 2),
+        text_node(3, "last", vec![]),
+        node(Blockquote, 2),
+        node(Paragraph, 3),
+        text_node(4, "keep", vec![]),
+    ]);
+    replace(&mut memo, 2, 8, "");
+    let after = memo.snapshot();
+    assert_eq!(first_flow(&after).text, "fist\n\nkeep\n\n");
+    write_fixture("replace-list-retained.v1", memo.encode());
+}
+
+#[test]
+fn replace_creates_hard_breaks_and_multiline_blocks() {
+    use MemoNodeKind::*;
+
+    for (kind, fixture) in [
+        (Paragraph, "replace-break-paragraph.v1"),
+        (Heading, "replace-break-heading.v1"),
+    ] {
+        let mut block = node(kind, 0);
+        block.attributes.level = (kind == Heading).then_some(3);
+        let mut memo = with_blocks(vec![
+            block,
+            text_node(1, "abcd", marked(MemoMarkKind::Bold)),
+        ]);
+        replace(&mut memo, 2, 2, "\u{2028}x\u{2028}");
+        let snapshot = memo.snapshot();
+        let paragraph = &first_flow(&snapshot).paragraphs[0];
+        assert_eq!(paragraph.kind, kind);
+        assert_eq!(
+            paragraph
+                .runs
+                .iter()
+                .map(|run| (run.text.as_str(), run.marks.len()))
+                .collect::<Vec<_>>(),
+            [
+                ("ab", 1),
+                ("\u{2028}", 0),
+                ("x", 1),
+                ("\u{2028}", 0),
+                ("cd", 1)
+            ]
+        );
+        write_fixture(fixture, memo.encode());
+    }
+
+    let mut code = with_blocks(vec![node(CodeBlock, 0), text_node(1, "abcd", vec![])]);
+    replace(&mut code, 2, 2, "\u{2028}");
+    assert_eq!(first_flow(&code.snapshot()).text, "ab\u{2028}cd\n\n");
+    write_fixture("replace-break-code.v1", code.encode());
+
+    let mut empty = Memo::default();
+    replace(&mut empty, 0, 0, "a\nb\nc");
+    assert_eq!(first_flow(&empty.snapshot()).text, "a\nb\nc\n");
+    write_fixture("replace-paste-empty.v1", empty.encode());
+    empty
+        .command(empty.snapshot().revision, MemoCommand::Undo)
+        .unwrap();
+    assert!(empty.snapshot().segments.is_empty());
+    empty
+        .command(empty.snapshot().revision, MemoCommand::Redo)
+        .unwrap();
+    assert_eq!(first_flow(&empty.snapshot()).text, "a\nb\nc\n");
+
+    for (kind, fixture) in [
+        (Paragraph, "replace-paste-paragraph.v1"),
+        (Heading, "replace-paste-heading.v1"),
+    ] {
+        let mut block = node(kind, 0);
+        block.attributes.level = (kind == Heading).then_some(3);
+        let mut memo = with_blocks(vec![block, text_node(1, "prepost", vec![])]);
+        replace(&mut memo, 3, 3, "a\r\nb\rc");
+        let snapshot = memo.snapshot();
+        let flow = first_flow(&snapshot);
+        assert!(flow.text.starts_with("prea\nb\ncpost\n"));
+        for paragraph in &flow.paragraphs[..3] {
+            assert_eq!(paragraph.kind, kind);
+            assert_eq!(paragraph.attributes.level, (kind == Heading).then_some(3));
+        }
+        write_fixture(fixture, memo.encode());
+    }
+}
+
+#[test]
+fn structural_replace_validates_boundaries_before_mutating() {
+    use MemoNodeKind::*;
+    use alkemio_domain::DomainError;
+
+    let mut memo = with_blocks(vec![
+        node(Paragraph, 0),
+        text_node(1, "a😀b", vec![]),
+        node(Paragraph, 0),
+        text_node(1, "c😀d", vec![]),
+    ]);
+    let before = memo.snapshot();
+    for selection in [range(2, 6), range(1, 7), range(2, 2)] {
+        assert!(matches!(
+            memo.command(
+                before.revision,
+                MemoCommand::Replace {
+                    range: selection,
+                    text: "a\n".into()
+                }
+            ),
+            Err(DomainError::Protocol(_))
+        ));
+        assert_eq!(memo.snapshot(), before);
+    }
+
+    let mut memo = Memo::default();
+    memo.apply(MEMO).unwrap();
+    let before = memo.snapshot();
+    let to_table = MemoPoint {
+        segment: 1,
+        cell: Some(0),
+        offset: 1,
+    };
+    assert!(matches!(
+        memo.command(
+            before.revision,
+            MemoCommand::Replace {
+                range: MemoSelection {
+                    anchor: point(12),
+                    head: to_table
+                },
+                text: "X".into(),
+            }
+        ),
+        Err(DomainError::Protocol(_))
+    ));
+    assert_eq!(memo.snapshot(), before);
+
+    use yrs::{ReadTxn, Transact, XmlElementPrelim, XmlFragment, XmlTextPrelim};
+    let web = yrs::Doc::new();
+    let root = web.get_or_insert_xml_fragment("default");
+    {
+        let mut tx = web.transact_mut();
+        let first = root.push_back(&mut tx, XmlElementPrelim::empty("paragraph"));
+        first.push_back(&mut tx, XmlTextPrelim::new("a"));
+        root.push_back(&mut tx, XmlElementPrelim::empty("fixtureUnknownNode"));
+        let last = root.push_back(&mut tx, XmlElementPrelim::empty("paragraph"));
+        last.push_back(&mut tx, XmlTextPrelim::new("b"));
+    }
+    let bytes = web
+        .transact()
+        .encode_state_as_update_v1(&Default::default());
+    let mut memo = Memo::default();
+    memo.apply(&bytes).unwrap();
+    let before = memo.snapshot();
+    assert_eq!(first_flow(&before).paragraphs[1].kind, Unsupported);
+    assert!(matches!(
+        memo.command(
+            before.revision,
+            MemoCommand::Replace {
+                range: range(1, 4),
+                text: "X".into(),
+            }
+        ),
+        Err(DomainError::Protocol(_))
+    ));
+    assert_eq!(memo.snapshot(), before);
+    assert_eq!(memo.encode(), bytes);
 }

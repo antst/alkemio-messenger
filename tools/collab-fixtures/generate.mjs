@@ -98,6 +98,14 @@ if (process.argv[2] === '--verify-rust') {
   assert.deepEqual(Y.encodeStateAsUpdate(doc), before, 'TipTap modified the Yjs tree');
   assert.match(pm.textContent, /Collaboration web/);
   assert.match(pm.textContent, /Rust/);
+  const replacementDoc = (file) => {
+    const ydoc = receive(file);
+    const before = Y.encodeStateAsUpdate(ydoc);
+    const actual = initProseMirrorDoc(ydoc.getXmlFragment('default'), schema).doc;
+    actual.check();
+    assert.deepEqual(Y.encodeStateAsUpdate(ydoc), before, `${file} required a TipTap repair`);
+    return actual;
+  };
   const source = initProseMirrorDoc(memo.getXmlFragment('default'), schema).doc;
   for (const [position, file] of [[1, 'heading-start.v1'], [7, 'heading-middle.v1'], [14, 'heading-end.v1']]) {
     const state = EditorState.create({ doc: source, selection: TextSelection.create(source, position) });
@@ -106,7 +114,58 @@ if (process.argv[2] === '--verify-rust') {
     const actual = initProseMirrorDoc(receive(file).getXmlFragment('default'), schema).doc;
     actual.check();
     assert.deepEqual(actual.toJSON(), expected.toJSON());
+    assert.deepEqual(replacementDoc(`replace-${file}`).toJSON(), expected.toJSON());
   }
+  for (const file of ['replace-backspace.v1', 'replace-delete.v1']) {
+    const joined = replacementDoc(file);
+    assert.equal(joined.childCount, 1);
+    const paragraph = joined.firstChild;
+    assert.equal(paragraph.child(0).text, 'alpha');
+    assert.deepEqual(paragraph.child(0).marks.map(mark => mark.type.name), ['bold']);
+    assert.equal(paragraph.child(1).text, 'beta');
+    assert.deepEqual(paragraph.child(1).marks.map(mark => mark.type.name), ['italic']);
+    assert.equal(paragraph.child(2).type.name, 'hardBreak');
+    assert.equal(paragraph.child(3).type.name, 'image');
+    assert.equal(paragraph.child(3).attrs.alt, 'Attachment');
+    assert.equal(paragraph.child(4).text, 'gamma');
+  }
+  for (const [file, text] of [
+    ['replace-partial-two.v1', ['!leddle', 'right']],
+    ['replace-partial-three.v1', ['!leXght']],
+    ['replace-partial-paste.v1', ['!lea', 'b', 'cght']],
+    ['replace-paste-empty.v1', ['a', 'b', 'c']],
+    ['replace-paste-paragraph.v1', ['prea', 'b', 'cpost']],
+  ]) {
+    const replaced = replacementDoc(file);
+    const blocks = [];
+    replaced.forEach(block => blocks.push([block.type.name, block.textContent]));
+    assert.deepEqual(blocks, text.map(line => ['paragraph', line]), file);
+  }
+  const headingPaste = replacementDoc('replace-paste-heading.v1');
+  for (const [index, text] of ['prea', 'b', 'cpost'].entries()) {
+    const heading = headingPaste.child(index);
+    assert.equal(heading.type.name, 'heading');
+    assert.equal(heading.attrs.level, 3);
+    assert.equal(heading.textContent, text);
+  }
+  const list = replacementDoc('replace-list-retained.v1').child(1);
+  assert.equal(list.type.name, 'bulletList');
+  assert.equal(list.firstChild.child(0).type.name, 'paragraph');
+  assert.equal(list.firstChild.child(1).textContent, 'keep');
+  for (const kind of ['paragraph', 'heading']) {
+    const block = replacementDoc(`replace-break-${kind}.v1`).firstChild;
+    assert.equal(block.type.name, kind);
+    assert.equal(block.childCount, 5);
+    for (const [index, text] of [[0, 'ab'], [2, 'x'], [4, 'cd']]) {
+      assert.equal(block.child(index).text, text);
+      assert.deepEqual(block.child(index).marks.map(mark => mark.type.name), ['bold']);
+    }
+    assert.equal(block.child(1).type.name, 'hardBreak');
+    assert.equal(block.child(3).type.name, 'hardBreak');
+  }
+  const code = replacementDoc('replace-break-code.v1').firstChild;
+  assert.equal(code.type.name, 'codeBlock');
+  assert.equal(code.textContent, 'ab\ncd');
   const edited = receive('memo-edits.v1').getXmlFragment('default');
   const level = edited.get(0).getAttribute('level');
   const start = edited.get(2).getAttribute('start');
