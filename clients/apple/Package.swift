@@ -52,7 +52,13 @@ let package = Package(
             name: "AlkemioMac",
             dependencies: ["AlkemioAppleKit", "AlkemioFFI"],
             path: "AlkemioMac/Sources",
-            exclude: ["Info.plist", "AlkemioMac.entitlements"]
+            exclude: [
+                "Info.plist",
+                "Info-AppStore.plist",
+                "AlkemioMac.entitlements",
+                "AlkemioMac-AppStore.entitlements",
+                "Assets.xcassets",
+            ]
         ),
         // Unit tests for MessengerStore, navigation state, and Keychain/mock adapters
         .testTarget(

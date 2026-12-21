@@ -1,0 +1,50 @@
+name: AlkemioMac
+options:
+  bundleIdPrefix: io.alkem
+  deploymentTarget:
+    macOS: "14.0"
+  xcodeVersion: "16.0"
+  createIntermediateGroups: true
+packages:
+  AlkemioApple:
+    path: ..
+settings:
+  base:
+    SWIFT_VERSION: "5.10"
+    ENABLE_USER_SCRIPT_SANDBOXING: YES
+targets:
+  AlkemioMac:
+    type: application
+    platform: macOS
+    deploymentTarget: "14.0"
+    sources:
+      - path: Sources
+        excludes:
+          - Info.plist
+          - Info-AppStore.plist
+          - AlkemioMac.entitlements
+          - AlkemioMac-AppStore.entitlements
+    settings:
+      base:
+        PRODUCT_NAME: Alkemio
+        PRODUCT_BUNDLE_IDENTIFIER: io.alkem.messenger
+        MARKETING_VERSION: "0.0.1"
+        CURRENT_PROJECT_VERSION: "1"
+        INFOPLIST_FILE: Sources/Info-AppStore.plist
+        CODE_SIGN_ENTITLEMENTS: Sources/AlkemioMac-AppStore.entitlements
+        ENABLE_HARDENED_RUNTIME: YES
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        GENERATE_INFOPLIST_FILE: NO
+        ARCHS: "arm64 x86_64"
+    dependencies:
+      - package: AlkemioApple
+        product: AlkemioAppleKit
+schemes:
+  AlkemioMac:
+    build:
+      targets:
+        AlkemioMac: all
+    run:
+      config: Debug
+    archive:
+      config: Release
