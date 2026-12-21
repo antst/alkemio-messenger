@@ -38,6 +38,7 @@ pub enum Frame {
     Sync(SyncMessage),
     Awareness(AwarenessUpdate),
     Control(Control),
+    Ephemeral(Vec<u8>),
     Heartbeat(String),
     Ignored,
 }
@@ -50,7 +51,7 @@ pub fn decode(bytes: &[u8]) -> DomainResult<Frame> {
             let bytes = decoder.read_buf().map_err(protocol)?;
             Frame::Awareness(AwarenessUpdate::decode_v1(bytes).map_err(protocol)?)
         }
-        // Ephemeral board traffic is outside the Memo session surface.
+        2 => Frame::Ephemeral(decoder.read_buf().map_err(protocol)?.to_vec()),
         3 => Frame::Control(
             serde_json::from_slice(decoder.read_to_end().map_err(protocol)?).map_err(protocol)?,
         ),

@@ -15,7 +15,7 @@ use uuid::Uuid;
 
 use crate::{CoreEvent, CoreEventBus, MessengerEngine};
 
-struct SqliteJournal(Arc<LocalStore>);
+pub(crate) struct SqliteJournal(pub(crate) Arc<LocalStore>);
 
 impl JournalStore for SqliteJournal {
     fn load(&self, id: DocumentId) -> DomainResult<StoredDocument> {

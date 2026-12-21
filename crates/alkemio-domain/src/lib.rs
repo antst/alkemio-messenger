@@ -84,5 +84,7 @@ pub use url_preview::{
     extract_html_url_preview, is_public_unicast_ip, sanitize_external_preview_url,
 };
 
+mod board;
+pub use board::*;
 mod document;
 pub use document::*;

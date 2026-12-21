@@ -1231,3 +1231,67 @@ async fn memo_pdf_uses_bearer_only_and_returns_server_bytes() {
     ));
     server.await.unwrap();
 }
+
+#[tokio::test]
+async fn board_image_uses_authenticated_file_route_and_exact_size_tiers() {
+    use alkemio_domain::BoardImageSize;
+    let id = Uuid::from_u128(22);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = Url::parse(&format!(
+        "http://{}/graphql",
+        listener.local_addr().unwrap()
+    ))
+    .unwrap();
+    let server = tokio::spawn(async move {
+        for (query, mime) in [
+            ("?size=card", "image/png"),
+            ("?size=screen", "image/png"),
+            ("", "image/png"),
+            ("", "text/html"),
+        ] {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            let mut buf = [0; 1024];
+            while !request.ends_with(b"\r\n\r\n") {
+                let n = socket.read(&mut buf).await.unwrap();
+                assert!(n > 0);
+                request.extend_from_slice(&buf[..n]);
+            }
+            let request = String::from_utf8(request).unwrap();
+            assert_eq!(
+                request.lines().next().unwrap(),
+                format!("GET /api/files/{id}{query} HTTP/1.1")
+            );
+            assert!(request.lines().any(|line| {
+                line.split_once(": ").is_some_and(|(key, value)| {
+                    key.eq_ignore_ascii_case("authorization") && value == "Bearer fixture-token"
+                })
+            }));
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nContent-Length: 8\r\nConnection: close\r\n\r\n"
+            );
+            socket.write_all(header.as_bytes()).await.unwrap();
+            socket.write_all(b"\x89PNG\r\n\x1a\n").await.unwrap();
+        }
+    });
+    let client = AlkemioGraphqlClient::new(
+        reqwest::Client::new(),
+        url,
+        Arc::new(StaticToken("fixture-token".into())),
+    );
+    for size in [
+        BoardImageSize::Card,
+        BoardImageSize::Screen,
+        BoardImageSize::Original,
+    ] {
+        assert_eq!(
+            client.board_image(id, size).await.unwrap(),
+            b"\x89PNG\r\n\x1a\n"
+        );
+    }
+    assert!(matches!(
+        client.board_image(id, BoardImageSize::Original).await,
+        Err(DomainError::Protocol(_))
+    ));
+    server.await.unwrap();
+}

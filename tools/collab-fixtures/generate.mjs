@@ -22,6 +22,8 @@ import { initProseMirrorDoc, prosemirrorJSONToYXmlFragment } from '@tiptap/y-tip
 import { decodeSnapshot, elementToYMap, writeAssetLocators, writeAppState, writeChangedKeys, yMapToElement } from '@excalidraw-yjs/element/headless';
 import { generateKeyBetween } from 'fractional-indexing';
 
+import { akdlPatternVector, akdlVector, viewerBoard, verifyDisplayList } from './board-viewer.mjs';
+
 const extensions = [
   StarterKit.configure({ link: false, undoRedo: false }), Image.configure({ inline: true }),
   Link.configure({ openOnClick: false }), Highlight, Table, TableRow, TableCell, TableHeader,
@@ -201,6 +203,19 @@ if (process.argv[2] === '--verify-rust') {
   }
   assert.equal(hydrated.find(element => element.id === 'native').updated, 1700000000000);
 
+  const viewer = receive('board-viewer-rust.v1');
+  const canonical = viewerBoard();
+  for (const root of ['elements', 'elementDeletions', 'files', 'appState']) {
+    assert.deepEqual(viewer.getMap(root).toJSON(), canonical.getMap(root).toJSON());
+  }
+  assert.deepEqual(Y.encodeStateVector(viewer), Y.encodeStateVector(canonical));
+  const file = (name) => readFileSync(new URL(name, `file://${process.argv[3]}/`));
+  verifyDisplayList(JSON.parse(file('board-viewer-frame.json')));
+  assert.deepEqual(file('akdl-rust.v1'), akdlVector());
+  assert.deepEqual(file('akdl-pattern-rust.v2'), akdlPatternVector());
+  assert.match(file('board-viewer-rust.svg').toString(), /<clipPath/);
+  assert.match(file('board-viewer-rust.pdf').toString(), /^%PDF-1\.4/);
+
   // Confirm why the native write guard is needed against this exact web stack.
   const malformed = new Y.Doc().getXmlFragment('default');
   malformed.push([new Y.XmlElement('fixtureUnknownNode')]);
@@ -218,6 +233,9 @@ if (process.argv[2] === '--verify-rust') {
   save('memo-task.v1', Y.encodeStateAsUpdate(taskDocument));
   save('memo.v1', Y.encodeStateAsUpdate(memo));
   save('board.v1', Y.encodeStateAsUpdate(board));
+  save('board-viewer.v1', Y.encodeStateAsUpdate(viewerBoard()));
+  save('akdl.v1', akdlVector());
+  save('akdl-pattern.v2', akdlPatternVector());
   save('memo-peer.v1', Y.encodeStateAsUpdate(memoPeer, Y.encodeStateVector(memo)));
   save('board-peer.v1', Y.encodeStateAsUpdate(boardPeer, Y.encodeStateVector(board)));
   save('cursor.json', JSON.stringify(relative) + '\n');

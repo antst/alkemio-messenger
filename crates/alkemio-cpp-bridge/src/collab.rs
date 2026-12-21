@@ -674,7 +674,7 @@ fn invalid(message: &str) -> DomainError {
     DomainError::InvalidId(message.into())
 }
 
-fn document_id(id: &str) -> DomainResult<DocumentId> {
+pub(crate) fn document_id(id: &str) -> DomainResult<DocumentId> {
     uuid::Uuid::parse_str(id)
         .map(DocumentId)
         .map_err(|_| invalid("invalid document identifier"))
@@ -684,7 +684,10 @@ pub struct CppDocumentEvents(Option<tokio::sync::Mutex<CoreEventReceiver>>);
 
 pub struct CppMemoSession(Option<Arc<MemoSession>>);
 
-fn value_or_error<T>(result: DomainResult<T>, empty: impl FnOnce() -> T) -> (T, CppError) {
+pub(crate) fn value_or_error<T>(
+    result: DomainResult<T>,
+    empty: impl FnOnce() -> T,
+) -> (T, CppError) {
     match result {
         Ok(value) => (value, no_error()),
         Err(error) => (empty(), map_error(error)),

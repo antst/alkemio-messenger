@@ -1,3 +1,5 @@
+mod board;
+pub use board::FfiBoardSession;
 mod collab;
 pub use collab::{FfiDocumentCard, FfiDocumentEventListener, FfiDocumentInfo, FfiMemoSession};
 

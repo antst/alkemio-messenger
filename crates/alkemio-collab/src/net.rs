@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: EUPL-1.2
 
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use alkemio_auth::TokenProvider;
 use alkemio_domain::{CollabBanner, CollabPhase, DocumentId, DomainError, DomainResult};
 use futures_util::{SinkExt, StreamExt};
 use tokio::net::TcpStream;
-use tokio::sync::watch;
+use tokio::sync::{Notify, watch};
 use tokio::time::{Instant, sleep_until};
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::{HeaderValue, StatusCode};
@@ -20,8 +20,7 @@ use tokio_tungstenite::{
 };
 use url::Url;
 
-use crate::session::{Incoming, Shared};
-use crate::wire;
+use crate::wire::{self, Frame};
 
 const HEARTBEAT_IDLE: Duration = Duration::from_secs(15);
 const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -29,7 +28,7 @@ const AWARENESS_RENEW: Duration = Duration::from_secs(15);
 
 type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
-pub fn endpoint(origin: &Url, id: DocumentId) -> DomainResult<Url> {
+pub fn endpoint(origin: &Url, id: DocumentId, content_type: &str) -> DomainResult<Url> {
     let mut url = origin
         .join(&format!("/collab/{}", id.0))
         .map_err(crate::protocol)?;
@@ -44,8 +43,77 @@ pub fn endpoint(origin: &Url, id: DocumentId) -> DomainResult<Url> {
     };
     url.set_scheme(scheme)
         .map_err(|_| DomainError::InvalidConfig("invalid collaboration deployment".into()))?;
-    url.query_pairs_mut().append_pair("type", "memo");
+    url.query_pairs_mut().append_pair("type", content_type);
+    if content_type == "whiteboard" {
+        // Current servers may ignore the admission hint. The board session
+        // enforces a read-only wire path independently of the admitted role.
+        url.query_pairs_mut().append_pair("mode", "view");
+    }
     Ok(url)
+}
+
+pub(crate) struct Connection {
+    pub phase: CollabPhase,
+    pub banner: Option<CollabBanner>,
+    pub closing: bool,
+    pub retry: u64,
+}
+
+impl Default for Connection {
+    fn default() -> Self {
+        Self {
+            phase: CollabPhase::Connecting,
+            banner: None,
+            closing: false,
+            retry: 0,
+        }
+    }
+}
+
+pub(crate) trait ConnectionState {
+    fn connection(&mut self) -> &mut Connection;
+    fn disconnected(&mut self);
+    fn next_deadline(&self) -> impl Iterator<Item = Instant>;
+    fn leave(&self) -> Vec<Vec<u8>>;
+}
+
+pub(crate) struct Outgoing {
+    pub frames: Vec<Vec<u8>>,
+    pub close: bool,
+}
+
+pub(crate) enum Incoming {
+    Continue,
+    Send(Vec<u8>),
+    Heartbeat(String),
+    Refused,
+    Finish,
+    Reconnect,
+    End(CollabBanner),
+}
+
+pub(crate) trait Transport: Send + Sync + 'static {
+    type State: ConnectionState + Send;
+    fn state(&self) -> &Mutex<Self::State>;
+    fn notify(&self) -> &Notify;
+    fn changed(&self) -> &watch::Sender<u64>;
+    fn handle(&self, state: &mut Self::State, frame: Frame) -> DomainResult<Incoming>;
+    fn outgoing(&self, state: &mut Self::State, renew: bool) -> DomainResult<Outgoing>;
+
+    fn lock(&self) -> MutexGuard<'_, Self::State> {
+        self.state().lock().unwrap_or_else(|e| e.into_inner())
+    }
+    fn signal(&self) {
+        self.changed().send_modify(|rev| *rev += 1);
+    }
+    fn signal_incoming(&self) {
+        self.signal();
+    }
+    fn finish(&self, state: &mut Self::State) {
+        state.disconnected();
+        state.connection().phase = CollabPhase::Closed;
+        self.signal();
+    }
 }
 
 enum Exit {
@@ -127,42 +195,42 @@ fn dial_error(error: Error) -> Exit {
     }
 }
 
-pub async fn run(
-    shared: Arc<Shared>,
+pub async fn run<T: Transport>(
+    shared: Arc<T>,
     endpoint: Url,
     tokens: Arc<dyn TokenProvider>,
     mut cancel: watch::Receiver<bool>,
 ) {
     tokio::select! {
         _ = cancel.wait_for(|&stop| stop) => {}
-        _ = reconnect(&shared, endpoint, tokens) => {}
+        _ = reconnect(shared.as_ref(), endpoint, tokens) => {}
     }
     let mut state = shared.lock();
-    if state.phase != CollabPhase::Closed {
+    if state.connection().phase != CollabPhase::Closed {
         shared.finish(&mut state);
     }
 }
 
-async fn reconnect(shared: &Shared, endpoint: Url, tokens: Arc<dyn TokenProvider>) {
+async fn reconnect(shared: &impl Transport, endpoint: Url, tokens: Arc<dyn TokenProvider>) {
     let mut attempt = 0u32;
     loop {
         let version = {
             let mut state = shared.lock();
-            if state.closing {
+            if state.connection().closing {
                 shared.finish(&mut state);
                 return;
             }
-            state.phase = CollabPhase::Connecting;
-            state.retry
+            state.connection().phase = CollabPhase::Connecting;
+            state.connection().retry
         };
-        shared.changed.send_modify(|rev| *rev += 1);
+        shared.signal();
         let mut connecting = std::pin::pin!(connect(&endpoint, tokens.as_ref()));
         let connected = loop {
             tokio::select! {
                 result = &mut connecting => break result,
-                _ = shared.notify.notified() => {
-                    let state = shared.lock();
-                    if state.closing || state.retry != version { break Err(Exit::Changed); }
+                _ = shared.notify().notified() => {
+                    let mut state = shared.lock();
+                    if state.connection().closing || state.connection().retry != version { break Err(Exit::Changed); }
                 }
             }
         };
@@ -173,45 +241,45 @@ async fn reconnect(shared: &Shared, endpoint: Url, tokens: Arc<dyn TokenProvider
         };
         {
             let mut state = shared.lock();
-            if state.closing || matches!(exit, Exit::Closed) {
+            if state.connection().closing || matches!(exit, Exit::Closed) {
                 shared.finish(&mut state);
                 return;
             }
             state.disconnected();
-            if state.retry != version {
+            if state.connection().retry != version {
                 continue;
             }
             match exit {
                 Exit::End(banner) => {
-                    state.phase = CollabPhase::Ended;
-                    state.banner = Some(banner);
+                    state.connection().phase = CollabPhase::Ended;
+                    state.connection().banner = Some(banner);
                 }
                 Exit::RoomFull => {
-                    state.phase = CollabPhase::Reconnecting;
-                    state.banner = Some(CollabBanner::RoomFull);
+                    state.connection().phase = CollabPhase::Reconnecting;
+                    state.connection().banner = Some(CollabBanner::RoomFull);
                 }
                 Exit::Offline => {
-                    state.phase = CollabPhase::Offline;
-                    state.banner = Some(CollabBanner::Offline);
+                    state.connection().phase = CollabPhase::Offline;
+                    state.connection().banner = Some(CollabBanner::Offline);
                 }
                 Exit::Retry => {
-                    state.phase = CollabPhase::Reconnecting;
-                    state.banner = Some(CollabBanner::Offline);
+                    state.connection().phase = CollabPhase::Reconnecting;
+                    state.connection().banner = Some(CollabBanner::Offline);
                 }
                 Exit::Changed => continue,
                 Exit::Closed => unreachable!(),
             }
         }
-        shared.changed.send_modify(|rev| *rev += 1);
+        shared.signal();
         if matches!(exit, Exit::End(_)) {
             loop {
-                shared.notify.notified().await;
+                shared.notify().notified().await;
                 let mut state = shared.lock();
-                if state.closing {
+                if state.connection().closing {
                     shared.finish(&mut state);
                     return;
                 }
-                if state.retry != version {
+                if state.connection().retry != version {
                     break;
                 }
             }
@@ -228,24 +296,29 @@ async fn reconnect(shared: &Shared, endpoint: Url, tokens: Arc<dyn TokenProvider
         loop {
             tokio::select! {
                 _ = sleep_until(next) => break,
-                _ = shared.notify.notified() => {
+                _ = shared.notify().notified() => {
                     let mut state = shared.lock();
-                    if state.closing {
+                    if state.connection().closing {
                         shared.finish(&mut state);
                         return;
                     }
-                    if state.retry != version { attempt = 0; break; }
+                    if state.connection().retry != version { attempt = 0; break; }
                 }
             }
         }
         let mut state = shared.lock();
-        if state.banner == Some(CollabBanner::Offline) {
-            state.banner = None;
+        if state.connection().banner == Some(CollabBanner::Offline) {
+            state.connection().banner = None;
         }
     }
 }
 
-async fn pump(shared: &Shared, mut socket: Socket, version: u64, was_live: &mut bool) -> Exit {
+async fn pump(
+    shared: &impl Transport,
+    mut socket: Socket,
+    version: u64,
+    was_live: &mut bool,
+) -> Exit {
     let mut last_traffic = Instant::now();
     let mut awareness = last_traffic + AWARENESS_RENEW;
     let mut heartbeat = None::<(String, Instant)>;
@@ -268,11 +341,11 @@ async fn pump(shared: &Shared, mut socket: Socket, version: u64, was_live: &mut 
         let renew = awareness <= now;
         if renew {
             awareness = now + AWARENESS_RENEW;
-            shared.changed.send_modify(|rev| *rev += 1);
+            shared.signal_incoming();
         }
         let outgoing = {
             let mut state = shared.lock();
-            if state.retry != version {
+            if state.connection().retry != version {
                 return Exit::Changed;
             }
             let outgoing = shared.outgoing(&mut state, renew);
@@ -323,7 +396,7 @@ async fn pump(shared: &Shared, mut socket: Socket, version: u64, was_live: &mut 
         };
         let message = tokio::select! {
             message = socket.next() => message,
-            _ = shared.notify.notified() => continue,
+            _ = shared.notify().notified() => continue,
             _ = sleep_until(deadline) => continue,
         };
         last_traffic = Instant::now();
@@ -364,14 +437,14 @@ async fn pump(shared: &Shared, mut socket: Socket, version: u64, was_live: &mut 
         };
         let incoming = {
             let mut state = shared.lock();
-            if state.retry != version {
+            if state.connection().retry != version {
                 return Exit::Changed;
             }
             let incoming = wire::decode(&data).and_then(|frame| shared.handle(&mut state, frame));
-            *was_live |= state.phase == CollabPhase::Live;
+            *was_live |= state.connection().phase == CollabPhase::Live;
             incoming
         };
-        shared.changed.send_modify(|rev| *rev += 1);
+        shared.signal_incoming();
         match incoming {
             Ok(Incoming::Continue) => {}
             Ok(Incoming::Heartbeat(id)) => {
@@ -390,19 +463,22 @@ async fn pump(shared: &Shared, mut socket: Socket, version: u64, was_live: &mut 
             }
             Ok(Incoming::Refused) => {
                 refused = true;
-                shared.refuse_updates();
+                let mut state = shared.lock();
+                state.connection().phase = CollabPhase::Ended;
+                state.connection().banner = Some(CollabBanner::ContentRefused);
+                shared.signal();
             }
             Ok(Incoming::Finish) => {
                 let leave = {
                     let mut state = shared.lock();
-                    if !state.closing {
+                    if !state.connection().closing {
                         continue;
                     }
                     let leave = state.leave();
                     shared.finish(&mut state);
                     leave
                 };
-                if let Some(frame) = leave {
+                for frame in leave {
                     let _ = socket.send(Message::Binary(frame.into())).await;
                 }
                 let _ = socket.close(None).await;

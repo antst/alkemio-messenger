@@ -319,7 +319,7 @@ impl From<DocumentInfo> for FfiDocumentInfo {
     }
 }
 
-fn document_id(id: &str) -> Result<DocumentId, FfiError> {
+pub(crate) fn document_id(id: &str) -> Result<DocumentId, FfiError> {
     uuid::Uuid::parse_str(id)
         .map(DocumentId)
         .map_err(|_| FfiError::InvalidArgument {

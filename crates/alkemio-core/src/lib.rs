@@ -1,3 +1,5 @@
+mod board;
+pub use board::WhiteboardSession;
 mod collab;
 pub use collab::MemoSession;
 
@@ -996,6 +998,7 @@ struct ActiveRuntime {
     matrix: Arc<MatrixAdapter>,
     graphql: AlkemioGraphqlClient,
     collab_tokens: Arc<dyn TokenProvider>,
+    boards: StdMutex<HashMap<alkemio_domain::DocumentId, std::sync::Weak<board::BoardDocument>>>,
     memos: StdMutex<HashMap<alkemio_domain::DocumentId, std::sync::Weak<collab::MemoDocument>>>,
     store: Arc<LocalStore>,
     actor_id: ActorId,
@@ -2770,6 +2773,7 @@ impl MessengerEngine {
                 matrix,
                 graphql,
                 collab_tokens: scoped_tokens,
+                boards: StdMutex::new(HashMap::new()),
                 memos: StdMutex::new(HashMap::new()),
                 store: store.clone(),
                 actor_id: committed_session.actor_id,

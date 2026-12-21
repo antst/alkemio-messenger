@@ -1,7 +1,11 @@
 // SPDX-License-Identifier: EUPL-1.2
 
 pub mod board;
+#[cfg(feature = "net")]
+mod board_session;
 pub mod memo;
+#[cfg(feature = "net")]
+pub use board_session::{BoardSession, BoardViewer};
 
 #[cfg(feature = "net")]
 mod net;

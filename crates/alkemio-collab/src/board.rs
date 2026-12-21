@@ -1,6 +1,15 @@
 // SPDX-License-Identifier: EUPL-1.2
 
+pub mod akdl;
+mod export;
+pub use export::PdfImage;
+mod freehand;
+mod geometry;
 mod index;
+pub mod model;
+#[cfg(feature = "net")]
+pub(crate) mod presence;
+pub mod scene;
 pub use index::index_between;
 
 use std::collections::BTreeMap;
@@ -30,7 +39,7 @@ impl Binding {
     }
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct BoardElement {
     pub id: String,
     pub fields: Fields,
@@ -38,7 +47,7 @@ pub struct BoardElement {
 }
 
 pub struct Board {
-    doc: Doc,
+    pub(crate) doc: Doc,
     elements: MapRef,
     deletions: MapRef,
     files: MapRef,
@@ -68,9 +77,7 @@ impl Default for Board {
 }
 
 fn json(v: Any) -> Value {
-    let mut encoded = String::new();
-    v.to_json(&mut encoded);
-    serde_json::from_str(&encoded).unwrap_or(Value::Null)
+    serde_json::to_value(v).unwrap_or(Value::Null)
 }
 
 fn fields(map: &MapRef, tx: &impl ReadTxn) -> Fields {
@@ -136,16 +143,7 @@ impl Board {
                 })
             })
             .collect();
-        elements.sort_by(|a, b| {
-            let index = |el: &BoardElement| {
-                el.fields
-                    .get("index")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_owned()
-            };
-            index(a).cmp(&index(b)).then_with(|| a.id.cmp(&b.id))
-        });
+        elements.sort_by(|a, b| a.index().cmp(b.index()).then_with(|| a.id.cmp(&b.id)));
         elements
     }
 

@@ -54,6 +54,13 @@ int main() {
     assert(invalidMemo.error.has_error);
     assert(invalidMemo.error.kind == alkemio::cpp_bridge::CppErrorKind::InvalidArgument);
     assert(invalidMemo.memo->status().error.kind == alkemio::cpp_bridge::CppErrorKind::Unavailable);
+    auto invalidBoard = client->open_whiteboard("invalid-uuid", alkemio::cpp_bridge::CppDocumentIntent::View);
+    assert(invalidBoard.error.kind == alkemio::cpp_bridge::CppErrorKind::InvalidArgument);
+    assert(invalidBoard.board->status().error.kind == alkemio::cpp_bridge::CppErrorKind::Unavailable);
+    assert(invalidBoard.board->take_frame({}).error.kind == alkemio::cpp_bridge::CppErrorKind::Unavailable);
+    assert(invalidBoard.board->close().error.kind == alkemio::cpp_bridge::CppErrorKind::Unavailable);
+    auto editBoard = client->open_whiteboard("00000000-0000-0000-0000-000000000001", alkemio::cpp_bridge::CppDocumentIntent::Edit);
+    assert(editBoard.error.kind == alkemio::cpp_bridge::CppErrorKind::Forbidden);
     auto unresolvedDocument = client->resolve_document_link("https://example.test/memos/sample");
     assert(!unresolvedDocument.error.has_error && !unresolvedDocument.value.found);
 
