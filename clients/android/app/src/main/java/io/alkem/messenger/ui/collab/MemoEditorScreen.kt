@@ -99,6 +99,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.FileProvider
+import androidx.core.graphics.ColorUtils
 import io.alkem.messenger.core.ActiveMemoState
 import io.alkem.messenger.core.AlkemioStore
 import io.alkem.messenger.design.ClarityIcon
@@ -639,6 +640,7 @@ fun MemoEditorScreen(
                                     revision = memo.snapshot.revision,
                                     resyncNonce = memo.resyncNonce,
                                     lastCompletedEditSeq = memo.lastCompletedEditSeq,
+                                    nextEditSeq = { store.nextMemoEditSeq(memo.documentId) },
                                     editable = memo.status.editable,
                                     isTablet = isTablet,
                                     palette = colors,
@@ -677,6 +679,7 @@ fun MemoEditorScreen(
                                     editable = memo.status.editable,
                                     resyncNonce = memo.resyncNonce,
                                     lastCompletedEditSeq = memo.lastCompletedEditSeq,
+                                    nextEditSeq = { store.nextMemoEditSeq(memo.documentId) },
                                     onCellDiff = { cellIdx, lo, hi, inserted, baseRev, baseText, editSeq ->
                                         store.memoApplyTextEdit(
                                             documentId = memo.documentId,
@@ -935,6 +938,7 @@ private class FlowEditBridgeState(
     var editable: Boolean,
     var palette: ClarityPalette,
     var collaborators: List<Collaborator>,
+    var nextEditSeq: () -> Long,
     var onSelectionChanged: (Int, Int) -> Unit,
     var onTextEdit: (Int, Int, String, ULong, String, Long) -> Unit,
 ) {
@@ -1110,7 +1114,8 @@ private class FlowMirrorEditText(
             prevEnd--
             currEnd--
         }
-        val seq = ++b.submittedEditSeq
+        val seq = b.nextEditSeq()
+        b.submittedEditSeq = seq
         b.lastSubmittedText = curr
         b.onTextEdit(prefix, prevEnd, curr.substring(prefix, currEnd), baseRevision, prev, seq)
     }
@@ -1169,9 +1174,10 @@ private class FlowMirrorEditText(
         val totalLen = text?.length ?: 0
         if (totalLen <= 0) return
 
-        // Android Visual QA #1: Draw pixel-exact inline remote collaborator caret (offset -1.5 dp left
-        // of glyph edge so it never crowds "native") + high-contrast name pill (Dark bar >= 4.5:1)!
-        val isDarkCanvas = b.palette.surfaceCanvas.red < 0.25f
+        // Android Visual QA #1 + Android #6: Draw pixel-exact inline remote collaborator caret
+        // (offset -1.5 dp left of glyph edge) preserving each collaborator's hue in Dark Mode
+        // (lifted toward white for >= 4.5:1 contrast against dark canvas)!
+        val isDarkTheme = b.palette.isDark
         for (peer in b.collaborators) {
             val head = peer.selection?.head ?: continue
             val offset = head.offset.toInt().coerceIn(0, totalLen)
@@ -1182,7 +1188,11 @@ private class FlowMirrorEditText(
             val lineBottom = (paddingTop + textLayout.getLineBottom(line)).toFloat()
             val caretHeight = (lineBottom - lineTop).coerceAtLeast(18f * density)
             val pillColor = parseHexColorOrDefault(peer.color, b.palette.accent).toArgb()
-            val barColor = if (isDarkCanvas) android.graphics.Color.parseColor("#38BDF8") else pillColor
+            val barColor = if (isDarkTheme) {
+                ColorUtils.blendARGB(pillColor, android.graphics.Color.WHITE, 0.42f)
+            } else {
+                pillColor
+            }
 
             caretPaint.color = barColor
             val barWidth = 2f * density
@@ -1218,6 +1228,7 @@ private fun NativeFlowMirrorEditText(
     revision: ULong,
     resyncNonce: Long,
     lastCompletedEditSeq: Long,
+    nextEditSeq: () -> Long,
     editable: Boolean,
     isTablet: Boolean,
     palette: ClarityPalette,
@@ -1235,6 +1246,7 @@ private fun NativeFlowMirrorEditText(
             editable = editable,
             palette = palette,
             collaborators = collaborators,
+            nextEditSeq = nextEditSeq,
             onSelectionChanged = onSelectionChanged,
             onTextEdit = onTextEdit,
         )
@@ -1257,6 +1269,7 @@ private fun NativeFlowMirrorEditText(
             bridge.editable = editable
             bridge.palette = palette
             bridge.collaborators = collaborators
+            bridge.nextEditSeq = nextEditSeq
             bridge.onSelectionChanged = onSelectionChanged
             bridge.onTextEdit = onTextEdit
 
@@ -1457,6 +1470,7 @@ private fun MemoTableSegmentView(
     editable: Boolean,
     resyncNonce: Long,
     lastCompletedEditSeq: Long,
+    nextEditSeq: () -> Long,
     onCellDiff: (Int, Int, Int, String, ULong, String, Long) -> Unit,
 ) {
     val colors = ClarityTheme.colors
@@ -1489,25 +1503,29 @@ private fun MemoTableSegmentView(
                         )
                     }
                     val cellFlatIndex = table.cells.indexOf(cell)
-                    // A11 + A-B3: Strip trailing `\n`, preserve selection across echoes (NEVER reset
-                    // TextFieldValue to caret 0!), and emit minimal UTF-16 diffs.
+                    // A11 + A-B3 + B2(a) + Android #5: Strip trailing `\n`, preserve selection across
+                    // echoes, share memo-wide nextEditSeq, track appliedCellRevision per cell, and emit minimal UTF-16 diffs.
                     val displayCellText = remember(cell.flow.text) { stripTrailingNewlineForDisplay(cell.flow.text) }
                     var cellValue by remember(cellFlatIndex) {
                         mutableStateOf(TextFieldValue(displayCellText, TextRange(displayCellText.length)))
                     }
                     var lastSubmitted by remember(cellFlatIndex) { mutableStateOf(displayCellText) }
                     var cellEditSeq by remember(cellFlatIndex) { mutableLongStateOf(0L) }
+                    var appliedCellRevision by remember(cellFlatIndex) { mutableStateOf(revision) }
                     var lastAppliedResync by remember(cellFlatIndex) { mutableLongStateOf(resyncNonce) }
 
-                    LaunchedEffect(displayCellText, resyncNonce, lastCompletedEditSeq) {
+                    LaunchedEffect(displayCellText, revision, resyncNonce, lastCompletedEditSeq) {
                         val forced = resyncNonce != lastAppliedResync
                         val localInFlight = cellEditSeq > lastCompletedEditSeq && !forced
-                        if (!localInFlight && (displayCellText != cellValue.text || forced)) {
-                            val prev = cellValue.text
-                            val mStart = remapCaretOffset(prev, displayCellText, cellValue.selection.start)
-                            val mEnd = remapCaretOffset(prev, displayCellText, cellValue.selection.end)
-                            cellValue = TextFieldValue(displayCellText, TextRange(mStart, mEnd))
-                            lastSubmitted = displayCellText
+                        if (!localInFlight) {
+                            if (displayCellText != cellValue.text || forced) {
+                                val prev = cellValue.text
+                                val mStart = remapCaretOffset(prev, displayCellText, cellValue.selection.start)
+                                val mEnd = remapCaretOffset(prev, displayCellText, cellValue.selection.end)
+                                cellValue = TextFieldValue(displayCellText, TextRange(mStart, mEnd))
+                                lastSubmitted = displayCellText
+                            }
+                            appliedCellRevision = revision
                             lastAppliedResync = resyncNonce
                         }
                     }
@@ -1543,10 +1561,10 @@ private fun MemoTableSegmentView(
                                                 currEnd--
                                             }
                                             val inserted = clean.substring(prefix, currEnd)
-                                            val nextSeq = cellEditSeq + 1L
+                                            val nextSeq = nextEditSeq()
                                             cellEditSeq = nextSeq
                                             lastSubmitted = clean
-                                            onCellDiff(cellFlatIndex, prefix, prevEnd, inserted, revision, prev, nextSeq)
+                                            onCellDiff(cellFlatIndex, prefix, prevEnd, inserted, appliedCellRevision, prev, nextSeq)
                                         }
                                     }
                                 },

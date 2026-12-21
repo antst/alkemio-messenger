@@ -1464,4 +1464,83 @@ class AlkemioStoreTest {
         assertEquals(1, closedSessions)
         assertTrue(store.uiState.value.openMemos.isEmpty())
     }
+
+    @Test
+    fun memoWideEditSeqIsMonotonicAndDroppedEditsStillCompleteAndResync() = runTest(testDispatcher) {
+        var editableFlag = true
+        val viewOnlyMemo = object : MemoSessionGateway {
+            override fun sessionId(): String = "sess-b2"
+            override fun documentId(): String = "doc-b2"
+            override fun status(): uniffi.alkemio_ffi.CollabStatus = uniffi.alkemio_ffi.CollabStatus(
+                phase = uniffi.alkemio_ffi.CollabPhase.LIVE,
+                save = uniffi.alkemio_ffi.CollabSaveState.SAVED,
+                banner = if (editableFlag) null else uniffi.alkemio_ffi.CollabBanner.NO_EDIT_PERMISSION,
+                users = 1u,
+                editable = editableFlag,
+                viewOnly = !editableFlag,
+                hasUnsavedEdits = false,
+            )
+            override fun snapshot(): uniffi.alkemio_ffi.MemoSnapshot = DemoFixtureFactory.sampleMemoSnapshot()
+            override fun takeChanges(): uniffi.alkemio_ffi.MemoChanges =
+                uniffi.alkemio_ffi.MemoChanges(1uL, emptyList(), false, false)
+            override fun park() {}
+            override fun command(revision: ULong, command: uniffi.alkemio_ffi.MemoCommand) {}
+            override fun setSelection(revision: ULong, selection: uniffi.alkemio_ffi.MemoSelection?) {}
+            override fun retry() {}
+            override fun reloadSaved() {}
+            override fun closeWindow() {}
+            override fun exportMarkdown(): String = "# B2"
+            override suspend fun persist() {}
+            override suspend fun exportPdf(): ByteArray = byteArrayOf(1)
+        }
+        val liveGateway = object : AlkemioClientGateway by FakeGateway(restoreResult = true) {
+            override suspend fun subscribeDocumentEvents(
+                listener: uniffi.alkemio_ffi.FfiDocumentEventListener,
+            ): EventSubscriptionHandle = object : EventSubscriptionHandle {
+                override fun cancel() {}
+            }
+            override suspend fun openMemo(
+                id: String,
+                intent: uniffi.alkemio_ffi.DocumentIntent,
+                identity: uniffi.alkemio_ffi.CollabIdentity,
+            ): MemoSessionGateway = viewOnlyMemo
+        }
+
+        val store = AlkemioStore(
+            dataDir = "/tmp/alkemio-b2-test",
+            secureStore = FakeSecureStore(),
+            oauthAuthorizer = FakeOAuthAuthorizer(),
+            localPrefs = InMemoryLocalPreferencesStore(),
+            clientFactory = { _, _ -> liveGateway },
+            ioDispatcher = testDispatcher,
+            appShutdownScope = this,
+        )
+        store.bootstrap()
+        advanceUntilIdle()
+        store.openMemoDocument("doc-b2", title = "B2", openInlineInPhoneShell = true)
+        advanceUntilIdle()
+
+        // B2(a): Single memo-wide monotonic counter across Flow 0, Table cell, Flow 2
+        val s1 = store.nextMemoEditSeq("doc-b2")
+        val s2 = store.nextMemoEditSeq("doc-b2")
+        val s3 = store.nextMemoEditSeq("doc-b2")
+        assertEquals(1L, s1)
+        assertEquals(2L, s2)
+        assertEquals(3L, s3)
+
+        // B2(b): Transition to view-only -> dropped edit MUST still advance lastCompletedEditSeq
+        // and bump resyncNonce so the UI never stays wedged ignoring remote snapshots!
+        editableFlag = false
+        store.memoRetry("doc-b2")
+        advanceUntilIdle()
+        val before = store.uiState.value.openMemos["doc-b2"]!!
+        assertFalse(before.status.editable)
+
+        val droppedSeq = store.nextMemoEditSeq("doc-b2")
+        store.memoApplyTextEdit("doc-b2", 0, null, 0, 0, "blocked", clientEditSeq = droppedSeq)
+        advanceUntilIdle()
+        val after = store.uiState.value.openMemos["doc-b2"]!!
+        assertEquals(droppedSeq, after.lastCompletedEditSeq)
+        assertTrue(after.resyncNonce > before.resyncNonce)
+    }
 }

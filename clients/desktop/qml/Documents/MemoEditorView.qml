@@ -567,22 +567,16 @@ Item {
                                         return
                                     }
 
-                                    // Enter -> Split (with selection deletion if selected); Shift+Enter -> HardBreak.
+                                    // Enter -> Split / atomic Replace; Shift+Enter -> single atomic Replace("\u2028").
                                     if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter) {
                                         event.accepted = true
                                         const lo = Math.min(selectionStart, selectionEnd)
                                         const hi = Math.max(selectionStart, selectionEnd)
-                                        if (shift) {
-                                            if (hi > lo) {
-                                                root.docController.applyTextEdit(segDelegate.index, -1, lo, hi, "")
-                                            }
-                                            if (root.docController.insertHardBreak(segDelegate.index, -1, lo)) {
-                                                flowEdit.cursorPosition = Math.min(lo + 1, flowEdit.length)
-                                            }
-                                        } else {
-                                            if (root.docController.applyTextEdit(segDelegate.index, -1, lo, hi, "\n")) {
-                                                flowEdit.cursorPosition = Math.min(lo + 1, flowEdit.length)
-                                            }
+                                        const payload = shift ? "\u2028" : "\n"
+                                        if (root.docController.applyTextEdit(segDelegate.index, -1, lo, hi, payload)) {
+                                            const remapped = root.docController.lastRemappedCaret()
+                                            const finalCaret = remapped >= 0 ? remapped : (lo + 1)
+                                            flowEdit.cursorPosition = Math.min(finalCaret, flowEdit.length)
                                         }
                                         return
                                     }
@@ -746,6 +740,7 @@ Item {
 
                                             TextEdit {
                                                 id: cellEdit
+                                                objectName: "memoTableCellEdit_" + segDelegate.index + "_" + cellBox.index
                                                 anchors.fill: parent
                                                 anchors.leftMargin: 8
                                                 anchors.rightMargin: 8
@@ -764,8 +759,8 @@ Item {
 
                                                 function syncCell() {
                                                     if (!root.docController) return
-                                                    // Q-B6: Never wipe in-progress typing in a focused cell while an edit is uncommitted.
-                                                    if (activeFocus && cellHasPendingEdit) return
+                                                    // Q-B6 + Qt #3: Never wipe in-progress typing or active IME composition in a focused cell.
+                                                    if (inputMethodComposing || (activeFocus && cellHasPendingEdit)) return
                                                     const next = root.docController.flowTextForSegment(segDelegate.index, cellBox.index)
                                                     const currRaw = root.docController.readRawFlowText(cellEdit.textDocument)
                                                     if (next !== currRaw || lastSyncedCellText !== next) {
@@ -783,31 +778,23 @@ Item {
 
                                                 Component.onCompleted: syncCell()
 
+                                                onInputMethodComposingChanged: {
+                                                    if (!inputMethodComposing) {
+                                                        const current = root.docController
+                                                            ? root.docController.readRawFlowText(cellEdit.textDocument)
+                                                            : text
+                                                        if (current !== lastSyncedCellText) {
+                                                            commitCellDiff()
+                                                        }
+                                                    }
+                                                }
+
                                                 Connections {
                                                     target: root.docController
                                                     function onSnapshotChanged() { cellEdit.syncCell() }
                                                 }
 
-                                                Keys.onPressed: (event) => {
-                                                    if (!root.docController || readOnly) return
-                                                    const ctrl = (event.modifiers & Qt.ControlModifier) !== 0
-                                                    const shift = (event.modifiers & Qt.ShiftModifier) !== 0
-                                                    if (ctrl && event.key === Qt.Key_Z) {
-                                                        event.accepted = true
-                                                        if (shift) root.docController.redo()
-                                                        else root.docController.undo()
-                                                        return
-                                                    }
-                                                    if (ctrl && event.key === Qt.Key_Y) {
-                                                        event.accepted = true
-                                                        root.docController.redo()
-                                                        return
-                                                    }
-                                                }
-
-                                                // Q-B6 & Q-B7: Use toRawText() + minimal UTF-16 diffs on every edit so
-                                                // formatting marks and U+00A0/U+2028 survive untouched!
-                                                onTextChanged: {
+                                                function commitCellDiff() {
                                                     if (syncingCell || inputMethodComposing || !root.docController || readOnly) return
                                                     const current = root.docController.readRawFlowText(cellEdit.textDocument)
                                                     const prev = lastSyncedCellText
@@ -831,6 +818,10 @@ Item {
                                                         segDelegate.index, cellBox.index, prefix, prevEnd, inserted)
                                                     cellHasPendingEdit = false
                                                     if (accepted) {
+                                                        // B1: Refresh diff baseline immediately after accepted edit so back-to-back
+                                                        // keystrokes before DocumentChanged never diff against stale text!
+                                                        lastSyncedCellText = root.docController.flowTextForSegment(
+                                                            segDelegate.index, cellBox.index)
                                                         const remapped = root.docController.lastRemappedCaret()
                                                         const finalCaret = remapped >= 0 ? remapped : targetCaret
                                                         cellEdit.cursorPosition = Math.min(finalCaret, cellEdit.length)
@@ -838,6 +829,27 @@ Item {
                                                         syncCell()
                                                     }
                                                 }
+
+                                                Keys.onPressed: (event) => {
+                                                    if (!root.docController || readOnly) return
+                                                    const ctrl = (event.modifiers & Qt.ControlModifier) !== 0
+                                                    const shift = (event.modifiers & Qt.ShiftModifier) !== 0
+                                                    if (ctrl && event.key === Qt.Key_Z) {
+                                                        event.accepted = true
+                                                        if (shift) root.docController.redo()
+                                                        else root.docController.undo()
+                                                        return
+                                                    }
+                                                    if (ctrl && event.key === Qt.Key_Y) {
+                                                        event.accepted = true
+                                                        root.docController.redo()
+                                                        return
+                                                    }
+                                                }
+
+                                                // Q-B6 & Q-B7: Use toRawText() + minimal UTF-16 diffs on every edit so
+                                                // formatting marks and U+00A0/U+2028 survive untouched!
+                                                onTextChanged: commitCellDiff()
                                             }
                                         }
                                     }

@@ -697,6 +697,7 @@ class AlkemioStore(
             val activeMemos = openMemoSessions.values.toList()
             openMemoSessions.clear()
             memoCommandMutexes.clear()
+            memoEditSeqCounters.clear()
             withContext(ioDispatcher) {
                 if (activeCallSnapshot?.joinToken != null) {
                     runCatching {
@@ -3408,12 +3409,31 @@ class AlkemioStore(
 
     private val openMemoSessions = java.util.concurrent.ConcurrentHashMap<String, MemoSessionGateway>()
     private val memoCommandMutexes = java.util.concurrent.ConcurrentHashMap<String, Mutex>()
+    private val memoEditSeqCounters = java.util.concurrent.ConcurrentHashMap<String, AtomicLong>()
     private val pendingDocRefreshBeforeAttach = java.util.concurrent.atomic.AtomicBoolean(false)
     @Volatile
     private var documentEventsSub: EventSubscriptionHandle? = null
 
     private fun memoMutexFor(documentId: String): Mutex =
         memoCommandMutexes.computeIfAbsent(documentId) { Mutex() }
+
+    /**
+     * B2(a): Single memo-wide monotonic sequence counter shared across ALL Flow & Table cell
+     * editors of [documentId] so completions in one segment never advance past another editor's
+     * pending edit guard.
+     */
+    fun nextMemoEditSeq(documentId: String): Long =
+        memoEditSeqCounters.computeIfAbsent(documentId) { AtomicLong(0L) }.incrementAndGet()
+
+    private fun completeDroppedMemoEdit(documentId: String, clientEditSeq: Long) {
+        if (clientEditSeq <= 0L) return
+        updateMemoState(documentId) { st ->
+            st.copy(
+                lastCompletedEditSeq = maxOf(st.lastCompletedEditSeq, clientEditSeq),
+                resyncNonce = st.resyncNonce + 1L,
+            )
+        }
+    }
 
     fun openMemoDocument(
         documentId: String,
@@ -3568,7 +3588,13 @@ class AlkemioStore(
                     runCatching { session.park() }
                 }
             }
-        }.getOrNull() ?: return
+        }.getOrNull()
+        if (fetched == null) {
+            if (completedEditSeq > 0L) {
+                completeDroppedMemoEdit(documentId, completedEditSeq)
+            }
+            return
+        }
         val (sid, status, snapshot) = fetched
         updateMemoState(documentId) { st ->
             val updated = st.copy(
@@ -3764,14 +3790,18 @@ class AlkemioStore(
         clientEditSeq: Long = 0L,
     ) {
         val initial = _uiState.value.openMemos[documentId] ?: return
-        if (!initial.status.editable) return
+        if (!initial.status.editable) {
+            // B2(b): Always record completion + force resync when an edit is dropped on view-only/locked state.
+            completeDroppedMemoEdit(documentId, clientEditSeq)
+            return
+        }
         val rawLo = minOf(anchorOffset, headOffset).coerceAtLeast(0)
         val rawHi = maxOf(anchorOffset, headOffset).coerceAtLeast(rawLo)
         val normalized = text.replace("\r\n", "\n").replace("\r", "\n").replace("\uFFFC", "")
 
         val session = openMemoSessions[documentId]
         if (session == null) {
-            // Demo mode local flow/table edit
+            // Demo mode local flow/table edit (consistent with live path for `\n` in cells — Android #7)
             val nextSegs = initial.snapshot.segments.toMutableList()
             val seg = nextSegs.getOrNull(segment)
             if (seg is MemoSegment.Flow && cell == null) {
@@ -3785,10 +3815,11 @@ class AlkemioStore(
                 val base = stripTrailingNewline(cells[cell].flow.text)
                 val cLo = rawLo.coerceIn(0, base.length)
                 val cHi = rawHi.coerceIn(cLo, base.length)
-                val nextBody = base.replaceRange(cLo, cHi, normalized.replace("\n", " "))
+                val nextBody = base.replaceRange(cLo, cHi, normalized)
                 cells[cell] = cells[cell].copy(flow = cells[cell].flow.copy(text = "$nextBody\n"))
                 nextSegs[segment] = seg.copy(cells = cells)
             } else {
+                completeDroppedMemoEdit(documentId, clientEditSeq)
                 return
             }
             updateMemoState(documentId) {
@@ -3809,7 +3840,10 @@ class AlkemioStore(
         viewModelScope.launch {
             memoMutexFor(documentId).withLock {
                 val currentState = _uiState.value.openMemos[documentId] ?: return@withLock
-                if (!currentState.status.editable) return@withLock
+                if (!currentState.status.editable) {
+                    completeDroppedMemoEdit(documentId, clientEditSeq)
+                    return@withLock
+                }
                 val snap = currentState.snapshot
                 // A-B4: If a remote snapshot advanced revision while this edit was queued or composed,
                 // remap UTF-16 offsets against the UI's baseText before sending to Rust.
@@ -4135,6 +4169,8 @@ class AlkemioStore(
 
     fun closeMemoDocument(documentId: String) {
         val session = openMemoSessions.remove(documentId)
+        memoEditSeqCounters.remove(documentId)
+        memoCommandMutexes.remove(documentId)
         _uiState.update { st ->
             st.copy(
                 openMemos = st.openMemos - documentId,

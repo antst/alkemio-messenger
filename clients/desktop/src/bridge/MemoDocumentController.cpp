@@ -803,15 +803,18 @@ bool MemoDocumentController::splitAt(int segment, int cell, int offset) {
     if (!m_session || !m_status.editable) {
         return false;
     }
+    m_lastRemappedCaret = -1;
     const quint64 oldRev = m_revision;
     const QString oldText = flowTextForSegment(segment, cell);
     auto res = m_session->split(m_revision, segment, cell, offset);
+    int appliedCaret = offset + 1;
     if (!res.isOk() && res.error->kind == ErrorKind::Unavailable) {
         refreshFromSession();
         if (m_revision != oldRev && m_status.editable) {
             const QString newText = flowTextForSegment(segment, cell);
             const int mapped = remapOffset(oldText, newText, offset);
             res = m_session->split(m_revision, segment, cell, mapped);
+            appliedCaret = mapped + 1;
         }
     }
     if (!res.isOk()) {
@@ -819,6 +822,7 @@ bool MemoDocumentController::splitAt(int segment, int cell, int offset) {
         refreshFromSession();
         return false;
     }
+    m_lastRemappedCaret = appliedCaret;
     refreshFromSession();
     return true;
 }
