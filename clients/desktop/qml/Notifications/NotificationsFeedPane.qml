@@ -113,6 +113,11 @@ Rectangle {
                     required property bool isRead
                     required property string timestampText
                     required property string browserUrl
+                    required property bool hasDocumentTarget
+                    required property string documentId
+                    required property string documentKind
+                    required property string documentTitle
+                    required property string documentUrl
 
                     width: ListView.view.width
                     implicitHeight: notifCard.implicitHeight
@@ -137,14 +142,75 @@ Rectangle {
 
                         HoverHandler { id: notifHover }
 
+                        Rectangle {
+                            visible: !notifDelegate.isRead
+                            anchors.top: parent.top
+                            anchors.right: parent.right
+                            anchors.topMargin: ClarityTokens.space_s16
+                            anchors.rightMargin: ClarityTokens.space_s16
+                            width: 8
+                            height: 8
+                            radius: 4
+                            color: ClarityTokens.accent
+                            z: 2
+                        }
+
                         MouseArea {
                             anchors.fill: parent
+                            acceptedButtons: Qt.LeftButton | Qt.RightButton
                             cursorShape: Qt.PointingHandCursor
-                            onClicked: {
+                            onClicked: (mouse) => {
+                                if (mouse.button === Qt.RightButton) {
+                                    notifContextMenu.popup()
+                                    return
+                                }
                                 if (root.appController) {
+                                    const forceBrowser = (mouse.modifiers & Qt.ControlModifier) !== 0
                                     root.appController.openNotificationItem(
                                         notifDelegate.notificationId,
-                                        notifDelegate.browserUrl)
+                                        notifDelegate.browserUrl,
+                                        notifDelegate.hasDocumentTarget,
+                                        notifDelegate.documentId,
+                                        notifDelegate.documentKind,
+                                        notifDelegate.documentTitle,
+                                        notifDelegate.documentUrl,
+                                        forceBrowser)
+                                }
+                            }
+                        }
+
+                        Menu {
+                            id: notifContextMenu
+                            MenuItem {
+                                visible: notifDelegate.hasDocumentTarget && notifDelegate.documentKind === "memo"
+                                height: visible ? implicitHeight : 0
+                                text: ClarityStrings.feedOpenMemo
+                                onTriggered: if (root.appController) {
+                                    root.appController.openNotificationItem(
+                                        notifDelegate.notificationId,
+                                        notifDelegate.browserUrl,
+                                        true,
+                                        notifDelegate.documentId,
+                                        notifDelegate.documentKind,
+                                        notifDelegate.documentTitle,
+                                        notifDelegate.documentUrl,
+                                        false)
+                                }
+                            }
+                            MenuItem {
+                                visible: notifDelegate.browserUrl.length > 0 || notifDelegate.documentUrl.length > 0
+                                height: visible ? implicitHeight : 0
+                                text: ClarityStrings.docOpenInBrowser
+                                onTriggered: if (root.appController) {
+                                    root.appController.openNotificationItem(
+                                        notifDelegate.notificationId,
+                                        notifDelegate.browserUrl,
+                                        notifDelegate.hasDocumentTarget,
+                                        notifDelegate.documentId,
+                                        notifDelegate.documentKind,
+                                        notifDelegate.documentTitle,
+                                        notifDelegate.documentUrl,
+                                        true)
                                 }
                             }
                         }
@@ -194,19 +260,11 @@ Rectangle {
 
                                     Text {
                                         text: notifDelegate.timestampText
-                                        color: ClarityTokens.textTertiary
+                                        color: ClarityTokens.textSecondary
                                         font.pixelSize: ClarityTokens.fontSize_caption
                                     }
 
                                     Item { Layout.fillWidth: true }
-
-                                    Rectangle {
-                                        visible: !notifDelegate.isRead
-                                        width: 8
-                                        height: 8
-                                        radius: 4
-                                        color: ClarityTokens.accent
-                                    }
                                 }
 
                                 Text {
@@ -228,23 +286,51 @@ Rectangle {
                                 }
                             }
 
-                            Row {
-                                visible: notifDelegate.browserUrl.length > 0
-                                spacing: ClarityTokens.space_s4
+                            Rectangle {
+                                visible: notifDelegate.hasDocumentTarget || notifDelegate.browserUrl.length > 0
+                                radius: ClarityTokens.radius_capsule
+                                color: notifDelegate.hasDocumentTarget
+                                       ? (notifHover.hovered ? ClarityTokens.surfaceSelected : ClarityTokens.surfaceRaised)
+                                       : "transparent"
+                                border.width: notifDelegate.hasDocumentTarget ? Clarity.hairline(Screen.devicePixelRatio) : 0
+                                border.color: ClarityTokens.separator
+                                implicitHeight: notifDelegate.hasDocumentTarget ? 26 : actionRow.implicitHeight
+                                implicitWidth: actionRow.implicitWidth + (notifDelegate.hasDocumentTarget ? ClarityTokens.space_s16 : 0)
 
-                                Text {
-                                    anchors.verticalCenter: parent.verticalCenter
-                                    text: ClarityStrings.feedOpenInBrowser
-                                    color: notifHover.hovered ? ClarityTokens.accent : ClarityTokens.textTertiary
-                                    font.pixelSize: ClarityTokens.fontSize_caption
-                                    font.weight: Font.Medium
-                                }
+                                Row {
+                                    id: actionRow
+                                    anchors.centerIn: parent
+                                    spacing: ClarityTokens.space_s4
 
-                                ClarityIcon {
-                                    anchors.verticalCenter: parent.verticalCenter
-                                    iconUrl: ClarityIcons.messageExternalLink
-                                    size: 14
-                                    color: notifHover.hovered ? ClarityTokens.accent : ClarityTokens.textTertiary
+                                    ClarityIcon {
+                                        visible: notifDelegate.hasDocumentTarget
+                                        anchors.verticalCenter: parent.verticalCenter
+                                        iconUrl: notifDelegate.documentKind === "whiteboard"
+                                                 ? ClarityIcons.docWhiteboard
+                                                 : ClarityIcons.docMemo
+                                        size: 14
+                                        color: ClarityTokens.accent
+                                    }
+
+                                    Text {
+                                        anchors.verticalCenter: parent.verticalCenter
+                                        text: notifDelegate.hasDocumentTarget
+                                              ? (notifDelegate.documentKind === "whiteboard"
+                                                 ? ClarityStrings.feedOpenWhiteboard
+                                                 : ClarityStrings.feedOpenMemo)
+                                              : ClarityStrings.feedOpenInBrowser
+                                        color: ClarityTokens.accent
+                                        font.pixelSize: ClarityTokens.fontSize_caption
+                                        font.weight: Font.Medium
+                                    }
+
+                                    ClarityIcon {
+                                        visible: !notifDelegate.hasDocumentTarget
+                                        anchors.verticalCenter: parent.verticalCenter
+                                        iconUrl: ClarityIcons.messageExternalLink
+                                        size: 14
+                                        color: notifHover.hovered ? ClarityTokens.accent : ClarityTokens.textTertiary
+                                    }
                                 }
                             }
                         }

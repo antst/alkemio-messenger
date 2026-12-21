@@ -923,5 +923,101 @@ Item {
             ClarityTokens.dark = savedDark
             ClarityTokens.highContrast = savedHc
         }
+
+        function test_memo_commands_scope_isolation_and_doc_tokens() {
+            // Memo-scoped commands exist alongside app-scoped commands without collision
+            compare(ClarityCommands.chord_quickSwitcher, "Ctrl+K")
+            compare(ClarityCommands.chord_memoLink, "Ctrl+K")
+            compare(ClarityCommands.chord_toggleCamera, "Ctrl+E")
+            compare(ClarityCommands.chord_memoInlineCode, "Ctrl+E")
+            compare(ClarityCommands.chord_memoFind, "Ctrl+F")
+
+            let foundAppK = false
+            let foundMemoK = false
+            for (let i = 0; i < ClarityCommands.all.length; ++i) {
+                const c = ClarityCommands.all[i]
+                if (c.id === "quick_switcher" && c.scope === "app") foundAppK = true
+                if (c.id === "memo_link" && c.scope === "memo") foundMemoK = true
+            }
+            verify(foundAppK)
+            verify(foundMemoK)
+
+            // New doc typography & icon tokens generated cleanly
+            compare(ClarityTokens.fontSize_docBody, 15)
+            compare(ClarityTokens.fontSize_docH1, 24)
+            compare(ClarityTokens.layout_docBannerHeight, 36)
+            compare(ClarityIcons.docMemo, "qrc:/Alkemio/icons/lucide/file-text.svg")
+            compare(ClarityIcons.docWhiteboard, "qrc:/Alkemio/icons/lucide/presentation.svg")
+            compare(ClarityStrings.feedOpenMemo, "Open Memo")
+            compare(ClarityStrings.feedOpenWhiteboard, "Open Whiteboard")
+        }
+
+        function test_memo_table_cell_back_to_back_edits_do_not_duplicate_chars() {
+            const mockCtrl = Qt.createQmlObject(`
+                import QtQuick 6.8
+                QtObject {
+                    property string title: "Cell Test"
+                    property bool editable: true
+                    property int revision: 1
+                    property bool canUndo: false
+                    property bool canRedo: false
+                    property string findQuery: ""
+                    property int findMatchCount: 0
+                    property int findCurrentIndex: -1
+                    property var collaborators: []
+                    property var segmentLayout: [{ kind: "table", colCount: 1, cellCount: 1 }]
+                    property string cellText: "Ready"
+                    property var cellTarget: null
+                    property var editLog: []
+                    property int remappedCaret: -1
+                    signal snapshotChanged()
+                    function flowTextForSegment(seg, cell) { return cellText }
+                    function tableCellHeader(seg, cell) { return false }
+                    function decoratedBlocksForSegment(seg) { return [] }
+                    function applyFlowToTextDocument(doc, seg, dark) {}
+                    function readRawFlowText(_doc) { return cellTarget ? cellTarget.text : cellText }
+                    function remapUtf16Offset(oldT, newT, pos) { return Math.min(pos, newT.length) }
+                    function lastRemappedCaret() { return remappedCaret }
+                    function applyTextEdit(seg, cell, lo, hi, inserted) {
+                        editLog.push({ lo: lo, hi: hi, text: inserted })
+                        cellText = cellText.slice(0, lo) + inserted + cellText.slice(hi)
+                        remappedCaret = lo + inserted.length
+                        revision += 1
+                        snapshotChanged()
+                        return true
+                    }
+                }
+            `, testRoot)
+            const view = Qt.createQmlObject(`
+                import QtQuick 6.8
+                import Alkemio.App
+                MemoEditorView { width: 640; height: 400 }
+            `, testRoot)
+            view.docController = mockCtrl
+            wait(20)
+            const cellEdit = findChild(view, "memoTableCellEdit_0_0")
+            verify(cellEdit !== null)
+            mockCtrl.cellTarget = cellEdit
+            compare(cellEdit.text, "Ready")
+
+            // Focus cell and perform two back-to-back keystrokes before any external DocumentChanged:
+            // baseline MUST advance after keystroke 1 so keystroke 2 sends (6, 6, "?"), not (5, 5, "!?")!
+            cellEdit.forceActiveFocus()
+            cellEdit.cursorPosition = cellEdit.length
+            cellEdit.insert(5, "!")
+            cellEdit.insert(6, "?")
+
+            compare(mockCtrl.cellText, "Ready!?")
+            compare(mockCtrl.editLog.length, 2)
+            compare(mockCtrl.editLog[0].lo, 5)
+            compare(mockCtrl.editLog[0].hi, 5)
+            compare(mockCtrl.editLog[0].text, "!")
+            compare(mockCtrl.editLog[1].lo, 6)
+            compare(mockCtrl.editLog[1].hi, 6)
+            compare(mockCtrl.editLog[1].text, "?")
+
+            view.destroy()
+            mockCtrl.destroy()
+        }
     }
 }

@@ -29,6 +29,11 @@ QVariant NotificationFeedModel::data(const QModelIndex &index, int role) const {
     case IsReadRole: return it.isRead;
     case TimestampTextRole: return formatRelativeTimestamp(it.createdAtMs);
     case BrowserUrlRole: return it.browserUrl;
+    case HasDocumentTargetRole: return it.hasDocumentTarget;
+    case DocumentIdRole: return it.documentId;
+    case DocumentKindRole: return it.documentKind;
+    case DocumentTitleRole: return it.documentTitle;
+    case DocumentUrlRole: return it.documentUrl;
     default: return {};
     }
 }
@@ -47,6 +52,11 @@ QHash<int, QByteArray> NotificationFeedModel::roleNames() const {
         {IsReadRole, "isRead"},
         {TimestampTextRole, "timestampText"},
         {BrowserUrlRole, "browserUrl"},
+        {HasDocumentTargetRole, "hasDocumentTarget"},
+        {DocumentIdRole, "documentId"},
+        {DocumentKindRole, "documentKind"},
+        {DocumentTitleRole, "documentTitle"},
+        {DocumentUrlRole, "documentUrl"},
     };
 }
 

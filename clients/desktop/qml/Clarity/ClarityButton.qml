@@ -24,7 +24,7 @@ AbstractButton {
     Accessible.name: accessibleLabel.length > 0 ? accessibleLabel : text
 
     readonly property color fillColor: !enabled
-        ? ClarityTokens.surfaceRaised
+        ? ((variant === "icon" || variant === "ghost" || variant === "link") ? "transparent" : ClarityTokens.surfaceRaised)
         : (variant === "primary"
             ? (down ? Qt.darker(ClarityTokens.accent, 1.12) : (hovered ? Qt.darker(ClarityTokens.accent, 1.05) : ClarityTokens.accent))
             : (variant === "danger"

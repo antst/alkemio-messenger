@@ -2462,6 +2462,169 @@ private slots:
         QVERIFY2(timer.elapsed() < 2000, "LiveAlkemioBackend::shutdownSync exceeded 2s after rapid server switches");
     }
 #endif
+
+    void notificationsTapToOpenNativeMemoAndMultiWindowLifecycle() {
+        auto mock = std::make_unique<MockAlkemioBackend>(true);
+        auto platform = createPlatformShim();
+        AlkemioController controller(std::move(mock), std::move(platform));
+        controller.setPersistLayoutEnabled(false);
+        controller.bootstrap();
+        controller.refreshNotificationsFeed(false);
+
+        auto *feed = controller.notifications();
+        QVERIFY(feed != nullptr);
+        QVERIFY(feed->rowCount() >= 4);
+
+        // Row 0 is a Memo notification target; Row 1 is a Whiteboard target; Row 2 is a Space invite.
+        QCOMPARE(feed->data(feed->index(0, 0), NotificationFeedModel::HasDocumentTargetRole).toBool(), true);
+        QCOMPARE(feed->data(feed->index(0, 0), NotificationFeedModel::DocumentKindRole).toString(), QStringLiteral("memo"));
+        QCOMPARE(feed->data(feed->index(0, 0), NotificationFeedModel::DocumentIdRole).toString(), QStringLiteral("doc-memo-policy"));
+        QCOMPARE(feed->data(feed->index(1, 0), NotificationFeedModel::HasDocumentTargetRole).toBool(), true);
+        QCOMPARE(feed->data(feed->index(1, 0), NotificationFeedModel::DocumentKindRole).toString(), QStringLiteral("whiteboard"));
+        QCOMPARE(feed->data(feed->index(2, 0), NotificationFeedModel::HasDocumentTargetRole).toBool(), false);
+
+        QSignalSpy openSpy(&controller, &AlkemioController::documentWindowRequested);
+        QSignalSpy closeSpy(&controller, &AlkemioController::documentWindowClosed);
+
+        // Tap Memo notification -> marks read + opens pop-out native Memo controller
+        controller.openNotificationItem(
+            QStringLiteral("notif-1"),
+            QStringLiteral("https://alkem.io/climate-lab/collaboration/policy-sprint"),
+            true,
+            QStringLiteral("doc-memo-policy"),
+            QStringLiteral("memo"),
+            QStringLiteral("Climate Lab Policy Sprint"),
+            QStringLiteral("https://alkem.io/climate-lab/collaboration/policy-sprint"),
+            false);
+        QCOMPARE(feed->data(feed->index(0, 0), NotificationFeedModel::IsReadRole).toBool(), true);
+        QCOMPARE(openSpy.count(), 1);
+        QCOMPARE(controller.openDocumentIds(), QStringList{QStringLiteral("doc-memo-policy")});
+
+        // Re-opening same document focuses existing window (one window per document)
+        controller.openDocument(QStringLiteral("doc-memo-policy"), QStringLiteral("memo"));
+        QCOMPARE(openSpy.count(), 2);
+        QCOMPARE(controller.openDocumentIds().size(), 1);
+
+        auto *docCtrl = qobject_cast<MemoDocumentController *>(
+            controller.documentController(QStringLiteral("doc-memo-policy")));
+        QVERIFY(docCtrl != nullptr);
+        QCOMPARE(docCtrl->title(), QStringLiteral("Climate Lab Policy Sprint"));
+        QCOMPARE(docCtrl->contextLine(), QStringLiteral("Memo · Climate Lab"));
+        QCOMPARE(docCtrl->editable(), true);
+        QVERIFY(docCtrl->segments().size() >= 2);
+        QCOMPARE(docCtrl->collaborators().size(), 1);
+        // Opening + initial pull MUST call park() to re-arm alkemio-core's signal_pending latch
+        const int parkAfterOpen = docCtrl->sessionParkCountForTest();
+        QVERIFY(parkAfterOpen >= 1);
+
+        // Flow edit + Undo / Redo + Find
+        const QString beforeText = docCtrl->flowTextForSegment(0);
+        QVERIFY(docCtrl->replaceRange(0, -1, 0, 0, QStringLiteral("[Draft] ")));
+        QVERIFY(docCtrl->sessionParkCountForTest() > parkAfterOpen);
+        QVERIFY(docCtrl->flowTextForSegment(0).startsWith(QStringLiteral("[Draft] ")));
+        QVERIFY(docCtrl->canUndo());
+        QVERIFY(docCtrl->undo());
+        QCOMPARE(docCtrl->flowTextForSegment(0), beforeText);
+        QVERIFY(docCtrl->canRedo());
+        QVERIFY(docCtrl->redo());
+        QVERIFY(docCtrl->flowTextForSegment(0).startsWith(QStringLiteral("[Draft] ")));
+
+        docCtrl->setFindQuery(QStringLiteral("Clarity"));
+        QVERIFY(docCtrl->findMatchCount() >= 1);
+        QVERIFY(docCtrl->findNext() >= 0);
+
+        // Inline rename
+        docCtrl->renameTitle(QStringLiteral("Updated Policy Sprint"));
+        QCOMPARE(docCtrl->title(), QStringLiteral("Updated Policy Sprint"));
+
+        // Markdown & PDF export to temp dir
+        QTemporaryDir tempDir;
+        QVERIFY(tempDir.isValid());
+        const QString mdPath = tempDir.filePath(QStringLiteral("policy.md"));
+        QVERIFY(docCtrl->exportMarkdownToFile(mdPath));
+        QVERIFY(QFileInfo::exists(mdPath));
+        const QString pdfPath = tempDir.filePath(QStringLiteral("policy.pdf"));
+        docCtrl->exportPdfToFile(pdfPath);
+        QVERIFY(QFileInfo::exists(pdfPath));
+
+        // Banners 3-6 block blind close; singleEditor / offline do not
+        docCtrl->setSimulatedBannerForTest(QStringLiteral("singleEditor"));
+        QCOMPARE(docCtrl->editable(), false);
+        QCOMPARE(docCtrl->closingBlocked(), false);
+        docCtrl->setSimulatedBannerForTest(QStringLiteral("editsNotSaved"));
+        QCOMPARE(docCtrl->closingBlocked(), true);
+        QCOMPARE(controller.hasUnsavedOpenDocuments(), true);
+        docCtrl->reloadSaved();
+        QCOMPARE(docCtrl->closingBlocked(), false);
+
+        // Close document window cleanly
+        controller.closeDocumentWindow(QStringLiteral("doc-memo-policy"));
+        QCOMPARE(closeSpy.count(), 1);
+        QVERIFY(controller.openDocumentIds().isEmpty());
+    }
+
+    void memoFlowMirrorStructuralEditsStaleRetryEmptyDocAndTableCells() {
+        auto mock = std::make_unique<MockAlkemioBackend>(true);
+        auto platform = createPlatformShim();
+        AlkemioController controller(std::move(mock), std::move(platform));
+        controller.setPersistLayoutEnabled(false);
+        controller.bootstrap();
+
+        // Q6: Brand-new empty Memo still renders editable flow segment 0 and accepts typing + Enter
+        controller.openDocument(QStringLiteral("doc-memo-empty"), QStringLiteral("memo"));
+        auto *emptyCtrl = qobject_cast<MemoDocumentController *>(
+            controller.documentController(QStringLiteral("doc-memo-empty")));
+        QVERIFY(emptyCtrl != nullptr);
+        QCOMPARE(emptyCtrl->segmentLayout().size(), 1);
+        QCOMPARE(emptyCtrl->segmentLayout().first().toMap().value(QStringLiteral("kind")).toString(),
+                 QStringLiteral("flow"));
+        QVERIFY(emptyCtrl->applyTextEdit(0, -1, 0, 0, QStringLiteral("First line\nSecond line")));
+        QCOMPARE(emptyCtrl->flowTextForSegment(0), QStringLiteral("First line\nSecond line"));
+        controller.closeDocumentWindow(QStringLiteral("doc-memo-empty"));
+
+        // Open rich policy Memo
+        controller.openDocument(QStringLiteral("doc-memo-policy"), QStringLiteral("memo"));
+        auto *docCtrl = qobject_cast<MemoDocumentController *>(
+            controller.documentController(QStringLiteral("doc-memo-policy")));
+        QVERIFY(docCtrl != nullptr);
+
+        // Q5: Trailing `\n` from Rust flow.rs:243 is stripped from display text
+        const QString displayText = docCtrl->flowTextForSegment(0);
+        QVERIFY(!displayText.endsWith(QLatin1Char('\n')));
+
+        // Q2: Normal typing MUST NOT emit segmentLayoutChanged (TextEdit delegate stays focused)
+        QSignalSpy layoutSpy(docCtrl, &MemoDocumentController::segmentLayoutChanged);
+        QVERIFY(docCtrl->applyTextEdit(0, -1, 0, 0, QStringLiteral("Hello ")));
+        QCOMPARE(layoutSpy.count(), 0);
+        QVERIFY(docCtrl->flowTextForSegment(0).startsWith(QStringLiteral("Hello ")));
+
+        // Q3 + Q-B5: Stale revision refreshes, remaps offsets, retries once, and exposes remapped caret
+        docCtrl->simulateRemotePrependForTest(QStringLiteral("[Sync] "));
+        QVERIFY(docCtrl->applyTextEdit(0, -1, 6, 6, QStringLiteral("World ")));
+        QVERIFY(docCtrl->flowTextForSegment(0).contains(QStringLiteral("[Sync] Hello World ")));
+        QCOMPARE(docCtrl->lastRemappedCaret(), 7 + 6 + 6);
+        QCOMPARE(docCtrl->remapUtf16Offset(QStringLiteral("Hello"), QStringLiteral("[Sync] Hello"), 5), 12);
+
+        // Q4: Collapsed Enter -> Split, Cross-paragraph join & multi-line paste & Shift+Enter -> atomic Replace
+        const int newlineBefore = docCtrl->flowTextForSegment(0).count(QLatin1Char('\n'));
+        QVERIFY(docCtrl->applyTextEdit(0, -1, 5, 5, QStringLiteral("\n")));
+        QCOMPARE(docCtrl->flowTextForSegment(0).count(QLatin1Char('\n')), newlineBefore + 1);
+
+        // Cross-paragraph join deletes across the `\n` atomically via Replace
+        QVERIFY(docCtrl->applyTextEdit(0, -1, 4, 7, QStringLiteral("-")));
+        QCOMPARE(docCtrl->flowTextForSegment(0).count(QLatin1Char('\n')), newlineBefore);
+
+        // Shift+Enter inserts U+2028 HardBreak atomically via Replace
+        QVERIFY(docCtrl->insertHardBreak(0, -1, 3));
+        QVERIFY(docCtrl->flowTextForSegment(0).contains(QChar(0x2028)));
+
+        // Q7 + Q-B7: Minimal UTF-16 table-cell edit preserves adjacent text and strips trailing `\n`
+        QCOMPARE(docCtrl->flowTextForSegment(1, 5), QStringLiteral("Ready"));
+        QVERIFY(docCtrl->applyTextEdit(1, 5, 5, 5, QStringLiteral("!")));
+        QCOMPARE(docCtrl->flowTextForSegment(1, 5), QStringLiteral("Ready!"));
+
+        controller.closeDocumentWindow(QStringLiteral("doc-memo-policy"));
+    }
 };
 
 QTEST_MAIN(DesktopBridgeTest)

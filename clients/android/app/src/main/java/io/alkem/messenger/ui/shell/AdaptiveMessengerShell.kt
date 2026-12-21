@@ -72,6 +72,7 @@ import io.alkem.messenger.design.AlkemioAppMark
 import io.alkem.messenger.design.AlkemioClarityTheme
 import io.alkem.messenger.design.ClarityAvatar
 import io.alkem.messenger.design.ClarityCountBadge
+import io.alkem.messenger.DocumentActivity
 import io.alkem.messenger.design.ClarityIcon
 import io.alkem.messenger.design.ClarityIconView
 import io.alkem.messenger.design.ClarityRadius
@@ -85,6 +86,7 @@ import io.alkem.messenger.ui.call.CallStageScreen
 import io.alkem.messenger.ui.call.IncomingCallBanner
 import io.alkem.messenger.ui.call.MinimizedCallBubble
 import io.alkem.messenger.ui.chats.ChatListPane
+import io.alkem.messenger.ui.collab.MemoEditorScreen
 import io.alkem.messenger.ui.inspector.InspectorPanel
 import io.alkem.messenger.ui.media.MediaLightboxOverlay
 import io.alkem.messenger.ui.settings.SettingsScreen
@@ -378,6 +380,14 @@ private fun SignedInAdaptiveWorkspace(
                                     onLoadMore = { store.loadAlkemioNotifications(reset = false) },
                                     onMarkRead = { store.markAlkemioNotificationRead(it) },
                                     onMarkAllRead = { store.markAllAlkemioNotificationsRead() },
+                                    onOpenDocument = { target ->
+                                        store.openMemoDocument(
+                                            documentId = target.id,
+                                            title = target.title,
+                                            browserUrl = target.url,
+                                            openInlineInPhoneShell = true,
+                                        )
+                                    },
                                 )
                             }
                             MobileRootTab.Settings -> {
@@ -444,6 +454,8 @@ private fun SignedInAdaptiveWorkspace(
                     .statusBarsPadding()
                     .navigationBarsPadding()
                     .onPreviewKeyEvent { event ->
+                        // Respect command scope: `app` shortcuts do not fire while a Memo editor is focused.
+                        if (uiState.activePhoneMemoId != null) return@onPreviewKeyEvent false
                         if (event.type == KeyEventType.KeyDown && event.isCtrlPressed) {
                             when (event.key) {
                                 Key.K -> {
@@ -498,6 +510,32 @@ private fun SignedInAdaptiveWorkspace(
                                 onLoadMore = { store.loadAlkemioNotifications(reset = false) },
                                 onMarkRead = { store.markAlkemioNotificationRead(it) },
                                 onMarkAllRead = { store.markAllAlkemioNotificationsRead() },
+                                onOpenDocument = { target ->
+                                    if (uiState.isDemoMode) {
+                                        store.openMemoDocument(
+                                            documentId = target.id,
+                                            title = target.title,
+                                            browserUrl = target.url,
+                                            openInlineInPhoneShell = true,
+                                        )
+                                    } else {
+                                        // Android tablet (`sw >= 600dp`): launch dedicated DocumentActivity (1 Recents entry per doc).
+                                        val intent = DocumentActivity.createLaunchIntent(
+                                            context = context,
+                                            documentId = target.id,
+                                            title = target.title,
+                                            url = target.url,
+                                        )
+                                        runCatching { context.startActivity(intent) }.onFailure {
+                                            store.openMemoDocument(
+                                                documentId = target.id,
+                                                title = target.title,
+                                                browserUrl = target.url,
+                                                openInlineInPhoneShell = true,
+                                            )
+                                        }
+                                    }
+                                },
                             )
                         } else {
                             ChatListPane(
@@ -727,6 +765,25 @@ private fun SignedInAdaptiveWorkspace(
                 onRequestMedia = { mxc, r -> store.requestMedia(mxc, fullSize = true, roomId = r) },
                 onDismiss = { store.closeMediaLightbox() },
             )
+        }
+
+        // Full-screen Native Memo Editor (phone push or tablet demo preview; live tablets use DocumentActivity)
+        val activeMemo = uiState.activePhoneMemoId?.let { uiState.openMemos[it] }
+        if (activeMemo != null) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(colors.surfaceCanvas)
+                    .statusBarsPadding()
+                    .navigationBarsPadding(),
+            ) {
+                MemoEditorScreen(
+                    memo = activeMemo,
+                    store = store,
+                    isTablet = breakpoint != ClarityBreakpoint.Compact,
+                    onClose = { store.closeMemoDocument(activeMemo.documentId) },
+                )
+            }
         }
 
         // Single-surface LiveKit Call Stage overlay (MINIMIZED_CARD is docked inside layout Columns above)

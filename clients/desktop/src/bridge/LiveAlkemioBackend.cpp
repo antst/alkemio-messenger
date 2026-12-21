@@ -432,6 +432,17 @@ AlkemioNotificationsPageDto mapNotificationsPage(const cb::CppAlkemioNotificatio
     out.hasNextPage = page.has_next_page;
     out.items.reserve(static_cast<qsizetype>(page.items.size()));
     for (const auto &it : page.items) {
+        QString docKind;
+        if (it.has_document_target) {
+            switch (it.document_kind) {
+            case cb::CppDocumentKind::Memo:
+                docKind = QStringLiteral("memo");
+                break;
+            case cb::CppDocumentKind::Whiteboard:
+                docKind = QStringLiteral("whiteboard");
+                break;
+            }
+        }
         out.items.append(AlkemioNotificationItemDto{
             .id = toQString(it.id),
             .category = toQString(it.category),
@@ -445,6 +456,11 @@ AlkemioNotificationsPageDto mapNotificationsPage(const cb::CppAlkemioNotificatio
             .isRead = it.is_read,
             .createdAtMs = it.created_at_ms,
             .browserUrl = toQString(it.browser_url),
+            .hasDocumentTarget = it.has_document_target,
+            .documentId = it.has_document_target ? toQString(it.document_id) : QString(),
+            .documentKind = docKind,
+            .documentTitle = it.has_document_target ? toQString(it.document_title) : QString(),
+            .documentUrl = it.has_document_target ? toQString(it.document_url) : QString(),
         });
     }
     return out;
@@ -633,11 +649,13 @@ void LiveAlkemioBackend::shutdownSync() {
 void LiveAlkemioBackend::stopActiveClientLocked() {
     std::shared_ptr<ClientInstance> oldClient;
     std::unique_ptr<QThread> oldThread;
+    std::unique_ptr<QThread> oldDocThread;
     {
         QMutexLocker locker(&m_clientMutex);
         m_stopEventPump.store(true, std::memory_order_release);
         oldClient = std::move(m_client);
         oldThread = std::move(m_eventThread);
+        oldDocThread = std::move(m_docEventThread);
     }
 
     if (oldClient) {
@@ -647,6 +665,10 @@ void LiveAlkemioBackend::stopActiveClientLocked() {
     if (oldThread) {
         oldThread->quit();
         oldThread->wait();
+    }
+    if (oldDocThread) {
+        oldDocThread->quit();
+        oldDocThread->wait();
     }
 }
 
@@ -730,7 +752,7 @@ std::shared_ptr<LiveAlkemioBackend::ClientInstance> LiveAlkemioBackend::ensureCl
 
 void LiveAlkemioBackend::startEventPumpLocked(std::shared_ptr<ClientInstance> instance) {
     QPointer<LiveAlkemioBackend> self(this);
-    auto *thread = QThread::create([this, self, instance = std::move(instance)]() {
+    auto *thread = QThread::create([this, self, instance]() {
         while (!m_stopEventPump.load(std::memory_order_acquire) &&
                !m_shuttingDown.load(std::memory_order_acquire)) {
             const auto events = instance->client->wait_next_events(500);
@@ -752,11 +774,51 @@ void LiveAlkemioBackend::startEventPumpLocked(std::shared_ptr<ClientInstance> in
         }
     });
     thread->setObjectName(QStringLiteral("AlkemioEventPump"));
+
+    auto *docThread = QThread::create([this, self, instance = std::move(instance)]() {
+        auto sub = instance->client->subscribe_document_events();
+        if (sub.error.has_error) {
+            return;
+        }
+        while (!m_stopEventPump.load(std::memory_order_acquire) &&
+               !m_shuttingDown.load(std::memory_order_acquire)) {
+            const auto change = instance->client->wait_document_change(*sub.events, 400);
+            if (change.closed ||
+                m_stopEventPump.load(std::memory_order_acquire) ||
+                m_shuttingDown.load(std::memory_order_acquire) || !self) {
+                break;
+            }
+            if (!change.refresh_all && !change.session.has_value) {
+                continue;
+            }
+            const QString sessionId = change.session.has_value ? toQString(change.session.value) : QString();
+            const bool refreshAll = change.refresh_all;
+            QMetaObject::invokeMethod(
+                self,
+                [self, instance, sessionId, refreshAll]() {
+                    if (!self) {
+                        return;
+                    }
+                    {
+                        QMutexLocker locker(&self->m_clientMutex);
+                        if (self->m_client != instance) {
+                            return;
+                        }
+                    }
+                    emit self->documentChanged(sessionId, refreshAll);
+                },
+                Qt::QueuedConnection);
+        }
+    });
+    docThread->setObjectName(QStringLiteral("AlkemioDocEventPump"));
+
     {
         QMutexLocker locker(&m_clientMutex);
         m_eventThread.reset(thread);
+        m_docEventThread.reset(docThread);
     }
     thread->start();
+    docThread->start();
 }
 
 void LiveAlkemioBackend::dispatchCoreEvent(const std::shared_ptr<ClientInstance> &source,
@@ -2942,6 +3004,699 @@ QVector<CallVideoFrameDto> LiveAlkemioBackend::pollCallVideoFrames() {
         out.append(std::move(dto));
     }
     return out;
+}
+
+namespace {
+
+QString mapDocumentKind(cb::CppDocumentKind k) {
+    switch (k) {
+    case cb::CppDocumentKind::Memo: return QStringLiteral("memo");
+    case cb::CppDocumentKind::Whiteboard: return QStringLiteral("whiteboard");
+    }
+    return QStringLiteral("memo");
+}
+
+QString mapCollabPhase(cb::CppCollabPhase p) {
+    switch (p) {
+    case cb::CppCollabPhase::Connecting: return QStringLiteral("connecting");
+    case cb::CppCollabPhase::Loading: return QStringLiteral("loading");
+    case cb::CppCollabPhase::Live: return QStringLiteral("live");
+    case cb::CppCollabPhase::Reconnecting: return QStringLiteral("reconnecting");
+    case cb::CppCollabPhase::Offline: return QStringLiteral("offline");
+    case cb::CppCollabPhase::Draining: return QStringLiteral("draining");
+    case cb::CppCollabPhase::Ended: return QStringLiteral("ended");
+    case cb::CppCollabPhase::Closed: return QStringLiteral("closed");
+    }
+    return QStringLiteral("connecting");
+}
+
+QString mapCollabSaveState(cb::CppCollabSaveState s) {
+    switch (s) {
+    case cb::CppCollabSaveState::Unconfirmed: return QStringLiteral("unconfirmed");
+    case cb::CppCollabSaveState::Saving: return QStringLiteral("saving");
+    case cb::CppCollabSaveState::Saved: return QStringLiteral("saved");
+    case cb::CppCollabSaveState::Delayed: return QStringLiteral("delayed");
+    }
+    return QStringLiteral("unconfirmed");
+}
+
+QString mapCollabBanner(const cb::CppOptionalCollabBanner &opt) {
+    if (!opt.has_value) {
+        return {};
+    }
+    switch (opt.value) {
+    case cb::CppCollabBanner::DocumentDeleted: return QStringLiteral("documentDeleted");
+    case cb::CppCollabBanner::Unavailable: return QStringLiteral("unavailable");
+    case cb::CppCollabBanner::EditsNotSaved: return QStringLiteral("editsNotSaved");
+    case cb::CppCollabBanner::SizeLimit: return QStringLiteral("sizeLimit");
+    case cb::CppCollabBanner::ContentRefused: return QStringLiteral("contentRefused");
+    case cb::CppCollabBanner::AccessChangedWithLocalEdits: return QStringLiteral("accessChangedWithLocalEdits");
+    case cb::CppCollabBanner::SingleEditor: return QStringLiteral("singleEditor");
+    case cb::CppCollabBanner::NoEditPermission: return QStringLiteral("noEditPermission");
+    case cb::CppCollabBanner::RoomFull: return QStringLiteral("roomFull");
+    case cb::CppCollabBanner::Offline: return QStringLiteral("offline");
+    case cb::CppCollabBanner::JournalRestored: return QStringLiteral("journalRestored");
+    }
+    return {};
+}
+
+QString mapMemoNodeKind(cb::CppMemoNodeKind k) {
+    switch (k) {
+    case cb::CppMemoNodeKind::Paragraph: return QStringLiteral("paragraph");
+    case cb::CppMemoNodeKind::Heading: return QStringLiteral("heading");
+    case cb::CppMemoNodeKind::CodeBlock: return QStringLiteral("codeBlock");
+    case cb::CppMemoNodeKind::Blockquote: return QStringLiteral("blockquote");
+    case cb::CppMemoNodeKind::BulletList: return QStringLiteral("bulletList");
+    case cb::CppMemoNodeKind::OrderedList: return QStringLiteral("orderedList");
+    case cb::CppMemoNodeKind::ListItem: return QStringLiteral("listItem");
+    case cb::CppMemoNodeKind::TaskList: return QStringLiteral("taskList");
+    case cb::CppMemoNodeKind::TaskItem: return QStringLiteral("taskItem");
+    case cb::CppMemoNodeKind::Divider: return QStringLiteral("divider");
+    case cb::CppMemoNodeKind::Table: return QStringLiteral("table");
+    case cb::CppMemoNodeKind::TableRow: return QStringLiteral("tableRow");
+    case cb::CppMemoNodeKind::TableCell: return QStringLiteral("tableCell");
+    case cb::CppMemoNodeKind::TableHeader: return QStringLiteral("tableHeader");
+    case cb::CppMemoNodeKind::Image: return QStringLiteral("image");
+    case cb::CppMemoNodeKind::HardBreak: return QStringLiteral("hardBreak");
+    case cb::CppMemoNodeKind::Embed: return QStringLiteral("embed");
+    case cb::CppMemoNodeKind::Text: return QStringLiteral("text");
+    case cb::CppMemoNodeKind::Unsupported: return QStringLiteral("unsupported");
+    }
+    return QStringLiteral("paragraph");
+}
+
+cb::CppMemoNodeKind parseMemoNodeKind(const QString &k) {
+    if (k == QLatin1String("heading")) return cb::CppMemoNodeKind::Heading;
+    if (k == QLatin1String("codeBlock")) return cb::CppMemoNodeKind::CodeBlock;
+    if (k == QLatin1String("blockquote")) return cb::CppMemoNodeKind::Blockquote;
+    if (k == QLatin1String("bulletList")) return cb::CppMemoNodeKind::BulletList;
+    if (k == QLatin1String("orderedList")) return cb::CppMemoNodeKind::OrderedList;
+    if (k == QLatin1String("listItem")) return cb::CppMemoNodeKind::ListItem;
+    if (k == QLatin1String("taskList")) return cb::CppMemoNodeKind::TaskList;
+    if (k == QLatin1String("taskItem")) return cb::CppMemoNodeKind::TaskItem;
+    if (k == QLatin1String("divider")) return cb::CppMemoNodeKind::Divider;
+    if (k == QLatin1String("table")) return cb::CppMemoNodeKind::Table;
+    if (k == QLatin1String("tableRow")) return cb::CppMemoNodeKind::TableRow;
+    if (k == QLatin1String("tableCell")) return cb::CppMemoNodeKind::TableCell;
+    if (k == QLatin1String("tableHeader")) return cb::CppMemoNodeKind::TableHeader;
+    if (k == QLatin1String("image")) return cb::CppMemoNodeKind::Image;
+    if (k == QLatin1String("hardBreak")) return cb::CppMemoNodeKind::HardBreak;
+    if (k == QLatin1String("embed")) return cb::CppMemoNodeKind::Embed;
+    if (k == QLatin1String("text")) return cb::CppMemoNodeKind::Text;
+    if (k == QLatin1String("unsupported")) return cb::CppMemoNodeKind::Unsupported;
+    return cb::CppMemoNodeKind::Paragraph;
+}
+
+QString mapMemoMarkKind(cb::CppMemoMarkKind k) {
+    switch (k) {
+    case cb::CppMemoMarkKind::Bold: return QStringLiteral("bold");
+    case cb::CppMemoMarkKind::Italic: return QStringLiteral("italic");
+    case cb::CppMemoMarkKind::Underline: return QStringLiteral("underline");
+    case cb::CppMemoMarkKind::Strike: return QStringLiteral("strike");
+    case cb::CppMemoMarkKind::Code: return QStringLiteral("code");
+    case cb::CppMemoMarkKind::Highlight: return QStringLiteral("highlight");
+    case cb::CppMemoMarkKind::Link: return QStringLiteral("link");
+    }
+    return QStringLiteral("bold");
+}
+
+cb::CppMemoMarkKind parseMemoMarkKind(const QString &k) {
+    if (k == QLatin1String("italic")) return cb::CppMemoMarkKind::Italic;
+    if (k == QLatin1String("underline")) return cb::CppMemoMarkKind::Underline;
+    if (k == QLatin1String("strike")) return cb::CppMemoMarkKind::Strike;
+    if (k == QLatin1String("code")) return cb::CppMemoMarkKind::Code;
+    if (k == QLatin1String("highlight")) return cb::CppMemoMarkKind::Highlight;
+    if (k == QLatin1String("link")) return cb::CppMemoMarkKind::Link;
+    return cb::CppMemoMarkKind::Bold;
+}
+
+DocumentInfoDto mapDocumentInfo(const cb::CppDocumentInfo &info) {
+    DocumentInfoDto out;
+    out.found = info.found;
+    if (!info.found) {
+        return out;
+    }
+    out.id = toQString(info.id);
+    out.kind = mapDocumentKind(info.kind);
+    out.title = toQString(info.title);
+    out.url = info.url.has_value ? toQString(info.url.value) : QString();
+    out.previewUrl = info.preview_url.has_value ? toQString(info.preview_url.value) : QString();
+    out.context = info.context.has_value ? toQString(info.context.value) : QString();
+    out.can = DocumentCanDto{
+        .read = info.can.read,
+        .edit = info.can.edit,
+        .rename = info.can.rename,
+        .canDelete = info.can.can_delete,
+        .share = info.can.share,
+        .sign = info.can.sign,
+    };
+    out.updatedAt = toQString(info.updated_at);
+    out.draftExpiresAt = info.draft_expires_at.has_value ? toQString(info.draft_expires_at.value) : QString();
+    return out;
+}
+
+QVariantMap mapMemoAttributes(const cb::CppMemoAttributes &a) {
+    QVariantMap out;
+    if (a.level.has_value) out.insert(QStringLiteral("level"), static_cast<int>(a.level.value));
+    if (a.start.has_value) out.insert(QStringLiteral("start"), a.start.value);
+    if (a.checked.has_value) out.insert(QStringLiteral("checked"), a.checked.value);
+    if (a.language.has_value) out.insert(QStringLiteral("language"), toQString(a.language.value));
+    if (a.src.has_value) out.insert(QStringLiteral("src"), toQString(a.src.value));
+    if (a.alt.has_value) out.insert(QStringLiteral("alt"), toQString(a.alt.value));
+    if (a.title.has_value) out.insert(QStringLiteral("title"), toQString(a.title.value));
+    if (a.width.has_value) out.insert(QStringLiteral("width"), static_cast<int>(a.width.value));
+    if (a.height.has_value) out.insert(QStringLiteral("height"), static_cast<int>(a.height.value));
+    if (a.colspan.has_value) out.insert(QStringLiteral("colspan"), static_cast<int>(a.colspan.value));
+    if (a.rowspan.has_value) out.insert(QStringLiteral("rowspan"), static_cast<int>(a.rowspan.value));
+    return out;
+}
+
+QVariantMap mapMemoFlow(const cb::CppMemoFlow &flow) {
+    QVariantList paragraphs;
+    paragraphs.reserve(static_cast<qsizetype>(flow.paragraphs.size()));
+    for (const auto &p : flow.paragraphs) {
+        QVariantList path;
+        for (const auto idx : p.path) {
+            path.append(static_cast<int>(idx));
+        }
+        QVariantList listLevels;
+        for (const auto &lvl : p.list) {
+            QVariantMap lm;
+            lm.insert(QStringLiteral("kind"), mapMemoNodeKind(lvl.kind));
+            lm.insert(QStringLiteral("index"), static_cast<int>(lvl.index));
+            lm.insert(QStringLiteral("start"), lvl.start);
+            if (lvl.checked.has_value) {
+                lm.insert(QStringLiteral("checked"), lvl.checked.value);
+            }
+            listLevels.append(lm);
+        }
+        QVariantList runs;
+        for (const auto &r : p.runs) {
+            QVariantList marks;
+            for (const auto &m : r.marks) {
+                QVariantMap mm;
+                mm.insert(QStringLiteral("kind"), mapMemoMarkKind(m.kind));
+                if (m.href.has_value) {
+                    mm.insert(QStringLiteral("href"), toQString(m.href.value));
+                }
+                marks.append(mm);
+            }
+            QVariantMap rm;
+            rm.insert(QStringLiteral("text"), toQString(r.text));
+            rm.insert(QStringLiteral("marks"), marks);
+            if (r.attachment.has_value) {
+                rm.insert(QStringLiteral("attachment"), mapMemoNodeKind(r.attachment.value));
+            }
+            rm.insert(QStringLiteral("attributes"), mapMemoAttributes(r.attributes));
+            runs.append(rm);
+        }
+        QVariantMap pm;
+        pm.insert(QStringLiteral("path"), path);
+        pm.insert(QStringLiteral("kind"), mapMemoNodeKind(p.kind));
+        pm.insert(QStringLiteral("attributes"), mapMemoAttributes(p.attributes));
+        pm.insert(QStringLiteral("start"), static_cast<int>(p.start));
+        pm.insert(QStringLiteral("end"), static_cast<int>(p.end));
+        pm.insert(QStringLiteral("list"), listLevels);
+        pm.insert(QStringLiteral("showMarker"), p.show_marker);
+        pm.insert(QStringLiteral("quoteDepth"), static_cast<int>(p.quote_depth));
+        pm.insert(QStringLiteral("runs"), runs);
+        paragraphs.append(pm);
+    }
+    QVariantMap out;
+    out.insert(QStringLiteral("text"), toQString(flow.text));
+    out.insert(QStringLiteral("paragraphs"), paragraphs);
+    return out;
+}
+
+QVariantMap mapMemoPoint(const cb::CppMemoPoint &pt) {
+    QVariantMap out;
+    out.insert(QStringLiteral("segment"), static_cast<int>(pt.segment));
+    out.insert(QStringLiteral("cell"), pt.cell.has_value ? static_cast<int>(pt.cell.value) : -1);
+    out.insert(QStringLiteral("offset"), static_cast<int>(pt.offset));
+    return out;
+}
+
+QVariantMap mapMemoSnapshot(const cb::CppMemoSnapshot &snap) {
+    QVariantList segments;
+    segments.reserve(static_cast<qsizetype>(snap.segments.size()));
+    for (const auto &seg : snap.segments) {
+        QVariantMap sm;
+        switch (seg.kind) {
+        case cb::CppMemoSegmentKind::Flow:
+            sm.insert(QStringLiteral("kind"), QStringLiteral("flow"));
+            sm.insert(QStringLiteral("flow"), mapMemoFlow(seg.flow));
+            break;
+        case cb::CppMemoSegmentKind::Table: {
+            sm.insert(QStringLiteral("kind"), QStringLiteral("table"));
+            QVariantList path;
+            for (const auto idx : seg.path) {
+                path.append(static_cast<int>(idx));
+            }
+            sm.insert(QStringLiteral("path"), path);
+            QVariantList cells;
+            for (const auto &c : seg.cells) {
+                QVariantList cpath;
+                for (const auto idx : c.path) {
+                    cpath.append(static_cast<int>(idx));
+                }
+                QVariantMap cm;
+                cm.insert(QStringLiteral("path"), cpath);
+                cm.insert(QStringLiteral("row"), static_cast<int>(c.row));
+                cm.insert(QStringLiteral("column"), static_cast<int>(c.column));
+                cm.insert(QStringLiteral("header"), c.header);
+                cm.insert(QStringLiteral("attributes"), mapMemoAttributes(c.attributes));
+                cm.insert(QStringLiteral("flow"), mapMemoFlow(c.flow));
+                cells.append(cm);
+            }
+            sm.insert(QStringLiteral("cells"), cells);
+            break;
+        }
+        }
+        segments.append(sm);
+    }
+
+    QVariantList collaborators;
+    collaborators.reserve(static_cast<qsizetype>(snap.collaborators.size()));
+    for (const auto &col : snap.collaborators) {
+        QVariantMap cm;
+        cm.insert(QStringLiteral("clientId"), QString::number(col.client_id));
+        cm.insert(QStringLiteral("name"), toQString(col.name));
+        cm.insert(QStringLiteral("color"), toQString(col.color));
+        cm.insert(QStringLiteral("hasSelection"), col.selection.has_value);
+        if (col.selection.has_value) {
+            cm.insert(QStringLiteral("anchor"), mapMemoPoint(col.selection.value.anchor));
+            cm.insert(QStringLiteral("head"), mapMemoPoint(col.selection.value.head));
+        }
+        collaborators.append(cm);
+    }
+
+    QVariantMap out;
+    out.insert(QStringLiteral("revision"), static_cast<qulonglong>(snap.revision));
+    out.insert(QStringLiteral("segments"), segments);
+    out.insert(QStringLiteral("collaborators"), collaborators);
+    out.insert(QStringLiteral("canUndo"), snap.can_undo);
+    out.insert(QStringLiteral("canRedo"), snap.can_redo);
+    return out;
+}
+
+cb::CppMemoPoint makeMemoPoint(int segment, int cell, int offset) {
+    cb::CppMemoPoint pt{};
+    pt.segment = static_cast<std::uint32_t>(qMax(0, segment));
+    pt.cell = cb::CppOptionalU32{cell >= 0, static_cast<std::uint32_t>(qMax(0, cell))};
+    pt.offset = static_cast<std::uint32_t>(qMax(0, offset));
+    return pt;
+}
+
+cb::CppMemoSelection makeMemoSelection(int segment, int cell, int anchorOffset, int headOffset) {
+    return cb::CppMemoSelection{
+        makeMemoPoint(segment, cell, anchorOffset),
+        makeMemoPoint(segment, cell, headOffset),
+    };
+}
+
+} // namespace
+
+class LiveMemoSessionBridge final : public MemoSessionBridge {
+public:
+    LiveMemoSessionBridge(std::shared_ptr<LiveAlkemioBackend::ClientInstance> client,
+                          rust::Box<cb::CppMemoSession> memo,
+                          QObject *callbackTarget,
+                          QThreadPool *workerPool)
+        : m_client(std::move(client)),
+          m_memo(std::make_shared<rust::Box<cb::CppMemoSession>>(std::move(memo))),
+          m_callbackTarget(callbackTarget),
+          m_workerPool(workerPool) {}
+
+    QString sessionId() const override { return toQString((*m_memo)->session_id()); }
+    QString documentId() const override { return toQString((*m_memo)->document_id()); }
+
+    BackendResult<CollabStatusDto> status() const override {
+        const auto res = (*m_memo)->status();
+        if (res.error.has_error) {
+            return BackendResult<CollabStatusDto>::err(mapError(res.error));
+        }
+        return BackendResult<CollabStatusDto>::ok(CollabStatusDto{
+            .phase = mapCollabPhase(res.value.phase),
+            .save = mapCollabSaveState(res.value.save),
+            .banner = mapCollabBanner(res.value.banner),
+            .editable = res.value.editable,
+            .viewOnly = res.value.view_only,
+            .hasUnsavedEdits = res.value.has_unsaved_edits,
+            .users = static_cast<int>(res.value.users),
+        });
+    }
+
+    BackendResult<QVariantMap> snapshotVariant() const override {
+        const auto res = (*m_memo)->snapshot();
+        if (res.error.has_error) {
+            return BackendResult<QVariantMap>::err(mapError(res.error));
+        }
+        return BackendResult<QVariantMap>::ok(mapMemoSnapshot(res.value));
+    }
+
+    BackendResult<Unit> replace(quint64 revision,
+                                int segment,
+                                int cell,
+                                int anchorOffset,
+                                int headOffset,
+                                const QString &text) override {
+        const auto res = (*m_memo)->replace(
+            revision, makeMemoSelection(segment, cell, anchorOffset, headOffset), text.toStdString());
+        return res.error.has_error ? BackendResult<Unit>::err(mapError(res.error))
+                                   : BackendResult<Unit>::ok(Unit{});
+    }
+
+    BackendResult<Unit> format(quint64 revision,
+                               int segment,
+                               int cell,
+                               int anchorOffset,
+                               int headOffset,
+                               const QString &markKind,
+                               const QString &href,
+                               bool enabled) override {
+        cb::CppMemoMark mark{};
+        mark.kind = parseMemoMarkKind(markKind);
+        mark.href = cb::CppOptionalString{!href.isEmpty(), href.toStdString()};
+        const auto res = (*m_memo)->format(
+            revision, makeMemoSelection(segment, cell, anchorOffset, headOffset), mark, enabled);
+        return res.error.has_error ? BackendResult<Unit>::err(mapError(res.error))
+                                   : BackendResult<Unit>::ok(Unit{});
+    }
+
+    BackendResult<Unit> split(quint64 revision, int segment, int cell, int offset) override {
+        const auto res = (*m_memo)->split(revision, makeMemoPoint(segment, cell, offset));
+        return res.error.has_error ? BackendResult<Unit>::err(mapError(res.error))
+                                   : BackendResult<Unit>::ok(Unit{});
+    }
+
+    BackendResult<Unit> splice(quint64 revision,
+                               const QVector<quint32> &parent,
+                               quint32 index,
+                               quint32 deleteCount,
+                               const QVariantList &nodes) override {
+        rust::Vec<std::uint32_t> rustParent;
+        for (const auto p : parent) {
+            rustParent.push_back(p);
+        }
+        rust::Vec<cb::CppMemoNode> rustNodes;
+        for (const auto &v : nodes) {
+            const QVariantMap nm = v.toMap();
+            cb::CppMemoNode node{};
+            node.depth = static_cast<std::uint32_t>(nm.value(QStringLiteral("depth"), 0).toInt());
+            node.kind = parseMemoNodeKind(nm.value(QStringLiteral("kind")).toString());
+            const QVariantMap attrs = nm.value(QStringLiteral("attributes")).toMap();
+            if (attrs.contains(QStringLiteral("level"))) {
+                node.attributes.level = cb::CppOptionalU32{true, static_cast<std::uint32_t>(attrs.value(QStringLiteral("level")).toInt())};
+            }
+            if (attrs.contains(QStringLiteral("start"))) {
+                node.attributes.start = cb::CppOptionalI32{true, attrs.value(QStringLiteral("start")).toInt()};
+            }
+            if (attrs.contains(QStringLiteral("language"))) {
+                const QString lang = attrs.value(QStringLiteral("language")).toString();
+                node.attributes.language = cb::CppOptionalString{!lang.isEmpty(), lang.toStdString()};
+            }
+            if (attrs.contains(QStringLiteral("colspan"))) {
+                node.attributes.colspan = cb::CppOptionalU32{true, static_cast<std::uint32_t>(attrs.value(QStringLiteral("colspan")).toInt())};
+            }
+            if (attrs.contains(QStringLiteral("rowspan"))) {
+                node.attributes.rowspan = cb::CppOptionalU32{true, static_cast<std::uint32_t>(attrs.value(QStringLiteral("rowspan")).toInt())};
+            }
+            for (const auto &rv : nm.value(QStringLiteral("runs")).toList()) {
+                const QVariantMap rm = rv.toMap();
+                cb::CppMemoRun run{};
+                run.text = rm.value(QStringLiteral("text")).toString().toStdString();
+                for (const auto &mv : rm.value(QStringLiteral("marks")).toList()) {
+                    const QVariantMap mm = mv.toMap();
+                    cb::CppMemoMark mark{};
+                    mark.kind = parseMemoMarkKind(mm.value(QStringLiteral("kind")).toString());
+                    const QString href = mm.value(QStringLiteral("href")).toString();
+                    mark.href = cb::CppOptionalString{!href.isEmpty(), href.toStdString()};
+                    run.marks.push_back(std::move(mark));
+                }
+                node.runs.push_back(std::move(run));
+            }
+            rustNodes.push_back(std::move(node));
+        }
+        const auto res = (*m_memo)->splice(revision, std::move(rustParent), index, deleteCount, std::move(rustNodes));
+        return res.error.has_error ? BackendResult<Unit>::err(mapError(res.error))
+                                   : BackendResult<Unit>::ok(Unit{});
+    }
+
+    BackendResult<Unit> undo(quint64 revision) override {
+        const auto res = (*m_memo)->undo(revision);
+        return res.error.has_error ? BackendResult<Unit>::err(mapError(res.error))
+                                   : BackendResult<Unit>::ok(Unit{});
+    }
+
+    BackendResult<Unit> redo(quint64 revision) override {
+        const auto res = (*m_memo)->redo(revision);
+        return res.error.has_error ? BackendResult<Unit>::err(mapError(res.error))
+                                   : BackendResult<Unit>::ok(Unit{});
+    }
+
+    BackendResult<Unit> setSelection(quint64 revision,
+                                     bool hasSelection,
+                                     int segment,
+                                     int cell,
+                                     int anchorOffset,
+                                     int headOffset) override {
+        cb::CppOptionalMemoSelection opt{};
+        opt.has_value = hasSelection;
+        if (hasSelection) {
+            opt.value = makeMemoSelection(segment, cell, anchorOffset, headOffset);
+        }
+        const auto res = (*m_memo)->set_selection(revision, opt);
+        return res.error.has_error ? BackendResult<Unit>::err(mapError(res.error))
+                                   : BackendResult<Unit>::ok(Unit{});
+    }
+
+    BackendResult<Unit> retry() override {
+        const auto res = (*m_memo)->retry();
+        return res.error.has_error ? BackendResult<Unit>::err(mapError(res.error))
+                                   : BackendResult<Unit>::ok(Unit{});
+    }
+
+    BackendResult<Unit> reloadSaved() override {
+        const auto res = (*m_memo)->reload_saved();
+        return res.error.has_error ? BackendResult<Unit>::err(mapError(res.error))
+                                   : BackendResult<Unit>::ok(Unit{});
+    }
+
+    BackendResult<Unit> closeWindow() override {
+        const auto res = (*m_memo)->close();
+        return res.error.has_error ? BackendResult<Unit>::err(mapError(res.error))
+                                   : BackendResult<Unit>::ok(Unit{});
+    }
+
+    void park() override {
+        if (m_memo) {
+            (void)(*m_memo)->park();
+        }
+    }
+
+    BackendResult<QString> exportMarkdown() const override {
+        const auto res = (*m_memo)->export_markdown();
+        return res.error.has_error ? BackendResult<QString>::err(mapError(res.error))
+                                   : BackendResult<QString>::ok(toQString(res.value));
+    }
+
+    void persist(std::function<void(BackendResult<Unit>)> cbFn) override {
+        if (!m_workerPool || !m_client || !m_memo) {
+            cbFn(BackendResult<Unit>::ok(Unit{}));
+            return;
+        }
+        auto client = m_client;
+        auto memo = m_memo;
+        QPointer<QObject> target = m_callbackTarget;
+        m_workerPool->start([client, memo, target, cbFn = std::move(cbFn)]() mutable {
+            const auto res = client->client->persist_memo(**memo);
+            auto mapped = res.error.has_error ? BackendResult<Unit>::err(mapError(res.error))
+                                              : BackendResult<Unit>::ok(Unit{});
+            if (target) {
+                QMetaObject::invokeMethod(
+                    target, [cbFn = std::move(cbFn), mapped = std::move(mapped)]() mutable {
+                        cbFn(std::move(mapped));
+                    },
+                    Qt::QueuedConnection);
+            }
+        });
+    }
+
+    void exportPdf(std::function<void(BackendResult<QByteArray>)> cbFn) override {
+        if (!m_workerPool || !m_client || !m_memo) {
+            cbFn(BackendResult<QByteArray>::err(
+                BackendError{ErrorKind::Unavailable, QStringLiteral("export unavailable"), 0}));
+            return;
+        }
+        auto client = m_client;
+        auto memo = m_memo;
+        QPointer<QObject> target = m_callbackTarget;
+        m_workerPool->start([client, memo, target, cbFn = std::move(cbFn)]() mutable {
+            const auto res = client->client->export_memo_pdf(**memo);
+            BackendResult<QByteArray> mapped = res.error.has_error
+                ? BackendResult<QByteArray>::err(mapError(res.error))
+                : BackendResult<QByteArray>::ok(QByteArray(
+                      reinterpret_cast<const char *>(res.value.data()),
+                      static_cast<qsizetype>(res.value.size())));
+            if (target) {
+                QMetaObject::invokeMethod(
+                    target, [cbFn = std::move(cbFn), mapped = std::move(mapped)]() mutable {
+                        cbFn(std::move(mapped));
+                    },
+                    Qt::QueuedConnection);
+            }
+        });
+    }
+
+private:
+    std::shared_ptr<LiveAlkemioBackend::ClientInstance> m_client;
+    std::shared_ptr<rust::Box<cb::CppMemoSession>> m_memo;
+    QPointer<QObject> m_callbackTarget;
+    QThreadPool *m_workerPool = nullptr;
+};
+
+void LiveAlkemioBackend::documentInfo(const QString &id,
+                                      std::function<void(BackendResult<DocumentInfoDto>)> cbFn) {
+    std::shared_ptr<ClientInstance> inst;
+    {
+        QMutexLocker locker(&m_clientMutex);
+        inst = m_client;
+    }
+    if (!inst) {
+        cbFn(BackendResult<DocumentInfoDto>::err(
+            BackendError{ErrorKind::Unauthenticated, QStringLiteral("not signed in"), 0}));
+        return;
+    }
+    QPointer<LiveAlkemioBackend> self(this);
+    m_workerPool.start([inst, self, id, cbFn = std::move(cbFn)]() mutable {
+        const auto res = inst->client->document_info(id.toStdString());
+        auto mapped = res.error.has_error ? BackendResult<DocumentInfoDto>::err(mapError(res.error))
+                                          : BackendResult<DocumentInfoDto>::ok(mapDocumentInfo(res.value));
+        QMetaObject::invokeMethod(
+            self, [cbFn = std::move(cbFn), mapped = std::move(mapped)]() mutable {
+                cbFn(std::move(mapped));
+            },
+            Qt::QueuedConnection);
+    });
+}
+
+void LiveAlkemioBackend::resolveDocumentLink(const QString &url,
+                                             std::function<void(BackendResult<DocumentInfoDto>)> cbFn) {
+    std::shared_ptr<ClientInstance> inst;
+    {
+        QMutexLocker locker(&m_clientMutex);
+        inst = m_client;
+    }
+    if (!inst) {
+        cbFn(BackendResult<DocumentInfoDto>::err(
+            BackendError{ErrorKind::Unauthenticated, QStringLiteral("not signed in"), 0}));
+        return;
+    }
+    QPointer<LiveAlkemioBackend> self(this);
+    m_workerPool.start([inst, self, url, cbFn = std::move(cbFn)]() mutable {
+        const auto res = inst->client->resolve_document_link(url.toStdString());
+        auto mapped = res.error.has_error ? BackendResult<DocumentInfoDto>::err(mapError(res.error))
+                                          : BackendResult<DocumentInfoDto>::ok(mapDocumentInfo(res.value));
+        QMetaObject::invokeMethod(
+            self, [cbFn = std::move(cbFn), mapped = std::move(mapped)]() mutable {
+                cbFn(std::move(mapped));
+            },
+            Qt::QueuedConnection);
+    });
+}
+
+void LiveAlkemioBackend::renameDocument(const QString &id,
+                                        const QString &title,
+                                        std::function<void(BackendResult<Unit>)> cbFn) {
+    std::shared_ptr<ClientInstance> inst;
+    {
+        QMutexLocker locker(&m_clientMutex);
+        inst = m_client;
+    }
+    if (!inst) {
+        cbFn(BackendResult<Unit>::err(
+            BackendError{ErrorKind::Unauthenticated, QStringLiteral("not signed in"), 0}));
+        return;
+    }
+    QPointer<LiveAlkemioBackend> self(this);
+    m_workerPool.start([inst, self, id, title, cbFn = std::move(cbFn)]() mutable {
+        const auto res = inst->client->rename_document(id.toStdString(), title.toStdString());
+        auto mapped = res.error.has_error ? BackendResult<Unit>::err(mapError(res.error))
+                                          : BackendResult<Unit>::ok(Unit{});
+        QMetaObject::invokeMethod(
+            self, [cbFn = std::move(cbFn), mapped = std::move(mapped)]() mutable {
+                cbFn(std::move(mapped));
+            },
+            Qt::QueuedConnection);
+    });
+}
+
+void LiveAlkemioBackend::deleteDocument(const QString &id,
+                                        std::function<void(BackendResult<Unit>)> cbFn) {
+    std::shared_ptr<ClientInstance> inst;
+    {
+        QMutexLocker locker(&m_clientMutex);
+        inst = m_client;
+    }
+    if (!inst) {
+        cbFn(BackendResult<Unit>::err(
+            BackendError{ErrorKind::Unauthenticated, QStringLiteral("not signed in"), 0}));
+        return;
+    }
+    QPointer<LiveAlkemioBackend> self(this);
+    m_workerPool.start([inst, self, id, cbFn = std::move(cbFn)]() mutable {
+        const auto res = inst->client->delete_document(id.toStdString());
+        auto mapped = res.error.has_error ? BackendResult<Unit>::err(mapError(res.error))
+                                          : BackendResult<Unit>::ok(Unit{});
+        QMetaObject::invokeMethod(
+            self, [cbFn = std::move(cbFn), mapped = std::move(mapped)]() mutable {
+                cbFn(std::move(mapped));
+            },
+            Qt::QueuedConnection);
+    });
+}
+
+void LiveAlkemioBackend::openMemo(
+    const QString &id,
+    const QString &intent,
+    const QString &userName,
+    const QString &userColor,
+    std::function<void(BackendResult<std::shared_ptr<MemoSessionBridge>>)> cbFn) {
+    std::shared_ptr<ClientInstance> inst;
+    {
+        QMutexLocker locker(&m_clientMutex);
+        inst = m_client;
+    }
+    if (!inst) {
+        cbFn(BackendResult<std::shared_ptr<MemoSessionBridge>>::err(
+            BackendError{ErrorKind::Unauthenticated, QStringLiteral("not signed in"), 0}));
+        return;
+    }
+    const cb::CppDocumentIntent cppIntent =
+        (intent == QLatin1String("view")) ? cb::CppDocumentIntent::View : cb::CppDocumentIntent::Edit;
+    QPointer<LiveAlkemioBackend> self(this);
+    m_workerPool.start([this, inst, self, id, cppIntent, userName, userColor, cbFn = std::move(cbFn)]() mutable {
+        cb::CppCollabIdentity identity{};
+        identity.name = userName.toStdString();
+        identity.color = userColor.toStdString();
+        auto res = inst->client->open_memo(id.toStdString(), cppIntent, std::move(identity));
+        if (res.error.has_error) {
+            const auto err = mapError(res.error);
+            QMetaObject::invokeMethod(
+                self, [cbFn = std::move(cbFn), err]() {
+                    cbFn(BackendResult<std::shared_ptr<MemoSessionBridge>>::err(err));
+                },
+                Qt::QueuedConnection);
+            return;
+        }
+        auto handle = std::make_shared<LiveMemoSessionBridge>(
+            inst, std::move(res.memo), self.data(), &m_workerPool);
+        QMetaObject::invokeMethod(
+            self, [cbFn = std::move(cbFn), handle = std::move(handle)]() mutable {
+                cbFn(BackendResult<std::shared_ptr<MemoSessionBridge>>::ok(std::move(handle)));
+            },
+            Qt::QueuedConnection);
+    });
 }
 
 } // namespace alkemio::bridge

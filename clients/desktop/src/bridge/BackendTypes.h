@@ -1,9 +1,14 @@
 #pragma once
 
+#include <QByteArray>
 #include <QString>
 #include <QStringList>
+#include <QVariantList>
+#include <QVariantMap>
 #include <QVector>
 #include <cstdint>
+#include <functional>
+#include <memory>
 #include <optional>
 
 namespace alkemio::bridge {
@@ -303,6 +308,43 @@ struct AlkemioNotificationItemDto {
     bool isRead = false;
     std::int64_t createdAtMs = 0;
     QString browserUrl;
+    bool hasDocumentTarget = false;
+    QString documentId;
+    QString documentKind; // "memo" | "whiteboard" (valid only when hasDocumentTarget is true)
+    QString documentTitle;
+    QString documentUrl;
+};
+
+struct DocumentCanDto {
+    bool read = false;
+    bool edit = false;
+    bool rename = false;
+    bool canDelete = false;
+    bool share = false;
+    bool sign = false;
+};
+
+struct DocumentInfoDto {
+    bool found = false;
+    QString id;
+    QString kind; // "memo" | "whiteboard"
+    QString title;
+    QString url;
+    QString previewUrl;
+    QString context;
+    DocumentCanDto can;
+    QString updatedAt;
+    QString draftExpiresAt;
+};
+
+struct CollabStatusDto {
+    QString phase = QStringLiteral("connecting"); // connecting|loading|live|reconnecting|offline|draining|ended|closed
+    QString save = QStringLiteral("unconfirmed"); // unconfirmed|saving|saved|delayed
+    QString banner; // "" or one of the 11 CollabBanner keys
+    bool editable = false;
+    bool viewOnly = false;
+    bool hasUnsavedEdits = false;
+    int users = 1;
 };
 
 struct AlkemioNotificationsPageDto {

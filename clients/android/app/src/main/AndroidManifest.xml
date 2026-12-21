@@ -50,6 +50,12 @@
             </intent-filter>
         </activity>
 
+        <activity
+            android:name=".DocumentActivity"
+            android:exported="false"
+            android:documentLaunchMode="intoExisting"
+            android:windowSoftInputMode="adjustResize" />
+
         <service
             android:name=".platform.CallForegroundService"
             android:exported="false"
