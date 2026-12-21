@@ -31,6 +31,7 @@ public struct WhiteboardWindowView: View {
     @State private var showUnsavedCloseAlert: Bool = false
     @State private var isExporting: Bool = false
     @State private var viewportSize: CGSize = CGSize(width: 900, height: 640)
+    @FocusState private var isFindFieldFocused: Bool
 
     #if !os(macOS)
     @State private var shareFileURL: URL?
@@ -86,11 +87,25 @@ public struct WhiteboardWindowView: View {
                 ZStack {
                     WhiteboardCanvasView(session: session)
 
-                    // Single floating Tool Palette centered 10 pt below the 52 pt header (matches Memo palette!)
+                    // Single floating Tool Palette centered 8 pt below the 52 pt header (matches Memo palette!)
                     if session.canEdit {
                         VStack {
                             floatingToolPalette
-                                .padding(.top, 10)
+                                .padding(.top, 8)
+                            Spacer()
+                        }
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    }
+
+                    // Floating Find on Canvas bar (top-right, below floating Tool Palette when editable so they never collide)
+                    if session.isFindVisible {
+                        VStack {
+                            HStack {
+                                Spacer()
+                                findOnCanvasBar
+                                    .padding(.top, session.canEdit ? 52 : 8)
+                                    .padding(.trailing, 14)
+                            }
                             Spacer()
                         }
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -157,7 +172,7 @@ public struct WhiteboardWindowView: View {
                         }
                     }
 
-                    // Bottom-left: Scroll back to content pill (when offscreen) + transient toast
+                    // Bottom-left: Minimap + Scroll back to content pill + transient toast
                     VStack {
                         Spacer()
                         HStack(alignment: .bottom) {
@@ -175,6 +190,11 @@ public struct WhiteboardWindowView: View {
                                         )
                                         .shadow(color: ClarityTokens.Elevation.e1.color, radius: ClarityTokens.Elevation.e1.radius, x: 0, y: 2)
                                         .onTapGesture { session.toastMessage = nil }
+                                }
+
+                                if session.showMinimap {
+                                    WhiteboardMinimapView(session: session, viewportSize: geo.size)
+                                        .padding(.leading, session.shouldShowStyleInspector ? 236 : 0)
                                 }
 
                                 if session.isContentOffscreen(viewportSize: geo.size) {
@@ -215,13 +235,15 @@ public struct WhiteboardWindowView: View {
         }
         .onDisappear {
             #if !os(macOS)
-            session.commitOrCancelActiveTextEditIfNeeded()
-            session.closeWindowNow()
-            onClose?()
+            if !session.isClosed {
+                session.commitOrCancelActiveTextEditIfNeeded()
+                session.closeWindowNow()
+                onClose?()
+            }
             #endif
         }
         .alert(ClarityStrings.docUnsavedTitle, isPresented: $showUnsavedCloseAlert) {
-            Button(ClarityStrings.signinCancel, role: .cancel) {}
+            Button(ClarityStrings.docActionKeepOpen, role: .cancel) {}
             Button(ClarityStrings.docActionExportMine) {
                 Task { await performExportExcalidrawJson() }
             }
@@ -246,6 +268,7 @@ public struct WhiteboardWindowView: View {
             WhiteboardWindowHelper(
                 session: session,
                 onTriggerImagePicker: { triggerImagePicker() },
+                onRequestExportPdf: { Task { await performExportPdf(frameId: nil, frameName: nil) } },
                 onRequestExportMine: { Task { await performExportExcalidrawJson() } },
                 onCloseApproved: {
                     session.closeWindowNow()
@@ -756,6 +779,19 @@ public struct WhiteboardWindowView: View {
                 Divider().padding(.vertical, 4)
             }
 
+            menuRow(icon: .actionSearch, title: ClarityStrings.boardFind) {
+                showOverflowMenu = false
+                session.openFind()
+                isFindFieldFocused = true
+            }
+
+            menuRow(icon: .boardMinimap, title: ClarityStrings.boardViewMinimap) {
+                showOverflowMenu = false
+                session.toggleMinimap()
+            }
+
+            Divider().padding(.vertical, 4)
+
             menuRow(icon: .docExport, title: ClarityStrings.docExportPdf) {
                 showOverflowMenu = false
                 Task { await performExportPdf(frameId: nil, frameName: nil) }
@@ -870,6 +906,19 @@ public struct WhiteboardWindowView: View {
             .buttonStyle(.plain)
             .help(ClarityStrings.boardZoomFit)
             .accessibilityLabel(ClarityStrings.boardZoomFit)
+
+            if !isCompactPhone {
+                Button {
+                    session.toggleMinimap()
+                } label: {
+                    ClarityIconView(.boardMinimap, size: 14, lineWidth: 1.8)
+                        .foregroundStyle(session.showMinimap ? ClarityTokens.Colors.accent : ClarityTokens.Colors.textPrimary)
+                        .frame(width: 28, height: 28)
+                }
+                .buttonStyle(.plain)
+                .help(ClarityStrings.boardViewMinimap)
+                .accessibilityLabel(ClarityStrings.boardViewMinimap)
+            }
         }
         .padding(.horizontal, 6)
         .padding(.vertical, 3)
@@ -879,6 +928,90 @@ public struct WhiteboardWindowView: View {
                 .strokeBorder(ClarityTokens.Colors.separator, lineWidth: 1)
         )
         .shadow(color: ClarityTokens.Elevation.e1.color, radius: ClarityTokens.Elevation.e1.radius, x: 0, y: 2)
+    }
+
+    // MARK: - Find on Canvas Floating Bar
+
+    private var findOnCanvasBar: some View {
+        HStack(spacing: 6) {
+            ClarityIconView(.actionSearch, size: 13, lineWidth: 1.8)
+                .foregroundStyle(ClarityTokens.Colors.textSecondary)
+
+            TextField(
+                ClarityStrings.boardFind,
+                text: Binding(
+                    get: { session.findQuery },
+                    set: { session.updateFindQuery($0) }
+                )
+            )
+            .textFieldStyle(.plain)
+            .font(ClarityTokens.Typography.caption.font)
+            .frame(width: 150)
+            .focused($isFindFieldFocused)
+            .onSubmit {
+                session.nextFindHit()
+            }
+            .onKeyPress(.escape) {
+                session.closeFind()
+                return .handled
+            }
+            .onKeyPress(keys: [.return]) { press in
+                if press.modifiers.contains(.shift) {
+                    session.previousFindHit()
+                    return .handled
+                }
+                session.nextFindHit()
+                return .handled
+            }
+
+            let countLabel = session.findHits.isEmpty
+                ? "0 / 0"
+                : "\(session.activeFindIndex + 1) / \(session.findHits.count)"
+            Text(countLabel)
+                .font(.system(size: 11, weight: .medium, design: .monospaced))
+                .foregroundStyle(ClarityTokens.Colors.textSecondary)
+                .frame(minWidth: 34, alignment: .trailing)
+
+            Button {
+                session.previousFindHit()
+            } label: {
+                ClarityIconView(.actionChevronUp, size: 12, lineWidth: 1.8)
+                    .foregroundStyle(ClarityTokens.Colors.textPrimary)
+                    .frame(width: 22, height: 22)
+            }
+            .buttonStyle(.plain)
+            .disabled(session.findHits.isEmpty)
+
+            Button {
+                session.nextFindHit()
+            } label: {
+                ClarityIconView(.actionChevronDown, size: 12, lineWidth: 1.8)
+                    .foregroundStyle(ClarityTokens.Colors.textPrimary)
+                    .frame(width: 22, height: 22)
+            }
+            .buttonStyle(.plain)
+            .disabled(session.findHits.isEmpty)
+
+            Button {
+                session.closeFind()
+            } label: {
+                ClarityIconView(.actionClose, size: 12, lineWidth: 1.8)
+                    .foregroundStyle(ClarityTokens.Colors.textSecondary)
+                    .frame(width: 22, height: 22)
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .background(ClarityTokens.Colors.surfaceOverlay, in: RoundedRectangle(cornerRadius: ClarityTokens.Radius.r10, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: ClarityTokens.Radius.r10, style: .continuous)
+                .strokeBorder(ClarityTokens.Colors.separator, lineWidth: 1)
+        )
+        .shadow(color: ClarityTokens.Elevation.e1.color, radius: 5, x: 0, y: 3)
+        .onAppear {
+            isFindFieldFocused = true
+        }
     }
 
     private func requestClose() {
@@ -911,19 +1044,35 @@ public struct WhiteboardWindowView: View {
 
     @ViewBuilder
     private func bannerActionButton(_ action: MemoBannerAction) -> some View {
-        Button(action.label) {
-            switch action {
-            case .exportMine:
+        switch action {
+        case .exportMine:
+            Button(action.label) {
                 Task { await performExportExcalidrawJson() }
-            case .reloadSaved, .retryNow, .tryAgain:
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+        case .retryNow, .tryAgain:
+            Button(action.label) {
                 session.retry()
-            case .discard:
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+        case .reloadSaved:
+            if let url = session.browserUrl {
+                Button(ClarityStrings.docOpenInBrowser) {
+                    openURL(url)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+            }
+        case .discard:
+            Button("Close") {
                 session.closeWindowNow()
                 onClose?()
             }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
         }
-        .buttonStyle(.bordered)
-        .controlSize(.small)
     }
 
     private func pillForeground(_ tone: MemoBannerSeverity) -> Color {
@@ -1083,6 +1232,7 @@ public struct WhiteboardWindowView: View {
 private struct WhiteboardWindowHelper: NSViewRepresentable {
     let session: WhiteboardDocumentSession
     let onTriggerImagePicker: () -> Void
+    let onRequestExportPdf: () -> Void
     let onRequestExportMine: () -> Void
     let onCloseApproved: () -> Void
 
@@ -1090,6 +1240,7 @@ private struct WhiteboardWindowHelper: NSViewRepresentable {
         Coordinator(
             session: session,
             onTriggerImagePicker: onTriggerImagePicker,
+            onRequestExportPdf: onRequestExportPdf,
             onRequestExportMine: onRequestExportMine,
             onCloseApproved: onCloseApproved
         )
@@ -1108,6 +1259,7 @@ private struct WhiteboardWindowHelper: NSViewRepresentable {
     func updateNSView(_ nsView: NSView, context: Context) {
         context.coordinator.session = session
         context.coordinator.onTriggerImagePicker = onTriggerImagePicker
+        context.coordinator.onRequestExportPdf = onRequestExportPdf
         context.coordinator.onRequestExportMine = onRequestExportMine
         context.coordinator.onCloseApproved = onCloseApproved
         if let window = nsView.window {
@@ -1118,6 +1270,7 @@ private struct WhiteboardWindowHelper: NSViewRepresentable {
     final class Coordinator: NSObject, NSWindowDelegate {
         var session: WhiteboardDocumentSession
         var onTriggerImagePicker: () -> Void
+        var onRequestExportPdf: () -> Void
         var onRequestExportMine: () -> Void
         var onCloseApproved: () -> Void
         private weak var attachedWindow: NSWindow?
@@ -1127,11 +1280,13 @@ private struct WhiteboardWindowHelper: NSViewRepresentable {
         init(
             session: WhiteboardDocumentSession,
             onTriggerImagePicker: @escaping () -> Void,
+            onRequestExportPdf: @escaping () -> Void,
             onRequestExportMine: @escaping () -> Void,
             onCloseApproved: @escaping () -> Void
         ) {
             self.session = session
             self.onTriggerImagePicker = onTriggerImagePicker
+            self.onRequestExportPdf = onRequestExportPdf
             self.onRequestExportMine = onRequestExportMine
             self.onCloseApproved = onCloseApproved
         }
@@ -1211,12 +1366,14 @@ private struct WhiteboardWindowHelper: NSViewRepresentable {
         }
 
         private func handleKeyDown(_ event: NSEvent) -> NSEvent? {
-            // Never steal keystrokes while inline text editing or when an NSTextView is first responder.
-            if let fr = attachedWindow?.firstResponder, fr is NSTextView {
-                if event.keyCode == 53 { // Escape cancels inline text edit
+            // Never steal keystrokes while inline text editing or when an NSTextView/NSTextField is first responder (e.g. Find bar).
+            if let fr = attachedWindow?.firstResponder, (fr is NSTextView || fr is NSTextField) {
+                if event.keyCode == 53 { // Escape cancels inline text edit or closes Find bar
                     MainActor.assumeIsolated {
                         if session.textEdit != nil {
                             session.cancelTextEdit()
+                        } else if session.isFindVisible {
+                            session.closeFind()
                         }
                     }
                     return nil
@@ -1238,9 +1395,12 @@ private struct WhiteboardWindowHelper: NSViewRepresentable {
                 .subtracting([.capsLock, .function, .numericPad])
             let chars = event.charactersIgnoringModifiers?.lowercased() ?? ""
 
-            // Viewer zoom & frame shortcuts (always active)
+            // Viewer zoom, Find, Export & frame shortcuts (always active)
             if flags == .command {
                 switch chars {
+                case "f":
+                    MainActor.assumeIsolated { session.openFind() }
+                    return nil
                 case "+", "=":
                     MainActor.assumeIsolated { session.zoomBy(factor: 1.25) }
                     return nil
@@ -1253,8 +1413,14 @@ private struct WhiteboardWindowHelper: NSViewRepresentable {
                 default:
                     break
                 }
+            } else if flags == [.command, .shift] && chars == "e" {
+                MainActor.assumeIsolated { onRequestExportPdf() }
+                return nil
             } else if flags == .shift && (chars == "1" || chars == "!") {
                 MainActor.assumeIsolated { session.fitToScene() }
+                return nil
+            } else if flags == .shift && (chars == "2" || chars == "@") {
+                MainActor.assumeIsolated { session.fitToSelection() }
                 return nil
             } else if event.keyCode == 121 { // Page Down
                 MainActor.assumeIsolated { session.nextFrame() }

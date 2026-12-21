@@ -15,6 +15,7 @@ public struct WhiteboardCanvasView: View {
     @Bindable public var session: WhiteboardDocumentSession
     @Environment(\.colorScheme) private var colorScheme
     @FocusState private var isInlineTextFocused: Bool
+    @State private var focusedTextElementId: String?
 
     public init(session: WhiteboardDocumentSession) {
         self.session = session
@@ -55,10 +56,16 @@ public struct WhiteboardCanvasView: View {
             }
             .onChange(of: session.textEdit?.elementId) { _, nextId in
                 isInlineTextFocused = (nextId != nil)
+                if let nextId {
+                    focusedTextElementId = nextId
+                }
             }
             .onChange(of: isInlineTextFocused) { wasFocused, nowFocused in
-                if wasFocused && !nowFocused && session.textEdit != nil {
-                    session.commitOrCancelActiveTextEditIfNeeded()
+                if nowFocused {
+                    focusedTextElementId = session.textEdit?.elementId
+                } else if wasFocused && !nowFocused, let expectedId = focusedTextElementId {
+                    focusedTextElementId = nil
+                    session.commitOrCancelActiveTextEditIfNeeded(forElementId: expectedId)
                 }
             }
         }
@@ -250,6 +257,21 @@ public struct WhiteboardCanvasView: View {
                         }
                     }
                 }
+            }
+
+            // 1c. Find on Canvas active hit highlight
+            if let hitBounds = session.highlightedSearchBounds {
+                let tl = cam.sceneToView(CGPoint(x: hitBounds.x, y: hitBounds.y))
+                let w = max(12, hitBounds.width * cam.zoom)
+                let h = max(12, hitBounds.height * cam.zoom)
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .fill(Color(red: 245.0 / 255.0, green: 158.0 / 255.0, blue: 11.0 / 255.0).opacity(0.16))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .strokeBorder(Color(red: 217.0 / 255.0, green: 119.0 / 255.0, blue: 6.0 / 255.0), lineWidth: 2.5)
+                    )
+                    .frame(width: w + 10, height: h + 10)
+                    .position(x: tl.x + w * 0.5, y: tl.y + h * 0.5)
             }
 
             // 2. Laser trails (use canvas luminance so crimson laser stays saturated on white boards under Dark chrome)
@@ -508,28 +530,39 @@ private final class MacWhiteboardNSView: NSView {
     private var lastStrokePoint: CGPoint = .zero
     private var isSpaceHeld: Bool = false
     private var trackingArea: NSTrackingArea?
-    private var notificationObservers: [NSObjectProtocol] = []
+    private var appResignObserver: NSObjectProtocol?
+    private var windowResignObserver: NSObjectProtocol?
+    private var wheelHoverDebounceTask: Task<Void, Never>?
 
     init(session: WhiteboardDocumentSession, isDark: Bool) {
         self.session = session
         self.isDark = isDark
         super.init(frame: .zero)
-        let nc = NotificationCenter.default
-        notificationObservers.append(
-            nc.addObserver(forName: NSApplication.didResignActiveNotification, object: nil, queue: .main) { [weak self] _ in
-                self?.cancelActiveStrokeAndPanState()
-            }
-        )
+        appResignObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didResignActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.cancelActiveStrokeAndPanState()
+        }
     }
 
     deinit {
-        for obs in notificationObservers {
-            NotificationCenter.default.removeObserver(obs)
+        wheelHoverDebounceTask?.cancel()
+        if let appResignObserver {
+            NotificationCenter.default.removeObserver(appResignObserver)
+        }
+        if let windowResignObserver {
+            NotificationCenter.default.removeObserver(windowResignObserver)
         }
     }
 
     override func viewWillMove(toWindow newWindow: NSWindow?) {
         super.viewWillMove(toWindow: newWindow)
+        if let windowResignObserver {
+            NotificationCenter.default.removeObserver(windowResignObserver)
+            self.windowResignObserver = nil
+        }
         if newWindow == nil {
             cancelActiveStrokeAndPanState()
         }
@@ -538,14 +571,13 @@ private final class MacWhiteboardNSView: NSView {
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
         guard let win = window else { return }
-        let obs = NotificationCenter.default.addObserver(
+        windowResignObserver = NotificationCenter.default.addObserver(
             forName: NSWindow.didResignKeyNotification,
             object: win,
             queue: .main
         ) { [weak self] _ in
             self?.cancelActiveStrokeAndPanState()
         }
-        notificationObservers.append(obs)
     }
 
     private func cancelActiveStrokeAndPanState() {
@@ -638,8 +670,17 @@ private final class MacWhiteboardNSView: NSView {
             let factor = exp(Double(event.scrollingDeltaY) * 0.008)
             MainActor.assumeIsolated {
                 session.zoomBy(factor: factor, anchor: loc, viewportSize: bounds.size)
-                if event.phase == .ended || event.momentumPhase == .ended || event.phase.isEmpty {
+                if event.phase == .ended || event.momentumPhase == .ended {
+                    wheelHoverDebounceTask?.cancel()
                     session.syncCameraHover(viewPoint: loc)
+                } else if event.phase.isEmpty {
+                    // Debounce discrete mouse wheel ticks before syncing hover camera to Rust.
+                    wheelHoverDebounceTask?.cancel()
+                    wheelHoverDebounceTask = Task { @MainActor [weak self] in
+                        try? await Task.sleep(nanoseconds: 120_000_000)
+                        guard let self, !Task.isCancelled else { return }
+                        self.session.syncCameraHover(viewPoint: loc)
+                    }
                 }
             }
         } else {
@@ -919,8 +960,8 @@ private final class IOSWhiteboardUIView: UIView {
 
     @objc private func handlePan(_ gr: UIPanGestureRecognizer) {
         MainActor.assumeIsolated {
-            // Suppress camera pan completely while an Apple Pencil stroke is active.
-            if activeStrokeTouch?.type == .pencil {
+            // Suppress camera pan while ANY edit stroke (Pencil or finger) is active.
+            if activeStrokeTouch != nil {
                 gr.setTranslation(.zero, in: self)
                 return
             }

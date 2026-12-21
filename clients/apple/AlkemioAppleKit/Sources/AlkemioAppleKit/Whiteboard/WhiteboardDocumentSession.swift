@@ -74,6 +74,17 @@ public final class WhiteboardDocumentSession {
     public var activeTextDraft: String = ""
     public var floatingReactions: [WhiteboardFloatingReaction] = []
 
+    /// Minimap state (`WP-COLLAB-4b`).
+    public var showMinimap: Bool = false
+    public var minimap: BoardMinimap?
+
+    /// Find on Canvas state (`WP-COLLAB-4b`).
+    public var isFindVisible: Bool = false
+    public var findQuery: String = ""
+    public var findHits: [BoardSearchHit] = []
+    public var activeFindIndex: Int = 0
+    public var highlightedSearchBounds: BoardRect?
+
     /// Retained scene graph updated incrementally from `BoardFrame` deltas.
     public private(set) var itemsById: [String: BoardDrawItem] = [:]
     public private(set) var itemOrder: [String] = []
@@ -171,6 +182,38 @@ public final class WhiteboardDocumentSession {
     /// Contextual Style Inspector appears ONLY when editable AND elements are selected or a drawing tool is active.
     public var shouldShowStyleInspector: Bool {
         canEdit && ((ui?.selectionCount ?? 0) > 0 || isDrawingToolActive)
+    }
+
+    /// Returns the single selected element ID when `ui?.selectionCount == 1`, if resolvable.
+    public var selectedSingleElementId: String? {
+        guard ui?.selectionCount == 1 else { return nil }
+        if let selectedMini = minimap?.items.first(where: { $0.isSelected }) {
+            return selectedMini.id
+        }
+        guard let selBounds = overlay?.selectionBox?.bounds else { return nil }
+        let cx = selBounds.x + selBounds.width * 0.5
+        let cy = selBounds.y + selBounds.height * 0.5
+        var bestId: String?
+        var bestDist = Double.greatestFiniteMagnitude
+        for (id, item) in itemsById {
+            let ix = item.bounds.x + item.bounds.width * 0.5
+            let iy = item.bounds.y + item.bounds.height * 0.5
+            let d = hypot(cx - ix, cy - iy)
+            if d < bestDist {
+                bestDist = d
+                bestId = id
+            }
+        }
+        return bestDist <= 32.0 ? bestId : nil
+    }
+
+    /// True when the single selected element is an image item (enabling Image Crop controls).
+    public var isSingleImageSelected: Bool {
+        guard let id = selectedSingleElementId, let ops = decodedOpsById[id]?.ops else { return false }
+        return ops.contains { op in
+            if case .image = op { return true }
+            return false
+        }
     }
 
     /// Current local camera expressed in Rust's `BoardCamera` wire type (origin = top-left scene coord).
@@ -489,7 +532,113 @@ public final class WhiteboardDocumentSession {
             resolveAssets(frame.assetRequests)
         }
 
+        if showMinimap {
+            refreshMinimap()
+        }
+
         renderRevision &+= 1
+    }
+
+    // MARK: - Minimap, Find on Canvas, Image Crop & Elbow Pinning (WP-COLLAB-4b)
+
+    public func toggleMinimap() {
+        showMinimap.toggle()
+        if showMinimap {
+            refreshMinimap()
+        }
+    }
+
+    public func refreshMinimap() {
+        guard let ffiSession else { return }
+        if let next = try? ffiSession.minimap() {
+            minimap = next
+        }
+    }
+
+    /// Smoothly pans local camera so `point` (scene coords) is centered in the viewport.
+    public func panCameraCenter(toScenePoint point: BoardPoint, viewportSize: CGSize? = nil) {
+        let size = viewportSize ?? lastViewportSize
+        camera = AKDLRenderer.Camera(
+            offsetX: size.width * 0.5 - point.x * camera.zoom,
+            offsetY: size.height * 0.5 - point.y * camera.zoom,
+            zoom: camera.zoom
+        )
+        if followedClientId != nil {
+            stopFollowing()
+        }
+        scheduleViewportReport(viewportSize: size)
+    }
+
+    public func openFind() {
+        isFindVisible = true
+        if !findQuery.isEmpty {
+            updateFindQuery(findQuery)
+        }
+    }
+
+    public func closeFind() {
+        isFindVisible = false
+        highlightedSearchBounds = nil
+    }
+
+    public func updateFindQuery(_ query: String) {
+        findQuery = query
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, let ffiSession else {
+            findHits = []
+            activeFindIndex = 0
+            highlightedSearchBounds = nil
+            return
+        }
+        let hits = (try? ffiSession.findText(query: trimmed)) ?? []
+        findHits = hits
+        activeFindIndex = 0
+        if let first = hits.first {
+            highlightedSearchBounds = first.bounds
+            fitElement(id: first.elementId)
+        } else {
+            highlightedSearchBounds = nil
+        }
+    }
+
+    public func nextFindHit() {
+        guard !findHits.isEmpty else { return }
+        activeFindIndex = (activeFindIndex + 1) % findHits.count
+        let hit = findHits[activeFindIndex]
+        highlightedSearchBounds = hit.bounds
+        fitElement(id: hit.elementId)
+    }
+
+    public func previousFindHit() {
+        guard !findHits.isEmpty else { return }
+        activeFindIndex = (activeFindIndex - 1 + findHits.count) % findHits.count
+        let hit = findHits[activeFindIndex]
+        highlightedSearchBounds = hit.bounds
+        fitElement(id: hit.elementId)
+    }
+
+    public func fitElement(id: String) {
+        if followedClientId != nil {
+            stopFollowing()
+        }
+        try? ffiSession?.fitElement(id: id)
+        refreshFromSession()
+    }
+
+    public func fitToSelection(viewportSize: CGSize? = nil) {
+        guard let bounds = overlay?.selectionBox?.bounds, bounds.width > 0, bounds.height > 0 else { return }
+        if followedClientId != nil {
+            stopFollowing()
+        }
+        fitCamera(to: bounds, viewportSize: viewportSize ?? lastViewportSize)
+    }
+
+    public func setImageCrop(elementId: String, crop: BoardImageCrop?) {
+        sendCommand(.setImageCrop(elementId: elementId, crop: crop))
+    }
+
+    public func pinElbowSegment(elementId: String, segmentIndex: UInt64, pinned: Bool) {
+        sendCommand(.pinElbowSegment(elementId: elementId, segmentIndex: segmentIndex, pinned: pinned))
     }
 
     // MARK: - Interactive Editing (Pointer Batch, Commands, Text, Images, Reactions & Timer)
@@ -509,9 +658,13 @@ public final class WhiteboardDocumentSession {
     }
 
     /// Commits in-progress inline text draft if modified, or cancels if unchanged, before starting
-    /// a new canvas interaction or closing/losing focus.
-    public func commitOrCancelActiveTextEditIfNeeded() {
+    /// a new canvas interaction or closing/losing focus. When `expectedElementId` is provided,
+    /// ignores stale focus-loss callbacks if a newer text edit is already active.
+    public func commitOrCancelActiveTextEditIfNeeded(forElementId expectedElementId: String? = nil) {
         guard let current = textEdit else { return }
+        if let expectedElementId, current.elementId != expectedElementId {
+            return
+        }
         let draft = activeTextDraft
         textEdit = nil
         activeTextDraft = ""

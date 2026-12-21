@@ -71,6 +71,9 @@ private final class EditableBoardSessionMock: FfiBoardSessionProtocol, @unchecke
     func follow(id: UInt64?) throws {}
     func fitScene() throws {}
     func fitFrame(id: String) throws {}
+    func minimap() throws -> BoardMinimap { BoardMinimap(sceneBounds: nil, viewport: nil, items: []) }
+    func findText(query: String) throws -> [BoardSearchHit] { [] }
+    func fitElement(id: String) throws {}
     func exportSvg(id: String?) throws -> String { "<svg/>" }
     func exportPdf(id: String?) async throws -> Data { Data("%PDF-1.4".utf8) }
     func resolveAsset(storageId: String, size: BoardImageSize) async throws -> String {

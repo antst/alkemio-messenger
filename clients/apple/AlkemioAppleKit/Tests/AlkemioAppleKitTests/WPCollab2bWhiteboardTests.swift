@@ -72,6 +72,9 @@ private final class InMemoryBoardSessionMock: FfiBoardSessionProtocol, @unchecke
     func cancelTimer() throws {}
     func uploadBoardImage(input: BoardImageUpload) async throws -> String { "img-1" }
     func exportExcalidrawJson() async throws -> String { "{}" }
+    func minimap() throws -> BoardMinimap { BoardMinimap(sceneBounds: nil, viewport: nil, items: []) }
+    func findText(query: String) throws -> [BoardSearchHit] { [] }
+    func fitElement(id: String) throws {}
 }
 
 @MainActor

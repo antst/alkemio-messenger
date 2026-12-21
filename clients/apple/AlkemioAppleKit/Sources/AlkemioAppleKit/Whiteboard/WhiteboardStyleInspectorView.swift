@@ -104,7 +104,7 @@ public struct WhiteboardStyleInspectorView: View {
                     }
                 }
 
-                // 6. Opacity (Rust scale: 0...100, committed once on drag end)
+                // 6. Opacity (Rust scale: 0...100, committed once on drag end; no `step:` so macOS renders no tick marks)
                 let committedOpacity = min(100.0, max(10.0, values.opacity ?? 100.0))
                 let displayOpacity = draftOpacity ?? committedOpacity
                 HStack {
@@ -122,7 +122,6 @@ public struct WhiteboardStyleInspectorView: View {
                         set: { draftOpacity = $0 }
                     ),
                     in: 10...100,
-                    step: 1,
                     onEditingChanged: { editing in
                         if !editing, let finalVal = draftOpacity {
                             draftOpacity = nil
@@ -149,6 +148,43 @@ public struct WhiteboardStyleInspectorView: View {
                         arrowheadButton("None", head: BoardArrowhead.none, active: values.endArrowhead == BoardArrowhead.none)
                         arrowheadButton("Arrow", head: .arrow, active: values.endArrowhead == .arrow)
                         arrowheadButton("Dot", head: .dot, active: values.endArrowhead == .dot)
+                    }
+
+                    if values.arrowType == .elbow, let elId = session.selectedSingleElementId {
+                        sectionHeader("Elbow Segments", isMixed: false)
+                        HStack(spacing: 6) {
+                            chipButton("Pin Mid", active: false) {
+                                session.pinElbowSegment(elementId: elId, segmentIndex: 1, pinned: true)
+                            }
+                            chipButton("Reset Pins", active: false) {
+                                session.pinElbowSegment(elementId: elId, segmentIndex: 1, pinned: false)
+                            }
+                        }
+                    }
+                }
+
+                // 7b. Image Crop controls when a single image element is selected
+                if session.isSingleImageSelected, let imgId = session.selectedSingleElementId,
+                   let imgItem = session.itemsById[imgId]
+                {
+                    sectionHeader("Image Crop", isMixed: false)
+                    HStack(spacing: 6) {
+                        chipButton("Crop 80%", active: false) {
+                            let nw = max(1.0, imgItem.width)
+                            let nh = max(1.0, imgItem.height)
+                            let crop = BoardImageCrop(
+                                x: nw * 0.1,
+                                y: nh * 0.1,
+                                width: nw * 0.8,
+                                height: nh * 0.8,
+                                naturalWidth: nw,
+                                naturalHeight: nh
+                            )
+                            session.setImageCrop(elementId: imgId, crop: crop)
+                        }
+                        chipButton("Reset Crop", active: false) {
+                            session.setImageCrop(elementId: imgId, crop: nil)
+                        }
                     }
                 }
 
@@ -275,18 +311,18 @@ public struct WhiteboardStyleInspectorView: View {
                                 .fill(Color(cgColor: AKDLRenderer.cgColor(fromHex: swatch.hex, fallbackIsDark: false)))
                         }
                     }
-                    .frame(width: 22, height: 22)
+                    .frame(width: 20, height: 20)
                     .overlay(
-                        RoundedRectangle(cornerRadius: 5, style: .continuous)
+                        RoundedRectangle(cornerRadius: 4.5, style: .continuous)
                             .strokeBorder(unselectedSwatchBorder, lineWidth: 1)
                     )
-                    .padding(2)
+                    .padding(3)
                     .background(
-                        RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        RoundedRectangle(cornerRadius: 7.5, style: .continuous)
                             .fill(isSelected ? ClarityTokens.Colors.surfaceOverlay : Color.clear)
                     )
                     .overlay(
-                        RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        RoundedRectangle(cornerRadius: 7.5, style: .continuous)
                             .strokeBorder(
                                 isSelected ? ClarityTokens.Colors.textPrimary : Color.clear,
                                 lineWidth: 2
