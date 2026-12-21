@@ -107,3 +107,32 @@ jobs:
         run: swift test
       - name: Build iOS Simulator target (-warnings-as-errors)
         run: ./scripts/build-ios-app.sh --simulator
+
+  android-compose:
+    name: Android Jetpack Compose (arm64 + x86_64)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: dtolnay/rust-toolchain@1.93.0
+        with:
+          targets: aarch64-linux-android,x86_64-linux-android
+      - uses: Swatinem/rust-cache@v2
+      - uses: taiki-e/install-action@cargo-ndk
+      - name: Ensure Android NDK 27.2.12479018
+        run: |
+          NDK_VERSION="27.2.12479018"
+          NDK_PATH="${ANDROID_HOME}/ndk/${NDK_VERSION}"
+          if [[ ! -d "${NDK_PATH}" ]]; then
+            (yes || true) | "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" "ndk;${NDK_VERSION}" > /dev/null
+          fi
+          echo "ANDROID_NDK_HOME=${NDK_PATH}" >> "${GITHUB_ENV}"
+      - uses: gradle/actions/setup-gradle@v4
+      - name: Build Android Rust FFI (.so) & Kotlin bindings
+        run: ./scripts/build-android-ffi.sh
+      - name: Build & test Android app (debug + Robolectric/Compose unit tests)
+        working-directory: clients/android
+        run: ./gradlew assembleDebug testDebugUnitTest --warning-mode all --no-daemon

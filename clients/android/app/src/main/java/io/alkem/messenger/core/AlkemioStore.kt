@@ -584,6 +584,9 @@ class AlkemioStore(
         callAttemptSeq.incrementAndGet()
         callJoinJob?.cancel()
         callJoinJob = null
+        lastAutoFocusedSharerId = null
+        pendingDeepLinkRoomId = null
+        pendingDeepLinkUrl = null
         val activeCallSnapshot = _uiState.value.activeCall
         callServiceController.stopCallService()
         pushTokenRegistrar.clearCachedRegistration()
@@ -2680,22 +2683,35 @@ class AlkemioStore(
             viewModelScope.launch {
                 runCatching { callTransport.startScreenShare(permissionResultData) }
                     .onFailure { err ->
-                        callServiceController.startCallService(
-                            roomTitle = call.roomTitle,
-                            includeCamera = call.isCameraEnabled,
-                            includeScreenShare = false,
-                        )
+                        val liveCall = _uiState.value.activeCall
+                        if (liveCall != null &&
+                            liveCall.roomId == call.roomId &&
+                            liveCall.joinToken == call.joinToken
+                        ) {
+                            callServiceController.startCallService(
+                                roomTitle = liveCall.roomTitle,
+                                includeCamera = liveCall.isCameraEnabled,
+                                includeScreenShare = false,
+                            )
+                        }
                         _uiState.update { st ->
                             val cur = st.activeCall
                             st.copy(
-                                activeCall = cur?.copy(
-                                    isScreenSharing = false,
-                                    sharingSourceTitle = null,
-                                    layoutMode = FfiCallLayoutMode.GRID,
-                                    participants = cur.participants.map {
-                                        if (it.isLocal) it.copy(hasScreenShare = false) else it
-                                    },
-                                ),
+                                activeCall = if (cur != null &&
+                                    cur.roomId == call.roomId &&
+                                    cur.joinToken == call.joinToken
+                                ) {
+                                    cur.copy(
+                                        isScreenSharing = false,
+                                        sharingSourceTitle = null,
+                                        layoutMode = FfiCallLayoutMode.GRID,
+                                        participants = cur.participants.map {
+                                            if (it.isLocal) it.copy(hasScreenShare = false) else it
+                                        },
+                                    )
+                                } else {
+                                    cur
+                                },
                                 errorBanner = UserFacingError.message(err),
                             )
                         }

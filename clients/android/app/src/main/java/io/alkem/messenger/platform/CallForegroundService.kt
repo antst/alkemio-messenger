@@ -66,11 +66,12 @@ class CallForegroundService : Service() {
         )
 
         val fgsType = resolveForegroundServiceType(
+            context = this,
             includeCamera = includeCamera,
             includeScreenShare = includeScreenShare,
         )
         // Android 14+ (API 34 / targetSdk 35) forbids starting a typed FGS without at least one
-        // granted runtime FGS type; abort cleanly so Android never crashes the app 10s later.
+        // granted runtime FGS type; start() already skips launching when fgsType == 0.
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && fgsType == 0) {
             stopSelf()
             return START_NOT_STICKY
@@ -99,29 +100,6 @@ class CallForegroundService : Service() {
         }
     }
 
-    private fun resolveForegroundServiceType(
-        includeCamera: Boolean,
-        includeScreenShare: Boolean,
-    ): Int {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return 0
-        var type = 0
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            if (hasPermission(Manifest.permission.RECORD_AUDIO)) {
-                type = type or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
-            }
-            if (includeCamera && hasPermission(Manifest.permission.CAMERA)) {
-                type = type or ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA
-            }
-        }
-        if (includeScreenShare) {
-            type = type or ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
-        }
-        return type
-    }
-
-    private fun hasPermission(permission: String): Boolean =
-        ContextCompat.checkSelfPermission(this, permission) == PackageManager.PERMISSION_GRANTED
-
     companion object {
         private const val NOTIFICATION_ID = 4201
         private const val REQUEST_OPEN_CALL = 4202
@@ -137,12 +115,45 @@ class CallForegroundService : Service() {
         @Volatile
         var onLeaveCallRequested: (() -> Unit)? = null
 
+        fun resolveForegroundServiceType(
+            context: Context,
+            includeCamera: Boolean,
+            includeScreenShare: Boolean,
+        ): Int {
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return 0
+            var type = 0
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) ==
+                    PackageManager.PERMISSION_GRANTED
+                ) {
+                    type = type or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+                }
+                if (includeCamera &&
+                    ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) ==
+                    PackageManager.PERMISSION_GRANTED
+                ) {
+                    type = type or ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA
+                }
+            }
+            if (includeScreenShare) {
+                type = type or ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
+            }
+            return type
+        }
+
         fun start(
             context: Context,
             roomTitle: String,
             includeCamera: Boolean = false,
             includeScreenShare: Boolean = false,
         ) {
+            // Never call startForegroundService when no runtime FGS type is permitted on API 30+;
+            // calling stopSelf() without startForeground() triggers Android 14's FGS crash timer.
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R &&
+                resolveForegroundServiceType(context, includeCamera, includeScreenShare) == 0
+            ) {
+                return
+            }
             runCatching {
                 val intent = Intent(context, CallForegroundService::class.java).apply {
                     action = ACTION_START

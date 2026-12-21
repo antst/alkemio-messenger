@@ -15,8 +15,8 @@ android {
         applicationId = "io.alkem.messenger"
         minSdk = 26
         targetSdk = 35
-        versionCode = 1
-        versionName = "0.0.1"
+        versionCode = System.getenv("ALKEMIO_VERSION_CODE")?.toIntOrNull()?.coerceAtLeast(1) ?: 1
+        versionName = System.getenv("ALKEMIO_VERSION_NAME")?.takeIf { it.isNotBlank() } ?: "0.0.1"
 
         ndk {
             abiFilters += listOf("arm64-v8a", "x86_64")

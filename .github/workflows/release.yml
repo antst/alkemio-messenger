@@ -209,9 +209,79 @@ jobs:
             release-artifacts/*.zip
           if-no-files-found: error
 
+  release-android:
+    name: Android Release APK & AAB (arm64 + x86_64)
+    needs: prepare
+    runs-on: ubuntu-24.04
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
+      TAG: ${{ needs.prepare.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: dtolnay/rust-toolchain@1.93.0
+        with:
+          targets: aarch64-linux-android,x86_64-linux-android
+      - uses: Swatinem/rust-cache@v2
+      - uses: taiki-e/install-action@cargo-ndk
+      - name: Ensure Android NDK 27.2.12479018
+        run: |
+          NDK_VERSION="27.2.12479018"
+          NDK_PATH="${ANDROID_HOME}/ndk/${NDK_VERSION}"
+          if [[ ! -d "${NDK_PATH}" ]]; then
+            (yes || true) | "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" "ndk;${NDK_VERSION}" > /dev/null
+          fi
+          echo "ANDROID_NDK_HOME=${NDK_PATH}" >> "${GITHUB_ENV}"
+      - uses: gradle/actions/setup-gradle@v4
+      - name: Configure Android release keystore (when secrets are provided)
+        id: signing
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          STORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASS: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          if [[ -n "${KEYSTORE_B64}" && -n "${STORE_PASS}" && -n "${KEY_ALIAS}" && -n "${KEY_PASS}" ]]; then
+            KEYSTORE_PATH="${RUNNER_TEMP}/alkemio-release.keystore"
+            printf '%s' "${KEYSTORE_B64}" | base64 --decode > "${KEYSTORE_PATH}"
+            echo "ALKEMIO_RELEASE_STORE_FILE=${KEYSTORE_PATH}" >> "${GITHUB_ENV}"
+            echo "signed=true" >> "${GITHUB_OUTPUT}"
+          else
+            echo "signed=false" >> "${GITHUB_OUTPUT}"
+          fi
+      - name: Build Android Release APK & AAB
+        env:
+          ALKEMIO_VERSION_NAME: ${{ needs.prepare.outputs.version }}
+          ALKEMIO_VERSION_CODE: ${{ github.run_number }}
+          ALKEMIO_RELEASE_STORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ALKEMIO_RELEASE_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ALKEMIO_RELEASE_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          ./scripts/build-android-release.sh
+          mkdir -p release-artifacts
+          if [[ "${{ steps.signing.outputs.signed }}" == "true" ]]; then
+            cp clients/android/app/build/outputs/apk/release/app-release.apk \
+              "release-artifacts/Alkemio-Messenger-${TAG}-android.apk"
+          else
+            cp clients/android/app/build/outputs/apk/release/app-release-unsigned.apk \
+              "release-artifacts/Alkemio-Messenger-${TAG}-android-unsigned.apk"
+          fi
+          cp clients/android/app/build/outputs/bundle/release/app-release.aab \
+            "release-artifacts/Alkemio-Messenger-${TAG}-android.aab"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-android
+          path: |
+            release-artifacts/*.apk
+            release-artifacts/*.aab
+          if-no-files-found: error
+
   publish-release:
     name: Publish GitHub Release
-    needs: [prepare, release-macos, release-linux, release-windows]
+    needs: [prepare, release-macos, release-linux, release-windows, release-android]
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/download-artifact@v4
