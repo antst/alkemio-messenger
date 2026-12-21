@@ -49,6 +49,16 @@ Window {
         return docController.frames[idx].frameId || ""
     }
 
+    property string inlineEditElementId: ""
+    property string inlineEditInitialText: ""
+    property bool inlineEditCommitting: false
+
+    readonly property string bannerKey: docController ? docController.banner : ""
+    readonly property bool bannerIsDanger: bannerKey === "documentDeleted" || bannerKey === "unavailable" ||
+                                           bannerKey === "editsNotSaved" || bannerKey === "sizeLimit" ||
+                                           bannerKey === "contentRefused" || bannerKey === "accessChangedWithLocalEdits"
+    readonly property color swatchOutlineColor: ClarityTokens.dark ? "#9AA3AD" : "#6B7280"
+
     function isStyleMixed(field) {
         return styleMixed && styleMixed.indexOf(field) >= 0
     }
@@ -58,18 +68,30 @@ Window {
                        (docController.saveState === "saving" || docController.saveState === "unconfirmed"))
     }
 
+    function commitOrCancelInlineText() {
+        if (!docController || !docController.hasTextEdit || inlineEditCommitting) return
+        inlineEditCommitting = true
+        const elId = inlineEditElementId || (docController.activeTextEdit ? (docController.activeTextEdit.elementId || "") : "")
+        if (elId.length > 0 && inlineTextEdit.text !== inlineEditInitialText) {
+            docController.commitTextEdit(elId, inlineTextEdit.text)
+        } else {
+            docController.cancelTextEdit()
+        }
+        inlineEditCommitting = false
+    }
+
     readonly property string statusLabel: {
         if (!docController) return ClarityStrings.docStatusConnecting
-        if (docController.closingBlocked || docController.banner === "documentDeleted" || docController.banner === "unavailable") {
+        if (docController.closingBlocked || bannerKey === "documentDeleted" || bannerKey === "unavailable") {
             return ClarityStrings.docStatusProblem
-        }
-        if (!isEditable || docController.banner === "singleEditor" || docController.banner === "noEditPermission") {
-            return ClarityStrings.boardViewOnly
         }
         if (docController.phase === "connecting") return ClarityStrings.docStatusConnecting
         if (docController.phase === "loading") return ClarityStrings.docStatusLoading
         if (docController.phase === "reconnecting") return ClarityStrings.docStatusReconnecting
         if (docController.phase === "offline") return ClarityStrings.docStatusOffline
+        if (docController.viewOnly || bannerKey === "singleEditor" || bannerKey === "noEditPermission") {
+            return ClarityStrings.boardViewOnly
+        }
         if (docController.saveState === "delayed") return ClarityStrings.docStatusSaveDelayed
         if (isDrainingUnsaved()) return ClarityStrings.docStatusSaving
         return ClarityStrings.docStatusSaved
@@ -77,16 +99,16 @@ Window {
 
     readonly property string statusIcon: {
         if (!docController) return ClarityIcons.statusRefresh
-        if (docController.closingBlocked || docController.banner === "documentDeleted" || docController.banner === "unavailable") {
+        if (docController.closingBlocked || bannerKey === "documentDeleted" || bannerKey === "unavailable") {
             return ClarityIcons.statusAlert
-        }
-        if (!isEditable || docController.banner === "singleEditor" || docController.banner === "noEditPermission") {
-            return ClarityIcons.docViewOnly
         }
         if (docController.phase === "connecting" || docController.phase === "loading" || docController.phase === "reconnecting") {
             return ClarityIcons.statusRefresh
         }
         if (docController.phase === "offline") return ClarityIcons.docOffline
+        if (docController.viewOnly || bannerKey === "singleEditor" || bannerKey === "noEditPermission") {
+            return ClarityIcons.docViewOnly
+        }
         if (docController.saveState === "delayed") return ClarityIcons.docSaveDelayed
         if (isDrainingUnsaved()) return ClarityIcons.docSaving
         return ClarityIcons.docSaved
@@ -94,7 +116,7 @@ Window {
 
     readonly property color statusColor: {
         if (!docController) return ClarityTokens.textSecondary
-        if (docController.closingBlocked || docController.banner === "documentDeleted" || docController.banner === "unavailable") {
+        if (docController.closingBlocked || bannerKey === "documentDeleted" || bannerKey === "unavailable") {
             return ClarityTokens.danger
         }
         if (docController.phase === "offline" || docController.saveState === "delayed") {
@@ -105,7 +127,7 @@ Window {
 
     readonly property string bannerText: {
         if (!docController) return ""
-        switch (docController.banner) {
+        switch (bannerKey) {
         case "documentDeleted": return ClarityStrings.docBannerDeleted
         case "unavailable": return ClarityStrings.docBannerUnavailable
         case "editsNotSaved": return ClarityStrings.docBannerNotSaved
@@ -124,6 +146,15 @@ Window {
     onActiveChanged: {
         if (active && docController) {
             docController.refreshDocumentInfo()
+        } else if (!active) {
+            boardCanvas.setSpacePanActive(false)
+            boardCanvas.cancelActivePointer()
+        }
+    }
+
+    onIsEditableChanged: {
+        if (!isEditable && docController && docController.hasTextEdit) {
+            docController.cancelTextEdit()
         }
     }
 
@@ -133,6 +164,7 @@ Window {
             unsavedBoardDialog.open()
             return
         }
+        boardCanvas.cancelActivePointer()
         if (appController && documentId.length > 0) {
             appController.closeDocumentWindow(documentId)
         }
@@ -157,20 +189,26 @@ Window {
     Connections {
         target: root.docController
         ignoreUnknownSignals: true
+        function onTextEditSessionStarted(elementId, initialText) {
+            if (!root.isEditable) return
+            root.inlineEditElementId = elementId
+            root.inlineEditInitialText = initialText
+            inlineTextEdit.text = initialText
+            inlineTextEdit.forceActiveFocus()
+            inlineTextEdit.selectAll()
+        }
         function onTextEditChanged() {
-            if (root.docController && root.docController.hasTextEdit) {
-                const te = root.docController.activeTextEdit
-                inlineTextEdit.text = te.text || ""
-                inlineTextEdit.forceActiveFocus()
-                inlineTextEdit.selectAll()
+            if (!root.docController || !root.docController.hasTextEdit) {
+                root.inlineEditElementId = ""
+                root.inlineEditInitialText = ""
             }
         }
     }
 
     // ---- Window-scoped `board` viewer commands (`Qt.WindowShortcut`) ----
-    Shortcut { sequences: [ClarityCommands.chord_boardZoomIn, "Ctrl+="]; context: Qt.WindowShortcut; onActivated: boardCanvas.zoomIn() }
-    Shortcut { sequence: ClarityCommands.chord_boardZoomOut; context: Qt.WindowShortcut; onActivated: boardCanvas.zoomOut() }
-    Shortcut { sequence: ClarityCommands.chord_boardZoomReset; context: Qt.WindowShortcut; onActivated: boardCanvas.resetZoom() }
+    Shortcut { sequences: [ClarityCommands.chord_boardZoomIn, "Ctrl+="]; context: Qt.WindowShortcut; enabled: root.boardShortcutsEnabled; onActivated: boardCanvas.zoomIn() }
+    Shortcut { sequence: ClarityCommands.chord_boardZoomOut; context: Qt.WindowShortcut; enabled: root.boardShortcutsEnabled; onActivated: boardCanvas.zoomOut() }
+    Shortcut { sequence: ClarityCommands.chord_boardZoomReset; context: Qt.WindowShortcut; enabled: root.boardShortcutsEnabled; onActivated: boardCanvas.resetZoom() }
     Shortcut {
         sequence: ClarityCommands.chord_boardZoomFit
         context: Qt.WindowShortcut
@@ -349,9 +387,10 @@ Window {
                     }
                 }
 
-                // Reactions Popover Button
+                // Reactions Popover Button (hidden in view-only mode)
                 ClarityButton {
                     objectName: "whiteboardReactionsBtn"
+                    visible: root.isEditable
                     variant: "icon"
                     iconSource: ClarityIcons.boardReaction
                     accessibleLabel: ClarityStrings.boardReactions
@@ -396,9 +435,10 @@ Window {
                     }
                 }
 
-                // Countdown Timer Pill / Popover
+                // Countdown Timer Pill / Popover (hidden in view-only unless an active timer is running; popover gated on isEditable)
                 Rectangle {
                     objectName: "whiteboardTimerPill"
+                    visible: root.isEditable || Boolean(root.activeTimer && root.activeTimer.active)
                     radius: ClarityTokens.radius_capsule
                     color: (root.activeTimer && root.activeTimer.active) ? ClarityTokens.surfaceSelected : (timerArea.containsMouse ? ClarityTokens.surfaceHover : "transparent")
                     border.width: (root.activeTimer && root.activeTimer.active) ? Clarity.hairline(Screen.devicePixelRatio) : 0
@@ -432,11 +472,12 @@ Window {
                     MouseArea {
                         id: timerArea
                         anchors.fill: parent
-                        hoverEnabled: true
-                        cursorShape: Qt.PointingHandCursor
+                        enabled: root.isEditable
+                        hoverEnabled: root.isEditable
+                        cursorShape: root.isEditable ? Qt.PointingHandCursor : Qt.ArrowCursor
                         Accessible.role: Accessible.Button
                         Accessible.name: ClarityStrings.boardTimer
-                        onClicked: timerPopover.open()
+                        onClicked: if (root.isEditable) timerPopover.open()
                     }
 
                     Popup {
@@ -848,22 +889,28 @@ Window {
                         MenuSeparator {}
 
                         MenuItem {
+                            id: gridMenuItem
                             text: ClarityStrings.boardViewGrid
                             checkable: true
                             checked: boardCanvas.showGrid
                             onTriggered: {
                                 if (root.isEditable && root.docController) root.docController.sendSimpleCommand("toggleGrid")
-                                else boardCanvas.showGrid = checked
+                                else boardCanvas.showGrid = !boardCanvas.showGrid
+                                gridMenuItem.checked = Qt.binding(function() { return boardCanvas.showGrid })
                             }
                         }
 
                         MenuItem {
+                            id: snapMenuItem
                             visible: root.isEditable
                             height: visible ? implicitHeight : 0
                             text: ClarityStrings.boardViewSnap
                             checkable: true
                             checked: Boolean(root.docController && root.docController.snapEnabled)
-                            onTriggered: if (root.docController) root.docController.sendSimpleCommand("toggleSnap")
+                            onTriggered: {
+                                if (root.docController) root.docController.sendSimpleCommand("toggleSnap")
+                                snapMenuItem.checked = Qt.binding(function() { return Boolean(root.docController && root.docController.snapEnabled) })
+                            }
                         }
 
                         MenuSeparator {}
@@ -896,11 +943,12 @@ Window {
             }
         }
 
-        // Inline Status / Recovery Banner
+        // Single Inline Recovery Banner (mirrors DocumentWindow.qml spec §1.6 action matrix)
         Rectangle {
+            objectName: "whiteboardRecoveryBanner"
             visible: root.bannerText.length > 0
             Layout.fillWidth: true
-            Layout.preferredHeight: 38
+            Layout.preferredHeight: ClarityTokens.layout_docBannerHeight
             color: ClarityTokens.surfaceRaised
 
             RowLayout {
@@ -912,7 +960,7 @@ Window {
                 ClarityIcon {
                     iconUrl: ClarityIcons.statusAlert
                     size: 15
-                    color: ClarityTokens.warning
+                    color: root.bannerIsDanger ? ClarityTokens.danger : ClarityTokens.warning
                 }
 
                 Text {
@@ -924,10 +972,73 @@ Window {
                 }
 
                 ClarityButton {
-                    variant: "secondary"
+                    objectName: "boardBannerExportBtn"
+                    visible: root.bannerKey === "documentDeleted" || root.bannerKey === "editsNotSaved" ||
+                             root.bannerKey === "sizeLimit" || root.bannerKey === "accessChangedWithLocalEdits"
+                    variant: "ghost"
+                    implicitHeight: 26
+                    text: ClarityStrings.docActionExportMine
+                    onClicked: root.exportExcalidrawInteractive()
+                }
+
+                ClarityButton {
+                    objectName: "boardBannerReloadBtn"
+                    visible: root.bannerKey === "editsNotSaved" || root.bannerKey === "sizeLimit" ||
+                             root.bannerKey === "contentRefused"
+                    variant: "ghost"
+                    implicitHeight: 26
+                    text: ClarityStrings.docActionReloadSaved
+                    onClicked: if (root.docController) root.docController.reloadSaved()
+                }
+
+                ClarityButton {
+                    objectName: "boardBannerBrowserBtn"
+                    visible: root.bannerKey === "unavailable" &&
+                             Boolean(root.docController && root.docController.browserUrl &&
+                                     /^https?:\/\//i.test(root.docController.browserUrl))
+                    variant: "ghost"
+                    implicitHeight: 26
+                    text: ClarityStrings.docOpenInBrowser
+                    onClicked: if (root.docController) root.docController.openInBrowser()
+                }
+
+                ClarityButton {
+                    objectName: "boardBannerTryAgainBtn"
+                    visible: root.bannerKey === "singleEditor"
+                    variant: "ghost"
                     implicitHeight: 26
                     text: ClarityStrings.docActionTryAgain
                     onClicked: if (root.docController) root.docController.retry()
+                }
+
+                ClarityButton {
+                    objectName: "boardBannerRetryNowBtn"
+                    visible: root.bannerKey === "roomFull"
+                    variant: "ghost"
+                    implicitHeight: 26
+                    text: ClarityStrings.docActionRetryNow
+                    onClicked: if (root.docController) root.docController.retry()
+                }
+
+                ClarityButton {
+                    objectName: "boardBannerDiscardBtn"
+                    visible: root.bannerKey === "accessChangedWithLocalEdits"
+                    variant: "ghost"
+                    implicitHeight: 26
+                    text: ClarityStrings.docActionDiscard
+                    onClicked: if (root.docController) root.docController.reloadSaved()
+                }
+
+                ClarityButton {
+                    objectName: "boardBannerCloseBtn"
+                    visible: root.bannerKey === "documentDeleted" || root.bannerKey === "unavailable"
+                    variant: "ghost"
+                    implicitHeight: 26
+                    text: ClarityStrings.inspectorClose
+                    onClicked: {
+                        root.forceCloseApproved = true
+                        root.close()
+                    }
                 }
             }
 
@@ -968,6 +1079,7 @@ Window {
                 darkMode: ClarityTokens.dark
                 leftInset: styleInspectorCard.visible ? (styleInspectorCard.width + 20) : 0
                 topInset: toolPalette.visible ? 44 : 0
+                onBeforeCanvasPointerDown: root.commitOrCancelInlineText()
             }
 
             // 1. Single Floating Tool Palette (centered 8 px below 52 px header; hidden when view-only)
@@ -1139,15 +1251,34 @@ Window {
                             }
 
                             Row {
-                                spacing: 5
+                                spacing: 3
                                 Repeater {
                                     model: ["#1A1D21", "#0B7285", "#2B6CB0", "#1F9D55", "#C77700", "#D92D20", "#7A4DD8"]
-                                    delegate: Rectangle {
+                                    delegate: Item {
                                         required property string modelData
-                                        width: 22; height: 22; radius: 6
-                                        color: modelData
-                                        border.width: (!root.isStyleMixed("strokeColor") && root.styleValues.strokeColor === modelData) ? 2 : 1
-                                        border.color: (!root.isStyleMixed("strokeColor") && root.styleValues.strokeColor === modelData) ? ClarityTokens.accent : ClarityTokens.separator
+                                        readonly property bool isSelected: !root.isStyleMixed("strokeColor") && root.styleValues.strokeColor === modelData
+                                        width: 26; height: 26
+
+                                        // Color-independent outer selection ring (textPrimary + 2 px panel gap)
+                                        Rectangle {
+                                            visible: parent.isSelected
+                                            anchors.fill: parent
+                                            radius: 8
+                                            color: "transparent"
+                                            border.width: 2
+                                            border.color: ClarityTokens.textPrimary
+                                        }
+
+                                        Rectangle {
+                                            anchors.centerIn: parent
+                                            width: parent.isSelected ? 18 : 22
+                                            height: parent.isSelected ? 18 : 22
+                                            radius: parent.isSelected ? 5 : 6
+                                            color: modelData
+                                            border.width: parent.isSelected ? 0 : 1.25
+                                            border.color: root.swatchOutlineColor
+                                        }
+
                                         MouseArea {
                                             anchors.fill: parent
                                             cursorShape: Qt.PointingHandCursor
@@ -1183,22 +1314,39 @@ Window {
                             }
 
                             Row {
-                                spacing: 5
+                                spacing: 3
                                 Repeater {
                                     model: ["transparent", "#E6F7FA", "#E8F7EE", "#FFF8E8", "#FDF2F2", "#F3EEFF", "#F1F3F6"]
-                                    delegate: Rectangle {
+                                    delegate: Item {
                                         required property string modelData
-                                        width: 22; height: 22; radius: 6
-                                        color: modelData === "transparent" ? ClarityTokens.surfaceCanvas : modelData
-                                        border.width: (!root.isStyleMixed("backgroundColor") && root.styleValues.backgroundColor === modelData) ? 2 : 1
-                                        border.color: (!root.isStyleMixed("backgroundColor") && root.styleValues.backgroundColor === modelData) ? ClarityTokens.accent : ClarityTokens.separator
+                                        readonly property bool isSelected: !root.isStyleMixed("backgroundColor") && root.styleValues.backgroundColor === modelData
+                                        width: 26; height: 26
 
                                         Rectangle {
-                                            visible: modelData === "transparent"
+                                            visible: parent.isSelected
+                                            anchors.fill: parent
+                                            radius: 8
+                                            color: "transparent"
+                                            border.width: 2
+                                            border.color: ClarityTokens.textPrimary
+                                        }
+
+                                        Rectangle {
                                             anchors.centerIn: parent
-                                            width: 16; height: 1.5
-                                            rotation: -45
-                                            color: ClarityTokens.danger
+                                            width: parent.isSelected ? 18 : 22
+                                            height: parent.isSelected ? 18 : 22
+                                            radius: parent.isSelected ? 5 : 6
+                                            color: modelData === "transparent" ? ClarityTokens.surfaceCanvas : modelData
+                                            border.width: parent.isSelected ? 0 : 1.25
+                                            border.color: root.swatchOutlineColor
+
+                                            Rectangle {
+                                                visible: modelData === "transparent"
+                                                anchors.centerIn: parent
+                                                width: parent.width - 6; height: 1.5
+                                                rotation: -45
+                                                color: ClarityTokens.danger
+                                            }
                                         }
 
                                         MouseArea {
@@ -1380,7 +1528,7 @@ Window {
                             }
                         }
 
-                        // Opacity
+                        // Opacity (Rust domain scale 0..100)
                         ColumnLayout {
                             Layout.fillWidth: true
                             spacing: ClarityTokens.space_s4
@@ -1395,9 +1543,10 @@ Window {
                                 }
                                 Item { Layout.fillWidth: true }
                                 Text {
+                                    objectName: "boardStyleOpacityValue"
                                     text: root.isStyleMixed("opacity")
                                           ? ClarityStrings.boardStyleMixed
-                                          : (Math.round((root.styleValues.opacity !== undefined ? root.styleValues.opacity : 1.0) * 100) + "%")
+                                          : (Math.round(root.styleValues.opacity !== undefined ? root.styleValues.opacity : 100) + "%")
                                     color: ClarityTokens.textSecondary
                                     font.pixelSize: ClarityTokens.fontSize_caption
                                 }
@@ -1407,15 +1556,16 @@ Window {
                                 Layout.fillWidth: true
                                 spacing: 4
                                 Repeater {
-                                    model: [0.25, 0.5, 0.75, 1.0]
+                                    model: [25, 50, 75, 100]
                                     delegate: ClarityButton {
-                                        required property real modelData
+                                        required property int modelData
+                                        readonly property real currentOp: root.styleValues.opacity !== undefined ? root.styleValues.opacity : 100
                                         Layout.fillWidth: true
-                                        variant: (!root.isStyleMixed("opacity") && Math.abs((root.styleValues.opacity || 1.0) - modelData) < 0.08) ? "secondary" : "ghost"
-                                        active: !root.isStyleMixed("opacity") && Math.abs((root.styleValues.opacity || 1.0) - modelData) < 0.08
+                                        variant: (!root.isStyleMixed("opacity") && Math.abs(currentOp - modelData) < 5) ? "secondary" : "ghost"
+                                        active: !root.isStyleMixed("opacity") && Math.abs(currentOp - modelData) < 5
                                         implicitWidth: 40
                                         implicitHeight: 26
-                                        text: Math.round(modelData * 100) + "%"
+                                        text: modelData + "%"
                                         onClicked: if (root.docController) root.docController.applyStylePatch({ opacity: modelData })
                                     }
                                 }
@@ -1661,17 +1811,18 @@ Window {
                 }
             }
 
-            // 3. Inline TextEdit Overlay positioned over active textEdit scene bounds
+            // 3. Inline TextEdit Overlay positioned reactively to camera pan/zoom & element angle
             Rectangle {
                 id: inlineTextOverlay
                 objectName: "whiteboardInlineTextOverlay"
-                visible: Boolean(root.docController && root.docController.hasTextEdit)
+                visible: Boolean(root.isEditable && root.docController && root.docController.hasTextEdit)
                 readonly property var te: (root.docController && root.docController.activeTextEdit) ? root.docController.activeTextEdit : ({})
-                readonly property point topLeft: boardCanvas.sceneToView(te.x || 0, te.y || 0)
-                x: topLeft.x
-                y: topLeft.y
+                x: (te.x || 0) * boardCanvas.zoom + boardCanvas.offsetX
+                y: (te.y || 0) * boardCanvas.zoom + boardCanvas.offsetY
                 width: Math.max(120, (te.width || 160) * boardCanvas.zoom)
                 height: Math.max(36, (te.height || 40) * boardCanvas.zoom)
+                rotation: (te.angle || 0) * 180.0 / Math.PI
+                transformOrigin: Item.Center
                 radius: ClarityTokens.radius_r4
                 color: Qt.rgba(1, 1, 1, 0.94)
                 border.width: 2
@@ -1688,6 +1839,12 @@ Window {
                     wrapMode: TextEdit.Wrap
                     selectByMouse: true
 
+                    onActiveFocusChanged: {
+                        if (!activeFocus && root.isEditable && root.docController && root.docController.hasTextEdit) {
+                            root.commitOrCancelInlineText()
+                        }
+                    }
+
                     Keys.onPressed: (ev) => {
                         if (ev.key === Qt.Key_Escape) {
                             ev.accepted = true
@@ -1695,8 +1852,11 @@ Window {
                         } else if ((ev.key === Qt.Key_Return || ev.key === Qt.Key_Enter) &&
                                    (ev.modifiers & Qt.ControlModifier)) {
                             ev.accepted = true
-                            if (root.docController && inlineTextOverlay.te.elementId) {
-                                root.docController.commitTextEdit(inlineTextOverlay.te.elementId, inlineTextEdit.text)
+                            const elId = root.inlineEditElementId || inlineTextOverlay.te.elementId || ""
+                            if (root.docController && elId.length > 0) {
+                                root.inlineEditCommitting = true
+                                root.docController.commitTextEdit(elId, inlineTextEdit.text)
+                                root.inlineEditCommitting = false
                             }
                         }
                     }
@@ -1858,29 +2018,42 @@ Window {
     // Unsaved-close confirmation ONLY on unsaveable error banners (matches DocumentWindow.qml)
     ClarityDialog {
         id: unsavedBoardDialog
-        width: 400
+        objectName: "whiteboardUnsavedDialog"
+        width: 440
         title: ClarityStrings.docUnsavedTitle
 
-        Column {
+        ColumnLayout {
             width: parent.width
             spacing: ClarityTokens.space_s16
 
             Text {
-                width: parent.width
+                Layout.fillWidth: true
                 text: ClarityStrings.docUnsavedBody
                 color: ClarityTokens.textSecondary
                 font.pixelSize: ClarityTokens.fontSize_bodySmall
                 wrapMode: Text.Wrap
             }
 
-            Row {
-                anchors.right: parent.right
+            RowLayout {
+                Layout.fillWidth: true
                 spacing: ClarityTokens.space_s8
+
+                Item { Layout.fillWidth: true }
 
                 ClarityButton {
                     variant: "secondary"
                     text: ClarityStrings.docActionKeepOpen
                     onClicked: unsavedBoardDialog.close()
+                }
+
+                ClarityButton {
+                    objectName: "unsavedBoardExportBtn"
+                    variant: "secondary"
+                    text: ClarityStrings.docActionExportMine
+                    onClicked: {
+                        unsavedBoardDialog.close()
+                        root.exportExcalidrawInteractive()
+                    }
                 }
 
                 ClarityButton {

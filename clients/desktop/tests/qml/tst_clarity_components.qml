@@ -1310,7 +1310,7 @@ Item {
                     property bool gridEnabled: false
                     property bool snapEnabled: true
                     property string cursorKind: "default"
-                    property var styleValues: ({ strokeColor: "#1A1D21", backgroundColor: "#E6F7FA", fillStyle: "solid", strokeWidth: 2, strokeStyle: "solid", roughness: 1, rounded: true, opacity: 1.0, arrowType: "curved", endArrowhead: "arrow", fontSize: 20, fontFamily: 2, textAlign: "left" })
+                    property var styleValues: ({ strokeColor: "#1A1D21", backgroundColor: "#E6F7FA", fillStyle: "solid", strokeWidth: 2, strokeStyle: "solid", roughness: 1, rounded: true, opacity: 100, arrowType: "curved", endArrowhead: "arrow", fontSize: 20, fontFamily: 2, textAlign: "left" })
                     property var styleMixedFields: []
                     property bool showStyleInspector: false
                     property bool hasTextEdit: false
@@ -1350,6 +1350,7 @@ Item {
                     function openInBrowser() {}
                     function copyLinkToClipboard() {}
                     function retry() {}
+                    function reloadSaved() {}
                 }
             `, testRoot)
 
@@ -1366,10 +1367,15 @@ Item {
                 const hdrTitle = findChild(win.contentItem, "whiteboardHeaderTitle")
                 const statusPill = findChild(win.contentItem, "whiteboardStatusPill")
                 const statusText = findChild(win.contentItem, "whiteboardStatusText")
+                const reactionsBtn = findChild(win.contentItem, "whiteboardReactionsBtn")
                 const toolPalette = findChild(win.contentItem, "whiteboardToolPalette")
                 const styleInspector = findChild(win.contentItem, "whiteboardStyleInspector")
                 const mixedStroke = findChild(win.contentItem, "boardStyleMixedStroke")
                 const mixedFill = findChild(win.contentItem, "boardStyleMixedFill")
+                const opacityValue = findChild(win.contentItem, "boardStyleOpacityValue")
+                const bannerExportBtn = findChild(win.contentItem, "boardBannerExportBtn")
+                const bannerReloadBtn = findChild(win.contentItem, "boardBannerReloadBtn")
+                const bannerTryAgainBtn = findChild(win.contentItem, "boardBannerTryAgainBtn")
                 const textOverlay = findChild(win.contentItem, "whiteboardInlineTextOverlay")
                 const timerText = findChild(win.contentItem, "whiteboardTimerText")
                 const canvas = findChild(win.contentItem, "whiteboardCanvas")
@@ -1384,16 +1390,27 @@ Item {
                 compare(hdrTitle.text, "Circular Mobility System Map")
                 compare(timerText.text, "04:32")
 
-                // 1. Read-only mode hides edit chrome and shows "View only"
+                // 1. Connecting state shows "Connecting…" (NEVER "View only")
+                mockBoardCtrl.phase = "connecting"
+                mockBoardCtrl.viewOnly = false
+                mockBoardCtrl.editable = false
+                compare(statusText.text, ClarityStrings.docStatusConnecting)
+
+                // 2. Read-only mode hides edit chrome + Reactions button and shows "View only"
+                mockBoardCtrl.phase = "live"
+                mockBoardCtrl.viewOnly = true
+                mockBoardCtrl.editable = false
                 compare(statusText.text, ClarityStrings.boardViewOnly)
                 compare(toolPalette.visible, false)
                 compare(styleInspector.visible, false)
+                compare(reactionsBtn.visible, false)
 
-                // 2. Writable mode shows calm "Saved" pill, single floating Tool Palette, contextual Style Inspector
+                // 3. Writable mode shows calm "Saved" pill, Reactions, single floating Tool Palette, contextual Style Inspector
                 mockBoardCtrl.editable = true
                 mockBoardCtrl.viewOnly = false
                 compare(statusText.text, ClarityStrings.docStatusSaved)
                 compare(toolPalette.visible, true)
+                compare(reactionsBtn.visible, true)
                 compare(styleInspector.visible, false)
 
                 rectBtn.clicked()
@@ -1401,17 +1418,31 @@ Item {
                 lockBtn.clicked()
                 compare(mockBoardCtrl.toolLockToggleCount, 1)
 
-                // 3. Multi-selection surfaces Style Inspector + "Mixed" badges
+                // 4. Multi-selection surfaces Style Inspector + "Mixed" badges + 0..100 opacity scale (including 0%)
                 mockBoardCtrl.selectionCount = 3
                 mockBoardCtrl.showStyleInspector = true
                 mockBoardCtrl.styleMixedFields = ["strokeColor", "backgroundColor"]
                 compare(styleInspector.visible, true)
                 compare(mixedStroke.visible, true)
                 compare(mixedFill.visible, true)
+                compare(opacityValue.text, "100%")
+                mockBoardCtrl.styleValues = { strokeColor: "#1A1D21", backgroundColor: "#E6F7FA", fillStyle: "solid", strokeWidth: 2, strokeStyle: "solid", roughness: 1, rounded: true, opacity: 0, arrowType: "curved", endArrowhead: "arrow", fontSize: 20, fontFamily: 2, textAlign: "left" }
+                compare(opacityValue.text, "0%")
 
-                // 4. Inline TextEdit overlay appears when hasTextEdit is active
+                // 5. Banner action matrix: editsNotSaved shows Export + Reload (no Try Again); journalRestored shows 0 buttons
+                mockBoardCtrl.banner = "editsNotSaved"
+                compare(bannerExportBtn.visible, true)
+                compare(bannerReloadBtn.visible, true)
+                compare(bannerTryAgainBtn.visible, false)
+                mockBoardCtrl.banner = "journalRestored"
+                compare(bannerExportBtn.visible, false)
+                compare(bannerReloadBtn.visible, false)
+                compare(bannerTryAgainBtn.visible, false)
+                mockBoardCtrl.banner = ""
+
+                // 6. Inline TextEdit overlay appears when editable && hasTextEdit
                 compare(textOverlay.visible, false)
-                mockBoardCtrl.activeTextEdit = { elementId: "el-t1", text: "Hello", x: 100, y: 120, width: 160, height: 40, fontSize: 18 }
+                mockBoardCtrl.activeTextEdit = { elementId: "el-t1", text: "Hello", x: 100, y: 120, width: 160, height: 40, fontSize: 18, angle: 0 }
                 mockBoardCtrl.hasTextEdit = true
                 compare(textOverlay.visible, true)
 

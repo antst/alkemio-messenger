@@ -235,9 +235,41 @@ void WhiteboardDocumentController::applyFrame(const BoardFrameDto &frame) {
     }
 
     bool textEditDirty = false;
-    if (frame.textEdit.has_value()) {
-        m_activeTextEdit = frame.textEdit;
-        textEditDirty = true;
+    bool textEditStarted = false;
+    QString startedElementId;
+    QString startedInitialText;
+    if (!editable()) {
+        if (m_activeTextEdit.has_value()) {
+            m_activeTextEdit.reset();
+            textEditDirty = true;
+        }
+    } else if (frame.textEdit.has_value()) {
+        const auto &next = *frame.textEdit;
+        const bool wasActive = m_activeTextEdit.has_value();
+        const bool idChanged = !wasActive || m_activeTextEdit->elementId != next.elementId;
+        const bool geomChanged =
+            !wasActive ||
+            m_activeTextEdit->containerId != next.containerId ||
+            !qFuzzyCompare(m_activeTextEdit->bounds.x + 1.0, next.bounds.x + 1.0) ||
+            !qFuzzyCompare(m_activeTextEdit->bounds.y + 1.0, next.bounds.y + 1.0) ||
+            !qFuzzyCompare(m_activeTextEdit->bounds.width + 1.0, next.bounds.width + 1.0) ||
+            !qFuzzyCompare(m_activeTextEdit->bounds.height + 1.0, next.bounds.height + 1.0) ||
+            !qFuzzyCompare(m_activeTextEdit->angle + 1.0, next.angle + 1.0) ||
+            m_activeTextEdit->fontFamily != next.fontFamily ||
+            !qFuzzyCompare(m_activeTextEdit->fontSize + 1.0, next.fontSize + 1.0);
+        if (idChanged) {
+            m_activeTextEdit = next;
+            textEditDirty = true;
+            textEditStarted = true;
+            startedElementId = next.elementId;
+            startedInitialText = next.text;
+        } else if (geomChanged) {
+            // Preserve the initial text seed while updating geometry/rotation reactively
+            const QString preservedText = m_activeTextEdit->text;
+            m_activeTextEdit = next;
+            m_activeTextEdit->text = preservedText;
+            textEditDirty = true;
+        }
     } else if (m_activeTextEdit.has_value() && (frame.full || frame.ui.has_value())) {
         m_activeTextEdit.reset();
         textEditDirty = true;
@@ -298,6 +330,9 @@ void WhiteboardDocumentController::applyFrame(const BoardFrameDto &frame) {
     }
     if (textEditDirty) {
         emit textEditChanged();
+    }
+    if (textEditStarted) {
+        emit textEditSessionStarted(startedElementId, startedInitialText);
     }
     if (frame.cameraFitRect.has_value() && frame.cameraFitRect->isValid()) {
         emit cameraFitRequested(frame.cameraFitRect->x, frame.cameraFitRect->y,
@@ -442,7 +477,7 @@ QVariantMap WhiteboardDocumentController::styleValuesVariant() const {
         {QStringLiteral("fillStyle"), v.fillStyle.value_or(QStringLiteral("solid"))},
         {QStringLiteral("roughness"), v.roughness.value_or(1.0)},
         {QStringLiteral("rounded"), v.rounded.value_or(true)},
-        {QStringLiteral("opacity"), v.opacity.value_or(1.0)},
+        {QStringLiteral("opacity"), v.opacity.value_or(100.0)},
         {QStringLiteral("fontFamily"), static_cast<int>(v.fontFamily.value_or(2))},
         {QStringLiteral("fontSize"), v.fontSize.value_or(16.0)},
         {QStringLiteral("textAlign"), v.textAlign.value_or(QStringLiteral("left"))},
@@ -631,17 +666,21 @@ void WhiteboardDocumentController::uploadBoardImageFromFile(const QString &fileP
         QFile f(path);
         if (!f.open(QIODevice::ReadOnly)) {
             QMetaObject::invokeMethod(self, [self]() {
-                if (self) self->showToast(QStringLiteral("Couldn't upload the image."));
+                if (self) self->showToast(QStringLiteral("Couldn't load the image."));
             }, Qt::QueuedConnection);
             return;
         }
         const QByteArray bytes = f.readAll();
         QImageReader reader(path);
         const QSize sz = reader.size();
-        const double w = sz.isValid() ? static_cast<double>(qMin(sz.width(), 480)) : 280.0;
-        const double h = sz.isValid() && sz.width() > 0
-                             ? (w * static_cast<double>(sz.height()) / static_cast<double>(sz.width()))
-                             : 200.0;
+        if (!reader.canRead() || !sz.isValid() || sz.width() <= 0 || sz.height() <= 0) {
+            QMetaObject::invokeMethod(self, [self]() {
+                if (self) self->showToast(QStringLiteral("Couldn't load the image."));
+            }, Qt::QueuedConnection);
+            return;
+        }
+        const double w = static_cast<double>(qMin(sz.width(), 480));
+        const double h = w * static_cast<double>(sz.height()) / static_cast<double>(sz.width());
         const QMimeDatabase mimeDb;
         const QString mime = mimeDb.mimeTypeForFile(path).name();
         const QString filename = QFileInfo(path).fileName();
@@ -893,6 +932,27 @@ void WhiteboardDocumentController::retry() {
     }
     (void)m_session->retry();
     pullFrame(/*forceFull=*/true);
+}
+
+void WhiteboardDocumentController::reloadSaved() {
+    m_viewportTimer.stop();
+    m_pointerTimer.stop();
+    if (m_session) {
+        (void)m_session->closeWindow();
+        m_session.reset();
+    }
+    const bool hadTextEdit = m_activeTextEdit.has_value();
+    m_activeTextEdit.reset();
+    m_loading = true;
+    m_status.phase = QStringLiteral("connecting");
+    m_status.banner.clear();
+    m_status.hasUnsavedEdits = false;
+    emit sessionChanged();
+    emit statusChanged();
+    if (hadTextEdit) {
+        emit textEditChanged();
+    }
+    emit reopenRequested();
 }
 
 void WhiteboardDocumentController::refreshDocumentInfo() {

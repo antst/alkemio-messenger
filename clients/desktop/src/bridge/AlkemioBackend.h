@@ -109,6 +109,10 @@ public:
     virtual BackendResult<Unit> closeWindow() = 0;
     virtual int parkCountForTest() const { return 0; }
     virtual void pushDeltaForTest(const BoardFrameDto & /*delta*/) {}
+    virtual BoardPointDto lastPointerWorldPointForTest() const { return {}; }
+    virtual int pointerCancelCountForTest() const { return 0; }
+    virtual void setSimulatedStatusForTest(const CollabStatusDto & /*status*/) {}
+    virtual void simulateRemoteCursorTickForTest() {}
 };
 
 /// Abstract backend interface mirrored directly from `alkemio-ffi`'s `AlkemioClient`.

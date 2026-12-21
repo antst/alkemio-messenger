@@ -53,6 +53,17 @@ WhiteboardCanvasItem::WhiteboardCanvasItem(QQuickItem *parent) : QQuickPaintedIt
     setAcceptHoverEvents(true);
     setClip(true);
     setCursor(Qt::OpenHandCursor);
+
+    // Send a single hover camera sync after local wheel zoom settles so rotate/handle hit-tests match zoom
+    m_zoomHoverSyncTimer.setInterval(120);
+    m_zoomHoverSyncTimer.setSingleShot(true);
+    connect(&m_zoomHoverSyncTimer, &QTimer::timeout, this, [this]() {
+        if (!m_controller || !m_controller->editable() || m_editingPointerDown || m_dragging) {
+            return;
+        }
+        const QPointF pos = m_hasHoverPos ? m_lastHoverViewPos : QPointF(width() * 0.5, height() * 0.5);
+        dispatchPointerSample(pos, QStringLiteral("hover"), Qt::NoModifier, 0);
+    });
 }
 
 void WhiteboardCanvasItem::setDocController(QObject *obj) {
@@ -60,6 +71,8 @@ void WhiteboardCanvasItem::setDocController(QObject *obj) {
     if (m_controller == ctrl) {
         return;
     }
+    cancelActivePointer();
+    m_zoomHoverSyncTimer.stop();
     if (m_controller) {
         disconnect(m_controller, nullptr, this, nullptr);
     }
@@ -74,6 +87,12 @@ void WhiteboardCanvasItem::setDocController(QObject *obj) {
         });
         connect(m_controller, &alkemio::bridge::WhiteboardDocumentController::overlayChanged, this, [this]() {
             update();
+        });
+        connect(m_controller, &alkemio::bridge::WhiteboardDocumentController::statusChanged, this, [this]() {
+            if (m_controller && !m_controller->editable()) {
+                cancelActivePointer();
+            }
+            syncCursorFromUi();
         });
         connect(m_controller, &alkemio::bridge::WhiteboardDocumentController::uiStateChanged, this, [this]() {
             if (m_controller) {
@@ -264,6 +283,20 @@ void WhiteboardCanvasItem::setSpacePanActive(bool active) {
     syncCursorFromUi();
 }
 
+void WhiteboardCanvasItem::cancelActivePointer() {
+    const bool wasEditing = m_editingPointerDown;
+    const bool wasDragging = m_dragging;
+    m_editingPointerDown = false;
+    m_dragging = false;
+    if (wasEditing && m_controller) {
+        dispatchPointerSample(m_lastEditViewPos, QStringLiteral("cancel"), Qt::NoModifier, 0,
+                              QStringLiteral("mouse"), 0.0);
+    }
+    if (wasEditing || wasDragging) {
+        syncCursorFromUi();
+    }
+}
+
 bool WhiteboardCanvasItem::shouldUseLocalPan(Qt::MouseButton button) const {
     if (button == Qt::MiddleButton || m_spacePan) {
         return true;
@@ -291,11 +324,10 @@ void WhiteboardCanvasItem::dispatchPointerSample(const QPointF &viewPos,
     if (!m_controller || m_zoom <= 0.0) {
         return;
     }
+    // Rust `Editor::to_world` computes `camera.origin + sample.position / camera.zoom`,
+    // so send view-local coordinates verbatim alongside `currentCamera()`.
     alkemio::bridge::BoardPointerSampleDto sample;
-    sample.position = alkemio::bridge::BoardPointDto{
-        (viewPos.x() - m_offsetX) / m_zoom,
-        (viewPos.y() - m_offsetY) / m_zoom,
-    };
+    sample.position = alkemio::bridge::BoardPointDto{viewPos.x(), viewPos.y()};
     sample.phase = phase;
     sample.device = device;
     sample.shift = (mods & Qt::ShiftModifier) != 0;
@@ -345,6 +377,15 @@ void WhiteboardCanvasItem::geometryChange(const QRectF &newGeometry, const QRect
     }
 }
 
+void WhiteboardCanvasItem::itemChange(ItemChange change, const ItemChangeData &value) {
+    QQuickPaintedItem::itemChange(change, value);
+    if ((change == ItemVisibleHasChanged && !value.boolValue) ||
+        (change == ItemEnabledHasChanged && !value.boolValue)) {
+        m_spacePan = false;
+        cancelActivePointer();
+    }
+}
+
 void WhiteboardCanvasItem::wheelEvent(QWheelEvent *event) {
     if (!event) {
         return;
@@ -362,7 +403,12 @@ void WhiteboardCanvasItem::wheelEvent(QWheelEvent *event) {
         const double steps = static_cast<double>(angle.y()) / 120.0;
         const double factor = std::pow(1.14, steps);
         const QPointF pos = event->position();
+        m_lastHoverViewPos = pos;
+        m_hasHoverPos = true;
         zoomAroundPoint(factor, pos.x(), pos.y());
+        if (m_controller && m_controller->editable()) {
+            m_zoomHoverSyncTimer.start();
+        }
     } else if (!numPixels.isNull()) {
         panBy(numPixels.x(), numPixels.y());
     } else if (!angle.isNull()) {
@@ -379,6 +425,9 @@ void WhiteboardCanvasItem::mousePressEvent(QMouseEvent *event) {
     if (!event) {
         return;
     }
+    if (m_controller && m_controller->hasTextEdit()) {
+        emit beforeCanvasPointerDown();
+    }
     if (shouldUseLocalPan(event->button())) {
         if (event->button() == Qt::LeftButton || event->button() == Qt::MiddleButton) {
             m_dragging = true;
@@ -392,6 +441,7 @@ void WhiteboardCanvasItem::mousePressEvent(QMouseEvent *event) {
         }
     } else if (event->button() == Qt::LeftButton) {
         m_editingPointerDown = true;
+        m_lastEditViewPos = event->position();
         if (m_controller) {
             m_controller->stopFollowing();
         }
@@ -406,7 +456,15 @@ void WhiteboardCanvasItem::mouseDoubleClickEvent(QMouseEvent *event) {
     if (!event) {
         return;
     }
+    if (m_controller && m_controller->hasTextEdit()) {
+        emit beforeCanvasPointerDown();
+    }
     if (!shouldUseLocalPan(event->button()) && event->button() == Qt::LeftButton) {
+        if (m_editingPointerDown) {
+            cancelActivePointer();
+        }
+        m_editingPointerDown = true;
+        m_lastEditViewPos = event->position();
         dispatchPointerSample(event->position(), QStringLiteral("down"), event->modifiers(), 2);
         event->accept();
         return;
@@ -423,6 +481,7 @@ void WhiteboardCanvasItem::mouseMoveEvent(QMouseEvent *event) {
         return;
     }
     if (m_editingPointerDown && event) {
+        m_lastEditViewPos = event->position();
         dispatchPointerSample(event->position(), QStringLiteral("move"), event->modifiers(), 1);
         event->accept();
         return;
@@ -439,6 +498,7 @@ void WhiteboardCanvasItem::mouseReleaseEvent(QMouseEvent *event) {
     }
     if (m_editingPointerDown && event) {
         m_editingPointerDown = false;
+        m_lastEditViewPos = event->position();
         dispatchPointerSample(event->position(), QStringLiteral("up"), event->modifiers(), 1);
         event->accept();
         return;
@@ -446,9 +506,22 @@ void WhiteboardCanvasItem::mouseReleaseEvent(QMouseEvent *event) {
     QQuickPaintedItem::mouseReleaseEvent(event);
 }
 
+void WhiteboardCanvasItem::mouseUngrabEvent() {
+    cancelActivePointer();
+    QQuickPaintedItem::mouseUngrabEvent();
+}
+
+void WhiteboardCanvasItem::focusOutEvent(QFocusEvent *event) {
+    m_spacePan = false;
+    cancelActivePointer();
+    QQuickPaintedItem::focusOutEvent(event);
+}
+
 void WhiteboardCanvasItem::hoverMoveEvent(QHoverEvent *event) {
     if (m_controller && event && m_zoom > 0.0) {
         const QPointF pos = event->position();
+        m_lastHoverViewPos = pos;
+        m_hasHoverPos = true;
         const double sx = (pos.x() - m_offsetX) / m_zoom;
         const double sy = (pos.y() - m_offsetY) / m_zoom;
         const bool isLaser = m_controller->editable() &&
@@ -612,11 +685,11 @@ void WhiteboardCanvasItem::paintEditingChrome(QPainter &painter) const {
     const auto &ov = m_controller->overlay();
     const QColor accent(0x0B, 0x72, 0x85);
 
-    // 1. Snap alignment guides
+    // 1. Snap alignment guides (opaque #DC2626 1.5 px dashed -> 4.63:1 contrast on #F8FAFC)
     if (!ov.snapGuides.isEmpty()) {
         painter.save();
-        QPen guidePen(QColor(0xE0, 0x31, 0x31, 185), 1.0, Qt::DashLine);
-        guidePen.setDashPattern({4.0, 4.0});
+        QPen guidePen(QColor(0xDC, 0x26, 0x26), 1.5, Qt::DashLine);
+        guidePen.setDashPattern({5.0, 4.0});
         painter.setPen(guidePen);
         for (const auto &sg : ov.snapGuides) {
             painter.drawLine(sceneToView(sg.start.x, sg.start.y),
@@ -654,17 +727,24 @@ void WhiteboardCanvasItem::paintEditingChrome(QPainter &painter) const {
         painter.setPen(QPen(accent, 1.5));
         painter.setBrush(Qt::NoBrush);
         painter.drawRect(vr);
+        painter.restore();
 
-        // Draw connector stem to rotate handle when present
+        // Draw connector stem to rotate handle in unrotated view coordinates (avoiding double rotation)
         for (const auto &h : sb.handles) {
             if (h.kind == QLatin1String("rotate")) {
+                const QPointF center = vr.center();
+                const double halfH = vr.height() * 0.5;
+                const QPointF topCenter(
+                    center.x() + std::sin(sb.angle) * halfH,
+                    center.y() - std::cos(sb.angle) * halfH);
                 const QPointF rp = sceneToView(h.position.x, h.position.y);
+                painter.save();
                 painter.setPen(QPen(accent, 1.25));
-                painter.drawLine(QPointF(vr.center().x(), vr.top()), rp);
+                painter.drawLine(topCenter, rp);
+                painter.restore();
                 break;
             }
         }
-        painter.restore();
 
         // Draw constant screen-size handles at exact world handle positions
         painter.save();

@@ -4,6 +4,7 @@
 
 #include <QPointer>
 #include <QQuickPaintedItem>
+#include <QTimer>
 
 namespace alkemio::board {
 
@@ -55,6 +56,7 @@ public:
     Q_INVOKABLE QPointF sceneToView(double sx, double sy) const;
     Q_INVOKABLE QPointF viewCenterInScene() const;
     Q_INVOKABLE void setSpacePanActive(bool active);
+    Q_INVOKABLE void cancelActivePointer();
 
     void paint(QPainter *painter) override;
 
@@ -64,14 +66,18 @@ signals:
     void viewOptionsChanged();
     void cameraChanged();
     void insetsChanged();
+    void beforeCanvasPointerDown();
 
 protected:
     void geometryChange(const QRectF &newGeometry, const QRectF &oldGeometry) override;
+    void itemChange(ItemChange change, const ItemChangeData &value) override;
     void wheelEvent(QWheelEvent *event) override;
     void mousePressEvent(QMouseEvent *event) override;
     void mouseDoubleClickEvent(QMouseEvent *event) override;
     void mouseMoveEvent(QMouseEvent *event) override;
     void mouseReleaseEvent(QMouseEvent *event) override;
+    void mouseUngrabEvent() override;
+    void focusOutEvent(QFocusEvent *event) override;
     void hoverMoveEvent(QHoverEvent *event) override;
     void hoverLeaveEvent(QHoverEvent *event) override;
 
@@ -109,6 +115,10 @@ private:
     bool m_spacePan = false;
     bool m_editingPointerDown = false;
     QPointF m_lastDragPos;
+    QPointF m_lastEditViewPos;
+    QPointF m_lastHoverViewPos;
+    bool m_hasHoverPos = false;
+    QTimer m_zoomHoverSyncTimer;
 };
 
 /// Registers `WhiteboardCanvasItem` under `Alkemio.Board 1.0` for QML.

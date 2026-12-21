@@ -2536,16 +2536,26 @@ public:
     }
 
     BackendResult<Unit> pointerBatch(const QVector<BoardPointerSampleDto> &samples,
-                                     const BoardCameraDto & /*camera*/) override {
+                                     const BoardCameraDto &camera) override {
         m_pointerBatchCount += samples.size();
+        const double z = (std::isfinite(camera.zoom) && camera.zoom > 0.0) ? camera.zoom : 1.0;
         for (const auto &s : samples) {
+            const BoardPointDto world{
+                camera.origin.x + s.position.x / z,
+                camera.origin.y + s.position.y / z,
+            };
+            m_lastPointerWorldPoint = world;
+            if (s.phase == QLatin1String("cancel")) {
+                ++m_pointerCancelCount;
+                continue;
+            }
             if (s.phase == QLatin1String("down") && m_status.editable) {
                 if (m_ui.tool == QLatin1String("text")) {
                     m_activeTextEdit = BoardTextEditRequestDto{
                         .elementId = QStringLiteral("el-text-inline-1"),
                         .containerId = QString(),
                         .text = QStringLiteral("New label"),
-                        .bounds = BoardRectDto{s.position.x, s.position.y, 180.0, 44.0},
+                        .bounds = BoardRectDto{world.x, world.y, 180.0, 44.0},
                         .angle = 0.0,
                         .fontFamily = 2,
                         .fontSize = 16.0,
@@ -2561,8 +2571,8 @@ public:
                     BoardDrawItemDto shape;
                     shape.id = newId;
                     shape.epoch = m_rev + 1;
-                    shape.x = s.position.x;
-                    shape.y = s.position.y;
+                    shape.x = world.x;
+                    shape.y = world.y;
                     shape.width = 140.0;
                     shape.height = 80.0;
                     shape.bounds = BoardRectDto{shape.x, shape.y, shape.width, shape.height};
@@ -2603,8 +2613,10 @@ public:
             m_ui.selectionCount = 2;
             m_ui.locked = false;
             m_ui.grouped = false;
-            m_ui.style.mixedFields = {QStringLiteral("strokeColor"),
-                                      QStringLiteral("backgroundColor"),
+            // Uniform Teal stroke (#0B7285) while Fill & Fill-style are Mixed —
+            // exercises BOTH the color-independent selected swatch ring AND "Mixed" badges!
+            m_ui.style.values.strokeColor = QStringLiteral("#0B7285");
+            m_ui.style.mixedFields = {QStringLiteral("backgroundColor"),
                                       QStringLiteral("fillStyle")};
             const BoardRectDto r{74.0, 84.0, 430.0, 288.0};
             m_overlay.selectionBox = makeSelectionBox(r);
@@ -2876,6 +2888,19 @@ public:
     BackendResult<Unit> closeWindow() override {
         m_status.phase = QStringLiteral("closed");
         return BackendResult<Unit>::ok(Unit{});
+    }
+
+    BoardPointDto lastPointerWorldPointForTest() const override { return m_lastPointerWorldPoint; }
+    int pointerCancelCountForTest() const override { return m_pointerCancelCount; }
+    void setSimulatedStatusForTest(const CollabStatusDto &status) override {
+        m_status = status;
+        emitChanged();
+    }
+    void simulateRemoteCursorTickForTest() override {
+        if (!m_overlay.cursors.isEmpty()) {
+            m_overlay.cursors[0].x += 4.0;
+        }
+        emitChanged();
     }
 
     int parkCountForTest() const override { return m_parkCount; }
@@ -3222,7 +3247,7 @@ private:
         m_ui.style.values.fillStyle = QStringLiteral("hachure");
         m_ui.style.values.roughness = 1.0;
         m_ui.style.values.rounded = true;
-        m_ui.style.values.opacity = 1.0;
+        m_ui.style.values.opacity = 100.0;
         m_ui.style.values.fontFamily = 2;
         m_ui.style.values.fontSize = 16.0;
         m_ui.style.values.textAlign = QStringLiteral("center");
@@ -3319,6 +3344,8 @@ private:
     int m_parkCount = 0;
     int m_pointerBatchCount = 0;
     int m_drawnSeq = 0;
+    BoardPointDto m_lastPointerWorldPoint;
+    int m_pointerCancelCount = 0;
 };
 
 } // namespace
@@ -3336,7 +3363,7 @@ void MockAlkemioBackend::openWhiteboard(
         return;
     }
     auto existing = m_mockBoards.value(id);
-    if (!existing) {
+    if (!existing || (existing->status().isOk() && existing->status().value->phase == QLatin1String("closed"))) {
         const QString title = m_documents.contains(id) ? m_documents.value(id).title : QStringLiteral("Untitled Whiteboard");
         existing = std::make_shared<MockBoardSessionBridge>(id, title, intent == QLatin1String("view"), this);
         m_mockBoards.insert(id, existing);

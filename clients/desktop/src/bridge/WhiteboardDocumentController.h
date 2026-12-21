@@ -104,7 +104,7 @@ public:
     QString saveState() const { return m_status.save; }
     QString banner() const { return m_status.banner; }
     bool editable() const { return m_status.editable && !m_status.viewOnly; }
-    bool viewOnly() const { return !editable(); }
+    bool viewOnly() const { return m_status.viewOnly; }
     bool hasUnsavedEdits() const { return m_status.hasUnsavedEdits; }
     bool closingBlocked() const;
     int userCount() const { return m_status.users; }
@@ -170,6 +170,7 @@ public:
     Q_INVOKABLE void copyLinkToClipboard();
     Q_INVOKABLE void openInBrowser();
     Q_INVOKABLE void retry();
+    Q_INVOKABLE void reloadSaved();
     Q_INVOKABLE void refreshDocumentInfo();
     Q_INVOKABLE void drainAndClose();
     Q_INVOKABLE int sessionParkCountForTest() const;
@@ -185,6 +186,7 @@ signals:
     void overlayChanged();
     void uiStateChanged();
     void textEditChanged();
+    void textEditSessionStarted(const QString &elementId, const QString &initialText);
     void activeFrameChanged();
     void statusToastChanged();
     void cameraFitRequested(double x, double y, double width, double height);
