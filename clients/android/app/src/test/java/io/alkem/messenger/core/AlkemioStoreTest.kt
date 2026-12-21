@@ -2807,4 +2807,13 @@ class AlkemioStoreTest {
         assertEquals(dmRoom.avatarMonogram, resolvedDmPeer.avatarMonogram)
         assertEquals(dmRoom.avatarColorIndex, resolvedDmPeer.avatarColorIndex)
     }
+
+    @Test
+    fun shouldMirrorVideoRendererOnlyMirrorsLocalFrontCameraSelfView() {
+        assertTrue(CallContractHelpers.shouldMirrorVideoRenderer(isLocal = true, isScreenShare = false, isFrontCamera = true))
+        assertFalse(CallContractHelpers.shouldMirrorVideoRenderer(isLocal = true, isScreenShare = false, isFrontCamera = false))
+        assertFalse(CallContractHelpers.shouldMirrorVideoRenderer(isLocal = true, isScreenShare = true, isFrontCamera = true))
+        assertFalse(CallContractHelpers.shouldMirrorVideoRenderer(isLocal = false, isScreenShare = false, isFrontCamera = true))
+        assertFalse(CallContractHelpers.shouldMirrorVideoRenderer(isLocal = false, isScreenShare = true, isFrontCamera = true))
+    }
 }

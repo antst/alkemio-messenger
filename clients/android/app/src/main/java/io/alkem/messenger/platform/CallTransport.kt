@@ -131,6 +131,12 @@ object CallContractHelpers {
         }
     }
 
+    fun shouldMirrorVideoRenderer(
+        isLocal: Boolean,
+        isScreenShare: Boolean,
+        isFrontCamera: Boolean,
+    ): Boolean = !isScreenShare && isLocal && isFrontCamera
+
     fun formatCallElapsedDuration(elapsedSecs: Long): String {
         val safe = elapsedSecs.coerceAtLeast(0L)
         val hours = safe / 3600L
