@@ -1,0 +1,342 @@
+package io.alkem.messenger.core
+
+import io.alkem.messenger.platform.OAuthAuthorizer
+import io.alkem.messenger.platform.OAuthCallbackPayload
+import io.alkem.messenger.platform.OAuthError
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.advanceUntilIdle
+import kotlinx.coroutines.test.resetMain
+import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.test.setMain
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.Test
+import uniffi.alkemio_ffi.FfiActorProfile
+import uniffi.alkemio_ffi.FfiAlkemioNotificationsPage
+import uniffi.alkemio_ffi.FfiAppPreferences
+import uniffi.alkemio_ffi.FfiBadgeSummary
+import uniffi.alkemio_ffi.FfiChatFilter
+import uniffi.alkemio_ffi.FfiChatFolderSummary
+import uniffi.alkemio_ffi.FfiCoreEvent
+import uniffi.alkemio_ffi.FfiEventListener
+import uniffi.alkemio_ffi.FfiException
+import uniffi.alkemio_ffi.FfiLoginRequest
+import uniffi.alkemio_ffi.FfiMentionSpan
+import uniffi.alkemio_ffi.FfiMessageReader
+import uniffi.alkemio_ffi.FfiOutboxReceipt
+import uniffi.alkemio_ffi.FfiRoomSummary
+import uniffi.alkemio_ffi.FfiSecureStore
+import uniffi.alkemio_ffi.FfiSyncStatus
+import uniffi.alkemio_ffi.FfiTimelineItem
+import uniffi.alkemio_ffi.FfiTimelinePage
+
+@OptIn(ExperimentalCoroutinesApi::class)
+class AlkemioStoreTest {
+
+    private val testDispatcher = StandardTestDispatcher()
+
+    @Before
+    fun setUp() {
+        Dispatchers.setMain(testDispatcher)
+    }
+
+    @After
+    fun tearDown() {
+        Dispatchers.resetMain()
+    }
+
+    private class FakeSecureStore : FfiSecureStore {
+        private val map = mutableMapOf<String, String>()
+        override fun get(key: String): String? = map[key]
+        override fun set(key: String, value: String) { map[key] = value }
+        override fun delete(key: String) { map.remove(key) }
+        override fun writerScopeId(): String = "fake-test-scope"
+    }
+
+    private class FakeOAuthAuthorizer(
+        var behavior: () -> OAuthCallbackPayload = { OAuthCallbackPayload("code-123", "state-123") },
+    ) : OAuthAuthorizer {
+        var cancelCalls = 0
+        override suspend fun authorize(
+            authorizeUrl: String,
+            expectedRedirectUri: String,
+            expectedState: String,
+        ): OAuthCallbackPayload = behavior()
+
+        override fun cancelActiveSession() { cancelCalls += 1 }
+    }
+
+    private class FakeGateway(
+        var restoreResult: Boolean = true,
+    ) : AlkemioClientGateway {
+        var listener: FfiEventListener? = null
+        var startSyncCalls = 0
+        var logoutCalls = 0
+        var shutdownCalls = 0
+        var getMyProfileCalls = 0
+        var reorderedIds: List<String>? = null
+        val requestedFilters: MutableList<FfiChatFilter> = mutableListOf()
+        var prefs: FfiAppPreferences = DemoFixtureFactory.defaultPreferences()
+        val folders: MutableList<FfiChatFolderSummary> = DemoFixtureFactory.folders().toMutableList()
+        val rooms: List<FfiRoomSummary> = DemoFixtureFactory.rooms()
+
+        override suspend fun subscribeEvents(listener: FfiEventListener): EventSubscriptionHandle {
+            this.listener = listener
+            return object : EventSubscriptionHandle {
+                override fun cancel() {}
+            }
+        }
+
+        override suspend fun beginLogin(): FfiLoginRequest =
+            FfiLoginRequest("https://alkem.io/oauth/auth", "state-123", "dev-1")
+
+        override suspend fun completeLogin(code: String, state: String) {}
+        override suspend fun restoreSession(): Boolean = restoreResult
+        override suspend fun startSync() { startSyncCalls += 1 }
+        override suspend fun stopSync() {}
+        override suspend fun shutdown(timeoutMs: ULong?) { shutdownCalls += 1 }
+        override suspend fun forceShutdown() {}
+        override suspend fun logout() { logoutCalls += 1 }
+
+        override fun cachedConversations(filter: FfiChatFilter, includeArchived: Boolean): List<FfiRoomSummary> {
+            requestedFilters.add(filter)
+            return rooms
+        }
+
+        override fun badgeSummary(): FfiBadgeSummary = FfiBadgeSummary(2u, 6u, 1u)
+        override fun effectiveBadgeCount(): UInt = 6u
+        override fun appPreferences(): FfiAppPreferences = prefs
+        override suspend fun updateAppPreferences(preferences: FfiAppPreferences): FfiAppPreferences {
+            prefs = preferences
+            return preferences
+        }
+
+        override fun topReactionEmojis(limit: UInt): List<String> = listOf("👍", "🚀", "❤️")
+        override fun listChatFolders(): List<FfiChatFolderSummary> = folders.toList()
+        override suspend fun reorderChatFolders(orderedFolderIds: List<String>) {
+            reorderedIds = orderedFolderIds
+        }
+
+        override suspend fun markFolderRead(folderId: String): UInt = 0u
+        override fun cachedTimeline(roomUuid: String, beforeTsMs: Long?, limit: UInt): List<FfiTimelineItem> =
+            DemoFixtureFactory.timeline(roomUuid)
+
+        override suspend fun fetchRoomHistory(roomUuid: String, fromToken: String?, limit: UInt): FfiTimelinePage =
+            FfiTimelinePage(DemoFixtureFactory.timeline(roomUuid), null, emptyList())
+
+        override suspend fun sendTextMessage(
+            roomUuid: String,
+            plain: String,
+            html: String?,
+            replyToUuid: String?,
+            threadRootUuid: String?,
+            mentionUserIds: List<String>,
+            mentionSpans: List<FfiMentionSpan>,
+            mentionRoom: Boolean,
+        ): FfiOutboxReceipt = FfiOutboxReceipt("txn-1", "ev-1")
+
+        override suspend fun redactMessage(roomUuid: String, targetUuid: String, reason: String?): String = "red-1"
+        override suspend fun toggleReaction(roomUuid: String, targetUuid: String, emojiKey: String): Boolean = true
+        override fun listMessageReaders(roomUuid: String, messageUuid: String): List<FfiMessageReader> =
+            DemoFixtureFactory.sampleReaders()
+
+        override suspend fun markRead(
+            roomUuid: String,
+            eventUuid: String,
+            isPrivate: Boolean,
+            threadRootUuid: String?,
+        ) {}
+        override suspend fun markRoomAsRead(roomUuid: String): Boolean = true
+        override suspend fun setRoomPinned(roomUuid: String, pinned: Boolean) {}
+        override suspend fun setRoomMuted(roomUuid: String, muted: Boolean) {}
+        override suspend fun setRoomArchived(roomUuid: String, archived: Boolean) {}
+        override suspend fun setRoomMarkedUnread(roomUuid: String, markedUnread: Boolean) {}
+        override fun saveDraft(
+            roomUuid: String,
+            text: String,
+            replyToUuid: String?,
+            threadRootUuid: String?,
+            editingUuid: String?,
+        ): ULong = 1UL
+        override suspend fun listAlkemioNotifications(
+            first: UInt,
+            afterCursor: String?,
+        ): FfiAlkemioNotificationsPage = FfiAlkemioNotificationsPage(
+            items = DemoFixtureFactory.notifications(),
+            unreadCount = 2u,
+            endCursor = null,
+            hasNextPage = false,
+        )
+
+        override suspend fun markAlkemioNotificationsRead(notificationUuids: List<String>): UInt =
+            notificationUuids.size.toUInt()
+
+        override suspend fun getMyProfile(): FfiActorProfile {
+            getMyProfileCalls += 1
+            return DemoFixtureFactory.myProfile()
+        }
+
+        override suspend fun fetchMediaPath(mxcUri: String, thumbWidth: UInt?, thumbHeight: UInt?): String =
+            "/tmp/fake-avatar.png"
+
+        override fun close() {}
+    }
+
+    @Test
+    fun bootstrapRestoresSessionAndLoadsMyProfileImmediately() = runTest(testDispatcher) {
+        val gateway = FakeGateway(restoreResult = true)
+        val localPrefs = InMemoryLocalPreferencesStore(lastFolderId = "groups")
+        val store = AlkemioStore(
+            dataDir = "/tmp/test-data",
+            secureStore = FakeSecureStore(),
+            oauthAuthorizer = FakeOAuthAuthorizer(),
+            localPrefs = localPrefs,
+            clientFactory = { _, _ -> gateway },
+            ioDispatcher = testDispatcher,
+        )
+
+        store.bootstrap()
+        advanceUntilIdle()
+
+        val state = store.uiState.value
+        assertEquals(SessionState.SignedIn, state.sessionState)
+        assertEquals(1, gateway.getMyProfileCalls)
+        assertNotNull(state.myProfile)
+        assertEquals("Elena Vance", state.myProfile?.displayName)
+        assertEquals(1, gateway.startSyncCalls)
+        assertEquals("groups", state.selectedFolderId)
+        assertEquals(6, state.rooms.size)
+    }
+
+    @Test
+    fun signInAndSignOutLifecycleWorksCleanly() = runTest(testDispatcher) {
+        val gateway = FakeGateway(restoreResult = false)
+        val localPrefs = InMemoryLocalPreferencesStore()
+        val store = AlkemioStore(
+            dataDir = "/tmp/test-data",
+            secureStore = FakeSecureStore(),
+            oauthAuthorizer = FakeOAuthAuthorizer(),
+            localPrefs = localPrefs,
+            clientFactory = { _, _ -> gateway },
+            ioDispatcher = testDispatcher,
+        )
+
+        store.bootstrap()
+        advanceUntilIdle()
+        assertEquals(SessionState.SignedOut, store.uiState.value.sessionState)
+
+        val customConfig = AppConnectionConfig(homeserverUrl = "https://dev.alkem.io")
+        store.signIn(customConfig)
+        advanceUntilIdle()
+
+        assertEquals(SessionState.SignedIn, store.uiState.value.sessionState)
+        assertEquals("https://dev.alkem.io", localPrefs.loadConnectionConfig().homeserverUrl)
+        assertEquals(1, gateway.getMyProfileCalls)
+
+        // Core event listener updates sync status cleanly
+        gateway.listener?.onEvent(FfiCoreEvent.SyncStatusChanged(FfiSyncStatus.Syncing))
+        advanceUntilIdle()
+        assertEquals(FfiSyncStatus.Syncing, store.uiState.value.syncStatus)
+
+        // Sign out invokes logout() + shutdown() and clears session state
+        val shutdownBeforeLogout = gateway.shutdownCalls
+        store.signOut()
+        advanceUntilIdle()
+        assertEquals(SessionState.SignedOut, store.uiState.value.sessionState)
+        assertEquals(1, gateway.logoutCalls)
+        assertEquals(shutdownBeforeLogout + 1, gateway.shutdownCalls)
+        assertNull(store.uiState.value.myProfile)
+
+        // Late event from stale listener epoch is ignored
+        gateway.listener?.onEvent(FfiCoreEvent.SyncStatusChanged(FfiSyncStatus.Connecting))
+        advanceUntilIdle()
+        assertEquals(FfiSyncStatus.Idle, store.uiState.value.syncStatus)
+    }
+
+    @Test
+    fun cancelledOAuthSignInReturnsToSignedOutWithoutErrorBanner() = runTest(testDispatcher) {
+        val gateway = FakeGateway(restoreResult = false)
+        val store = AlkemioStore(
+            dataDir = "/tmp/test-data",
+            secureStore = FakeSecureStore(),
+            oauthAuthorizer = FakeOAuthAuthorizer(behavior = { throw OAuthError.Cancelled() }),
+            localPrefs = InMemoryLocalPreferencesStore(),
+            clientFactory = { _, _ -> gateway },
+            ioDispatcher = testDispatcher,
+        )
+
+        store.signIn(AppConnectionConfig())
+        advanceUntilIdle()
+
+        assertEquals(SessionState.SignedOut, store.uiState.value.sessionState)
+        assertNull(store.uiState.value.errorBanner)
+    }
+
+    @Test
+    fun folderSelectionPersistsAndFolderReorderUpdatesOrder() = runTest(testDispatcher) {
+        val gateway = FakeGateway(restoreResult = true)
+        val localPrefs = InMemoryLocalPreferencesStore()
+        val store = AlkemioStore(
+            dataDir = "/tmp/test-data",
+            secureStore = FakeSecureStore(),
+            oauthAuthorizer = FakeOAuthAuthorizer(),
+            localPrefs = localPrefs,
+            clientFactory = { _, _ -> gateway },
+            ioDispatcher = testDispatcher,
+        )
+
+        store.bootstrap()
+        advanceUntilIdle()
+
+        store.selectFolder("folder-work")
+        advanceUntilIdle()
+        assertEquals("folder-work", localPrefs.loadLastSelectedFolderId())
+        assertTrue(gateway.requestedFilters.contains(FfiChatFilter.Folder("folder-work")))
+
+        store.reorderChatFolders("folder-work", "unread")
+        advanceUntilIdle()
+        assertEquals(
+            listOf("all", "folder-work", "unread", "people", "groups"),
+            gateway.reorderedIds,
+        )
+    }
+
+    @Test
+    fun userFacingErrorExhaustiveAndJargonFree() {
+        val errors: List<FfiException> = listOf(
+            FfiException.InvalidArgument("bad matrix room"),
+            FfiException.Unauthenticated("token expired"),
+            FfiException.SecondFactorRequired(),
+            FfiException.Forbidden("M_FORBIDDEN"),
+            FfiException.NotFound("M_NOT_FOUND"),
+            FfiException.Network("reqwest dns error"),
+            FfiException.Unavailable("HTTP 503"),
+            FfiException.Storage("sqlite busy"),
+            FfiException.RateLimited(5000UL),
+            FfiException.Internal("panic"),
+        )
+        for (err in errors) {
+            val msg = UserFacingError.message(err)
+            assertTrue("Message must be non-blank", msg.isNotBlank())
+            assertFalse("Must not leak Matrix jargon: $msg", msg.contains("Matrix", ignoreCase = true))
+            assertFalse("Must not leak OAuth jargon: $msg", msg.contains("OAuth", ignoreCase = true))
+            assertFalse("Must not leak SQLite jargon: $msg", msg.contains("sqlite", ignoreCase = true))
+        }
+
+        assertEquals(
+            "Something went wrong. Try again.",
+            UserFacingError.sanitizeBannerMessage("HTTP 503 <!doctype html>"),
+        )
+        assertEquals(
+            "Unable to send right now.",
+            UserFacingError.sanitizeBannerMessage("Unable to send right now."),
+        )
+    }
+}
