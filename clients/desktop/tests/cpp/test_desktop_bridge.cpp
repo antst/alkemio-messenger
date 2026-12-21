@@ -3399,9 +3399,14 @@ private slots:
             controller.documentController(QStringLiteral("doc-board-mobility")));
         QVERIFY(boardCtrl != nullptr);
 
-        // 1. Minimap data (sceneBounds, frames, canonical hex colors, selected flag) + drag-frozen local pan
+        // 1. Visibility-gated refreshMinimap(): 0 FFI calls while hidden, live fetch once active
+        QCOMPARE(boardCtrl->minimapActive(), false);
+        const int minimapBeforeHiddenEdits = boardCtrl->sessionForTest()->minimapCallCountForTest();
         boardCtrl->sendSimpleCommand(QStringLiteral("selectAll"));
-        boardCtrl->refreshMinimap();
+        QCOMPARE(boardCtrl->sessionForTest()->minimapCallCountForTest(), minimapBeforeHiddenEdits);
+
+        boardCtrl->setMinimapActive(true);
+        QVERIFY(boardCtrl->sessionForTest()->minimapCallCountForTest() > minimapBeforeHiddenEdits);
         const auto &mm = boardCtrl->minimapData();
         QVERIFY(mm.sceneBounds.has_value() && mm.sceneBounds->isValid());
         QVERIFY(mm.items.size() >= 8);
@@ -3453,24 +3458,58 @@ private slots:
         boardCtrl->fitSelection();
         QCOMPARE(fitSpy.count(), fitsBeforeSelection + 1);
 
-        // 3. Image Crop & Reset Crop
-        boardCtrl->setImageCrop(QStringLiteral("el-image-brand"), 10.0, 10.0, 80.0, 80.0, 100.0, 100.0);
+        // 3. Authoritative BoardUiState Image Crop (cropSelectedImage / resetSelectedImageCrop)
+        boardCtrl->sessionForTest()->simulateSelectionForTest(
+            QStringLiteral("el-image-brand"), std::nullopt, QString(), {}, {});
+        QCOMPARE(boardCtrl->selectedImageId(), QStringLiteral("el-image-brand"));
+        QCOMPARE(boardCtrl->selectedImageHasCrop(), false);
+        boardCtrl->cropSelectedImage();
         QCOMPARE(boardCtrl->canUndo(), true);
+        QCOMPARE(boardCtrl->selectedImageHasCrop(), true);
         QCOMPARE(boardCtrl->sessionForTest()->lastCropWasResetForTest(), false);
-        boardCtrl->resetImageCrop(QStringLiteral("el-image-brand"));
+        boardCtrl->resetSelectedImageCrop();
+        QCOMPARE(boardCtrl->selectedImageHasCrop(), false);
         QCOMPARE(boardCtrl->sessionForTest()->lastCropWasResetForTest(), true);
 
-        // 4. Elbow Segment Pinning enforces interior segment index >= 2 (matching Rust elbow.rs)
+        // 4. Authoritative BoardUiState Elbow Pinning (interior segment >= 2, Pin Mid, Reset Pins)
         boardCtrl->pinElbowSegment(QStringLiteral("el-arrow-1"), 1, true);
         QCOMPARE(boardCtrl->sessionForTest()->lastPinnedElbowForTest().has_value(), false);
-        boardCtrl->pinElbowSegment(QStringLiteral("el-arrow-1"), 2, true);
+        boardCtrl->sessionForTest()->simulateSelectionForTest(
+            QString(), std::nullopt, QStringLiteral("el-arrow-1"), {2, 3, 4}, {});
+        QCOMPARE(boardCtrl->selectedElbowId(), QStringLiteral("el-arrow-1"));
+        QCOMPARE(boardCtrl->selectedElbowInteriorSegmentsVariant().size(), 3);
+        boardCtrl->pinMiddleElbowSegment(); // pins middle interior segment = 3
         QVERIFY(boardCtrl->sessionForTest()->lastPinnedElbowForTest().has_value());
-        QCOMPARE(boardCtrl->sessionForTest()->lastPinnedElbowForTest()->first, quint64(2));
+        QCOMPARE(boardCtrl->sessionForTest()->lastPinnedElbowForTest()->first, quint64(3));
         QCOMPARE(boardCtrl->sessionForTest()->lastPinnedElbowForTest()->second, true);
-        boardCtrl->pinElbowSegment(QStringLiteral("el-arrow-1"), 2, false);
-        QCOMPARE(boardCtrl->sessionForTest()->lastPinnedElbowForTest()->second, false);
+        boardCtrl->pinElbowSegment(QStringLiteral("el-arrow-1"), 2, true);
+        QCOMPARE(boardCtrl->selectedElbowPinnedSegmentsVariant().size(), 2);
+        boardCtrl->resetAllElbowPins();
+        QCOMPARE(boardCtrl->selectedElbowPinnedSegmentsVariant().size(), 0);
 
-        // 5. Mid-stroke editability drop clears local pointer state WITHOUT spurious network CANCEL
+        // 5. Real WP-COLLAB-5a discardLocalEdits() & reloadSaved() recovery
+        CollabStatusDto unsaveable;
+        unsaveable.phase = QStringLiteral("live");
+        unsaveable.editable = true;
+        unsaveable.viewOnly = false;
+        unsaveable.hasUnsavedEdits = true;
+        unsaveable.banner = QStringLiteral("accessChangedWithLocalEdits");
+        boardCtrl->sessionForTest()->setSimulatedStatusForTest(unsaveable);
+        QCOMPARE(boardCtrl->closingBlocked(), true);
+        boardCtrl->discardLocalEdits();
+        QCOMPARE(boardCtrl->sessionForTest()->discardCountForTest(), 1);
+        QCOMPARE(boardCtrl->closingBlocked(), false);
+        QCOMPARE(boardCtrl->banner(), QString());
+
+        unsaveable.banner = QStringLiteral("editsNotSaved");
+        boardCtrl->sessionForTest()->setSimulatedStatusForTest(unsaveable);
+        QCOMPARE(boardCtrl->closingBlocked(), true);
+        boardCtrl->reloadSaved();
+        QCOMPARE(boardCtrl->sessionForTest()->reloadSavedCountForTest(), 1);
+        QCOMPARE(boardCtrl->closingBlocked(), false);
+        QCOMPARE(boardCtrl->banner(), QString());
+
+        // 6. Mid-stroke editability drop clears local pointer state WITHOUT spurious network CANCEL
         boardCtrl->setTool(QStringLiteral("rectangle"));
         canvas.pressLeft(QPointF(260.0, 200.0));
         QCOMPARE(boardCtrl->sessionForTest()->pointerCancelCountForTest(), 0);

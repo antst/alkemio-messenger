@@ -101,6 +101,7 @@ private:
     void paintSceneItems(QPainter &painter, const QRectF &visScene, bool lifted) const;
     void paintLaserTrails(QPainter &painter) const;
     void paintEditingChrome(QPainter &painter) const;
+    void paintFindHighlights(QPainter &painter) const;
     void paintFrameLabels(QPainter &painter) const;
     void paintCollaboratorCursors(QPainter &painter) const;
     void paintReactions(QPainter &painter) const;
@@ -170,6 +171,7 @@ protected:
     void mousePressEvent(QMouseEvent *event) override;
     void mouseMoveEvent(QMouseEvent *event) override;
     void mouseReleaseEvent(QMouseEvent *event) override;
+    void mouseUngrabEvent() override;
 
 private:
     struct Mapping {

@@ -4170,6 +4170,31 @@ BoardFrameDto mapBoardFrame(const cb::CppBoardFrame &f) {
         ui.gridEnabled = f.ui.grid_enabled;
         ui.snapEnabled = f.ui.snap_enabled;
         ui.cursorKind = mapBoardCursorKind(f.ui.cursor_kind);
+        ui.selectedIds.reserve(static_cast<qsizetype>(f.ui.selected_ids.size()));
+        for (const auto &sid : f.ui.selected_ids) {
+            ui.selectedIds.append(toQString(sid));
+        }
+        if (f.ui.selected_image_id.has_value) {
+            ui.selectedImageId = toQString(f.ui.selected_image_id.value);
+        }
+        if (f.ui.selected_image_crop.has_value) {
+            const auto &c = f.ui.selected_image_crop.value;
+            ui.selectedImageCrop = BoardImageCropDto{
+                c.x, c.y, c.width, c.height, c.natural_width, c.natural_height};
+        }
+        if (f.ui.selected_elbow_id.has_value) {
+            ui.selectedElbowId = toQString(f.ui.selected_elbow_id.value);
+        }
+        ui.selectedElbowInteriorSegments.reserve(
+            static_cast<qsizetype>(f.ui.selected_elbow_interior_segments.size()));
+        for (const auto seg : f.ui.selected_elbow_interior_segments) {
+            ui.selectedElbowInteriorSegments.append(static_cast<quint64>(seg));
+        }
+        ui.selectedElbowPinnedSegments.reserve(
+            static_cast<qsizetype>(f.ui.selected_elbow_pinned_segments.size()));
+        for (const auto seg : f.ui.selected_elbow_pinned_segments) {
+            ui.selectedElbowPinnedSegments.append(static_cast<quint64>(seg));
+        }
         out.ui = std::move(ui);
     }
     if (f.has_text_edit) {
@@ -4561,6 +4586,18 @@ public:
         if (m_board) {
             (void)(*m_board)->park();
         }
+    }
+
+    BackendResult<Unit> discardLocalEdits() override {
+        const auto res = (*m_board)->discard_local_edits();
+        return res.error.has_error ? BackendResult<Unit>::err(mapError(res.error))
+                                   : BackendResult<Unit>::ok(Unit{});
+    }
+
+    BackendResult<Unit> reloadSaved() override {
+        const auto res = (*m_board)->reload_saved();
+        return res.error.has_error ? BackendResult<Unit>::err(mapError(res.error))
+                                   : BackendResult<Unit>::ok(Unit{});
     }
 
     BackendResult<Unit> retry() override {

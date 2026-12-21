@@ -2722,6 +2722,11 @@ public:
         if (cmd.kind == QLatin1String("setImageCrop")) {
             m_lastCropElementId = cmd.elementId;
             m_lastCropWasReset = !cmd.hasCrop;
+            if (cmd.hasCrop) {
+                m_ui.selectedImageCrop = cmd.crop;
+            } else {
+                m_ui.selectedImageCrop.reset();
+            }
             m_ui.canUndo = true;
             m_ui.canRedo = false;
             ++m_rev;
@@ -2730,6 +2735,13 @@ public:
         }
         if (cmd.kind == QLatin1String("pinElbowSegment")) {
             m_lastPinnedElbow = qMakePair(cmd.segmentIndex, cmd.pinned);
+            if (cmd.pinned) {
+                if (!m_ui.selectedElbowPinnedSegments.contains(cmd.segmentIndex)) {
+                    m_ui.selectedElbowPinnedSegments.append(cmd.segmentIndex);
+                }
+            } else {
+                m_ui.selectedElbowPinnedSegments.removeAll(cmd.segmentIndex);
+            }
             m_ui.canUndo = true;
             m_ui.canRedo = false;
             ++m_rev;
@@ -2835,6 +2847,7 @@ public:
     }
 
     BackendResult<BoardMinimapDto> minimap() const override {
+        ++m_minimapCallCount;
         BoardMinimapDto out;
         out.sceneBounds = m_sceneBounds;
         if (m_lastViewport.isValid()) {
@@ -2983,6 +2996,27 @@ public:
 
     void park() override { ++m_parkCount; }
 
+    BackendResult<Unit> discardLocalEdits() override {
+        ++m_discardCount;
+        m_status.hasUnsavedEdits = false;
+        m_status.banner.clear();
+        m_status.phase = QStringLiteral("live");
+        m_activeTextEdit.reset();
+        emitChanged();
+        return BackendResult<Unit>::ok(Unit{});
+    }
+
+    BackendResult<Unit> reloadSaved() override {
+        ++m_reloadSavedCount;
+        m_status.hasUnsavedEdits = false;
+        m_status.banner.clear();
+        m_status.phase = QStringLiteral("live");
+        m_activeTextEdit.reset();
+        ++m_rev;
+        emitChanged();
+        return BackendResult<Unit>::ok(Unit{});
+    }
+
     BackendResult<Unit> retry() override {
         m_status.phase = QStringLiteral("live");
         m_status.banner.clear();
@@ -3011,6 +3045,33 @@ public:
     std::optional<QPair<quint64, bool>> lastPinnedElbowForTest() const override { return m_lastPinnedElbow; }
 
     int parkCountForTest() const override { return m_parkCount; }
+    int minimapCallCountForTest() const override { return m_minimapCallCount; }
+    int discardCountForTest() const override { return m_discardCount; }
+    int reloadSavedCountForTest() const override { return m_reloadSavedCount; }
+    void simulateSelectionForTest(const QString &imageId,
+                                  const std::optional<BoardImageCropDto> &crop,
+                                  const QString &elbowId,
+                                  const QVector<quint64> &interior,
+                                  const QVector<quint64> &pinned) override {
+        m_ui.selectedIds.clear();
+        if (!imageId.isEmpty()) {
+            m_ui.selectedIds.append(imageId);
+            m_ui.selectedImageId = imageId;
+        } else {
+            m_ui.selectedImageId.reset();
+        }
+        m_ui.selectedImageCrop = crop;
+        if (!elbowId.isEmpty()) {
+            m_ui.selectedIds.append(elbowId);
+            m_ui.selectedElbowId = elbowId;
+        } else {
+            m_ui.selectedElbowId.reset();
+        }
+        m_ui.selectedElbowInteriorSegments = interior;
+        m_ui.selectedElbowPinnedSegments = pinned;
+        m_ui.selectionCount = static_cast<quint64>(m_ui.selectedIds.size());
+        emitChanged();
+    }
 
     void pushDeltaForTest(const BoardFrameDto &delta) override {
         BoardFrameDto copy = delta;
@@ -3449,6 +3510,9 @@ private:
     std::optional<BoardFrameDto> m_pendingDelta;
     BoardRectDto m_lastViewport;
     int m_parkCount = 0;
+    mutable int m_minimapCallCount = 0;
+    int m_discardCount = 0;
+    int m_reloadSavedCount = 0;
     int m_pointerBatchCount = 0;
     int m_drawnSeq = 0;
     BoardPointDto m_lastPointerWorldPoint;

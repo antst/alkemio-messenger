@@ -1317,6 +1317,12 @@ Item {
                     property bool showStyleInspector: false
                     property bool hasTextEdit: false
                     property var activeTextEdit: ({})
+                    property bool minimapActive: false
+                    property string selectedImageId: ""
+                    property bool selectedImageHasCrop: false
+                    property string selectedElbowId: ""
+                    property var selectedElbowInteriorSegments: []
+                    property var selectedElbowPinnedSegments: []
                     property int activeFrameIndex: 0
                     property string followedClientId: ""
                     property string followedUserName: ""
@@ -1342,10 +1348,20 @@ Item {
                     property int findNextCount: 0
                     property int findPrevCount: 0
                     property int findClearCount: 0
+                    property int cropCount: 0
+                    property int resetCropCount: 0
+                    property int pinMidCount: 0
+                    property int resetPinsCount: 0
+                    property int discardCount: 0
                     property string lastCommittedText: ""
                     signal textEditSessionStarted(string elementId, string initialText)
                     function refreshDocumentInfo() {}
                     function refreshMinimap() { minimapRefreshCount += 1 }
+                    function cropSelectedImage() { cropCount += 1; selectedImageHasCrop = true }
+                    function resetSelectedImageCrop() { resetCropCount += 1; selectedImageHasCrop = false }
+                    function pinMiddleElbowSegment() { pinMidCount += 1; selectedElbowPinnedSegments = [3] }
+                    function resetAllElbowPins() { resetPinsCount += 1; selectedElbowPinnedSegments = [] }
+                    function discardLocalEdits() { discardCount += 1 }
                     function setFindQuery(q, nav) { findQuery = q; findMatchCount = q.length > 0 ? 2 : 0; findCurrentIndex = q.length > 0 ? 0 : -1 }
                     function findNext() { findNextCount += 1; if (findMatchCount > 0) findCurrentIndex = (findCurrentIndex + 1) % findMatchCount }
                     function findPrev() { findPrevCount += 1; if (findMatchCount > 0) findCurrentIndex = (findCurrentIndex - 1 + findMatchCount) % findMatchCount }
@@ -1466,11 +1482,38 @@ Item {
                 compare(bannerTryAgainBtn.visible, false)
                 mockBoardCtrl.banner = ""
 
-                // 6. Minimap toggle button & Find on Canvas bar
+                // 6. Minimap toggle button (visibility-gated minimapActive) & Find on Canvas bar
                 compare(minimapCard.visible, false)
+                compare(mockBoardCtrl.minimapActive, false)
                 minimapBtn.clicked()
                 compare(minimapCard.visible, true)
-                compare(mockBoardCtrl.minimapRefreshCount, 1)
+                compare(mockBoardCtrl.minimapActive, true)
+
+                // 6b. Authoritative Image Crop & Elbow Segment Inspector sections
+                const imgSection = findChild(win.contentItem, "boardStyleImageCropSection")
+                const cropBtn = findChild(win.contentItem, "boardCropImageBtn")
+                const resetCropBtn = findChild(win.contentItem, "boardResetCropBtn")
+                const elbowSection = findChild(win.contentItem, "boardStyleElbowSection")
+                const pinMidBtn = findChild(win.contentItem, "boardPinMidSegmentBtn")
+                const resetPinsBtn = findChild(win.contentItem, "boardResetPinsBtn")
+                compare(imgSection.visible, false)
+                compare(elbowSection.visible, false)
+                mockBoardCtrl.selectedImageId = "el-image-brand"
+                compare(imgSection.visible, true)
+                cropBtn.clicked()
+                compare(mockBoardCtrl.cropCount, 1)
+                resetCropBtn.clicked()
+                compare(mockBoardCtrl.resetCropCount, 1)
+                mockBoardCtrl.selectedImageId = ""
+                mockBoardCtrl.selectedElbowId = "el-arrow-1"
+                mockBoardCtrl.selectedElbowInteriorSegments = [2, 3, 4]
+                compare(elbowSection.visible, true)
+                pinMidBtn.clicked()
+                compare(mockBoardCtrl.pinMidCount, 1)
+                resetPinsBtn.clicked()
+                compare(mockBoardCtrl.resetPinsCount, 1)
+                mockBoardCtrl.selectedElbowId = ""
+                mockBoardCtrl.selectedElbowInteriorSegments = []
 
                 compare(findBar.visible, false)
                 win.openFindBar("Pilot", false)

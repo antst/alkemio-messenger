@@ -196,9 +196,24 @@ Window {
         }
     }
 
+    onMinimapVisibleChanged: {
+        if (docController && typeof docController.minimapActive !== "undefined") {
+            docController.minimapActive = minimapVisible
+        }
+    }
+
+    onDocControllerChanged: {
+        if (docController && typeof docController.minimapActive !== "undefined") {
+            docController.minimapActive = minimapVisible
+        }
+    }
+
     Component.onCompleted: {
         if (appController && typeof appController.syncNativeWindowTheme === "function") {
             appController.syncNativeWindowTheme(root)
+        }
+        if (docController && typeof docController.minimapActive !== "undefined") {
+            docController.minimapActive = minimapVisible
         }
     }
 
@@ -965,7 +980,6 @@ Window {
                             checked: root.minimapVisible
                             onTriggered: {
                                 root.minimapVisible = !root.minimapVisible
-                                if (root.minimapVisible && root.docController) root.docController.refreshMinimap()
                                 minimapMenuItem.checked = Qt.binding(function() { return root.minimapVisible })
                             }
                         }
@@ -1083,7 +1097,7 @@ Window {
                     variant: "ghost"
                     implicitHeight: 26
                     text: ClarityStrings.docActionDiscard
-                    onClicked: if (root.docController) root.docController.reloadSaved()
+                    onClicked: if (root.docController) root.docController.discardLocalEdits()
                 }
 
                 ClarityButton {
@@ -1887,6 +1901,96 @@ Window {
                             }
                         }
 
+                        // Authoritative Image Crop (visible ONLY when Rust BoardUiState reports selectedImageId)
+                        ColumnLayout {
+                            objectName: "boardStyleImageCropSection"
+                            visible: Boolean(root.isEditable && root.docController &&
+                                             root.docController.selectedImageId &&
+                                             root.docController.selectedImageId.length > 0)
+                            Layout.fillWidth: true
+                            spacing: ClarityTokens.space_s4
+
+                            Text {
+                                text: ClarityStrings.boardToolImage
+                                color: ClarityTokens.textSecondary
+                                font.pixelSize: ClarityTokens.fontSize_caption
+                                font.weight: Font.DemiBold
+                            }
+
+                            RowLayout {
+                                Layout.fillWidth: true
+                                spacing: 4
+
+                                ClarityButton {
+                                    objectName: "boardCropImageBtn"
+                                    Layout.fillWidth: true
+                                    variant: "secondary"
+                                    implicitWidth: 68
+                                    implicitHeight: 26
+                                    text: "Crop"
+                                    onClicked: if (root.docController) root.docController.cropSelectedImage()
+                                }
+
+                                ClarityButton {
+                                    objectName: "boardResetCropBtn"
+                                    Layout.fillWidth: true
+                                    variant: "ghost"
+                                    enabled: Boolean(root.docController && root.docController.selectedImageHasCrop)
+                                    implicitWidth: 78
+                                    implicitHeight: 26
+                                    text: "Reset Crop"
+                                    onClicked: if (root.docController) root.docController.resetSelectedImageCrop()
+                                }
+                            }
+                        }
+
+                        // Authoritative Elbow Segments (visible ONLY when Rust BoardUiState reports selectedElbowId + interior segments)
+                        ColumnLayout {
+                            objectName: "boardStyleElbowSection"
+                            visible: Boolean(root.isEditable && root.docController &&
+                                             root.docController.selectedElbowId &&
+                                             root.docController.selectedElbowId.length > 0 &&
+                                             root.docController.selectedElbowInteriorSegments &&
+                                             root.docController.selectedElbowInteriorSegments.length > 0)
+                            Layout.fillWidth: true
+                            spacing: ClarityTokens.space_s4
+
+                            Text {
+                                text: "Elbow Segments"
+                                color: ClarityTokens.textSecondary
+                                font.pixelSize: ClarityTokens.fontSize_caption
+                                font.weight: Font.DemiBold
+                            }
+
+                            RowLayout {
+                                Layout.fillWidth: true
+                                spacing: 4
+
+                                ClarityButton {
+                                    objectName: "boardPinMidSegmentBtn"
+                                    Layout.fillWidth: true
+                                    variant: "secondary"
+                                    implicitWidth: 68
+                                    implicitHeight: 26
+                                    text: "Pin Mid"
+                                    onClicked: if (root.docController) root.docController.pinMiddleElbowSegment()
+                                }
+
+                                ClarityButton {
+                                    objectName: "boardResetPinsBtn"
+                                    Layout.fillWidth: true
+                                    variant: "ghost"
+                                    enabled: Boolean(root.docController &&
+                                                     root.docController.selectedElbowPinnedSegments &&
+                                                     root.docController.selectedElbowPinnedSegments.length > 0)
+                                    implicitWidth: 78
+                                    implicitHeight: 26
+                                    text: "Reset Pins"
+                                    onClicked: if (root.docController) root.docController.resetAllElbowPins()
+                                }
+                            }
+                        }
+
                         // Selection Actions (Arrange / Group / Lock / Duplicate / Delete)
                         ColumnLayout {
                             visible: root.selectionCount > 0
@@ -2050,8 +2154,8 @@ Window {
                 height: 112
                 radius: ClarityTokens.radius_r10
                 color: ClarityTokens.surfaceOverlay
-                border.width: Clarity.hairline(Screen.devicePixelRatio)
-                border.color: ClarityTokens.separator
+                border.width: 1.5
+                border.color: ClarityTokens.dark ? "#94A3B8" : "#64748B"
                 clip: true
                 z: 20
 
@@ -2190,10 +2294,7 @@ Window {
                         accessibleLabel: ClarityStrings.boardViewMinimap
                         ToolTip.visible: hovered
                         ToolTip.text: ClarityStrings.boardViewMinimap
-                        onClicked: {
-                            root.minimapVisible = !root.minimapVisible
-                            if (root.minimapVisible && root.docController) root.docController.refreshMinimap()
-                        }
+                        onClicked: root.minimapVisible = !root.minimapVisible
                     }
                 }
             }
@@ -2265,10 +2366,12 @@ Window {
                 }
 
                 ClarityButton {
+                    objectName: "unsavedBoardDiscardBtn"
                     variant: "danger"
                     text: ClarityStrings.docActionDiscardClose
                     onClicked: {
                         unsavedBoardDialog.close()
+                        if (root.docController) root.docController.discardLocalEdits()
                         root.forceCloseApproved = true
                         root.close()
                     }

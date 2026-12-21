@@ -31,6 +31,24 @@ QColor contrastTextForFill(const QColor &bg) {
     return luma > 0.56 ? QColor(0x11, 0x13, 0x16) : QColor(Qt::white);
 }
 
+double srgbChannelLinear(double c) {
+    return (c <= 0.03928) ? (c / 12.92) : std::pow((c + 0.055) / 1.055, 2.4);
+}
+
+double wcagRelativeLuminance(const QColor &c) {
+    return 0.2126 * srgbChannelLinear(c.redF()) +
+           0.7152 * srgbChannelLinear(c.greenF()) +
+           0.0722 * srgbChannelLinear(c.blueF());
+}
+
+double wcagContrastRatio(const QColor &a, const QColor &b) {
+    const double la = wcagRelativeLuminance(a);
+    const double lb = wcagRelativeLuminance(b);
+    const double hi = qMax(la, lb);
+    const double lo = qMin(la, lb);
+    return (hi + 0.05) / (lo + 0.05);
+}
+
 QColor resolveCanvasBackground(const alkemio::bridge::WhiteboardDocumentController *ctrl, bool darkMode) {
     if (ctrl && !ctrl->backgroundColor().isEmpty()) {
         const QColor parsed(ctrl->backgroundColor());
@@ -87,6 +105,9 @@ void WhiteboardCanvasItem::setDocController(QObject *obj) {
             emit cameraChanged();
         });
         connect(m_controller, &alkemio::bridge::WhiteboardDocumentController::overlayChanged, this, [this]() {
+            update();
+        });
+        connect(m_controller, &alkemio::bridge::WhiteboardDocumentController::findStateChanged, this, [this]() {
             update();
         });
         connect(m_controller, &alkemio::bridge::WhiteboardDocumentController::statusChanged, this, [this]() {
@@ -607,9 +628,10 @@ void WhiteboardCanvasItem::paint(QPainter *painter) {
     paintLaserTrails(*painter);
     painter->restore();
 
-    // Constant screen-size overlay pass: Frame labels -> Editing chrome -> Collaborator cursors -> Reactions
+    // Constant screen-size overlay pass: Frame labels -> Editing chrome -> Find rings -> Cursors -> Reactions
     paintFrameLabels(*painter);
     paintEditingChrome(*painter);
+    paintFindHighlights(*painter);
     paintCollaboratorCursors(*painter);
     paintReactions(*painter);
 }
@@ -828,6 +850,40 @@ void WhiteboardCanvasItem::paintEditingChrome(QPainter &painter) const {
     }
 }
 
+void WhiteboardCanvasItem::paintFindHighlights(QPainter &painter) const {
+    const auto &hits = m_controller->findHits();
+    if (hits.isEmpty()) {
+        return;
+    }
+    const int activeIdx = m_controller->findCurrentIndex();
+    const QColor amber(0xCE, 0x63, 0x0B); // >= 3.8:1 contrast on #F8FAFC / #FFFFFF
+
+    painter.save();
+    for (int i = 0; i < hits.size(); ++i) {
+        const auto &b = hits.at(i).bounds;
+        if (!b.isValid()) continue;
+        const QPointF tl = sceneToView(b.x, b.y);
+        const double vw = b.width * m_zoom;
+        const double vh = b.height * m_zoom;
+        if (i == activeIdx) {
+            const QRectF vr(tl.x() - 4.0, tl.y() - 4.0, vw + 8.0, vh + 8.0);
+            painter.setBrush(hits.at(i).isFrame
+                                 ? Qt::NoBrush
+                                 : QBrush(QColor(amber.red(), amber.green(), amber.blue(), 24)));
+            painter.setPen(QPen(amber, 2.5));
+            painter.drawRoundedRect(vr, 8.0, 8.0);
+        } else {
+            const QRectF vr(tl.x() - 3.0, tl.y() - 3.0, vw + 6.0, vh + 6.0);
+            QPen subtlePen(QColor(amber.red(), amber.green(), amber.blue(), 195), 1.5, Qt::DashLine);
+            subtlePen.setDashPattern({5.0, 3.0});
+            painter.setBrush(Qt::NoBrush);
+            painter.setPen(subtlePen);
+            painter.drawRoundedRect(vr, 6.0, 6.0);
+        }
+    }
+    painter.restore();
+}
+
 void WhiteboardCanvasItem::paintFrameLabels(QPainter &painter) const {
     const auto &labels = m_controller->overlay().frameLabels.isEmpty()
                              ? m_controller->frameList()
@@ -974,7 +1030,9 @@ void WhiteboardMinimapItem::setDocController(QObject *obj) {
                 [this]() { update(); });
         connect(m_controller, &alkemio::bridge::WhiteboardDocumentController::sceneChanged, this,
                 [this]() { update(); });
-        m_controller->refreshMinimap();
+        if (isVisible() && m_controller->minimapActive()) {
+            m_controller->refreshMinimap();
+        }
     }
     emit docControllerChanged();
     update();
@@ -1064,7 +1122,10 @@ void WhiteboardMinimapItem::paint(QPainter *painter) {
     if (!painter) return;
     painter->setRenderHint(QPainter::Antialiasing, true);
 
-    const QColor bg = m_darkMode ? QColor(0x1B, 0x1E, 0x23) : QColor(0xF6, 0xF8, 0xFA);
+    // Paint minimap interior with the board's own canvas background in BOTH Light & Dark
+    // so shape/frame colors preserve exact contrast against the document surface.
+    const QColor bg = resolveCanvasBackground(m_controller.data(), m_darkMode);
+    const bool darkCanvas = wcagRelativeLuminance(bg) < 0.35;
     painter->fillRect(boundingRect(), bg);
 
     const Mapping m = computeMapping();
@@ -1072,34 +1133,39 @@ void WhiteboardMinimapItem::paint(QPainter *painter) {
         return;
     }
 
-    auto toMini = [&](const alkemio::bridge::BoardRectDto &r) {
-        return QRectF(
-            m.padX + (r.x - m.worldBounds.x()) * m.scale,
-            m.padY + (r.y - m.worldBounds.y()) * m.scale,
-            qMax(2.0, r.width * m.scale),
-            qMax(2.0, r.height * m.scale));
+    auto toMiniSnapped = [&](const alkemio::bridge::BoardRectDto &r) {
+        const double x0 = std::floor(m.padX + (r.x - m.worldBounds.x()) * m.scale) + 0.5;
+        const double y0 = std::floor(m.padY + (r.y - m.worldBounds.y()) * m.scale) + 0.5;
+        const double w = qMax(3.0, std::floor(r.width * m.scale));
+        const double h = qMax(3.0, std::floor(r.height * m.scale));
+        return QRectF(x0, y0, w, h);
     };
 
     const auto &mm = m_controller->minimapData();
-    const QColor accent = m_darkMode ? QColor(0x28, 0xB8, 0xD1) : QColor(0x0B, 0x72, 0x85);
+    const QColor accent = darkCanvas ? QColor(0x28, 0xB8, 0xD1) : QColor(0x0B, 0x72, 0x85);
+    const QColor fallbackStroke = darkCanvas ? QColor(0xCB, 0xD5, 0xE1) : QColor(0x47, 0x55, 0x69);
+    const QColor frameFill = darkCanvas ? QColor(0x24, 0x28, 0x30) : QColor(0xFF, 0xFF, 0xFF);
 
-    // 1. Frames first
+    // 1. Frames first — pixel-snapped 1 px full-opacity outline clearing >= 5.9:1 on light canvas
     for (const auto &it : mm.items) {
         if (!it.isFrame || !it.bounds.isValid()) continue;
-        const QRectF r = toMini(it.bounds);
-        painter->setPen(QPen(m_darkMode ? QColor(255, 255, 255, 58) : QColor(0x94, 0xA3, 0xB8), 1.0));
-        painter->setBrush(m_darkMode ? QColor(255, 255, 255, 14) : QColor(255, 255, 255, 215));
-        painter->drawRoundedRect(r, 2.5, 2.5);
+        const QRectF r = toMiniSnapped(it.bounds);
+        painter->setPen(QPen(fallbackStroke, 1.0));
+        painter->setBrush(frameFill);
+        painter->drawRoundedRect(r, 2.0, 2.0);
     }
 
-    // 2. Non-frame shapes
+    // 2. Non-frame shapes — enforce minimum >= 3.5:1 stroke contrast against board background
     for (const auto &it : mm.items) {
         if (it.isFrame || !it.bounds.isValid()) continue;
-        const QRectF r = toMini(it.bounds);
-        QColor fill = it.fillColor.has_value() ? parseColorOr(*it.fillColor, Qt::transparent) : Qt::transparent;
-        QColor stroke = parseColorOr(it.strokeColor, m_darkMode ? QColor(0x94, 0xA3, 0xB8) : QColor(0x47, 0x55, 0x69));
+        const QRectF r = toMiniSnapped(it.bounds);
+        const QColor fill = it.fillColor.has_value() ? parseColorOr(*it.fillColor, Qt::transparent) : Qt::transparent;
+        QColor stroke = parseColorOr(it.strokeColor, fallbackStroke);
         if (it.isSelected) {
             stroke = accent;
+        } else if (stroke.alpha() < 220 || wcagContrastRatio(stroke, bg) < 3.5 ||
+                   wcagContrastRatio(stroke, frameFill) < 3.5) {
+            stroke = fallbackStroke;
         }
         painter->setPen(QPen(stroke, it.isSelected ? 1.5 : 1.0));
         painter->setBrush(fill.alpha() > 0 ? QBrush(fill) : Qt::NoBrush);
@@ -1120,13 +1186,13 @@ void WhiteboardMinimapItem::paint(QPainter *painter) {
     }
 
     if (vp.isValid()) {
-        QRectF vr = toMini(vp).intersected(boundingRect().adjusted(1.5, 1.5, -1.5, -1.5));
+        QRectF vr = toMiniSnapped(vp).intersected(boundingRect().adjusted(1.5, 1.5, -1.5, -1.5));
         if (vr.isValid() && vr.width() >= 4.0 && vr.height() >= 4.0) {
             QColor vpFill = accent;
-            vpFill.setAlpha(m_darkMode ? 48 : 34);
+            vpFill.setAlpha(darkCanvas ? 44 : 28);
             painter->setBrush(vpFill);
             painter->setPen(QPen(accent, 1.5));
-            painter->drawRoundedRect(vr, 3.0, 3.0);
+            painter->drawRoundedRect(vr, 2.5, 2.5);
         }
     }
 }
@@ -1171,6 +1237,12 @@ void WhiteboardMinimapItem::mouseReleaseEvent(QMouseEvent *event) {
         return;
     }
     QQuickPaintedItem::mouseReleaseEvent(event);
+}
+
+void WhiteboardMinimapItem::mouseUngrabEvent() {
+    m_dragging = false;
+    m_dragMapping = Mapping{};
+    QQuickPaintedItem::mouseUngrabEvent();
 }
 
 } // namespace alkemio::board

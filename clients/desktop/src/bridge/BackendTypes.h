@@ -442,6 +442,15 @@ struct BoardStylePatchDto {
     std::optional<QString> arrowType;   // "straight"|"curved"|"elbow"
 };
 
+struct BoardImageCropDto {
+    double x = 0.0;
+    double y = 0.0;
+    double width = 0.0;
+    double height = 0.0;
+    double naturalWidth = 0.0;
+    double naturalHeight = 0.0;
+};
+
 struct BoardStyleSummaryDto {
     BoardStylePatchDto values;
     QStringList mixedFields;
@@ -459,6 +468,12 @@ struct BoardUiStateDto {
     bool gridEnabled = true;
     bool snapEnabled = true;
     QString cursorKind = QStringLiteral("default");
+    QStringList selectedIds;
+    std::optional<QString> selectedImageId;
+    std::optional<BoardImageCropDto> selectedImageCrop;
+    std::optional<QString> selectedElbowId;
+    QVector<quint64> selectedElbowInteriorSegments;
+    QVector<quint64> selectedElbowPinnedSegments;
 };
 
 struct BoardTextEditRequestDto {
@@ -486,15 +501,6 @@ struct BoardPointerSampleDto {
     double pressure = 0.5;
     bool predicted = false;
     quint8 clickCount = 1;
-};
-
-struct BoardImageCropDto {
-    double x = 0.0;
-    double y = 0.0;
-    double width = 0.0;
-    double height = 0.0;
-    double naturalWidth = 0.0;
-    double naturalHeight = 0.0;
 };
 
 struct BoardMinimapItemDto {
