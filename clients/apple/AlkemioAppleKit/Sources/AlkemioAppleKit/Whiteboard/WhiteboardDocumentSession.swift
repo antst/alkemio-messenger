@@ -646,13 +646,25 @@ public final class WhiteboardDocumentSession {
         pinElbowSegment(elementId: elbowId, segmentIndex: midIdx, pinned: true)
     }
 
-    /// Unpins EVERY currently pinned interior segment of the selected elbow arrow.
+    /// Unpins EVERY currently pinned interior segment of the selected elbow arrow, re-reading
+    /// `selectedElbowPinnedSegments.first` after each refresh because Rust reroutes and re-indexes
+    /// remaining segments after each unpin.
     public func resetElbowPins() {
-        guard let elbowId = selectedElbowId else { return }
-        let pinned = selectedElbowPinnedSegments
-        guard !pinned.isEmpty else { return }
-        for segIdx in pinned {
-            pinElbowSegment(elementId: elbowId, segmentIndex: segIdx, pinned: false)
+        guard let elbowId = selectedElbowId, let ffiSession else { return }
+        let maxPasses = selectedElbowPinnedSegments.count
+        guard maxPasses > 0 else { return }
+        for _ in 0..<maxPasses {
+            guard let nextIdx = selectedElbowPinnedSegments.first else { break }
+            do {
+                try ffiSession.command(
+                    command: .pinElbowSegment(elementId: elbowId, segmentIndex: nextIdx, pinned: false)
+                )
+            } catch {
+                showTransientToast(UserFacingError.message(for: error))
+                refreshFromSession()
+                break
+            }
+            refreshFromSession()
         }
     }
 

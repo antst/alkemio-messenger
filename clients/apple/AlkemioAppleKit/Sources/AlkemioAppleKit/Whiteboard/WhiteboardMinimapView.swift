@@ -60,7 +60,7 @@ public struct WhiteboardMinimapView: View {
     public let viewportSize: CGSize
 
     @Environment(\.colorScheme) private var colorScheme
-    @State private var dragFrozenProjection: WhiteboardMinimapProjection?
+    @GestureState private var dragFrozenProjection: WhiteboardMinimapProjection?
 
     private let minimapSize = CGSize(width: 196, height: 128)
 
@@ -131,19 +131,15 @@ public struct WhiteboardMinimapView: View {
             .clipShape(RoundedRectangle(cornerRadius: ClarityTokens.Radius.r10, style: .continuous))
             .gesture(
                 DragGesture(minimumDistance: 0)
-                    .onChanged { value in
-                        let activeProj: WhiteboardMinimapProjection
-                        if let frozen = dragFrozenProjection {
-                            activeProj = frozen
-                        } else {
-                            dragFrozenProjection = proj
-                            activeProj = proj
+                    .updating($dragFrozenProjection) { _, state, _ in
+                        if state == nil {
+                            state = proj
                         }
+                    }
+                    .onChanged { value in
+                        let activeProj = dragFrozenProjection ?? proj
                         let scenePt = activeProj.miniToScene(value.location)
                         session.panCameraCenter(toScenePoint: scenePt, viewportSize: viewportSize)
-                    }
-                    .onEnded { _ in
-                        dragFrozenProjection = nil
                     }
             )
         }

@@ -54,6 +54,13 @@ private final class AdvancedBoardSessionMock: FfiBoardSessionProtocol, @unchecke
             currentFrame.textEdit = nil
         } else if case .commitTextEdit = command {
             currentFrame.textEdit = nil
+        } else if case let .pinElbowSegment(_, segmentIndex, pinned) = command, !pinned,
+                  var ui = currentFrame.ui
+        {
+            // Simulate Rust `elbow.rs` rerouting & re-indexing remaining pinned segments after an unpin.
+            ui.selectedElbowPinnedSegments.removeAll { $0 == segmentIndex }
+            ui.selectedElbowPinnedSegments = ui.selectedElbowPinnedSegments.map { $0 > segmentIndex ? $0 - 1 : $0 }
+            currentFrame.ui = ui
         }
     }
     func sendReaction(emoji: String, x: Double, y: Double) throws {}
@@ -255,10 +262,11 @@ final class WPCollab4bWhiteboardAdvancedTests: XCTestCase {
         mock.commands.removeAll()
         session.pinMiddleElbowSegment()
         session.resetElbowPins()
+        XCTAssertTrue(session.selectedElbowPinnedSegments.isEmpty)
         XCTAssertEqual(mock.commands, [
             .pinElbowSegment(elementId: "elbow-9", segmentIndex: 3, pinned: true),
             .pinElbowSegment(elementId: "elbow-9", segmentIndex: 2, pinned: false),
-            .pinElbowSegment(elementId: "elbow-9", segmentIndex: 4, pinned: false),
+            .pinElbowSegment(elementId: "elbow-9", segmentIndex: 3, pinned: false),
         ])
 
         // sendCommand surfaces Rust errors cleanly via toastMessage instead of swallowing

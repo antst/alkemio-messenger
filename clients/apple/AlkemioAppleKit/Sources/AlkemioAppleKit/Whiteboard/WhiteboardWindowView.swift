@@ -1066,7 +1066,7 @@ public struct WhiteboardWindowView: View {
             .controlSize(.small)
         case .discard:
             Button(ClarityStrings.docActionDiscard) {
-                session.discardLocalEdits()
+                session.reloadSaved()
             }
             .buttonStyle(.bordered)
             .controlSize(.small)
