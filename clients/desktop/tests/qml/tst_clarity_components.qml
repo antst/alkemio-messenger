@@ -823,6 +823,9 @@ Item {
             verify(shareVideo !== null)
             verify(devicesBtn !== null)
             verify(deviceFlyout !== null)
+            verify(findChild(deviceFlyout, "callDeviceDefaultMicBtn") !== null)
+            verify(findChild(deviceFlyout, "callDeviceDefaultSpeakerBtn") !== null)
+            verify(findChild(deviceFlyout, "callDeviceDefaultCameraBtn") !== null)
 
             // Local camera self-view mirrors horizontally (`xScale === -1`); remote tiles & share stage stay un-mirrored
             let localVideos = []

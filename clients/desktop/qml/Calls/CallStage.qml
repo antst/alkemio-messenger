@@ -860,6 +860,24 @@ Rectangle {
                     font.weight: Font.DemiBold
                 }
 
+                ClarityButton {
+                    objectName: "callDeviceDefaultMicBtn"
+                    readonly property bool isSel: Boolean(root.mediaDevices && root.mediaDevices.selectedAudioInputId === "")
+                    Layout.fillWidth: true
+                    variant: "ghost"
+                    alignLeft: true
+                    implicitHeight: 30
+                    active: isSel
+                    iconSource: isSel ? ClarityIcons.actionCheck : ClarityIcons.composerMic
+                    text: (root.mediaDevices && root.mediaDevices.systemDefaultAudioInputLabel)
+                          ? root.mediaDevices.systemDefaultAudioInputLabel
+                          : qsTr("System Default")
+                    onClicked: {
+                        if (root.mediaDevices) root.mediaDevices.selectAudioInput("")
+                        deviceFlyout.close()
+                    }
+                }
+
                 Repeater {
                     model: (root.mediaDevices && root.mediaDevices.audioInputs) ? root.mediaDevices.audioInputs : []
                     ClarityButton {
@@ -867,6 +885,7 @@ Rectangle {
                         readonly property bool isSel: Boolean(root.mediaDevices && root.mediaDevices.selectedAudioInputId === modelData.id)
                         Layout.fillWidth: true
                         variant: "ghost"
+                        alignLeft: true
                         implicitHeight: 30
                         active: isSel
                         iconSource: isSel ? ClarityIcons.actionCheck : ClarityIcons.composerMic
@@ -900,6 +919,24 @@ Rectangle {
                     font.weight: Font.DemiBold
                 }
 
+                ClarityButton {
+                    objectName: "callDeviceDefaultSpeakerBtn"
+                    readonly property bool isSel: Boolean(root.mediaDevices && root.mediaDevices.selectedAudioOutputId === "")
+                    Layout.fillWidth: true
+                    variant: "ghost"
+                    alignLeft: true
+                    implicitHeight: 30
+                    active: isSel
+                    iconSource: isSel ? ClarityIcons.actionCheck : ClarityIcons.callSpeaker
+                    text: (root.mediaDevices && root.mediaDevices.systemDefaultAudioOutputLabel)
+                          ? root.mediaDevices.systemDefaultAudioOutputLabel
+                          : qsTr("System Default")
+                    onClicked: {
+                        if (root.mediaDevices) root.mediaDevices.selectAudioOutput("")
+                        deviceFlyout.close()
+                    }
+                }
+
                 Repeater {
                     model: (root.mediaDevices && root.mediaDevices.audioOutputs) ? root.mediaDevices.audioOutputs : []
                     ClarityButton {
@@ -907,6 +944,7 @@ Rectangle {
                         readonly property bool isSel: Boolean(root.mediaDevices && root.mediaDevices.selectedAudioOutputId === modelData.id)
                         Layout.fillWidth: true
                         variant: "ghost"
+                        alignLeft: true
                         implicitHeight: 30
                         active: isSel
                         iconSource: isSel ? ClarityIcons.actionCheck : ClarityIcons.callSpeaker
@@ -940,6 +978,24 @@ Rectangle {
                     font.weight: Font.DemiBold
                 }
 
+                ClarityButton {
+                    objectName: "callDeviceDefaultCameraBtn"
+                    readonly property bool isSel: Boolean(root.mediaDevices && root.mediaDevices.selectedVideoInputId === "")
+                    Layout.fillWidth: true
+                    variant: "ghost"
+                    alignLeft: true
+                    implicitHeight: 30
+                    active: isSel
+                    iconSource: isSel ? ClarityIcons.actionCheck : ClarityIcons.callVideo
+                    text: (root.mediaDevices && root.mediaDevices.systemDefaultVideoInputLabel)
+                          ? root.mediaDevices.systemDefaultVideoInputLabel
+                          : qsTr("System Default")
+                    onClicked: {
+                        if (root.mediaDevices) root.mediaDevices.selectVideoInput("")
+                        deviceFlyout.close()
+                    }
+                }
+
                 Repeater {
                     model: (root.mediaDevices && root.mediaDevices.videoInputs) ? root.mediaDevices.videoInputs : []
                     ClarityButton {
@@ -947,6 +1003,7 @@ Rectangle {
                         readonly property bool isSel: Boolean(root.mediaDevices && root.mediaDevices.selectedVideoInputId === modelData.id)
                         Layout.fillWidth: true
                         variant: "ghost"
+                        alignLeft: true
                         implicitHeight: 30
                         active: isSel
                         iconSource: isSel ? ClarityIcons.actionCheck : ClarityIcons.callVideo

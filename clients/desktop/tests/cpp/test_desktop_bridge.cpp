@@ -1567,9 +1567,10 @@ private slots:
         devices.applyExternalAudioDevices(
             {CallAudioDeviceDto{QStringLiteral("lk-mic-1"), QStringLiteral("USB Studio Mic"), true}},
             {CallAudioDeviceDto{QStringLiteral("lk-spk-1"), QStringLiteral("Headphones"), true}});
-        QCOMPARE(devices.selectedAudioInputId(), QStringLiteral("lk-mic-1"));
-        QCOMPARE(devices.selectedAudioInputLabel(), QStringLiteral("USB Studio Mic"));
-        QCOMPARE(devices.selectedAudioOutputId(), QStringLiteral("lk-spk-1"));
+        QCOMPARE(devices.selectedAudioInputId(), QString());
+        QCOMPARE(devices.effectiveAudioInputId(), QStringLiteral("lk-mic-1"));
+        QCOMPARE(devices.selectedAudioInputLabel(), QStringLiteral("System Default (USB Studio Mic)"));
+        QCOMPARE(devices.effectiveAudioOutputId(), QStringLiteral("lk-spk-1"));
         devices.clearExternalAudioDevices();
 
         // 4. AlkemioController exposes callVideoHub, mediaDevices, supportsLiveCalls, and clears video on leaveCall.
@@ -3681,6 +3682,174 @@ private slots:
         QCOMPARE(dmPeer.value(QStringLiteral("avatarMonogram")).toString(), QStringLiteral("ML"));
 
         ctrl.leaveCall();
+    }
+
+    void mediaDevicesSystemDefaultLiveFollowDisconnectFallbackAndPersistence() {
+        QTemporaryDir tempDir;
+        QVERIFY(tempDir.isValid());
+        const QString iniPath = tempDir.filePath(QStringLiteral("call-devices.ini"));
+
+        // 1. "System Default" ("") follows OS default change live even while the old device stays plugged in!
+        MediaDeviceManager mgr;
+        mgr.loadPersistedSelection(iniPath);
+        QSignalSpy audioSpy(&mgr, &MediaDeviceManager::selectedAudioDevicesChanged);
+        QSignalSpy videoSpy(&mgr, &MediaDeviceManager::selectedVideoDeviceChanged);
+
+        mgr.applyExternalAudioDevices(
+            {
+                CallAudioDeviceDto{QStringLiteral("mic-builtin"), QStringLiteral("Built-in Mic"), true},
+                CallAudioDeviceDto{QStringLiteral("mic-usb"), QStringLiteral("USB Studio Mic"), false},
+            },
+            {
+                CallAudioDeviceDto{QStringLiteral("spk-builtin"), QStringLiteral("Built-in Speakers"), true},
+                CallAudioDeviceDto{QStringLiteral("spk-bt"), QStringLiteral("Bluetooth Headset"), false},
+            });
+        mgr.applyDemoVideoDevices({
+            QVariantMap{{QStringLiteral("id"), QStringLiteral("cam-1")},
+                        {QStringLiteral("description"), QStringLiteral("Integrated Camera")},
+                        {QStringLiteral("isDefault"), true}},
+            QVariantMap{{QStringLiteral("id"), QStringLiteral("cam-2")},
+                        {QStringLiteral("description"), QStringLiteral("External 4K Cam")},
+                        {QStringLiteral("isDefault"), false}},
+        });
+
+        QCOMPARE(mgr.selectedAudioInputId(), QString());
+        QCOMPARE(mgr.effectiveAudioInputId(), QStringLiteral("mic-builtin"));
+        QCOMPARE(mgr.systemDefaultAudioInputLabel(), QStringLiteral("System Default (Built-in Mic)"));
+        QCOMPARE(mgr.selectedAudioOutputId(), QString());
+        QCOMPARE(mgr.effectiveAudioOutputId(), QStringLiteral("spk-builtin"));
+        QCOMPARE(mgr.selectedVideoInputId(), QString());
+        QCOMPARE(mgr.effectiveVideoInputId(), QStringLiteral("cam-1"));
+
+        const int audioBeforeSwitch = audioSpy.count();
+        const int videoBeforeSwitch = videoSpy.count();
+        // OS changes default to USB Mic / BT Headset / External 4K Cam while old devices remain connected!
+        mgr.applyExternalAudioDevices(
+            {
+                CallAudioDeviceDto{QStringLiteral("mic-builtin"), QStringLiteral("Built-in Mic"), false},
+                CallAudioDeviceDto{QStringLiteral("mic-usb"), QStringLiteral("USB Studio Mic"), true},
+            },
+            {
+                CallAudioDeviceDto{QStringLiteral("spk-builtin"), QStringLiteral("Built-in Speakers"), false},
+                CallAudioDeviceDto{QStringLiteral("spk-bt"), QStringLiteral("Bluetooth Headset"), true},
+            });
+        mgr.applyDemoVideoDevices({
+            QVariantMap{{QStringLiteral("id"), QStringLiteral("cam-1")},
+                        {QStringLiteral("description"), QStringLiteral("Integrated Camera")},
+                        {QStringLiteral("isDefault"), false}},
+            QVariantMap{{QStringLiteral("id"), QStringLiteral("cam-2")},
+                        {QStringLiteral("description"), QStringLiteral("External 4K Cam")},
+                        {QStringLiteral("isDefault"), true}},
+        });
+        QCOMPARE(mgr.selectedAudioInputId(), QString());
+        QCOMPARE(mgr.effectiveAudioInputId(), QStringLiteral("mic-usb"));
+        QCOMPARE(mgr.selectedAudioInputLabel(), QStringLiteral("System Default (USB Studio Mic)"));
+        QCOMPARE(mgr.effectiveAudioOutputId(), QStringLiteral("spk-bt"));
+        QCOMPARE(mgr.effectiveVideoInputId(), QStringLiteral("cam-2"));
+        QVERIFY(audioSpy.count() > audioBeforeSwitch);
+        QVERIFY(videoSpy.count() > videoBeforeSwitch);
+
+        // 2. Concrete manual choice stays pinned across OS default changes, then falls back cleanly on disconnect!
+        mgr.selectAudioInput(QStringLiteral("mic-usb"));
+        mgr.selectAudioOutput(QStringLiteral("spk-bt"));
+        mgr.selectVideoInput(QStringLiteral("cam-2"));
+        QCOMPARE(mgr.selectedAudioInputId(), QStringLiteral("mic-usb"));
+        QCOMPARE(mgr.selectedAudioInputLabel(), QStringLiteral("USB Studio Mic"));
+
+        // OS default changes back to built-in, but concrete USB mic stays selected while plugged in
+        mgr.applyExternalAudioDevices(
+            {
+                CallAudioDeviceDto{QStringLiteral("mic-builtin"), QStringLiteral("Built-in Mic"), true},
+                CallAudioDeviceDto{QStringLiteral("mic-usb"), QStringLiteral("USB Studio Mic"), false},
+            },
+            {
+                CallAudioDeviceDto{QStringLiteral("spk-builtin"), QStringLiteral("Built-in Speakers"), true},
+                CallAudioDeviceDto{QStringLiteral("spk-bt"), QStringLiteral("Bluetooth Headset"), false},
+            });
+        QCOMPARE(mgr.selectedAudioInputId(), QStringLiteral("mic-usb"));
+        QCOMPARE(mgr.effectiveAudioInputId(), QStringLiteral("mic-usb"));
+
+        // Now unplug USB mic & cam-2 -> MUST fall back cleanly to "System Default" (Built-in Mic / cam-1)
+        const int audioBeforeUnplug = audioSpy.count();
+        mgr.applyExternalAudioDevices(
+            {CallAudioDeviceDto{QStringLiteral("mic-builtin"), QStringLiteral("Built-in Mic"), true}},
+            {CallAudioDeviceDto{QStringLiteral("spk-builtin"), QStringLiteral("Built-in Speakers"), true}});
+        mgr.applyDemoVideoDevices({
+            QVariantMap{{QStringLiteral("id"), QStringLiteral("cam-1")},
+                        {QStringLiteral("description"), QStringLiteral("Integrated Camera")},
+                        {QStringLiteral("isDefault"), true}},
+        });
+        QCOMPARE(mgr.selectedAudioInputId(), QString());
+        QCOMPARE(mgr.effectiveAudioInputId(), QStringLiteral("mic-builtin"));
+        QCOMPARE(mgr.selectedAudioOutputId(), QString());
+        QCOMPARE(mgr.effectiveAudioOutputId(), QStringLiteral("spk-builtin"));
+        QCOMPARE(mgr.selectedVideoInputId(), QString());
+        QCOMPARE(mgr.effectiveVideoInputId(), QStringLiteral("cam-1"));
+        QVERIFY(audioSpy.count() > audioBeforeUnplug);
+
+        // 3. Persistence across restarts: save concrete devices, restart new MediaDeviceManager, verify restore
+        mgr.applyExternalAudioDevices(
+            {
+                CallAudioDeviceDto{QStringLiteral("mic-builtin"), QStringLiteral("Built-in Mic"), true},
+                CallAudioDeviceDto{QStringLiteral("mic-usb"), QStringLiteral("USB Studio Mic"), false},
+            },
+            {
+                CallAudioDeviceDto{QStringLiteral("spk-builtin"), QStringLiteral("Built-in Speakers"), true},
+                CallAudioDeviceDto{QStringLiteral("spk-bt"), QStringLiteral("Bluetooth Headset"), false},
+            });
+        mgr.applyDemoVideoDevices({
+            QVariantMap{{QStringLiteral("id"), QStringLiteral("cam-1")},
+                        {QStringLiteral("description"), QStringLiteral("Integrated Camera")},
+                        {QStringLiteral("isDefault"), true}},
+            QVariantMap{{QStringLiteral("id"), QStringLiteral("cam-2")},
+                        {QStringLiteral("description"), QStringLiteral("External 4K Cam")},
+                        {QStringLiteral("isDefault"), false}},
+        });
+        mgr.selectAudioInput(QStringLiteral("mic-usb"));
+        mgr.selectAudioOutput(QStringLiteral("spk-bt"));
+        mgr.selectVideoInput(QStringLiteral("cam-2"));
+
+        // Restart #1: devices still connected -> restored cleanly!
+        {
+            MediaDeviceManager restarted;
+            restarted.loadPersistedSelection(iniPath);
+            restarted.applyExternalAudioDevices(
+                {
+                    CallAudioDeviceDto{QStringLiteral("mic-builtin"), QStringLiteral("Built-in Mic"), true},
+                    CallAudioDeviceDto{QStringLiteral("mic-usb"), QStringLiteral("USB Studio Mic"), false},
+                },
+                {
+                    CallAudioDeviceDto{QStringLiteral("spk-builtin"), QStringLiteral("Built-in Speakers"), true},
+                    CallAudioDeviceDto{QStringLiteral("spk-bt"), QStringLiteral("Bluetooth Headset"), false},
+                });
+            restarted.applyDemoVideoDevices({
+                QVariantMap{{QStringLiteral("id"), QStringLiteral("cam-1")},
+                            {QStringLiteral("description"), QStringLiteral("Integrated Camera")},
+                            {QStringLiteral("isDefault"), true}},
+                QVariantMap{{QStringLiteral("id"), QStringLiteral("cam-2")},
+                            {QStringLiteral("description"), QStringLiteral("External 4K Cam")},
+                            {QStringLiteral("isDefault"), false}},
+            });
+            QCOMPARE(restarted.selectedAudioInputId(), QStringLiteral("mic-usb"));
+            QCOMPARE(restarted.effectiveAudioInputId(), QStringLiteral("mic-usb"));
+            QCOMPARE(restarted.selectedAudioOutputId(), QStringLiteral("spk-bt"));
+            QCOMPARE(restarted.effectiveAudioOutputId(), QStringLiteral("spk-bt"));
+            QCOMPARE(restarted.selectedVideoInputId(), QStringLiteral("cam-2"));
+            QCOMPARE(restarted.effectiveVideoInputId(), QStringLiteral("cam-2"));
+        }
+
+        // Restart #2: previously saved devices are NOT connected -> falls back cleanly to "System Default"
+        {
+            MediaDeviceManager restartedOffline;
+            restartedOffline.loadPersistedSelection(iniPath);
+            restartedOffline.applyExternalAudioDevices(
+                {CallAudioDeviceDto{QStringLiteral("mic-builtin"), QStringLiteral("Built-in Mic"), true}},
+                {CallAudioDeviceDto{QStringLiteral("spk-builtin"), QStringLiteral("Built-in Speakers"), true}});
+            QCOMPARE(restartedOffline.selectedAudioInputId(), QString());
+            QCOMPARE(restartedOffline.effectiveAudioInputId(), QStringLiteral("mic-builtin"));
+            QCOMPARE(restartedOffline.selectedAudioOutputId(), QString());
+            QCOMPARE(restartedOffline.effectiveAudioOutputId(), QStringLiteral("spk-builtin"));
+        }
     }
 };
 
