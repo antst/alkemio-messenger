@@ -23,7 +23,9 @@ public struct MemoEditorWindowView: View {
 
     @Environment(\.openURL) private var openURL
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.colorScheme) private var colorScheme
     @State private var showPresencePopover: Bool = false
+    @State private var showOverflowMenu: Bool = false
     @State private var isExportingPdf: Bool = false
 
     public init(
@@ -55,23 +57,45 @@ public struct MemoEditorWindowView: View {
                     .frame(height: 1)
             }
 
-            ZStack(alignment: .bottom) {
+            ZStack(alignment: .top) {
                 editorScrollCanvas
+                    .popover(isPresented: $session.showSlashMenu) {
+                        slashCommandPopover
+                    }
 
                 if session.canEdit && (session.showFormatPalette || hasNonEmptySelection) {
                     floatingFormatPalette
-                        .padding(.bottom, ClarityTokens.Space.s16)
-                        .transition(.move(edge: .bottom).combined(with: .opacity))
+                        .padding(.top, ClarityTokens.Space.s8)
+                        .transition(.move(edge: .top).combined(with: .opacity))
                 }
 
+                // Dedicated anchor for link popover so it never shares a view with slashCommandPopover
+                Color.clear
+                    .frame(width: 1, height: 1)
+                    .popover(isPresented: $session.showLinkPopover) {
+                        linkPopover
+                    }
+
                 if let toast = session.toastMessage {
-                    toastPill(toast)
-                        .padding(.bottom, 72)
-                        .transition(.opacity)
+                    VStack {
+                        Spacer()
+                        toastPill(toast)
+                            .padding(.bottom, ClarityTokens.Space.s16)
+                    }
+                    .transition(.opacity)
                 }
             }
         }
         .background(ClarityTokens.Colors.surfaceCanvas)
+        #if os(macOS)
+        .background(
+            MemoWindowCloseInterceptor(
+                shouldConfirmClose: { session.requiresUnsavedCloseConfirmation },
+                onNeedsConfirmation: { session.showUnsavedCloseAlert = true },
+                onConfirmedClose: { session.closeWindowNow() }
+            )
+        )
+        #endif
         .focusedSceneValue(\.activeMemoSession, session)
         .task(id: session.documentId) {
             session.ensureOpened()
@@ -80,12 +104,6 @@ public struct MemoEditorWindowView: View {
             if !session.isClosed && !session.requiresUnsavedCloseConfirmation {
                 session.closeWindowNow()
             }
-        }
-        .popover(isPresented: $session.showSlashMenu) {
-            slashCommandPopover
-        }
-        .popover(isPresented: $session.showLinkPopover) {
-            linkPopover
         }
         .alert(
             ClarityStrings.docDelete,
@@ -170,7 +188,7 @@ public struct MemoEditorWindowView: View {
                 }
                 Text(session.contextLine)
                     .font(ClarityTokens.Typography.badge.font)
-                    .foregroundStyle(ClarityTokens.Colors.textTertiary)
+                    .foregroundStyle(ClarityTokens.Colors.textSecondary)
                     .lineLimit(1)
             }
 
@@ -184,11 +202,11 @@ public struct MemoEditorWindowView: View {
                     HStack(spacing: -6) {
                         ForEach(Array(session.snapshot.collaborators.prefix(4)), id: \.clientId) { collab in
                             Circle()
-                                .fill(MemoFlowRenderer.color(fromHex: collab.color))
+                                .fill(MemoFlowRenderer.color(fromHex: collab.color, isDark: colorScheme == .dark))
                                 .frame(width: 24, height: 24)
                                 .overlay(
-                                    Text(String(collab.name.prefix(1)).uppercased())
-                                        .font(.system(size: 10.5, weight: .bold))
+                                    Text(Self.initials(for: collab.name))
+                                        .font(.system(size: 9.5, weight: .bold))
                                         .foregroundStyle(.white)
                                 )
                                 .overlay(
@@ -234,74 +252,133 @@ public struct MemoEditorWindowView: View {
                 .help("Formatting")
             }
 
-            // Overflow / Export menu
-            Menu {
-                Button {
-                    session.showFindBar.toggle()
-                } label: {
-                    Label(ClarityStrings.memoFind, systemImage: "magnifyingglass")
-                }
-
-                Divider()
-
-                Button {
-                    exportPdfFile()
-                } label: {
-                    Label(ClarityStrings.docExportPdf, systemImage: "doc.richtext")
-                }
-                .disabled(isExportingPdf)
-
-                Button {
-                    exportMarkdownFile()
-                } label: {
-                    Label(ClarityStrings.docExportMarkdown, systemImage: "doc.plaintext")
-                }
-
-                if let url = session.browserUrl {
-                    Divider()
-                    Button {
-                        copyStringToPasteboard(url.absoluteString)
-                    } label: {
-                        Label(ClarityStrings.docCopyLink, systemImage: "link")
-                    }
-                    Button {
-                        openURL(url)
-                    } label: {
-                        Label(ClarityStrings.docOpenInBrowser, systemImage: "safari")
-                    }
-                }
-
-                if session.canRename || session.canDelete {
-                    Divider()
-                    if session.canRename {
-                        Button {
-                            session.renameTitleDraft = session.displayTitle
-                            session.isRenamingTitle = true
-                        } label: {
-                            Label(ClarityStrings.docRename, systemImage: "pencil")
-                        }
-                    }
-                    if session.canDelete {
-                        Button(role: .destructive) {
-                            session.showDeleteConfirm = true
-                        } label: {
-                            Label(ClarityStrings.docDelete, systemImage: "trash")
-                        }
-                    }
-                }
+            // Overflow / Export menu (crisp explicit button + popover on macOS so icon never vanishes)
+            Button {
+                showOverflowMenu.toggle()
             } label: {
-                ClarityIconView(.actionMore, size: 16, lineWidth: 1.75)
-                    .foregroundStyle(ClarityTokens.Colors.textSecondary)
+                ClarityIconView(.actionMore, size: 16, lineWidth: 1.85)
+                    .foregroundStyle(
+                        showOverflowMenu ? ClarityTokens.Colors.accent : ClarityTokens.Colors.textSecondary
+                    )
                     .frame(width: 28, height: 28)
+                    .background(
+                        showOverflowMenu ? ClarityTokens.Colors.surfaceSelected : Color.clear,
+                        in: RoundedRectangle(cornerRadius: ClarityTokens.Radius.r6, style: .continuous)
+                    )
                     .contentShape(Rectangle())
             }
-            .menuStyle(.borderlessButton)
-            .menuIndicator(.hidden)
-            .frame(width: 28, height: 28)
+            .buttonStyle(.plain)
+            .help("More actions")
+            .accessibilityLabel("More actions")
+            .popover(isPresented: $showOverflowMenu, arrowEdge: .bottom) {
+                overflowMenuPopover
+            }
         }
         .padding(.horizontal, ClarityTokens.Space.s16)
         .frame(height: ClarityTokens.Layout.headerHeight)
         .background(ClarityTokens.Colors.surfaceCanvas)
+    }
+
+    private var overflowMenuPopover: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            overflowMenuRow(title: ClarityStrings.memoFind, icon: .actionSearch) {
+                showOverflowMenu = false
+                session.showFindBar.toggle()
+            }
+
+            Divider().padding(.vertical, 4)
+
+            overflowMenuRow(
+                title: ClarityStrings.docExportPdf,
+                icon: .docExport,
+                disabled: isExportingPdf
+            ) {
+                showOverflowMenu = false
+                exportPdfFile()
+            }
+
+            overflowMenuRow(title: ClarityStrings.docExportMarkdown, icon: .docMemo) {
+                showOverflowMenu = false
+                exportMarkdownFile()
+            }
+
+            if let url = session.browserUrl {
+                Divider().padding(.vertical, 4)
+                overflowMenuRow(title: ClarityStrings.docCopyLink, icon: .messageLink) {
+                    showOverflowMenu = false
+                    copyStringToPasteboard(url.absoluteString)
+                }
+                overflowMenuRow(title: ClarityStrings.docOpenInBrowser, icon: .messageExternalLink) {
+                    showOverflowMenu = false
+                    openURL(url)
+                }
+            }
+
+            if session.canRename || session.canDelete {
+                Divider().padding(.vertical, 4)
+                if session.canRename {
+                    overflowMenuRow(title: ClarityStrings.docRename, icon: .messageEdit) {
+                        showOverflowMenu = false
+                        session.renameTitleDraft = session.displayTitle
+                        session.isRenamingTitle = true
+                    }
+                }
+                if session.canDelete {
+                    overflowMenuRow(title: ClarityStrings.docDelete, icon: .messageDelete, destructive: true) {
+                        showOverflowMenu = false
+                        session.showDeleteConfirm = true
+                    }
+                }
+            }
+        }
+        .padding(ClarityTokens.Space.s8)
+        .frame(minWidth: 200)
+    }
+
+    private func overflowMenuRow(
+        title: String,
+        icon: ClarityIcon,
+        destructive: Bool = false,
+        disabled: Bool = false,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            HStack(spacing: ClarityTokens.Space.s8) {
+                ClarityIconView(icon, size: 14, lineWidth: 1.75)
+                    .foregroundStyle(
+                        destructive
+                            ? ClarityTokens.Colors.danger
+                            : (disabled ? ClarityTokens.Colors.textTertiary : ClarityTokens.Colors.textSecondary)
+                    )
+                Text(title)
+                    .font(ClarityTokens.Typography.secondary.font)
+                    .foregroundStyle(
+                        destructive
+                            ? ClarityTokens.Colors.danger
+                            : (disabled ? ClarityTokens.Colors.textTertiary : ClarityTokens.Colors.textPrimary)
+                    )
+                Spacer(minLength: 8)
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 6)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(disabled)
+    }
+
+    private static func initials(for name: String) -> String {
+        let parts = name
+            .split(whereSeparator: { $0.isWhitespace })
+            .map(String.init)
+            .filter { !$0.isEmpty }
+        if parts.count >= 2 {
+            return String((parts[0].prefix(1) + parts[1].prefix(1))).uppercased()
+        }
+        if let first = parts.first {
+            return String(first.prefix(2)).uppercased()
+        }
+        return "?"
     }
 
     private var statusPillView: some View {
@@ -425,30 +502,61 @@ public struct MemoEditorWindowView: View {
                             .foregroundStyle(ClarityTokens.Colors.textSecondary)
                     }
                     .padding(.top, ClarityTokens.Space.s24)
+                } else if session.snapshot.segments.isEmpty {
+                    // B7: Brand-new empty Memo still renders an editable flow surface so the user can type immediately.
+                    MemoFlowTextView(
+                        segmentIndex: 0,
+                        cellIndex: nil,
+                        isLastSegment: true,
+                        flow: MemoFlow(text: "", paragraphs: []),
+                        revision: session.snapshot.revision,
+                        collaborators: session.snapshot.collaborators,
+                        isEditable: session.canEdit,
+                        findQuery: session.findQuery,
+                        pendingScrollSelection: session.pendingScrollToSelection,
+                        onMutateText: { start, end, text in
+                            session.applyTextMutation(
+                                segment: 0,
+                                cell: nil,
+                                startOffset: start,
+                                endOffset: end,
+                                replacement: text
+                            )
+                        },
+                        onSelectionChanged: { sel in
+                            session.updateSelection(sel)
+                        },
+                        onSlashTriggered: {
+                            session.slashQuery = ""
+                            session.showSlashMenu = true
+                        },
+                        onClearPendingScroll: {
+                            session.pendingScrollToSelection = nil
+                        }
+                    )
                 } else {
+                    let segmentCount = session.snapshot.segments.count
                     ForEach(Array(session.snapshot.segments.enumerated()), id: \.offset) { segIdx, segment in
                         switch segment {
                         case let .flow(flow):
                             MemoFlowTextView(
                                 segmentIndex: UInt32(segIdx),
                                 cellIndex: nil,
+                                isLastSegment: segIdx == segmentCount - 1,
                                 flow: flow,
                                 revision: session.snapshot.revision,
                                 collaborators: session.snapshot.collaborators,
                                 isEditable: session.canEdit,
                                 findQuery: session.findQuery,
                                 pendingScrollSelection: session.pendingScrollToSelection,
-                                onReplaceText: { start, end, text in
-                                    session.replaceText(
+                                onMutateText: { start, end, text in
+                                    session.applyTextMutation(
                                         segment: UInt32(segIdx),
                                         cell: nil,
                                         startOffset: start,
                                         endOffset: end,
-                                        text: text
+                                        replacement: text
                                     )
-                                },
-                                onSplit: { offset in
-                                    session.split(at: MemoPoint(segment: UInt32(segIdx), cell: nil, offset: offset))
                                 },
                                 onSelectionChanged: { sel in
                                     session.updateSelection(sel)
@@ -470,17 +578,14 @@ public struct MemoEditorWindowView: View {
                                 isEditable: session.canEdit,
                                 findQuery: session.findQuery,
                                 pendingScrollSelection: session.pendingScrollToSelection,
-                                onReplaceText: { cellIdx, start, end, text in
-                                    session.replaceText(
+                                onMutateText: { cellIdx, start, end, text in
+                                    session.applyTextMutation(
                                         segment: UInt32(segIdx),
                                         cell: cellIdx,
                                         startOffset: start,
                                         endOffset: end,
-                                        text: text
+                                        replacement: text
                                     )
-                                },
-                                onSplit: { cellIdx, offset in
-                                    session.split(at: MemoPoint(segment: UInt32(segIdx), cell: cellIdx, offset: offset))
                                 },
                                 onSelectionChanged: { sel in
                                     session.updateSelection(sel)
@@ -495,73 +600,85 @@ public struct MemoEditorWindowView: View {
             }
             .frame(maxWidth: ClarityTokens.Layout.textMeasure, alignment: .leading)
             .padding(.horizontal, ClarityTokens.Space.s24)
-            .padding(.vertical, ClarityTokens.Space.s20)
+            .padding(.top, (session.canEdit && (session.showFormatPalette || hasNonEmptySelection)) ? 56 : ClarityTokens.Space.s20)
+            .padding(.bottom, ClarityTokens.Space.s20)
             .frame(maxWidth: .infinity)
         }
     }
 
     // MARK: - Single Floating Formatting Palette
 
-    private var floatingFormatPalette: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 4) {
-                formatButton(.memoUndo, help: ClarityStrings.docUndo, disabled: !session.snapshot.canUndo) {
-                    session.undo()
-                }
-                formatButton(.memoRedo, help: ClarityStrings.docRedo, disabled: !session.snapshot.canRedo) {
-                    session.redo()
-                }
-                paletteDivider
-                formatButton(.memoBold, help: ClarityStrings.memoBold) {
-                    session.toggleMark(.bold)
-                }
-                formatButton(.memoItalic, help: ClarityStrings.memoItalic) {
-                    session.toggleMark(.italic)
-                }
-                formatButton(.memoUnderline, help: ClarityStrings.memoUnderline) {
-                    session.toggleMark(.underline)
-                }
-                formatButton(.memoStrikethrough, help: ClarityStrings.memoStrikethrough) {
-                    session.toggleMark(.strike)
-                }
-                formatButton(.memoCode, help: ClarityStrings.memoInlineCode) {
-                    session.toggleMark(.code)
-                }
-                formatButton(.memoHighlight, help: ClarityStrings.memoHighlight) {
-                    session.toggleMark(.highlight)
-                }
-                formatButton(.messageLink, help: ClarityStrings.memoLink) {
-                    session.linkDraftUrl = ""
-                    session.linkDraftText = ""
-                    session.showLinkPopover = true
-                }
-                paletteDivider
-                formatButton(.memoHeading, help: ClarityStrings.memoHeading) {
-                    session.insertBlock(.heading, headingLevel: 2)
-                }
-                formatButton(.memoBulletList, help: ClarityStrings.memoBulletList) {
-                    session.insertBlock(.bulletList)
-                }
-                formatButton(.memoNumberedList, help: ClarityStrings.memoNumberedList) {
-                    session.insertBlock(.orderedList)
-                }
-                formatButton(.memoQuote, help: ClarityStrings.memoQuote) {
-                    session.insertBlock(.blockquote)
-                }
-                formatButton(.memoCodeBlock, help: ClarityStrings.memoCodeBlock) {
-                    session.insertBlock(.codeBlock)
-                }
-                formatButton(.memoDivider, help: ClarityStrings.memoDivider) {
-                    session.insertBlock(.divider)
-                }
-                formatButton(.memoTable, help: ClarityStrings.memoTable) {
-                    session.insertBlock(.table)
-                }
+    private var floatingFormatPaletteButtons: some View {
+        HStack(spacing: 4) {
+            formatButton(.memoUndo, help: ClarityStrings.docUndo, disabled: !session.snapshot.canUndo) {
+                session.undo()
             }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 6)
+            formatButton(.memoRedo, help: ClarityStrings.docRedo, disabled: !session.snapshot.canRedo) {
+                session.redo()
+            }
+            paletteDivider
+            formatButton(.memoBold, help: ClarityStrings.memoBold) {
+                session.toggleMark(.bold)
+            }
+            formatButton(.memoItalic, help: ClarityStrings.memoItalic) {
+                session.toggleMark(.italic)
+            }
+            formatButton(.memoUnderline, help: ClarityStrings.memoUnderline) {
+                session.toggleMark(.underline)
+            }
+            formatButton(.memoStrikethrough, help: ClarityStrings.memoStrikethrough) {
+                session.toggleMark(.strike)
+            }
+            formatButton(.memoCode, help: ClarityStrings.memoInlineCode) {
+                session.toggleMark(.code)
+            }
+            formatButton(.memoHighlight, help: ClarityStrings.memoHighlight) {
+                session.toggleMark(.highlight)
+            }
+            formatButton(.messageLink, help: ClarityStrings.memoLink) {
+                session.linkDraftUrl = ""
+                session.linkDraftText = ""
+                session.showLinkPopover = true
+            }
+            paletteDivider
+            formatButton(.memoHeading, help: ClarityStrings.memoHeading) {
+                session.insertBlock(.heading, headingLevel: 2)
+            }
+            formatButton(.memoBulletList, help: ClarityStrings.memoBulletList) {
+                session.insertBlock(.bulletList)
+            }
+            formatButton(.memoNumberedList, help: ClarityStrings.memoNumberedList) {
+                session.insertBlock(.orderedList)
+            }
+            formatButton(.memoQuote, help: ClarityStrings.memoQuote) {
+                session.insertBlock(.blockquote)
+            }
+            formatButton(.memoCodeBlock, help: ClarityStrings.memoCodeBlock) {
+                session.insertBlock(.codeBlock)
+            }
+            formatButton(.memoDivider, help: ClarityStrings.memoDivider) {
+                session.insertBlock(.divider)
+            }
+            formatButton(.memoTable, help: ClarityStrings.memoTable) {
+                session.insertBlock(.table)
+            }
         }
-        .fixedSize(horizontal: false, vertical: true)
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+    }
+
+    private var floatingFormatPalette: some View {
+        Group {
+            #if os(macOS)
+            floatingFormatPaletteButtons
+                .fixedSize()
+            #else
+            ScrollView(.horizontal, showsIndicators: false) {
+                floatingFormatPaletteButtons
+            }
+            .fixedSize(horizontal: false, vertical: true)
+            #endif
+        }
         .background(
             ClarityTokens.Colors.surfaceOverlay,
             in: Capsule(style: .circular)
@@ -571,10 +688,10 @@ public struct MemoEditorWindowView: View {
                 .strokeBorder(ClarityTokens.Colors.separator, lineWidth: 1)
         )
         .shadow(
-            color: ClarityTokens.Elevation.e2.color,
-            radius: ClarityTokens.Elevation.e2.radius,
-            x: ClarityTokens.Elevation.e2.x,
-            y: ClarityTokens.Elevation.e2.y
+            color: ClarityTokens.Elevation.e1.color,
+            radius: ClarityTokens.Elevation.e1.radius,
+            x: ClarityTokens.Elevation.e1.x,
+            y: ClarityTokens.Elevation.e1.y
         )
         .padding(.horizontal, ClarityTokens.Space.s16)
     }
@@ -620,7 +737,7 @@ public struct MemoEditorWindowView: View {
             ForEach(session.snapshot.collaborators, id: \.clientId) { collab in
                 HStack(spacing: ClarityTokens.Space.s8) {
                     Circle()
-                        .fill(MemoFlowRenderer.color(fromHex: collab.color))
+                        .fill(MemoFlowRenderer.color(fromHex: collab.color, isDark: colorScheme == .dark))
                         .frame(width: 10, height: 10)
                     Text(collab.name)
                         .font(ClarityTokens.Typography.secondary.font)
@@ -677,7 +794,7 @@ public struct MemoEditorWindowView: View {
                 VStack(alignment: .leading, spacing: 2) {
                     ForEach(slashItems) { item in
                         Button {
-                            session.insertBlock(item.kind, headingLevel: item.level)
+                            session.insertBlock(item.kind, headingLevel: item.level, stripTriggerSlash: true)
                             session.showSlashMenu = false
                         } label: {
                             HStack(spacing: ClarityTokens.Space.s8) {
@@ -768,10 +885,12 @@ public struct MemoEditorWindowView: View {
             .keyboardShortcut("k", modifiers: .command)
             Button("") { session.showFindBar = true }
                 .keyboardShortcut("f", modifiers: .command)
-            Button("") { session.undo() }
-                .keyboardShortcut("z", modifiers: .command)
-            Button("") { session.redo() }
-                .keyboardShortcut("z", modifiers: [.command, .shift])
+            if !session.showFindBar && !session.isRenamingTitle {
+                Button("") { session.undo() }
+                    .keyboardShortcut("z", modifiers: .command)
+                Button("") { session.redo() }
+                    .keyboardShortcut("z", modifiers: [.command, .shift])
+            }
             Button("") { exportPdfFile() }
                 .keyboardShortcut("e", modifiers: [.command, .shift])
         }
@@ -869,3 +988,87 @@ public struct MemoEditorWindowView: View {
     }
     #endif
 }
+
+#if os(macOS)
+/// Intercepts the macOS window close button so unsaveable local edits prompt before closing
+/// (`WP-COLLAB-1b` unsaved-close contract) and normal closes invoke `closeWindowNow()`.
+private struct MemoWindowCloseInterceptor: NSViewRepresentable {
+    let shouldConfirmClose: () -> Bool
+    let onNeedsConfirmation: () -> Void
+    let onConfirmedClose: () -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(
+            shouldConfirmClose: shouldConfirmClose,
+            onNeedsConfirmation: onNeedsConfirmation,
+            onConfirmedClose: onConfirmedClose
+        )
+    }
+
+    func makeNSView(context: Context) -> NSView {
+        let view = NSView(frame: .zero)
+        DispatchQueue.main.async {
+            context.coordinator.attach(to: view.window)
+        }
+        return view
+    }
+
+    func updateNSView(_ nsView: NSView, context: Context) {
+        context.coordinator.shouldConfirmClose = shouldConfirmClose
+        context.coordinator.onNeedsConfirmation = onNeedsConfirmation
+        context.coordinator.onConfirmedClose = onConfirmedClose
+        if let window = nsView.window {
+            context.coordinator.attach(to: window)
+        }
+    }
+
+    static func dismantleNSView(_ nsView: NSView, coordinator: Coordinator) {
+        coordinator.detach()
+    }
+
+    @MainActor
+    final class Coordinator: NSObject, NSWindowDelegate {
+        var shouldConfirmClose: () -> Bool
+        var onNeedsConfirmation: () -> Void
+        var onConfirmedClose: () -> Void
+        private weak var attachedWindow: NSWindow?
+        private weak var previousDelegate: (any NSWindowDelegate)?
+
+        init(
+            shouldConfirmClose: @escaping () -> Bool,
+            onNeedsConfirmation: @escaping () -> Void,
+            onConfirmedClose: @escaping () -> Void
+        ) {
+            self.shouldConfirmClose = shouldConfirmClose
+            self.onNeedsConfirmation = onNeedsConfirmation
+            self.onConfirmedClose = onConfirmedClose
+        }
+
+        func attach(to window: NSWindow?) {
+            guard let window, attachedWindow !== window else { return }
+            if window.delegate !== self {
+                previousDelegate = window.delegate
+                window.delegate = self
+            }
+            attachedWindow = window
+        }
+
+        func detach() {
+            if let window = attachedWindow, window.delegate === self {
+                window.delegate = previousDelegate
+            }
+            attachedWindow = nil
+            previousDelegate = nil
+        }
+
+        func windowShouldClose(_ sender: NSWindow) -> Bool {
+            if shouldConfirmClose() {
+                onNeedsConfirmation()
+                return false
+            }
+            onConfirmedClose()
+            return previousDelegate?.windowShouldClose?(sender) ?? true
+        }
+    }
+}
+#endif

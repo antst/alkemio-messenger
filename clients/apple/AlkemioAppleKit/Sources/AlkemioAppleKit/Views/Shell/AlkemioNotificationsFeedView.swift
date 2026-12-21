@@ -283,7 +283,7 @@ public struct AlkemioNotificationsFeedView: View {
                         Spacer(minLength: 4)
                         Text(formatCompactTimestamp(item.createdAtMs))
                             .font(ClarityTokens.Typography.badge.font)
-                            .foregroundStyle(ClarityTokens.Colors.textTertiary)
+                            .foregroundStyle(ClarityTokens.Colors.textSecondary)
                     }
 
                     if !item.body.isEmpty {

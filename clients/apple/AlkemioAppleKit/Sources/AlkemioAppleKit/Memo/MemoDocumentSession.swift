@@ -457,6 +457,7 @@ public final class MemoDocumentSession: Identifiable {
                         break
                     }
                     flow.paragraphs[pIdx] = value
+                    Self.recalculateParagraphOffsets(&flow.paragraphs)
                     flow.text = Self.rebuildFlowText(from: flow.paragraphs)
                     segments[segIdx] = .flow(flow: flow)
                 case .table(let path, var cells):
@@ -470,6 +471,7 @@ public final class MemoDocumentSession: Identifiable {
                         break
                     }
                     cells[cellIdx].flow.paragraphs[pIdx] = value
+                    Self.recalculateParagraphOffsets(&cells[cellIdx].flow.paragraphs)
                     cells[cellIdx].flow.text = Self.rebuildFlowText(from: cells[cellIdx].flow.paragraphs)
                     segments[segIdx] = .table(path: path, cells: cells)
                 }
@@ -492,27 +494,197 @@ public final class MemoDocumentSession: Identifiable {
         )
     }
 
+    private static func recalculateParagraphOffsets(_ paragraphs: inout [MemoParagraph]) {
+        var cursor: UInt32 = 0
+        for i in paragraphs.indices {
+            let len = paragraphs[i].runs.reduce(UInt32(0)) { $0 + UInt32($1.text.utf16.count) }
+            paragraphs[i].start = cursor
+            paragraphs[i].end = cursor + len
+            cursor += len + 1 // trailing '\n' per paragraph matching Rust `flow.rs`
+        }
+    }
+
+    /// Rebuilds flow text matching Rust `alkemio-collab/src/memo/flow.rs` (trailing `\n` after
+    /// every paragraph, including the last).
     private static func rebuildFlowText(from paragraphs: [MemoParagraph]) -> String {
-        paragraphs.map { p in
-            p.runs.map(\.text).joined()
-        }.joined(separator: "\n")
+        guard !paragraphs.isEmpty else { return "" }
+        return paragraphs.map { p in
+            p.runs.map(\.text).joined() + "\n"
+        }.joined()
     }
 
     // MARK: - Editing Commands
 
     public func sendCommand(_ command: MemoCommand) {
-        guard let ffiSession, canEdit || {
-            if case .undo = command { return true }
-            if case .redo = command { return true }
-            return false
-        }() else { return }
+        guard let ffiSession, canEdit else { return }
         do {
             try ffiSession.command(revision: snapshot.revision, command: command)
             refreshFromSession()
+        } catch let err as FfiError {
+            // B5: On stale revision (`Unavailable`), refresh snapshot, remap offsets, and retry once.
+            if case .Unavailable = err {
+                refreshFromSession(fullSnapshot: true)
+                let remapped = remapCommandToCurrentSnapshot(command)
+                do {
+                    try ffiSession.command(revision: snapshot.revision, command: remapped)
+                    refreshFromSession()
+                    return
+                } catch {
+                    toastMessage = ClarityStrings.docBannerChangeRefused
+                    refreshFromSession(fullSnapshot: true)
+                    return
+                }
+            }
+            toastMessage = ClarityStrings.docBannerChangeRefused
+            refreshFromSession(fullSnapshot: true)
         } catch {
-            // Stale revision or refusal: resync snapshot cleanly from Rust core.
             refreshFromSession(fullSnapshot: true)
         }
+    }
+
+    private func remapCommandToCurrentSnapshot(_ command: MemoCommand) -> MemoCommand {
+        func clampPoint(_ pt: MemoPoint) -> MemoPoint {
+            let maxSeg = UInt32(max(0, snapshot.segments.count - 1))
+            let seg = min(pt.segment, maxSeg)
+            let maxOffset = flowUtf16Length(segment: seg, cell: pt.cell)
+            return MemoPoint(segment: seg, cell: pt.cell, offset: min(pt.offset, maxOffset))
+        }
+        switch command {
+        case let .replace(range, text):
+            return .replace(
+                range: MemoSelection(anchor: clampPoint(range.anchor), head: clampPoint(range.head)),
+                text: text
+            )
+        case let .format(range, mark, enabled):
+            return .format(
+                range: MemoSelection(anchor: clampPoint(range.anchor), head: clampPoint(range.head)),
+                mark: mark,
+                enabled: enabled
+            )
+        case let .split(point):
+            return .split(point: clampPoint(point))
+        default:
+            return command
+        }
+    }
+
+    private func flowUtf16Length(segment: UInt32, cell: UInt32?) -> UInt32 {
+        let segIdx = Int(segment)
+        guard segIdx >= 0, segIdx < snapshot.segments.count else { return 0 }
+        switch snapshot.segments[segIdx] {
+        case let .flow(flow):
+            return UInt32(flow.text.utf16.count)
+        case let .table(_, cells):
+            guard let cellIdx = cell.map(Int.init), cellIdx >= 0, cellIdx < cells.count else { return 0 }
+            return UInt32(cells[cellIdx].flow.text.utf16.count)
+        }
+    }
+
+    /// B6: Translates native editor text mutations (plain typing, Enter with selection, multi-line
+    /// paste, and cross-paragraph Backspace/Delete merges) into valid Rust `MemoCommand`s.
+    public func applyTextMutation(
+        segment: UInt32,
+        cell: UInt32? = nil,
+        startOffset: UInt32,
+        endOffset: UInt32,
+        replacement: String
+    ) {
+        // 1. Multi-line paste or Enter (with or without selection)
+        if replacement.contains("\n") {
+            let lines = replacement.components(separatedBy: "\n")
+            if startOffset < endOffset || !lines[0].isEmpty {
+                replaceText(
+                    segment: segment,
+                    cell: cell,
+                    startOffset: startOffset,
+                    endOffset: endOffset,
+                    text: lines[0]
+                )
+            }
+            var cursor = startOffset + UInt32(lines[0].utf16.count)
+            for line in lines.dropFirst() {
+                split(at: MemoPoint(segment: segment, cell: cell, offset: cursor))
+                cursor += 1
+                if !line.isEmpty {
+                    replaceText(
+                        segment: segment,
+                        cell: cell,
+                        startOffset: cursor,
+                        endOffset: cursor,
+                        text: line
+                    )
+                    cursor += UInt32(line.utf16.count)
+                }
+            }
+            return
+        }
+
+        // 2. Cross-paragraph deletion (Backspace at paragraph start / Delete at paragraph end):
+        //    translate to `MemoCommand.splice` merging the two adjacent paragraphs.
+        if replacement.isEmpty && startOffset < endOffset,
+           let mergeSplice = crossParagraphMergeSplice(
+               segment: segment,
+               cell: cell,
+               startOffset: startOffset,
+               endOffset: endOffset
+           )
+        {
+            sendCommand(mergeSplice)
+            return
+        }
+
+        // 3. Standard intra-paragraph replacement
+        replaceText(
+            segment: segment,
+            cell: cell,
+            startOffset: startOffset,
+            endOffset: endOffset,
+            text: replacement
+        )
+    }
+
+    private func crossParagraphMergeSplice(
+        segment: UInt32,
+        cell: UInt32?,
+        startOffset: UInt32,
+        endOffset: UInt32
+    ) -> MemoCommand? {
+        let segIdx = Int(segment)
+        guard segIdx >= 0, segIdx < snapshot.segments.count else { return nil }
+        let flow: MemoFlow
+        switch snapshot.segments[segIdx] {
+        case let .flow(f): flow = f
+        case let .table(_, cells):
+            guard let c = cell.map(Int.init), c >= 0, c < cells.count else { return nil }
+            flow = cells[c].flow
+        }
+        guard let firstIdx = flow.paragraphs.firstIndex(where: { startOffset >= $0.start && startOffset <= $0.end }),
+              let lastIdx = flow.paragraphs.firstIndex(where: { endOffset >= $0.start && endOffset <= $0.end }),
+              firstIdx < lastIdx
+        else { return nil }
+
+        let first = flow.paragraphs[firstIdx]
+        let last = flow.paragraphs[lastIdx]
+        guard let firstParent = first.path.dropLast().nilIfEmptyOrRoot,
+              let lastParent = last.path.dropLast().nilIfEmptyOrRoot,
+              firstParent == lastParent,
+              let firstChildIdx = first.path.last,
+              let lastChildIdx = last.path.last,
+              lastChildIdx >= firstChildIdx
+        else { return nil }
+
+        let mergedNode = MemoNode(
+            depth: 0,
+            kind: first.kind,
+            attributes: first.attributes,
+            runs: first.runs + last.runs
+        )
+        return .splice(
+            parent: firstParent,
+            index: firstChildIdx,
+            delete: (lastChildIdx - firstChildIdx) + 1,
+            nodes: [mergedNode]
+        )
     }
 
     public func replaceText(
@@ -529,51 +701,131 @@ public final class MemoDocumentSession: Identifiable {
         sendCommand(.replace(range: range, text: text))
     }
 
-    public func toggleMark(_ kind: MemoMarkKind, href: String? = nil, enabled: Bool = true) {
+    /// Toggles `kind` on the active selection (automatically turning it OFF when already active).
+    public func toggleMark(_ kind: MemoMarkKind, href: String? = nil, enabled: Bool? = nil) {
         guard let sel = currentSelection else { return }
-        sendCommand(.format(range: sel, mark: MemoMark(kind: kind, href: href), enabled: enabled))
+        let targetEnabled = enabled ?? !isMarkActiveInSelection(kind, selection: sel)
+        sendCommand(.format(range: sel, mark: MemoMark(kind: kind, href: href), enabled: targetEnabled))
+    }
+
+    public func isMarkActiveInSelection(_ kind: MemoMarkKind, selection: MemoSelection) -> Bool {
+        let segIdx = Int(selection.anchor.segment)
+        guard segIdx >= 0, segIdx < snapshot.segments.count else { return false }
+        let flow: MemoFlow
+        switch snapshot.segments[segIdx] {
+        case let .flow(f): flow = f
+        case let .table(_, cells):
+            guard let c = selection.anchor.cell.map(Int.init), c >= 0, c < cells.count else { return false }
+            flow = cells[c].flow
+        }
+        let low = min(selection.anchor.offset, selection.head.offset)
+        let high = max(selection.anchor.offset, selection.head.offset)
+        for p in flow.paragraphs where p.end >= low && p.start <= high {
+            var runPos = p.start
+            for run in p.runs {
+                let runEnd = runPos + UInt32(run.text.utf16.count)
+                if runEnd > low && runPos < max(high, low + 1) {
+                    if run.marks.contains(where: { $0.kind == kind }) {
+                        return true
+                    }
+                }
+                runPos = runEnd
+            }
+        }
+        return false
     }
 
     public func split(at point: MemoPoint) {
         sendCommand(.split(point: point))
     }
 
-    public func insertBlock(_ kind: MemoNodeKind, headingLevel: UInt32? = nil) {
+    public func insertBlock(_ kind: MemoNodeKind, headingLevel: UInt32? = nil, stripTriggerSlash: Bool = false) {
+        if stripTriggerSlash, let sel = currentSelection, sel.anchor.offset > 0 {
+            let slashStart = sel.anchor.offset - 1
+            replaceText(
+                segment: sel.anchor.segment,
+                cell: sel.anchor.cell,
+                startOffset: slashStart,
+                endOffset: sel.anchor.offset,
+                text: ""
+            )
+        }
+        let emptyAttrs = MemoAttributes(
+            level: nil, start: nil, checked: nil, language: nil,
+            src: nil, alt: nil, title: nil, width: nil, height: nil,
+            colspan: nil, rowspan: nil, colwidth: []
+        )
         let attrs = MemoAttributes(
             level: headingLevel,
             start: kind == .orderedList ? 1 : nil,
             checked: kind == .taskItem ? false : nil,
             language: kind == .codeBlock ? "" : nil,
-            src: nil,
-            alt: nil,
-            title: nil,
-            width: nil,
-            height: nil,
-            colspan: nil,
-            rowspan: nil,
-            colwidth: []
+            src: nil, alt: nil, title: nil, width: nil, height: nil,
+            colspan: nil, rowspan: nil, colwidth: []
         )
-        let node = MemoNode(depth: 0, kind: kind, attributes: attrs, runs: [])
-        let insertIndex = UInt32(max(0, totalTopLevelNodeCount))
-        sendCommand(.splice(parent: [], index: insertIndex, delete: 0, nodes: [node]))
+        let nodes: [MemoNode]
+        switch kind {
+        case .bulletList, .orderedList:
+            nodes = [
+                MemoNode(depth: 0, kind: kind, attributes: attrs, runs: []),
+                MemoNode(depth: 1, kind: .listItem, attributes: emptyAttrs, runs: []),
+                MemoNode(depth: 2, kind: .paragraph, attributes: emptyAttrs, runs: []),
+            ]
+        case .blockquote:
+            nodes = [
+                MemoNode(depth: 0, kind: .blockquote, attributes: emptyAttrs, runs: []),
+                MemoNode(depth: 1, kind: .paragraph, attributes: emptyAttrs, runs: []),
+            ]
+        case .table:
+            nodes = [
+                MemoNode(depth: 0, kind: .table, attributes: emptyAttrs, runs: []),
+                MemoNode(depth: 1, kind: .tableRow, attributes: emptyAttrs, runs: []),
+                MemoNode(depth: 2, kind: .tableHeader, attributes: emptyAttrs, runs: []),
+                MemoNode(depth: 3, kind: .paragraph, attributes: emptyAttrs, runs: []),
+                MemoNode(depth: 2, kind: .tableHeader, attributes: emptyAttrs, runs: []),
+                MemoNode(depth: 3, kind: .paragraph, attributes: emptyAttrs, runs: []),
+                MemoNode(depth: 1, kind: .tableRow, attributes: emptyAttrs, runs: []),
+                MemoNode(depth: 2, kind: .tableCell, attributes: emptyAttrs, runs: []),
+                MemoNode(depth: 3, kind: .paragraph, attributes: emptyAttrs, runs: []),
+                MemoNode(depth: 2, kind: .tableCell, attributes: emptyAttrs, runs: []),
+                MemoNode(depth: 3, kind: .paragraph, attributes: emptyAttrs, runs: []),
+            ]
+        default:
+            nodes = [MemoNode(depth: 0, kind: kind, attributes: attrs, runs: [])]
+        }
+        let insertIndex = rootInsertIndex()
+        sendCommand(.splice(parent: [], index: insertIndex, delete: 0, nodes: nodes))
     }
 
-    private var totalTopLevelNodeCount: Int {
-        snapshot.segments.reduce(0) { acc, seg in
+    private func rootInsertIndex() -> UInt32 {
+        var maxRootIndex: UInt32 = 0
+        var hasAny = false
+        for seg in snapshot.segments {
             switch seg {
             case let .flow(flow):
-                return acc + max(1, flow.paragraphs.count)
-            case .table:
-                return acc + 1
+                for p in flow.paragraphs {
+                    if let first = p.path.first {
+                        maxRootIndex = hasAny ? max(maxRootIndex, first) : first
+                        hasAny = true
+                    }
+                }
+            case let .table(path, _):
+                if let first = path.first {
+                    maxRootIndex = hasAny ? max(maxRootIndex, first) : first
+                    hasAny = true
+                }
             }
         }
+        return hasAny ? (maxRootIndex + 1) : 0
     }
 
     public func undo() {
+        guard canEdit, snapshot.canUndo else { return }
         sendCommand(.undo)
     }
 
     public func redo() {
+        guard canEdit, snapshot.canRedo else { return }
         sendCommand(.redo)
     }
 
@@ -675,5 +927,11 @@ public final class MemoDocumentSession: Identifiable {
 
     public func park() {
         ffiSession?.park()
+    }
+}
+
+private extension ArraySlice where Element == UInt32 {
+    var nilIfEmptyOrRoot: [UInt32]? {
+        Array(self)
     }
 }

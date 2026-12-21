@@ -22,6 +22,7 @@ private final class InMemoryMemoSessionMock: FfiMemoSessionProtocol, @unchecked 
     var parkCount: Int = 0
     var retryCount: Int = 0
     var reloadCount: Int = 0
+    var failNextCommandWithStaleRevision: Bool = false
 
     init(
         sessionId: String = "sess-1",
@@ -53,9 +54,18 @@ private final class InMemoryMemoSessionMock: FfiMemoSessionProtocol, @unchecked 
     }
 
     func command(revision: UInt64, command: MemoCommand) throws {
+        if failNextCommandWithStaleRevision {
+            failNextCommandWithStaleRevision = false
+            currentSnapshot.revision += 1
+            throw FfiError.Unavailable(message: "stale revision")
+        }
         receivedCommands.append((revision, command))
         currentSnapshot.revision += 1
-        currentSnapshot.canUndo = true
+        if case .undo = command {
+            currentSnapshot.canRedo = true
+        } else {
+            currentSnapshot.canUndo = true
+        }
     }
 
     func setSelection(revision: UInt64, value: MemoSelection?) throws {
@@ -93,7 +103,7 @@ private final class CollabDummyOAuth: OAuthAuthorizer, @unchecked Sendable {
 
 @MainActor
 final class WPCollab1bTests: XCTestCase {
-    private static func emptyAttributes(level: UInt32? = nil) -> MemoAttributes {
+    nonisolated private static func emptyAttributes(level: UInt32? = nil) -> MemoAttributes {
         MemoAttributes(
             level: level,
             start: nil,
@@ -150,7 +160,7 @@ final class WPCollab1bTests: XCTestCase {
             ]
         )
         let flow = MemoFlow(
-            text: "Q3 Launch Plan\nShip native memos with yrs sync across all platforms.",
+            text: "Q3 Launch Plan\nShip native memos with yrs sync across all platforms.\n",
             paragraphs: [h1, body]
         )
         let tableCells: [MemoCell] = [
@@ -161,7 +171,7 @@ final class WPCollab1bTests: XCTestCase {
                 header: true,
                 attributes: emptyAttributes(),
                 flow: MemoFlow(
-                    text: "Platform",
+                    text: "Platform\n",
                     paragraphs: [
                         MemoParagraph(
                             path: [2, 0, 0, 0],
@@ -184,7 +194,7 @@ final class WPCollab1bTests: XCTestCase {
                 header: true,
                 attributes: emptyAttributes(),
                 flow: MemoFlow(
-                    text: "Status",
+                    text: "Status\n",
                     paragraphs: [
                         MemoParagraph(
                             path: [2, 0, 1, 0],
@@ -207,7 +217,7 @@ final class WPCollab1bTests: XCTestCase {
                 header: false,
                 attributes: emptyAttributes(),
                 flow: MemoFlow(
-                    text: "macOS & iOS",
+                    text: "macOS & iOS\n",
                     paragraphs: [
                         MemoParagraph(
                             path: [2, 1, 0, 0],
@@ -230,7 +240,7 @@ final class WPCollab1bTests: XCTestCase {
                 header: false,
                 attributes: emptyAttributes(),
                 flow: MemoFlow(
-                    text: "Ready",
+                    text: "Ready\n",
                     paragraphs: [
                         MemoParagraph(
                             path: [2, 1, 1, 0],
@@ -450,9 +460,246 @@ final class WPCollab1bTests: XCTestCase {
         guard case let .flow(flow) = snap.segments[0] else {
             return XCTFail("Expected initial flow segment")
         }
+        let expectedDisplay = MemoFlowRenderer.normalizedDisplayText(for: flow)
+        XCTAssertFalse(expectedDisplay.hasSuffix("\n"))
         let rendered = MemoFlowRenderer.attributedString(for: flow, findQuery: "native", isDark: false)
-        XCTAssertEqual(rendered.string, flow.text)
-        XCTAssertEqual(rendered.length, (flow.text as NSString).length)
+        XCTAssertEqual(rendered.string, expectedDisplay)
+        XCTAssertEqual(rendered.length, (expectedDisplay as NSString).length)
+    }
+
+    func testCrossParagraphBackspaceEmitsSpliceMergeAndStaleRevisionRetriesOnce() {
+        let liveStatus = CollabStatus(
+            phase: .live,
+            save: .saved,
+            banner: nil,
+            editable: true,
+            viewOnly: false,
+            hasUnsavedEdits: false,
+            users: 2
+        )
+        let mock = InMemoryMemoSessionMock(status: liveStatus, snapshot: Self.sampleSnapshot())
+        let session = MemoDocumentSession(
+            documentId: mock.docId,
+            info: nil,
+            initialStatus: liveStatus,
+            initialSnapshot: mock.currentSnapshot,
+            ffiSession: mock,
+            openHandler: { _, _, _ in mock },
+            infoHandler: { _ in throw FfiError.NotFound(message: "unused") },
+            renameHandler: { _, _ in },
+            deleteHandler: { _ in },
+            identityProvider: { CollabIdentity(name: "Test User", color: "#0B7285") }
+        )
+
+        // B6: Backspace across the paragraph boundary at UTF-16 offset 14..15 merges paragraphs via .splice
+        session.applyTextMutation(segment: 0, cell: nil, startOffset: 14, endOffset: 15, replacement: "")
+        XCTAssertEqual(mock.receivedCommands.count, 1)
+        if case let .splice(parent, index, delete, insert) = mock.receivedCommands[0].1 {
+            XCTAssertEqual(parent, [])
+            XCTAssertEqual(index, 0)
+            XCTAssertEqual(delete, 2)
+            XCTAssertEqual(insert.count, 1)
+        } else {
+            XCTFail("Expected .splice command for cross-paragraph merge, got \(mock.receivedCommands[0].1)")
+        }
+
+        // B5: Stale revision refreshes snapshot and retries command once
+        mock.failNextCommandWithStaleRevision = true
+        let revBefore = session.snapshot.revision
+        session.applyTextMutation(segment: 0, cell: nil, startOffset: 0, endOffset: 2, replacement: "Q4")
+        XCTAssertEqual(mock.receivedCommands.count, 2)
+        XCTAssertGreaterThan(mock.receivedCommands[1].0, revBefore)
+
+        // toggleMark turns an active mark OFF when selection is already bold ("native memos" is 20..32)
+        let boldSnap = Self.sampleSnapshot()
+        session.snapshot = boldSnap
+        session.currentSelection = MemoSelection(
+            anchor: MemoPoint(segment: 0, cell: nil, offset: 20),
+            head: MemoPoint(segment: 0, cell: nil, offset: 26)
+        )
+        session.toggleMark(.bold)
+        if let lastCmd = mock.receivedCommands.last?.1,
+           case let .format(_, _, enabled) = lastCmd
+        {
+            XCTAssertFalse(enabled, "Expected toggleMark(.bold) on bold text to disable bold")
+        } else {
+            XCTFail("Expected .format command")
+        }
+    }
+
+    #if os(macOS)
+    func testMacMemoFlowSequentialTypingAdvancesCaretForwardAndPreservesIME() {
+        let tv = NSTextView(frame: NSRect(x: 0, y: 0, width: 400, height: 120))
+        tv.isEditable = true
+        var flowText = "\n"
+        var revision: UInt64 = 1
+
+        func makeFlow(_ text: String) -> MemoFlow {
+            let trimmed = text.hasSuffix("\n") ? String(text.dropLast()) : text
+            let len = UInt32((trimmed as NSString).length)
+            return MemoFlow(
+                text: trimmed + "\n",
+                paragraphs: [
+                    MemoParagraph(
+                        path: [0],
+                        kind: .paragraph,
+                        attributes: Self.emptyAttributes(),
+                        start: 0,
+                        end: len,
+                        list: [],
+                        showMarker: false,
+                        quoteDepth: 0,
+                        runs: trimmed.isEmpty ? [] : [MemoRun(text: trimmed, marks: [], attachment: nil, attributes: Self.emptyAttributes())]
+                    ),
+                ]
+            )
+        }
+
+        let coordinator = MacMemoFlowCoordinator(
+            segmentIndex: 0,
+            cellIndex: nil,
+            isEditable: true,
+            isDark: false,
+            onMutateText: { start, end, replacement in
+                let ns = (flowText.hasSuffix("\n") ? String(flowText.dropLast()) : flowText) as NSString
+                let clampedStart = min(Int(start), ns.length)
+                let clampedEnd = min(max(Int(end), clampedStart), ns.length)
+                flowText = ns.replacingCharacters(
+                    in: NSRange(location: clampedStart, length: clampedEnd - clampedStart),
+                    with: replacement
+                ) + "\n"
+                revision += 1
+            },
+            onSelectionChanged: { _ in },
+            onSlashTriggered: {}
+        )
+        tv.delegate = coordinator
+        coordinator.applyFlow(to: tv, flow: makeFlow(flowText), revision: revision, findQuery: "", isDark: false)
+        tv.setSelectedRange(NSRange(location: 0, length: 0))
+
+        // B2: Type "a", "b", "c" sequentially and verify forward order "abc" (never "cba")
+        for (idx, ch) in ["a", "b", "c"].enumerated() {
+            let sel = tv.selectedRange()
+            XCTAssertEqual(sel.location, idx)
+            let allowed = coordinator.textView(tv, shouldChangeTextIn: sel, replacementString: ch)
+            XCTAssertFalse(allowed)
+            coordinator.applyFlow(to: tv, flow: makeFlow(flowText), revision: revision, findQuery: "", isDark: false)
+            XCTAssertEqual(tv.selectedRange().location, idx + 1)
+        }
+        XCTAssertEqual(tv.string, "abc")
+
+        // B3: Active IME marked text is NOT clobbered by incoming applyFlow
+        tv.setMarkedText("ni", selectedRange: NSRange(location: 2, length: 0), replacementRange: NSRange(location: 3, length: 0))
+        XCTAssertTrue(tv.hasMarkedText())
+        let textDuringIME = tv.string
+        coordinator.applyFlow(to: tv, flow: makeFlow(flowText), revision: revision + 1, findQuery: "", isDark: false)
+        XCTAssertTrue(tv.hasMarkedText())
+        XCTAssertEqual(tv.string, textDuringIME)
+    }
+    #endif
+
+    private static func richQaSnapshot() -> MemoSnapshot {
+        struct Builder {
+            var paragraphs: [MemoParagraph] = []
+            var raw = ""
+            var nextPath: UInt32 = 0
+
+            mutating func append(
+                kind: MemoNodeKind,
+                level: UInt32? = nil,
+                list: [MemoListLevel] = [],
+                showMarker: Bool = false,
+                quoteDepth: UInt32 = 0,
+                runs: [MemoRun]
+            ) {
+                let start = UInt32((raw as NSString).length)
+                let body = runs.map(\.text).joined()
+                let end = start + UInt32((body as NSString).length)
+                paragraphs.append(
+                    MemoParagraph(
+                        path: [nextPath],
+                        kind: kind,
+                        attributes: WPCollab1bTests.emptyAttributes(level: level),
+                        start: start,
+                        end: end,
+                        list: list,
+                        showMarker: showMarker,
+                        quoteDepth: quoteDepth,
+                        runs: runs
+                    )
+                )
+                raw += body + "\n"
+                nextPath += 1
+            }
+        }
+
+        var b = Builder()
+        b.append(
+            kind: .heading,
+            level: 1,
+            runs: [MemoRun(text: "Q3 Launch Plan", marks: [], attachment: nil, attributes: emptyAttributes())]
+        )
+        b.append(
+            kind: .paragraph,
+            runs: [
+                MemoRun(text: "Ship ", marks: [], attachment: nil, attributes: emptyAttributes()),
+                MemoRun(text: "native memos", marks: [MemoMark(kind: .bold, href: nil)], attachment: nil, attributes: emptyAttributes()),
+                MemoRun(text: " with ", marks: [], attachment: nil, attributes: emptyAttributes()),
+                MemoRun(text: "yrs", marks: [MemoMark(kind: .code, href: nil)], attachment: nil, attributes: emptyAttributes()),
+                MemoRun(text: " sync across all platforms.", marks: [], attachment: nil, attributes: emptyAttributes()),
+            ]
+        )
+        b.append(
+            kind: .heading,
+            level: 2,
+            runs: [MemoRun(text: "Milestones", marks: [], attachment: nil, attributes: emptyAttributes())]
+        )
+        b.append(
+            kind: .paragraph,
+            list: [MemoListLevel(kind: .bulletList, index: 0, start: 1, checked: nil)],
+            showMarker: true,
+            runs: [MemoRun(text: "Real-time presence carets & live formatting palette", marks: [], attachment: nil, attributes: emptyAttributes())]
+        )
+        b.append(
+            kind: .paragraph,
+            list: [MemoListLevel(kind: .orderedList, index: 0, start: 1, checked: nil)],
+            showMarker: true,
+            runs: [MemoRun(text: "Offline draft journal recovery & honest save pills", marks: [], attachment: nil, attributes: emptyAttributes())]
+        )
+        b.append(
+            kind: .paragraph,
+            quoteDepth: 1,
+            runs: [MemoRun(text: "Clarity surfaces keep focus on the writing, not chrome.", marks: [MemoMark(kind: .italic, href: nil)], attachment: nil, attributes: emptyAttributes())]
+        )
+        b.append(
+            kind: .codeBlock,
+            runs: [MemoRun(text: "alkemio_collab::MemoSession::open(doc_id, identity)", marks: [], attachment: nil, attributes: emptyAttributes())]
+        )
+        b.append(
+            kind: .heading,
+            level: 3,
+            runs: [MemoRun(text: "Platform Matrix", marks: [], attachment: nil, attributes: emptyAttributes())]
+        )
+
+        let base = sampleSnapshot()
+        let tableSeg = base.segments[1]
+        return MemoSnapshot(
+            revision: 7,
+            segments: [.flow(flow: MemoFlow(text: b.raw, paragraphs: b.paragraphs)), tableSeg],
+            collaborators: [
+                Collaborator(
+                    clientId: 42,
+                    name: "Sofia Lind",
+                    color: "#0B7285",
+                    selection: MemoSelection(
+                        anchor: MemoPoint(segment: 0, cell: nil, offset: 20),
+                        head: MemoPoint(segment: 0, cell: nil, offset: 20)
+                    )
+                ),
+            ],
+            canUndo: true,
+            canRedo: false
+        )
     }
 
     func testCaptureWPCollab1bVisualQABundle() throws {
@@ -466,13 +713,13 @@ final class WPCollab1bTests: XCTestCase {
         let liveStatus = CollabStatus(
             phase: .live,
             save: .saved,
-            banner: nil,
+            banner: .journalRestored,
             editable: true,
             viewOnly: false,
             hasUnsavedEdits: false,
             users: 2
         )
-        let mock = InMemoryMemoSessionMock(status: liveStatus, snapshot: Self.sampleSnapshot())
+        let mock = InMemoryMemoSessionMock(status: liveStatus, snapshot: Self.richQaSnapshot())
         let info = FfiDocumentInfo(
             card: FfiDocumentCard(
                 id: mock.docId,
