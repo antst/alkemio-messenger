@@ -29,6 +29,35 @@ bool isValidHttpUrl(const QString &rawUrl) {
            (parsed.scheme() == QLatin1String("https") || parsed.scheme() == QLatin1String("http")) &&
            !parsed.host().isEmpty();
 }
+
+bool needsCallParticipantNameResolution(const QString &rawName,
+                                        const QString &participantId,
+                                        const QString &actorKey) {
+    const QString trimmed = rawName.trimmed();
+    if (trimmed.isEmpty()) {
+        return true;
+    }
+    if (trimmed.compare(QLatin1String("Unknown person"), Qt::CaseInsensitive) == 0) {
+        return true;
+    }
+    if (!participantId.isEmpty() && trimmed.compare(participantId.trimmed(), Qt::CaseInsensitive) == 0) {
+        return true;
+    }
+    if (!actorKey.isEmpty() && trimmed.compare(actorKey, Qt::CaseInsensitive) == 0) {
+        return true;
+    }
+    if (trimmed.startsWith(QLatin1Char('@'))) {
+        return true;
+    }
+    if (!QUuid::fromString(trimmed).isNull()) {
+        return true;
+    }
+    const QString extracted = AlkemioController::extractActorIdFromCallIdentity(trimmed);
+    if (!extracted.isEmpty() && !QUuid::fromString(extracted).isNull()) {
+        return true;
+    }
+    return false;
+}
 } // namespace
 
 AlkemioController::AlkemioController(std::unique_ptr<AlkemioBackend> backend,
@@ -3065,6 +3094,11 @@ void AlkemioController::joinRoomCall(const QString &roomId, bool withVideo) {
     emit callElapsedChanged();
 
     const QString targetRoomId = room->id;
+    // Fetch room members on call join when cache is empty so remote LiveKit participant
+    // identities (`@<uuid>:server:<device>`) resolve cleanly to display names & avatars.
+    if (m_backend->cachedMembers(targetRoomId).isEmpty()) {
+        m_backend->refreshMembers(targetRoomId);
+    }
     const QString requestedCallId = explicitCallId;
     QPointer<AlkemioController> self(this);
     m_backend->joinCallSignaling(
@@ -3614,11 +3648,16 @@ void AlkemioController::syncLiveCallSnapshot() {
     if (!snap.participants.isEmpty()) {
         const QString ownAvatar = m_myProfile.value(QStringLiteral("avatarMxcUri")).toString();
         const auto members = m_backend->cachedMembers(m_callSession.roomId);
-        QHash<QString, QString> memberAvatars;
+        const auto room = m_rooms.roomById(m_callSession.roomId);
+        QHash<QString, const RoomMemberDto *> memberByKey;
+        memberByKey.reserve(members.size() * 2);
         for (const auto &m : members) {
-            if (!m.avatarMxc.isEmpty()) {
-                memberAvatars.insert(m.actorId, m.avatarMxc);
-                memberAvatars.insert(extractActorIdFromCallIdentity(m.actorId), m.avatarMxc);
+            if (!m.actorId.isEmpty()) {
+                memberByKey.insert(m.actorId.toLower(), &m);
+                const QString normKey = extractActorIdFromCallIdentity(m.actorId).toLower();
+                if (!normKey.isEmpty()) {
+                    memberByKey.insert(normKey, &m);
+                }
             }
         }
         QVector<CallParticipantDto> enriched = snap.participants;
@@ -3636,10 +3675,41 @@ void AlkemioController::syncLiveCallSnapshot() {
                 }
             } else {
                 const QString actorKey = extractActorIdFromCallIdentity(p.id);
-                if (memberAvatars.contains(p.id)) {
-                    p.avatarMxc = memberAvatars.value(p.id);
-                } else if (!actorKey.isEmpty() && memberAvatars.contains(actorKey)) {
-                    p.avatarMxc = memberAvatars.value(actorKey);
+                const RoomMemberDto *member = memberByKey.value(p.id.trimmed().toLower(), nullptr);
+                if (!member && !actorKey.isEmpty()) {
+                    member = memberByKey.value(actorKey.toLower(), nullptr);
+                }
+
+                if (member && !member->avatarMxc.isEmpty()) {
+                    p.avatarMxc = member->avatarMxc;
+                } else if (p.avatarMxc.isEmpty() && room && room->kind == RoomKind::Direct &&
+                           !room->avatarMxc.isEmpty()) {
+                    p.avatarMxc = room->avatarMxc;
+                }
+
+                const bool unresolvedName = needsCallParticipantNameResolution(p.displayName, p.id, actorKey);
+                if (unresolvedName) {
+                    if (member && !needsCallParticipantNameResolution(member->displayName, p.id, actorKey)) {
+                        p.displayName = member->displayName.trimmed();
+                    } else if (room && room->kind == RoomKind::Direct &&
+                               !room->title.trimmed().isEmpty()) {
+                        p.displayName = room->title.trimmed();
+                    }
+                }
+
+                if (member) {
+                    if (!member->avatarMonogram.isEmpty()) {
+                        p.avatarMonogram = member->avatarMonogram;
+                    }
+                    p.avatarColorIndex = member->avatarColorIndex;
+                } else if (room && room->kind == RoomKind::Direct) {
+                    if (!room->avatarMonogram.isEmpty()) {
+                        p.avatarMonogram = room->avatarMonogram;
+                    }
+                    p.avatarColorIndex = room->avatarColorIndex;
+                }
+                if (p.avatarMonogram.trimmed().isEmpty() || p.avatarMonogram == QLatin1String("?")) {
+                    p.avatarMonogram = UserFacingError::participantInitials(p.displayName);
                 }
             }
         }
@@ -3654,6 +3724,7 @@ void AlkemioController::syncLiveCallSnapshot() {
             const auto &x = a[i];
             const auto &y = b[i];
             if (x.id != y.id || x.displayName != y.displayName || x.avatarMxc != y.avatarMxc ||
+                x.avatarMonogram != y.avatarMonogram || x.avatarColorIndex != y.avatarColorIndex ||
                 x.isLocal != y.isLocal || x.isSpeaking != y.isSpeaking || x.isMuted != y.isMuted ||
                 x.hasCamera != y.hasCamera || x.hasScreenShare != y.hasScreenShare) {
                 return false;

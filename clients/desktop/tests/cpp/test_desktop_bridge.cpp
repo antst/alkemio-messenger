@@ -3528,6 +3528,160 @@ private slots:
 
         controller.closeDocumentWindow(QStringLiteral("doc-board-mobility"));
     }
+
+    void liveCallParticipantResolvesMemberNameAndDmTitleFallback() {
+        class FakeParticipantNameBackend final : public MockAlkemioBackend {
+        public:
+            FakeParticipantNameBackend() : MockAlkemioBackend(true) {}
+            bool isSimulatedCallsBackend() const override { return false; }
+
+            QHash<QString, QVector<RoomMemberDto>> customMembers;
+            QStringList refreshedMemberRooms;
+            CallMediaSnapshotDto snapshot;
+
+            QVector<RoomMemberDto> cachedMembers(const QString &roomId) const override {
+                if (customMembers.contains(roomId)) {
+                    return customMembers.value(roomId);
+                }
+                return MockAlkemioBackend::cachedMembers(roomId);
+            }
+            void refreshMembers(const QString &roomId) override {
+                refreshedMemberRooms.append(roomId);
+                MockAlkemioBackend::refreshMembers(roomId);
+            }
+            void joinCallSignaling(const QString &roomId,
+                                   const QString &callId,
+                                   std::function<void(BackendResult<LiveKitJoinDto>)> cb) override {
+                cb(BackendResult<LiveKitJoinDto>::ok(LiveKitJoinDto{
+                    .roomId = roomId,
+                    .callId = callId.isEmpty() ? QStringLiteral("call-name-res") : callId,
+                    .livekitUrl = QStringLiteral("wss://lk.alkem.io"),
+                    .jwt = QStringLiteral("jwt-tok"),
+                    .memberEventId = QStringLiteral("$mem"),
+                    .joinToken = QStringLiteral("join-tok"),
+                }));
+            }
+            void leaveCallSignaling(const QString & /*roomId*/,
+                                    std::function<void(BackendResult<Unit>)> cb) override {
+                cb(BackendResult<Unit>::ok(Unit{}));
+            }
+            void leaveCallAttempt(const QString & /*roomId*/,
+                                  const QString & /*joinToken*/,
+                                  std::function<void(BackendResult<Unit>)> cb) override {
+                cb(BackendResult<Unit>::ok(Unit{}));
+            }
+            void sendCallNotify(const QString & /*roomId*/,
+                                const QString & /*callId*/,
+                                const QString & /*joinToken*/,
+                                bool /*isVideo*/,
+                                std::function<void(BackendResult<QString>)> cb) override {
+                cb(BackendResult<QString>::ok(QStringLiteral("$notify")));
+            }
+            void connectCallMedia(const QString & /*livekitUrl*/,
+                                  const QString & /*jwt*/,
+                                  const QString & /*ownDisplayName*/,
+                                  bool enableMic,
+                                  bool enableCamera,
+                                  std::function<void(BackendResult<Unit>)> cb) override {
+                snapshot.connectionState = CallConnectionState::Connected;
+                snapshot.isMicEnabled = enableMic;
+                snapshot.isCameraEnabled = enableCamera;
+                cb(BackendResult<Unit>::ok(Unit{}));
+            }
+            void disconnectCallMedia(std::function<void(BackendResult<Unit>)> cb) override {
+                cb(BackendResult<Unit>::ok(Unit{}));
+            }
+            CallMediaSnapshotDto callMediaSnapshot() const override { return snapshot; }
+        };
+
+        auto fake = std::make_unique<FakeParticipantNameBackend>();
+        auto *raw = fake.get();
+        const QString elenaUuid = QStringLiteral("11111111-2222-3333-4444-555555555555");
+        const QString omarUuid = QStringLiteral("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee");
+        raw->customMembers.insert(QStringLiteral("room-core-team"), {
+            RoomMemberDto{
+                .actorId = elenaUuid,
+                .displayName = QStringLiteral("Elena Rostova"),
+                .avatarMxc = QStringLiteral("mxc://alkem.io/elena"),
+                .avatarMonogram = QStringLiteral("ER"),
+                .avatarColorIndex = 3,
+            },
+            RoomMemberDto{
+                .actorId = QStringLiteral("@%1:alkem.io").arg(omarUuid),
+                .displayName = QStringLiteral("Omar Haddad"),
+                .avatarMxc = QStringLiteral("mxc://alkem.io/omar"),
+                .avatarMonogram = QStringLiteral("OH"),
+                .avatarColorIndex = 5,
+            },
+        });
+        // Empty member cache on DM room -> must trigger refreshMembers & fall back to DM title!
+        raw->customMembers.insert(QStringLiteral("room-maya"), {});
+
+        auto platform = std::make_unique<StubPlatformShim>();
+        AlkemioController ctrl(std::move(fake), std::move(platform));
+        ctrl.setPersistLayoutEnabled(false);
+        ctrl.bootstrap();
+
+        // 1. Group call: empty name + raw "@<uuid>:server:DEV" identity -> resolves to member displayName/avatar/monogram/color
+        raw->snapshot.participants = {
+            CallParticipantDto{
+                .id = QStringLiteral("self-local"),
+                .displayName = QStringLiteral("You"),
+                .isLocal = true,
+            },
+            CallParticipantDto{
+                .id = QStringLiteral("@%1:alkem.io:DEV1").arg(elenaUuid),
+                .displayName = QString(),
+                .avatarMonogram = QStringLiteral("?"),
+                .isLocal = false,
+            },
+            CallParticipantDto{
+                .id = QStringLiteral("@%1:alkem.io:DEV2").arg(omarUuid),
+                .displayName = QStringLiteral("@%1:alkem.io:DEV2").arg(omarUuid),
+                .avatarMonogram = QString(),
+                .isLocal = false,
+            },
+        };
+        ctrl.joinRoomCall(QStringLiteral("room-core-team"), false);
+        QTRY_VERIFY_WITH_TIMEOUT(ctrl.callParticipantsVariant().size() == 3, 1500);
+        const QVariantList groupParts = ctrl.callParticipantsVariant();
+        const QVariantMap elena = groupParts.at(1).toMap();
+        QCOMPARE(elena.value(QStringLiteral("displayName")).toString(), QStringLiteral("Elena Rostova"));
+        QCOMPARE(elena.value(QStringLiteral("avatarMxc")).toString(), QStringLiteral("mxc://alkem.io/elena"));
+        QCOMPARE(elena.value(QStringLiteral("avatarMonogram")).toString(), QStringLiteral("ER"));
+        QCOMPARE(elena.value(QStringLiteral("avatarColorIndex")).toInt(), 3);
+
+        const QVariantMap omar = groupParts.at(2).toMap();
+        QCOMPARE(omar.value(QStringLiteral("displayName")).toString(), QStringLiteral("Omar Haddad"));
+        QCOMPARE(omar.value(QStringLiteral("avatarMonogram")).toString(), QStringLiteral("OH"));
+        QCOMPARE(omar.value(QStringLiteral("avatarColorIndex")).toInt(), 5);
+
+        ctrl.leaveCall();
+
+        // 2. Direct DM call with empty member cache -> triggers refreshMembers AND falls back to DM room title
+        raw->refreshedMemberRooms.clear();
+        raw->snapshot.participants = {
+            CallParticipantDto{
+                .id = QStringLiteral("self-local"),
+                .displayName = QStringLiteral("You"),
+                .isLocal = true,
+            },
+            CallParticipantDto{
+                .id = QStringLiteral("@99999999-8888-7777-6666-555555555555:alkem.io:IOS1"),
+                .displayName = QStringLiteral("Unknown person"),
+                .avatarMonogram = QStringLiteral("?"),
+                .isLocal = false,
+            },
+        };
+        ctrl.joinRoomCall(QStringLiteral("room-maya"), false);
+        QVERIFY(raw->refreshedMemberRooms.contains(QStringLiteral("room-maya")));
+        QTRY_VERIFY_WITH_TIMEOUT(ctrl.callParticipantsVariant().size() == 2, 1500);
+        const QVariantMap dmPeer = ctrl.callParticipantsVariant().at(1).toMap();
+        QCOMPARE(dmPeer.value(QStringLiteral("displayName")).toString(), QStringLiteral("Maya Lin"));
+        QCOMPARE(dmPeer.value(QStringLiteral("avatarMonogram")).toString(), QStringLiteral("ML"));
+
+        ctrl.leaveCall();
+    }
 };
 
 QTEST_MAIN(DesktopBridgeTest)
