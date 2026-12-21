@@ -3376,6 +3376,115 @@ private slots:
 
         controller.closeDocumentWindow(QStringLiteral("doc-board-mobility"));
     }
+
+    void whiteboardMinimapFindCropElbowAndEditabilityDrop() {
+        auto mock = std::make_unique<MockAlkemioBackend>(true);
+        auto platform = createPlatformShim();
+        AlkemioController controller(std::move(mock), std::move(platform));
+        controller.setPersistLayoutEnabled(false);
+        controller.bootstrap();
+        controller.refreshNotificationsFeed(false);
+
+        controller.openNotificationItem(
+            QStringLiteral("notif-2"),
+            QStringLiteral("https://alkem.io/circular-cities/collaboration/mobility-map"),
+            true,
+            QStringLiteral("doc-board-mobility"),
+            QStringLiteral("whiteboard"),
+            QStringLiteral("Circular Mobility System Map"),
+            QStringLiteral("https://alkem.io/circular-cities/collaboration/mobility-map"),
+            false);
+
+        auto *boardCtrl = qobject_cast<WhiteboardDocumentController *>(
+            controller.documentController(QStringLiteral("doc-board-mobility")));
+        QVERIFY(boardCtrl != nullptr);
+
+        // 1. Minimap data (sceneBounds, frames, canonical hex colors, selected flag) + drag-frozen local pan
+        boardCtrl->sendSimpleCommand(QStringLiteral("selectAll"));
+        boardCtrl->refreshMinimap();
+        const auto &mm = boardCtrl->minimapData();
+        QVERIFY(mm.sceneBounds.has_value() && mm.sceneBounds->isValid());
+        QVERIFY(mm.items.size() >= 8);
+        bool sawFrame = false;
+        bool sawSelected = false;
+        for (const auto &it : mm.items) {
+            if (it.isFrame) sawFrame = true;
+            if (it.isSelected) sawSelected = true;
+            QVERIFY(it.strokeColor.startsWith(QLatin1Char('#')));
+        }
+        QVERIFY(sawFrame);
+        QVERIFY(sawSelected);
+
+        class TestCanvas final : public alkemio::board::WhiteboardCanvasItem {
+        public:
+            void pressLeft(const QPointF &pos) {
+                QMouseEvent ev(QEvent::MouseButtonPress, pos, pos, Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
+                mousePressEvent(&ev);
+            }
+        };
+        TestCanvas canvas;
+        canvas.setSize(QSizeF(1000.0, 700.0));
+        canvas.setDocController(boardCtrl);
+        const double prevOffsetX = canvas.offsetX();
+        canvas.centerOnScenePoint(820.0, 310.0);
+        QVERIFY(!qFuzzyCompare(canvas.offsetX(), prevOffsetX));
+
+        // 2. Find on Canvas (findText + fitElement + Prev/Next + Clear) & Shift+2 fitSelection
+        QSignalSpy fitSpy(boardCtrl, &WhiteboardDocumentController::cameraFitRequested);
+        boardCtrl->setFindQuery(QStringLiteral("Pilot"), true);
+        QCOMPARE(boardCtrl->findMatchCount(), 2);
+        QCOMPARE(boardCtrl->findCurrentIndex(), 0);
+        QVERIFY(boardCtrl->findCurrentSnippet().contains(QStringLiteral("Pilot")));
+        QCOMPARE(fitSpy.count(), 1);
+
+        boardCtrl->findNext();
+        QCOMPARE(boardCtrl->findCurrentIndex(), 1);
+        QCOMPARE(fitSpy.count(), 2);
+
+        boardCtrl->findPrev();
+        QCOMPARE(boardCtrl->findCurrentIndex(), 0);
+        QCOMPARE(fitSpy.count(), 3);
+
+        boardCtrl->clearFind();
+        QCOMPARE(boardCtrl->findMatchCount(), 0);
+        QCOMPARE(boardCtrl->findCurrentIndex(), -1);
+
+        const int fitsBeforeSelection = fitSpy.count();
+        boardCtrl->fitSelection();
+        QCOMPARE(fitSpy.count(), fitsBeforeSelection + 1);
+
+        // 3. Image Crop & Reset Crop
+        boardCtrl->setImageCrop(QStringLiteral("el-image-brand"), 10.0, 10.0, 80.0, 80.0, 100.0, 100.0);
+        QCOMPARE(boardCtrl->canUndo(), true);
+        QCOMPARE(boardCtrl->sessionForTest()->lastCropWasResetForTest(), false);
+        boardCtrl->resetImageCrop(QStringLiteral("el-image-brand"));
+        QCOMPARE(boardCtrl->sessionForTest()->lastCropWasResetForTest(), true);
+
+        // 4. Elbow Segment Pinning enforces interior segment index >= 2 (matching Rust elbow.rs)
+        boardCtrl->pinElbowSegment(QStringLiteral("el-arrow-1"), 1, true);
+        QCOMPARE(boardCtrl->sessionForTest()->lastPinnedElbowForTest().has_value(), false);
+        boardCtrl->pinElbowSegment(QStringLiteral("el-arrow-1"), 2, true);
+        QVERIFY(boardCtrl->sessionForTest()->lastPinnedElbowForTest().has_value());
+        QCOMPARE(boardCtrl->sessionForTest()->lastPinnedElbowForTest()->first, quint64(2));
+        QCOMPARE(boardCtrl->sessionForTest()->lastPinnedElbowForTest()->second, true);
+        boardCtrl->pinElbowSegment(QStringLiteral("el-arrow-1"), 2, false);
+        QCOMPARE(boardCtrl->sessionForTest()->lastPinnedElbowForTest()->second, false);
+
+        // 5. Mid-stroke editability drop clears local pointer state WITHOUT spurious network CANCEL
+        boardCtrl->setTool(QStringLiteral("rectangle"));
+        canvas.pressLeft(QPointF(260.0, 200.0));
+        QCOMPARE(boardCtrl->sessionForTest()->pointerCancelCountForTest(), 0);
+        CollabStatusDto demoted;
+        demoted.phase = QStringLiteral("live");
+        demoted.editable = false;
+        demoted.viewOnly = true;
+        demoted.banner = QStringLiteral("noEditPermission");
+        boardCtrl->sessionForTest()->setSimulatedStatusForTest(demoted);
+        QCOMPARE(boardCtrl->editable(), false);
+        QCOMPARE(boardCtrl->sessionForTest()->pointerCancelCountForTest(), 0);
+
+        controller.closeDocumentWindow(QStringLiteral("doc-board-mobility"));
+    }
 };
 
 QTEST_MAIN(DesktopBridgeTest)

@@ -44,6 +44,7 @@ QColor resolveCanvasBackground(const alkemio::bridge::WhiteboardDocumentControll
 
 void registerBoardQmlTypes() {
     qmlRegisterType<WhiteboardCanvasItem>("Alkemio.Board", 1, 0, "WhiteboardCanvasItem");
+    qmlRegisterType<WhiteboardMinimapItem>("Alkemio.Board", 1, 0, "WhiteboardMinimapItem");
 }
 
 WhiteboardCanvasItem::WhiteboardCanvasItem(QQuickItem *parent) : QQuickPaintedItem(parent) {
@@ -90,7 +91,12 @@ void WhiteboardCanvasItem::setDocController(QObject *obj) {
         });
         connect(m_controller, &alkemio::bridge::WhiteboardDocumentController::statusChanged, this, [this]() {
             if (m_controller && !m_controller->editable()) {
-                cancelActivePointer();
+                // Editability dropped mid-stroke: clear local gesture state cleanly without sending
+                // a network CANCEL (which could otherwise trigger a spurious Forbidden toast).
+                m_editingPointerDown = false;
+                m_dragging = false;
+                m_spacePan = false;
+                m_zoomHoverSyncTimer.stop();
             }
             syncCursorFromUi();
         });
@@ -209,6 +215,25 @@ void WhiteboardCanvasItem::panBy(double dx, double dy) {
     update();
 }
 
+void WhiteboardCanvasItem::centerOnScenePoint(double sx, double sy) {
+    if (!std::isfinite(sx) || !std::isfinite(sy) || m_zoom <= 0.0 || width() <= 0.0 || height() <= 0.0) {
+        return;
+    }
+    m_userAdjustedCamera = true;
+    if (m_controller) {
+        m_controller->stopFollowing();
+    }
+    const double availW = qMax(64.0, width() - m_leftInset);
+    const double availH = qMax(64.0, height() - m_topInset - m_bottomInset);
+    const double targetViewX = m_leftInset + availW * 0.5;
+    const double targetViewY = m_topInset + availH * 0.5;
+    m_offsetX = targetViewX - sx * m_zoom;
+    m_offsetY = targetViewY - sy * m_zoom;
+    emit cameraChanged();
+    notifyViewportToController();
+    update();
+}
+
 void WhiteboardCanvasItem::setLeftInset(double inset) {
     const double clamped = qMax(0.0, inset);
     if (qFuzzyCompare(m_leftInset, clamped)) {
@@ -233,6 +258,18 @@ void WhiteboardCanvasItem::setTopInset(double inset) {
     }
 }
 
+void WhiteboardCanvasItem::setBottomInset(double inset) {
+    const double clamped = qMax(0.0, inset);
+    if (qFuzzyCompare(m_bottomInset, clamped)) {
+        return;
+    }
+    m_bottomInset = clamped;
+    emit insetsChanged();
+    if (!m_userAdjustedCamera && m_hasAutoFitted) {
+        fitToScene();
+    }
+}
+
 void WhiteboardCanvasItem::fitRect(double x, double y, double w, double h, double paddingPx) {
     if (w <= 0.0 || h <= 0.0 || width() <= 0.0 || height() <= 0.0) {
         return;
@@ -240,7 +277,7 @@ void WhiteboardCanvasItem::fitRect(double x, double y, double w, double h, doubl
     const double leftPad = m_leftInset + paddingPx;
     const double topPad = m_topInset + paddingPx;
     const double rightPad = paddingPx;
-    const double bottomPad = paddingPx;
+    const double bottomPad = m_bottomInset + paddingPx;
     const double availW = qMax(64.0, width() - leftPad - rightPad);
     const double availH = qMax(64.0, height() - topPad - bottomPad);
     const double nextZoom = qBound(kMinZoom, qMin(availW / w, availH / h), 2.0);
@@ -911,6 +948,229 @@ void WhiteboardCanvasItem::paintReactions(QPainter &painter) const {
         painter.drawText(badge, Qt::AlignCenter, r.emoji);
         painter.restore();
     }
+}
+
+// ---- WhiteboardMinimapItem ----
+
+WhiteboardMinimapItem::WhiteboardMinimapItem(QQuickItem *parent) : QQuickPaintedItem(parent) {
+    setAntialiasing(true);
+    setRenderTarget(QQuickPaintedItem::Image);
+    setAcceptedMouseButtons(Qt::LeftButton);
+    setClip(true);
+    setCursor(Qt::PointingHandCursor);
+}
+
+void WhiteboardMinimapItem::setDocController(QObject *obj) {
+    auto *ctrl = qobject_cast<alkemio::bridge::WhiteboardDocumentController *>(obj);
+    if (m_controller == ctrl) {
+        return;
+    }
+    if (m_controller) {
+        disconnect(m_controller, nullptr, this, nullptr);
+    }
+    m_controller = ctrl;
+    if (m_controller) {
+        connect(m_controller, &alkemio::bridge::WhiteboardDocumentController::minimapChanged, this,
+                [this]() { update(); });
+        connect(m_controller, &alkemio::bridge::WhiteboardDocumentController::sceneChanged, this,
+                [this]() { update(); });
+        m_controller->refreshMinimap();
+    }
+    emit docControllerChanged();
+    update();
+}
+
+void WhiteboardMinimapItem::setDarkMode(bool dark) {
+    if (m_darkMode == dark) return;
+    m_darkMode = dark;
+    emit appearanceChanged();
+    update();
+}
+
+void WhiteboardMinimapItem::setCanvasOffsetX(double v) {
+    if (qFuzzyCompare(m_canvasOffsetX + 1.0, v + 1.0)) return;
+    m_canvasOffsetX = v;
+    emit viewportChanged();
+    update();
+}
+
+void WhiteboardMinimapItem::setCanvasOffsetY(double v) {
+    if (qFuzzyCompare(m_canvasOffsetY + 1.0, v + 1.0)) return;
+    m_canvasOffsetY = v;
+    emit viewportChanged();
+    update();
+}
+
+void WhiteboardMinimapItem::setCanvasZoom(double v) {
+    if (qFuzzyCompare(m_canvasZoom, v)) return;
+    m_canvasZoom = qMax(kMinZoom, v);
+    emit viewportChanged();
+    update();
+}
+
+void WhiteboardMinimapItem::setCanvasWidth(double v) {
+    if (qFuzzyCompare(m_canvasWidth + 1.0, v + 1.0)) return;
+    m_canvasWidth = v;
+    emit viewportChanged();
+    update();
+}
+
+void WhiteboardMinimapItem::setCanvasHeight(double v) {
+    if (qFuzzyCompare(m_canvasHeight + 1.0, v + 1.0)) return;
+    m_canvasHeight = v;
+    emit viewportChanged();
+    update();
+}
+
+WhiteboardMinimapItem::Mapping WhiteboardMinimapItem::computeMapping() const {
+    Mapping m;
+    if (!m_controller || width() <= 4.0 || height() <= 4.0) {
+        return m;
+    }
+    const auto &mm = m_controller->minimapData();
+    QRectF bounds;
+    if (mm.sceneBounds.has_value() && mm.sceneBounds->isValid()) {
+        bounds = QRectF(mm.sceneBounds->x, mm.sceneBounds->y, mm.sceneBounds->width, mm.sceneBounds->height);
+    } else if (m_controller->sceneBounds().has_value() && m_controller->sceneBounds()->isValid()) {
+        const auto &sb = *m_controller->sceneBounds();
+        bounds = QRectF(sb.x, sb.y, sb.width, sb.height);
+    } else {
+        for (const auto &it : mm.items) {
+            if (it.bounds.isValid()) {
+                bounds = bounds.united(QRectF(it.bounds.x, it.bounds.y, it.bounds.width, it.bounds.height));
+            }
+        }
+    }
+    if (!bounds.isValid() || bounds.width() <= 0.0 || bounds.height() <= 0.0) {
+        return m;
+    }
+    // Include current live viewport in union only slightly padded so scene stays primary and legible
+    const double padWorldX = bounds.width() * 0.06;
+    const double padWorldY = bounds.height() * 0.06;
+    bounds.adjust(-padWorldX, -padWorldY, padWorldX, padWorldY);
+
+    constexpr double kMargin = 8.0;
+    const double availW = qMax(16.0, width() - kMargin * 2.0);
+    const double availH = qMax(16.0, height() - kMargin * 2.0);
+    m.scale = qMin(availW / bounds.width(), availH / bounds.height());
+    m.padX = (width() - bounds.width() * m.scale) * 0.5;
+    m.padY = (height() - bounds.height() * m.scale) * 0.5;
+    m.worldBounds = bounds;
+    m.valid = true;
+    return m;
+}
+
+void WhiteboardMinimapItem::paint(QPainter *painter) {
+    if (!painter) return;
+    painter->setRenderHint(QPainter::Antialiasing, true);
+
+    const QColor bg = m_darkMode ? QColor(0x1B, 0x1E, 0x23) : QColor(0xF6, 0xF8, 0xFA);
+    painter->fillRect(boundingRect(), bg);
+
+    const Mapping m = computeMapping();
+    if (!m.valid || !m_controller) {
+        return;
+    }
+
+    auto toMini = [&](const alkemio::bridge::BoardRectDto &r) {
+        return QRectF(
+            m.padX + (r.x - m.worldBounds.x()) * m.scale,
+            m.padY + (r.y - m.worldBounds.y()) * m.scale,
+            qMax(2.0, r.width * m.scale),
+            qMax(2.0, r.height * m.scale));
+    };
+
+    const auto &mm = m_controller->minimapData();
+    const QColor accent = m_darkMode ? QColor(0x28, 0xB8, 0xD1) : QColor(0x0B, 0x72, 0x85);
+
+    // 1. Frames first
+    for (const auto &it : mm.items) {
+        if (!it.isFrame || !it.bounds.isValid()) continue;
+        const QRectF r = toMini(it.bounds);
+        painter->setPen(QPen(m_darkMode ? QColor(255, 255, 255, 58) : QColor(0x94, 0xA3, 0xB8), 1.0));
+        painter->setBrush(m_darkMode ? QColor(255, 255, 255, 14) : QColor(255, 255, 255, 215));
+        painter->drawRoundedRect(r, 2.5, 2.5);
+    }
+
+    // 2. Non-frame shapes
+    for (const auto &it : mm.items) {
+        if (it.isFrame || !it.bounds.isValid()) continue;
+        const QRectF r = toMini(it.bounds);
+        QColor fill = it.fillColor.has_value() ? parseColorOr(*it.fillColor, Qt::transparent) : Qt::transparent;
+        QColor stroke = parseColorOr(it.strokeColor, m_darkMode ? QColor(0x94, 0xA3, 0xB8) : QColor(0x47, 0x55, 0x69));
+        if (it.isSelected) {
+            stroke = accent;
+        }
+        painter->setPen(QPen(stroke, it.isSelected ? 1.5 : 1.0));
+        painter->setBrush(fill.alpha() > 0 ? QBrush(fill) : Qt::NoBrush);
+        painter->drawRoundedRect(r, 1.5, 1.5);
+    }
+
+    // 3. Live viewport rectangle from local camera (fallback to minimap.viewport if canvas size not yet laid out)
+    alkemio::bridge::BoardRectDto vp;
+    if (m_canvasWidth > 0.0 && m_canvasHeight > 0.0 && m_canvasZoom > 0.0) {
+        vp = alkemio::bridge::BoardRectDto{
+            -m_canvasOffsetX / m_canvasZoom,
+            -m_canvasOffsetY / m_canvasZoom,
+            m_canvasWidth / m_canvasZoom,
+            m_canvasHeight / m_canvasZoom,
+        };
+    } else if (mm.viewport.has_value() && mm.viewport->isValid()) {
+        vp = *mm.viewport;
+    }
+
+    if (vp.isValid()) {
+        QRectF vr = toMini(vp).intersected(boundingRect().adjusted(1.5, 1.5, -1.5, -1.5));
+        if (vr.isValid() && vr.width() >= 4.0 && vr.height() >= 4.0) {
+            QColor vpFill = accent;
+            vpFill.setAlpha(m_darkMode ? 48 : 34);
+            painter->setBrush(vpFill);
+            painter->setPen(QPen(accent, 1.5));
+            painter->drawRoundedRect(vr, 3.0, 3.0);
+        }
+    }
+}
+
+void WhiteboardMinimapItem::navigateForMinimapPos(const QPointF &pos, const Mapping &m) {
+    if (!m.valid || m.scale <= 0.0) {
+        return;
+    }
+    const double sx = m.worldBounds.x() + (pos.x() - m.padX) / m.scale;
+    const double sy = m.worldBounds.y() + (pos.y() - m.padY) / m.scale;
+    emit navigateToScenePoint(sx, sy);
+}
+
+void WhiteboardMinimapItem::mousePressEvent(QMouseEvent *event) {
+    if (event && event->button() == Qt::LeftButton) {
+        // Freeze minimap projection bounds for the entire drag gesture to prevent acceleration drift
+        m_dragMapping = computeMapping();
+        m_dragging = m_dragMapping.valid;
+        if (m_dragging) {
+            navigateForMinimapPos(event->position(), m_dragMapping);
+        }
+        event->accept();
+        return;
+    }
+    QQuickPaintedItem::mousePressEvent(event);
+}
+
+void WhiteboardMinimapItem::mouseMoveEvent(QMouseEvent *event) {
+    if (m_dragging && event) {
+        navigateForMinimapPos(event->position(), m_dragMapping);
+        event->accept();
+        return;
+    }
+    QQuickPaintedItem::mouseMoveEvent(event);
+}
+
+void WhiteboardMinimapItem::mouseReleaseEvent(QMouseEvent *event) {
+    if (m_dragging && event) {
+        m_dragging = false;
+        m_dragMapping = Mapping{};
+        event->accept();
+        return;
+    }
+    QQuickPaintedItem::mouseReleaseEvent(event);
 }
 
 } // namespace alkemio::board

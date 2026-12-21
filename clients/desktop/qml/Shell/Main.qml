@@ -430,9 +430,14 @@ ApplicationWindow {
                 if (AlkemioInitialScene === "whiteboard-edit") {
                     const boardCtrl = AlkemioApp.documentController("doc-board-mobility")
                     if (boardCtrl) {
-                        // Select elements to showcase contextual Style Inspector ("Mixed"),
+                        // Select elements to showcase contextual Style Inspector (Teal ring + "Mixed"),
                         // selection box + 8 resize handles + rotate knob, snap guides & calm Saved pill.
                         boardCtrl.sendSimpleCommand("selectAll")
+                    }
+                    const boardWin = openDocumentWindows["doc-board-mobility"]
+                    if (boardWin) {
+                        boardWin.minimapVisible = true
+                        boardWin.openFindBar("Pilot", false)
                     }
                 }
             }

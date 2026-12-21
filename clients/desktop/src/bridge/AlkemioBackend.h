@@ -96,6 +96,9 @@ public:
                                            bool buttonDown,
                                            bool isLaser) = 0;
     virtual BackendResult<Unit> follow(std::optional<quint64> clientId) = 0;
+    virtual BackendResult<BoardMinimapDto> minimap() const = 0;
+    virtual BackendResult<QVector<BoardSearchHitDto>> findText(const QString &query) const = 0;
+    virtual BackendResult<Unit> fitElement(const QString &elementId) = 0;
     virtual BackendResult<Unit> fitScene() = 0;
     virtual BackendResult<Unit> fitFrame(const QString &frameId) = 0;
     virtual BackendResult<QString> exportSvg(std::optional<QString> frameId) const = 0;
@@ -113,6 +116,8 @@ public:
     virtual int pointerCancelCountForTest() const { return 0; }
     virtual void setSimulatedStatusForTest(const CollabStatusDto & /*status*/) {}
     virtual void simulateRemoteCursorTickForTest() {}
+    virtual bool lastCropWasResetForTest() const { return false; }
+    virtual std::optional<QPair<quint64, bool>> lastPinnedElbowForTest() const { return std::nullopt; }
 };
 
 /// Abstract backend interface mirrored directly from `alkemio-ffi`'s `AlkemioClient`.

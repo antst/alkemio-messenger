@@ -20,6 +20,8 @@ Window {
     property var docController: null
     property string documentId: ""
     property bool forceCloseApproved: false
+    property bool minimapVisible: false
+    property bool findBarVisible: false
 
     visible: true
     flags: Qt.Window
@@ -39,7 +41,7 @@ Window {
     readonly property var styleMixed: (docController && docController.styleMixedFields) ? docController.styleMixedFields : []
     readonly property string activeTool: docController ? docController.activeTool : "select"
     readonly property int selectionCount: docController ? docController.selectionCount : 0
-    readonly property bool boardShortcutsEnabled: !inlineTextEdit.activeFocus && !(docController && docController.hasTextEdit)
+    readonly property bool boardShortcutsEnabled: !inlineTextEdit.activeFocus && !findInput.activeFocus && !(docController && docController.hasTextEdit)
     readonly property bool editShortcutsEnabled: isEditable && boardShortcutsEnabled
 
     readonly property string activeFrameId: {
@@ -158,7 +160,31 @@ Window {
         }
     }
 
+    function openFindBar(initialQuery, navigateToFirst) {
+        findBarVisible = true
+        if (initialQuery !== undefined && initialQuery !== null && String(initialQuery).length > 0) {
+            findInput.text = String(initialQuery)
+            if (docController) {
+                docController.setFindQuery(String(initialQuery), navigateToFirst !== false)
+            }
+        }
+        findInput.forceActiveFocus()
+        if (navigateToFirst !== false) {
+            findInput.selectAll()
+        }
+    }
+
+    function closeFindBar() {
+        findBarVisible = false
+        if (docController) {
+            docController.clearFind()
+        }
+        canvasStage.forceActiveFocus()
+    }
+
     onClosing: (close) => {
+        // Always commit any open inline text draft BEFORE closing or checking closingBlocked
+        commitOrCancelInlineText()
         if (!forceCloseApproved && docController && docController.closingBlocked) {
             close.accepted = false
             unsavedBoardDialog.open()
@@ -217,6 +243,18 @@ Window {
             if (root.docController) root.docController.fitScene()
             boardCanvas.fitToScene()
         }
+    }
+    Shortcut {
+        sequence: ClarityCommands.chord_boardZoomSelection
+        context: Qt.WindowShortcut
+        enabled: root.boardShortcutsEnabled && root.selectionCount > 0
+        onActivated: if (root.docController) root.docController.fitSelection()
+    }
+    Shortcut {
+        sequence: ClarityCommands.chord_boardFind
+        context: Qt.WindowShortcut
+        enabled: !inlineTextEdit.activeFocus && !(root.docController && root.docController.hasTextEdit)
+        onActivated: root.openFindBar("", true)
     }
     Shortcut { sequence: ClarityCommands.chord_boardNextFrame; context: Qt.WindowShortcut; enabled: root.boardShortcutsEnabled; onActivated: if (root.docController) root.docController.stepFrame(1) }
     Shortcut { sequence: ClarityCommands.chord_boardPrevFrame; context: Qt.WindowShortcut; enabled: root.boardShortcutsEnabled; onActivated: if (root.docController) root.docController.stepFrame(-1) }
@@ -889,6 +927,12 @@ Window {
                         MenuSeparator {}
 
                         MenuItem {
+                            objectName: "boardMenuFind"
+                            text: ClarityStrings.boardFind
+                            onTriggered: root.openFindBar("", true)
+                        }
+
+                        MenuItem {
                             id: gridMenuItem
                             text: ClarityStrings.boardViewGrid
                             checkable: true
@@ -910,6 +954,19 @@ Window {
                             onTriggered: {
                                 if (root.docController) root.docController.sendSimpleCommand("toggleSnap")
                                 snapMenuItem.checked = Qt.binding(function() { return Boolean(root.docController && root.docController.snapEnabled) })
+                            }
+                        }
+
+                        MenuItem {
+                            id: minimapMenuItem
+                            objectName: "boardMenuMinimap"
+                            text: ClarityStrings.boardViewMinimap
+                            checkable: true
+                            checked: root.minimapVisible
+                            onTriggered: {
+                                root.minimapVisible = !root.minimapVisible
+                                if (root.minimapVisible && root.docController) root.docController.refreshMinimap()
+                                minimapMenuItem.checked = Qt.binding(function() { return root.minimapVisible })
                             }
                         }
 
@@ -1078,8 +1135,108 @@ Window {
                 docController: root.docController
                 darkMode: ClarityTokens.dark
                 leftInset: styleInspectorCard.visible ? (styleInspectorCard.width + 20) : 0
-                topInset: toolPalette.visible ? 44 : 0
+                topInset: (toolPalette.visible || findBarCard.visible) ? 48 : 0
+                bottomInset: minimapCard.visible ? 120 : 0
                 onBeforeCanvasPointerDown: root.commitOrCancelInlineText()
+            }
+
+            // 0. Floating Find on Canvas Bar (top-right below 52 px header; mirrors Memo Find bar)
+            Rectangle {
+                id: findBarCard
+                objectName: "whiteboardFindBar"
+                visible: root.findBarVisible
+                anchors.top: parent.top
+                anchors.right: parent.right
+                anchors.topMargin: ClarityTokens.space_s8
+                anchors.rightMargin: ClarityTokens.space_s16
+                width: 300
+                height: 40
+                radius: ClarityTokens.radius_r10
+                color: ClarityTokens.surfaceOverlay
+                border.width: Clarity.hairline(Screen.devicePixelRatio)
+                border.color: ClarityTokens.separator
+                z: 24
+
+                RowLayout {
+                    anchors.fill: parent
+                    anchors.leftMargin: ClarityTokens.space_s12
+                    anchors.rightMargin: ClarityTokens.space_s8
+                    spacing: ClarityTokens.space_s4
+
+                    ClarityIcon {
+                        iconUrl: ClarityIcons.actionSearch
+                        size: 14
+                        color: ClarityTokens.textSecondary
+                    }
+
+                    TextField {
+                        id: findInput
+                        objectName: "whiteboardFindInput"
+                        Layout.fillWidth: true
+                        placeholderText: ClarityStrings.boardFind
+                        color: ClarityTokens.textPrimary
+                        placeholderTextColor: ClarityTokens.textTertiary
+                        selectionColor: ClarityTokens.accent
+                        selectedTextColor: ClarityTokens.textOnAccent
+                        font.pixelSize: ClarityTokens.fontSize_bodySmall
+                        background: null
+                        onTextEdited: if (root.docController) root.docController.setFindQuery(text, true)
+                        Keys.onReturnPressed: (ev) => {
+                            if (!root.docController) return
+                            if (ev.modifiers & Qt.ShiftModifier) root.docController.findPrev()
+                            else root.docController.findNext()
+                        }
+                        Keys.onEnterPressed: (ev) => {
+                            if (!root.docController) return
+                            if (ev.modifiers & Qt.ShiftModifier) root.docController.findPrev()
+                            else root.docController.findNext()
+                        }
+                        Keys.onEscapePressed: root.closeFindBar()
+                    }
+
+                    Text {
+                        objectName: "whiteboardFindCounter"
+                        visible: Boolean(root.docController && root.docController.findQuery.length > 0)
+                        text: (root.docController && root.docController.findMatchCount > 0)
+                              ? ((root.docController.findCurrentIndex + 1) + " / " + root.docController.findMatchCount)
+                              : "0 / 0"
+                        color: ClarityTokens.textSecondary
+                        font.pixelSize: ClarityTokens.fontSize_caption
+                        font.weight: Font.Medium
+                    }
+
+                    ClarityButton {
+                        objectName: "boardFindPrevBtn"
+                        variant: "icon"
+                        implicitWidth: 26
+                        implicitHeight: 26
+                        enabled: Boolean(root.docController && root.docController.findMatchCount > 0)
+                        iconSource: ClarityIcons.actionChevronUp
+                        accessibleLabel: ClarityStrings.mediaPrevious
+                        onClicked: if (root.docController) root.docController.findPrev()
+                    }
+
+                    ClarityButton {
+                        objectName: "boardFindNextBtn"
+                        variant: "icon"
+                        implicitWidth: 26
+                        implicitHeight: 26
+                        enabled: Boolean(root.docController && root.docController.findMatchCount > 0)
+                        iconSource: ClarityIcons.actionChevronDown
+                        accessibleLabel: ClarityStrings.mediaNext
+                        onClicked: if (root.docController) root.docController.findNext()
+                    }
+
+                    ClarityButton {
+                        objectName: "boardFindCloseBtn"
+                        variant: "icon"
+                        implicitWidth: 26
+                        implicitHeight: 26
+                        iconSource: ClarityIcons.actionClose
+                        accessibleLabel: ClarityStrings.inspectorClose
+                        onClicked: root.closeFindBar()
+                    }
+                }
             }
 
             // 1. Single Floating Tool Palette (centered 8 px below 52 px header; hidden when view-only)
@@ -1880,12 +2037,47 @@ Window {
                 }
             }
 
-            // Floating Clarity Zoom & View HUD (bottom-left)
+            // Toggleable Minimap Card (bottom-right above Zoom HUD; click/drag pans local camera)
             Rectangle {
+                id: minimapCard
+                objectName: "whiteboardMinimapCard"
+                visible: root.minimapVisible
+                anchors.right: parent.right
+                anchors.bottom: zoomHud.top
+                anchors.rightMargin: ClarityTokens.space_s16
+                anchors.bottomMargin: ClarityTokens.space_s8
+                width: 196
+                height: 112
+                radius: ClarityTokens.radius_r10
+                color: ClarityTokens.surfaceOverlay
+                border.width: Clarity.hairline(Screen.devicePixelRatio)
+                border.color: ClarityTokens.separator
+                clip: true
+                z: 20
+
+                WhiteboardMinimapItem {
+                    id: minimapView
+                    objectName: "whiteboardMinimap"
+                    anchors.fill: parent
+                    anchors.margins: 4
+                    docController: root.docController
+                    darkMode: ClarityTokens.dark
+                    canvasOffsetX: boardCanvas.offsetX
+                    canvasOffsetY: boardCanvas.offsetY
+                    canvasZoom: boardCanvas.zoom
+                    canvasWidth: boardCanvas.width
+                    canvasHeight: boardCanvas.height
+                    onNavigateToScenePoint: (sx, sy) => boardCanvas.centerOnScenePoint(sx, sy)
+                }
+            }
+
+            // Floating Clarity Zoom & View HUD (bottom-right, matching Apple & Android)
+            Rectangle {
+                id: zoomHud
                 objectName: "whiteboardZoomHud"
-                anchors.left: parent.left
+                anchors.right: parent.right
                 anchors.bottom: parent.bottom
-                anchors.leftMargin: ClarityTokens.space_s16
+                anchors.rightMargin: ClarityTokens.space_s16
                 anchors.bottomMargin: ClarityTokens.space_s16
                 radius: ClarityTokens.radius_r10
                 color: ClarityTokens.surfaceOverlay
@@ -1986,6 +2178,22 @@ Window {
                         ToolTip.visible: hovered
                         ToolTip.text: ClarityStrings.boardViewSnap
                         onClicked: if (root.docController) root.docController.sendSimpleCommand("toggleSnap")
+                    }
+
+                    ClarityButton {
+                        objectName: "boardHudMinimapBtn"
+                        variant: "icon"
+                        active: root.minimapVisible
+                        implicitWidth: 30
+                        implicitHeight: 30
+                        iconSource: ClarityIcons.boardMinimap
+                        accessibleLabel: ClarityStrings.boardViewMinimap
+                        ToolTip.visible: hovered
+                        ToolTip.text: ClarityStrings.boardViewMinimap
+                        onClicked: {
+                            root.minimapVisible = !root.minimapVisible
+                            if (root.minimapVisible && root.docController) root.docController.refreshMinimap()
+                        }
                     }
                 }
             }

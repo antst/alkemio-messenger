@@ -43,7 +43,7 @@ AbstractButton {
                     ? ClarityTokens.danger
                     : (variant === "link"
                         ? ClarityTokens.textSecondary
-                        : (active ? ClarityTokens.accent : ClarityTokens.textPrimary)))))
+                        : (active ? (ClarityTokens.dark ? ClarityTokens.accent : Qt.darker(ClarityTokens.accent, 1.22)) : ClarityTokens.textPrimary)))))
 
     background: Rectangle {
         radius: root.cornerRadius
@@ -84,7 +84,7 @@ AbstractButton {
                 color: root.labelColor
                 font.family: root.isEmoji ? "Noto Color Emoji" : Qt.application.font.family
                 font.pixelSize: root.isEmoji ? 16 : (root.variant === "primary" ? ClarityTokens.fontSize_body : ClarityTokens.fontSize_bodySmall)
-                font.weight: root.variant === "primary" ? Font.DemiBold : Font.Medium
+                font.weight: (root.variant === "primary" || root.active) ? Font.DemiBold : Font.Medium
             }
         }
     }
