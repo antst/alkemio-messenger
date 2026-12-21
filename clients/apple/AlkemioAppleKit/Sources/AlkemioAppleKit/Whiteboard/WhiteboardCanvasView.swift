@@ -75,8 +75,12 @@ public struct WhiteboardCanvasView: View {
                 }
             }
 
-            // 2. Laser trails
+            // 2. Laser trails (use canvas luminance so crimson laser stays saturated on white boards under Dark chrome)
             if let trails = session.overlay?.laserTrails, !trails.isEmpty {
+                let canvasIsDark = AKDLRenderer.isDarkBackground(
+                    fromHex: session.backgroundColor,
+                    fallbackIsDark: colorScheme == .dark
+                )
                 Canvas { context, _ in
                     for trail in trails where trail.points.count >= 2 {
                         var path = Path()
@@ -88,7 +92,7 @@ public struct WhiteboardCanvasView: View {
                                 path.addLine(to: viewPt)
                             }
                         }
-                        let color = MemoFlowRenderer.color(fromHex: trail.color, isDark: colorScheme == .dark)
+                        let color = MemoFlowRenderer.color(fromHex: trail.color, isDark: canvasIsDark)
                         context.stroke(
                             path,
                             with: .color(color.opacity(0.85)),

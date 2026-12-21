@@ -241,7 +241,12 @@ public struct WhiteboardWindowView: View {
                                 .overlay(
                                     Text(Self.initials(for: cursor.displayName))
                                         .font(.system(size: 9.5, weight: .bold))
-                                        .foregroundStyle(.white)
+                                        .foregroundStyle(
+                                            WhiteboardCanvasView.contrastingInk(
+                                                forHex: cursor.color,
+                                                isDark: colorScheme == .dark
+                                            )
+                                        )
                                 )
                                 .overlay(
                                     Circle().stroke(ClarityTokens.Colors.surfaceCanvas, lineWidth: 1.5)

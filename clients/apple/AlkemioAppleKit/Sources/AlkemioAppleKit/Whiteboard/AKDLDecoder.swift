@@ -665,8 +665,11 @@ public enum AKDLRenderer {
         zigzag: Bool,
         in ctx: CGContext
     ) {
+        // Stroke the tile cell opaque and apply `color.a` ONCE via a transparency layer so
+        // angled zigzag/hatch strokes meeting at tile edges never double-paint semi-transparent seams.
+        let opaqueColor = AKDLColor(r: color.r, g: color.g, b: color.b, a: 255).cgColor
         let info = TileFillInfo(
-            color: color.cgColor,
+            color: opaqueColor,
             tileSize: CGFloat(tileSize),
             strokeWidth: CGFloat(strokeWidth),
             edgeY: CGFloat(edgeY),
@@ -698,10 +701,18 @@ public enum AKDLRenderer {
         defer { ctx.restoreGState() }
         ctx.addPath(activePath)
         ctx.clip(using: fillRule.cgFillRule)
+        let tileAlpha = CGFloat(color.a) / 255.0
+        if tileAlpha < 0.999 {
+            ctx.setAlpha(tileAlpha)
+            ctx.beginTransparencyLayer(auxiliaryInfo: nil)
+        }
         ctx.setFillColorSpace(patternSpace)
         var alpha: CGFloat = 1.0
         ctx.setFillPattern(pattern, colorComponents: &alpha)
         ctx.fill(activePath.boundingBoxOfPath.insetBy(dx: -strokeWidth, dy: -strokeWidth))
+        if tileAlpha < 0.999 {
+            ctx.endTransparencyLayer()
+        }
     }
 
     // MARK: - Tag 9: Native CoreText Rendering with Excalidraw Font Mapping
