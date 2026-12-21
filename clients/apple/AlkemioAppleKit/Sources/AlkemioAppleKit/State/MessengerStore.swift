@@ -2996,6 +2996,26 @@ public final class MessengerStore {
         }
     }
 
+    /// Returns whether the user can edit `item` (own, non-redacted, confirmed `.sent`, text-only).
+    /// Confirmed `.sent` messages retain `localEchoId` from SQLite outbox reconciliation, so
+    /// eligibility keys off `sendState == .sent` rather than `localEchoId == nil`.
+    public static func canEditMessage(_ item: FfiTimelineItem, myActorId: String?) -> Bool {
+        guard let myActorId, !myActorId.isEmpty else { return false }
+        return item.senderId == myActorId
+            && !item.isRedacted
+            && item.sendState == .sent
+            && item.mediaMxcUri == nil
+    }
+
+    /// Returns whether the user can delete/redact `item` (own, non-redacted, confirmed `.sent`,
+    /// both text and media).
+    public static func canDeleteMessage(_ item: FfiTimelineItem, myActorId: String?) -> Bool {
+        guard let myActorId, !myActorId.isEmpty else { return false }
+        return item.senderId == myActorId
+            && !item.isRedacted
+            && item.sendState == .sent
+    }
+
     /// Computes the set of brand-new item IDs prepended/inserted ahead of any surviving row from
     /// `oldTimeline` (ignoring `pinnedId` if set), using exact `localEchoId` identity matching
     /// from Rust/SQLite so local-echo confirmations (`[A, echo, B] -> [A, confirmed, B, C]`) are

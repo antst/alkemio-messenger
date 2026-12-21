@@ -353,15 +353,20 @@ public enum TimelineViewportPlanner {
     public static func shouldPreserveScrollAnchor(
         programmaticAnimationCount: Int,
         didPrepend: Bool,
+        isOlderHistoryPrepend: Bool = true,
         wasAtBottom: Bool,
         layoutMutated: Bool
     ) -> Bool {
         guard programmaticAnimationCount == 0 else { return false }
-        return didPrepend || (!wasAtBottom && layoutMutated)
+        if isOlderHistoryPrepend && didPrepend {
+            return true
+        }
+        return !wasAtBottom && (didPrepend || layoutMutated)
     }
 
     public static func shouldFollowTailOnUpdate(
         didPrepend: Bool,
+        isOlderHistoryPrepend: Bool = true,
         wasAtBottom: Bool,
         programmaticAnimationCount: Int,
         isAnimatingTailFollow: Bool,
@@ -369,7 +374,8 @@ public enum TimelineViewportPlanner {
     ) -> Bool {
         guard !isUserDragging else { return false }
         if isAnimatingTailFollow { return true }
-        return !didPrepend && wasAtBottom && programmaticAnimationCount == 0
+        let blocksTailFollow = didPrepend && isOlderHistoryPrepend
+        return !blocksTailFollow && wasAtBottom && programmaticAnimationCount == 0
     }
 
     public static func shouldMarkReadAfterTailFollow(
@@ -456,6 +462,7 @@ struct NativeTimelineListView<RowContent: View>: NSViewRepresentable {
     let scrollToMessageId: String?
     let scrollToMessageNonce: UInt64
     let scrollToBottomTrigger: UInt64
+    let paginationRestoreGeneration: UInt64
     let pinnedSearchMessageId: String?
     let onLoadOlderHistory: (_ roomId: String, _ roomSelectionEpoch: UInt64, _ sessionEpoch: UInt64) -> Void
     let onViewportStateChanged: (_ roomId: String, _ roomSelectionEpoch: UInt64, _ sessionEpoch: UInt64, _ isAtBottom: Bool, _ isPositioned: Bool) -> Void
@@ -627,6 +634,7 @@ struct NativeTimelineListView<RowContent: View>: NSViewRepresentable {
         private var activeLiveScrollPreservesPendingJumpNonce: UInt64?
         private var paginationAssistedJumpNonce: UInt64?
         private var lastScrollToBottomTrigger: UInt64 = 0
+        private var lastPaginationRestoreGeneration: UInt64 = 0
         private var snappedUnreadDividerForRoomId: String?
         private var hasCompletedInitialPositioning: Bool = false
         private var needsInitialPositioningOnLayout: Bool = false
@@ -1551,6 +1559,7 @@ struct NativeTimelineListView<RowContent: View>: NSViewRepresentable {
                 paginationAssistedJumpNonce = nil
                 handledScrollToMessageNonce = 0
                 lastScrollToBottomTrigger = newParent.scrollToBottomTrigger
+                lastPaginationRestoreGeneration = newParent.paginationRestoreGeneration
                 if oldParent.sessionEpoch == newParent.sessionEpoch {
                     saveCurrentRoomHeightCache(forRoomId: oldParent.roomId)
                 }
@@ -1606,6 +1615,8 @@ struct NativeTimelineListView<RowContent: View>: NSViewRepresentable {
                 to: newItems,
                 pinnedId: newParent.pinnedSearchMessageId
             ).isEmpty
+            let isOlderHistoryPrepend = newParent.paginationRestoreGeneration != lastPaginationRestoreGeneration
+            lastPaginationRestoreGeneration = newParent.paginationRestoreGeneration
             let hadPreviousTail = oldItems.last != nil
             let didAppendAtTail = hadPreviousTail && newItems.last?.id != oldItems.last?.id && newItems.last != nil
 
@@ -1788,6 +1799,7 @@ struct NativeTimelineListView<RowContent: View>: NSViewRepresentable {
             if TimelineViewportPlanner.shouldPreserveScrollAnchor(
                 programmaticAnimationCount: programmaticAnimationCount,
                 didPrepend: didPrepend,
+                isOlderHistoryPrepend: isOlderHistoryPrepend,
                 wasAtBottom: wasAtBottom,
                 layoutMutated: layoutMutated
             ) {
@@ -1810,6 +1822,7 @@ struct NativeTimelineListView<RowContent: View>: NSViewRepresentable {
                 }
             } else if TimelineViewportPlanner.shouldFollowTailOnUpdate(
                 didPrepend: didPrepend,
+                isOlderHistoryPrepend: isOlderHistoryPrepend,
                 wasAtBottom: wasAtBottom,
                 programmaticAnimationCount: programmaticAnimationCount,
                 isAnimatingTailFollow: isAnimatingTailFollow,
@@ -2029,6 +2042,7 @@ struct NativeTimelineListView<RowContent: View>: UIViewRepresentable {
     let scrollToMessageId: String?
     let scrollToMessageNonce: UInt64
     let scrollToBottomTrigger: UInt64
+    let paginationRestoreGeneration: UInt64
     let pinnedSearchMessageId: String?
     let onLoadOlderHistory: (_ roomId: String, _ roomSelectionEpoch: UInt64, _ sessionEpoch: UInt64) -> Void
     let onViewportStateChanged: (_ roomId: String, _ roomSelectionEpoch: UInt64, _ sessionEpoch: UInt64, _ isAtBottom: Bool, _ isPositioned: Bool) -> Void
@@ -2120,6 +2134,7 @@ struct NativeTimelineListView<RowContent: View>: UIViewRepresentable {
         private var handledScrollToMessageNonce: UInt64 = 0
         private var activeAnimatedJumpNonce: UInt64?
         private var lastScrollToBottomTrigger: UInt64 = 0
+        private var lastPaginationRestoreGeneration: UInt64 = 0
         private var snappedUnreadDividerForRoomId: String?
         private var hasCompletedInitialPositioning: Bool = false
         private var needsInitialPositioningOnLayout: Bool = false
@@ -2686,6 +2701,7 @@ struct NativeTimelineListView<RowContent: View>: UIViewRepresentable {
                 hasDeferredReadReceiptWhileInactive = false
                 handledScrollToMessageNonce = 0
                 lastScrollToBottomTrigger = newParent.scrollToBottomTrigger
+                lastPaginationRestoreGeneration = newParent.paginationRestoreGeneration
             } else if TimelineViewportPlanner.shouldResetAutoPaginateLatch(
                 structureChanged: structureChanged,
                 cursorChanged: cursorChanged
@@ -2719,6 +2735,9 @@ struct NativeTimelineListView<RowContent: View>: UIViewRepresentable {
                 to: newItems,
                 pinnedId: newParent.pinnedSearchMessageId
             ).isEmpty
+            let isOlderHistoryPrepend = !roomOrSessionChanged
+                && newParent.paginationRestoreGeneration != lastPaginationRestoreGeneration
+            lastPaginationRestoreGeneration = newParent.paginationRestoreGeneration
             let didAppendAtTail = hadPreviousTail && newItems.last?.id != oldItems.last?.id && newItems.last != nil
 
             var pendingAnimatedAction: (() -> Void)?
@@ -2791,6 +2810,7 @@ struct NativeTimelineListView<RowContent: View>: UIViewRepresentable {
                         } else if TimelineViewportPlanner.shouldPreserveScrollAnchor(
                             programmaticAnimationCount: programmaticAnimationCount,
                             didPrepend: didPrepend,
+                            isOlderHistoryPrepend: isOlderHistoryPrepend,
                             wasAtBottom: wasAtBottom,
                             layoutMutated: layoutMutated
                         ) {
@@ -2819,6 +2839,7 @@ struct NativeTimelineListView<RowContent: View>: UIViewRepresentable {
                             }
                         } else if TimelineViewportPlanner.shouldFollowTailOnUpdate(
                             didPrepend: didPrepend,
+                            isOlderHistoryPrepend: isOlderHistoryPrepend,
                             wasAtBottom: wasAtBottom,
                             programmaticAnimationCount: programmaticAnimationCount,
                             isAnimatingTailFollow: isAnimatingTailFollow,

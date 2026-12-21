@@ -443,16 +443,14 @@ public struct TelegramLongPressOverlay: View {
                             onOpenReactionsSheet()
                         }
                     }
-                    if item.senderId == store.myActorId,
-                       !item.isRedacted,
-                       item.sendState == .sent,
-                       item.localEchoId == nil
-                    {
+                    if MessengerStore.canEditMessage(item, myActorId: store.myActorId) {
                         actionDivider
                         actionRow(icon: .messageEdit, title: ClarityStrings.timelineEditMessage) {
                             store.beginEdit(item: item)
                             onDismiss()
                         }
+                    }
+                    if MessengerStore.canDeleteMessage(item, myActorId: store.myActorId) {
                         actionDivider
                         actionRow(
                             icon: .messageDelete,
