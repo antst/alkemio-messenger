@@ -384,9 +384,8 @@ private fun ActivityDetailCard(
             }
         }
 
-        // Contextual hint for browser-routed targets (Whiteboards until WP-COLLAB-2 / Spaces until WP-M7)
+        // Contextual hint for browser-routed Space targets (until WP-M7)
         val hintText = when {
-            docTarget?.kind == DocumentKind.WHITEBOARD -> ClarityStrings.feedWhiteboardBrowserHint
             docTarget == null && chatRoomId == null && externalUrl != null -> ClarityStrings.feedSpaceBrowserHint
             else -> null
         }
@@ -402,7 +401,7 @@ private fun ActivityDetailCard(
                     .padding(horizontal = 12.dp, vertical = 10.dp),
             ) {
                 ClarityIconView(
-                    icon = if (docTarget?.kind == DocumentKind.WHITEBOARD) ClarityIcon.DocWhiteboard else ClarityIcon.MessageInfo,
+                    icon = ClarityIcon.MessageInfo,
                     size = 16.dp,
                     tint = colors.accent,
                 )
@@ -446,18 +445,26 @@ private fun ActivityDetailCard(
                     }
                 }
                 docTarget != null && docTarget.kind == DocumentKind.WHITEBOARD -> {
+                    Button(
+                        onClick = { onOpenDocument(docTarget) },
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = colors.accent,
+                            contentColor = colors.textOnAccent,
+                        ),
+                        shape = RoundedCornerShape(ClarityRadius.r10.dp),
+                    ) {
+                        ClarityIconView(icon = ClarityIcon.DocWhiteboard, size = 16.dp, tint = colors.textOnAccent)
+                        Spacer(Modifier.width(8.dp))
+                        Text(text = ClarityStrings.feedOpenWhiteboard, style = type.bodySmall.copy(fontWeight = FontWeight.SemiBold))
+                    }
                     if (externalUrl != null) {
-                        Button(
+                        OutlinedButton(
                             onClick = { onOpenInBrowser(externalUrl) },
-                            colors = ButtonDefaults.buttonColors(
-                                containerColor = colors.accent,
-                                contentColor = colors.textOnAccent,
-                            ),
                             shape = RoundedCornerShape(ClarityRadius.r10.dp),
                         ) {
-                            ClarityIconView(icon = ClarityIcon.DocWhiteboard, size = 16.dp, tint = colors.textOnAccent)
-                            Spacer(Modifier.width(8.dp))
-                            Text(text = ClarityStrings.feedOpenWhiteboard, style = type.bodySmall.copy(fontWeight = FontWeight.SemiBold))
+                            ClarityIconView(icon = ClarityIcon.MessageExternalLink, size = 15.dp, tint = colors.textPrimary)
+                            Spacer(Modifier.width(6.dp))
+                            Text(text = ClarityStrings.feedOpenInBrowserAction, style = type.bodySmall, color = colors.textPrimary)
                         }
                     }
                 }

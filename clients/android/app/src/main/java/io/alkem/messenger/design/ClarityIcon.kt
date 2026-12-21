@@ -127,6 +127,15 @@ enum class ClarityIcon(@DrawableRes val drawableRes: Int) {
     MemoImage(R.drawable.ic_clarity_image),
     MemoUndo(R.drawable.ic_clarity_undo_2),
     MemoRedo(R.drawable.ic_clarity_redo_2),
+
+    BoardFit(R.drawable.ic_clarity_maximize),
+    BoardFrames(R.drawable.ic_clarity_gallery_vertical),
+    BoardFrame(R.drawable.ic_clarity_frame),
+    BoardTimer(R.drawable.ic_clarity_timer),
+    BoardReaction(R.drawable.ic_clarity_smile_plus),
+    BoardZoomOut(R.drawable.ic_clarity_zoom_out),
+    BoardHand(R.drawable.ic_clarity_hand),
+    BoardLaser(R.drawable.ic_clarity_wand),
 }
 
 @Composable

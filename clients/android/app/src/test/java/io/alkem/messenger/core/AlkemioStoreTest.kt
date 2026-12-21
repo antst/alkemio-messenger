@@ -1769,4 +1769,367 @@ class AlkemioStoreTest {
         assertEquals("room-sofia", store.uiState.value.selectedRoomId)
         assertTrue(store.uiState.value.alkemioNotifications.first { it.id == "notif-2" }.isRead)
     }
+
+    @Test
+    fun whiteboardSessionPullsIncrementalFramesParksReArmsResolvesAssetsAndRoutesExports() = runTest(testDispatcher) {
+        var docEventListener: uniffi.alkemio_ffi.FfiDocumentEventListener? = null
+        var openIntent: uniffi.alkemio_ffi.DocumentIntent? = null
+        var parkCalls = 0
+        var closeCalls = 0
+        val receivedSinceRevs = mutableListOf<ULong?>()
+        val viewportUpdates = mutableListOf<uniffi.alkemio_ffi.BoardRect>()
+        val followCalls = mutableListOf<ULong?>()
+        val exportedPdfFrameIds = mutableListOf<String?>()
+        val exportedSvgFrameIds = mutableListOf<String?>()
+
+        val itemA = uniffi.alkemio_ffi.BoardDrawItem(
+            id = "el-a",
+            epoch = 1uL,
+            x = 10.0,
+            y = 10.0,
+            width = 100.0,
+            height = 60.0,
+            angle = 0.0,
+            bounds = uniffi.alkemio_ffi.BoardRect(10.0, 10.0, 100.0, 60.0),
+            opacity = 1.0,
+            clip = null,
+            layer = uniffi.alkemio_ffi.BoardLayer.BASE,
+            ops = io.alkem.messenger.ui.collab.AkdlEncoder.encode(emptyList()),
+        )
+        val itemB = itemA.copy(id = "el-b", x = 140.0)
+        val sofiaCursor = uniffi.alkemio_ffi.BoardCursor(
+            clientId = 42uL,
+            displayName = "Sofia Lind",
+            color = "#0B7285",
+            x = 50.0,
+            y = 40.0,
+            button = uniffi.alkemio_ffi.BoardPointerButton.UP,
+            tool = uniffi.alkemio_ffi.BoardPointerTool.POINTER,
+            viewportBounds = uniffi.alkemio_ffi.BoardRect(0.0, 0.0, 300.0, 200.0),
+            isFollowed = false,
+            selectedElementIds = emptyList(),
+        )
+
+        var frameQueue = ArrayDeque(
+            listOf(
+                // 1. Initial full frame with 1 item, 1 collaborator, 1 asset request
+                uniffi.alkemio_ffi.BoardFrame(
+                    rev = 1uL,
+                    full = true,
+                    upserts = listOf(itemA),
+                    removes = emptyList(),
+                    order = listOf("el-a"),
+                    backgroundColor = "#f8f9fa",
+                    sceneBounds = uniffi.alkemio_ffi.BoardRect(0.0, 0.0, 300.0, 200.0),
+                    frames = listOf(uniffi.alkemio_ffi.BoardFrameInfo("f-1", "Intro", 0.0, 0.0, 300.0, 200.0)),
+                    overlay = uniffi.alkemio_ffi.BoardOverlay(listOf(sofiaCursor), emptyList(), null, emptyList(), null),
+                    cameraRequest = null,
+                    effects = emptyList(),
+                    assetRequests = listOf(
+                        uniffi.alkemio_ffi.BoardAssetRequest("file-1", "storage-1", uniffi.alkemio_ffi.BoardImageSize.SCREEN),
+                    ),
+                ),
+                // 2. Follow pull returns FitRect camera request
+                uniffi.alkemio_ffi.BoardFrame(
+                    rev = 2uL,
+                    full = false,
+                    upserts = listOf(itemB),
+                    removes = emptyList(),
+                    order = listOf("el-b", "el-a"),
+                    backgroundColor = "#f8f9fa",
+                    sceneBounds = uniffi.alkemio_ffi.BoardRect(0.0, 0.0, 300.0, 200.0),
+                    frames = listOf(uniffi.alkemio_ffi.BoardFrameInfo("f-1", "Intro", 0.0, 0.0, 300.0, 200.0)),
+                    overlay = uniffi.alkemio_ffi.BoardOverlay(
+                        listOf(sofiaCursor.copy(isFollowed = true)),
+                        emptyList(),
+                        null,
+                        emptyList(),
+                        null,
+                    ),
+                    cameraRequest = uniffi.alkemio_ffi.BoardCameraRequest.FitRect(
+                        uniffi.alkemio_ffi.BoardRect(10.0, 20.0, 400.0, 250.0),
+                    ),
+                    effects = listOf(
+                        uniffi.alkemio_ffi.BoardEffect.Reaction("🔥", 80.0, 90.0, "Sofia Lind", "#0B7285"),
+                    ),
+                    assetRequests = emptyList(),
+                ),
+                // 3. Delta removes el-a & Sofia leaves -> follow ends with toast
+                uniffi.alkemio_ffi.BoardFrame(
+                    rev = 3uL,
+                    full = false,
+                    upserts = emptyList(),
+                    removes = listOf("el-a"),
+                    order = listOf("el-b"),
+                    backgroundColor = "#f8f9fa",
+                    sceneBounds = uniffi.alkemio_ffi.BoardRect(140.0, 10.0, 100.0, 60.0),
+                    frames = listOf(uniffi.alkemio_ffi.BoardFrameInfo("f-1", "Intro", 0.0, 0.0, 300.0, 200.0)),
+                    overlay = uniffi.alkemio_ffi.BoardOverlay(emptyList(), emptyList(), null, emptyList(), null),
+                    cameraRequest = null,
+                    effects = emptyList(),
+                    assetRequests = emptyList(),
+                ),
+            ),
+        )
+
+        val fakeBoard = object : BoardSessionGateway {
+            override fun sessionId(): String = "board-sess-1"
+            override fun documentId(): String = "doc-board-1"
+            override fun status(): uniffi.alkemio_ffi.CollabStatus = uniffi.alkemio_ffi.CollabStatus(
+                phase = uniffi.alkemio_ffi.CollabPhase.LIVE,
+                save = uniffi.alkemio_ffi.CollabSaveState.SAVED,
+                banner = null,
+                users = 2u,
+                editable = false,
+                viewOnly = true,
+                hasUnsavedEdits = false,
+            )
+            override fun takeFrame(sinceRev: ULong?): uniffi.alkemio_ffi.BoardFrame {
+                receivedSinceRevs.add(sinceRev)
+                return frameQueue.removeFirst()
+            }
+            override fun setViewport(rect: uniffi.alkemio_ffi.BoardRect) {
+                viewportUpdates.add(rect)
+            }
+            override fun setPointer(
+                point: uniffi.alkemio_ffi.BoardPoint?,
+                button: uniffi.alkemio_ffi.BoardPointerButton,
+                tool: uniffi.alkemio_ffi.BoardPointerTool,
+            ) {}
+            override fun follow(clientId: ULong?) {
+                followCalls.add(clientId)
+            }
+            override fun fitScene() {}
+            override fun fitFrame(id: String) {}
+            override fun exportSvg(frameId: String?): String {
+                exportedSvgFrameIds.add(frameId)
+                return "<svg/>"
+            }
+            override suspend fun exportPdf(frameId: String?): ByteArray {
+                exportedPdfFrameIds.add(frameId)
+                return "%PDF-1.4".toByteArray()
+            }
+            override suspend fun resolveAsset(
+                storageId: String,
+                size: uniffi.alkemio_ffi.BoardImageSize,
+            ): String = "/tmp/resolved-$storageId.png"
+            override fun park() {
+                parkCalls += 1
+            }
+            override fun retry() {}
+            override fun closeWindow() {
+                closeCalls += 1
+            }
+        }
+
+        val liveGateway = object : AlkemioClientGateway by FakeGateway(restoreResult = true) {
+            override suspend fun subscribeDocumentEvents(
+                listener: uniffi.alkemio_ffi.FfiDocumentEventListener,
+            ): EventSubscriptionHandle {
+                docEventListener = listener
+                return object : EventSubscriptionHandle {
+                    override fun cancel() {}
+                }
+            }
+            override suspend fun openWhiteboard(
+                id: String,
+                intent: uniffi.alkemio_ffi.DocumentIntent,
+                identity: uniffi.alkemio_ffi.CollabIdentity,
+            ): BoardSessionGateway {
+                openIntent = intent
+                return fakeBoard
+            }
+        }
+
+        val store = AlkemioStore(
+            dataDir = java.nio.file.Files.createTempDirectory("alkemio-board-test").toFile().absolutePath,
+            secureStore = FakeSecureStore(),
+            oauthAuthorizer = FakeOAuthAuthorizer(),
+            localPrefs = InMemoryLocalPreferencesStore(),
+            clientFactory = { _, _ -> liveGateway },
+            ioDispatcher = testDispatcher,
+            appShutdownScope = this,
+        )
+        store.bootstrap()
+        advanceUntilIdle()
+
+        store.openWhiteboardDocument("doc-board-1", title = "Architecture", openInlineInPhoneShell = true)
+        advanceUntilIdle()
+
+        assertEquals(uniffi.alkemio_ffi.DocumentIntent.VIEW, openIntent)
+        assertEquals(listOf<ULong?>(null), receivedSinceRevs)
+        assertEquals(1, parkCalls)
+        val afterInit = store.uiState.value.openBoards["doc-board-1"]!!
+        assertEquals(listOf("el-a"), afterInit.order)
+        assertEquals("/tmp/resolved-storage-1.png", afterInit.resolvedAssetPaths["file-1"])
+
+        // Follow Sofia -> triggers follow(42) + incremental pull (sinceRev = 1) + FitRect + reaction + park()
+        store.boardFollow("doc-board-1", 42uL, "Sofia Lind")
+        advanceTimeBy(100L)
+        runCurrent()
+        assertEquals(listOf<ULong?>(42uL), followCalls)
+        assertEquals(listOf<ULong?>(null, 1uL), receivedSinceRevs)
+        assertEquals(2, parkCalls)
+        val afterFollow = store.uiState.value.openBoards["doc-board-1"]!!
+        assertEquals(listOf("el-b", "el-a"), afterFollow.order)
+        assertEquals(1L, afterFollow.cameraRequestNonce)
+        assertTrue(afterFollow.pendingCameraRequest is uniffi.alkemio_ffi.BoardCameraRequest.FitRect)
+        assertEquals(1, afterFollow.reactions.size)
+
+        // DocumentChanged pulls delta 3 -> removes el-a, ends follow with toast, parks again
+        docEventListener!!.onDocumentChanged("board-sess-1")
+        advanceUntilIdle()
+        assertEquals(3, parkCalls)
+        val afterDelta = store.uiState.value.openBoards["doc-board-1"]!!
+        assertEquals(listOf("el-b"), afterDelta.order)
+        assertFalse(afterDelta.itemsById.containsKey("el-a"))
+        assertNull(afterDelta.followedClientId)
+        assertEquals(
+            ClarityStrings.boardFollowEnded.replace("{name}", "Sofia Lind"),
+            afterDelta.statusMessage,
+        )
+        // Reaction auto-pruned after 2.5s
+        assertTrue(afterDelta.reactions.isEmpty())
+
+        // Throttled setViewport coalesces burst into 1 call with latest rect
+        store.boardSetViewport("doc-board-1", uniffi.alkemio_ffi.BoardRect(1.0, 1.0, 100.0, 100.0))
+        store.boardSetViewport("doc-board-1", uniffi.alkemio_ffi.BoardRect(50.0, 60.0, 200.0, 200.0))
+        advanceTimeBy(120L)
+        runCurrent()
+        assertEquals(1, viewportUpdates.size)
+        assertEquals(50.0, viewportUpdates.first().x, 1e-6)
+
+        // Export routing: default PDF -> null, frame PDF -> frameId, SVG -> null
+        var gotWholePdf = false
+        var gotFramePdf = false
+        var gotSvg = false
+        store.boardExportPdf("doc-board-1", frameId = null) { gotWholePdf = it.isNotEmpty() }
+        store.boardExportPdf("doc-board-1", frameId = "f-1") { gotFramePdf = it.isNotEmpty() }
+        store.boardExportSvg("doc-board-1", frameId = null) { gotSvg = it.contains("<svg") }
+        advanceUntilIdle()
+        assertTrue(gotWholePdf && gotFramePdf && gotSvg)
+        assertEquals(listOf(null, "f-1"), exportedPdfFrameIds)
+        assertEquals(listOf<String?>(null), exportedSvgFrameIds)
+
+        // Closing whiteboard calls closeWindow() cleanly
+        store.closeWhiteboardDocument("doc-board-1")
+        advanceUntilIdle()
+        assertEquals(1, closeCalls)
+        assertTrue(store.uiState.value.openBoards.isEmpty())
+        assertNull(store.uiState.value.activePhoneBoardId)
+    }
+
+    @Test
+    fun closingWhiteboardDuringSuspendedOpenClosesLeakedSessionAndRetryRecoversAfterFailure() = runTest(testDispatcher) {
+        val openGate = CompletableDeferred<Unit>()
+        var leakedCloseCalls = 0
+        var openAttempts = 0
+
+        val returnedBoard = object : BoardSessionGateway {
+            override fun sessionId(): String = "board-sess-race"
+            override fun documentId(): String = "doc-race"
+            override fun status(): uniffi.alkemio_ffi.CollabStatus = uniffi.alkemio_ffi.CollabStatus(
+                phase = uniffi.alkemio_ffi.CollabPhase.LIVE,
+                save = uniffi.alkemio_ffi.CollabSaveState.SAVED,
+                banner = null,
+                users = 1u,
+                editable = false,
+                viewOnly = true,
+                hasUnsavedEdits = false,
+            )
+            override fun takeFrame(sinceRev: ULong?): uniffi.alkemio_ffi.BoardFrame = uniffi.alkemio_ffi.BoardFrame(
+                rev = 1uL,
+                full = true,
+                upserts = emptyList(),
+                removes = emptyList(),
+                order = emptyList(),
+                backgroundColor = "#ffffff",
+                sceneBounds = null,
+                frames = emptyList(),
+                overlay = null,
+                cameraRequest = null,
+                effects = emptyList(),
+                assetRequests = emptyList(),
+            )
+            override fun setViewport(rect: uniffi.alkemio_ffi.BoardRect) {}
+            override fun setPointer(
+                point: uniffi.alkemio_ffi.BoardPoint?,
+                button: uniffi.alkemio_ffi.BoardPointerButton,
+                tool: uniffi.alkemio_ffi.BoardPointerTool,
+            ) {}
+            override fun follow(clientId: ULong?) {}
+            override fun fitScene() {}
+            override fun fitFrame(id: String) {}
+            override fun exportSvg(frameId: String?): String = "<svg/>"
+            override suspend fun exportPdf(frameId: String?): ByteArray = "%PDF".toByteArray()
+            override suspend fun resolveAsset(storageId: String, size: uniffi.alkemio_ffi.BoardImageSize): String = ""
+            override fun park() {}
+            override fun retry() {}
+            override fun closeWindow() {
+                leakedCloseCalls += 1
+            }
+        }
+
+        val liveGateway = object : AlkemioClientGateway by FakeGateway(restoreResult = true) {
+            override suspend fun subscribeDocumentEvents(
+                listener: uniffi.alkemio_ffi.FfiDocumentEventListener,
+            ): EventSubscriptionHandle = object : EventSubscriptionHandle {
+                override fun cancel() {}
+            }
+            override suspend fun openWhiteboard(
+                id: String,
+                intent: uniffi.alkemio_ffi.DocumentIntent,
+                identity: uniffi.alkemio_ffi.CollabIdentity,
+            ): BoardSessionGateway {
+                openAttempts += 1
+                if (id == "doc-race") {
+                    openGate.await()
+                    return returnedBoard
+                }
+                if (openAttempts == 2) {
+                    throw FfiException.Network("offline")
+                }
+                return returnedBoard
+            }
+        }
+
+        val store = AlkemioStore(
+            dataDir = java.nio.file.Files.createTempDirectory("alkemio-board-race").toFile().absolutePath,
+            secureStore = FakeSecureStore(),
+            oauthAuthorizer = FakeOAuthAuthorizer(),
+            localPrefs = InMemoryLocalPreferencesStore(),
+            clientFactory = { _, _ -> liveGateway },
+            ioDispatcher = testDispatcher,
+            appShutdownScope = this,
+        )
+        store.bootstrap()
+        advanceUntilIdle()
+
+        // 1. Close while openWhiteboard is suspended -> returned session MUST be closed immediately
+        store.openWhiteboardDocument("doc-race", title = "Race", openInlineInPhoneShell = true)
+        runCurrent()
+        assertTrue(store.uiState.value.openBoards.containsKey("doc-race"))
+        store.closeWhiteboardDocument("doc-race")
+        assertFalse(store.uiState.value.openBoards.containsKey("doc-race"))
+
+        openGate.complete(Unit)
+        advanceUntilIdle()
+        assertEquals(1, leakedCloseCalls)
+        assertFalse(store.uiState.value.openBoards.containsKey("doc-race"))
+
+        // 2. Failed initial open -> boardRetry re-invokes openWhiteboard and recovers cleanly
+        store.openWhiteboardDocument("doc-retry", title = "Retry Board", openInlineInPhoneShell = true)
+        advanceUntilIdle()
+        assertEquals(
+            uniffi.alkemio_ffi.CollabBanner.UNAVAILABLE,
+            store.uiState.value.openBoards["doc-retry"]?.status?.banner,
+        )
+
+        store.boardRetry("doc-retry")
+        advanceUntilIdle()
+        val recovered = store.uiState.value.openBoards["doc-retry"]!!
+        assertEquals(uniffi.alkemio_ffi.CollabPhase.LIVE, recovered.status.phase)
+        assertNull(recovered.status.banner)
+        assertEquals("doc-retry", store.uiState.value.activePhoneBoardId)
+    }
 }
