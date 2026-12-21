@@ -27,6 +27,7 @@ impl TokenProvider for StaticToken {
 
 #[derive(Debug, Clone)]
 struct Recorded {
+    request_line: String,
     auth: Option<String>,
     body: String,
 }
@@ -57,6 +58,7 @@ where
                 let Some((head, body_part)) = raw.split_once("\r\n\r\n") else {
                     return;
                 };
+                let request_line = head.lines().next().unwrap().into();
                 let mut auth = None;
                 let mut content_len = 0usize;
                 for line in head.lines().skip(1) {
@@ -78,7 +80,11 @@ where
                     }
                     body.push_str(&String::from_utf8_lossy(&buf[..m]));
                 }
-                let entry = Recorded { auth, body };
+                let entry = Recorded {
+                    request_line,
+                    auth,
+                    body,
+                };
                 rec.lock().unwrap().push(entry.clone());
                 let (status, val) = handler(&entry);
                 let resp_bytes = serde_json::to_vec(&val).unwrap();
@@ -903,4 +909,127 @@ async fn graphql_avatar_upload_detach_and_account_privacy_settings_contracts() {
     );
     assert_eq!(puts[0].3, vec![1, 2, 3, 4]);
     srv.abort();
+}
+
+#[tokio::test]
+async fn collab_document_queries_and_mutations_send_exact_variables_and_auth() {
+    use alkemio_domain::{DocumentId, DocumentKind, DocumentRef};
+
+    let id = Uuid::from_u128(3);
+    let doc = json!({
+        "__typename":"Document","id":id,"docType":"RICHTEXT","engine":"yjs",
+        "url":"/space/memos/example","about":{"displayName":"Example memo"},
+        "preview":{"url":"/api/files/00000000-0000-0000-0000-000000000004"},
+        "updatedAt":"2026-01-01T00:00:00Z","draftExpiresAt":"2026-01-02T00:00:00Z",
+        "can":{"read":true,"edit":true,"rename":true,"delete":false,"share":false,"sign":false},
+    });
+    let (url, records) = mock_gql(move |req| {
+        assert_eq!(req.request_line, "POST /graphql HTTP/1.1");
+        assert_eq!(req.auth.as_deref(), Some("Bearer fixture-token"));
+        let body: Value = serde_json::from_str(&req.body).unwrap();
+        assert_eq!(body.as_object().unwrap().len(), 2);
+        let query = body["query"].as_str().unwrap();
+        let data = if query.contains("query NativeDocumentById($id: UUID!)") {
+            assert_eq!(body["variables"], json!({"id": id}));
+            assert!(query.contains("node(id: $id)"));
+            json!({"node":doc})
+        } else if query.contains("query NativeDocumentByUrl($url: String!)") {
+            assert_eq!(body["variables"], json!({"url":"/space/collaboration/example/posts/response"}));
+            assert!(query.contains("resolve(url: $url)"));
+            assert!(query.contains("... on DocumentContent"));
+            json!({"resolve":{"remainder":[],"space":{"about":{"displayName":"Example space"}},
+                "node":{"__typename":"Post","content":{"__typename":"DocumentContent","document":doc}}}})
+        } else if query.contains("mutation NativeRenameDocument") {
+            assert!(query.contains("updateDocument(id: $id, about: $about)"));
+            assert_eq!(body["variables"], json!({"id": id, "about":{"displayName":"New title"}}));
+            json!({"updateDocument":{"id":id}})
+        } else if query.contains("mutation NativeDeleteDocument") {
+            assert_eq!(body["variables"], json!({"id": id}));
+            assert!(query.contains("deleteDocument(id: $id)"));
+            json!({"deleteDocument":{"deletedId":id}})
+        } else if query.contains("mutation NativeRenewCollabDraft") {
+            assert_eq!(body["variables"], json!({"id": id}));
+            assert!(query.contains("openDocument(id: $id)"));
+            json!({"openDocument":{"kind":"COLLAB"}})
+        } else {
+            panic!("unexpected GraphQL operation");
+        };
+        (200, json!({"data":data}))
+    }).await;
+    let client = AlkemioGraphqlClient::new(
+        reqwest::Client::new(),
+        url.clone(),
+        Arc::new(StaticToken("fixture-token".into())),
+    );
+    let info = client
+        .collab_document(DocumentRef::Id(DocumentId(id)))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(info.card.kind, DocumentKind::Memo);
+    assert_eq!(info.card.title, "Example memo");
+    assert_eq!(
+        info.card.url.unwrap(),
+        url.join("/space/memos/example").unwrap().to_string()
+    );
+    assert!(info.can.edit);
+    assert!(info.draft_expires_at.is_some());
+    let resolved = client
+        .collab_document(DocumentRef::Path(
+            "/space/collaboration/example/posts/response".into(),
+        ))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(resolved.card.context.as_deref(), Some("Example space"));
+    client.renew_collab_draft(DocumentId(id)).await.unwrap();
+    client
+        .rename_collab_document(DocumentId(id), "New title")
+        .await
+        .unwrap();
+    client.delete_collab_document(DocumentId(id)).await.unwrap();
+    assert_eq!(records.lock().unwrap().len(), 5);
+}
+
+#[tokio::test]
+async fn memo_pdf_uses_bearer_only_and_returns_server_bytes() {
+    use alkemio_domain::DocumentId;
+
+    let id = Uuid::from_u128(4);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = Url::parse(&format!(
+        "http://{}/graphql",
+        listener.local_addr().unwrap()
+    ))
+    .unwrap();
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut request = Vec::new();
+        let mut buf = [0; 1024];
+        while !request.ends_with(b"\r\n\r\n") {
+            let count = socket.read(&mut buf).await.unwrap();
+            assert!(count > 0);
+            request.extend_from_slice(&buf[..count]);
+        }
+        let request = String::from_utf8(request).unwrap();
+        assert_eq!(
+            request.lines().next().unwrap(),
+            format!("GET /api/private/rest/document/{id}/pdf HTTP/1.1")
+        );
+        assert!(
+            request
+                .lines()
+                .any(|line| line.split_once(": ").is_some_and(|(key, value)| {
+                    key.eq_ignore_ascii_case("authorization") && value == "Bearer fixture-token"
+                }))
+        );
+        socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/pdf\r\nContent-Length: 8\r\nConnection: close\r\n\r\n%PDF-1.7").await.unwrap();
+    });
+    let client = AlkemioGraphqlClient::new(
+        reqwest::Client::new(),
+        url,
+        Arc::new(StaticToken("fixture-token".into())),
+    );
+    assert_eq!(client.memo_pdf(DocumentId(id)).await.unwrap(), b"%PDF-1.7");
+    server.await.unwrap();
 }

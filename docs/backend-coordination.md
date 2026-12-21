@@ -95,3 +95,12 @@
 - **Profile avatar & account privacy settings (Slice 5 preconditions):**
   - **Verified against `server-go`:** Own avatar upload/remove uses GraphQL `Mutation.requestUpload(action: "CREATE_AND_ATTACH", destination: "avatar", ...)` (single `PUT` with signed upload token) and `Mutation.detachFile(owner, file, destination: "avatar")`.
   - **Verified caveat (`core.user_contact`):** `Mutation.setSettings(id, namespace: "core", name, value)` exposes `core.user_contact` (`"any_registered" | "nobody"`), `core.email_contact` (`boolean`), and `core.notification_prefs`. `core.user_contact` currently governs Alkemio's contact-message query (`contact_message.sql`) rather than Matrix `createRoom`; verify exact enforcement on `dev` before labeling the privacy toggle in Slice 5.
+
+## 10. Native collaboration
+
+WP-COLLAB-1a targets `server-go` at `d455e66ee` and the Memo extensions and wire provider in `client-web` at `fed85e3fe`. The client uses `Authorization: Bearer` for `/collab/{id}?type=memo` and `GET /api/private/rest/document/{id}/pdf`. The serving collaboration deployment must support wire type 4 before enabling native Memo editing. Durability requires a correlated reply, and a room-wide `saved` frame cannot confirm a native edit.
+
+- **Phone Whiteboard view intent.** A server-supported viewer admission is needed before phone Whiteboards ship in single-editor spaces. Client-local view intent suppresses content writes, but joining as a server-admitted writer can still occupy the sole editor slot. This slice only opens Memo sockets.
+- **Document links.** The client classifies public Whiteboard IDs and same-origin Memo, Whiteboard and callout document paths. It uses `node(id: UUID!)` for IDs and `resolve(url: String!)` for paths, including document content on a resolved post. The live resolver coverage for all three path families remains to be verified.
+- **Memo schema.** The web Memo stack at the audited revision excludes TipTap TaskList and TaskItem. Enabling native task-list authoring requires a compatible web schema and corresponding conformance fixtures.
+- **Remaining live checks.** Confirm relative `/api/files/{id}` image references render in Memo PDF, validate viewer and single-editor behavior on the target deployment, and verify PDF export against a saved native edit.

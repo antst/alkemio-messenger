@@ -1,4 +1,5 @@
 #include "alkemio_cpp_bridge.h"
+#include "rust/cxx.h"
 
 #include <cassert>
 #include <filesystem>
@@ -38,6 +39,24 @@ int main() {
     auto badThread = client->cached_thread("invalid-uuid", "invalid-uuid", 20);
     assert(badThread.error.has_error);
     assert(badThread.error.kind == alkemio::cpp_bridge::CppErrorKind::InvalidArgument);
+
+    auto documentEvents = client->subscribe_document_events();
+    auto change = client->wait_document_change(*documentEvents, 0);
+    assert(!change.session.has_value && !change.refresh_all);
+
+    bool invalidMemoId = false;
+    try {
+        alkemio::cpp_bridge::CppCollabIdentity identity{};
+        identity.name = "Fixture";
+        identity.color = "#112233";
+        (void)client->open_memo("invalid-uuid", alkemio::cpp_bridge::CppDocumentIntent::Edit,
+                                std::move(identity));
+    } catch (const rust::Error &error) {
+        invalidMemoId = std::string(error.what()).find("invalid document identifier") != std::string::npos;
+    }
+    assert(invalidMemoId);
+    auto unresolvedDocument = client->resolve_document_link("https://example.test/memos/sample");
+    assert(!unresolvedDocument.found);
 
     client->cancel_login();
 

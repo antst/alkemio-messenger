@@ -4,6 +4,8 @@ use std::sync::{Arc, Mutex, Once};
 use std::time::Duration;
 
 mod call_media;
+mod collab;
+use collab::{CppDocumentEvents, CppMemoSession};
 
 use alkemio_auth::{LoopbackCallbackServer, OidcConfig, SecureStore};
 use alkemio_core::{CoreEvent, CoreEventReceiver, EngineConfig, MessengerEngine};
@@ -937,6 +939,322 @@ pub mod ffi {
         pub rgba: Vec<u8>,
     }
 
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum CppDocumentKind {
+        Memo,
+        Whiteboard,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum CppDocumentIntent {
+        Edit,
+        View,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum CppCollabPhase {
+        Connecting,
+        Loading,
+        Live,
+        Reconnecting,
+        Offline,
+        Draining,
+        Ended,
+        Closed,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum CppCollabSaveState {
+        Unconfirmed,
+        Saving,
+        Saved,
+        Delayed,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum CppCollabBanner {
+        DocumentDeleted,
+        Unavailable,
+        EditsNotSaved,
+        SizeLimit,
+        ContentRefused,
+        AccessChangedWithLocalEdits,
+        SingleEditor,
+        NoEditPermission,
+        RoomFull,
+        Offline,
+        JournalRestored,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum CppMemoNodeKind {
+        Paragraph,
+        Heading,
+        CodeBlock,
+        Blockquote,
+        BulletList,
+        OrderedList,
+        ListItem,
+        TaskList,
+        TaskItem,
+        Divider,
+        Table,
+        TableRow,
+        TableCell,
+        TableHeader,
+        Image,
+        HardBreak,
+        Embed,
+        Text,
+        Unsupported,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum CppMemoMarkKind {
+        Bold,
+        Italic,
+        Underline,
+        Strike,
+        Code,
+        Highlight,
+        Link,
+    }
+
+    #[derive(Debug, Clone)]
+    pub struct CppOptionalU32 {
+        pub has_value: bool,
+        pub value: u32,
+    }
+
+    #[derive(Debug, Clone)]
+    pub struct CppOptionalI32 {
+        pub has_value: bool,
+        pub value: i32,
+    }
+
+    #[derive(Debug, Clone)]
+    pub struct CppOptionalBool {
+        pub has_value: bool,
+        pub value: bool,
+    }
+
+    #[derive(Debug, Clone)]
+    pub struct CppOptionalString {
+        pub has_value: bool,
+        pub value: String,
+    }
+
+    #[derive(Debug, Clone)]
+    pub struct CppOptionalCollabBanner {
+        pub has_value: bool,
+        pub value: CppCollabBanner,
+    }
+
+    #[derive(Debug, Clone)]
+    pub struct CppOptionalMemoNodeKind {
+        pub has_value: bool,
+        pub value: CppMemoNodeKind,
+    }
+
+    #[derive(Debug, Clone)]
+    pub struct CppOptionalMemoSelection {
+        pub has_value: bool,
+        pub value: CppMemoSelection,
+    }
+
+    #[derive(Debug, Clone)]
+    pub struct CppDocumentCan {
+        pub read: bool,
+        pub edit: bool,
+        pub rename: bool,
+        pub can_delete: bool,
+        pub share: bool,
+        pub sign: bool,
+    }
+
+    #[derive(Debug, Clone)]
+    pub struct CppCollabIdentity {
+        pub name: String,
+        pub color: String,
+    }
+
+    #[derive(Debug, Clone)]
+    pub struct CppCollabStatus {
+        pub phase: CppCollabPhase,
+        pub save: CppCollabSaveState,
+        pub banner: CppOptionalCollabBanner,
+        pub editable: bool,
+        pub view_only: bool,
+        pub has_unsaved_edits: bool,
+        pub users: u32,
+    }
+
+    #[derive(Debug, Clone)]
+    pub struct CppMemoPoint {
+        pub segment: u32,
+        pub cell: CppOptionalU32,
+        pub offset: u32,
+    }
+
+    #[derive(Debug, Clone)]
+    pub struct CppMemoSelection {
+        pub anchor: CppMemoPoint,
+        pub head: CppMemoPoint,
+    }
+
+    #[derive(Debug, Clone)]
+    pub struct CppCollaborator {
+        pub client_id: u64,
+        pub name: String,
+        pub color: String,
+        pub selection: CppOptionalMemoSelection,
+    }
+
+    #[derive(Debug, Clone)]
+    pub struct CppMemoMark {
+        pub kind: CppMemoMarkKind,
+        pub href: CppOptionalString,
+    }
+
+    #[derive(Debug, Clone)]
+    pub struct CppMemoAttributes {
+        pub level: CppOptionalU32,
+        pub start: CppOptionalI32,
+        pub checked: CppOptionalBool,
+        pub language: CppOptionalString,
+        pub src: CppOptionalString,
+        pub alt: CppOptionalString,
+        pub title: CppOptionalString,
+        pub width: CppOptionalU32,
+        pub height: CppOptionalU32,
+        pub colspan: CppOptionalU32,
+        pub rowspan: CppOptionalU32,
+        pub colwidth: Vec<u32>,
+    }
+
+    #[derive(Debug, Clone)]
+    pub struct CppMemoRun {
+        pub text: String,
+        pub marks: Vec<CppMemoMark>,
+        pub attachment: CppOptionalMemoNodeKind,
+        pub attributes: CppMemoAttributes,
+    }
+
+    #[derive(Debug, Clone)]
+    pub struct CppMemoListLevel {
+        pub kind: CppMemoNodeKind,
+        pub index: u32,
+        pub start: i32,
+        pub checked: CppOptionalBool,
+    }
+
+    #[derive(Debug, Clone)]
+    pub struct CppMemoParagraph {
+        pub path: Vec<u32>,
+        pub kind: CppMemoNodeKind,
+        pub attributes: CppMemoAttributes,
+        pub start: u32,
+        pub end: u32,
+        pub list: Vec<CppMemoListLevel>,
+        pub show_marker: bool,
+        pub quote_depth: u32,
+        pub runs: Vec<CppMemoRun>,
+    }
+
+    #[derive(Debug, Clone)]
+    pub struct CppMemoFlow {
+        pub text: String,
+        pub paragraphs: Vec<CppMemoParagraph>,
+    }
+
+    #[derive(Debug, Clone)]
+    pub struct CppMemoCell {
+        pub path: Vec<u32>,
+        pub row: u32,
+        pub column: u32,
+        pub header: bool,
+        pub attributes: CppMemoAttributes,
+        pub flow: CppMemoFlow,
+    }
+
+    #[derive(Debug, Clone)]
+    pub struct CppMemoSnapshot {
+        pub revision: u64,
+        pub segments: Vec<CppMemoSegment>,
+        pub collaborators: Vec<CppCollaborator>,
+        pub can_undo: bool,
+        pub can_redo: bool,
+    }
+
+    #[derive(Debug, Clone)]
+    pub struct CppMemoChanges {
+        pub revision: u64,
+        pub patches: Vec<CppMemoPatch>,
+        pub can_undo: bool,
+        pub can_redo: bool,
+    }
+
+    #[derive(Debug, Clone)]
+    pub struct CppMemoNode {
+        pub depth: u32,
+        pub kind: CppMemoNodeKind,
+        pub attributes: CppMemoAttributes,
+        pub runs: Vec<CppMemoRun>,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum CppMemoSegmentKind {
+        Flow,
+        Table,
+    }
+
+    #[derive(Debug, Clone)]
+    pub struct CppMemoSegment {
+        pub kind: CppMemoSegmentKind,
+        pub flow: CppMemoFlow,
+        pub path: Vec<u32>,
+        pub cells: Vec<CppMemoCell>,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum CppMemoPatchKind {
+        ReplaceSegments,
+        ReplaceParagraph,
+        Collaborators,
+    }
+
+    #[derive(Debug, Clone)]
+    pub struct CppMemoPatch {
+        pub kind: CppMemoPatchKind,
+        pub start: u32,
+        pub delete_count: u32,
+        pub segments: Vec<CppMemoSegment>,
+        pub cell: CppOptionalU32,
+        pub paragraph_index: u32,
+        pub paragraph: Vec<CppMemoParagraph>,
+        pub collaborators: Vec<CppCollaborator>,
+    }
+
+    #[derive(Debug, Clone)]
+    pub struct CppDocumentChange {
+        pub session: CppOptionalString,
+        pub refresh_all: bool,
+    }
+
+    #[derive(Debug, Clone)]
+    pub struct CppDocumentInfo {
+        pub found: bool,
+        pub id: String,
+        pub kind: CppDocumentKind,
+        pub title: String,
+        pub url: CppOptionalString,
+        pub preview_url: CppOptionalString,
+        pub context: CppOptionalString,
+        pub can: CppDocumentCan,
+        pub updated_at: String,
+        pub draft_expires_at: CppOptionalString,
+    }
+
     unsafe extern "C++" {
         include!("alkemio_cpp_bridge_host.h");
 
@@ -955,6 +1273,67 @@ pub mod ffi {
 
     extern "Rust" {
         type CppAlkemioClient;
+
+        type CppDocumentEvents;
+        fn subscribe_document_events(self: &CppAlkemioClient) -> Result<Box<CppDocumentEvents>>;
+        fn wait_document_change(
+            self: &CppAlkemioClient,
+            events: &CppDocumentEvents,
+            timeout_ms: u32,
+        ) -> CppDocumentChange;
+        type CppMemoSession;
+        fn document_info(self: &CppAlkemioClient, id: &str) -> Result<CppDocumentInfo>;
+        fn resolve_document_link(self: &CppAlkemioClient, url: &str) -> Result<CppDocumentInfo>;
+        fn rename_document(self: &CppAlkemioClient, id: &str, title: &str) -> Result<()>;
+        fn delete_document(self: &CppAlkemioClient, id: &str) -> Result<()>;
+        fn open_memo(
+            self: &CppAlkemioClient,
+            id: &str,
+            intent: CppDocumentIntent,
+            identity: CppCollabIdentity,
+        ) -> Result<Box<CppMemoSession>>;
+        fn persist_memo(self: &CppAlkemioClient, memo: &CppMemoSession) -> Result<()>;
+        fn export_memo_pdf(self: &CppAlkemioClient, memo: &CppMemoSession) -> Result<Vec<u8>>;
+
+        fn session_id(self: &CppMemoSession) -> String;
+        fn document_id(self: &CppMemoSession) -> String;
+        fn status(self: &CppMemoSession) -> Result<CppCollabStatus>;
+        fn snapshot(self: &CppMemoSession) -> Result<CppMemoSnapshot>;
+        fn take_changes(self: &CppMemoSession) -> Result<CppMemoChanges>;
+        fn replace(
+            self: &CppMemoSession,
+            revision: u64,
+            selection: CppMemoSelection,
+            text: String,
+        ) -> Result<()>;
+        fn format(
+            self: &CppMemoSession,
+            revision: u64,
+            selection: CppMemoSelection,
+            mark: CppMemoMark,
+            enabled: bool,
+        ) -> Result<()>;
+        fn split(self: &CppMemoSession, revision: u64, point: CppMemoPoint) -> Result<()>;
+        fn splice(
+            self: &CppMemoSession,
+            revision: u64,
+            parent: Vec<u32>,
+            index: u32,
+            delete_count: u32,
+            nodes: Vec<CppMemoNode>,
+        ) -> Result<()>;
+        fn undo(self: &CppMemoSession, revision: u64) -> Result<()>;
+        fn redo(self: &CppMemoSession, revision: u64) -> Result<()>;
+        fn set_selection(
+            self: &CppMemoSession,
+            revision: u64,
+            selection: CppOptionalMemoSelection,
+        ) -> Result<()>;
+        fn retry(self: &CppMemoSession) -> Result<()>;
+        fn reload_saved(self: &CppMemoSession) -> Result<()>;
+        fn export_markdown(self: &CppMemoSession) -> Result<String>;
+        fn park(self: &CppMemoSession);
+        fn close(self: &CppMemoSession) -> Result<()>;
 
         fn create_client(
             config: &CppEngineConfig,
@@ -2653,6 +3032,7 @@ fn map_core_event(ev: CoreEvent) -> Option<ffi::CppCoreEvent> {
                 .unwrap_or_default(),
             ..base
         }),
+        CoreEvent::DocumentChanged { .. } => None,
         CoreEvent::Error { message } => Some(ffi::CppCoreEvent {
             kind: ffi::CppCoreEventKind::Error,
             message,

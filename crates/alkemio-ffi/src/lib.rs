@@ -1,3 +1,6 @@
+mod collab;
+pub use collab::{FfiDocumentCard, FfiDocumentEventListener, FfiDocumentInfo, FfiMemoSession};
+
 use std::path::PathBuf;
 use std::sync::{Arc, Once};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -2676,31 +2679,11 @@ impl AlkemioClient {
         &self,
         listener: Box<dyn FfiEventListener>,
     ) -> Result<Arc<FfiSubscription>, FfiError> {
-        let mut rx = self.engine.try_subscribe()?;
-        let (stop_tx, mut stop_rx) = watch::channel(false);
-        tokio::spawn(async move {
-            loop {
-                tokio::select! {
-                    changed = stop_rx.changed() => {
-                        if changed.is_err() || *stop_rx.borrow() {
-                            break;
-                        }
-                    }
-                    msg = rx.recv() => {
-                        match msg {
-                            Ok(ev) => {
-                                if let Some(mapped) = map_core_event(ev) {
-                                    listener.on_event(mapped);
-                                }
-                            }
-                            Err(RecvError::Lagged(_)) => continue,
-                            Err(RecvError::Closed) => break,
-                        }
-                    }
-                }
+        self.subscribe_core_events(move |event| {
+            if let Some(mapped) = event.and_then(map_core_event) {
+                listener.on_event(mapped);
             }
-        });
-        Ok(Arc::new(FfiSubscription { stop_tx }))
+        })
     }
 
     // ---- Auth & Sync ----
@@ -3812,6 +3795,35 @@ impl AlkemioClient {
     }
 }
 
+impl AlkemioClient {
+    fn subscribe_core_events(
+        &self,
+        mut callback: impl FnMut(Option<CoreEvent>) + Send + 'static,
+    ) -> Result<Arc<FfiSubscription>, FfiError> {
+        let mut rx = self.engine.try_subscribe()?;
+        let (stop_tx, mut stop_rx) = watch::channel(false);
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    changed = stop_rx.changed() => {
+                        if changed.is_err() || *stop_rx.borrow() {
+                            break;
+                        }
+                    }
+                    msg = rx.recv() => {
+                        match msg {
+                            Ok(ev) => callback(Some(ev)),
+                            Err(RecvError::Lagged(_)) => callback(None),
+                            Err(RecvError::Closed) => break,
+                        }
+                    }
+                }
+            }
+        });
+        Ok(Arc::new(FfiSubscription { stop_tx }))
+    }
+}
+
 fn map_core_event(ev: CoreEvent) -> Option<FfiCoreEvent> {
     match ev {
         CoreEvent::SessionChanged { authenticated } => {
@@ -3878,6 +3890,7 @@ fn map_core_event(ev: CoreEvent) -> Option<FfiCoreEvent> {
             done,
         }),
         CoreEvent::Error { message } => Some(FfiCoreEvent::Error { message }),
+        CoreEvent::DocumentChanged { .. } => None,
         CoreEvent::HierarchyUpdated(_) => None,
     }
 }

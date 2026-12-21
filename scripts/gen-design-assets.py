@@ -30,6 +30,9 @@ import sys
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
+sys.dont_write_bytecode = True
+from design_commands import validate_commands
+
 ROOT = Path(__file__).resolve().parent.parent
 DESIGN_DIR = ROOT / "design"
 TOKENS_PATH = DESIGN_DIR / "tokens.json"
@@ -365,6 +368,9 @@ def parse_svg_file_to_swift(svg_path: Path) -> list[str]:
 
 
 def validate_inputs(tokens: dict, strings: dict, commands: dict, icons_doc: dict) -> None:
+    errors = validate_commands(commands["commands"], strings["strings"])
+    if errors:
+        raise ValueError("\n".join(errors))
     colors = tokens["colors"]
     variants = ("light", "dark", "highContrastLight", "highContrastDark")
     for v in variants:
@@ -614,8 +620,14 @@ def generate_swift_strings(strings_doc: dict) -> str:
     return "\n".join(lines)
 
 
+def scope_enabled(commands: list[dict]) -> bool:
+    # Preserve the generated API for catalogues consisting entirely of app commands.
+    return any(command.get("scope", "app") != "app" for command in commands)
+
+
 def generate_swift_commands(commands_doc: dict) -> str:
     commands = commands_doc["commands"]
+    scoped = scope_enabled(commands)
     lines = [
         GENERATED_HEADER,
         "import Foundation",
@@ -627,19 +639,21 @@ def generate_swift_commands(commands_doc: dict) -> str:
         "    public let category: String",
         "    public let macosChord: String",
         "    public let desktopChord: String",
+        *(["    public let scope: String"] if scoped else []),
         "}",
         "",
         "public enum ClarityCommands {",
     ]
     for c in commands:
         ident = camel_ident(c["id"])
+        scope = f', scope: "{c.get("scope", "app")}"' if scoped else ""
         lines.append(
             f'    public static let {ident} = ClarityCommand('
             f'id: "{escape_swift_string(c["id"])}", '
             f'labelKey: "{escape_swift_string(c["label_key"])}", '
             f'category: "{escape_swift_string(c["category"])}", '
             f'macosChord: "{escape_swift_string(c["macos"])}", '
-            f'desktopChord: "{escape_swift_string(c["desktop"])}")'
+            f'desktopChord: "{escape_swift_string(c["desktop"])}"{scope})'
         )
     lines.append("")
     lines.append("    public static let all: [ClarityCommand] = [")
@@ -819,6 +833,7 @@ def generate_qml_strings(strings_doc: dict) -> str:
 
 def generate_qml_commands(commands_doc: dict) -> str:
     commands = commands_doc["commands"]
+    scoped = scope_enabled(commands)
     lines = [
         GENERATED_HEADER,
         "pragma Singleton",
@@ -833,12 +848,13 @@ def generate_qml_commands(commands_doc: dict) -> str:
     lines.append("")
     lines.append("    readonly property var all: [")
     for c in commands:
+        scope = f', scope: "{c.get("scope", "app")}"' if scoped else ""
         lines.append(
             f'        {{ id: "{escape_qml_string(c["id"])}", '
             f'labelKey: "{escape_qml_string(c["label_key"])}", '
             f'category: "{escape_qml_string(c["category"])}", '
             f'desktop: "{escape_qml_string(c["desktop"])}", '
-            f'macos: "{escape_qml_string(c["macos"])}" }},'
+            f'macos: "{escape_qml_string(c["macos"])}"{scope} }},'
         )
     lines.append("    ]")
     lines.append("}")
@@ -965,21 +981,25 @@ def generate_kotlin_assets(tokens: dict, strings_doc: dict, commands_doc: dict, 
         lines.append(f'    const val {camel_ident(sem)}: String = "{escape_kotlin_string(stem)}"')
     lines.append("}")
     lines.append("")
+    scoped = scope_enabled(commands_doc["commands"])
     lines.append("data class ClarityCommand(")
     lines.append("    val id: String,")
     lines.append("    val labelKey: String,")
     lines.append("    val category: String,")
     lines.append("    val desktopChord: String,")
+    if scoped:
+        lines.append("    val scope: String,")
     lines.append(")")
     lines.append("")
     lines.append("object ClarityCommands {")
     lines.append("    val all: List<ClarityCommand> = listOf(")
     for c in commands_doc["commands"]:
+        scope = f', "{c.get("scope", "app")}"' if scoped else ""
         lines.append(
             f'        ClarityCommand("{escape_kotlin_string(c["id"])}", '
             f'"{escape_kotlin_string(c["label_key"])}", '
             f'"{escape_kotlin_string(c["category"])}", '
-            f'"{escape_kotlin_string(c["desktop"])}"),'
+            f'"{escape_kotlin_string(c["desktop"])}"{scope}),'
         )
     lines.append("    )")
     lines.append("}")

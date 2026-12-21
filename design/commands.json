@@ -3,6 +3,7 @@
   "commands": [
     {
       "id": "quick_switcher",
+      "scope": "app",
       "label_key": "quick_switcher.placeholder",
       "category": "navigation",
       "macos": "Cmd+K",

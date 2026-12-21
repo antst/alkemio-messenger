@@ -1,3 +1,6 @@
+mod collab;
+pub use collab::MemoSession;
+
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -65,6 +68,9 @@ pub enum CoreEvent {
     SyncStatusChanged(SyncStatus),
     RoomsUpdated(Vec<RoomSummary>),
     ChatFoldersChanged,
+    DocumentChanged {
+        session_id: Uuid,
+    },
     AppPreferencesChanged(AppPreferences),
     TimelineUpdated {
         room_id: RoomId,
@@ -989,6 +995,8 @@ struct ActiveRuntime {
     session_epoch: u64,
     matrix: Arc<MatrixAdapter>,
     graphql: AlkemioGraphqlClient,
+    collab_tokens: Arc<dyn TokenProvider>,
+    memos: StdMutex<HashMap<alkemio_domain::DocumentId, Arc<MemoSession>>>,
     store: Arc<LocalStore>,
     actor_id: ActorId,
     /// Signalled (`true`) whenever this runtime is displaced by account switch, `logout()`,
@@ -2753,7 +2761,7 @@ impl MessengerEngine {
                 codec,
             ));
             let graphql =
-                AlkemioGraphqlClient::new(http.clone(), graphql_url.clone(), scoped_tokens);
+                AlkemioGraphqlClient::new(http.clone(), graphql_url.clone(), scoped_tokens.clone());
 
             let session_epoch = next_session_epoch.fetch_add(1, Ordering::SeqCst);
             let rt = Arc::new(ActiveRuntime {
@@ -2761,6 +2769,8 @@ impl MessengerEngine {
                 session_epoch,
                 matrix,
                 graphql,
+                collab_tokens: scoped_tokens,
+                memos: StdMutex::new(HashMap::new()),
                 store: store.clone(),
                 actor_id: committed_session.actor_id,
                 cancel_tx: watch::channel(false).0,

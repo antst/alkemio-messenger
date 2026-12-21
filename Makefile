@@ -1,4 +1,4 @@
-.PHONY: fmt fmt-check clippy test check bindings-swift bindings-kotlin bindings-cpp bindings-check design-gen design-check ci
+.PHONY: fmt fmt-check clippy test check bindings-swift bindings-swift-check bindings-kotlin bindings-cpp bindings-check design-gen design-check collab-purity collab-conformance ci
 
 fmt:
 	cargo fmt --all
@@ -23,6 +23,13 @@ bindings-swift:
 		--out-dir clients/apple/Generated
 	mkdir -p clients/apple/AlkemioAppleKit/Sources/AlkemioFFI
 	cp clients/apple/Generated/alkemio_ffi.swift clients/apple/AlkemioAppleKit/Sources/AlkemioFFI/alkemio_ffi.swift
+
+bindings-swift-check:
+	cargo build -p alkemio-ffi
+	cargo run -p alkemio-ffi --bin uniffi-bindgen -- generate \
+		--library target/debug/libalkemio_ffi.so \
+		--language swift \
+		--out-dir target/uniffi-swift
 
 bindings-kotlin:
 	cargo build -p alkemio-ffi
@@ -53,7 +60,7 @@ bindings-cpp:
 		-o target/cpp-bridge/cpp_smoke
 	./target/cpp-bridge/cpp_smoke
 
-bindings-check: bindings-swift bindings-kotlin bindings-cpp
+bindings-check: bindings-swift-check bindings-kotlin bindings-cpp
 
 design-gen:
 	python3 scripts/gen-design-assets.py --write
@@ -62,4 +69,13 @@ design-check:
 	python3 scripts/check-design-catalogues.py
 	python3 scripts/gen-design-assets.py --check
 
-ci: fmt-check clippy test bindings-check design-check
+collab-conformance:
+	npm --prefix tools/collab-fixtures ci --no-audit --no-fund
+	mkdir -p target/collab-fixtures
+	COLLAB_RUST_FIXTURES="$(CURDIR)/target/collab-fixtures" cargo test -p alkemio-collab --test conformance
+	node tools/collab-fixtures/generate.mjs --verify-rust "$(CURDIR)/target/collab-fixtures"
+
+collab-purity:
+	cargo check -p alkemio-collab --no-default-features
+
+ci: fmt-check clippy test bindings-check design-check collab-purity
