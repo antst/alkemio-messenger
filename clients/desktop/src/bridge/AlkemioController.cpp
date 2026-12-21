@@ -141,18 +141,34 @@ AlkemioController::AlkemioController(std::unique_ptr<AlkemioBackend> backend,
             !m_callMediaConnected || !m_mediaDevices.usingExternalAudioDevices()) {
             return;
         }
-        const QString inId = m_mediaDevices.selectedAudioInputId();
+        const QString inId = m_mediaDevices.effectiveAudioInputId();
         if (!inId.isEmpty()) {
             m_backend->setCallMediaAudioInput(inId, [](BackendResult<Unit>) {});
         }
-        const QString outId = m_mediaDevices.selectedAudioOutputId();
+        const QString outId = m_mediaDevices.effectiveAudioOutputId();
         if (!outId.isEmpty()) {
             m_backend->setCallMediaAudioOutput(outId, [](BackendResult<Unit>) {});
         }
     });
+    connect(&m_mediaDevices, &alkemio::platform::MediaDeviceManager::osAudioDevicesChanged, this, [this]() {
+        if (!m_callSession.active || !m_backend || m_backend->isSimulatedCallsBackend() ||
+            !m_callMediaConnected) {
+            return;
+        }
+        const quint64 callGen = m_callGen;
+        QPointer<AlkemioController> self(this);
+        m_backend->listCallMediaAudioDevices(
+            [self, callGen](BackendResult<CallAudioDevicesDto> devRes) {
+                if (!self || callGen != self->m_callGen || !devRes.isOk()) {
+                    return;
+                }
+                self->m_mediaDevices.applyExternalAudioDevices(
+                    devRes.value->inputs, devRes.value->outputs);
+            });
+    });
     connect(&m_mediaDevices, &alkemio::platform::MediaDeviceManager::selectedVideoDeviceChanged, this, [this]() {
         if (m_localCamera.isActive()) {
-            m_localCamera.switchDevice(m_mediaDevices.selectedVideoInputId());
+            m_localCamera.switchDevice(m_mediaDevices.effectiveVideoInputId());
         }
     });
     m_callElapsedTimer.setInterval(1000);
@@ -3795,7 +3811,7 @@ void AlkemioController::startLocalCameraForCall() {
     AlkemioBackend *backendRaw = m_backend.get();
     alkemio::calls::CallVideoHub *hubRaw = &m_callVideoHub;
     m_localCamera.start(
-        m_mediaDevices.selectedVideoInputId(),
+        m_mediaDevices.effectiveVideoInputId(),
         [this, backendRaw, hubRaw](int w, int h, int stride, const std::uint8_t *rgba, std::size_t len) {
             const QString localId = localCallParticipantIdThreadSafe();
             if (!localId.isEmpty()) {
@@ -3845,6 +3861,7 @@ void AlkemioController::setCallElapsedSecondsForDemo(quint64 elapsedSecs) {
 
 void AlkemioController::setPersistLayoutEnabled(bool enabled) {
     m_persistLayout = enabled;
+    m_mediaDevices.setPersistenceEnabled(enabled);
     if (!enabled) {
         m_pendingRestoredFolderId.clear();
         if (m_sidebarWidth != kSidebarDefaultWidth) {
@@ -3858,6 +3875,7 @@ void AlkemioController::loadLayoutSettings(const QString &overrideIniPath) {
     if (!overrideIniPath.isEmpty()) {
         m_layoutSettingsIniPath = overrideIniPath;
     }
+    m_mediaDevices.loadPersistedSelection(m_layoutSettingsIniPath);
     int savedWidth = kSidebarDefaultWidth;
     QString savedFolderId = QStringLiteral("all");
     if (!m_layoutSettingsIniPath.isEmpty()) {
