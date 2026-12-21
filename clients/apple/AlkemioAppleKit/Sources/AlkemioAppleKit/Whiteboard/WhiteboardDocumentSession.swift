@@ -2,9 +2,14 @@ import AlkemioFFI
 import CoreGraphics
 import Foundation
 import ImageIO
+import Observation
 import SwiftUI
 
-/// Ephemeral floating emoji reaction overlay item (`BoardEffect.reaction`).
+#if os(iOS)
+import UIKit
+#endif
+
+/// Transient floating emoji reaction shown on the whiteboard canvas (`BoardEffect.reaction`).
 public struct WhiteboardFloatingReaction: Identifiable, Equatable, Sendable {
     public let id: UUID
     public let emoji: String
@@ -12,7 +17,6 @@ public struct WhiteboardFloatingReaction: Identifiable, Equatable, Sendable {
     public let y: Double
     public let senderName: String
     public let color: String
-    public let createdAt: Date
 
     public init(
         id: UUID = UUID(),
@@ -20,8 +24,7 @@ public struct WhiteboardFloatingReaction: Identifiable, Equatable, Sendable {
         x: Double,
         y: Double,
         senderName: String,
-        color: String,
-        createdAt: Date = Date()
+        color: String
     ) {
         self.id = id
         self.emoji = emoji
@@ -29,14 +32,14 @@ public struct WhiteboardFloatingReaction: Identifiable, Equatable, Sendable {
         self.y = y
         self.senderName = senderName
         self.color = color
-        self.createdAt = createdAt
     }
 }
 
-/// Unified `@MainActor @Observable` session controller for a native read-only Whiteboard viewer
-/// (`WP-COLLAB-2b`).
+/// `@MainActor` session controller for a native Alkemio Whiteboard (`WP-COLLAB-2b` & `WP-COLLAB-3b`).
 ///
-/// Design invariants:
+/// - Device-class intent rule (`ADR-0014`): macOS and iPadOS (`userInterfaceIdiom == .pad`) open with
+///   `DocumentIntent.edit` (remaining editable even in narrow iPad Split View); iPhone (`userInterfaceIdiom == .phone`)
+///   strictly opens with `DocumentIntent.view`.
 /// - Pan & zoom live 100% in the local `camera` (`AKDLRenderer.Camera`); viewport notifications
 ///   to Rust (`setViewport`) are throttled to <= 100 ms so camera motion stays 60/120 fps.
 /// - Incremental `takeFrame(sinceRev:)` maintains a retained map of `BoardDrawItem`s and pre-decoded
@@ -45,7 +48,17 @@ public struct WhiteboardFloatingReaction: Identifiable, Equatable, Sendable {
 @MainActor
 @Observable
 public final class WhiteboardDocumentSession {
+    /// Device-class default intent (`ADR-0014`): `.edit` on macOS & iPadOS, strictly `.view` on iPhone.
+    public static var defaultDeviceIntent: DocumentIntent {
+        #if os(macOS)
+        return .edit
+        #else
+        return UIDevice.current.userInterfaceIdiom == .pad ? .edit : .view
+        #endif
+    }
+
     public let documentId: String
+    public let requestedIntent: DocumentIntent
     public private(set) var sessionId: String?
     public var info: FfiDocumentInfo?
     public var fallbackTitle: String
@@ -56,6 +69,8 @@ public final class WhiteboardDocumentSession {
     public var sceneBounds: BoardRect?
     public var frames: [BoardFrameInfo] = []
     public var overlay: BoardOverlay?
+    public var ui: BoardUiState?
+    public var textEdit: BoardTextEditRequest?
     public var floatingReactions: [WhiteboardFloatingReaction] = []
 
     /// Retained scene graph updated incrementally from `BoardFrame` deltas.
@@ -76,12 +91,15 @@ public final class WhiteboardDocumentSession {
     public var errorMessage: String?
     public var toastMessage: String?
 
+    @ObservationIgnored private var followedCollaboratorLastName: String?
     @ObservationIgnored private var lastPulledRev: UInt64?
     @ObservationIgnored private var ffiSession: FfiBoardSessionProtocol?
     @ObservationIgnored private var openTask: Task<Void, Never>?
     @ObservationIgnored private var viewportThrottleTask: Task<Void, Never>?
     @ObservationIgnored private var pendingViewportRect: BoardRect?
     @ObservationIgnored private var lastViewportSentAt: Date = .distantPast
+    @ObservationIgnored private var pointerThrottleTask: Task<Void, Never>?
+    @ObservationIgnored private var pendingPointerPoint: BoardPoint?
     @ObservationIgnored private var lastPointerSentAt: Date = .distantPast
     @ObservationIgnored private var inFlightAssetRequests: Set<String> = []
     @ObservationIgnored private var lastViewportSize: CGSize = CGSize(width: 900, height: 640)
@@ -92,33 +110,75 @@ public final class WhiteboardDocumentSession {
 
     public init(
         documentId: String,
+        requestedIntent: DocumentIntent? = nil,
         fallbackTitle: String = ClarityStrings.docKindWhiteboard,
         fallbackUrl: String? = nil,
         info: FfiDocumentInfo? = nil,
-        initialStatus: CollabStatus = CollabStatus(
-            phase: .connecting,
-            save: .unconfirmed,
-            banner: nil,
-            editable: false,
-            viewOnly: true,
-            hasUnsavedEdits: false,
-            users: 0
-        ),
+        initialStatus: CollabStatus? = nil,
         ffiSession: FfiBoardSessionProtocol? = nil,
         openHandler: @escaping (String, DocumentIntent, CollabIdentity) async throws -> FfiBoardSessionProtocol,
         infoHandler: @escaping (String) async throws -> FfiDocumentInfo?,
         identityProvider: @escaping () -> CollabIdentity
     ) {
+        let resolvedIntent = requestedIntent ?? Self.defaultDeviceIntent
         self.documentId = documentId
+        self.requestedIntent = resolvedIntent
         self.fallbackTitle = fallbackTitle
         self.fallbackUrl = fallbackUrl
         self.info = info
-        self.status = initialStatus
+        self.status = initialStatus ?? CollabStatus(
+            phase: .connecting,
+            save: .saved,
+            banner: nil,
+            editable: resolvedIntent == .edit,
+            viewOnly: resolvedIntent == .view,
+            hasUnsavedEdits: false,
+            users: 0
+        )
         self.ffiSession = ffiSession
         self.sessionId = ffiSession?.sessionId()
         self.openHandler = openHandler
         self.infoHandler = infoHandler
         self.identityProvider = identityProvider
+    }
+
+    // MARK: - Derived UI State
+
+    /// True iff this device class requested `.edit` AND the server admitted editable access.
+    public var canEdit: Bool {
+        requestedIntent == .edit && !status.viewOnly && status.editable
+    }
+
+    /// True on iPhone (`requestedIntent == .view`), showing the phone-only view banner.
+    public var isPhoneViewOnly: Bool {
+        requestedIntent == .view
+    }
+
+    public var activeTool: BoardTool {
+        ui?.tool ?? .select
+    }
+
+    public var isDrawingToolActive: Bool {
+        switch activeTool {
+        case .rectangle, .diamond, .ellipse, .arrow, .line, .draw, .text, .frame:
+            return true
+        case .select, .hand, .eraser, .laser:
+            return false
+        }
+    }
+
+    /// Contextual Style Inspector appears ONLY when editable AND elements are selected or a drawing tool is active.
+    public var shouldShowStyleInspector: Bool {
+        canEdit && ((ui?.selectionCount ?? 0) > 0 || isDrawingToolActive)
+    }
+
+    /// Current local camera expressed in Rust's `BoardCamera` wire type (origin = top-left scene coord).
+    public var boardCamera: BoardCamera {
+        let topLeft = camera.viewToScene(.zero)
+        return BoardCamera(
+            origin: BoardPoint(x: topLeft.x, y: topLeft.y),
+            zoom: camera.zoom
+        )
     }
 
     public var displayTitle: String {
@@ -149,9 +209,100 @@ public final class WhiteboardDocumentSession {
         return MemoDocumentSession.bannerPresentation(for: banner)
     }
 
+    /// Calm header status pill matching `MemoDocumentSession` (`Live` -> `"Saved"`, never flickering on routine sync).
+    public var statusPill: MemoStatusPillPresentation {
+        if !canEdit {
+            return MemoStatusPillPresentation(
+                label: ClarityStrings.boardViewOnly,
+                icon: .docViewOnly,
+                tone: .info
+            )
+        }
+        switch status.banner {
+        case .editsNotSaved, .sizeLimit, .contentRefused, .accessChangedWithLocalEdits, .documentDeleted, .unavailable:
+            return MemoStatusPillPresentation(
+                label: ClarityStrings.docStatusProblem,
+                icon: .docSaveDelayed,
+                tone: .danger
+            )
+        default:
+            break
+        }
+        switch status.phase {
+        case .connecting:
+            return MemoStatusPillPresentation(
+                label: ClarityStrings.docStatusConnecting,
+                icon: .docSaving,
+                tone: .info
+            )
+        case .loading:
+            return MemoStatusPillPresentation(
+                label: ClarityStrings.docStatusLoading,
+                icon: .docSaving,
+                tone: .info
+            )
+        case .reconnecting:
+            return MemoStatusPillPresentation(
+                label: ClarityStrings.docStatusReconnecting,
+                icon: .docOffline,
+                tone: .warning
+            )
+        case .offline:
+            return MemoStatusPillPresentation(
+                label: ClarityStrings.docStatusOffline,
+                icon: .docOffline,
+                tone: .warning
+            )
+        case .draining:
+            return MemoStatusPillPresentation(
+                label: ClarityStrings.docStatusSaving,
+                icon: .docSaving,
+                tone: .info
+            )
+        case .ended, .closed:
+            return MemoStatusPillPresentation(
+                label: ClarityStrings.docStatusProblem,
+                icon: .docSaveDelayed,
+                tone: .danger
+            )
+        case .live:
+            switch status.save {
+            case .saved, .saving:
+                return MemoStatusPillPresentation(
+                    label: ClarityStrings.docStatusSaved,
+                    icon: .docSaved,
+                    tone: .info
+                )
+            case .delayed:
+                return MemoStatusPillPresentation(
+                    label: ClarityStrings.docStatusSaveDelayed,
+                    icon: .docSaveDelayed,
+                    tone: .warning
+                )
+            case .unconfirmed:
+                return MemoStatusPillPresentation(
+                    label: ClarityStrings.docStatusProblem,
+                    icon: .docSaveDelayed,
+                    tone: .danger
+                )
+            }
+        }
+    }
+
+    /// Instant close with background drain is the default; confirm ONLY on unsaveable error states.
+    public var requiresCloseConfirmation: Bool {
+        guard canEdit && status.hasUnsavedEdits else { return false }
+        switch status.banner {
+        case .editsNotSaved, .sizeLimit, .contentRefused, .accessChangedWithLocalEdits:
+            return true
+        default:
+            return false
+        }
+    }
+
     public var followedCollaboratorName: String? {
         guard let fid = followedClientId else { return nil }
-        return overlay?.cursors.first(where: { $0.clientId == fid })?.displayName
+        return overlay?.cursors.first(where: { $0.clientId == fid })?.displayName ?? followedCollaboratorLastName
     }
 
     // MARK: - Lifecycle
@@ -171,7 +322,7 @@ public final class WhiteboardDocumentSession {
             }
             do {
                 let identity = self.identityProvider()
-                let session = try await self.openHandler(self.documentId, .view, identity)
+                let session = try await self.openHandler(self.documentId, self.requestedIntent, identity)
                 guard !self.isClosed else {
                     try? session.closeWindow()
                     return
@@ -248,15 +399,26 @@ public final class WhiteboardDocumentSession {
         sceneBounds = frame.sceneBounds
         frames = frame.frames
         overlay = frame.overlay
+        if let nextUi = frame.ui {
+            ui = nextUi
+        }
+        textEdit = frame.textEdit
 
-        // Clear follow & show Follow Ended notice if followed user disconnected
-        if let fid = followedClientId,
-           let cursors = frame.overlay?.cursors,
-           !cursors.contains(where: { $0.clientId == fid })
-        {
-            followedClientId = nil
-            try? ffiSession?.follow(id: nil)
-            showTransientToast(ClarityStrings.boardFollowEnded)
+        // Update cached followed peer name, or clear follow & show Follow Ended notice if peer left.
+        if let fid = followedClientId {
+            if let cursor = frame.overlay?.cursors.first(where: { $0.clientId == fid }) {
+                if !cursor.displayName.isEmpty {
+                    followedCollaboratorLastName = cursor.displayName
+                }
+            } else if frame.overlay != nil {
+                let departedName = followedCollaboratorLastName ?? ClarityStrings.docKindWhiteboard
+                followedClientId = nil
+                followedCollaboratorLastName = nil
+                try? ffiSession?.follow(id: nil)
+                showTransientToast(
+                    ClarityStrings.boardFollowEnded.replacingOccurrences(of: "{name}", with: departedName)
+                )
+            }
         }
 
         if let req = frame.cameraRequest {
@@ -296,6 +458,99 @@ public final class WhiteboardDocumentSession {
         }
 
         renderRevision &+= 1
+    }
+
+    // MARK: - Interactive Editing (Pointer Batch, Commands, Text, Images, Reactions & Timer)
+
+    public func sendPointerBatch(_ samples: [BoardPointerSample]) {
+        guard canEdit, !samples.isEmpty, let ffiSession else { return }
+        if followedClientId != nil && samples.contains(where: { $0.phase == .down }) {
+            stopFollowing()
+        }
+        try? ffiSession.pointerBatch(samples: samples, camera: boardCamera)
+        refreshFromSession()
+    }
+
+    public func sendCommand(_ command: BoardCommand) {
+        guard canEdit, let ffiSession else { return }
+        try? ffiSession.command(command: command)
+        refreshFromSession()
+    }
+
+    public func commitTextEdit(elementId: String, text: String) {
+        sendCommand(.commitTextEdit(elementId: elementId, text: text))
+    }
+
+    public func cancelTextEdit() {
+        sendCommand(.cancelTextEdit)
+    }
+
+    public func sendReaction(emoji: String, scenePoint: BoardPoint? = nil) {
+        guard let ffiSession else { return }
+        let pt: BoardPoint
+        if let scenePoint {
+            pt = scenePoint
+        } else {
+            let vis = camera.visibleSceneRect(viewSize: lastViewportSize)
+            pt = BoardPoint(x: vis.midX, y: vis.midY)
+        }
+        try? ffiSession.sendReaction(emoji: emoji, x: pt.x, y: pt.y)
+        refreshFromSession()
+    }
+
+    public func startTimer(durationSecs: UInt32) {
+        guard let ffiSession else { return }
+        try? ffiSession.startTimer(durationSecs: durationSecs)
+        refreshFromSession()
+    }
+
+    public func cancelTimer() {
+        guard let ffiSession else { return }
+        try? ffiSession.cancelTimer()
+        refreshFromSession()
+    }
+
+    public func uploadBoardImage(
+        filename: String,
+        mimeType: String,
+        data: Data,
+        width: Double,
+        height: Double,
+        at scenePoint: BoardPoint? = nil
+    ) async -> String? {
+        guard canEdit, let ffiSession else { return nil }
+        let vis = camera.visibleSceneRect(viewSize: lastViewportSize)
+        let targetW = max(24, min(width, 480))
+        let scale = width > 0 ? targetW / width : 1.0
+        let targetH = max(24, height * scale)
+        let origin = scenePoint ?? BoardPoint(x: vis.midX - targetW * 0.5, y: vis.midY - targetH * 0.5)
+        let input = BoardImageUpload(
+            filename: filename,
+            mimeType: mimeType,
+            bytes: data,
+            x: origin.x,
+            y: origin.y,
+            width: targetW,
+            height: targetH
+        )
+        do {
+            let elementId = try await ffiSession.uploadBoardImage(input: input)
+            refreshFromSession()
+            return elementId
+        } catch {
+            showTransientToast(ClarityStrings.boardImageFailed)
+            return nil
+        }
+    }
+
+    public func exportExcalidrawJson() async -> String? {
+        guard let ffiSession else { return nil }
+        do {
+            return try await ffiSession.exportExcalidrawJson()
+        } catch {
+            showTransientToast(ClarityStrings.docExportFailed)
+            return nil
+        }
     }
 
     // MARK: - Asset Resolution (Off-Main-Thread Decode)
@@ -475,6 +730,11 @@ public final class WhiteboardDocumentSession {
 
     public func follow(clientId: UInt64?) {
         followedClientId = clientId
+        if let clientId {
+            followedCollaboratorLastName = overlay?.cursors.first(where: { $0.clientId == clientId })?.displayName
+        } else {
+            followedCollaboratorLastName = nil
+        }
         try? ffiSession?.follow(id: clientId)
         refreshFromSession()
     }
@@ -483,13 +743,33 @@ public final class WhiteboardDocumentSession {
         follow(clientId: nil)
     }
 
+    /// Sends hover pointer updates throttled to <= 50 ms WITH a trailing send so the final resting
+    /// cursor position is always delivered. Passing `nil` clears the pointer immediately.
     public func updatePointer(scenePoint: BoardPoint?) {
         if let scenePoint {
             let now = Date()
-            guard now.timeIntervalSince(lastPointerSentAt) >= 0.05 else { return }
-            lastPointerSentAt = now
-            try? ffiSession?.setPointer(point: scenePoint, button: .up, tool: .pointer)
+            if now.timeIntervalSince(lastPointerSentAt) >= 0.05 {
+                lastPointerSentAt = now
+                pendingPointerPoint = nil
+                try? ffiSession?.setPointer(point: scenePoint, button: .up, tool: .pointer)
+                return
+            }
+            pendingPointerPoint = scenePoint
+            guard pointerThrottleTask == nil else { return }
+            pointerThrottleTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: 50_000_000)
+                guard let self, !self.isClosed else { return }
+                self.pointerThrottleTask = nil
+                if let pending = self.pendingPointerPoint {
+                    self.pendingPointerPoint = nil
+                    self.lastPointerSentAt = Date()
+                    try? self.ffiSession?.setPointer(point: pending, button: .up, tool: .pointer)
+                }
+            }
         } else {
+            pointerThrottleTask?.cancel()
+            pointerThrottleTask = nil
+            pendingPointerPoint = nil
             lastPointerSentAt = .distantPast
             try? ffiSession?.setPointer(point: nil, button: .up, tool: .pointer)
         }
@@ -509,7 +789,7 @@ public final class WhiteboardDocumentSession {
         do {
             return try ffiSession.exportSvg(id: frameId)
         } catch {
-            toastMessage = ClarityStrings.docExportFailed
+            showTransientToast(ClarityStrings.docExportFailed)
             return nil
         }
     }
@@ -519,7 +799,7 @@ public final class WhiteboardDocumentSession {
         do {
             return try await ffiSession.exportPdf(id: frameId)
         } catch {
-            toastMessage = ClarityStrings.docExportFailed
+            showTransientToast(ClarityStrings.docExportFailed)
             return nil
         }
     }
@@ -536,6 +816,8 @@ public final class WhiteboardDocumentSession {
         openTask = nil
         viewportThrottleTask?.cancel()
         viewportThrottleTask = nil
+        pointerThrottleTask?.cancel()
+        pointerThrottleTask = nil
         try? ffiSession?.closeWindow()
         ffiSession = nil
     }

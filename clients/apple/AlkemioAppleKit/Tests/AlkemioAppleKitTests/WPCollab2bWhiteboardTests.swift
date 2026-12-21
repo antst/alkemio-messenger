@@ -65,6 +65,13 @@ private final class InMemoryBoardSessionMock: FfiBoardSessionProtocol, @unchecke
     func park() throws { parkCount += 1 }
     func retry() throws {}
     func closeWindow() throws { closeCount += 1 }
+    func pointerBatch(samples: [BoardPointerSample], camera: BoardCamera) throws {}
+    func command(command: BoardCommand) throws {}
+    func sendReaction(emoji: String, x: Double, y: Double) throws {}
+    func startTimer(durationSecs: UInt32) throws {}
+    func cancelTimer() throws {}
+    func uploadBoardImage(input: BoardImageUpload) async throws -> String { "img-1" }
+    func exportExcalidrawJson() async throws -> String { "{}" }
 }
 
 @MainActor
@@ -266,7 +273,10 @@ final class WPCollab2bWhiteboardTests: XCTestCase {
         mock.queuedFrames.append(peerLeftFrame)
         session.refreshFromSession()
         XCTAssertNil(session.followedClientId)
-        XCTAssertEqual(session.toastMessage, ClarityStrings.boardFollowEnded)
+        XCTAssertEqual(
+            session.toastMessage,
+            ClarityStrings.boardFollowEnded.replacingOccurrences(of: "{name}", with: "Sofia Lind")
+        )
 
         // browserUrl rejects hostless URLs
         let hostlessSession = WhiteboardDocumentSession(

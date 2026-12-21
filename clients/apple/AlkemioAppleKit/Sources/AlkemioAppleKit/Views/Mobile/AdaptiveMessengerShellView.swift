@@ -205,7 +205,7 @@ public struct AdaptiveMessengerShellView: View {
         ) { target in
             WhiteboardWindowView(
                 session: store.whiteboardSession(for: target.id),
-                isCompactPhone: horizontalSizeClass == .compact,
+                isCompactPhone: WhiteboardDocumentSession.defaultDeviceIntent == .view,
                 onClose: { store.closeWhiteboardSession(documentId: target.id) }
             )
         }

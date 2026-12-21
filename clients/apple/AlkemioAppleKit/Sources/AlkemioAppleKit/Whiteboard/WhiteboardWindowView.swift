@@ -1,4 +1,5 @@
 import AlkemioFFI
+import ImageIO
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -8,27 +9,39 @@ import AppKit
 import UIKit
 #endif
 
-/// Native Clarity Pop-Out Whiteboard Window (macOS) & Full-Screen Viewer (iOS/iPadOS) (`WP-COLLAB-2b`).
+/// Native Clarity Whiteboard Window & Full-Screen Viewer/Editor (`WP-COLLAB-2b` & `WP-COLLAB-3b`).
 ///
-/// Layout invariants:
-/// - Single 52 pt Clarity header (Back on iOS, Whiteboard icon + title/context, `"View only"` pill,
-///   Presence avatars with Follow Presenter, Frames jumper popover, `⋯` Export/Actions menu).
-/// - Full-bleed Core Graphics AKDL v1/v2 canvas with local smooth pan/zoom camera.
-/// - Floating Zoom HUD (`-`, `100%`, `+`, `Zoom to Fit`, and `"Scroll back to content"` when offscreen).
-/// - `scope: "board"` viewer keyboard shortcuts (`⌘+`, `⌘-`, `⌘0`, `⇧1`, `PageDown`/`PageUp` frames).
+/// - macOS: Pop-out window (`WindowGroup(id: "whiteboard", for: String.self)`) with single 52 pt header,
+///   floating Tool Palette centered 8 pt below header, contextual left Style Inspector, and `scope: "board"` shortcuts.
+/// - iPadOS: Full-screen editable viewer/editor with Apple Pencil support (stays editable even in Split View).
+/// - iPhone: Strictly view-only (`isPhoneViewOnly == true`) with phone hint banner and zero edit chrome.
 public struct WhiteboardWindowView: View {
     @Bindable public var session: WhiteboardDocumentSession
+    public let isCompactPhone: Bool
     public let onClose: (() -> Void)?
-    private let isCompactPhone: Bool
 
-    @Environment(\.openURL) private var openURL
-    @Environment(\.dismiss) private var dismiss
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.openURL) private var openURL
     @State private var showPresencePopover: Bool = false
+    @State private var showReactionsPopover: Bool = false
+    @State private var showTimerPopover: Bool = false
     @State private var showFramesPopover: Bool = false
     @State private var showOverflowMenu: Bool = false
-    @State private var isExportingPdf: Bool = false
-    @State private var canvasSize: CGSize = CGSize(width: 900, height: 640)
+    @State private var showImageFileImporter: Bool = false
+    @State private var isExporting: Bool = false
+    @State private var viewportSize: CGSize = CGSize(width: 900, height: 640)
+
+    #if !os(macOS)
+    @State private var shareFileURL: URL?
+    #endif
+
+    private static let reactionEmojis = ["👍", "❤️", "🎉", "🚀", "👀", "🔥"]
+    private static let timerPresets: [(label: String, seconds: UInt32)] = [
+        ("1 min", 60),
+        ("3 min", 180),
+        ("5 min", 300),
+        ("10 min", 600),
+    ]
 
     public init(
         session: WhiteboardDocumentSession,
@@ -42,60 +55,84 @@ public struct WhiteboardWindowView: View {
 
     public var body: some View {
         VStack(spacing: 0) {
-            boardHeader
-            Rectangle()
-                .fill(ClarityTokens.Colors.separator)
-                .frame(height: 1)
+            headerBar
+            Divider()
 
-            if isCompactPhone {
-                HStack(spacing: ClarityTokens.Space.s8) {
-                    ClarityIconView(.docViewOnly, size: 13.5, lineWidth: 1.75)
+            // Compact phone view-only hint banner (`board.view_only_phone`)
+            if isCompactPhone || session.isPhoneViewOnly {
+                HStack(spacing: 8) {
+                    ClarityIconView(.docViewOnly, size: 14, lineWidth: 1.75)
                         .foregroundStyle(ClarityTokens.Colors.accent)
                     Text(ClarityStrings.boardViewOnlyPhone)
-                        .font(ClarityTokens.Typography.caption.font)
+                        .font(ClarityTokens.Typography.caption.font.weight(.medium))
                         .foregroundStyle(ClarityTokens.Colors.textSecondary)
-                        .lineLimit(2)
-                    Spacer(minLength: 4)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 0)
                 }
-                .padding(.horizontal, ClarityTokens.Space.s12)
-                .padding(.vertical, 6)
-                .background(ClarityTokens.Colors.surfaceSidebar)
-                Rectangle()
-                    .fill(ClarityTokens.Colors.separator)
-                    .frame(height: 1)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 7)
+                .background(ClarityTokens.Colors.surfaceRaised)
+                Divider()
             }
 
             if let banner = session.activeBanner {
-                inlineBanner(banner)
-                Rectangle()
-                    .fill(ClarityTokens.Colors.separator)
-                    .frame(height: 1)
+                statusBanner(banner)
+                Divider()
             }
 
+            // Canvas + Floating Tool Palette + Contextual Style Inspector + Zoom HUD
             GeometryReader { geo in
                 ZStack {
                     WhiteboardCanvasView(session: session)
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
 
-                    if session.isOpening && session.itemOrder.isEmpty {
-                        HStack(spacing: ClarityTokens.Space.s8) {
-                            ProgressView().controlSize(.small)
-                            Text(ClarityStrings.docOpening)
-                                .font(ClarityTokens.Typography.secondary.font)
-                                .foregroundStyle(ClarityTokens.Colors.textSecondary)
+                    // Single floating Tool Palette centered 8 pt below the 52 pt header (matches Memo palette!)
+                    if session.canEdit {
+                        VStack {
+                            floatingToolPalette
+                                .padding(.top, 8)
+                            Spacer()
                         }
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 10)
-                        .background(ClarityTokens.Colors.surfaceOverlay, in: Capsule(style: .circular))
-                        .overlay(Capsule(style: .circular).strokeBorder(ClarityTokens.Colors.separator, lineWidth: 1))
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
                     }
 
-                    // Top-center Following pill
-                    if let followedName = session.followedCollaboratorName {
+                    // Contextual floating Style Inspector on leading edge (only when selection or drawing tool active)
+                    if session.shouldShowStyleInspector {
+                        HStack {
+                            WhiteboardStyleInspectorView(session: session)
+                                .padding(.leading, 12)
+                                .padding(.top, 56)
+                            Spacer()
+                        }
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                    }
+
+                    // Connecting / Loading overlay
+                    if session.status.phase == .connecting || session.status.phase == .loading {
+                        VStack(spacing: 10) {
+                            ProgressView()
+                                .controlSize(.regular)
+                            Text(
+                                session.status.phase == .loading
+                                    ? ClarityStrings.docStatusLoading
+                                    : ClarityStrings.docStatusConnecting
+                            )
+                            .font(ClarityTokens.Typography.caption.font)
+                            .foregroundStyle(ClarityTokens.Colors.textSecondary)
+                        }
+                        .padding(.horizontal, 20)
+                        .padding(.vertical, 14)
+                        .background(ClarityTokens.Colors.surfaceOverlay, in: RoundedRectangle(cornerRadius: ClarityTokens.Radius.r10, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: ClarityTokens.Radius.r10, style: .continuous)
+                                .strokeBorder(ClarityTokens.Colors.separator, lineWidth: 1)
+                        )
+                        .shadow(color: ClarityTokens.Elevation.e1.color, radius: ClarityTokens.Elevation.e1.radius, x: 0, y: 2)
+                    }
+
+                    // Following pill (top-center, below tool palette if editable)
+                    if let followedName = session.followedCollaboratorName, !followedName.isEmpty {
                         VStack {
-                            HStack(spacing: ClarityTokens.Space.s8) {
-                                ClarityIconView(.docFollow, size: 13.5, lineWidth: 1.75)
-                                    .foregroundStyle(ClarityTokens.Colors.accent)
+                            HStack(spacing: 8) {
                                 Text(ClarityStrings.boardFollowing.replacingOccurrences(of: "{name}", with: followedName))
                                     .font(ClarityTokens.Typography.caption.font.weight(.semibold))
                                     .foregroundStyle(ClarityTokens.Colors.textPrimary)
@@ -109,118 +146,129 @@ public struct WhiteboardWindowView: View {
                             .padding(.horizontal, 12)
                             .padding(.vertical, 6)
                             .background(ClarityTokens.Colors.surfaceOverlay, in: Capsule(style: .circular))
-                            .overlay(Capsule(style: .circular).strokeBorder(ClarityTokens.Colors.separator, lineWidth: 1))
+                            .overlay(
+                                Capsule(style: .circular)
+                                    .strokeBorder(ClarityTokens.Colors.accent.opacity(0.45), lineWidth: 1)
+                            )
                             .shadow(color: ClarityTokens.Elevation.e1.color, radius: ClarityTokens.Elevation.e1.radius, x: 0, y: 2)
-                            .padding(.top, 12)
+                            .padding(.top, session.canEdit ? 56 : 12)
                             Spacer()
                         }
                     }
 
-                    // Bottom floating HUD: "Scroll back to content" + Zoom controls
+                    // Bottom-left: Scroll back to content pill (when offscreen) + transient toast
                     VStack {
                         Spacer()
-                        HStack(alignment: .bottom, spacing: ClarityTokens.Space.s12) {
-                            if session.isContentOffscreen(viewportSize: geo.size) {
-                                Button {
-                                    session.fitToScene(viewportSize: geo.size)
-                                } label: {
-                                    HStack(spacing: 6) {
-                                        ClarityIconView(.mediaMaximize, size: 14, lineWidth: 1.8)
-                                        Text(ClarityStrings.boardScrollToContent)
-                                            .font(ClarityTokens.Typography.caption.font.weight(.semibold))
-                                    }
-                                    .foregroundStyle(ClarityTokens.Colors.textOnAccent)
-                                    .padding(.horizontal, 12)
-                                    .padding(.vertical, 7)
-                                    .background(ClarityTokens.Colors.accent, in: Capsule(style: .circular))
-                                    .shadow(color: ClarityTokens.Elevation.e1.color, radius: ClarityTokens.Elevation.e1.radius, x: 0, y: 2)
+                        HStack(alignment: .bottom) {
+                            VStack(alignment: .leading, spacing: 8) {
+                                if let toast = session.toastMessage {
+                                    Text(toast)
+                                        .font(ClarityTokens.Typography.caption.font.weight(.medium))
+                                        .foregroundStyle(ClarityTokens.Colors.textPrimary)
+                                        .padding(.horizontal, 12)
+                                        .padding(.vertical, 7)
+                                        .background(ClarityTokens.Colors.surfaceOverlay, in: Capsule(style: .circular))
+                                        .overlay(
+                                            Capsule(style: .circular)
+                                                .strokeBorder(ClarityTokens.Colors.separator, lineWidth: 1)
+                                        )
+                                        .shadow(color: ClarityTokens.Elevation.e1.color, radius: ClarityTokens.Elevation.e1.radius, x: 0, y: 2)
+                                        .onTapGesture { session.toastMessage = nil }
                                 }
-                                .buttonStyle(.plain)
+
+                                if session.isContentOffscreen(viewportSize: geo.size) {
+                                    Button {
+                                        session.fitToScene(viewportSize: geo.size)
+                                    } label: {
+                                        HStack(spacing: 6) {
+                                            ClarityIconView(.mediaMaximize, size: 13, lineWidth: 1.8)
+                                            Text("Scroll back to content")
+                                                .font(ClarityTokens.Typography.caption.font.weight(.medium))
+                                        }
+                                        .foregroundStyle(ClarityTokens.Colors.textPrimary)
+                                        .padding(.horizontal, 12)
+                                        .padding(.vertical, 7)
+                                        .background(ClarityTokens.Colors.surfaceOverlay, in: Capsule(style: .circular))
+                                        .overlay(
+                                            Capsule(style: .circular)
+                                                .strokeBorder(ClarityTokens.Colors.separator, lineWidth: 1)
+                                        )
+                                        .shadow(color: ClarityTokens.Elevation.e1.color, radius: ClarityTokens.Elevation.e1.radius, x: 0, y: 2)
+                                    }
+                                    .buttonStyle(.plain)
+                                }
                             }
-
                             Spacer()
-
-                            zoomHud(viewportSize: geo.size)
+                            zoomHUD(viewportSize: geo.size)
                         }
-                        .padding(ClarityTokens.Space.s16)
-                    }
-
-                    if let toast = session.toastMessage {
-                        VStack {
-                            Spacer()
-                            Text(toast)
-                                .font(ClarityTokens.Typography.caption.font.weight(.medium))
-                                .foregroundStyle(ClarityTokens.Colors.textPrimary)
-                                .padding(.horizontal, 12)
-                                .padding(.vertical, 7)
-                                .background(ClarityTokens.Colors.surfaceOverlay, in: Capsule(style: .circular))
-                                .overlay(Capsule(style: .circular).strokeBorder(ClarityTokens.Colors.separator, lineWidth: 1))
-                                .padding(.bottom, 64)
-                                .onTapGesture { session.toastMessage = nil }
-                        }
+                        .padding(14)
                     }
                 }
-                .onAppear { canvasSize = geo.size }
-                .onChange(of: geo.size) { _, next in canvasSize = next }
+                .onAppear { viewportSize = geo.size }
+                .onChange(of: geo.size) { _, next in viewportSize = next }
             }
         }
         .background(ClarityTokens.Colors.surfaceCanvas)
+        .onAppear {
+            session.ensureOpened()
+        }
+        .fileImporter(
+            isPresented: $showImageFileImporter,
+            allowedContentTypes: [.image],
+            allowsMultipleSelection: false
+        ) { result in
+            if case let .success(urls) = result, let url = urls.first {
+                handleImportedImageURL(url)
+            }
+        }
         #if os(macOS)
         .background(
             WhiteboardWindowHelper(
-                onWillClose: {
+                session: session,
+                onTriggerImagePicker: { triggerImagePicker() },
+                onCloseApproved: {
                     session.closeWindowNow()
                     onClose?()
-                },
-                onZoomIn: { session.zoomBy(factor: 1.25, viewportSize: canvasSize) },
-                onZoomOut: { session.zoomBy(factor: 0.8, viewportSize: canvasSize) },
-                onResetZoom: { session.resetZoom(viewportSize: canvasSize) },
-                onZoomFit: { session.fitToScene(viewportSize: canvasSize) },
-                onNextFrame: { session.nextFrame(viewportSize: canvasSize) },
-                onPrevFrame: { session.previousFrame(viewportSize: canvasSize) }
+                }
             )
         )
-        #endif
-        .task(id: session.documentId) {
-            session.ensureOpened()
-        }
-        .onDisappear {
-            if !session.isClosed {
-                session.closeWindowNow()
-                onClose?()
+        #else
+        .sheet(isPresented: Binding(get: { shareFileURL != nil }, set: { if !$0 { shareFileURL = nil } })) {
+            if let url = shareFileURL {
+                WhiteboardActivityShareSheet(items: [url])
             }
         }
+        #endif
     }
 
     // MARK: - 52 pt Clarity Header
 
-    private var boardHeader: some View {
-        HStack(spacing: ClarityTokens.Space.s12) {
-            #if os(iOS)
-            Button {
-                session.closeWindowNow()
-                onClose?()
-                dismiss()
-            } label: {
-                ClarityIconView(.actionClose, size: 17, lineWidth: 1.9)
-                    .foregroundStyle(ClarityTokens.Colors.textSecondary)
-                    .frame(width: 44, height: 44)
-                    .contentShape(Rectangle())
+    private var headerBar: some View {
+        HStack(spacing: 10) {
+            if let onClose {
+                Button {
+                    session.closeWindowNow()
+                    onClose()
+                } label: {
+                    ClarityIconView(.actionChevronLeft, size: 18, lineWidth: 2)
+                        .foregroundStyle(ClarityTokens.Colors.textPrimary)
+                        .frame(width: 30, height: 30)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Back")
             }
-            .buttonStyle(.plain)
-            .accessibilityLabel("Close")
-            #endif
 
-            ClarityIconView(.docWhiteboard, size: 18, lineWidth: 1.75)
+            ClarityIconView(.docWhiteboard, size: 17, lineWidth: 1.75)
                 .foregroundStyle(ClarityTokens.Colors.accent)
 
             VStack(alignment: .leading, spacing: 1) {
                 Text(session.displayTitle)
-                    .font(ClarityTokens.Typography.rowTitle.font.weight(.semibold))
+                    .font(ClarityTokens.Typography.body.font.weight(.semibold))
                     .foregroundStyle(ClarityTokens.Colors.textPrimary)
                     .lineLimit(1)
                 Text(session.contextLine)
-                    .font(ClarityTokens.Typography.badge.font)
+                    .font(ClarityTokens.Typography.caption.font)
                     .foregroundStyle(ClarityTokens.Colors.textSecondary)
                     .lineLimit(1)
             }
@@ -263,19 +311,66 @@ public struct WhiteboardWindowView: View {
                 )
             }
 
-            // View-only pill (compact single-line)
+            // Calm Status Pill (`Saved`, `View only`, `Offline`, etc.)
             if !isCompactPhone {
+                let pill = session.statusPill
                 HStack(spacing: 5) {
-                    ClarityIconView(.docViewOnly, size: 13, lineWidth: 1.75)
-                    Text(ClarityStrings.boardViewOnly)
+                    ClarityIconView(pill.icon, size: 13, lineWidth: 1.75)
+                    Text(pill.label)
                         .font(ClarityTokens.Typography.badge.font.weight(.medium))
                         .lineLimit(1)
                 }
                 .fixedSize()
-                .foregroundStyle(ClarityTokens.Colors.textSecondary)
+                .foregroundStyle(pillForeground(pill.tone))
                 .padding(.horizontal, 9)
                 .padding(.vertical, 4)
                 .background(ClarityTokens.Colors.surfaceRaised, in: Capsule(style: .circular))
+            }
+
+            // Reactions popover button
+            if !isCompactPhone {
+                Button {
+                    showReactionsPopover.toggle()
+                } label: {
+                    ClarityIconView(.boardReaction, size: 15, lineWidth: 1.75)
+                        .foregroundStyle(
+                            showReactionsPopover ? ClarityTokens.Colors.accent : ClarityTokens.Colors.textSecondary
+                        )
+                        .frame(width: 28, height: 28)
+                        .background(
+                            showReactionsPopover ? ClarityTokens.Colors.surfaceSelected : Color.clear,
+                            in: RoundedRectangle(cornerRadius: ClarityTokens.Radius.r6, style: .continuous)
+                        )
+                }
+                .buttonStyle(.plain)
+                .popover(isPresented: $showReactionsPopover, arrowEdge: .bottom) {
+                    reactionsPopover
+                }
+                .help(ClarityStrings.boardReactions)
+                .accessibilityLabel(ClarityStrings.boardReactions)
+
+                // Timer popover button
+                Button {
+                    showTimerPopover.toggle()
+                } label: {
+                    ClarityIconView(.boardTimer, size: 15, lineWidth: 1.75)
+                        .foregroundStyle(
+                            (showTimerPopover || session.overlay?.timer != nil)
+                                ? ClarityTokens.Colors.accent
+                                : ClarityTokens.Colors.textSecondary
+                        )
+                        .frame(width: 28, height: 28)
+                        .background(
+                            showTimerPopover ? ClarityTokens.Colors.surfaceSelected : Color.clear,
+                            in: RoundedRectangle(cornerRadius: ClarityTokens.Radius.r6, style: .continuous)
+                        )
+                }
+                .buttonStyle(.plain)
+                .popover(isPresented: $showTimerPopover, arrowEdge: .bottom) {
+                    timerPopover
+                }
+                .help(ClarityStrings.boardTimer)
+                .accessibilityLabel(ClarityStrings.boardTimer)
             }
 
             // Frames jumper button
@@ -318,272 +413,551 @@ public struct WhiteboardWindowView: View {
                     .foregroundStyle(
                         showOverflowMenu ? ClarityTokens.Colors.accent : ClarityTokens.Colors.textSecondary
                     )
-                    .frame(width: isCompactPhone ? 36 : 28, height: isCompactPhone ? 36 : 28)
+                    .frame(width: 30, height: 30)
                     .background(
                         showOverflowMenu ? ClarityTokens.Colors.surfaceSelected : Color.clear,
                         in: RoundedRectangle(cornerRadius: ClarityTokens.Radius.r6, style: .continuous)
                     )
-                    .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .popover(isPresented: $showOverflowMenu, arrowEdge: .bottom) {
                 overflowMenuPopover
             }
-            .accessibilityLabel("More actions")
+            .accessibilityLabel(ClarityStrings.boardStyleMore)
         }
-        .padding(.horizontal, isCompactPhone ? ClarityTokens.Space.s12 : ClarityTokens.Space.s16)
-        .frame(height: ClarityTokens.Layout.headerHeight)
+        .padding(.horizontal, 14)
+        .frame(height: 52)
         .background(ClarityTokens.Colors.surfaceCanvas)
     }
 
-    // MARK: - Floating Zoom HUD
+    // MARK: - Single Floating Tool Palette (Centered 8 pt Below Header)
 
-    private func zoomHud(viewportSize: CGSize) -> some View {
-        HStack(spacing: 2) {
-            hudButton(.actionMinus, help: ClarityStrings.boardZoomOut) {
-                session.zoomBy(factor: 0.8, viewportSize: viewportSize)
-            }
+    private var floatingToolPalette: some View {
+        let active = session.activeTool
+        let locked = session.ui?.toolLocked ?? false
+        let canUndo = session.ui?.canUndo ?? false
+        let canRedo = session.ui?.canRedo ?? false
+
+        return HStack(spacing: 2) {
+            toolButton(.select, icon: .boardSelect, label: ClarityStrings.boardToolSelect, active: active == .select)
+            toolButton(.hand, icon: .boardHand, label: ClarityStrings.boardToolHand, active: active == .hand)
+
+            paletteDivider
+
+            toolButton(.rectangle, icon: .boardRectangle, label: ClarityStrings.boardToolRectangle, active: active == .rectangle)
+            toolButton(.diamond, icon: .boardDiamond, label: ClarityStrings.boardToolDiamond, active: active == .diamond)
+            toolButton(.ellipse, icon: .boardEllipse, label: ClarityStrings.boardToolEllipse, active: active == .ellipse)
+            toolButton(.arrow, icon: .boardArrow, label: ClarityStrings.boardToolArrow, active: active == .arrow)
+            toolButton(.line, icon: .boardLine, label: ClarityStrings.boardToolLine, active: active == .line)
+            toolButton(.draw, icon: .boardDraw, label: ClarityStrings.boardToolDraw, active: active == .draw)
+            toolButton(.text, icon: .boardText, label: ClarityStrings.boardToolText, active: active == .text)
+
+            // Image insertion button (triggers native file/photo picker -> uploadBoardImage)
             Button {
-                session.resetZoom(viewportSize: viewportSize)
+                triggerImagePicker()
             } label: {
-                Text("\(Int(round(session.camera.zoom * 100)))%")
-                    .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                ClarityIconView(.boardImage, size: 15, lineWidth: 1.75)
                     .foregroundStyle(ClarityTokens.Colors.textPrimary)
-                    .frame(minWidth: 46, minHeight: 28)
+                    .frame(width: 30, height: 30)
+                    .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .help(ClarityStrings.boardZoomReset)
+            .help(ClarityStrings.boardToolImage)
+            .accessibilityLabel(ClarityStrings.boardToolImage)
 
-            hudButton(.actionPlus, help: ClarityStrings.boardZoomIn) {
-                session.zoomBy(factor: 1.25, viewportSize: viewportSize)
+            toolButton(.frame, icon: .boardFrame, label: ClarityStrings.boardToolFrame, active: active == .frame)
+            toolButton(.eraser, icon: .boardEraser, label: ClarityStrings.boardToolEraser, active: active == .eraser)
+            toolButton(.laser, icon: .boardLaser, label: ClarityStrings.boardToolLaser, active: active == .laser)
+
+            paletteDivider
+
+            // Keep tool active (Q)
+            Button {
+                session.sendCommand(.setToolLocked(locked: !locked))
+            } label: {
+                ClarityIconView(.boardLock, size: 14, lineWidth: 1.75)
+                    .foregroundStyle(locked ? ClarityTokens.Colors.accent : ClarityTokens.Colors.textSecondary)
+                    .frame(width: 28, height: 30)
+                    .background(
+                        locked ? ClarityTokens.Colors.surfaceSelected : Color.clear,
+                        in: RoundedRectangle(cornerRadius: ClarityTokens.Radius.r6, style: .continuous)
+                    )
             }
+            .buttonStyle(.plain)
+            .help(ClarityStrings.boardToolLock)
+            .accessibilityLabel(ClarityStrings.boardToolLock)
 
-            Rectangle()
-                .fill(ClarityTokens.Colors.separator)
-                .frame(width: 1, height: 16)
-                .padding(.horizontal, 2)
+            paletteDivider
 
-            hudButton(.mediaMaximize, help: ClarityStrings.boardZoomFit) {
-                session.fitToScene(viewportSize: viewportSize)
+            // Undo / Redo
+            Button {
+                session.sendCommand(.undo)
+            } label: {
+                ClarityIconView(.memoUndo, size: 14, lineWidth: 1.8)
+                    .foregroundStyle(canUndo ? ClarityTokens.Colors.textPrimary : ClarityTokens.Colors.textSecondary.opacity(0.4))
+                    .frame(width: 28, height: 30)
             }
+            .buttonStyle(.plain)
+            .disabled(!canUndo)
+            .help(ClarityStrings.docUndo)
+            .accessibilityLabel(ClarityStrings.docUndo)
+
+            Button {
+                session.sendCommand(.redo)
+            } label: {
+                ClarityIconView(.memoRedo, size: 14, lineWidth: 1.8)
+                    .foregroundStyle(canRedo ? ClarityTokens.Colors.textPrimary : ClarityTokens.Colors.textSecondary.opacity(0.4))
+                    .frame(width: 28, height: 30)
+            }
+            .buttonStyle(.plain)
+            .disabled(!canRedo)
+            .help(ClarityStrings.docRedo)
+            .accessibilityLabel(ClarityStrings.docRedo)
         }
-        .padding(.horizontal, 6)
+        .padding(.horizontal, 8)
         .padding(.vertical, 4)
         .background(ClarityTokens.Colors.surfaceOverlay, in: Capsule(style: .circular))
-        .overlay(Capsule(style: .circular).strokeBorder(ClarityTokens.Colors.separator, lineWidth: 1))
-        .shadow(color: ClarityTokens.Elevation.e1.color, radius: ClarityTokens.Elevation.e1.radius, x: 0, y: 2)
+        .overlay(
+            Capsule(style: .circular)
+                .strokeBorder(ClarityTokens.Colors.separator, lineWidth: 1)
+        )
+        .shadow(color: ClarityTokens.Elevation.e2.color, radius: ClarityTokens.Elevation.e2.radius, x: 0, y: 3)
     }
 
-    private func hudButton(_ icon: ClarityIcon, help: String, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            ClarityIconView(icon, size: 14, lineWidth: 1.8)
-                .foregroundStyle(ClarityTokens.Colors.textPrimary)
-                .frame(width: 28, height: 28)
-                .contentShape(Rectangle())
+    private var paletteDivider: some View {
+        Rectangle()
+            .fill(ClarityTokens.Colors.separator)
+            .frame(width: 1, height: 18)
+            .padding(.horizontal, 3)
+    }
+
+    private func toolButton(_ tool: BoardTool, icon: ClarityIcon, label: String, active: Bool) -> some View {
+        Button {
+            session.sendCommand(.setTool(tool: tool))
+        } label: {
+            ClarityIconView(icon, size: 15, lineWidth: 1.75)
+                .foregroundStyle(active ? ClarityTokens.Colors.accent : ClarityTokens.Colors.textPrimary)
+                .frame(width: 30, height: 30)
+                .background(
+                    active ? ClarityTokens.Colors.surfaceSelected : Color.clear,
+                    in: RoundedRectangle(cornerRadius: ClarityTokens.Radius.r6, style: .continuous)
+                )
         }
         .buttonStyle(.plain)
-        .help(help)
-        .accessibilityLabel(help)
+        .help(label)
+        .accessibilityLabel(label)
     }
 
-    // MARK: - Popovers (Presence/Follow, Frames, Overflow Export)
+    // MARK: - Popovers
 
-    private func presencePopover(cursors: [BoardCursor]) -> some View {
-        VStack(alignment: .leading, spacing: ClarityTokens.Space.s8) {
-            Text(ClarityStrings.docPeopleHere.replacingOccurrences(of: "{count}", with: "\(cursors.count)"))
+    private var reactionsPopover: some View {
+        HStack(spacing: 6) {
+            ForEach(Self.reactionEmojis, id: \.self) { emoji in
+                Button {
+                    showReactionsPopover = false
+                    session.sendReaction(emoji: emoji)
+                } label: {
+                    Text(emoji)
+                        .font(.system(size: 20))
+                        .frame(width: 34, height: 34)
+                        .background(ClarityTokens.Colors.surfaceRaised, in: Circle())
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(10)
+    }
+
+    private var timerPopover: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text(ClarityStrings.boardTimer)
                 .font(ClarityTokens.Typography.caption.font.weight(.semibold))
                 .foregroundStyle(ClarityTokens.Colors.textSecondary)
 
+            HStack(spacing: 6) {
+                ForEach(Self.timerPresets, id: \.seconds) { preset in
+                    Button(preset.label) {
+                        showTimerPopover = false
+                        session.startTimer(durationSecs: preset.seconds)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                }
+            }
+
+            if session.overlay?.timer != nil {
+                Button(role: .destructive) {
+                    showTimerPopover = false
+                    session.cancelTimer()
+                } label: {
+                    Text(ClarityStrings.boardTimerCancel)
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+            }
+
+            Text(ClarityStrings.boardTimerHint)
+                .font(.system(size: 11))
+                .foregroundStyle(ClarityTokens.Colors.textSecondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(12)
+        .frame(width: 240)
+    }
+
+    private func presencePopover(cursors: [BoardCursor]) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(ClarityStrings.docPeopleHere.replacingOccurrences(of: "{count}", with: "\(cursors.count)"))
+                .font(ClarityTokens.Typography.caption.font.weight(.semibold))
+                .foregroundStyle(ClarityTokens.Colors.textSecondary)
+                .padding(.horizontal, 4)
+
             ForEach(cursors, id: \.clientId) { cursor in
                 let isFollowing = session.followedClientId == cursor.clientId
-                HStack(spacing: ClarityTokens.Space.s8) {
+                HStack(spacing: 8) {
                     Circle()
                         .fill(MemoFlowRenderer.color(fromHex: cursor.color, isDark: colorScheme == .dark))
                         .frame(width: 10, height: 10)
                     Text(cursor.displayName.isEmpty ? "Collaborator" : cursor.displayName)
-                        .font(ClarityTokens.Typography.secondary.font)
+                        .font(ClarityTokens.Typography.body.font)
                         .foregroundStyle(ClarityTokens.Colors.textPrimary)
-                    Spacer()
-                    Button(
-                        isFollowing
-                            ? ClarityStrings.boardStopFollowing
-                            : ClarityStrings.boardFollow.replacingOccurrences(of: "{name}", with: cursor.displayName)
-                    ) {
-                        session.follow(clientId: isFollowing ? nil : cursor.clientId)
+                        .lineLimit(1)
+                    Spacer(minLength: 8)
+                    Button {
+                        if isFollowing {
+                            session.stopFollowing()
+                        } else {
+                            session.follow(clientId: cursor.clientId)
+                        }
                         showPresencePopover = false
+                    } label: {
+                        Text(
+                            isFollowing
+                                ? ClarityStrings.boardStopFollowing
+                                : ClarityStrings.boardFollow.replacingOccurrences(
+                                    of: "{name}",
+                                    with: cursor.displayName.isEmpty ? "User" : cursor.displayName
+                                )
+                        )
+                        .font(ClarityTokens.Typography.caption.font.weight(.medium))
+                        .foregroundStyle(ClarityTokens.Colors.accent)
                     }
                     .buttonStyle(.plain)
-                    .font(ClarityTokens.Typography.caption.font.weight(.semibold))
-                    .foregroundStyle(ClarityTokens.Colors.accent)
                 }
+                .padding(.vertical, 3)
             }
         }
-        .padding(ClarityTokens.Space.s12)
-        .frame(minWidth: 250)
+        .padding(12)
+        .frame(minWidth: 230)
     }
 
     private var framesPopover: some View {
-        VStack(alignment: .leading, spacing: ClarityTokens.Space.s8) {
+        VStack(alignment: .leading, spacing: 6) {
             Text(ClarityStrings.boardFrames)
                 .font(ClarityTokens.Typography.caption.font.weight(.semibold))
                 .foregroundStyle(ClarityTokens.Colors.textSecondary)
+                .padding(.horizontal, 6)
 
             if session.frames.isEmpty {
                 Text(ClarityStrings.boardFramesEmpty)
-                    .font(ClarityTokens.Typography.secondary.font)
+                    .font(ClarityTokens.Typography.caption.font)
                     .foregroundStyle(ClarityTokens.Colors.textSecondary)
-                    .padding(.vertical, 6)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 8)
             } else {
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 4) {
-                        ForEach(session.frames, id: \.id) { frame in
-                            HStack(spacing: ClarityTokens.Space.s8) {
-                                Button {
-                                    session.fitToFrame(frame, viewportSize: canvasSize)
-                                    showFramesPopover = false
-                                } label: {
-                                    HStack(spacing: 6) {
-                                        ClarityIconView(.boardFrames, size: 13.5, lineWidth: 1.75)
-                                            .foregroundStyle(ClarityTokens.Colors.accent)
-                                        Text(frame.name.isEmpty ? "Frame" : frame.name)
-                                            .font(ClarityTokens.Typography.secondary.font)
-                                            .foregroundStyle(ClarityTokens.Colors.textPrimary)
-                                            .lineLimit(1)
-                                        Spacer()
-                                    }
-                                    .contentShape(Rectangle())
-                                }
-                                .buttonStyle(.plain)
-
-                                Button {
-                                    showFramesPopover = false
-                                    exportPdfFile(frameId: frame.id, frameName: frame.name)
-                                } label: {
-                                    ClarityIconView(.docExport, size: 13, lineWidth: 1.75)
-                                        .foregroundStyle(ClarityTokens.Colors.textSecondary)
-                                        .frame(width: 24, height: 24)
-                                }
-                                .buttonStyle(.plain)
-                                .help(ClarityStrings.boardExportFramePdf)
-                                .accessibilityLabel(ClarityStrings.boardExportFramePdf)
+                ForEach(session.frames, id: \.id) { frame in
+                    HStack(spacing: 8) {
+                        Button {
+                            session.fitToFrame(frame, viewportSize: viewportSize)
+                            showFramesPopover = false
+                        } label: {
+                            HStack(spacing: 8) {
+                                ClarityIconView(.boardFrames, size: 14, lineWidth: 1.7)
+                                    .foregroundStyle(ClarityTokens.Colors.accent)
+                                Text(frame.name.isEmpty ? "Untitled Frame" : frame.name)
+                                    .font(ClarityTokens.Typography.body.font)
+                                    .foregroundStyle(ClarityTokens.Colors.textPrimary)
+                                    .lineLimit(1)
+                                Spacer(minLength: 0)
                             }
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 5)
+                            .contentShape(Rectangle())
                         }
+                        .buttonStyle(.plain)
+
+                        Button {
+                            showFramesPopover = false
+                            Task { await performExportPdf(frameId: frame.id, frameName: frame.name) }
+                        } label: {
+                            ClarityIconView(.docExport, size: 13, lineWidth: 1.7)
+                                .foregroundStyle(ClarityTokens.Colors.textSecondary)
+                        }
+                        .buttonStyle(.plain)
+                        .help(ClarityStrings.boardExportFramePdf)
                     }
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 5)
                 }
-                .frame(maxHeight: 260)
             }
         }
-        .padding(ClarityTokens.Space.s12)
-        .frame(width: 260)
+        .padding(10)
+        .frame(minWidth: 220)
     }
 
     private var overflowMenuPopover: some View {
         VStack(alignment: .leading, spacing: 2) {
-            overflowRow(title: ClarityStrings.docExportPdf, icon: .docExport, disabled: isExportingPdf) {
-                showOverflowMenu = false
-                exportPdfFile(frameId: nil, frameName: nil)
-            }
-            overflowRow(title: ClarityStrings.boardExportSvg, icon: .docWhiteboard) {
-                showOverflowMenu = false
-                exportSvgFile()
-            }
-            if let url = session.browserUrl {
-                Divider().padding(.vertical, 4)
-                overflowRow(title: ClarityStrings.docCopyLink, icon: .messageLink) {
+            if session.canEdit {
+                menuRow(icon: .memoUndo, title: ClarityStrings.docUndo) {
                     showOverflowMenu = false
-                    copyToPasteboard(url.absoluteString)
+                    session.sendCommand(.undo)
                 }
-                overflowRow(title: ClarityStrings.docOpenInBrowser, icon: .messageExternalLink) {
+                .disabled(!(session.ui?.canUndo ?? false))
+
+                menuRow(icon: .memoRedo, title: ClarityStrings.docRedo) {
+                    showOverflowMenu = false
+                    session.sendCommand(.redo)
+                }
+                .disabled(!(session.ui?.canRedo ?? false))
+
+                Divider().padding(.vertical, 4)
+
+                menuRow(icon: .boardGrid, title: ClarityStrings.boardViewGrid) {
+                    showOverflowMenu = false
+                    session.sendCommand(.toggleGrid)
+                }
+
+                menuRow(icon: .boardSnap, title: ClarityStrings.boardViewSnap) {
+                    showOverflowMenu = false
+                    session.sendCommand(.toggleSnap)
+                }
+
+                Divider().padding(.vertical, 4)
+            }
+
+            menuRow(icon: .docExport, title: ClarityStrings.docExportPdf) {
+                showOverflowMenu = false
+                Task { await performExportPdf(frameId: nil, frameName: nil) }
+            }
+
+            if let activeIdx = session.activeFrameIndex, session.frames.indices.contains(activeIdx) {
+                let frame = session.frames[activeIdx]
+                menuRow(icon: .boardFrames, title: ClarityStrings.boardExportFramePdf) {
+                    showOverflowMenu = false
+                    Task { await performExportPdf(frameId: frame.id, frameName: frame.name) }
+                }
+            } else if let firstFrame = session.frames.first {
+                menuRow(icon: .boardFrames, title: ClarityStrings.boardExportFramePdf) {
+                    showOverflowMenu = false
+                    Task { await performExportPdf(frameId: firstFrame.id, frameName: firstFrame.name) }
+                }
+            }
+
+            menuRow(icon: .docExport, title: ClarityStrings.boardExportSvg) {
+                showOverflowMenu = false
+                performExportSvg()
+            }
+
+            menuRow(icon: .docExport, title: "Export .excalidraw…") {
+                showOverflowMenu = false
+                Task { await performExportExcalidrawJson() }
+            }
+
+            Divider().padding(.vertical, 4)
+
+            if let url = session.browserUrl {
+                menuRow(icon: .docPopOut, title: ClarityStrings.docOpenInBrowser) {
                     showOverflowMenu = false
                     openURL(url)
                 }
+
+                menuRow(icon: .messageCopy, title: ClarityStrings.docCopyLink) {
+                    showOverflowMenu = false
+                    Self.copyToPasteboard(url.absoluteString)
+                }
             }
         }
-        .padding(ClarityTokens.Space.s8)
-        .frame(minWidth: 210)
+        .padding(8)
+        .frame(minWidth: 215)
     }
 
-    private func overflowRow(
-        title: String,
-        icon: ClarityIcon,
-        disabled: Bool = false,
-        action: @escaping () -> Void
-    ) -> some View {
+    private func menuRow(icon: ClarityIcon, title: String, action: @escaping () -> Void) -> some View {
         Button(action: action) {
-            HStack(spacing: ClarityTokens.Space.s8) {
-                ClarityIconView(icon, size: 14, lineWidth: 1.75)
-                    .foregroundStyle(disabled ? ClarityTokens.Colors.textTertiary : ClarityTokens.Colors.textSecondary)
+            HStack(spacing: 10) {
+                ClarityIconView(icon, size: 15, lineWidth: 1.75)
+                    .foregroundStyle(ClarityTokens.Colors.textSecondary)
+                    .frame(width: 18)
                 Text(title)
-                    .font(ClarityTokens.Typography.secondary.font)
-                    .foregroundStyle(disabled ? ClarityTokens.Colors.textTertiary : ClarityTokens.Colors.textPrimary)
-                Spacer(minLength: 8)
+                    .font(ClarityTokens.Typography.body.font)
+                    .foregroundStyle(ClarityTokens.Colors.textPrimary)
+                Spacer(minLength: 0)
             }
             .padding(.horizontal, 8)
             .padding(.vertical, 6)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .disabled(disabled)
     }
 
-    private func inlineBanner(_ banner: MemoBannerPresentation) -> some View {
-        let tint: Color = {
-            switch banner.severity {
-            case .info: return ClarityTokens.Colors.accent
-            case .warning: return ClarityTokens.Colors.warning
-            case .danger: return ClarityTokens.Colors.danger
+    // MARK: - Zoom HUD & Status Banner
+
+    private func zoomHUD(viewportSize: CGSize) -> some View {
+        HStack(spacing: 2) {
+            Button {
+                session.zoomBy(factor: 1.0 / 1.25, viewportSize: viewportSize)
+            } label: {
+                ClarityIconView(.boardZoomOut, size: 14, lineWidth: 1.8)
+                    .foregroundStyle(ClarityTokens.Colors.textPrimary)
+                    .frame(width: 28, height: 28)
             }
-        }()
-        return HStack(spacing: ClarityTokens.Space.s8) {
-            ClarityIconView(.statusAlert, size: 14, lineWidth: 1.75)
-                .foregroundStyle(tint)
+            .buttonStyle(.plain)
+            .help(ClarityStrings.boardZoomOut)
+            .accessibilityLabel(ClarityStrings.boardZoomOut)
+
+            Button {
+                session.resetZoom(viewportSize: viewportSize)
+            } label: {
+                Text("\(Int((session.camera.zoom * 100).rounded()))%")
+                    .font(.system(size: 12, weight: .medium, design: .monospaced))
+                    .foregroundStyle(ClarityTokens.Colors.textPrimary)
+                    .frame(minWidth: 44, minHeight: 28)
+            }
+            .buttonStyle(.plain)
+            .help(ClarityStrings.boardZoomReset)
+            .accessibilityLabel(ClarityStrings.boardZoomReset)
+
+            Button {
+                session.zoomBy(factor: 1.25, viewportSize: viewportSize)
+            } label: {
+                ClarityIconView(.actionPlus, size: 14, lineWidth: 1.8)
+                    .foregroundStyle(ClarityTokens.Colors.textPrimary)
+                    .frame(width: 28, height: 28)
+            }
+            .buttonStyle(.plain)
+            .help(ClarityStrings.boardZoomIn)
+            .accessibilityLabel(ClarityStrings.boardZoomIn)
+
+            Divider().frame(height: 16).padding(.horizontal, 2)
+
+            Button {
+                session.fitToScene(viewportSize: viewportSize)
+            } label: {
+                ClarityIconView(.mediaMaximize, size: 14, lineWidth: 1.8)
+                    .foregroundStyle(ClarityTokens.Colors.textPrimary)
+                    .frame(width: 28, height: 28)
+            }
+            .buttonStyle(.plain)
+            .help(ClarityStrings.boardZoomFit)
+            .accessibilityLabel(ClarityStrings.boardZoomFit)
+        }
+        .padding(.horizontal, 6)
+        .padding(.vertical, 3)
+        .background(ClarityTokens.Colors.surfaceOverlay, in: Capsule(style: .circular))
+        .overlay(
+            Capsule(style: .circular)
+                .strokeBorder(ClarityTokens.Colors.separator, lineWidth: 1)
+        )
+        .shadow(color: ClarityTokens.Elevation.e1.color, radius: ClarityTokens.Elevation.e1.radius, x: 0, y: 2)
+    }
+
+    private func statusBanner(_ banner: MemoBannerPresentation) -> some View {
+        HStack(spacing: 10) {
             Text(banner.message)
                 .font(ClarityTokens.Typography.caption.font)
                 .foregroundStyle(ClarityTokens.Colors.textPrimary)
-                .lineLimit(2)
             Spacer(minLength: 8)
             if banner.primaryAction == .retryNow || banner.primaryAction == .tryAgain {
-                Button(banner.primaryAction?.label ?? ClarityStrings.docActionRetryNow) {
+                Button(ClarityStrings.docActionRetryNow) {
                     session.retry()
                 }
-                .buttonStyle(.plain)
-                .font(ClarityTokens.Typography.caption.font.weight(.semibold))
-                .foregroundStyle(ClarityTokens.Colors.accent)
+                .buttonStyle(.bordered)
+                .controlSize(.small)
             }
         }
-        .padding(.horizontal, ClarityTokens.Space.s16)
-        .frame(minHeight: ClarityTokens.Layout.docBannerHeight)
-        .background(tint.opacity(0.10))
+        .padding(.horizontal, 14)
+        .padding(.vertical, 8)
+        .background(ClarityTokens.Colors.surfaceRaised)
     }
 
-    // MARK: - Exports & Helpers
-
-    private func exportSvgFile() {
-        guard let svg = session.exportSvg(frameId: nil) else { return }
-        saveExportedData(Data(svg.utf8), filename: sanitizedFilename(session.displayTitle, ext: "svg"), contentType: .svg)
-    }
-
-    private func exportPdfFile(frameId: String?, frameName: String?) {
-        guard !isExportingPdf else { return }
-        isExportingPdf = true
-        Task { @MainActor in
-            defer { isExportingPdf = false }
-            guard let data = await session.exportPdf(frameId: frameId) else { return }
-            let stem = (frameName?.isEmpty == false) ? "\(session.displayTitle) - \(frameName!)" : session.displayTitle
-            saveExportedData(data, filename: sanitizedFilename(stem, ext: "pdf"), contentType: .pdf)
+    private func pillForeground(_ tone: MemoBannerSeverity) -> Color {
+        switch tone {
+        case .info: return ClarityTokens.Colors.textSecondary
+        case .warning: return Color.orange
+        case .danger: return ClarityTokens.Colors.danger
         }
     }
 
-    private func sanitizedFilename(_ title: String, ext: String) -> String {
-        let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: " -_"))
-        let cleaned = title.unicodeScalars.map { allowed.contains($0) ? Character($0) : "-" }
-        let stem = String(cleaned).trimmingCharacters(in: .whitespacesAndNewlines)
-        return "\(stem.isEmpty ? "Whiteboard" : stem).\(ext)"
+    // MARK: - Image Upload & Exports
+
+    private func triggerImagePicker() {
+        guard session.canEdit else { return }
+        #if os(macOS)
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = [.image]
+        panel.allowsMultipleSelection = false
+        panel.canChooseDirectories = false
+        if panel.runModal() == .OK, let url = panel.url {
+            handleImportedImageURL(url)
+        }
+        #else
+        showImageFileImporter = true
+        #endif
     }
 
-    private func saveExportedData(_ data: Data, filename: String, contentType: UTType) {
+    private func handleImportedImageURL(_ url: URL) {
+        let accessed = url.startAccessingSecurityScopedResource()
+        defer { if accessed { url.stopAccessingSecurityScopedResource() } }
+        guard let data = try? Data(contentsOf: url), !data.isEmpty else { return }
+        let ext = url.pathExtension.lowercased()
+        let mime: String
+        switch ext {
+        case "jpg", "jpeg": mime = "image/jpeg"
+        case "webp": mime = "image/webp"
+        case "gif": mime = "image/gif"
+        case "svg": mime = "image/svg+xml"
+        default: mime = "image/png"
+        }
+        var w = 320.0
+        var h = 240.0
+        if let src = CGImageSourceCreateWithData(data as CFData, nil),
+           let props = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any],
+           let pw = props[kCGImagePropertyPixelWidth] as? Double,
+           let ph = props[kCGImagePropertyPixelHeight] as? Double,
+           pw > 0, ph > 0
+        {
+            w = pw
+            h = ph
+        }
+        let filename = url.lastPathComponent.isEmpty ? "image.png" : url.lastPathComponent
+        Task {
+            _ = await session.uploadBoardImage(filename: filename, mimeType: mime, data: data, width: w, height: h)
+        }
+    }
+
+    private func performExportPdf(frameId: String?, frameName: String?) async {
+        guard !isExporting else { return }
+        isExporting = true
+        defer { isExporting = false }
+        guard let data = await session.exportPdf(frameId: frameId) else { return }
+        let baseName = Self.sanitizedFilename(frameName?.isEmpty == false ? "\(session.displayTitle) - \(frameName!)" : session.displayTitle)
+        presentSaveOrShare(data: data, filename: "\(baseName).pdf", contentType: .pdf)
+    }
+
+    private func performExportSvg() {
+        guard let svg = session.exportSvg(frameId: nil), let data = svg.data(using: .utf8) else { return }
+        let baseName = Self.sanitizedFilename(session.displayTitle)
+        presentSaveOrShare(data: data, filename: "\(baseName).svg", contentType: .svg)
+    }
+
+    private func performExportExcalidrawJson() async {
+        guard !isExporting else { return }
+        isExporting = true
+        defer { isExporting = false }
+        guard let json = await session.exportExcalidrawJson(), let data = json.data(using: .utf8) else { return }
+        let baseName = Self.sanitizedFilename(session.displayTitle)
+        presentSaveOrShare(data: data, filename: "\(baseName).excalidraw", contentType: .json)
+    }
+
+    private func presentSaveOrShare(data: Data, filename: String, contentType: UTType) {
         #if os(macOS)
         let panel = NSSavePanel()
         panel.nameFieldStringValue = filename
@@ -599,22 +973,28 @@ public struct WhiteboardWindowView: View {
         let tmp = FileManager.default.temporaryDirectory.appendingPathComponent(filename)
         do {
             try data.write(to: tmp, options: .atomic)
-            if let scene = UIApplication.shared.connectedScenes.first as? UIWindowScene,
-               let root = scene.windows.first(where: \.isKeyWindow)?.rootViewController
-            {
-                var presenter = root
-                while let presented = presenter.presentedViewController { presenter = presented }
-                let activity = UIActivityViewController(activityItems: [tmp], applicationActivities: nil)
-                activity.popoverPresentationController?.sourceView = presenter.view
-                presenter.present(activity, animated: true)
-            }
+            shareFileURL = tmp
         } catch {
             session.toastMessage = ClarityStrings.docExportFailed
         }
         #endif
     }
 
-    private func copyToPasteboard(_ text: String) {
+    private static func sanitizedFilename(_ raw: String) -> String {
+        let cleaned = raw.replacingOccurrences(of: "/", with: "-")
+            .replacingOccurrences(of: ":", with: "-")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return cleaned.isEmpty ? "Whiteboard" : cleaned
+    }
+
+    private static func initials(for name: String) -> String {
+        let parts = name.split(separator: " ")
+        let chars = parts.prefix(2).compactMap { $0.first }
+        let res = String(chars).uppercased()
+        return res.isEmpty ? "?" : res
+    }
+
+    private static func copyToPasteboard(_ text: String) {
         #if os(macOS)
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(text, forType: .string)
@@ -622,182 +1002,276 @@ public struct WhiteboardWindowView: View {
         UIPasteboard.general.string = text
         #endif
     }
-
-    private static func initials(for name: String) -> String {
-        let parts = name.split(whereSeparator: { $0.isWhitespace }).map(String.init).filter { !$0.isEmpty }
-        if parts.count >= 2 { return String((parts[0].prefix(1) + parts[1].prefix(1))).uppercased() }
-        if let first = parts.first { return String(first.prefix(2)).uppercased() }
-        return "?"
-    }
 }
 
 #if os(macOS)
-/// Forwarding `NSWindowDelegate` + local `NSEvent` keyDown monitor for `scope: "board"` viewer
-/// shortcuts (`Cmd++`, `Cmd+-`, `Cmd+0`, `Shift+1`, `PageDown`/`PageUp` frames).
+/// Window-scoped macOS helper that:
+/// 1. Forwards `NSWindowDelegate` selectors to SwiftUI's internal delegate while confirming close ONLY
+///    on unsaveable error banners (`session.requiresCloseConfirmation`).
+/// 2. Installs a window-scoped `NSEvent` keyDown monitor for `scope: "board"` viewer & editing shortcuts
+///    (never stealing from inline text editors or other windows!).
 private struct WhiteboardWindowHelper: NSViewRepresentable {
-    let onWillClose: () -> Void
-    let onZoomIn: () -> Void
-    let onZoomOut: () -> Void
-    let onResetZoom: () -> Void
-    let onZoomFit: () -> Void
-    let onNextFrame: () -> Void
-    let onPrevFrame: () -> Void
+    let session: WhiteboardDocumentSession
+    let onTriggerImagePicker: () -> Void
+    let onCloseApproved: () -> Void
 
     func makeCoordinator() -> Coordinator {
-        Coordinator(
-            onWillClose: onWillClose,
-            onZoomIn: onZoomIn,
-            onZoomOut: onZoomOut,
-            onResetZoom: onResetZoom,
-            onZoomFit: onZoomFit,
-            onNextFrame: onNextFrame,
-            onPrevFrame: onPrevFrame
-        )
+        Coordinator(session: session, onTriggerImagePicker: onTriggerImagePicker, onCloseApproved: onCloseApproved)
     }
 
     func makeNSView(context: Context) -> NSView {
         let view = NSView(frame: .zero)
-        context.coordinator.install(hostView: view)
         DispatchQueue.main.async {
-            context.coordinator.attach(to: view.window)
+            if let window = view.window {
+                context.coordinator.attach(to: window)
+            }
         }
         return view
     }
 
     func updateNSView(_ nsView: NSView, context: Context) {
-        context.coordinator.onWillClose = onWillClose
-        context.coordinator.onZoomIn = onZoomIn
-        context.coordinator.onZoomOut = onZoomOut
-        context.coordinator.onResetZoom = onResetZoom
-        context.coordinator.onZoomFit = onZoomFit
-        context.coordinator.onNextFrame = onNextFrame
-        context.coordinator.onPrevFrame = onPrevFrame
-        context.coordinator.hostView = nsView
+        context.coordinator.session = session
+        context.coordinator.onTriggerImagePicker = onTriggerImagePicker
+        context.coordinator.onCloseApproved = onCloseApproved
         if let window = nsView.window {
             context.coordinator.attach(to: window)
         }
     }
 
-    static func dismantleNSView(_ nsView: NSView, coordinator: Coordinator) {
-        coordinator.teardown()
-    }
-
-    @MainActor
     final class Coordinator: NSObject, NSWindowDelegate {
-        var onWillClose: () -> Void
-        var onZoomIn: () -> Void
-        var onZoomOut: () -> Void
-        var onResetZoom: () -> Void
-        var onZoomFit: () -> Void
-        var onNextFrame: () -> Void
-        var onPrevFrame: () -> Void
-        weak var hostView: NSView?
+        var session: WhiteboardDocumentSession
+        var onTriggerImagePicker: () -> Void
+        var onCloseApproved: () -> Void
         private weak var attachedWindow: NSWindow?
-        private weak var previousDelegate: (any NSWindowDelegate)?
-        private var monitor: Any?
-        private var didClose = false
+        private weak var originalDelegate: (any NSWindowDelegate)?
+        private var keyMonitor: Any?
 
         init(
-            onWillClose: @escaping () -> Void,
-            onZoomIn: @escaping () -> Void,
-            onZoomOut: @escaping () -> Void,
-            onResetZoom: @escaping () -> Void,
-            onZoomFit: @escaping () -> Void,
-            onNextFrame: @escaping () -> Void,
-            onPrevFrame: @escaping () -> Void
+            session: WhiteboardDocumentSession,
+            onTriggerImagePicker: @escaping () -> Void,
+            onCloseApproved: @escaping () -> Void
         ) {
-            self.onWillClose = onWillClose
-            self.onZoomIn = onZoomIn
-            self.onZoomOut = onZoomOut
-            self.onResetZoom = onResetZoom
-            self.onZoomFit = onZoomFit
-            self.onNextFrame = onNextFrame
-            self.onPrevFrame = onPrevFrame
+            self.session = session
+            self.onTriggerImagePicker = onTriggerImagePicker
+            self.onCloseApproved = onCloseApproved
         }
 
-        func install(hostView: NSView) {
-            self.hostView = hostView
-            guard monitor == nil else { return }
-            monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-                guard let self else { return event }
-                return self.handleKeyDown(event)
+        deinit {
+            if let keyMonitor {
+                NSEvent.removeMonitor(keyMonitor)
             }
         }
 
-        func attach(to window: NSWindow?) {
-            guard let window, attachedWindow !== window else { return }
+        func attach(to window: NSWindow) {
+            if attachedWindow === window { return }
+            attachedWindow = window
             if window.delegate !== self {
-                previousDelegate = window.delegate
+                originalDelegate = window.delegate
                 window.delegate = self
             }
-            attachedWindow = window
-            didClose = false
-        }
-
-        func teardown() {
-            if let monitor {
-                NSEvent.removeMonitor(monitor)
-                self.monitor = nil
+            if keyMonitor == nil {
+                keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+                    guard let self, let win = self.attachedWindow, event.window === win else { return event }
+                    return self.handleKeyDown(event)
+                }
             }
-            if let window = attachedWindow, window.delegate === self {
-                window.delegate = previousDelegate
-            }
-            attachedWindow = nil
-            previousDelegate = nil
-        }
-
-        private func handleKeyDown(_ event: NSEvent) -> NSEvent? {
-            guard let hostWindow = hostView?.window, event.window === hostWindow else { return event }
-            if hostWindow.firstResponder is NSTextView { return event }
-            let flags = event.modifierFlags.intersection([.command, .option, .control, .shift])
-            let chars = event.charactersIgnoringModifiers ?? ""
-
-            if flags == .command && (chars == "+" || chars == "=") {
-                onZoomIn()
-                return nil
-            }
-            if flags == .command && chars == "-" {
-                onZoomOut()
-                return nil
-            }
-            if flags == .command && chars == "0" {
-                onResetZoom()
-                return nil
-            }
-            if flags == .shift && (chars == "1" || chars == "!") {
-                onZoomFit()
-                return nil
-            }
-            if event.keyCode == 121 && flags.isEmpty { // Page Down
-                onNextFrame()
-                return nil
-            }
-            if event.keyCode == 116 && flags.isEmpty { // Page Up
-                onPrevFrame()
-                return nil
-            }
-            return event
-        }
-
-        func windowWillClose(_ notification: Notification) {
-            if !didClose {
-                didClose = true
-                onWillClose()
-            }
-            previousDelegate?.windowWillClose?(notification)
         }
 
         override func responds(to aSelector: Selector!) -> Bool {
             if super.responds(to: aSelector) { return true }
-            return previousDelegate?.responds(to: aSelector) ?? false
+            return originalDelegate?.responds(to: aSelector) ?? false
         }
 
         override func forwardingTarget(for aSelector: Selector!) -> Any? {
-            if let previousDelegate, previousDelegate.responds(to: aSelector) {
-                return previousDelegate
+            if let orig = originalDelegate, orig.responds(to: aSelector) {
+                return orig
             }
             return super.forwardingTarget(for: aSelector)
         }
+
+        func windowShouldClose(_ sender: NSWindow) -> Bool {
+            let needsConfirm = MainActor.assumeIsolated { session.requiresCloseConfirmation }
+            if needsConfirm {
+                let alert = NSAlert()
+                alert.messageText = ClarityStrings.docUnsavedTitle
+                alert.informativeText = ClarityStrings.docUnsavedBody
+                alert.addButton(withTitle: ClarityStrings.signinCancel)
+                alert.addButton(withTitle: ClarityStrings.docActionDiscardClose)
+                let response = alert.runModal()
+                if response != .alertSecondButtonReturn {
+                    return false
+                }
+            }
+            if let orig = originalDelegate, orig.responds(to: #selector(NSWindowDelegate.windowShouldClose(_:))) {
+                if orig.windowShouldClose?(sender) == false {
+                    return false
+                }
+            }
+            MainActor.assumeIsolated {
+                onCloseApproved()
+            }
+            return true
+        }
+
+        func windowWillClose(_ notification: Notification) {
+            if let keyMonitor {
+                NSEvent.removeMonitor(keyMonitor)
+                self.keyMonitor = nil
+            }
+            MainActor.assumeIsolated {
+                session.closeWindowNow()
+            }
+            originalDelegate?.windowWillClose?(notification)
+        }
+
+        private func handleKeyDown(_ event: NSEvent) -> NSEvent? {
+            // Never steal keystrokes while inline text editing or when an NSTextView is first responder.
+            if let fr = attachedWindow?.firstResponder, fr is NSTextView {
+                if event.keyCode == 53 { // Escape cancels inline text edit
+                    MainActor.assumeIsolated {
+                        if session.textEdit != nil {
+                            session.cancelTextEdit()
+                        }
+                    }
+                    return nil
+                }
+                return event
+            }
+            let isTextEditing = MainActor.assumeIsolated { session.textEdit != nil }
+            if isTextEditing {
+                if event.keyCode == 53 {
+                    MainActor.assumeIsolated { session.cancelTextEdit() }
+                    return nil
+                }
+                return event
+            }
+
+            let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+            let chars = event.charactersIgnoringModifiers?.lowercased() ?? ""
+
+            // Viewer zoom & frame shortcuts (always active)
+            if flags == .command {
+                switch chars {
+                case "+", "=":
+                    MainActor.assumeIsolated { session.zoomBy(factor: 1.25) }
+                    return nil
+                case "-":
+                    MainActor.assumeIsolated { session.zoomBy(factor: 1.0 / 1.25) }
+                    return nil
+                case "0":
+                    MainActor.assumeIsolated { session.resetZoom() }
+                    return nil
+                default:
+                    break
+                }
+            } else if flags == .shift && (chars == "1" || chars == "!") {
+                MainActor.assumeIsolated { session.fitToScene() }
+                return nil
+            } else if event.keyCode == 121 { // Page Down
+                MainActor.assumeIsolated { session.nextFrame() }
+                return nil
+            } else if event.keyCode == 116 { // Page Up
+                MainActor.assumeIsolated { session.previousFrame() }
+                return nil
+            }
+
+            // Editing shortcuts (only when editable!)
+            let canEdit = MainActor.assumeIsolated { session.canEdit }
+            guard canEdit else { return event }
+
+            if flags == .command {
+                switch chars {
+                case "z":
+                    MainActor.assumeIsolated { session.sendCommand(.undo) }
+                    return nil
+                case "g":
+                    MainActor.assumeIsolated { session.sendCommand(.groupSelection) }
+                    return nil
+                case "]":
+                    MainActor.assumeIsolated { session.sendCommand(.bringForward) }
+                    return nil
+                case "[":
+                    MainActor.assumeIsolated { session.sendCommand(.sendBackward) }
+                    return nil
+                case "d":
+                    MainActor.assumeIsolated { session.sendCommand(.duplicateSelection) }
+                    return nil
+                case "a":
+                    MainActor.assumeIsolated { session.sendCommand(.selectAll) }
+                    return nil
+                case "'":
+                    MainActor.assumeIsolated { session.sendCommand(.toggleGrid) }
+                    return nil
+                default:
+                    break
+                }
+            } else if flags == [.command, .shift] {
+                switch chars {
+                case "z":
+                    MainActor.assumeIsolated { session.sendCommand(.redo) }
+                    return nil
+                case "g":
+                    MainActor.assumeIsolated { session.sendCommand(.ungroupSelection) }
+                    return nil
+                case "]", "}":
+                    MainActor.assumeIsolated { session.sendCommand(.bringToFront) }
+                    return nil
+                case "[", "{":
+                    MainActor.assumeIsolated { session.sendCommand(.sendToBack) }
+                    return nil
+                default:
+                    break
+                }
+            } else if flags == .option && chars == "s" {
+                MainActor.assumeIsolated { session.sendCommand(.toggleSnap) }
+                return nil
+            } else if flags.isEmpty {
+                switch event.keyCode {
+                case 51, 117: // Backspace / Forward Delete
+                    MainActor.assumeIsolated { session.sendCommand(.deleteSelection) }
+                    return nil
+                case 53: // Escape clears selection
+                    MainActor.assumeIsolated { session.sendCommand(.clearSelection) }
+                    return nil
+                default:
+                    break
+                }
+                switch chars {
+                case "v", "1": MainActor.assumeIsolated { session.sendCommand(.setTool(tool: .select)) }; return nil
+                case "h": MainActor.assumeIsolated { session.sendCommand(.setTool(tool: .hand)) }; return nil
+                case "r", "2": MainActor.assumeIsolated { session.sendCommand(.setTool(tool: .rectangle)) }; return nil
+                case "d", "3": MainActor.assumeIsolated { session.sendCommand(.setTool(tool: .diamond)) }; return nil
+                case "o", "4": MainActor.assumeIsolated { session.sendCommand(.setTool(tool: .ellipse)) }; return nil
+                case "a", "5": MainActor.assumeIsolated { session.sendCommand(.setTool(tool: .arrow)) }; return nil
+                case "l", "6": MainActor.assumeIsolated { session.sendCommand(.setTool(tool: .line)) }; return nil
+                case "p", "7": MainActor.assumeIsolated { session.sendCommand(.setTool(tool: .draw)) }; return nil
+                case "t", "8": MainActor.assumeIsolated { session.sendCommand(.setTool(tool: .text)) }; return nil
+                case "9": MainActor.assumeIsolated { onTriggerImagePicker() }; return nil
+                case "f": MainActor.assumeIsolated { session.sendCommand(.setTool(tool: .frame)) }; return nil
+                case "e", "0": MainActor.assumeIsolated { session.sendCommand(.setTool(tool: .eraser)) }; return nil
+                case "k": MainActor.assumeIsolated { session.sendCommand(.setTool(tool: .laser)) }; return nil
+                case "q":
+                    MainActor.assumeIsolated {
+                        let locked = session.ui?.toolLocked ?? false
+                        session.sendCommand(.setToolLocked(locked: !locked))
+                    }
+                    return nil
+                default:
+                    break
+                }
+            }
+            return event
+        }
     }
+}
+#else
+private struct WhiteboardActivityShareSheet: UIViewControllerRepresentable {
+    let items: [Any]
+
+    func makeUIViewController(context: Context) -> UIActivityViewController {
+        UIActivityViewController(activityItems: items, applicationActivities: nil)
+    }
+
+    func updateUIViewController(_ uiViewController: UIActivityViewController, context: Context) {}
 }
 #endif

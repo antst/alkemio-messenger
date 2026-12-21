@@ -8,11 +8,14 @@ import AppKit
 import UIKit
 #endif
 
-/// Native Core Graphics AKDL v1/v2 Whiteboard Canvas with local GPU/CG camera & crisp screen-space
-/// collaboration overlays (`WP-COLLAB-2b`).
+/// Native Core Graphics AKDL v1/v2 Whiteboard Canvas with local GPU/CG camera, interactive pointer
+/// & Apple Pencil pipeline, editing overlays, inline text editing, and crisp screen-space
+/// collaboration overlays (`WP-COLLAB-2b` & `WP-COLLAB-3b`).
 public struct WhiteboardCanvasView: View {
     @Bindable public var session: WhiteboardDocumentSession
     @Environment(\.colorScheme) private var colorScheme
+    @State private var inlineTextDraft: String = ""
+    @State private var activeTextEditId: String?
 
     public init(session: WhiteboardDocumentSession) {
         self.session = session
@@ -26,7 +29,8 @@ public struct WhiteboardCanvasView: View {
                     session: session,
                     isDark: colorScheme == .dark,
                     renderRevision: session.renderRevision,
-                    camera: session.camera
+                    camera: session.camera,
+                    cursorKind: session.ui?.cursorKind ?? .default
                 )
                 #else
                 IOSWhiteboardCanvasRepresentable(
@@ -39,6 +43,10 @@ public struct WhiteboardCanvasView: View {
 
                 screenSpaceOverlays(viewSize: geo.size)
                     .allowsHitTesting(false)
+
+                if let editReq = session.textEdit, session.canEdit {
+                    inlineTextEditorOverlay(editReq)
+                }
             }
             .onAppear {
                 session.updateViewportSize(geo.size)
@@ -46,6 +54,60 @@ public struct WhiteboardCanvasView: View {
             .onChange(of: geo.size) { _, nextSize in
                 session.updateViewportSize(nextSize)
             }
+            .onChange(of: session.textEdit?.elementId) { _, nextId in
+                if let req = session.textEdit, nextId != activeTextEditId {
+                    activeTextEditId = req.elementId
+                    inlineTextDraft = req.text
+                } else if nextId == nil {
+                    activeTextEditId = nil
+                    inlineTextDraft = ""
+                }
+            }
+        }
+    }
+
+    // MARK: - Inline Native Text Editor Overlay
+
+    @ViewBuilder
+    private func inlineTextEditorOverlay(_ req: BoardTextEditRequest) -> some View {
+        let cam = session.camera
+        let origin = cam.sceneToView(CGPoint(x: req.bounds.x, y: req.bounds.y))
+        let w = max(120, req.bounds.width * cam.zoom)
+        let h = max(36, req.bounds.height * cam.zoom)
+        let scaledFontSize = max(11, min(72, req.fontSize * cam.zoom))
+
+        VStack(alignment: .leading, spacing: 4) {
+            TextEditor(text: $inlineTextDraft)
+                .font(.system(size: scaledFontSize))
+                .scrollContentBackground(.hidden)
+                .padding(4)
+                .frame(width: w, height: h)
+                .background(Color.white.opacity(0.95), in: RoundedRectangle(cornerRadius: 4, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 4, style: .continuous)
+                        .strokeBorder(ClarityTokens.Colors.accent, lineWidth: 1.5)
+                )
+                .foregroundStyle(Color(red: 15.0 / 255.0, green: 23.0 / 255.0, blue: 42.0 / 255.0))
+                .rotationEffect(.radians(req.angle))
+
+            HStack(spacing: 6) {
+                Button("Done") {
+                    session.commitTextEdit(elementId: req.elementId, text: inlineTextDraft)
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.mini)
+
+                Button(ClarityStrings.signinCancel) {
+                    session.cancelTextEdit()
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.mini)
+            }
+        }
+        .offset(x: origin.x, y: origin.y)
+        .onAppear {
+            activeTextEditId = req.elementId
+            inlineTextDraft = req.text
         }
     }
 
@@ -71,6 +133,112 @@ public struct WhiteboardCanvasView: View {
                                 in: RoundedRectangle(cornerRadius: 4, style: .continuous)
                             )
                             .position(x: pt.x + 48, y: pt.y - 12)
+                    }
+                }
+            }
+
+            // 1b. Editing overlays (constant screen size: binding halo, snap guides, marquee, eraser trail, selection box)
+            if let overlay = session.overlay {
+                Canvas { context, _ in
+                    // Arrow binding halo
+                    if let halo = overlay.bindingHalo {
+                        let tl = cam.sceneToView(CGPoint(x: halo.x, y: halo.y))
+                        let rect = CGRect(
+                            x: tl.x - 4,
+                            y: tl.y - 4,
+                            width: halo.width * cam.zoom + 8,
+                            height: halo.height * cam.zoom + 8
+                        )
+                        let path = Path(roundedRect: rect, cornerRadius: 8)
+                        context.stroke(
+                            path,
+                            with: .color(Color(red: 11.0 / 255.0, green: 114.0 / 255.0, blue: 133.0 / 255.0).opacity(0.7)),
+                            style: StrokeStyle(lineWidth: 2.5)
+                        )
+                    }
+
+                    // Snap alignment guides
+                    for guide in overlay.snapGuides {
+                        var path = Path()
+                        path.move(to: cam.sceneToView(CGPoint(x: guide.start.x, y: guide.start.y)))
+                        path.addLine(to: cam.sceneToView(CGPoint(x: guide.end.x, y: guide.end.y)))
+                        context.stroke(
+                            path,
+                            with: .color(Color(red: 225.0 / 255.0, green: 29.0 / 255.0, blue: 72.0 / 255.0).opacity(0.85)),
+                            style: StrokeStyle(lineWidth: 1.0, dash: [4, 3])
+                        )
+                    }
+
+                    // Marquee box
+                    if let marquee = overlay.marquee {
+                        let tl = cam.sceneToView(CGPoint(x: marquee.x, y: marquee.y))
+                        let rect = CGRect(
+                            x: tl.x,
+                            y: tl.y,
+                            width: marquee.width * cam.zoom,
+                            height: marquee.height * cam.zoom
+                        )
+                        let path = Path(rect)
+                        let accent = Color(red: 11.0 / 255.0, green: 114.0 / 255.0, blue: 133.0 / 255.0)
+                        context.fill(path, with: .color(accent.opacity(0.10)))
+                        context.stroke(path, with: .color(accent.opacity(0.85)), style: StrokeStyle(lineWidth: 1.0))
+                    }
+
+                    // Eraser trail
+                    if overlay.eraserTrail.count >= 2 {
+                        var path = Path()
+                        for (idx, pt) in overlay.eraserTrail.enumerated() {
+                            let v = cam.sceneToView(CGPoint(x: pt.x, y: pt.y))
+                            if idx == 0 { path.move(to: v) } else { path.addLine(to: v) }
+                        }
+                        context.stroke(
+                            path,
+                            with: .color(Color(red: 148.0 / 255.0, green: 163.0 / 255.0, blue: 184.0 / 255.0).opacity(0.55)),
+                            style: StrokeStyle(lineWidth: 12.0, lineCap: .round, lineJoin: .round)
+                        )
+                    }
+
+                    // Selection bounding box + constant-size handles
+                    if let sel = overlay.selectionBox {
+                        let accent = Color(red: 11.0 / 255.0, green: 114.0 / 255.0, blue: 133.0 / 255.0)
+                        let cx = sel.bounds.x + sel.bounds.width * 0.5
+                        let cy = sel.bounds.y + sel.bounds.height * 0.5
+                        let centerView = cam.sceneToView(CGPoint(x: cx, y: cy))
+                        let vw = sel.bounds.width * cam.zoom
+                        let vh = sel.bounds.height * cam.zoom
+
+                        var boxCtx = context
+                        boxCtx.translateBy(x: centerView.x, y: centerView.y)
+                        boxCtx.rotate(by: .radians(sel.angle))
+                        let boxRect = CGRect(x: -vw * 0.5, y: -vh * 0.5, width: vw, height: vh)
+                        boxCtx.stroke(Path(boxRect), with: .color(accent), style: StrokeStyle(lineWidth: 1.5))
+
+                        // Rotation stem if a rotate handle is present
+                        if let rotHandle = sel.handles.first(where: { $0.kind == .rotate }) {
+                            let rotView = cam.sceneToView(CGPoint(x: rotHandle.position.x, y: rotHandle.position.y))
+                            let topMid = CGPoint(
+                                x: centerView.x + sin(sel.angle) * (vh * 0.5),
+                                y: centerView.y - cos(sel.angle) * (vh * 0.5)
+                            )
+                            var stem = Path()
+                            stem.move(to: topMid)
+                            stem.addLine(to: rotView)
+                            context.stroke(stem, with: .color(accent), style: StrokeStyle(lineWidth: 1.25))
+                        }
+
+                        for handle in sel.handles {
+                            let hp = cam.sceneToView(CGPoint(x: handle.position.x, y: handle.position.y))
+                            switch handle.kind {
+                            case .rotate, .start, .end:
+                                let circle = Path(ellipseIn: CGRect(x: hp.x - 4.5, y: hp.y - 4.5, width: 9, height: 9))
+                                context.fill(circle, with: .color(.white))
+                                context.stroke(circle, with: .color(accent), style: StrokeStyle(lineWidth: 1.5))
+                            default:
+                                let sq = Path(roundedRect: CGRect(x: hp.x - 4, y: hp.y - 4, width: 8, height: 8), cornerRadius: 1.5)
+                                context.fill(sq, with: .color(.white))
+                                context.stroke(sq, with: .color(accent), style: StrokeStyle(lineWidth: 1.5))
+                            }
+                        }
                     }
                 }
             }
@@ -134,7 +302,7 @@ public struct WhiteboardCanvasView: View {
                 .transition(.scale.combined(with: .opacity))
             }
 
-            // 5. Countdown timer chip (top-center)
+            // 5. Countdown timer chip (top-center; offset below floating Tool Palette when editable)
             if let timer = session.overlay?.timer {
                 HStack(spacing: 6) {
                     ClarityIconView(.boardTimer, size: 14, lineWidth: 1.8)
@@ -158,7 +326,7 @@ public struct WhiteboardCanvasView: View {
                 )
                 .shadow(color: ClarityTokens.Elevation.e1.color, radius: ClarityTokens.Elevation.e1.radius, x: 0, y: 2)
                 .frame(maxWidth: .infinity, alignment: .top)
-                .padding(.top, 12)
+                .padding(.top, session.canEdit ? 56 : 12)
             }
         }
     }
@@ -166,7 +334,6 @@ public struct WhiteboardCanvasView: View {
     private func remoteCursorView(_ cursor: BoardCursor) -> some View {
         let accent = MemoFlowRenderer.color(fromHex: cursor.color, isDark: colorScheme == .dark)
         return HStack(alignment: .top, spacing: 3) {
-            // Crisp vector pointer arrow
             Path { p in
                 p.move(to: CGPoint(x: 0, y: 0))
                 p.addLine(to: CGPoint(x: 11, y: 9))
@@ -224,7 +391,7 @@ public struct WhiteboardCanvasView: View {
         }
         let lum = 0.2126 * linearize(r) + 0.7152 * linearize(g) + 0.0722 * linearize(b)
         let contrastWithWhite = (1.0 + 0.05) / (lum + 0.05)
-        let contrastWithDark = (lum + 0.05) / (0.015 + 0.05) // #0F172A relative luminance ~0.015
+        let contrastWithDark = (lum + 0.05) / (0.015 + 0.05)
         return contrastWithDark > contrastWithWhite
             ? Color(red: 15.0 / 255.0, green: 23.0 / 255.0, blue: 42.0 / 255.0)
             : .white
@@ -247,6 +414,8 @@ public struct WhiteboardCanvasView: View {
         viewSize: CGSize,
         isDark: Bool
     ) {
+        let canvasIsDark = AKDLRenderer.isDarkBackground(fromHex: session.backgroundColor, fallbackIsDark: isDark)
+
         // Fill background
         ctx.saveGState()
         ctx.setFillColor(AKDLRenderer.cgColor(fromHex: session.backgroundColor, fallbackIsDark: isDark))
@@ -256,13 +425,36 @@ public struct WhiteboardCanvasView: View {
         let cam = session.camera
         let visibleScene = cam.visibleSceneRect(viewSize: viewSize).insetBy(dx: -64, dy: -64)
 
+        // Optional canvas dot grid (`overlay.gridSpacing`)
+        if let spacing = session.overlay?.gridSpacing, spacing > 1.0, spacing * cam.zoom >= 6.0 {
+            ctx.saveGState()
+            let dotColor = canvasIsDark
+                ? AKDLColor(r: 255, g: 255, b: 255, a: 36).cgColor
+                : AKDLColor(r: 15, g: 23, b: 42, a: 32).cgColor
+            ctx.setFillColor(dotColor)
+            let startX = floor(visibleScene.minX / spacing) * spacing
+            let startY = floor(visibleScene.minY / spacing) * spacing
+            let endX = visibleScene.maxX
+            let endY = visibleScene.maxY
+            var x = startX
+            while x <= endX {
+                var y = startY
+                while y <= endY {
+                    let vp = cam.sceneToView(CGPoint(x: x, y: y))
+                    ctx.fill(CGRect(x: vp.x - 0.75, y: vp.y - 0.75, width: 1.5, height: 1.5))
+                    y += spacing
+                }
+                x += spacing
+            }
+            ctx.restoreGState()
+        }
+
         ctx.saveGState()
         defer { ctx.restoreGState() }
         ctx.translateBy(x: cam.offsetX, y: cam.offsetY)
         ctx.scaleBy(x: cam.zoom, y: cam.zoom)
 
         // Render base layer first, then lifted layer in retained z-order, culling off-screen bounds.
-        let canvasIsDark = AKDLRenderer.isDarkBackground(fromHex: session.backgroundColor, fallbackIsDark: isDark)
         for targetLayer in [BoardLayer.base, BoardLayer.lifted] {
             for id in session.itemOrder {
                 guard let item = session.itemsById[id], item.layer == targetLayer else { continue }
@@ -283,23 +475,28 @@ private struct MacWhiteboardCanvasRepresentable: NSViewRepresentable {
     let isDark: Bool
     let renderRevision: UInt64
     let camera: AKDLRenderer.Camera
+    let cursorKind: BoardCursorKind
 
     func makeNSView(context: Context) -> MacWhiteboardNSView {
-        let view = MacWhiteboardNSView(session: session, isDark: isDark)
-        return view
+        MacWhiteboardNSView(session: session, isDark: isDark)
     }
 
     func updateNSView(_ nsView: MacWhiteboardNSView, context: Context) {
         nsView.session = session
         nsView.isDark = isDark
+        nsView.cursorKind = cursorKind
         nsView.needsDisplay = true
+        nsView.window?.invalidateCursorRects(for: nsView)
     }
 }
 
 private final class MacWhiteboardNSView: NSView {
     var session: WhiteboardDocumentSession
     var isDark: Bool
-    private var lastDragPoint: CGPoint?
+    var cursorKind: BoardCursorKind = .default
+    private var lastPanPoint: CGPoint?
+    private var isPointerStrokeActive: Bool = false
+    private var isSpaceHeld: Bool = false
     private var trackingArea: NSTrackingArea?
 
     init(session: WhiteboardDocumentSession, isDark: Bool) {
@@ -313,6 +510,23 @@ private final class MacWhiteboardNSView: NSView {
 
     override var isFlipped: Bool { true }
     override var acceptsFirstResponder: Bool { true }
+
+    override func resetCursorRects() {
+        super.resetCursorRects()
+        let cursor: NSCursor
+        if isSpaceHeld || lastPanPoint != nil {
+            cursor = lastPanPoint != nil ? .closedHand : .openHand
+        } else {
+            switch cursorKind {
+            case .default: cursor = .arrow
+            case .crosshair, .eraser, .resize, .rotate: cursor = .crosshair
+            case .grab: cursor = .openHand
+            case .grabbing: cursor = .closedHand
+            case .text: cursor = .iBeam
+            }
+        }
+        addCursorRect(bounds, cursor: cursor)
+    }
 
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
@@ -334,6 +548,24 @@ private final class MacWhiteboardNSView: NSView {
         MainActor.assumeIsolated {
             WhiteboardCanvasView.drawBoard(session: session, in: ctx, viewSize: bounds.size, isDark: isDark)
         }
+    }
+
+    override func keyDown(with event: NSEvent) {
+        if event.keyCode == 49 { // Space
+            isSpaceHeld = true
+            window?.invalidateCursorRects(for: self)
+            return
+        }
+        super.keyDown(with: event)
+    }
+
+    override func keyUp(with event: NSEvent) {
+        if event.keyCode == 49 {
+            isSpaceHeld = false
+            window?.invalidateCursorRects(for: self)
+            return
+        }
+        super.keyUp(with: event)
     }
 
     override func scrollWheel(with event: NSEvent) {
@@ -363,25 +595,80 @@ private final class MacWhiteboardNSView: NSView {
         }
     }
 
+    override func otherMouseDown(with event: NSEvent) {
+        lastPanPoint = convert(event.locationInWindow, from: nil)
+        window?.invalidateCursorRects(for: self)
+    }
+
+    override func otherMouseDragged(with event: NSEvent) {
+        guard let prev = lastPanPoint else { return }
+        let loc = convert(event.locationInWindow, from: nil)
+        lastPanPoint = loc
+        MainActor.assumeIsolated {
+            session.panBy(deltaX: loc.x - prev.x, deltaY: loc.y - prev.y, viewportSize: bounds.size)
+        }
+    }
+
+    override func otherMouseUp(with event: NSEvent) {
+        lastPanPoint = nil
+        window?.invalidateCursorRects(for: self)
+    }
+
+    private func makeSample(event: NSEvent, phase: BoardPointerPhase) -> BoardPointerSample {
+        let loc = convert(event.locationInWindow, from: nil)
+        let mods = event.modifierFlags
+        let isPen = event.subtype == .tabletPoint
+        let pressure: Double = isPen ? Double(max(0, min(1, event.pressure))) : 0.5
+        return BoardPointerSample(
+            position: BoardPoint(x: loc.x, y: loc.y),
+            phase: phase,
+            device: isPen ? .pen : .mouse,
+            modifiers: BoardModifiers(
+                shift: mods.contains(.shift),
+                alt: mods.contains(.option),
+                control: mods.contains(.command) || mods.contains(.control)
+            ),
+            pressure: pressure,
+            predicted: false,
+            clickCount: UInt8(min(max(event.clickCount, 0), 255))
+        )
+    }
+
     override func mouseDown(with event: NSEvent) {
         window?.makeFirstResponder(self)
-        lastDragPoint = convert(event.locationInWindow, from: nil)
+        let loc = convert(event.locationInWindow, from: nil)
+        MainActor.assumeIsolated {
+            if !session.canEdit || session.activeTool == .hand || isSpaceHeld {
+                lastPanPoint = loc
+                isPointerStrokeActive = false
+            } else {
+                isPointerStrokeActive = true
+                lastPanPoint = nil
+                session.sendPointerBatch([makeSample(event: event, phase: .down)])
+            }
+        }
     }
 
     override func mouseDragged(with event: NSEvent) {
         let loc = convert(event.locationInWindow, from: nil)
-        if let prev = lastDragPoint {
-            let dx = Double(loc.x - prev.x)
-            let dy = Double(loc.y - prev.y)
-            MainActor.assumeIsolated {
-                session.panBy(deltaX: dx, deltaY: dy, viewportSize: bounds.size)
+        MainActor.assumeIsolated {
+            if isPointerStrokeActive {
+                session.sendPointerBatch([makeSample(event: event, phase: .move)])
+            } else if let prev = lastPanPoint {
+                lastPanPoint = loc
+                session.panBy(deltaX: loc.x - prev.x, deltaY: loc.y - prev.y, viewportSize: bounds.size)
             }
         }
-        lastDragPoint = loc
     }
 
     override func mouseUp(with event: NSEvent) {
-        lastDragPoint = nil
+        MainActor.assumeIsolated {
+            if isPointerStrokeActive {
+                isPointerStrokeActive = false
+                session.sendPointerBatch([makeSample(event: event, phase: .up)])
+            }
+            lastPanPoint = nil
+        }
     }
 
     override func mouseMoved(with event: NSEvent) {
@@ -419,21 +706,30 @@ private struct IOSWhiteboardCanvasRepresentable: UIViewRepresentable {
 private final class IOSWhiteboardUIView: UIView {
     var session: WhiteboardDocumentSession
     var isDark: Bool
+    private var lastPanTranslation: CGPoint = .zero
+    private var lastPinchScale: CGFloat = 1.0
+    private var activeStrokeTouch: UITouch?
+    private var activeStrokeStartTime: TimeInterval = 0
+    private var activeStrokeWasTouch: Bool = false
 
     init(session: WhiteboardDocumentSession, isDark: Bool) {
         self.session = session
         self.isDark = isDark
         super.init(frame: .zero)
         isOpaque = true
+        isMultipleTouchEnabled = true
 
         let pan = UIPanGestureRecognizer(target: self, action: #selector(handlePan(_:)))
-        addGestureRecognizer(pan)
-
+        pan.minimumNumberOfTouches = 1
+        pan.maximumNumberOfTouches = 2
+        pan.cancelsTouchesInView = false
         let pinch = UIPinchGestureRecognizer(target: self, action: #selector(handlePinch(_:)))
-        addGestureRecognizer(pinch)
-
+        pinch.cancelsTouchesInView = false
         let doubleTap = UITapGestureRecognizer(target: self, action: #selector(handleDoubleTap(_:)))
         doubleTap.numberOfTapsRequired = 2
+        doubleTap.cancelsTouchesInView = false
+        addGestureRecognizer(pan)
+        addGestureRecognizer(pinch)
         addGestureRecognizer(doubleTap)
     }
 
@@ -447,25 +743,126 @@ private final class IOSWhiteboardUIView: UIView {
         }
     }
 
-    @objc private func handlePan(_ gesture: UIPanGestureRecognizer) {
-        let delta = gesture.translation(in: self)
-        gesture.setTranslation(.zero, in: self)
+    private func makeTouchSample(_ touch: UITouch, phase: BoardPointerPhase, predicted: Bool) -> BoardPointerSample {
+        let loc = touch.location(in: self)
+        let isPen = touch.type == .pencil
+        let pressure: Double
+        if touch.maximumPossibleForce > 0 {
+            pressure = Double(max(0, min(1, touch.force / touch.maximumPossibleForce)))
+        } else {
+            pressure = 0.5
+        }
+        return BoardPointerSample(
+            position: BoardPoint(x: loc.x, y: loc.y),
+            phase: phase,
+            device: isPen ? .pen : .touch,
+            modifiers: BoardModifiers(shift: false, alt: false, control: false),
+            pressure: pressure,
+            predicted: predicted,
+            clickCount: UInt8(min(max(touch.tapCount, 0), 255))
+        )
+    }
+
+    override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
         MainActor.assumeIsolated {
-            session.panBy(deltaX: Double(delta.x), deltaY: Double(delta.y), viewportSize: bounds.size)
+            guard session.canEdit, session.activeTool != .hand else { return }
+            let allTouches = event?.allTouches ?? touches
+            // 150 ms two-finger pinch override: if a 2nd finger lands within 150 ms of a touch stroke, cancel stroke!
+            if let active = activeStrokeTouch,
+               activeStrokeWasTouch,
+               allTouches.count >= 2,
+               (Date().timeIntervalSinceReferenceDate - activeStrokeStartTime) <= 0.15
+            {
+                let cancelSample = makeTouchSample(active, phase: .cancel, predicted: false)
+                activeStrokeTouch = nil
+                session.sendPointerBatch([cancelSample])
+                return
+            }
+            guard activeStrokeTouch == nil, allTouches.count == 1, let touch = touches.first else { return }
+            activeStrokeTouch = touch
+            activeStrokeStartTime = Date().timeIntervalSinceReferenceDate
+            activeStrokeWasTouch = (touch.type != .pencil)
+            session.sendPointerBatch([makeTouchSample(touch, phase: .down, predicted: false)])
         }
     }
 
-    @objc private func handlePinch(_ gesture: UIPinchGestureRecognizer) {
-        let loc = gesture.location(in: self)
-        let scale = Double(gesture.scale)
-        gesture.scale = 1.0
+    override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
         MainActor.assumeIsolated {
-            session.zoomBy(factor: scale, anchor: loc, viewportSize: bounds.size)
+            guard let active = activeStrokeTouch, touches.contains(active) else { return }
+            var samples: [BoardPointerSample] = []
+            if let coalesced = event?.coalescedTouches(for: active), !coalesced.isEmpty {
+                for t in coalesced {
+                    samples.append(makeTouchSample(t, phase: .move, predicted: false))
+                }
+            } else {
+                samples.append(makeTouchSample(active, phase: .move, predicted: false))
+            }
+            if active.type == .pencil, let predicted = event?.predictedTouches(for: active), !predicted.isEmpty {
+                for p in predicted {
+                    samples.append(makeTouchSample(p, phase: .move, predicted: true))
+                }
+            }
+            session.sendPointerBatch(samples)
         }
     }
 
-    @objc private func handleDoubleTap(_ gesture: UITapGestureRecognizer) {
+    override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
         MainActor.assumeIsolated {
+            guard let active = activeStrokeTouch, touches.contains(active) else { return }
+            activeStrokeTouch = nil
+            session.sendPointerBatch([makeTouchSample(active, phase: .up, predicted: false)])
+        }
+    }
+
+    override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
+        MainActor.assumeIsolated {
+            guard let active = activeStrokeTouch, touches.contains(active) else { return }
+            activeStrokeTouch = nil
+            session.sendPointerBatch([makeTouchSample(active, phase: .cancel, predicted: false)])
+        }
+    }
+
+    @objc private func handlePan(_ gr: UIPanGestureRecognizer) {
+        MainActor.assumeIsolated {
+            // When editable and non-hand tool is active, require 2 fingers to pan (1 finger/Pencil draws).
+            if session.canEdit && session.activeTool != .hand && gr.numberOfTouches < 2 {
+                lastPanTranslation = .zero
+                return
+            }
+            let t = gr.translation(in: self)
+            switch gr.state {
+            case .began:
+                lastPanTranslation = t
+            case .changed:
+                let dx = t.x - lastPanTranslation.x
+                let dy = t.y - lastPanTranslation.y
+                lastPanTranslation = t
+                session.panBy(deltaX: dx, deltaY: dy, viewportSize: bounds.size)
+            default:
+                lastPanTranslation = .zero
+            }
+        }
+    }
+
+    @objc private func handlePinch(_ gr: UIPinchGestureRecognizer) {
+        switch gr.state {
+        case .began:
+            lastPinchScale = gr.scale
+        case .changed:
+            let factor = Double(gr.scale / max(0.01, lastPinchScale))
+            lastPinchScale = gr.scale
+            let anchor = gr.location(in: self)
+            MainActor.assumeIsolated {
+                session.zoomBy(factor: factor, anchor: anchor, viewportSize: bounds.size)
+            }
+        default:
+            lastPinchScale = 1.0
+        }
+    }
+
+    @objc private func handleDoubleTap(_ gr: UITapGestureRecognizer) {
+        MainActor.assumeIsolated {
+            guard !session.canEdit || session.activeTool == .hand else { return }
             session.fitToScene(viewportSize: bounds.size)
         }
     }
