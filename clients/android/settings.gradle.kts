@@ -17,6 +17,13 @@ dependencyResolutionManagement {
     repositories {
         google()
         mavenCentral()
+        maven {
+            url = uri("https://jitpack.io")
+            content {
+                // Strictly scoped for LiveKit Android SDK's audioswitch dependency
+                includeGroup("com.github.davidliu")
+            }
+        }
     }
 }
 

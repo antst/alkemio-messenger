@@ -1,5 +1,7 @@
 package io.alkem.messenger.core
 
+import io.alkem.messenger.platform.CallAudioRoute
+import io.alkem.messenger.platform.CallParticipantSnapshot
 import uniffi.alkemio_ffi.FfiAccountPrivacySettings
 import uniffi.alkemio_ffi.FfiActorCapabilities
 import uniffi.alkemio_ffi.FfiActorKind
@@ -9,6 +11,8 @@ import uniffi.alkemio_ffi.FfiAppBadgeMode
 import uniffi.alkemio_ffi.FfiAppPreferences
 import uniffi.alkemio_ffi.FfiAppearancePreference
 import uniffi.alkemio_ffi.FfiBadgeSummary
+import uniffi.alkemio_ffi.FfiCallConnectionState
+import uniffi.alkemio_ffi.FfiCallLayoutMode
 import uniffi.alkemio_ffi.FfiChatFolder
 import uniffi.alkemio_ffi.FfiChatFolderKind
 import uniffi.alkemio_ffi.FfiChatFolderSummary
@@ -958,6 +962,53 @@ object DemoFixtureFactory {
         FfiReactionSender("🚀", "demo-sofia", "Sofia Lind", null, "SL", 4u, "r3", BASE_TS_MS - 330_000L),
     )
 
+    fun callParticipants(includeScreenShare: Boolean): List<CallParticipantSnapshot> = listOf(
+        CallParticipantSnapshot(
+            id = MY_ACTOR_ID,
+            displayName = "Elena Vance",
+            avatarMonogram = "EV",
+            avatarColorIndex = 0u,
+            isLocal = true,
+            isSpeaking = false,
+            isMuted = false,
+            hasCamera = false,
+            hasScreenShare = false,
+        ),
+        CallParticipantSnapshot(
+            id = "demo-marcus",
+            displayName = "Marcus Chen",
+            avatarMonogram = "MC",
+            avatarColorIndex = 1u,
+            isLocal = false,
+            isSpeaking = true,
+            isMuted = false,
+            hasCamera = false,
+            hasScreenShare = includeScreenShare,
+        ),
+        CallParticipantSnapshot(
+            id = "demo-sofia",
+            displayName = "Sofia Lind",
+            avatarMonogram = "SL",
+            avatarColorIndex = 4u,
+            isLocal = false,
+            isSpeaking = false,
+            isMuted = true,
+            hasCamera = false,
+            hasScreenShare = false,
+        ),
+        CallParticipantSnapshot(
+            id = "demo-priya",
+            displayName = "Priya Patel",
+            avatarMonogram = "PP",
+            avatarColorIndex = 2u,
+            isLocal = false,
+            isSpeaking = false,
+            isMuted = false,
+            hasCamera = false,
+            hasScreenShare = false,
+        ),
+    )
+
     fun buildDemoState(
         scene: String? = null,
         appearanceOverride: FfiAppearancePreference? = null,
@@ -968,7 +1019,18 @@ object DemoFixtureFactory {
         }
         val demoRooms = rooms()
         val selectedRoomId = when (scene) {
-            "phone-timeline", "phone-timeline-top", "phone-longpress", "phone-lightbox", "phone-thread", "tablet-medium", "tablet-wide" -> "room-design"
+            "phone-timeline",
+            "phone-timeline-top",
+            "phone-longpress",
+            "phone-lightbox",
+            "phone-thread",
+            "tablet-medium",
+            "tablet-wide",
+            "call-stage-grid",
+            "call-stage-share",
+            "call-minimized",
+            "call-incoming",
+            -> "room-design"
             else -> null
         }
         val selectedTab = when (scene) {
@@ -980,6 +1042,69 @@ object DemoFixtureFactory {
             "tablet-wide" -> InspectorMode.RoomInfo
             "phone-thread" -> InspectorMode.Thread("demo-m2")
             else -> InspectorMode.None
+        }
+        val activeCall = when (scene) {
+            "call-stage-grid" -> ActiveCallState(
+                roomId = "room-design",
+                roomTitle = "Product Design",
+                callId = "demo-call-grid",
+                joinToken = "demo-join",
+                connectionState = FfiCallConnectionState.CONNECTED,
+                stageExpanded = true,
+                layoutMode = FfiCallLayoutMode.GRID,
+                demoElapsedSecsOverride = 254L,
+                isMicEnabled = true,
+                isCameraEnabled = false,
+                participants = callParticipants(includeScreenShare = false),
+                availableAudioRoutes = listOf(CallAudioRoute.Speaker, CallAudioRoute.Earpiece, CallAudioRoute.Bluetooth),
+                activeAudioRoute = CallAudioRoute.Speaker,
+            )
+            "call-stage-share" -> ActiveCallState(
+                roomId = "room-design",
+                roomTitle = "Product Design",
+                callId = "demo-call-share",
+                joinToken = "demo-join",
+                connectionState = FfiCallConnectionState.CONNECTED,
+                stageExpanded = true,
+                layoutMode = FfiCallLayoutMode.SHARE_FOCUS,
+                demoElapsedSecsOverride = 512L,
+                isMicEnabled = true,
+                isCameraEnabled = false,
+                sharingSourceTitle = "Marcus Chen's screen",
+                participants = callParticipants(includeScreenShare = true),
+                availableAudioRoutes = listOf(CallAudioRoute.Speaker, CallAudioRoute.Earpiece, CallAudioRoute.Bluetooth),
+                activeAudioRoute = CallAudioRoute.Speaker,
+            )
+            "call-minimized" -> ActiveCallState(
+                roomId = "room-design",
+                roomTitle = "Product Design",
+                callId = "demo-call-mini",
+                joinToken = "demo-join",
+                connectionState = FfiCallConnectionState.CONNECTED,
+                stageExpanded = false,
+                layoutMode = FfiCallLayoutMode.GRID,
+                demoElapsedSecsOverride = 185L,
+                isMicEnabled = true,
+                isCameraEnabled = false,
+                participants = callParticipants(includeScreenShare = false),
+            )
+            else -> null
+        }
+        val incomingCall = if (scene == "call-incoming") {
+            IncomingCallRing(
+                roomId = "room-sofia",
+                roomTitle = "Sofia Lind",
+                callerId = "demo-sofia",
+                callerName = "Sofia Lind",
+                callerAvatarColorIndex = 4u,
+                callId = "demo-ring-1",
+                isVideo = true,
+                notificationEventId = "ev-ring-1",
+                timestampMs = BASE_TS_MS,
+                expiresAtMs = BASE_TS_MS + 60_000L,
+            )
+        } else {
+            null
         }
         val notifications = notifications()
         val tl = selectedRoomId?.let { timeline(it) } ?: emptyList()
@@ -1029,6 +1154,8 @@ object DemoFixtureFactory {
             appPreferences = prefs,
             activeCompactTab = selectedTab,
             inspectorMode = inspectorMode,
+            activeCall = activeCall,
+            incomingCall = incomingCall,
             isDemoMode = true,
         )
     }

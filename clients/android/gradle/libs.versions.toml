@@ -8,6 +8,7 @@ composeBom = "2024.12.01"
 navigationCompose = "2.8.5"
 browser = "1.8.0"
 coil = "2.7.0"
+livekit = "2.32.0"
 coroutines = "1.9.0"
 jna = "5.15.0"
 junit = "4.13.2"
@@ -33,6 +34,7 @@ androidx-compose-material3-window-size = { group = "androidx.compose.material3",
 androidx-navigation-compose = { group = "androidx.navigation", name = "navigation-compose", version.ref = "navigationCompose" }
 androidx-browser = { group = "androidx.browser", name = "browser", version.ref = "browser" }
 coil-compose = { group = "io.coil-kt", name = "coil-compose", version.ref = "coil" }
+livekit-android = { group = "io.livekit", name = "livekit-android", version.ref = "livekit" }
 kotlinx-coroutines-android = { group = "org.jetbrains.kotlinx", name = "kotlinx-coroutines-android", version.ref = "coroutines" }
 jna-aar = { group = "net.java.dev.jna", name = "jna", version.ref = "jna" }
 jna-jvm = { group = "net.java.dev.jna", name = "jna", version.ref = "jna" }

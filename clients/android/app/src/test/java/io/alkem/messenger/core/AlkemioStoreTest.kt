@@ -1,10 +1,23 @@
 package io.alkem.messenger.core
 
 import io.alkem.messenger.design.ClarityStrings
+import io.alkem.messenger.platform.CallAudioRoute
+import io.alkem.messenger.platform.CallContractHelpers
+import io.alkem.messenger.platform.CallParticipantSnapshot
+import io.alkem.messenger.platform.CallServiceController
+import io.alkem.messenger.platform.CallTransport
+import io.alkem.messenger.platform.CallTransportEvent
 import io.alkem.messenger.platform.OAuthAuthorizer
 import io.alkem.messenger.platform.OAuthCallbackPayload
 import io.alkem.messenger.platform.OAuthError
 import io.alkem.messenger.platform.PickedLocalFile
+import io.alkem.messenger.platform.PushDeepLinkRouter
+import io.alkem.messenger.platform.PushDeepLinkTarget
+import io.alkem.messenger.platform.PushTokenProvider
+import io.alkem.messenger.platform.PushTokenRegistrar
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import java.io.File
 import kotlin.io.path.createTempDirectory
 import kotlinx.coroutines.CompletableDeferred
@@ -28,6 +41,9 @@ import uniffi.alkemio_ffi.FfiActorProfile
 import uniffi.alkemio_ffi.FfiAlkemioNotificationsPage
 import uniffi.alkemio_ffi.FfiAppPreferences
 import uniffi.alkemio_ffi.FfiBadgeSummary
+import uniffi.alkemio_ffi.FfiCallConnectionState
+import uniffi.alkemio_ffi.FfiCallLayoutMode
+import uniffi.alkemio_ffi.FfiCallSurfaceMode
 import uniffi.alkemio_ffi.FfiChatFilter
 import uniffi.alkemio_ffi.FfiChatFolder
 import uniffi.alkemio_ffi.FfiChatFolderKind
@@ -36,10 +52,12 @@ import uniffi.alkemio_ffi.FfiCoreEvent
 import uniffi.alkemio_ffi.FfiEventListener
 import uniffi.alkemio_ffi.FfiException
 import uniffi.alkemio_ffi.FfiLinkSpan
+import uniffi.alkemio_ffi.FfiLiveKitJoin
 import uniffi.alkemio_ffi.FfiLoginRequest
 import uniffi.alkemio_ffi.FfiMentionSpan
 import uniffi.alkemio_ffi.FfiMessageReader
 import uniffi.alkemio_ffi.FfiOutboxReceipt
+import uniffi.alkemio_ffi.FfiPushTransport
 import uniffi.alkemio_ffi.FfiQuickSwitcherItem
 import uniffi.alkemio_ffi.FfiReactionSender
 import uniffi.alkemio_ffi.FfiRoomMember
@@ -112,6 +130,16 @@ class AlkemioStoreTest {
         var lastCachedTimelineLimit: UInt = 0u
         var cachedTimelineOverride: ((String, UInt) -> List<FfiTimelineItem>)? = null
         var fetchRoomHistoryOverride: ((String, String?) -> FfiTimelinePage)? = null
+        var joinCallGate: CompletableDeferred<Unit>? = null
+        var joinCallTokenSeq: Int = 0
+        val joinCallRooms: MutableList<String> = mutableListOf()
+        val joinCallIds: MutableList<Pair<String, String>> = mutableListOf()
+        val sendCallNotifyCalls: MutableList<Pair<String, Boolean>> = mutableListOf()
+        val declineCallEvents: MutableList<String> = mutableListOf()
+        val leaveCallAttempts: MutableList<Pair<String, String>> = mutableListOf()
+        var unconditionalLeaveCallCount: Int = 0
+        val registeredPushTokens: MutableList<Pair<FfiPushTransport, String>> = mutableListOf()
+        var resetPushBadgeCalls: Int = 0
         var threadDrafts: MutableMap<String, String> = mutableMapOf()
         var prefs: FfiAppPreferences = DemoFixtureFactory.defaultPreferences()
         val folders: MutableList<FfiChatFolderSummary> = DemoFixtureFactory.folders().toMutableList()
@@ -292,6 +320,52 @@ class AlkemioStoreTest {
         override suspend fun fetchMediaPathTracked(mxcUri: String, thumbWidth: UInt?, thumbHeight: UInt?, transferId: String, roomUuid: String?): String =
             "/tmp/fake-media.png"
         override suspend fun cancelMediaTransfer(transferId: String): Boolean = true
+
+        override suspend fun joinCall(roomUuid: String, callId: String): FfiLiveKitJoin {
+            joinCallRooms.add(roomUuid)
+            joinCallIds.add(roomUuid to callId)
+            val seq = ++joinCallTokenSeq
+            joinCallGate?.await()
+            return FfiLiveKitJoin(
+                roomId = roomUuid,
+                callId = callId,
+                livekitUrl = "wss://livekit.example.org",
+                jwt = "jwt-$seq",
+                memberEventId = "ev-member-$seq",
+                joinToken = "join-token-$seq",
+            )
+        }
+
+        override suspend fun sendCallNotify(roomUuid: String, callId: String, joinToken: String, isVideo: Boolean): String {
+            sendCallNotifyCalls.add(roomUuid to isVideo)
+            return "ev-notify"
+        }
+
+        override suspend fun declineCall(roomUuid: String, notificationEventUuid: String, callId: String?): String {
+            declineCallEvents.add(notificationEventUuid)
+            return "ev-decline"
+        }
+
+        override suspend fun leaveCall(roomUuid: String) {
+            unconditionalLeaveCallCount += 1
+        }
+
+        override suspend fun leaveCallAttempt(roomUuid: String, joinToken: String) {
+            leaveCallAttempts.add(roomUuid to joinToken)
+        }
+
+        override suspend fun registerPushToken(
+            transport: FfiPushTransport,
+            deviceToken: String,
+            userAgent: String?,
+        ): String {
+            registeredPushTokens.add(transport to deviceToken)
+            return "push-sub-1"
+        }
+
+        override suspend fun resetPushBadge() {
+            resetPushBadgeCalls += 1
+        }
 
         override fun close() {}
     }
@@ -766,13 +840,301 @@ class AlkemioStoreTest {
         gateway.sendTextGate = gate
         store.sendThreadReply()
         store.sendThreadReply() // Double-tap while first send is in-flight
-        assertTrue(store.uiState.value.isSendingThreadReply)
+        assertTrue(store.uiState.value.isSendingCurrentThread)
+
+        // Switching to another thread root must NOT be blocked by Thread 1's in-flight send
+        val secondRoot = store.uiState.value.timeline[1]
+        store.openThread(secondRoot)
+        assertFalse(store.uiState.value.isSendingCurrentThread)
 
         gate.complete(Unit)
         advanceUntilIdle()
 
         assertEquals(1, gateway.sendTextCalls)
-        assertFalse(store.uiState.value.isSendingThreadReply)
-        assertEquals("", store.uiState.value.threadComposerText)
+        assertTrue(store.uiState.value.sendingThreadRootIds.isEmpty())
+    }
+
+    @Test
+    fun jumpToMessageDistinguishesNetworkErrorFromNotFound() = runTest(testDispatcher) {
+        val gateway = FakeGateway(restoreResult = true)
+        var failHistory = false
+        gateway.fetchRoomHistoryOverride = { _, _ ->
+            if (failHistory) throw FfiException.Network("socket timeout")
+            FfiTimelinePage(DemoFixtureFactory.timeline("room-design"), null, emptyList())
+        }
+        val store = AlkemioStore(
+            dataDir = "/tmp/test-data",
+            secureStore = FakeSecureStore(),
+            oauthAuthorizer = FakeOAuthAuthorizer(),
+            localPrefs = InMemoryLocalPreferencesStore(),
+            clientFactory = { _, _ -> gateway },
+            ioDispatcher = testDispatcher,
+            appShutdownScope = this,
+        )
+        store.bootstrap()
+        advanceUntilIdle()
+        store.selectRoom("room-design")
+        advanceUntilIdle()
+
+        failHistory = true
+        store.jumpToMessage("unloaded-msg")
+        advanceUntilIdle()
+
+        assertEquals(ClarityStrings.errorOffline, store.uiState.value.errorBanner)
+        assertFalse(store.uiState.value.isJumpingToMessage)
+        assertNull(store.uiState.value.highlightedMessageId)
+    }
+
+    @Test
+    fun callLifecycleFencesSupersededJoinsUsesLeaveCallAttemptAndBlocksAiRooms() = runTest(testDispatcher) {
+        val gateway = FakeGateway(restoreResult = true)
+        var connectCalls = 0
+        var disconnectCalls = 0
+        var serviceStarts = 0
+        var serviceStops = 0
+        val fakeTransport = object : CallTransport {
+            override val supportsLiveCalls = true
+            private val _events = MutableSharedFlow<CallTransportEvent>(extraBufferCapacity = 16)
+            override val events: SharedFlow<CallTransportEvent> = _events.asSharedFlow()
+            override suspend fun connect(livekitUrl: String, jwt: String, enableMic: Boolean, enableCamera: Boolean) {
+                connectCalls += 1
+            }
+            override suspend fun setMicEnabled(enabled: Boolean) {}
+            override suspend fun setCameraEnabled(enabled: Boolean) {}
+            override suspend fun flipCamera() {}
+            override suspend fun startScreenShare(mediaProjectionPermissionResultData: android.content.Intent) {}
+            override suspend fun stopScreenShare() {}
+            override fun selectAudioRoute(route: CallAudioRoute) {}
+            override fun attachVideoRenderer(participantId: String, isScreenShare: Boolean, renderer: Any) {}
+            override fun detachVideoRenderer(participantId: String, isScreenShare: Boolean, renderer: Any) {}
+            override fun detachAndReleaseVideoRenderer(participantId: String, isScreenShare: Boolean, renderer: Any) {}
+            override suspend fun disconnect() { disconnectCalls += 1 }
+        }
+        val fakeService = object : CallServiceController {
+            override fun startCallService(roomTitle: String, includeCamera: Boolean, includeScreenShare: Boolean) {
+                serviceStarts += 1
+            }
+            override fun stopCallService() { serviceStops += 1 }
+        }
+
+        val store = AlkemioStore(
+            dataDir = "/tmp/test-data",
+            secureStore = FakeSecureStore(),
+            oauthAuthorizer = FakeOAuthAuthorizer(),
+            localPrefs = InMemoryLocalPreferencesStore(),
+            clientFactory = { _, _ -> gateway },
+            callTransport = fakeTransport,
+            callServiceController = fakeService,
+            ioDispatcher = testDispatcher,
+            appShutdownScope = this,
+        )
+        store.bootstrap()
+        advanceUntilIdle()
+
+        // AI rooms must never allow starting calls
+        val aiRoom = store.uiState.value.allNonArchivedRooms.first { it.isVirtualContributor }
+        assertFalse(store.canStartCall(aiRoom))
+        store.startOrJoinCall(aiRoom.id, withVideo = false)
+        advanceUntilIdle()
+        assertNull(store.uiState.value.activeCall)
+
+        // Fresh call in room-design -> uses prod MatrixRTC callId = "", joins, connects, fires sendCallNotify
+        store.startOrJoinCall("room-design", withVideo = true)
+        advanceUntilIdle()
+        assertEquals(FfiCallConnectionState.CONNECTED, store.uiState.value.activeCall?.connectionState)
+        assertEquals(FfiCallSurfaceMode.STAGE, store.uiState.value.callSurfaceMode)
+        assertEquals(listOf("room-design" to ""), gateway.joinCallIds)
+        assertEquals(1, connectCalls)
+        assertEquals(1, serviceStarts)
+        assertEquals(listOf("room-design" to true), gateway.sendCallNotifyCalls)
+
+        // Minimizing switches single surface to MINIMIZED_CARD
+        store.setCallStageExpanded(false)
+        assertEquals(FfiCallSurfaceMode.MINIMIZED_CARD, store.uiState.value.callSurfaceMode)
+
+        // Hangup uses leaveCallAttempt(roomId, joinToken), NEVER unconditional leaveCall
+        store.leaveActiveCall()
+        advanceUntilIdle()
+        assertNull(store.uiState.value.activeCall)
+        assertEquals(FfiCallSurfaceMode.HIDDEN, store.uiState.value.callSurfaceMode)
+        assertEquals(0, gateway.unconditionalLeaveCallCount)
+        assertEquals(listOf("room-design" to "join-token-1"), gateway.leaveCallAttempts)
+        assertEquals(1, disconnectCalls)
+        assertEquals(1, serviceStops)
+
+        // Superseded join rolls back cleanly via leaveCallAttempt with exact joinToken
+        val joinGate = CompletableDeferred<Unit>()
+        gateway.joinCallGate = joinGate
+        store.startOrJoinCall("room-design", withVideo = false)
+        testScheduler.runCurrent()
+        gateway.joinCallGate = null
+        store.startOrJoinCall("room-sofia", withVideo = false)
+        joinGate.complete(Unit)
+        advanceUntilIdle()
+
+        assertEquals("room-sofia", store.uiState.value.activeCall?.roomId)
+        assertTrue(gateway.leaveCallAttempts.contains("room-design" to "join-token-2"))
+        assertEquals(0, gateway.unconditionalLeaveCallCount)
+
+        // Joining room-release (already has activeCallId = "call-sync") reuses it verbatim & skips duplicate notify
+        val notifyCountBefore = gateway.sendCallNotifyCalls.size
+        store.startOrJoinCall("room-release", withVideo = false)
+        advanceUntilIdle()
+        assertEquals("room-release", store.uiState.value.activeCall?.roomId)
+        assertEquals("call-sync", store.uiState.value.activeCall?.callId)
+        assertEquals(notifyCountBefore, gateway.sendCallNotifyCalls.size)
+    }
+
+    @Test
+    fun callLayoutPreservesUserGridChoiceAcrossSpeakerUpdatesAndQueuesColdStartDeepLinks() = runTest(testDispatcher) {
+        val gateway = FakeGateway(restoreResult = true)
+        val eventsFlow = MutableSharedFlow<CallTransportEvent>(extraBufferCapacity = 16)
+        val fakeTransport = object : CallTransport {
+            override val supportsLiveCalls = true
+            override val events: SharedFlow<CallTransportEvent> = eventsFlow.asSharedFlow()
+            override suspend fun connect(livekitUrl: String, jwt: String, enableMic: Boolean, enableCamera: Boolean) {}
+            override suspend fun setMicEnabled(enabled: Boolean) {}
+            override suspend fun setCameraEnabled(enabled: Boolean) {}
+            override suspend fun flipCamera() {}
+            override suspend fun startScreenShare(mediaProjectionPermissionResultData: android.content.Intent) {
+                throw IllegalStateException("capture denied")
+            }
+            override suspend fun stopScreenShare() {}
+            override fun selectAudioRoute(route: CallAudioRoute) {}
+            override fun attachVideoRenderer(participantId: String, isScreenShare: Boolean, renderer: Any) {}
+            override fun detachVideoRenderer(participantId: String, isScreenShare: Boolean, renderer: Any) {}
+            override fun detachAndReleaseVideoRenderer(participantId: String, isScreenShare: Boolean, renderer: Any) {}
+            override suspend fun disconnect() {}
+        }
+
+        val store = AlkemioStore(
+            dataDir = "/tmp/test-data",
+            secureStore = FakeSecureStore(),
+            oauthAuthorizer = FakeOAuthAuthorizer(),
+            localPrefs = InMemoryLocalPreferencesStore(),
+            clientFactory = { _, _ -> gateway },
+            callTransport = fakeTransport,
+            ioDispatcher = testDispatcher,
+            appShutdownScope = this,
+        )
+
+        // Cold-start notification deep link before SignedIn is queued and applied once signed in
+        store.handleNotificationDeepLink(roomId = "room-sofia", rawUrl = null)
+        assertNull(store.uiState.value.selectedRoomId)
+
+        store.bootstrap()
+        advanceUntilIdle()
+        assertEquals("room-sofia", store.uiState.value.selectedRoomId)
+
+        // Start call and emit a remote sharer -> auto-focuses SHARE_FOCUS
+        store.startOrJoinCall("room-design", withVideo = false)
+        advanceUntilIdle()
+        val sharerList = listOf(
+            CallParticipantSnapshot("me", "You", isLocal = true),
+            CallParticipantSnapshot("peer-1", "Marcus", hasScreenShare = true, isSpeaking = false),
+        )
+        eventsFlow.tryEmit(CallTransportEvent.ParticipantsChanged(sharerList))
+        advanceUntilIdle()
+        assertEquals(FfiCallLayoutMode.SHARE_FOCUS, store.uiState.value.activeCall?.layoutMode)
+
+        // User switches to GRID -> subsequent active-speaker update MUST NOT overwrite GRID
+        store.setCallLayoutMode(FfiCallLayoutMode.GRID)
+        eventsFlow.tryEmit(
+            CallTransportEvent.ParticipantsChanged(
+                sharerList.map { if (it.id == "peer-1") it.copy(isSpeaking = true) else it },
+            ),
+        )
+        advanceUntilIdle()
+        assertEquals(FfiCallLayoutMode.GRID, store.uiState.value.activeCall?.layoutMode)
+
+        // Failed local screen share cleanly reverts hasScreenShare & layoutMode
+        store.startCallScreenShare(android.content.Intent())
+        advanceUntilIdle()
+        assertFalse(store.uiState.value.activeCall?.isScreenSharing == true)
+        assertFalse(store.uiState.value.activeCall?.participants?.any { it.isLocal && it.hasScreenShare } == true)
+        assertEquals(FfiCallLayoutMode.GRID, store.uiState.value.activeCall?.layoutMode)
+    }
+
+    @Test
+    fun incomingCallRingAcceptDeclineAndPushRegistrationDeepLinkRouting() = runTest(testDispatcher) {
+        val gateway = FakeGateway(restoreResult = true)
+        val localPrefs = InMemoryLocalPreferencesStore()
+        val fakeTokenProvider = object : PushTokenProvider {
+            override suspend fun fetchCurrentToken(): String = "fcm-token-abc"
+        }
+        val store = AlkemioStore(
+            dataDir = "/tmp/test-data",
+            secureStore = FakeSecureStore(),
+            oauthAuthorizer = FakeOAuthAuthorizer(),
+            localPrefs = localPrefs,
+            clientFactory = { _, _ -> gateway },
+            pushTokenRegistrar = PushTokenRegistrar(localPrefs, fakeTokenProvider),
+            ioDispatcher = testDispatcher,
+            appShutdownScope = this,
+        )
+        // Before sign-in, notification permission prompt must stay false
+        assertFalse(store.shouldPromptNotificationsPermission())
+
+        store.bootstrap()
+        advanceUntilIdle()
+        assertTrue(store.shouldPromptNotificationsPermission())
+        store.markNotificationsPermissionPrompted()
+        assertFalse(store.shouldPromptNotificationsPermission())
+
+        // Token registered once on sign-in, deduplicated on resume
+        assertEquals(listOf(FfiPushTransport.FCM to "fcm-token-abc"), gateway.registeredPushTokens)
+        store.onAppResumed()
+        advanceUntilIdle()
+        assertEquals(1, gateway.registeredPushTokens.size)
+        assertTrue(gateway.resetPushBadgeCalls >= 2)
+
+        // Incoming call ring -> Decline sends declineCall and clears banner
+        val now = System.currentTimeMillis()
+        gateway.listener?.onEvent(
+            FfiCoreEvent.IncomingCall(
+                roomId = "room-sofia",
+                callerId = "demo-sofia",
+                callerName = "Sofia Lind",
+                callId = "call-99",
+                isVideo = true,
+                eventId = "ev-ring-99",
+                timestampMs = now,
+                expiresAtMs = now + 60_000L,
+                memberEventId = null,
+            ),
+        )
+        advanceUntilIdle()
+        assertEquals("call-99", store.uiState.value.incomingCall?.callId)
+        store.declineIncomingCall()
+        advanceUntilIdle()
+        assertNull(store.uiState.value.incomingCall)
+        assertEquals(listOf("ev-ring-99"), gateway.declineCallEvents)
+
+        // Deep-link router enforces same-origin HTTPS and app scheme
+        assertEquals(
+            PushDeepLinkTarget.OpenChat("room-design"),
+            PushDeepLinkRouter.routeUrl("https://alkem.io/chat/room-design", "https://alkem.io"),
+        )
+        assertEquals(
+            PushDeepLinkTarget.OpenChat("room-sofia"),
+            PushDeepLinkRouter.routeUrl("io.alkem.messenger://chat/room-sofia", "https://alkem.io"),
+        )
+        assertEquals(
+            PushDeepLinkTarget.OpenExternalUrl("https://alkem.io/spaces/climate-lab"),
+            PushDeepLinkRouter.routeUrl("https://alkem.io/spaces/climate-lab", "https://alkem.io"),
+        )
+        assertEquals(
+            PushDeepLinkTarget.None,
+            PushDeepLinkRouter.routeUrl("https://evil.example.org/chat/room-design", "https://alkem.io"),
+        )
+        assertEquals(
+            PushDeepLinkTarget.None,
+            PushDeepLinkRouter.routeUrl("javascript:alert(1)", "https://alkem.io"),
+        )
+
+        // Notification deep link selects exact room
+        store.handleNotificationDeepLink(roomId = null, rawUrl = "https://alkem.io/chat/room-sofia")
+        assertEquals("room-sofia", store.uiState.value.selectedRoomId)
+        assertEquals("04:14", CallContractHelpers.formatCallElapsedDuration(254L))
     }
 }

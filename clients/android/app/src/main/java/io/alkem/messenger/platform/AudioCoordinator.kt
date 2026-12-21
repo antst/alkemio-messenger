@@ -1,6 +1,9 @@
 package io.alkem.messenger.platform
 
 import android.content.Context
+import android.media.AudioAttributes
+import android.media.AudioFocusRequest
+import android.media.AudioManager
 import android.media.MediaPlayer
 import android.media.MediaRecorder
 import android.os.Build
@@ -32,12 +35,14 @@ data class AudioPlaybackState(
  */
 class AudioPlaybackManager(
     private val scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate),
+    private val context: Context? = null,
 ) {
     private val _state = MutableStateFlow(AudioPlaybackState())
     val state: StateFlow<AudioPlaybackState> = _state.asStateFlow()
 
     private var mediaPlayer: MediaPlayer? = null
     private var progressJob: Job? = null
+    private var audioFocusRequest: AudioFocusRequest? = null
 
     fun togglePlay(
         itemId: String,
@@ -50,10 +55,9 @@ class AudioPlaybackManager(
         if (current.activeItemId == itemId && mediaPlayer != null) {
             val mp = mediaPlayer ?: return
             if (current.isPlaying) {
-                runCatching { mp.pause() }
-                progressJob?.cancel()
-                _state.update { it.copy(isPlaying = false, positionMs = runCatching { mp.currentPosition.toLong() }.getOrDefault(it.positionMs)) }
+                pause()
             } else {
+                requestPlaybackAudioFocus()
                 runCatching {
                     applyPlaybackSpeed(mp, current.speed)
                     mp.start()
@@ -85,12 +89,14 @@ class AudioPlaybackManager(
 
         var localMp: MediaPlayer? = null
         try {
+            requestPlaybackAudioFocus()
             localMp = MediaPlayer().apply {
                 setDataSource(localPath)
                 prepare()
                 applyPlaybackSpeed(this, current.speed)
                 setOnCompletionListener {
                     progressJob?.cancel()
+                    abandonPlaybackAudioFocus()
                     _state.update { it.copy(isPlaying = false, positionMs = 0L) }
                 }
                 start()
@@ -110,6 +116,17 @@ class AudioPlaybackManager(
             stop()
             onError?.invoke("Could not play this audio message.")
         }
+    }
+
+    fun pause() {
+        progressJob?.cancel()
+        progressJob = null
+        mediaPlayer?.let { mp ->
+            runCatching { if (mp.isPlaying) mp.pause() }
+            val pos = runCatching { mp.currentPosition.toLong() }.getOrDefault(_state.value.positionMs)
+            _state.update { it.copy(isPlaying = false, positionMs = pos) }
+        } ?: _state.update { it.copy(isPlaying = false) }
+        abandonPlaybackAudioFocus()
     }
 
     fun seekTo(itemId: String, fraction: Float) {
@@ -143,7 +160,38 @@ class AudioPlaybackManager(
             runCatching { mp.release() }
         }
         mediaPlayer = null
+        abandonPlaybackAudioFocus()
         _state.update { AudioPlaybackState(speed = it.speed) }
+    }
+
+    private fun requestPlaybackAudioFocus() {
+        val audioManager = context?.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
+        runCatching {
+            val attrs = AudioAttributes.Builder()
+                .setUsage(AudioAttributes.USAGE_MEDIA)
+                .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                .build()
+            val req = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT)
+                .setAudioAttributes(attrs)
+                .setOnAudioFocusChangeListener { change ->
+                    if (change == AudioManager.AUDIOFOCUS_LOSS ||
+                        change == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT
+                    ) {
+                        pause()
+                    }
+                }
+                .build()
+            audioFocusRequest = req
+            audioManager.requestAudioFocus(req)
+        }
+    }
+
+    private fun abandonPlaybackAudioFocus() {
+        val audioManager = context?.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
+        runCatching {
+            audioFocusRequest?.let { audioManager.abandonAudioFocusRequest(it) }
+            audioFocusRequest = null
+        }
     }
 
     private fun applyPlaybackSpeed(mp: MediaPlayer, speed: Float) {

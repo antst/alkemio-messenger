@@ -8,7 +8,9 @@ import androidx.activity.enableEdgeToEdge
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import io.alkem.messenger.core.AlkemioStore
+import io.alkem.messenger.platform.CallForegroundService
 import io.alkem.messenger.platform.CustomTabsOAuthAuthorizer
+import io.alkem.messenger.platform.NotificationCoordinator
 import io.alkem.messenger.platform.OAuthCallbackBus
 import io.alkem.messenger.ui.shell.AdaptiveMessengerShell
 import uniffi.alkemio_ffi.FfiAppearancePreference
@@ -47,6 +49,9 @@ class MainActivity : ComponentActivity() {
                         fallbackAppContext = app,
                     ),
                     localPrefs = app.localPrefs,
+                    callTransport = app.callTransport,
+                    callServiceController = app.callServiceController,
+                    pushTokenRegistrar = app.pushTokenRegistrar,
                     appShutdownScope = app.appScope,
                     demoScene = demoScene,
                     demoAppearance = demoAppearance,
@@ -55,7 +60,10 @@ class MainActivity : ComponentActivity() {
         }
 
         store = ViewModelProvider(this, factory)[AlkemioStore::class.java]
+        val activeStore = store
+        CallForegroundService.onLeaveCallRequested = { activeStore.leaveActiveCall() }
         handleOAuthIntentIfPresent(intent)
+        handleNotificationIntentIfPresent(intent)
 
         // Idempotent per ViewModel instance: handles cold launch AND process-death recreation
         // (when savedInstanceState != null) without re-bootstrapping on rotation.
@@ -68,10 +76,36 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onResume() {
+        super.onResume()
+        if (::store.isInitialized) {
+            store.onAppResumed()
+        }
+    }
+
+    override fun onDestroy() {
+        if (isFinishing) {
+            CallForegroundService.onLeaveCallRequested = null
+        }
+        super.onDestroy()
+    }
+
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
         handleOAuthIntentIfPresent(intent)
+        handleNotificationIntentIfPresent(intent)
+    }
+
+    internal fun handleNotificationIntentIfPresent(intent: Intent?): Boolean {
+        if (intent == null) return false
+        val roomId = intent.getStringExtra(NotificationCoordinator.EXTRA_NOTIFICATION_ROOM_ID)
+        val url = intent.getStringExtra(NotificationCoordinator.EXTRA_NOTIFICATION_URL)
+        if (roomId.isNullOrBlank() && url.isNullOrBlank()) return false
+        intent.removeExtra(NotificationCoordinator.EXTRA_NOTIFICATION_ROOM_ID)
+        intent.removeExtra(NotificationCoordinator.EXTRA_NOTIFICATION_URL)
+        store.handleNotificationDeepLink(roomId, url)
+        return true
     }
 
     internal fun handleOAuthIntentIfPresent(intent: Intent?): Boolean {

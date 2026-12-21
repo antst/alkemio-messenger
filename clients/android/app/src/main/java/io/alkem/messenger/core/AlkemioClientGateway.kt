@@ -12,10 +12,12 @@ import uniffi.alkemio_ffi.FfiChatFolderSummary
 import uniffi.alkemio_ffi.FfiEngineConfig
 import uniffi.alkemio_ffi.FfiEventListener
 import uniffi.alkemio_ffi.FfiLinkSpan
+import uniffi.alkemio_ffi.FfiLiveKitJoin
 import uniffi.alkemio_ffi.FfiLoginRequest
 import uniffi.alkemio_ffi.FfiMentionSpan
 import uniffi.alkemio_ffi.FfiMessageReader
 import uniffi.alkemio_ffi.FfiOutboxReceipt
+import uniffi.alkemio_ffi.FfiPushTransport
 import uniffi.alkemio_ffi.FfiQuickSwitcherItem
 import uniffi.alkemio_ffi.FfiReactionSender
 import uniffi.alkemio_ffi.FfiRoomMember
@@ -190,6 +192,17 @@ interface AlkemioClientGateway {
         roomUuid: String?,
     ): String
     suspend fun cancelMediaTransfer(transferId: String): Boolean
+
+    // LiveKit MatrixRTC Calls
+    suspend fun joinCall(roomUuid: String, callId: String): FfiLiveKitJoin
+    suspend fun sendCallNotify(roomUuid: String, callId: String, joinToken: String, isVideo: Boolean): String
+    suspend fun declineCall(roomUuid: String, notificationEventUuid: String, callId: String?): String
+    suspend fun leaveCall(roomUuid: String)
+    suspend fun leaveCallAttempt(roomUuid: String, joinToken: String)
+
+    // Push Registration & Badge Reset
+    suspend fun registerPushToken(transport: FfiPushTransport, deviceToken: String, userAgent: String?): String
+    suspend fun resetPushBadge()
 
     fun close()
 }
@@ -409,6 +422,30 @@ class RealAlkemioClientGateway(
     ): String = client.fetchMediaPathTracked(mxcUri, thumbWidth, thumbHeight, transferId, roomUuid)
     override suspend fun cancelMediaTransfer(transferId: String): Boolean =
         client.cancelMediaTransfer(transferId)
+
+    override suspend fun joinCall(roomUuid: String, callId: String): FfiLiveKitJoin =
+        client.joinCall(roomUuid, callId)
+    override suspend fun sendCallNotify(
+        roomUuid: String,
+        callId: String,
+        joinToken: String,
+        isVideo: Boolean,
+    ): String = client.sendCallNotify(roomUuid, callId, joinToken, isVideo)
+    override suspend fun declineCall(
+        roomUuid: String,
+        notificationEventUuid: String,
+        callId: String?,
+    ): String = client.declineCall(roomUuid, notificationEventUuid, callId)
+    override suspend fun leaveCall(roomUuid: String) = client.leaveCall(roomUuid)
+    override suspend fun leaveCallAttempt(roomUuid: String, joinToken: String) =
+        client.leaveCallAttempt(roomUuid, joinToken)
+
+    override suspend fun registerPushToken(
+        transport: FfiPushTransport,
+        deviceToken: String,
+        userAgent: String?,
+    ): String = client.registerPushToken(transport, deviceToken, userAgent)
+    override suspend fun resetPushBadge() = client.resetPushBadge()
 
     override fun close() = client.close()
 

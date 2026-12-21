@@ -1,6 +1,14 @@
 package io.alkem.messenger.ui.shell
 
+import android.Manifest
+import android.app.Activity
+import android.content.Context
+import android.content.pm.PackageManager
+import android.media.projection.MediaProjectionManager
+import android.os.Build
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -30,8 +38,12 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.VerticalDivider
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -42,12 +54,14 @@ import androidx.compose.ui.input.key.isCtrlPressed
 import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import io.alkem.messenger.core.AlkemioStore
 import io.alkem.messenger.core.AlkemioUiState
@@ -63,9 +77,13 @@ import io.alkem.messenger.design.ClarityIconView
 import io.alkem.messenger.design.ClarityRadius
 import io.alkem.messenger.design.ClarityStrings
 import io.alkem.messenger.design.ClarityTheme
+import io.alkem.messenger.platform.NotificationCoordinator
 import io.alkem.messenger.ui.ClarityBreakpoint
 import io.alkem.messenger.ui.activity.ActivityFeedScreen
 import io.alkem.messenger.ui.auth.SignInScreen
+import io.alkem.messenger.ui.call.CallStageScreen
+import io.alkem.messenger.ui.call.IncomingCallBanner
+import io.alkem.messenger.ui.call.MinimizedCallBubble
 import io.alkem.messenger.ui.chats.ChatListPane
 import io.alkem.messenger.ui.inspector.InspectorPanel
 import io.alkem.messenger.ui.media.MediaLightboxOverlay
@@ -76,6 +94,8 @@ import io.alkem.messenger.ui.sheets.ProfileEditorBottomSheet
 import io.alkem.messenger.ui.sheets.QuickSwitcherDialog
 import io.alkem.messenger.ui.timeline.ForwardMessageBottomSheet
 import io.alkem.messenger.ui.timeline.TimelinePane
+import io.alkem.messenger.ui.timeline.openSafeBrowserUrl
+import uniffi.alkemio_ffi.FfiCallSurfaceMode
 
 @Composable
 fun AdaptiveMessengerShell(
@@ -152,8 +172,88 @@ private fun SignedInAdaptiveWorkspace(
     totalWidthDp: androidx.compose.ui.unit.Dp,
 ) {
     val colors = ClarityTheme.colors
+    val context = LocalContext.current
     // Hoisted chat-list LazyListState so pushing into a chat and returning preserves exact scroll position
     val chatListState = rememberLazyListState()
+
+    // Request POST_NOTIFICATIONS runtime permission (API 33+) strictly ONCE after SignedIn
+    val notificationPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission(),
+    ) { _ ->
+        store.markNotificationsPermissionPrompted()
+    }
+    LaunchedEffect(uiState.sessionState) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            store.shouldPromptNotificationsPermission() &&
+            !NotificationCoordinator.hasNotificationPermission(context)
+        ) {
+            store.markNotificationsPermissionPrompted()
+            notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+        }
+    }
+
+    // Open same-origin external URLs routed from notification taps safely in Custom Tabs
+    LaunchedEffect(uiState.pendingExternalBrowserUrl) {
+        val url = uiState.pendingExternalBrowserUrl ?: return@LaunchedEffect
+        store.consumePendingExternalBrowserUrl()
+        openSafeBrowserUrl(context, url)
+    }
+
+    // Call mic/camera runtime permission coordination — strictly inspects grant results so
+    // Android 14+ (targetSdk 35) never starts a microphone FGS without RECORD_AUDIO granted.
+    var pendingCallAction by remember { mutableStateOf<((micGranted: Boolean, camGranted: Boolean) -> Unit)?>(null) }
+    val callPermissionsLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestMultiplePermissions(),
+    ) { grants ->
+        val action = pendingCallAction
+        pendingCallAction = null
+        val micGranted = grants[Manifest.permission.RECORD_AUDIO]
+            ?: (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED)
+        val camGranted = grants[Manifest.permission.CAMERA]
+            ?: (ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED)
+        action?.invoke(micGranted, camGranted)
+    }
+
+    fun requestCallPermissionsAndRun(
+        requireMic: Boolean = true,
+        withVideo: Boolean,
+        action: (effectiveVideo: Boolean) -> Unit,
+    ) {
+        if (uiState.isDemoMode) {
+            action(withVideo)
+            return
+        }
+        val hasMic = ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+        val hasCam = ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
+        val needed = buildList {
+            if (requireMic && !hasMic) add(Manifest.permission.RECORD_AUDIO)
+            if (withVideo && !hasCam) add(Manifest.permission.CAMERA)
+        }
+        if (needed.isEmpty()) {
+            action(withVideo && hasCam)
+        } else {
+            pendingCallAction = { micGranted, camGranted ->
+                if (requireMic && !micGranted) {
+                    store.setErrorBanner("Microphone permission is required to join a call.")
+                } else if (!requireMic && withVideo && !camGranted) {
+                    store.setErrorBanner("Camera permission is required to turn on video.")
+                } else {
+                    // Fall back cleanly to audio-only when CAMERA was denied on a video call
+                    action(withVideo && camGranted)
+                }
+            }
+            callPermissionsLauncher.launch(needed.toTypedArray())
+        }
+    }
+
+    val screenShareLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult(),
+    ) { result ->
+        val data = result.data
+        if (result.resultCode == Activity.RESULT_OK && data != null) {
+            store.startCallScreenShare(data)
+        }
+    }
 
     Box(modifier = Modifier.fillMaxSize()) {
         if (breakpoint.isCompact) {
@@ -178,6 +278,17 @@ private fun SignedInAdaptiveWorkspace(
                     .background(colors.surfaceCanvas)
                     .statusBarsPadding(),
             ) {
+                // Docked minimized call banner inside the layout column -> pushes header/timeline down with zero overlap
+                val compactMiniCall = uiState.activeCall
+                if (uiState.callSurfaceMode == FfiCallSurfaceMode.MINIMIZED_CARD && compactMiniCall != null) {
+                    MinimizedCallBubble(
+                        call = compactMiniCall,
+                        onExpand = { store.setCallStageExpanded(true) },
+                        onToggleMic = { store.toggleCallMic() },
+                        onLeave = { store.leaveActiveCall() },
+                    )
+                    HorizontalDivider(color = colors.separator)
+                }
                 Box(modifier = Modifier.weight(1f)) {
                     val stateKey = when {
                         isInPushedChat -> "tab-chats-timeline"
@@ -193,6 +304,28 @@ private fun SignedInAdaptiveWorkspace(
                                         onBack = { store.deselectRoom() },
                                         onToggleInfo = { store.toggleInspector(InspectorMode.RoomInfo) },
                                         onToggleSearch = { store.toggleInspector(InspectorMode.Search) },
+                                        canStartCall = store.canStartCall(uiState.selectedRoom),
+                                        onStartVoiceCall = {
+                                            uiState.selectedRoomId?.let { rid ->
+                                                requestCallPermissionsAndRun(withVideo = false) { _ ->
+                                                    store.startOrJoinCall(rid, withVideo = false)
+                                                }
+                                            }
+                                        },
+                                        onStartVideoCall = {
+                                            uiState.selectedRoomId?.let { rid ->
+                                                requestCallPermissionsAndRun(withVideo = true) { effectiveVideo ->
+                                                    store.startOrJoinCall(rid, withVideo = effectiveVideo)
+                                                }
+                                            }
+                                        },
+                                        onJoinActiveCall = {
+                                            uiState.selectedRoomId?.let { rid ->
+                                                requestCallPermissionsAndRun(withVideo = false) { _ ->
+                                                    store.startOrJoinCall(rid, withVideo = false)
+                                                }
+                                            }
+                                        },
                                         onComposerTextChanged = { store.updateComposerText(it) },
                                         onSendMessage = { store.sendCurrentMessage() },
                                         onSetReplyTarget = { item, quote -> store.setReplyTarget(item, quote) },
@@ -328,7 +461,19 @@ private fun SignedInAdaptiveWorkspace(
                         }
                     },
             ) {
-                Row(modifier = Modifier.fillMaxSize()) {
+                Column(modifier = Modifier.fillMaxSize()) {
+                    // Docked minimized call strip above the tablet multi-pane workspace -> zero overlap on headers
+                    val tabletMiniCall = uiState.activeCall
+                    if (uiState.callSurfaceMode == FfiCallSurfaceMode.MINIMIZED_CARD && tabletMiniCall != null) {
+                        MinimizedCallBubble(
+                            call = tabletMiniCall,
+                            onExpand = { store.setCallStageExpanded(true) },
+                            onToggleMic = { store.toggleCallMic() },
+                            onLeave = { store.leaveActiveCall() },
+                        )
+                        HorizontalDivider(color = colors.separator)
+                    }
+                    Row(modifier = Modifier.weight(1f).fillMaxWidth()) {
                     TabletNavigationRail(
                         uiState = uiState,
                         onSelectChats = { store.setTabletActivityFeedVisible(false) },
@@ -383,6 +528,28 @@ private fun SignedInAdaptiveWorkspace(
                         onBack = null,
                         onToggleInfo = { store.toggleInspector(InspectorMode.RoomInfo) },
                         onToggleSearch = { store.toggleInspector(InspectorMode.Search) },
+                        canStartCall = store.canStartCall(uiState.selectedRoom),
+                        onStartVoiceCall = {
+                            uiState.selectedRoomId?.let { rid ->
+                                requestCallPermissionsAndRun(withVideo = false) { _ ->
+                                    store.startOrJoinCall(rid, withVideo = false)
+                                }
+                            }
+                        },
+                        onStartVideoCall = {
+                            uiState.selectedRoomId?.let { rid ->
+                                requestCallPermissionsAndRun(withVideo = true) { effectiveVideo ->
+                                    store.startOrJoinCall(rid, withVideo = effectiveVideo)
+                                }
+                            }
+                        },
+                        onJoinActiveCall = {
+                            uiState.selectedRoomId?.let { rid ->
+                                requestCallPermissionsAndRun(withVideo = false) { _ ->
+                                    store.startOrJoinCall(rid, withVideo = false)
+                                }
+                            }
+                        },
                         onComposerTextChanged = { store.updateComposerText(it) },
                         onSendMessage = { store.sendCurrentMessage() },
                         onSetReplyTarget = { item, quote -> store.setReplyTarget(item, quote) },
@@ -427,6 +594,7 @@ private fun SignedInAdaptiveWorkspace(
                                 .fillMaxHeight()
                                 .background(colors.surfaceSidebar),
                         )
+                    }
                     }
                 }
 
@@ -558,6 +726,71 @@ private fun SignedInAdaptiveWorkspace(
                 onPageChanged = { store.setLightboxIndex(it) },
                 onRequestMedia = { mxc, r -> store.requestMedia(mxc, fullSize = true, roomId = r) },
                 onDismiss = { store.closeMediaLightbox() },
+            )
+        }
+
+        // Single-surface LiveKit Call Stage overlay (MINIMIZED_CARD is docked inside layout Columns above)
+        val activeCall = uiState.activeCall
+        if (uiState.callSurfaceMode == FfiCallSurfaceMode.STAGE && activeCall != null) {
+            CallStageScreen(
+                call = activeCall,
+                isDemoMode = uiState.isDemoMode,
+                mediaPathCache = uiState.mediaPathCache,
+                onMinimize = { store.setCallStageExpanded(false) },
+                onToggleMic = { store.toggleCallMic() },
+                onToggleCamera = {
+                    if (!activeCall.isCameraEnabled) {
+                        requestCallPermissionsAndRun(requireMic = false, withVideo = true) { effectiveVideo ->
+                            if (effectiveVideo) store.toggleCallCamera()
+                        }
+                    } else {
+                        store.toggleCallCamera()
+                    }
+                },
+                onFlipCamera = { store.flipCallCamera() },
+                onSelectAudioRoute = { store.selectCallAudioRoute(it) },
+                onToggleScreenShare = {
+                    if (activeCall.isScreenSharing) {
+                        store.stopCallScreenShare()
+                    } else if (uiState.isDemoMode) {
+                        store.startCallScreenShare(android.content.Intent())
+                    } else {
+                        val mgr = context.getSystemService(Context.MEDIA_PROJECTION_SERVICE) as? MediaProjectionManager
+                        if (mgr != null) {
+                            screenShareLauncher.launch(mgr.createScreenCaptureIntent())
+                        }
+                    }
+                },
+                onSetLayoutMode = { store.setCallLayoutMode(it) },
+                onLeave = { store.leaveActiveCall() },
+                onAttachVideoRenderer = { id, isScreen, renderer ->
+                    store.attachCallVideoRenderer(id, isScreen, renderer)
+                },
+                onDetachVideoRenderer = { id, isScreen, renderer ->
+                    store.detachCallVideoRenderer(id, isScreen, renderer)
+                },
+                onDetachAndReleaseVideoRenderer = { id, isScreen, renderer ->
+                    store.detachAndReleaseCallVideoRenderer(id, isScreen, renderer)
+                },
+            )
+        }
+
+        // Incoming Call Ring Banner (always visible above chat / minimized call)
+        uiState.incomingCall?.let { ring ->
+            IncomingCallBanner(
+                ring = ring,
+                onAcceptAudio = {
+                    requestCallPermissionsAndRun(withVideo = false) { _ ->
+                        store.acceptIncomingCall(withVideo = false)
+                    }
+                },
+                onAcceptVideo = {
+                    requestCallPermissionsAndRun(withVideo = true) { effectiveVideo ->
+                        store.acceptIncomingCall(withVideo = effectiveVideo)
+                    }
+                },
+                onDecline = { store.declineIncomingCall() },
+                modifier = Modifier.align(Alignment.TopCenter),
             )
         }
     }

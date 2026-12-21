@@ -1,17 +1,30 @@
 package io.alkem.messenger.core
 
+import android.content.Intent
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import io.alkem.messenger.design.ClarityStrings
+import io.alkem.messenger.platform.CallAudioRoute
+import io.alkem.messenger.platform.CallContractHelpers
+import io.alkem.messenger.platform.CallParticipantSnapshot
+import io.alkem.messenger.platform.CallServiceController
+import io.alkem.messenger.platform.CallTransport
+import io.alkem.messenger.platform.CallTransportEvent
 import io.alkem.messenger.platform.MediaFileHelper
+import io.alkem.messenger.platform.NoopCallServiceController
+import io.alkem.messenger.platform.NoopCallTransport
 import io.alkem.messenger.platform.OAuthAuthorizer
 import io.alkem.messenger.platform.OAuthError
 import io.alkem.messenger.platform.PickedLocalFile
+import io.alkem.messenger.platform.PushDeepLinkRouter
+import io.alkem.messenger.platform.PushDeepLinkTarget
+import io.alkem.messenger.platform.PushTokenRegistrar
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -25,6 +38,9 @@ import uniffi.alkemio_ffi.FfiAlkemioNotificationItem
 import uniffi.alkemio_ffi.FfiAppPreferences
 import uniffi.alkemio_ffi.FfiAppearancePreference
 import uniffi.alkemio_ffi.FfiBadgeSummary
+import uniffi.alkemio_ffi.FfiCallConnectionState
+import uniffi.alkemio_ffi.FfiCallLayoutMode
+import uniffi.alkemio_ffi.FfiCallSurfaceMode
 import uniffi.alkemio_ffi.FfiChatFilter
 import uniffi.alkemio_ffi.FfiChatFolder
 import uniffi.alkemio_ffi.FfiChatFolderKind
@@ -125,6 +141,42 @@ sealed class FolderEditorTarget {
     data class Edit(val summary: FfiChatFolderSummary) : FolderEditorTarget()
 }
 
+data class ActiveCallState(
+    val roomId: String,
+    val roomTitle: String,
+    val callId: String,
+    val joinToken: String? = null,
+    val connectionState: FfiCallConnectionState = FfiCallConnectionState.CONNECTING,
+    val errorMessage: String? = null,
+    val stageExpanded: Boolean = true,
+    val layoutMode: FfiCallLayoutMode = FfiCallLayoutMode.GRID,
+    val startedAtMs: Long = System.currentTimeMillis(),
+    val demoElapsedSecsOverride: Long? = null,
+    val isMicEnabled: Boolean = true,
+    val isCameraEnabled: Boolean = false,
+    val isScreenSharing: Boolean = false,
+    val sharingSourceTitle: String? = null,
+    val participants: List<CallParticipantSnapshot> = emptyList(),
+    val availableAudioRoutes: List<CallAudioRoute> = listOf(CallAudioRoute.Speaker, CallAudioRoute.Earpiece),
+    val activeAudioRoute: CallAudioRoute = CallAudioRoute.Speaker,
+) {
+    val surfaceMode: FfiCallSurfaceMode
+        get() = CallContractHelpers.resolveCallSurface(hasActiveCall = true, stageExpanded = stageExpanded)
+}
+
+data class IncomingCallRing(
+    val roomId: String,
+    val roomTitle: String,
+    val callerId: String,
+    val callerName: String,
+    val callerAvatarColorIndex: UByte = 0u,
+    val callId: String,
+    val isVideo: Boolean,
+    val notificationEventId: String,
+    val timestampMs: Long,
+    val expiresAtMs: Long,
+)
+
 data class AlkemioUiState(
     val sessionState: SessionState = SessionState.Restoring,
     val canCancelSignIn: Boolean = false,
@@ -160,7 +212,7 @@ data class AlkemioUiState(
     val threadReplies: List<FfiTimelineItem> = emptyList(),
     val threadComposerText: String = "",
     val isLoadingThread: Boolean = false,
-    val isSendingThreadReply: Boolean = false,
+    val sendingThreadRootIds: Set<String> = emptySet(),
     val roomSearchQuery: String = "",
     val roomSearchHits: List<FfiSearchHit> = emptyList(),
     val isSearchingRoom: Boolean = false,
@@ -194,6 +246,9 @@ data class AlkemioUiState(
     val showTabletSettingsDialog: Boolean = false,
     val showQuickSwitcher: Boolean = false,
     val inspectorMode: InspectorMode = InspectorMode.None,
+    val activeCall: ActiveCallState? = null,
+    val incomingCall: IncomingCallRing? = null,
+    val pendingExternalBrowserUrl: String? = null,
     val errorBanner: String? = null,
     val isDemoMode: Boolean = false,
 ) {
@@ -201,6 +256,15 @@ data class AlkemioUiState(
         get() = selectedRoomId?.let { id ->
             rooms.firstOrNull { it.id == id } ?: allNonArchivedRooms.firstOrNull { it.id == id }
         }
+
+    val isSendingCurrentThread: Boolean
+        get() = activeThreadRoot?.id?.let { it in sendingThreadRootIds } == true
+
+    val callSurfaceMode: FfiCallSurfaceMode
+        get() = CallContractHelpers.resolveCallSurface(
+            hasActiveCall = activeCall != null,
+            stageExpanded = activeCall?.stageExpanded == true,
+        )
 
     val replyTarget: FfiTimelineItem?
         get() = (composerMode as? ComposerMode.Reply)?.target
@@ -321,6 +385,9 @@ class AlkemioStore(
     private val oauthAuthorizer: OAuthAuthorizer,
     private val localPrefs: LocalPreferencesStore,
     private val clientFactory: AlkemioClientFactory = RealAlkemioClientGateway.DefaultFactory,
+    private val callTransport: CallTransport = NoopCallTransport(),
+    private val callServiceController: CallServiceController = NoopCallServiceController,
+    private val pushTokenRegistrar: PushTokenRegistrar = PushTokenRegistrar(localPrefs),
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
     private val appShutdownScope: CoroutineScope = CoroutineScope(SupervisorJob() + ioDispatcher),
     demoScene: String? = null,
@@ -368,6 +435,11 @@ class AlkemioStore(
     private var quickSwitcherJob: Job? = null
     private var directorySearchJob: Job? = null
     private var jumpLoadJob: Job? = null
+    private var callJoinJob: Job? = null
+    private val callAttemptSeq = AtomicLong(0L)
+    private var lastAutoFocusedSharerId: String? = null
+    private var pendingDeepLinkRoomId: String? = null
+    private var pendingDeepLinkUrl: String? = null
     @Volatile
     private var activeTimelineLimit: UInt = DEFAULT_TIMELINE_LIMIT
     private val roomSearchSeq = AtomicLong(0L)
@@ -385,6 +457,11 @@ class AlkemioStore(
                 demoTimelines[room.id] = DemoFixtureFactory.timeline(room.id).toMutableList()
             }
             demoThreads["demo-m2"] = DemoFixtureFactory.threadReplies("room-design", "demo-m2").toMutableList()
+        }
+        viewModelScope.launch {
+            callTransport.events.collect { event ->
+                handleCallTransportEvent(event)
+            }
         }
     }
 
@@ -504,6 +581,13 @@ class AlkemioStore(
     }
 
     fun signOut() {
+        callAttemptSeq.incrementAndGet()
+        callJoinJob?.cancel()
+        callJoinJob = null
+        val activeCallSnapshot = _uiState.value.activeCall
+        callServiceController.stopCallService()
+        pushTokenRegistrar.clearCachedRegistration()
+
         if (_uiState.value.isDemoMode) {
             _uiState.value = AlkemioUiState(
                 sessionState = SessionState.SignedOut,
@@ -515,6 +599,7 @@ class AlkemioStore(
         }
 
         viewModelScope.launch {
+            runCatching { callTransport.disconnect() }
             val (activeClient, activeSub) = synchronized(clientLock) {
                 sessionEpoch.incrementAndGet()
                 val pair = client to subscription
@@ -523,6 +608,11 @@ class AlkemioStore(
                 pair
             }
             withContext(ioDispatcher) {
+                if (activeCallSnapshot?.joinToken != null) {
+                    runCatching {
+                        activeClient?.leaveCallAttempt(activeCallSnapshot.roomId, activeCallSnapshot.joinToken)
+                    }
+                }
                 runCatching { activeSub?.cancel() }
                 runCatching { activeClient?.logout() }
                 runCatching { activeClient?.shutdown(5000UL) }
@@ -539,6 +629,10 @@ class AlkemioStore(
     }
 
     suspend fun shutdown(timeoutMs: ULong = 5000UL) {
+        callAttemptSeq.incrementAndGet()
+        callJoinJob?.cancel()
+        callServiceController.stopCallService()
+        runCatching { callTransport.disconnect() }
         val (activeClient, activeSub) = synchronized(clientLock) {
             sessionEpoch.incrementAndGet()
             val pair = client to subscription
@@ -556,6 +650,9 @@ class AlkemioStore(
 
     override fun onCleared() {
         super.onCleared()
+        callAttemptSeq.incrementAndGet()
+        callJoinJob?.cancel()
+        callServiceController.stopCallService()
         val (activeClient, activeSub) = synchronized(clientLock) {
             sessionEpoch.incrementAndGet()
             val pair = client to subscription
@@ -563,8 +660,9 @@ class AlkemioStore(
             subscription = null
             pair
         }
-        if (activeClient != null) {
-            appShutdownScope.launch(ioDispatcher) {
+        appShutdownScope.launch(ioDispatcher) {
+            runCatching { callTransport.disconnect() }
+            if (activeClient != null) {
                 runCatching { activeSub?.cancel() }
                 runCatching { activeClient.shutdown(5000UL) }
                 runCatching { activeClient.close() }
@@ -869,7 +967,6 @@ class AlkemioStore(
                 threadReplies = emptyList(),
                 threadComposerText = "",
                 isLoadingThread = false,
-                isSendingThreadReply = false,
                 roomSearchQuery = "",
                 roomSearchHits = emptyList(),
                 isSearchingRoom = false,
@@ -942,7 +1039,6 @@ class AlkemioStore(
                 threadReplies = emptyList(),
                 threadComposerText = "",
                 isLoadingThread = false,
-                isSendingThreadReply = false,
                 roomSearchQuery = "",
                 roomSearchHits = emptyList(),
                 isSearchingRoom = false,
@@ -1479,7 +1575,6 @@ class AlkemioStore(
                 threadComposerText = "",
                 inspectorMode = InspectorMode.Thread(rootItem.id),
                 isLoadingThread = !it.isDemoMode,
-                isSendingThreadReply = false,
             )
         }
         if (_uiState.value.isDemoMode) {
@@ -1539,8 +1634,8 @@ class AlkemioStore(
 
     fun sendThreadReply() {
         val state = _uiState.value
-        if (state.isSendingThreadReply) return
         val root = state.activeThreadRoot ?: return
+        if (root.id in state.sendingThreadRootIds) return
         val sentText = state.threadComposerText
         val plain = sentText.trim()
         if (plain.isEmpty()) return
@@ -1590,7 +1685,7 @@ class AlkemioStore(
         val epoch = sessionEpoch.get()
         val targetRoomId = root.roomId
         val targetRootId = root.id
-        _uiState.update { it.copy(isSendingThreadReply = true) }
+        _uiState.update { it.copy(sendingThreadRootIds = it.sendingThreadRootIds + targetRootId) }
         viewModelScope.launch {
             try {
                 val sendResult = runCatching {
@@ -1624,7 +1719,7 @@ class AlkemioStore(
                 refreshTimelineFromCache(targetRoomId)
             } finally {
                 if (sessionEpoch.get() == epoch) {
-                    _uiState.update { it.copy(isSendingThreadReply = false) }
+                    _uiState.update { it.copy(sendingThreadRootIds = it.sendingThreadRootIds - targetRootId) }
                 }
             }
         }
@@ -1718,9 +1813,23 @@ class AlkemioStore(
             var prevOldestTs = state.timeline.firstOrNull()?.timestampMs
             while (true) {
                 if (sessionEpoch.get() != epoch || _uiState.value.selectedRoomId != roomId) return@launch
-                val page = withContext(ioDispatcher) {
-                    runCatching { gw.fetchRoomHistory(roomId, nextToken, TIMELINE_PAGE_STEP) }.getOrNull()
+                val pageResult = withContext(ioDispatcher) {
+                    runCatching { gw.fetchRoomHistory(roomId, nextToken, TIMELINE_PAGE_STEP) }
                 }
+                if (pageResult.isFailure) {
+                    if (sessionEpoch.get() == epoch && _uiState.value.selectedRoomId == roomId) {
+                        _uiState.update { cur ->
+                            cur.copy(
+                                highlightedMessageId = null,
+                                jumpToMessageId = null,
+                                isJumpingToMessage = false,
+                                errorBanner = UserFacingError.message(pageResult.exceptionOrNull()!!),
+                            )
+                        }
+                    }
+                    return@launch
+                }
+                val page = pageResult.getOrThrow()
                 val loaded = withContext(ioDispatcher) {
                     runCatching { gw.cachedTimeline(roomId, null, limit) }.getOrDefault(emptyList())
                 }
@@ -1742,11 +1851,10 @@ class AlkemioStore(
                     activeTimelineLimit = maxOf(activeTimelineLimit, limit)
                     return@launch
                 }
-                val nextBatch = page?.nextBatch
+                val nextBatch = page.nextBatch
                 val oldestTs = loaded.firstOrNull()?.timestampMs
                 val advanced = loaded.size > prevCount || (oldestTs != null && oldestTs != prevOldestTs)
-                if (page == null ||
-                    nextBatch.isNullOrBlank() ||
+                if (nextBatch.isNullOrBlank() ||
                     !seenTokens.add(nextBatch) ||
                     (page.items.isEmpty() && !advanced)
                 ) {
@@ -2210,6 +2318,584 @@ class AlkemioStore(
         _uiState.update { it.copy(errorBanner = null) }
     }
 
+    // MARK: - LiveKit MatrixRTC Calls
+
+    fun canStartCall(room: FfiRoomSummary?): Boolean {
+        if (room == null) return false
+        return callTransport.supportsLiveCalls &&
+            CallContractHelpers.canStartCallInRoom(room.kind, room.isVirtualContributor)
+    }
+
+    fun startOrJoinCall(roomId: String, withVideo: Boolean) {
+        val state = _uiState.value
+        val room = state.rooms.firstOrNull { it.id == roomId }
+            ?: state.allNonArchivedRooms.firstOrNull { it.id == roomId }
+            ?: return
+        if (!canStartCall(room)) return
+
+        val existingCall = state.activeCall
+        if (existingCall != null && existingCall.roomId == roomId) {
+            _uiState.update { it.copy(activeCall = existingCall.copy(stageExpanded = true)) }
+            return
+        }
+
+        // Prod MatrixRTC contract (matching Element Call, Rust 8001888, Apple 80face5, Qt 06005a7):
+        // New calls default to callId = "" and joining an active room call reuses room.activeCallId
+        // verbatim even when it is "" so Android lands in the exact same LiveKit room.
+        val hasExistingRoomCall = room.activeCallMemberships.isNotEmpty() ||
+            room.activeCallParticipants.isNotEmpty() ||
+            room.activeCallId != null
+        val callId = if (hasExistingRoomCall) (room.activeCallId ?: "") else ""
+        launchCallJoin(
+            roomId = room.id,
+            roomTitle = room.title,
+            callId = callId,
+            withVideo = withVideo,
+            shouldSendNotify = !hasExistingRoomCall,
+            fromIncomingRingId = null,
+        )
+    }
+
+    fun acceptIncomingCall(withVideo: Boolean) {
+        val ring = _uiState.value.incomingCall ?: return
+        val room = _uiState.value.rooms.firstOrNull { it.id == ring.roomId }
+            ?: _uiState.value.allNonArchivedRooms.firstOrNull { it.id == ring.roomId }
+        if (room != null && !canStartCall(room)) {
+            _uiState.update { it.copy(incomingCall = null) }
+            return
+        }
+        launchCallJoin(
+            roomId = ring.roomId,
+            roomTitle = ring.roomTitle,
+            callId = ring.callId,
+            withVideo = withVideo,
+            shouldSendNotify = false,
+            fromIncomingRingId = ring.notificationEventId,
+        )
+    }
+
+    fun declineIncomingCall() {
+        val ring = _uiState.value.incomingCall ?: return
+        _uiState.update { it.copy(incomingCall = null) }
+        if (_uiState.value.isDemoMode) return
+        val gw = currentClient() ?: return
+        viewModelScope.launch {
+            withContext(ioDispatcher) {
+                runCatching { gw.declineCall(ring.roomId, ring.notificationEventId, ring.callId) }
+            }
+        }
+    }
+
+    private fun launchCallJoin(
+        roomId: String,
+        roomTitle: String,
+        callId: String,
+        withVideo: Boolean,
+        shouldSendNotify: Boolean,
+        fromIncomingRingId: String?,
+    ) {
+        val attemptId = callAttemptSeq.incrementAndGet()
+        // Do NOT cancel the previous callJoinJob abruptly here: let any in-flight joinCall
+        // return its joinToken so its superseded-attempt fence rolls it back strictly via
+        // leaveCallAttempt(roomId, joinToken) without leaking server-side RTC membership.
+
+        val previousCall = _uiState.value.activeCall
+        val myName = _uiState.value.myProfile?.displayName?.takeIf { it.isNotBlank() } ?: ClarityStrings.callsLocalYou
+        val myMonogram = _uiState.value.myProfile?.avatarMonogram ?: "ME"
+        val myColor = _uiState.value.myProfile?.avatarColorIndex ?: 0u
+        val localParticipant = CallParticipantSnapshot(
+            id = _uiState.value.myProfile?.id ?: "local",
+            displayName = myName,
+            avatarMxc = _uiState.value.myProfile?.avatarMxcUri,
+            avatarMonogram = myMonogram,
+            avatarColorIndex = myColor,
+            isLocal = true,
+            isSpeaking = false,
+            isMuted = false,
+            hasCamera = withVideo,
+            hasScreenShare = false,
+        )
+
+        if (_uiState.value.isDemoMode) {
+            lastAutoFocusedSharerId = null
+            val demoPeers = DemoFixtureFactory.callParticipants(includeScreenShare = false)
+            _uiState.update {
+                it.copy(
+                    incomingCall = null,
+                    activeCall = ActiveCallState(
+                        roomId = roomId,
+                        roomTitle = roomTitle,
+                        callId = callId,
+                        joinToken = "demo-join-token",
+                        connectionState = FfiCallConnectionState.CONNECTED,
+                        stageExpanded = true,
+                        layoutMode = FfiCallLayoutMode.GRID,
+                        isMicEnabled = true,
+                        isCameraEnabled = withVideo,
+                        participants = demoPeers,
+                    ),
+                )
+            }
+            return
+        }
+
+        // Guard null client BEFORE mutating activeCall so a call can never stick in CONNECTING
+        val gw = currentClient() ?: return
+        val epoch = sessionEpoch.get()
+        lastAutoFocusedSharerId = null
+
+        // Initialize desired mic/camera UI state BEFORE joinCall so user toggles while connecting are preserved
+        _uiState.update {
+            it.copy(
+                incomingCall = if (fromIncomingRingId != null) null else it.incomingCall,
+                activeCall = ActiveCallState(
+                    roomId = roomId,
+                    roomTitle = roomTitle,
+                    callId = callId,
+                    joinToken = null,
+                    connectionState = FfiCallConnectionState.CONNECTING,
+                    stageExpanded = true,
+                    layoutMode = FfiCallLayoutMode.GRID,
+                    isMicEnabled = true,
+                    isCameraEnabled = withVideo,
+                    participants = listOf(localParticipant),
+                ),
+            )
+        }
+
+        callJoinJob = viewModelScope.launch {
+            // Tear down any previous call strictly via leaveCallAttempt(roomId, joinToken)
+            if (previousCall != null) {
+                callServiceController.stopCallService()
+                runCatching { callTransport.disconnect() }
+                previousCall.joinToken?.let { prevToken ->
+                    withContext(ioDispatcher) {
+                        runCatching { gw.leaveCallAttempt(previousCall.roomId, prevToken) }
+                    }
+                }
+            }
+
+            if (sessionEpoch.get() != epoch || callAttemptSeq.get() != attemptId) return@launch
+
+            // Re-check incoming ring validity if this join came from an incoming ring (expired/cancelled during teardown)
+            if (fromIncomingRingId != null && _uiState.value.activeCall?.callId != callId) {
+                return@launch
+            }
+
+            val join = try {
+                withContext(ioDispatcher) { gw.joinCall(roomId, callId) }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                if (sessionEpoch.get() == epoch && callAttemptSeq.get() == attemptId) {
+                    _uiState.update {
+                        it.copy(
+                            activeCall = null,
+                            errorBanner = UserFacingError.message(e),
+                        )
+                    }
+                }
+                return@launch
+            }
+
+            // If superseded while joinCall was in flight, roll back strictly with this attempt's joinToken
+            if (sessionEpoch.get() != epoch || callAttemptSeq.get() != attemptId) {
+                withContext(NonCancellable + ioDispatcher) {
+                    runCatching { gw.leaveCallAttempt(roomId, join.joinToken) }
+                }
+                return@launch
+            }
+
+            val desiredMic = _uiState.value.activeCall?.isMicEnabled ?: true
+            val desiredCamera = _uiState.value.activeCall?.isCameraEnabled ?: withVideo
+            _uiState.update { state ->
+                state.copy(activeCall = state.activeCall?.copy(joinToken = join.joinToken))
+            }
+
+            callServiceController.startCallService(
+                roomTitle = roomTitle,
+                includeCamera = desiredCamera,
+                includeScreenShare = false,
+            )
+
+            try {
+                callTransport.connect(
+                    livekitUrl = join.livekitUrl,
+                    jwt = join.jwt,
+                    enableMic = desiredMic,
+                    enableCamera = desiredCamera,
+                )
+            } catch (e: CancellationException) {
+                callServiceController.stopCallService()
+                withContext(NonCancellable + ioDispatcher) {
+                    runCatching { gw.leaveCallAttempt(roomId, join.joinToken) }
+                }
+                throw e
+            } catch (e: Exception) {
+                callServiceController.stopCallService()
+                withContext(NonCancellable + ioDispatcher) {
+                    runCatching { gw.leaveCallAttempt(roomId, join.joinToken) }
+                }
+                if (sessionEpoch.get() == epoch && callAttemptSeq.get() == attemptId) {
+                    _uiState.update {
+                        it.copy(
+                            activeCall = null,
+                            errorBanner = UserFacingError.message(e),
+                        )
+                    }
+                }
+                return@launch
+            }
+
+            if (sessionEpoch.get() != epoch || callAttemptSeq.get() != attemptId) {
+                callServiceController.stopCallService()
+                runCatching { callTransport.disconnect() }
+                withContext(NonCancellable + ioDispatcher) {
+                    runCatching { gw.leaveCallAttempt(roomId, join.joinToken) }
+                }
+                return@launch
+            }
+
+            // Re-apply latest desired mic/camera toggles made while LiveKit was connecting
+            val postMic = _uiState.value.activeCall?.isMicEnabled ?: desiredMic
+            val postCamera = _uiState.value.activeCall?.isCameraEnabled ?: desiredCamera
+            if (postMic != desiredMic) runCatching { callTransport.setMicEnabled(postMic) }
+            if (postCamera != desiredCamera) runCatching { callTransport.setCameraEnabled(postCamera) }
+
+            _uiState.update { state ->
+                state.copy(
+                    activeCall = state.activeCall?.copy(
+                        connectionState = FfiCallConnectionState.CONNECTED,
+                    ),
+                )
+            }
+
+            if (shouldSendNotify) {
+                withContext(ioDispatcher) {
+                    runCatching { gw.sendCallNotify(roomId, callId, join.joinToken, withVideo) }
+                }
+            }
+        }
+    }
+
+    fun leaveActiveCall() {
+        val current = _uiState.value.activeCall ?: return
+        callAttemptSeq.incrementAndGet()
+        callJoinJob?.cancel()
+        callJoinJob = null
+        lastAutoFocusedSharerId = null
+        callServiceController.stopCallService()
+        _uiState.update { it.copy(activeCall = null) }
+
+        if (_uiState.value.isDemoMode) return
+        val gw = currentClient()
+        viewModelScope.launch {
+            runCatching { callTransport.disconnect() }
+            if (gw != null && current.joinToken != null) {
+                withContext(ioDispatcher) {
+                    runCatching { gw.leaveCallAttempt(current.roomId, current.joinToken) }
+                }
+            }
+        }
+    }
+
+    fun setCallStageExpanded(expanded: Boolean) {
+        _uiState.update { state ->
+            state.copy(activeCall = state.activeCall?.copy(stageExpanded = expanded))
+        }
+    }
+
+    fun toggleCallMic() {
+        val call = _uiState.value.activeCall ?: return
+        val next = !call.isMicEnabled
+        _uiState.update { state ->
+            state.copy(
+                activeCall = state.activeCall?.copy(
+                    isMicEnabled = next,
+                    participants = state.activeCall.participants.map {
+                        if (it.isLocal) it.copy(isMuted = !next) else it
+                    },
+                ),
+            )
+        }
+        if (!_uiState.value.isDemoMode) {
+            viewModelScope.launch {
+                runCatching { callTransport.setMicEnabled(next) }
+            }
+        }
+    }
+
+    fun toggleCallCamera() {
+        val call = _uiState.value.activeCall ?: return
+        val next = !call.isCameraEnabled
+        _uiState.update { state ->
+            state.copy(
+                activeCall = state.activeCall?.copy(
+                    isCameraEnabled = next,
+                    participants = state.activeCall.participants.map {
+                        if (it.isLocal) it.copy(hasCamera = next) else it
+                    },
+                ),
+            )
+        }
+        if (!_uiState.value.isDemoMode) {
+            callServiceController.startCallService(
+                roomTitle = call.roomTitle,
+                includeCamera = next,
+                includeScreenShare = call.isScreenSharing,
+            )
+            viewModelScope.launch {
+                runCatching { callTransport.setCameraEnabled(next) }
+            }
+        }
+    }
+
+    fun flipCallCamera() {
+        if (_uiState.value.activeCall?.isCameraEnabled != true || _uiState.value.isDemoMode) return
+        viewModelScope.launch {
+            runCatching { callTransport.flipCamera() }
+        }
+    }
+
+    fun startCallScreenShare(permissionResultData: Intent) {
+        val call = _uiState.value.activeCall ?: return
+        _uiState.update { state ->
+            state.copy(
+                activeCall = state.activeCall?.copy(
+                    isScreenSharing = true,
+                    sharingSourceTitle = "Your screen",
+                    layoutMode = FfiCallLayoutMode.SHARE_FOCUS,
+                    participants = state.activeCall.participants.map {
+                        if (it.isLocal) it.copy(hasScreenShare = true) else it
+                    },
+                ),
+            )
+        }
+        if (!_uiState.value.isDemoMode) {
+            callServiceController.startCallService(
+                roomTitle = call.roomTitle,
+                includeCamera = call.isCameraEnabled,
+                includeScreenShare = true,
+            )
+            viewModelScope.launch {
+                runCatching { callTransport.startScreenShare(permissionResultData) }
+                    .onFailure { err ->
+                        callServiceController.startCallService(
+                            roomTitle = call.roomTitle,
+                            includeCamera = call.isCameraEnabled,
+                            includeScreenShare = false,
+                        )
+                        _uiState.update { st ->
+                            val cur = st.activeCall
+                            st.copy(
+                                activeCall = cur?.copy(
+                                    isScreenSharing = false,
+                                    sharingSourceTitle = null,
+                                    layoutMode = FfiCallLayoutMode.GRID,
+                                    participants = cur.participants.map {
+                                        if (it.isLocal) it.copy(hasScreenShare = false) else it
+                                    },
+                                ),
+                                errorBanner = UserFacingError.message(err),
+                            )
+                        }
+                    }
+            }
+        }
+    }
+
+    fun stopCallScreenShare() {
+        val call = _uiState.value.activeCall ?: return
+        _uiState.update { state ->
+            state.copy(
+                activeCall = state.activeCall?.copy(
+                    isScreenSharing = false,
+                    sharingSourceTitle = null,
+                    layoutMode = FfiCallLayoutMode.GRID,
+                    participants = state.activeCall.participants.map {
+                        if (it.isLocal) it.copy(hasScreenShare = false) else it
+                    },
+                ),
+            )
+        }
+        if (!_uiState.value.isDemoMode) {
+            callServiceController.startCallService(
+                roomTitle = call.roomTitle,
+                includeCamera = call.isCameraEnabled,
+                includeScreenShare = false,
+            )
+            viewModelScope.launch {
+                runCatching { callTransport.stopScreenShare() }
+            }
+        }
+    }
+
+    fun selectCallAudioRoute(route: CallAudioRoute) {
+        _uiState.update { state ->
+            state.copy(activeCall = state.activeCall?.copy(activeAudioRoute = route))
+        }
+        callTransport.selectAudioRoute(route)
+    }
+
+    fun setCallLayoutMode(mode: FfiCallLayoutMode) {
+        _uiState.update { state ->
+            state.copy(activeCall = state.activeCall?.copy(layoutMode = mode))
+        }
+    }
+
+    fun attachCallVideoRenderer(participantId: String, isScreenShare: Boolean, renderer: Any) {
+        callTransport.attachVideoRenderer(participantId, isScreenShare, renderer)
+    }
+
+    fun detachCallVideoRenderer(participantId: String, isScreenShare: Boolean, renderer: Any) {
+        callTransport.detachVideoRenderer(participantId, isScreenShare, renderer)
+    }
+
+    fun detachAndReleaseCallVideoRenderer(participantId: String, isScreenShare: Boolean, renderer: Any) {
+        callTransport.detachAndReleaseVideoRenderer(participantId, isScreenShare, renderer)
+    }
+
+    private fun handleCallTransportEvent(event: CallTransportEvent) {
+        when (event) {
+            CallTransportEvent.Connected, CallTransportEvent.Reconnected -> {
+                _uiState.update { st ->
+                    st.copy(activeCall = st.activeCall?.copy(connectionState = FfiCallConnectionState.CONNECTED))
+                }
+            }
+            CallTransportEvent.Reconnecting -> {
+                _uiState.update { st ->
+                    st.copy(activeCall = st.activeCall?.copy(connectionState = FfiCallConnectionState.RECONNECTING))
+                }
+            }
+            is CallTransportEvent.Disconnected -> {
+                val active = _uiState.value.activeCall ?: return
+                lastAutoFocusedSharerId = null
+                callServiceController.stopCallService()
+                _uiState.update { it.copy(activeCall = null) }
+                val gw = currentClient()
+                if (gw != null && active.joinToken != null) {
+                    viewModelScope.launch {
+                        withContext(ioDispatcher) {
+                            runCatching { gw.leaveCallAttempt(active.roomId, active.joinToken) }
+                        }
+                    }
+                }
+            }
+            is CallTransportEvent.ParticipantsChanged -> {
+                _uiState.update { st ->
+                    val current = st.activeCall ?: return@update st
+                    val sharer = event.participants.firstOrNull { it.hasScreenShare }
+                    // Auto-switch to SHARE_FOCUS only when a NEW sharer begins sharing, and back
+                    // to GRID when sharing ends — never overwrite the user's manual layout toggle!
+                    val nextLayout = when {
+                        sharer != null && sharer.id != lastAutoFocusedSharerId -> {
+                            lastAutoFocusedSharerId = sharer.id
+                            FfiCallLayoutMode.SHARE_FOCUS
+                        }
+                        sharer == null && lastAutoFocusedSharerId != null -> {
+                            lastAutoFocusedSharerId = null
+                            FfiCallLayoutMode.GRID
+                        }
+                        sharer == null && current.layoutMode == FfiCallLayoutMode.SHARE_FOCUS -> {
+                            FfiCallLayoutMode.GRID
+                        }
+                        else -> current.layoutMode
+                    }
+                    st.copy(
+                        activeCall = current.copy(
+                            participants = event.participants,
+                            layoutMode = nextLayout,
+                            sharingSourceTitle = sharer?.let { "${it.displayName}'s screen" },
+                        ),
+                    )
+                }
+            }
+            is CallTransportEvent.AudioRoutesChanged -> {
+                _uiState.update { st ->
+                    st.copy(
+                        activeCall = st.activeCall?.copy(
+                            availableAudioRoutes = event.available,
+                            activeAudioRoute = event.active,
+                        ),
+                    )
+                }
+            }
+            is CallTransportEvent.Error -> {
+                _uiState.update { st ->
+                    st.copy(
+                        activeCall = st.activeCall?.copy(
+                            connectionState = FfiCallConnectionState.FAILED,
+                            errorMessage = event.message,
+                        ),
+                        errorBanner = event.message,
+                    )
+                }
+            }
+        }
+    }
+
+    // MARK: - Notifications, Push Registration & Deep-Link Routing
+
+    fun shouldPromptNotificationsPermission(): Boolean {
+        val state = _uiState.value
+        return state.sessionState == SessionState.SignedIn &&
+            !state.isDemoMode &&
+            !localPrefs.loadNotificationsPermissionPrompted()
+    }
+
+    fun markNotificationsPermissionPrompted() {
+        localPrefs.saveNotificationsPermissionPrompted(true)
+    }
+
+    fun onPushTokenRefreshed(token: String) {
+        val gw = currentClient() ?: return
+        if (_uiState.value.sessionState != SessionState.SignedIn || _uiState.value.isDemoMode) return
+        viewModelScope.launch {
+            withContext(ioDispatcher) {
+                pushTokenRegistrar.registerToken(gw, token)
+            }
+        }
+    }
+
+    fun onAppResumed() {
+        val gw = currentClient() ?: return
+        if (_uiState.value.sessionState != SessionState.SignedIn || _uiState.value.isDemoMode) return
+        viewModelScope.launch {
+            withContext(ioDispatcher) {
+                pushTokenRegistrar.syncCurrentToken(gw)
+                pushTokenRegistrar.resetBadge(gw)
+            }
+        }
+    }
+
+    fun handleNotificationDeepLink(roomId: String?, rawUrl: String?) {
+        if (_uiState.value.sessionState != SessionState.SignedIn) {
+            pendingDeepLinkRoomId = roomId?.takeIf { it.isNotBlank() }
+            pendingDeepLinkUrl = rawUrl?.takeIf { it.isNotBlank() }
+            return
+        }
+        applyNotificationDeepLink(roomId, rawUrl)
+    }
+
+    private fun applyNotificationDeepLink(roomId: String?, rawUrl: String?) {
+        if (!roomId.isNullOrBlank()) {
+            selectRoom(roomId)
+            return
+        }
+        val homeserver = _uiState.value.connectionConfig.homeserverUrl
+        when (val target = PushDeepLinkRouter.routeUrl(rawUrl, homeserver)) {
+            is PushDeepLinkTarget.OpenChat -> selectRoom(target.roomId)
+            is PushDeepLinkTarget.OpenExternalUrl -> {
+                _uiState.update { it.copy(pendingExternalBrowserUrl = target.url) }
+            }
+            PushDeepLinkTarget.None -> {}
+        }
+    }
+
+    fun consumePendingExternalBrowserUrl() {
+        _uiState.update { it.copy(pendingExternalBrowserUrl = null) }
+    }
+
     // MARK: - Internal Rust Wiring & Single-Flight Coalesced Cache Refresh
 
     private fun currentClient(): AlkemioClientGateway? = synchronized(clientLock) { client }
@@ -2286,6 +2972,14 @@ class AlkemioStore(
         refreshFoldersFromCache()
         refreshRoomsFromCache()
 
+        val queuedRoom = pendingDeepLinkRoomId
+        val queuedUrl = pendingDeepLinkUrl
+        if (queuedRoom != null || queuedUrl != null) {
+            pendingDeepLinkRoomId = null
+            pendingDeepLinkUrl = null
+            applyNotificationDeepLink(queuedRoom, queuedUrl)
+        }
+
         viewModelScope.launch {
             runCatching { withContext(ioDispatcher) { gw.startSync() } }
                 .onFailure { err ->
@@ -2293,6 +2987,13 @@ class AlkemioStore(
                         _uiState.update { it.copy(errorBanner = UserFacingError.message(err)) }
                     }
                 }
+        }
+
+        viewModelScope.launch {
+            withContext(ioDispatcher) {
+                pushTokenRegistrar.syncCurrentToken(gw)
+                pushTokenRegistrar.resetBadge(gw)
+            }
         }
     }
 
@@ -2355,11 +3056,52 @@ class AlkemioStore(
                     it.copy(errorBanner = UserFacingError.sanitizeBannerMessage(event.message))
                 }
             }
-            is FfiCoreEvent.CallStateChanged,
-            is FfiCoreEvent.IncomingCall,
-            is FfiCoreEvent.CallDeclined,
-            -> {
-                // Handled in WP-M5c (LiveKit calls)
+            is FfiCoreEvent.CallStateChanged -> {
+                if (!event.active) {
+                    _uiState.update { state ->
+                        val nextIncoming = if (state.incomingCall?.roomId == event.roomId) null else state.incomingCall
+                        state.copy(incomingCall = nextIncoming)
+                    }
+                }
+                refreshRoomsFromCache()
+            }
+            is FfiCoreEvent.IncomingCall -> {
+                val nowMs = System.currentTimeMillis()
+                if (event.expiresAtMs <= nowMs) return
+                val state = _uiState.value
+                // Ignore incoming ring for a room we are already in a call with
+                if (state.activeCall?.roomId == event.roomId) return
+                val room = state.rooms.firstOrNull { it.id == event.roomId }
+                    ?: state.allNonArchivedRooms.firstOrNull { it.id == event.roomId }
+                val callerName = event.callerName?.takeIf { it.isNotBlank() }
+                    ?: room?.title
+                    ?: ClarityStrings.headerUnknownPerson
+                val roomTitle = room?.title ?: callerName
+                _uiState.update {
+                    it.copy(
+                        incomingCall = IncomingCallRing(
+                            roomId = event.roomId,
+                            roomTitle = roomTitle,
+                            callerId = event.callerId,
+                            callerName = callerName,
+                            callerAvatarColorIndex = room?.avatarColorIndex ?: 0u,
+                            callId = event.callId,
+                            isVideo = event.isVideo,
+                            notificationEventId = event.eventId,
+                            timestampMs = event.timestampMs,
+                            expiresAtMs = event.expiresAtMs,
+                        ),
+                    )
+                }
+            }
+            is FfiCoreEvent.CallDeclined -> {
+                _uiState.update { state ->
+                    val ring = state.incomingCall
+                    val matches = ring != null &&
+                        ring.roomId == event.roomId &&
+                        (ring.callId == event.callId || ring.notificationEventId == event.notificationEventId)
+                    if (matches) state.copy(incomingCall = null) else state
+                }
             }
         }
     }

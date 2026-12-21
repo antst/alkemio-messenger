@@ -1,0 +1,145 @@
+package io.alkem.messenger.platform
+
+import android.content.Intent
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.asSharedFlow
+import uniffi.alkemio_ffi.FfiCallLayoutMode
+import uniffi.alkemio_ffi.FfiCallSurfaceMode
+import uniffi.alkemio_ffi.FfiRoomKind
+
+enum class CallAudioRoute(val label: String) {
+    Speaker("Speaker"),
+    Earpiece("Phone earpiece"),
+    Bluetooth("Bluetooth"),
+    WiredHeadset("Wired headset"),
+}
+
+data class CallParticipantSnapshot(
+    val id: String,
+    val displayName: String,
+    val avatarMxc: String? = null,
+    val avatarMonogram: String = "?",
+    val avatarColorIndex: UByte = 0u,
+    val isLocal: Boolean = false,
+    val isSpeaking: Boolean = false,
+    val isMuted: Boolean = false,
+    val hasCamera: Boolean = false,
+    val hasScreenShare: Boolean = false,
+)
+
+sealed class CallTransportEvent {
+    data object Connected : CallTransportEvent()
+    data object Reconnecting : CallTransportEvent()
+    data object Reconnected : CallTransportEvent()
+    data class Disconnected(val reason: String?) : CallTransportEvent()
+    data class ParticipantsChanged(val participants: List<CallParticipantSnapshot>) : CallTransportEvent()
+    data class AudioRoutesChanged(
+        val available: List<CallAudioRoute>,
+        val active: CallAudioRoute,
+    ) : CallTransportEvent()
+    data class Error(val message: String) : CallTransportEvent()
+}
+
+/**
+ * Clean, mockable media transport contract separating [io.alkem.messenger.core.AlkemioStore]
+ * from LiveKit / WebRTC hardware APIs so unit tests and Robolectric Visual QA run headless.
+ */
+interface CallTransport {
+    val supportsLiveCalls: Boolean
+    val events: SharedFlow<CallTransportEvent>
+
+    suspend fun connect(
+        livekitUrl: String,
+        jwt: String,
+        enableMic: Boolean,
+        enableCamera: Boolean,
+    )
+
+    suspend fun setMicEnabled(enabled: Boolean)
+    suspend fun setCameraEnabled(enabled: Boolean)
+    suspend fun flipCamera()
+    suspend fun startScreenShare(mediaProjectionPermissionResultData: Intent)
+    suspend fun stopScreenShare()
+    fun selectAudioRoute(route: CallAudioRoute)
+    fun attachVideoRenderer(participantId: String, isScreenShare: Boolean, renderer: Any)
+    fun detachVideoRenderer(participantId: String, isScreenShare: Boolean, renderer: Any)
+    fun detachAndReleaseVideoRenderer(participantId: String, isScreenShare: Boolean, renderer: Any)
+    suspend fun disconnect()
+}
+
+/**
+ * Safe headless transport used for Demo Mode and JVM/Robolectric tests without WebRTC hardware.
+ */
+class NoopCallTransport(
+    override val supportsLiveCalls: Boolean = true,
+) : CallTransport {
+    private val _events = MutableSharedFlow<CallTransportEvent>(extraBufferCapacity = 32)
+    override val events: SharedFlow<CallTransportEvent> = _events.asSharedFlow()
+
+    override suspend fun connect(
+        livekitUrl: String,
+        jwt: String,
+        enableMic: Boolean,
+        enableCamera: Boolean,
+    ) {
+        _events.tryEmit(CallTransportEvent.Connected)
+    }
+
+    override suspend fun setMicEnabled(enabled: Boolean) {}
+    override suspend fun setCameraEnabled(enabled: Boolean) {}
+    override suspend fun flipCamera() {}
+    override suspend fun startScreenShare(mediaProjectionPermissionResultData: Intent) {}
+    override suspend fun stopScreenShare() {}
+    override fun selectAudioRoute(route: CallAudioRoute) {
+        _events.tryEmit(
+            CallTransportEvent.AudioRoutesChanged(
+                available = listOf(CallAudioRoute.Speaker, CallAudioRoute.Earpiece),
+                active = route,
+            ),
+        )
+    }
+    override fun attachVideoRenderer(participantId: String, isScreenShare: Boolean, renderer: Any) {}
+    override fun detachVideoRenderer(participantId: String, isScreenShare: Boolean, renderer: Any) {}
+    override fun detachAndReleaseVideoRenderer(participantId: String, isScreenShare: Boolean, renderer: Any) {}
+    override suspend fun disconnect() {}
+}
+
+/**
+ * Pure Kotlin mirrors of the Rust `alkemio-ffi` call layout & eligibility functions so unit
+ * tests and Compose previews execute identically without requiring native `.so` loading.
+ */
+object CallContractHelpers {
+    fun canStartCallInRoom(roomKind: FfiRoomKind, peerIsAi: Boolean): Boolean {
+        if (peerIsAi) return false
+        return roomKind == FfiRoomKind.DIRECT || roomKind == FfiRoomKind.GROUP
+    }
+
+    fun resolveCallSurface(hasActiveCall: Boolean, stageExpanded: Boolean): FfiCallSurfaceMode = when {
+        !hasActiveCall -> FfiCallSurfaceMode.HIDDEN
+        stageExpanded -> FfiCallSurfaceMode.STAGE
+        else -> FfiCallSurfaceMode.MINIMIZED_CARD
+    }
+
+    fun computeCallGridColumns(participantCount: Int, layoutMode: FfiCallLayoutMode): Int {
+        if (layoutMode == FfiCallLayoutMode.SHARE_FOCUS) return 1
+        return when {
+            participantCount <= 1 -> 1
+            participantCount <= 4 -> 2
+            participantCount <= 9 -> 3
+            else -> 4
+        }
+    }
+
+    fun formatCallElapsedDuration(elapsedSecs: Long): String {
+        val safe = elapsedSecs.coerceAtLeast(0L)
+        val hours = safe / 3600L
+        val mins = (safe % 3600L) / 60L
+        val secs = safe % 60L
+        return if (hours > 0L) {
+            "%d:%02d:%02d".format(hours, mins, secs)
+        } else {
+            "%02d:%02d".format(mins, secs)
+        }
+    }
+}

@@ -14,6 +14,10 @@ interface LocalPreferencesStore {
     fun saveLastSelectedFolderId(folderId: String?)
     fun loadHighContrast(): Boolean
     fun saveHighContrast(enabled: Boolean)
+    fun loadNotificationsPermissionPrompted(): Boolean
+    fun saveNotificationsPermissionPrompted(prompted: Boolean)
+    fun loadRegisteredPushToken(): String?
+    fun saveRegisteredPushToken(token: String?)
 }
 
 class SharedPrefsLocalPreferencesStore(
@@ -66,6 +70,23 @@ class SharedPrefsLocalPreferencesStore(
         prefs.edit().putBoolean(KEY_HIGH_CONTRAST, enabled).apply()
     }
 
+    override fun loadNotificationsPermissionPrompted(): Boolean =
+        prefs.getBoolean(KEY_NOTIF_PROMPTED, false)
+
+    override fun saveNotificationsPermissionPrompted(prompted: Boolean) {
+        prefs.edit().putBoolean(KEY_NOTIF_PROMPTED, prompted).apply()
+    }
+
+    override fun loadRegisteredPushToken(): String? =
+        prefs.getString(KEY_PUSH_TOKEN, null)?.takeIf { it.isNotBlank() }
+
+    override fun saveRegisteredPushToken(token: String?) {
+        prefs.edit().apply {
+            if (token.isNullOrBlank()) remove(KEY_PUSH_TOKEN)
+            else putString(KEY_PUSH_TOKEN, token)
+        }.apply()
+    }
+
     companion object {
         private const val PREFS_NAME = "alkemio_messenger_prefs"
         private const val KEY_HOMESERVER_URL = "homeserver_url"
@@ -73,6 +94,8 @@ class SharedPrefsLocalPreferencesStore(
         private const val KEY_SERVER_NAME = "server_name"
         private const val KEY_LAST_FOLDER_ID = "last_selected_folder_id"
         private const val KEY_HIGH_CONTRAST = "high_contrast_enabled"
+        private const val KEY_NOTIF_PROMPTED = "notifications_permission_prompted"
+        private const val KEY_PUSH_TOKEN = "registered_push_token"
     }
 }
 
@@ -80,6 +103,8 @@ class InMemoryLocalPreferencesStore(
     private var config: AppConnectionConfig = AppConnectionConfig(),
     private var lastFolderId: String? = null,
     private var highContrast: Boolean = false,
+    private var notifPrompted: Boolean = false,
+    private var registeredPushToken: String? = null,
 ) : LocalPreferencesStore {
     override fun loadConnectionConfig(): AppConnectionConfig = config
     override fun saveConnectionConfig(config: AppConnectionConfig) { this.config = config }
@@ -87,4 +112,8 @@ class InMemoryLocalPreferencesStore(
     override fun saveLastSelectedFolderId(folderId: String?) { this.lastFolderId = folderId }
     override fun loadHighContrast(): Boolean = highContrast
     override fun saveHighContrast(enabled: Boolean) { this.highContrast = enabled }
+    override fun loadNotificationsPermissionPrompted(): Boolean = notifPrompted
+    override fun saveNotificationsPermissionPrompted(prompted: Boolean) { this.notifPrompted = prompted }
+    override fun loadRegisteredPushToken(): String? = registeredPushToken
+    override fun saveRegisteredPushToken(token: String?) { this.registeredPushToken = token }
 }
