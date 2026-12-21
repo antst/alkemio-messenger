@@ -604,19 +604,21 @@ fn unrelated_and_repeated_updates_keep_the_edit_revision() {
 }
 
 #[test]
-fn nesting_limit_preserves_the_remote_subtree_and_rejects_an_overdeep_splice() {
+fn deeply_nested_web_content_projects_and_supports_native_edits() {
     use MemoNodeKind::*;
-    use yrs::{ReadTxn, Transact, XmlElementPrelim, XmlFragment};
+    use yrs::{ReadTxn, Transact, XmlElementPrelim, XmlFragment, XmlTextPrelim};
 
+    const QUOTES: u32 = 96;
     let peer = yrs::Doc::new();
     let root = peer.get_or_insert_xml_fragment("default");
     {
         let mut tx = peer.transact_mut();
         let mut quote = root.push_back(&mut tx, XmlElementPrelim::empty("blockquote"));
-        for _ in 1..33 {
+        for _ in 1..QUOTES {
             quote = quote.push_back(&mut tx, XmlElementPrelim::empty("blockquote"));
         }
-        quote.push_back(&mut tx, XmlElementPrelim::empty("paragraph"));
+        let paragraph = quote.push_back(&mut tx, XmlElementPrelim::empty("paragraph"));
+        paragraph.push_back(&mut tx, XmlTextPrelim::new("nested"));
         root.push_back(&mut tx, XmlElementPrelim::empty("paragraph"));
     }
     let bytes = peer
@@ -626,36 +628,62 @@ fn nesting_limit_preserves_the_remote_subtree_and_rejects_an_overdeep_splice() {
     memo.apply(&bytes).unwrap();
     let snapshot = memo.snapshot();
     let flow = first_flow(&snapshot);
-    assert_eq!(flow.paragraphs[0].kind, Unsupported);
-    assert_eq!(flow.paragraphs[1].kind, Paragraph);
+    assert_eq!(flow.paragraphs[0].kind, Paragraph);
+    assert_eq!(flow.paragraphs[0].quote_depth, QUOTES);
+    assert_eq!(flow.paragraphs[0].path, vec![0; QUOTES as usize + 1]);
+    assert_eq!(flow.paragraphs[1].quote_depth, 0);
+    assert_eq!(flow.text, "nested\n\n");
     assert_eq!(memo.encode(), bytes);
-    assert!(
-        memo.command(
-            snapshot.revision,
-            MemoCommand::Splice {
-                parent: vec![],
-                index: 0,
-                delete: 1,
-                nodes: vec![],
-            }
-        )
-        .is_err()
-    );
-    let nested: Vec<_> = (0..33)
-        .map(|d| node(Blockquote, d))
-        .chain([node(Paragraph, 33)])
+
+    memo.command(
+        snapshot.revision,
+        MemoCommand::Replace {
+            range: range(0, 6),
+            text: "edited".into(),
+        },
+    )
+    .unwrap();
+    assert_eq!(first_flow(&memo.snapshot()).text, "edited\n\n");
+    let before_delete = memo.snapshot();
+    memo.command(
+        before_delete.revision,
+        MemoCommand::Splice {
+            parent: vec![],
+            index: 0,
+            delete: 1,
+            nodes: vec![],
+        },
+    )
+    .unwrap();
+    assert_eq!(first_flow(&memo.snapshot()).text, "\n");
+    memo.command(memo.snapshot().revision, MemoCommand::Undo)
+        .unwrap();
+    assert_eq!(memo.snapshot().segments, before_delete.segments);
+    memo.command(memo.snapshot().revision, MemoCommand::Redo)
+        .unwrap();
+    assert_eq!(first_flow(&memo.snapshot()).text, "\n");
+
+    let nodes = (0..QUOTES)
+        .map(|depth| node(Blockquote, depth))
+        .chain([
+            node(Paragraph, QUOTES),
+            text_node(QUOTES + 1, "native", vec![]),
+        ])
         .collect();
-    assert!(
-        memo.command(
-            snapshot.revision,
-            MemoCommand::Splice {
-                parent: vec![],
-                index: 0,
-                delete: 0,
-                nodes: nested,
-            }
-        )
-        .is_err()
-    );
-    assert_eq!(memo.encode(), bytes);
+    memo.command(
+        memo.snapshot().revision,
+        MemoCommand::Splice {
+            parent: vec![],
+            index: 0,
+            delete: 0,
+            nodes,
+        },
+    )
+    .unwrap();
+    let native = memo.snapshot();
+    assert_eq!(first_flow(&native).paragraphs[0].quote_depth, QUOTES);
+    assert_eq!(first_flow(&native).text, "native\n\n");
+    let mut reopened = Memo::default();
+    reopened.apply(&memo.encode()).unwrap();
+    assert_eq!(reopened.snapshot().segments, native.segments);
 }

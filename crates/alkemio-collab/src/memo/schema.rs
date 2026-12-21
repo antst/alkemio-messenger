@@ -11,7 +11,7 @@ use url::Url;
 use yrs::types::Attrs;
 use yrs::{
     Any, Out, ReadTxn, Text, TransactionMut, Xml, XmlElementPrelim, XmlElementRef, XmlFragment,
-    XmlOut, XmlTextPrelim, XmlTextRef,
+    XmlFragmentRef, XmlOut, XmlTextPrelim, XmlTextRef,
 };
 
 use super::utf16_len;
@@ -19,28 +19,12 @@ use crate::protocol;
 
 use MemoNodeKind::*;
 
-// Match server-go's Memo renderer depth budget. Native projection folds excess
-// remote nesting into an unsupported block and leaves the Yjs subtree intact.
-pub const MAX_XML_DEPTH: usize = 32;
-
 pub fn normalize_code_text(text: &str) -> Cow<'_, str> {
     if text.contains(['\u{2028}', '\r']) {
         Cow::Owned(text.replace("\r\n", "\n").replace(['\u{2028}', '\r'], "\n"))
     } else {
         Cow::Borrowed(text)
     }
-}
-
-pub fn check_subtree_depth(node: XmlOut, tx: &impl ReadTxn, depth: usize) -> DomainResult<()> {
-    if depth > MAX_XML_DEPTH {
-        return Err(protocol("memo XML exceeds the editable nesting depth"));
-    }
-    if let XmlOut::Element(node) = node {
-        for child in node.children(tx) {
-            check_subtree_depth(child, tx, depth + 1)?;
-        }
-    }
-    Ok(())
 }
 
 pub fn name(kind: MemoNodeKind) -> &'static str {
@@ -282,74 +266,45 @@ pub fn validate_children(
     }
 }
 
-pub struct Node {
-    pub kind: MemoNodeKind,
-    pub attrs: MemoAttributes,
-    pub runs: Vec<MemoRun>,
-    pub children: Vec<Node>,
-}
-
-impl Node {
-    pub fn paragraph() -> Self {
-        Self {
-            kind: Paragraph,
-            attrs: MemoAttributes::default(),
-            runs: vec![],
-            children: vec![],
+/// The command format is already a flat preorder stream. Validate it without
+/// building a recursive tree, including when a malformed paste is discarded.
+pub fn validate_nodes(nodes: &mut [MemoNode]) -> DomainResult<Vec<MemoNodeKind>> {
+    let mut ancestors: Vec<usize> = Vec::new();
+    let mut children = vec![Vec::new(); nodes.len()];
+    let mut root_kinds = Vec::new();
+    for index in 0..nodes.len() {
+        let depth = nodes[index].depth as usize;
+        ancestors.truncate(depth);
+        if ancestors.len() != depth {
+            return Err(protocol("invalid memo node depth"));
         }
-    }
-}
-
-pub fn parse_nodes(nodes: Vec<MemoNode>, parent_depth: usize) -> DomainResult<Vec<Node>> {
-    if nodes
-        .iter()
-        .any(|node| node.depth as usize >= MAX_XML_DEPTH.saturating_sub(parent_depth))
-    {
-        return Err(protocol("memo XML exceeds the editable nesting depth"));
-    }
-    fn parse(
-        depth: u32,
-        nodes: &mut std::iter::Peekable<impl Iterator<Item = MemoNode>>,
-    ) -> DomainResult<Vec<Node>> {
-        let mut output = Vec::new();
-        while let Some(node) = nodes.peek() {
-            if node.depth < depth {
-                break;
-            }
-            if node.depth != depth {
-                return Err(protocol("invalid memo node depth"));
-            }
-            let node = nodes.next().unwrap();
-            let mut children = parse(depth + 1, nodes)?;
-            if node.kind == CodeBlock {
-                for run in children.iter_mut().flat_map(|child| &mut child.runs) {
+        if let Some(&parent) = ancestors.last() {
+            children[parent].push(index);
+            if nodes[parent].kind == CodeBlock {
+                for run in &mut nodes[index].runs {
                     run.text = normalize_code_text(&run.text).into_owned();
                 }
             }
-            let node = Node {
-                kind: node.kind,
-                attrs: node.attributes,
-                runs: node.runs,
-                children,
-            };
-            validate_node(&node)?;
-            output.push(node);
+        } else {
+            root_kinds.push(nodes[index].kind);
         }
-        Ok(output)
+        ancestors.push(index);
     }
-    parse(0, &mut nodes.into_iter().peekable())
+    for (node, children) in nodes.iter().zip(children) {
+        validate_node(node, &children, nodes)?;
+    }
+    Ok(root_kinds)
 }
 
-fn validate_node(node: &Node) -> DomainResult<()> {
+fn validate_node(node: &MemoNode, children: &[usize], nodes: &[MemoNode]) -> DomainResult<()> {
     if matches!(node.kind, Unsupported | Embed | TaskList | TaskItem) {
         return Err(protocol(
             "the shared memo schema does not support creating this node",
         ));
     }
-    validate_children(
-        Some(node.kind),
-        &node.children.iter().map(|n| n.kind).collect::<Vec<_>>(),
-    )?;
+    let kinds: Vec<_> = children.iter().map(|&child| nodes[child].kind).collect();
+    validate_children(Some(node.kind), &kinds)?;
+    let child_runs = || children.iter().flat_map(|&child| &nodes[child].runs);
     if node.kind == Text {
         if node.runs.is_empty()
             || node.runs.iter().any(|run| {
@@ -376,27 +331,17 @@ fn validate_node(node: &Node) -> DomainResult<()> {
     } else if !node.runs.is_empty() {
         return Err(protocol("only text nodes carry text runs"));
     }
-    if node.kind == CodeBlock
-        && node
-            .children
-            .iter()
-            .flat_map(|child| &child.runs)
-            .any(|run| !run.marks.is_empty())
-    {
+    if node.kind == CodeBlock && child_runs().any(|run| !run.marks.is_empty()) {
         return Err(protocol("memo code blocks cannot contain formatting"));
     }
     if node.kind != CodeBlock
-        && node
-            .children
-            .iter()
-            .flat_map(|child| &child.runs)
-            .any(|run| run.text.contains(['\n', '\r', '\u{2028}', '\u{fffc}']))
+        && child_runs().any(|run| run.text.contains(['\n', '\r', '\u{2028}', '\u{fffc}']))
     {
         return Err(protocol(
             "memo line breaks and attachments require inline nodes",
         ));
     }
-    let a = &node.attrs;
+    let a = &node.attributes;
     if node.kind == Heading && !matches!(a.level, Some(1..=6)) {
         return Err(protocol("memo heading level must be 1 through 6"));
     }
@@ -435,7 +380,60 @@ pub fn insert_xml<V: yrs::types::xml::XmlPrelim>(
     sequence.insert(tx, index, value)
 }
 
-pub fn insert(parent: &impl XmlFragment, tx: &mut TransactionMut<'_>, index: u32, node: &Node) {
+pub fn insert_nodes(
+    parent: &XmlFragmentRef,
+    tx: &mut TransactionMut<'_>,
+    mut index: u32,
+    nodes: &[MemoNode],
+) {
+    let mut ancestors: Vec<XmlFragmentRef> = Vec::new();
+    for node in nodes {
+        ancestors.truncate(node.depth as usize);
+        let (parent, at) = if let Some(parent) = ancestors.last() {
+            (parent, parent.len(tx))
+        } else {
+            let at = index;
+            index += 1;
+            (parent, at)
+        };
+        if let Some(element) = insert_node(parent, tx, at, node) {
+            ancestors.push(XmlFragmentRef::from(XmlOut::Element(element).as_ptr()));
+        }
+    }
+}
+
+/// Empty descendant elements before removing their parents. This keeps local
+/// XML deletion in one transaction without recursively deleting XML children.
+pub fn remove_nodes(parent: &XmlFragmentRef, tx: &mut TransactionMut<'_>, index: u32, count: u32) {
+    let fragment = |node| match node {
+        XmlOut::Element(el) => Some(XmlFragmentRef::from(XmlOut::Element(el).as_ptr())),
+        XmlOut::Fragment(fragment) => Some(fragment),
+        _ => None,
+    };
+    let mut descendants: Vec<_> = parent
+        .children(tx)
+        .skip(index as usize)
+        .take(count as usize)
+        .filter_map(fragment)
+        .collect();
+    let mut next = 0;
+    while next < descendants.len() {
+        let children = descendants[next].children(tx);
+        descendants.extend(children.filter_map(fragment));
+        next += 1;
+    }
+    for node in descendants.into_iter().rev() {
+        node.remove_range(tx, 0, node.len(tx));
+    }
+    parent.remove_range(tx, index, count);
+}
+
+fn insert_node(
+    parent: &impl XmlFragment,
+    tx: &mut TransactionMut<'_>,
+    index: u32,
+    node: &MemoNode,
+) -> Option<XmlElementRef> {
     if node.kind == Text {
         let text = insert_xml(parent, tx, index, XmlTextPrelim::new(""));
         let mut offset = 0;
@@ -448,10 +446,10 @@ pub fn insert(parent: &impl XmlFragment, tx: &mut TransactionMut<'_>, index: u32
             text.insert_with_attributes(tx, offset, &run.text, attrs);
             offset += utf16_len(&run.text);
         }
-        return;
+        return None;
     }
     let el = insert_xml(parent, tx, index, XmlElementPrelim::empty(name(node.kind)));
-    let a = &node.attrs;
+    let a = &node.attributes;
     let attrs: Vec<(&str, Any)> = match node.kind {
         Heading => vec![("level", Any::Number(f64::from(a.level.unwrap())))],
         OrderedList => vec![("start", Any::Number(f64::from(a.start.unwrap_or(1))))],
@@ -499,7 +497,5 @@ pub fn insert(parent: &impl XmlFragment, tx: &mut TransactionMut<'_>, index: u32
     for (key, value) in attrs {
         el.insert_attribute(tx, key, value);
     }
-    for (index, child) in node.children.iter().enumerate() {
-        insert(&el, tx, index as u32, child);
-    }
+    Some(el)
 }

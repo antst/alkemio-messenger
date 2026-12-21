@@ -37,10 +37,7 @@ pub fn project(root: &XmlFragmentRef, tx: &impl ReadTxn) -> Vec<MemoSegment> {
                     for (i, node) in cell.children(tx).enumerate() {
                         block(
                             node,
-                            &[&cell_path[..], &[i as u32]].concat(),
-                            0,
-                            &[],
-                            &mut false,
+                            [&cell_path[..], &[i as u32]].concat(),
                             &mut cell_flow,
                             tx,
                         );
@@ -57,7 +54,7 @@ pub fn project(root: &XmlFragmentRef, tx: &impl ReadTxn) -> Vec<MemoSegment> {
             }
             segments.push(MemoSegment::Table { path, cells });
         } else {
-            block(node, &path, 0, &[], &mut false, &mut flow, tx);
+            block(node, path, &mut flow, tx);
         }
     }
     if !flow.paragraphs.is_empty() {
@@ -66,7 +63,79 @@ pub fn project(root: &XmlFragmentRef, tx: &impl ReadTxn) -> Vec<MemoSegment> {
     segments
 }
 
-fn block(
+enum BlockVisit {
+    Enter(XmlOut, u32, Option<MemoListLevel>),
+    Leave { quote: bool, marker: Option<bool> },
+}
+
+/// Keep traversal state on the heap and retain one mutable path throughout the
+/// walk. Web peers can nest blockquotes and list items to any schema-valid depth.
+fn block(node: XmlOut, mut path: Vec<u32>, flow: &mut MemoFlow, tx: &impl ReadTxn) {
+    let index = path.pop().expect("a block has a position");
+    let mut pending = vec![BlockVisit::Enter(node, index, None)];
+    let mut quote = 0;
+    let mut list = Vec::new();
+    let mut marker = false;
+    while let Some(step) = pending.pop() {
+        let (node, index, level) = match step {
+            BlockVisit::Enter(node, index, level) => (node, index, level),
+            BlockVisit::Leave {
+                quote: was_quote,
+                marker: previous,
+            } => {
+                path.pop();
+                quote -= u32::from(was_quote);
+                if let Some(previous) = previous {
+                    list.pop();
+                    marker = previous;
+                }
+                continue;
+            }
+        };
+        path.push(index);
+        let previous = level.map(|level| {
+            list.push(level);
+            std::mem::replace(&mut marker, true)
+        });
+        let element = match &node {
+            XmlOut::Element(element) => Some(element),
+            _ => None,
+        };
+        let kind = element.map_or(Unsupported, |element| schema::kind(element.tag()));
+        let is_quote = kind == Blockquote;
+        quote += u32::from(is_quote);
+        pending.push(BlockVisit::Leave {
+            quote: is_quote,
+            marker: previous,
+        });
+
+        let list_kind = matches!(kind, BulletList | OrderedList | TaskList);
+        if let Some(element) = element
+            && (list_kind || matches!(kind, Blockquote | ListItem | TaskItem))
+        {
+            let start = schema::read_attrs(element, tx).start.unwrap_or(1);
+            let first = pending.len();
+            for (index, child) in element.children(tx).enumerate() {
+                let index = index as u32;
+                let level = list_kind.then(|| MemoListLevel {
+                    kind,
+                    index,
+                    start,
+                    checked: match &child {
+                        XmlOut::Element(item) => schema::read_attrs(item, tx).checked,
+                        _ => None,
+                    },
+                });
+                pending.push(BlockVisit::Enter(child, index, level));
+            }
+            pending[first..].reverse();
+        } else {
+            block_leaf(node, &path, quote, &list, &mut marker, flow, tx);
+        }
+    }
+}
+
+fn block_leaf(
     node: XmlOut,
     path: &[u32],
     quote: u32,
@@ -75,19 +144,6 @@ fn block(
     flow: &mut MemoFlow,
     tx: &impl ReadTxn,
 ) {
-    if path.len() > schema::MAX_XML_DEPTH {
-        append(
-            flow,
-            path,
-            Unsupported,
-            Default::default(),
-            vec![attachment(Unsupported, Default::default())],
-            quote,
-            list,
-            marker,
-        );
-        return;
-    }
     let XmlOut::Element(node) = node else {
         append(
             flow,
@@ -103,38 +159,7 @@ fn block(
     };
     let kind = schema::kind(node.tag());
     let attrs = schema::read_attrs(&node, tx);
-    let at = |i| [path, &[i as u32]].concat();
     match kind {
-        BulletList | OrderedList | TaskList => {
-            for (i, child) in node.children(tx).enumerate() {
-                let checked = if let XmlOut::Element(item) = &child {
-                    schema::read_attrs(item, tx).checked
-                } else {
-                    None
-                };
-                let mut nesting = list.to_vec();
-                nesting.push(MemoListLevel {
-                    kind,
-                    index: i as u32,
-                    start: attrs.start.unwrap_or(1),
-                    checked,
-                });
-                block(child, &at(i), quote, &nesting, &mut true, flow, tx);
-            }
-        }
-        Blockquote | ListItem | TaskItem => {
-            for (i, child) in node.children(tx).enumerate() {
-                block(
-                    child,
-                    &at(i),
-                    quote + u32::from(kind == Blockquote),
-                    list,
-                    marker,
-                    flow,
-                    tx,
-                );
-            }
-        }
         Paragraph | Heading | CodeBlock => {
             let mut runs = Vec::new();
             for child in node.children(tx) {

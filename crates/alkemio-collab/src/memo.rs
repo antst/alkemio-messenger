@@ -137,10 +137,9 @@ impl Memo {
                 parent,
                 index,
                 delete,
-                nodes,
+                mut nodes,
             } => {
-                let parent_depth = parent.len();
-                let nodes = schema::parse_nodes(nodes, parent_depth)?;
+                let root_kinds = schema::validate_nodes(&mut nodes)?;
                 self.history.reset();
                 let mut tx = self.doc.transact_mut_with(LOCAL);
                 let element = if parent.is_empty() {
@@ -167,7 +166,7 @@ impl Memo {
                         _ => MemoNodeKind::Unsupported,
                     })
                     .collect();
-                kinds.splice(index as usize..end as usize, nodes.iter().map(|n| n.kind));
+                kinds.splice(index as usize..end as usize, root_kinds);
                 let at_root = element.is_none();
                 let trailing = at_root && kinds.last() != Some(&Paragraph);
                 if trailing {
@@ -177,20 +176,11 @@ impl Memo {
                     element.as_ref().map(|el| schema::kind(el.tag())),
                     &kinds,
                 )?;
-                for child in parent
-                    .children(&tx)
-                    .skip(index as usize)
-                    .take(delete as usize)
-                {
-                    schema::check_subtree_depth(child, &tx, parent_depth + 1)?;
-                }
-                parent.remove_range(&mut tx, index, delete);
-                for (i, node) in nodes.iter().enumerate() {
-                    schema::insert(&parent, &mut tx, index + i as u32, node);
-                }
+                schema::remove_nodes(&parent, &mut tx, index, delete);
+                schema::insert_nodes(&parent, &mut tx, index, &nodes);
                 if trailing {
                     let len = parent.len(&tx);
-                    schema::insert(&parent, &mut tx, len, &schema::Node::paragraph());
+                    schema::insert_xml(&parent, &mut tx, len, XmlElementPrelim::empty("paragraph"));
                 }
             }
             MemoCommand::Replace { range, text } => self.replace(range, &text)?,

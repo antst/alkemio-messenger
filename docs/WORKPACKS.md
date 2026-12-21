@@ -32,7 +32,7 @@
 
 ## WP-COLLAB-1a review follow-ups
 
-`amsg-reviewer-opus` issued **GATE PASS** for `e93a63cd900d1c8053fa19cb2ffef0beabb9c046`. The reviewer used the builder's CI and conformance evidence. The code findings below are addressed on the rebased branch and await review of the new head. D11 remains a backend dependency for phone Whiteboards.
+`amsg-reviewer-opus` issued **GATE PASS** for `e93a63cd900d1c8053fa19cb2ffef0beabb9c046`. The reviewer used the builder's CI and conformance evidence. Re-review of `811f99e` verified the other code fixes and blocked on the native nesting cap. The iterative traversal below addresses that blocker and awaits review of the new head. D11 remains a backend dependency for phone Whiteboards.
 
 | Finding | Resolution |
 |---|---|
@@ -41,7 +41,7 @@
 | D3 · Memo handle ownership | Each open window holds an independent lease and snapshot cursor. The last close or drop starts draining. The weak registry preserves one journal owner per document. |
 | D4 · Code-block line endings | Replace and structural insertion normalize U+2028 and carriage returns to LF. The web oracle checks the resulting code block. |
 | D5 · Close/reopen race | Terminal waits and reconnect backoff commit closure under the session lock. A window can retake an in-progress drain before closure commits. |
-| D6 · Remote Memo nesting | Native projection and structural edits use server-go's 32-level Memo renderer budget. Deeper remote content stays in Yjs and projects as unsupported. |
+| D6 · Remote Memo nesting | Iterative projection, validation, insertion and removal replace the native nesting cap. The regression test reads, edits, deletes, undoes and creates content nested 96 levels deep. |
 | D7 · Remote checkpoint cost | Remote edits share one checkpoint per save interval. Local edits checkpoint any pending causal base before they mutate the document. The journal and correlated-ack transaction preserve offline replay. |
 | D8 · Memo revision conflicts | Revisions advance on mutations to the Memo root. Empty, duplicate, and unrelated-root updates preserve the editor revision. A stale command can pull changes and remap offsets before reapplying. |
 | D9 · Formatting validation | The editor prepares all range operations before mutating, and a session captures emitted updates before returning a command error. |
