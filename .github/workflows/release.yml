@@ -56,6 +56,15 @@ jobs:
         with:
           targets: aarch64-apple-darwin,x86_64-apple-darwin
       - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+      - name: Cache SwiftPM build artifacts
+        uses: actions/cache@v6
+        with:
+          path: clients/apple/.build
+          key: ${{ runner.os }}-spm-release-${{ hashFiles('clients/apple/Package.resolved') }}
+          restore-keys: |
+            ${{ runner.os }}-spm-release-
       - name: Build Universal macOS XCFramework (arm64 + x86_64)
         run: ./scripts/build-apple-xcframework.sh --universal-macos
       - name: Import Developer ID signing certificate & provisioning profile (when configured)
@@ -88,6 +97,7 @@ jobs:
               exit 1
             fi
             echo "sign_identity=${SIGN_IDENTITY}" >> "${GITHUB_OUTPUT}"
+            echo "keychain_path=${KEYCHAIN_PATH}" >> "${GITHUB_OUTPUT}"
             echo "signed=true" >> "${GITHUB_OUTPUT}"
 
             if [[ -n "${PROFILE_B64}" ]]; then
@@ -111,6 +121,7 @@ jobs:
           BUILD_NUMBER: ${{ github.run_number }}
           BUNDLE_ID: ${{ secrets.APPLE_BUNDLE_ID || 'io.alkem.messenger' }}
           SIGN_IDENTITY: ${{ steps.signing.outputs.sign_identity }}
+          CODESIGN_KEYCHAIN: ${{ steps.signing.outputs.keychain_path }}
           PROVISIONING_PROFILE: ${{ steps.signing.outputs.provisioning_profile }}
           NOTARY_APPLE_ID: ${{ secrets.APPLE_NOTARY_APPLE_ID }}
           NOTARY_TEAM_ID: ${{ secrets.APPLE_NOTARY_TEAM_ID }}
@@ -143,7 +154,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            flatpak flatpak-builder elfutils ca-certificates \
+            flatpak flatpak-builder elfutils debugedit ca-certificates \
             cmake ninja-build pkg-config libglib2.0-dev libxtst-dev
           flatpak remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
           flatpak install --user -y flathub \
@@ -151,6 +162,8 @@ jobs:
             org.kde.Sdk//6.8
       - uses: dtolnay/rust-toolchain@1.93.0
       - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
       - name: Build Release Rust C++20 bridge
         run: |
           cargo build --release -p alkemio-cpp-bridge
@@ -191,6 +204,8 @@ jobs:
           cache: true
       - uses: dtolnay/rust-toolchain@1.93.0
       - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
       - name: Build & package Windows Inno Setup installer + portable ZIP
         shell: pwsh
         run: |
@@ -226,6 +241,8 @@ jobs:
         with:
           targets: aarch64-linux-android,x86_64-linux-android
       - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
       - name: Cache cargo-ndk
         id: cache-cargo-ndk
         uses: actions/cache@v6

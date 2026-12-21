@@ -98,6 +98,13 @@ jobs:
         with:
           targets: aarch64-apple-darwin,aarch64-apple-ios-sim
       - uses: Swatinem/rust-cache@v2
+      - name: Cache SwiftPM build artifacts
+        uses: actions/cache@v6
+        with:
+          path: clients/apple/.build
+          key: ${{ runner.os }}-spm-ci-${{ hashFiles('clients/apple/Package.resolved') }}
+          restore-keys: |
+            ${{ runner.os }}-spm-ci-
       - name: Install XcodeGen
         run: brew install xcodegen
       - name: Build Apple XCFramework (macOS arm64 + iOS Simulator)

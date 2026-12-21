@@ -36,6 +36,7 @@ modules:
   - name: libsecret
     buildsystem: meson
     config-opts:
+      - -Dlibdir=lib
       - -Dmanpage=false
       - -Dvapi=false
       - -Dgtk_doc=false
