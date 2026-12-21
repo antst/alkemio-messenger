@@ -104,3 +104,8 @@ WP-COLLAB-1a targets `server-go` at `d455e66ee` and the Memo extensions and wire
 - **Document links.** The client classifies public Whiteboard IDs and same-origin Memo, Whiteboard and callout document paths. It uses `node(id: UUID!)` for IDs and `resolve(url: String!)` for paths, including document content on a resolved post. The live resolver coverage for all three path families remains to be verified.
 - **Memo schema.** The web Memo stack at the audited revision excludes TipTap TaskList and TaskItem. Enabling native task-list authoring requires a compatible web schema and corresponding conformance fixtures.
 - **Remaining live checks.** Confirm relative `/api/files/{id}` image references render in Memo PDF, validate viewer and single-editor behavior on the target deployment, and verify PDF export against a saved native edit.
+
+## 11. Peer Presence for Sliding Sync Clients (`alkem-io/server-go#361`)
+
+- **Confirmed with `seed@yolo5`:** `server-go`'s Simplified Sliding Sync (`MSC4186`) records the caller's `set_presence` mode but does not emit peer `m.presence` events (MSC4186 has no presence extension). Standard `GET /_matrix/client/v3/presence/{userId}/status` (backed by the same `NativeMatrixPeerPresence` / `readMatrixPresence` rows classic `/v3/sync` already uses) is tracked in **`alkem-io/server-go#361`**.
+- **Client side:** Once `#361` lands, `alkemio-matrix` + `alkemio-core` will query peer presence on demand (opening DMs, opening Group Info, and low-frequency foreground refresh for visible DMs) and stop overwriting `actor_presence` with hardcoded `Offline` on `list_room_members`.
