@@ -431,6 +431,76 @@ public enum ClarityStrings {
     public static let memoEmbedBlocked = "Blocked embed"
     public static let memoSlashHint = "Type to filter"
     public static let memoFind = "Find in memo"
+    public static let boardToolSelect = "Select"
+    public static let boardToolHand = "Hand"
+    public static let boardToolRectangle = "Rectangle"
+    public static let boardToolDiamond = "Diamond"
+    public static let boardToolEllipse = "Ellipse"
+    public static let boardToolArrow = "Arrow"
+    public static let boardToolLine = "Line"
+    public static let boardToolDraw = "Draw"
+    public static let boardToolText = "Text"
+    public static let boardToolImage = "Image"
+    public static let boardToolFrame = "Frame"
+    public static let boardToolEraser = "Eraser"
+    public static let boardToolLaser = "Laser Pointer"
+    public static let boardToolLock = "Keep tool active"
+    public static let boardStyleStroke = "Stroke"
+    public static let boardStyleFill = "Fill"
+    public static let boardStyleWidth = "Stroke Width"
+    public static let boardStyleDash = "Stroke Style"
+    public static let boardStyleCorners = "Corners"
+    public static let boardStyleTextSize = "Text Size"
+    public static let boardStyleArrowType = "Arrow Type"
+    public static let boardStyleArrowheads = "Arrowheads"
+    public static let boardStyleOpacity = "Opacity"
+    public static let boardStyleMore = "More"
+    public static let boardStyleSloppiness = "Sloppiness"
+    public static let boardStyleMixed = "Mixed"
+    public static let boardArrangeFront = "Bring to Front"
+    public static let boardArrangeForward = "Bring Forward"
+    public static let boardArrangeBackward = "Send Backward"
+    public static let boardArrangeBack = "Send to Back"
+    public static let boardGroup = "Group"
+    public static let boardUngroup = "Ungroup"
+    public static let boardDuplicate = "Duplicate"
+    public static let boardDelete = "Delete"
+    public static let boardSelectAll = "Select All"
+    public static let boardLock = "Lock"
+    public static let boardZoomIn = "Zoom In"
+    public static let boardZoomOut = "Zoom Out"
+    public static let boardZoomReset = "Reset Zoom"
+    public static let boardZoomFit = "Zoom to Fit"
+    public static let boardZoomSelection = "Zoom to Selection"
+    public static let boardScrollToContent = "Scroll back to content"
+    public static let boardViewGrid = "Show Grid"
+    public static let boardViewSnap = "Snap to Objects"
+    public static let boardViewMinimap = "Minimap"
+    public static let boardViewFingerDraw = "Draw with Finger"
+    public static let boardFrames = "Frames"
+    public static let boardFramesEmpty = "No frames yet"
+    public static let boardNextFrame = "Next Frame"
+    public static let boardPrevFrame = "Previous Frame"
+    public static let boardFind = "Find on canvas"
+    public static let boardFollow = "Follow {name}"
+    public static let boardFollowing = "Following {name}"
+    public static let boardStopFollowing = "Stop Following"
+    public static let boardFollowEnded = "{name} left, so you're no longer following."
+    public static let boardReactions = "Reactions"
+    public static let boardTimer = "Timer"
+    public static let boardTimerStart = "Start"
+    public static let boardTimerCancel = "Cancel Timer"
+    public static let boardTimerDone = "Time's up"
+    public static let boardTimerHint = "The timer stops if you close this whiteboard."
+    public static let boardViewOnly = "View only"
+    public static let boardViewOnlyPhone = "Whiteboards are view-only on phones. Edit on a tablet or computer."
+    public static let boardSharePdf = "Share as PDF"
+    public static let boardShareImage = "Share as Image"
+    public static let boardExportSvg = "Export as SVG…"
+    public static let boardExportFramePdf = "Export Frame as PDF…"
+    public static let boardCopyText = "Copy Text"
+    public static let boardEmbedPlaceholder = "Embedded content"
+    public static let boardImageFailed = "Couldn't load the image."
 
     public static let allByKey: [String: String] = [
         "app.name": "Alkemio",
@@ -858,6 +928,76 @@ public enum ClarityStrings {
         "memo.embed_blocked": "Blocked embed",
         "memo.slash_hint": "Type to filter",
         "memo.find": "Find in memo",
+        "board.tool_select": "Select",
+        "board.tool_hand": "Hand",
+        "board.tool_rectangle": "Rectangle",
+        "board.tool_diamond": "Diamond",
+        "board.tool_ellipse": "Ellipse",
+        "board.tool_arrow": "Arrow",
+        "board.tool_line": "Line",
+        "board.tool_draw": "Draw",
+        "board.tool_text": "Text",
+        "board.tool_image": "Image",
+        "board.tool_frame": "Frame",
+        "board.tool_eraser": "Eraser",
+        "board.tool_laser": "Laser Pointer",
+        "board.tool_lock": "Keep tool active",
+        "board.style_stroke": "Stroke",
+        "board.style_fill": "Fill",
+        "board.style_width": "Stroke Width",
+        "board.style_dash": "Stroke Style",
+        "board.style_corners": "Corners",
+        "board.style_text_size": "Text Size",
+        "board.style_arrow_type": "Arrow Type",
+        "board.style_arrowheads": "Arrowheads",
+        "board.style_opacity": "Opacity",
+        "board.style_more": "More",
+        "board.style_sloppiness": "Sloppiness",
+        "board.style_mixed": "Mixed",
+        "board.arrange_front": "Bring to Front",
+        "board.arrange_forward": "Bring Forward",
+        "board.arrange_backward": "Send Backward",
+        "board.arrange_back": "Send to Back",
+        "board.group": "Group",
+        "board.ungroup": "Ungroup",
+        "board.duplicate": "Duplicate",
+        "board.delete": "Delete",
+        "board.select_all": "Select All",
+        "board.lock": "Lock",
+        "board.zoom_in": "Zoom In",
+        "board.zoom_out": "Zoom Out",
+        "board.zoom_reset": "Reset Zoom",
+        "board.zoom_fit": "Zoom to Fit",
+        "board.zoom_selection": "Zoom to Selection",
+        "board.scroll_to_content": "Scroll back to content",
+        "board.view_grid": "Show Grid",
+        "board.view_snap": "Snap to Objects",
+        "board.view_minimap": "Minimap",
+        "board.view_finger_draw": "Draw with Finger",
+        "board.frames": "Frames",
+        "board.frames_empty": "No frames yet",
+        "board.next_frame": "Next Frame",
+        "board.prev_frame": "Previous Frame",
+        "board.find": "Find on canvas",
+        "board.follow": "Follow {name}",
+        "board.following": "Following {name}",
+        "board.stop_following": "Stop Following",
+        "board.follow_ended": "{name} left, so you're no longer following.",
+        "board.reactions": "Reactions",
+        "board.timer": "Timer",
+        "board.timer_start": "Start",
+        "board.timer_cancel": "Cancel Timer",
+        "board.timer_done": "Time's up",
+        "board.timer_hint": "The timer stops if you close this whiteboard.",
+        "board.view_only": "View only",
+        "board.view_only_phone": "Whiteboards are view-only on phones. Edit on a tablet or computer.",
+        "board.share_pdf": "Share as PDF",
+        "board.share_image": "Share as Image",
+        "board.export_svg": "Export as SVG…",
+        "board.export_frame_pdf": "Export Frame as PDF…",
+        "board.copy_text": "Copy Text",
+        "board.embed_placeholder": "Embedded content",
+        "board.image_failed": "Couldn't load the image.",
     ]
 
     public static func format(_ template: String, _ values: [String: String]) -> String {

@@ -68,6 +68,42 @@ public enum ClarityCommands {
     public static let activityToggleRead = ClarityCommand(id: "activity_toggle_read", labelKey: "feed.toggle_read", category: "activity", macosChord: "M", desktopChord: "M", scope: "activity")
     public static let activityMarkAllRead = ClarityCommand(id: "activity_mark_all_read", labelKey: "feed.mark_all_read", category: "activity", macosChord: "Shift+M", desktopChord: "Shift+M", scope: "activity")
     public static let activityClearSelection = ClarityCommand(id: "activity_clear_selection", labelKey: "feed.activity_clear", category: "activity", macosChord: "Escape", desktopChord: "Escape", scope: "activity")
+    public static let boardToolSelect = ClarityCommand(id: "board_tool_select", labelKey: "board.tool_select", category: "board", macosChord: "V|1", desktopChord: "V|1", scope: "board")
+    public static let boardToolHand = ClarityCommand(id: "board_tool_hand", labelKey: "board.tool_hand", category: "board", macosChord: "H", desktopChord: "H", scope: "board")
+    public static let boardToolRectangle = ClarityCommand(id: "board_tool_rectangle", labelKey: "board.tool_rectangle", category: "board", macosChord: "R|2", desktopChord: "R|2", scope: "board")
+    public static let boardToolDiamond = ClarityCommand(id: "board_tool_diamond", labelKey: "board.tool_diamond", category: "board", macosChord: "D|3", desktopChord: "D|3", scope: "board")
+    public static let boardToolEllipse = ClarityCommand(id: "board_tool_ellipse", labelKey: "board.tool_ellipse", category: "board", macosChord: "O|4", desktopChord: "O|4", scope: "board")
+    public static let boardToolArrow = ClarityCommand(id: "board_tool_arrow", labelKey: "board.tool_arrow", category: "board", macosChord: "A|5", desktopChord: "A|5", scope: "board")
+    public static let boardToolLine = ClarityCommand(id: "board_tool_line", labelKey: "board.tool_line", category: "board", macosChord: "L|6", desktopChord: "L|6", scope: "board")
+    public static let boardToolDraw = ClarityCommand(id: "board_tool_draw", labelKey: "board.tool_draw", category: "board", macosChord: "P|7", desktopChord: "P|7", scope: "board")
+    public static let boardToolText = ClarityCommand(id: "board_tool_text", labelKey: "board.tool_text", category: "board", macosChord: "T|8", desktopChord: "T|8", scope: "board")
+    public static let boardToolImage = ClarityCommand(id: "board_tool_image", labelKey: "board.tool_image", category: "board", macosChord: "9", desktopChord: "9", scope: "board")
+    public static let boardToolFrame = ClarityCommand(id: "board_tool_frame", labelKey: "board.tool_frame", category: "board", macosChord: "F", desktopChord: "F", scope: "board")
+    public static let boardToolEraser = ClarityCommand(id: "board_tool_eraser", labelKey: "board.tool_eraser", category: "board", macosChord: "E|0", desktopChord: "E|0", scope: "board")
+    public static let boardToolLaser = ClarityCommand(id: "board_tool_laser", labelKey: "board.tool_laser", category: "board", macosChord: "K", desktopChord: "K", scope: "board")
+    public static let boardToolLock = ClarityCommand(id: "board_tool_lock", labelKey: "board.tool_lock", category: "board", macosChord: "Q", desktopChord: "Q", scope: "board")
+    public static let boardZoomIn = ClarityCommand(id: "board_zoom_in", labelKey: "board.zoom_in", category: "board", macosChord: "Cmd++", desktopChord: "Ctrl++", scope: "board")
+    public static let boardZoomOut = ClarityCommand(id: "board_zoom_out", labelKey: "board.zoom_out", category: "board", macosChord: "Cmd+-", desktopChord: "Ctrl+-", scope: "board")
+    public static let boardZoomReset = ClarityCommand(id: "board_zoom_reset", labelKey: "board.zoom_reset", category: "board", macosChord: "Cmd+0", desktopChord: "Ctrl+0", scope: "board")
+    public static let boardZoomFit = ClarityCommand(id: "board_zoom_fit", labelKey: "board.zoom_fit", category: "board", macosChord: "Shift+1", desktopChord: "Shift+1", scope: "board")
+    public static let boardZoomSelection = ClarityCommand(id: "board_zoom_selection", labelKey: "board.zoom_selection", category: "board", macosChord: "Shift+2", desktopChord: "Shift+2", scope: "board")
+    public static let boardGroup = ClarityCommand(id: "board_group", labelKey: "board.group", category: "board", macosChord: "Cmd+G", desktopChord: "Ctrl+G", scope: "board")
+    public static let boardUngroup = ClarityCommand(id: "board_ungroup", labelKey: "board.ungroup", category: "board", macosChord: "Cmd+Shift+G", desktopChord: "Ctrl+Shift+G", scope: "board")
+    public static let boardForward = ClarityCommand(id: "board_forward", labelKey: "board.arrange_forward", category: "board", macosChord: "Cmd+]", desktopChord: "Ctrl+]", scope: "board")
+    public static let boardBackward = ClarityCommand(id: "board_backward", labelKey: "board.arrange_backward", category: "board", macosChord: "Cmd+[", desktopChord: "Ctrl+[", scope: "board")
+    public static let boardToFront = ClarityCommand(id: "board_to_front", labelKey: "board.arrange_front", category: "board", macosChord: "Cmd+Shift+]", desktopChord: "Ctrl+Shift+]", scope: "board")
+    public static let boardToBack = ClarityCommand(id: "board_to_back", labelKey: "board.arrange_back", category: "board", macosChord: "Cmd+Shift+[", desktopChord: "Ctrl+Shift+[", scope: "board")
+    public static let boardDuplicate = ClarityCommand(id: "board_duplicate", labelKey: "board.duplicate", category: "board", macosChord: "Cmd+D", desktopChord: "Ctrl+D", scope: "board")
+    public static let boardSelectAll = ClarityCommand(id: "board_select_all", labelKey: "board.select_all", category: "board", macosChord: "Cmd+A", desktopChord: "Ctrl+A", scope: "board")
+    public static let boardDelete = ClarityCommand(id: "board_delete", labelKey: "board.delete", category: "board", macosChord: "Delete|Backspace", desktopChord: "Delete|Backspace", scope: "board")
+    public static let boardToggleGrid = ClarityCommand(id: "board_toggle_grid", labelKey: "board.view_grid", category: "board", macosChord: "Cmd+'", desktopChord: "Ctrl+'", scope: "board")
+    public static let boardToggleSnap = ClarityCommand(id: "board_toggle_snap", labelKey: "board.view_snap", category: "board", macosChord: "Option+S", desktopChord: "Alt+S", scope: "board")
+    public static let boardNextFrame = ClarityCommand(id: "board_next_frame", labelKey: "board.next_frame", category: "board", macosChord: "PageDown", desktopChord: "PageDown", scope: "board")
+    public static let boardPrevFrame = ClarityCommand(id: "board_prev_frame", labelKey: "board.prev_frame", category: "board", macosChord: "PageUp", desktopChord: "PageUp", scope: "board")
+    public static let boardFind = ClarityCommand(id: "board_find", labelKey: "board.find", category: "board", macosChord: "Cmd+F", desktopChord: "Ctrl+F", scope: "board")
+    public static let boardUndo = ClarityCommand(id: "board_undo", labelKey: "doc.undo", category: "board", macosChord: "Cmd+Z", desktopChord: "Ctrl+Z", scope: "board")
+    public static let boardRedo = ClarityCommand(id: "board_redo", labelKey: "doc.redo", category: "board", macosChord: "Cmd+Shift+Z", desktopChord: "Ctrl+Shift+Z|Ctrl+Y", scope: "board")
+    public static let boardExportPdf = ClarityCommand(id: "board_export_pdf", labelKey: "doc.export_pdf", category: "board", macosChord: "Cmd+Shift+E", desktopChord: "Ctrl+Shift+E", scope: "board")
 
     public static let all: [ClarityCommand] = [
         quickSwitcher,
@@ -123,5 +159,41 @@ public enum ClarityCommands {
         activityToggleRead,
         activityMarkAllRead,
         activityClearSelection,
+        boardToolSelect,
+        boardToolHand,
+        boardToolRectangle,
+        boardToolDiamond,
+        boardToolEllipse,
+        boardToolArrow,
+        boardToolLine,
+        boardToolDraw,
+        boardToolText,
+        boardToolImage,
+        boardToolFrame,
+        boardToolEraser,
+        boardToolLaser,
+        boardToolLock,
+        boardZoomIn,
+        boardZoomOut,
+        boardZoomReset,
+        boardZoomFit,
+        boardZoomSelection,
+        boardGroup,
+        boardUngroup,
+        boardForward,
+        boardBackward,
+        boardToFront,
+        boardToBack,
+        boardDuplicate,
+        boardSelectAll,
+        boardDelete,
+        boardToggleGrid,
+        boardToggleSnap,
+        boardNextFrame,
+        boardPrevFrame,
+        boardFind,
+        boardUndo,
+        boardRedo,
+        boardExportPdf,
     ]
 }

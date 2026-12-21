@@ -395,6 +395,294 @@
       "category": "activity",
       "macos": "Escape",
       "desktop": "Escape"
+    },
+    {
+      "id": "board_tool_select",
+      "scope": "board",
+      "label_key": "board.tool_select",
+      "category": "board",
+      "macos": "V|1",
+      "desktop": "V|1"
+    },
+    {
+      "id": "board_tool_hand",
+      "scope": "board",
+      "label_key": "board.tool_hand",
+      "category": "board",
+      "macos": "H",
+      "desktop": "H"
+    },
+    {
+      "id": "board_tool_rectangle",
+      "scope": "board",
+      "label_key": "board.tool_rectangle",
+      "category": "board",
+      "macos": "R|2",
+      "desktop": "R|2"
+    },
+    {
+      "id": "board_tool_diamond",
+      "scope": "board",
+      "label_key": "board.tool_diamond",
+      "category": "board",
+      "macos": "D|3",
+      "desktop": "D|3"
+    },
+    {
+      "id": "board_tool_ellipse",
+      "scope": "board",
+      "label_key": "board.tool_ellipse",
+      "category": "board",
+      "macos": "O|4",
+      "desktop": "O|4"
+    },
+    {
+      "id": "board_tool_arrow",
+      "scope": "board",
+      "label_key": "board.tool_arrow",
+      "category": "board",
+      "macos": "A|5",
+      "desktop": "A|5"
+    },
+    {
+      "id": "board_tool_line",
+      "scope": "board",
+      "label_key": "board.tool_line",
+      "category": "board",
+      "macos": "L|6",
+      "desktop": "L|6"
+    },
+    {
+      "id": "board_tool_draw",
+      "scope": "board",
+      "label_key": "board.tool_draw",
+      "category": "board",
+      "macos": "P|7",
+      "desktop": "P|7"
+    },
+    {
+      "id": "board_tool_text",
+      "scope": "board",
+      "label_key": "board.tool_text",
+      "category": "board",
+      "macos": "T|8",
+      "desktop": "T|8"
+    },
+    {
+      "id": "board_tool_image",
+      "scope": "board",
+      "label_key": "board.tool_image",
+      "category": "board",
+      "macos": "9",
+      "desktop": "9"
+    },
+    {
+      "id": "board_tool_frame",
+      "scope": "board",
+      "label_key": "board.tool_frame",
+      "category": "board",
+      "macos": "F",
+      "desktop": "F"
+    },
+    {
+      "id": "board_tool_eraser",
+      "scope": "board",
+      "label_key": "board.tool_eraser",
+      "category": "board",
+      "macos": "E|0",
+      "desktop": "E|0"
+    },
+    {
+      "id": "board_tool_laser",
+      "scope": "board",
+      "label_key": "board.tool_laser",
+      "category": "board",
+      "macos": "K",
+      "desktop": "K"
+    },
+    {
+      "id": "board_tool_lock",
+      "scope": "board",
+      "label_key": "board.tool_lock",
+      "category": "board",
+      "macos": "Q",
+      "desktop": "Q"
+    },
+    {
+      "id": "board_zoom_in",
+      "scope": "board",
+      "label_key": "board.zoom_in",
+      "category": "board",
+      "macos": "Cmd++",
+      "desktop": "Ctrl++"
+    },
+    {
+      "id": "board_zoom_out",
+      "scope": "board",
+      "label_key": "board.zoom_out",
+      "category": "board",
+      "macos": "Cmd+-",
+      "desktop": "Ctrl+-"
+    },
+    {
+      "id": "board_zoom_reset",
+      "scope": "board",
+      "label_key": "board.zoom_reset",
+      "category": "board",
+      "macos": "Cmd+0",
+      "desktop": "Ctrl+0"
+    },
+    {
+      "id": "board_zoom_fit",
+      "scope": "board",
+      "label_key": "board.zoom_fit",
+      "category": "board",
+      "macos": "Shift+1",
+      "desktop": "Shift+1"
+    },
+    {
+      "id": "board_zoom_selection",
+      "scope": "board",
+      "label_key": "board.zoom_selection",
+      "category": "board",
+      "macos": "Shift+2",
+      "desktop": "Shift+2"
+    },
+    {
+      "id": "board_group",
+      "scope": "board",
+      "label_key": "board.group",
+      "category": "board",
+      "macos": "Cmd+G",
+      "desktop": "Ctrl+G"
+    },
+    {
+      "id": "board_ungroup",
+      "scope": "board",
+      "label_key": "board.ungroup",
+      "category": "board",
+      "macos": "Cmd+Shift+G",
+      "desktop": "Ctrl+Shift+G"
+    },
+    {
+      "id": "board_forward",
+      "scope": "board",
+      "label_key": "board.arrange_forward",
+      "category": "board",
+      "macos": "Cmd+]",
+      "desktop": "Ctrl+]"
+    },
+    {
+      "id": "board_backward",
+      "scope": "board",
+      "label_key": "board.arrange_backward",
+      "category": "board",
+      "macos": "Cmd+[",
+      "desktop": "Ctrl+["
+    },
+    {
+      "id": "board_to_front",
+      "scope": "board",
+      "label_key": "board.arrange_front",
+      "category": "board",
+      "macos": "Cmd+Shift+]",
+      "desktop": "Ctrl+Shift+]"
+    },
+    {
+      "id": "board_to_back",
+      "scope": "board",
+      "label_key": "board.arrange_back",
+      "category": "board",
+      "macos": "Cmd+Shift+[",
+      "desktop": "Ctrl+Shift+["
+    },
+    {
+      "id": "board_duplicate",
+      "scope": "board",
+      "label_key": "board.duplicate",
+      "category": "board",
+      "macos": "Cmd+D",
+      "desktop": "Ctrl+D"
+    },
+    {
+      "id": "board_select_all",
+      "scope": "board",
+      "label_key": "board.select_all",
+      "category": "board",
+      "macos": "Cmd+A",
+      "desktop": "Ctrl+A"
+    },
+    {
+      "id": "board_delete",
+      "scope": "board",
+      "label_key": "board.delete",
+      "category": "board",
+      "macos": "Delete|Backspace",
+      "desktop": "Delete|Backspace"
+    },
+    {
+      "id": "board_toggle_grid",
+      "scope": "board",
+      "label_key": "board.view_grid",
+      "category": "board",
+      "macos": "Cmd+'",
+      "desktop": "Ctrl+'"
+    },
+    {
+      "id": "board_toggle_snap",
+      "scope": "board",
+      "label_key": "board.view_snap",
+      "category": "board",
+      "macos": "Option+S",
+      "desktop": "Alt+S"
+    },
+    {
+      "id": "board_next_frame",
+      "scope": "board",
+      "label_key": "board.next_frame",
+      "category": "board",
+      "macos": "PageDown",
+      "desktop": "PageDown"
+    },
+    {
+      "id": "board_prev_frame",
+      "scope": "board",
+      "label_key": "board.prev_frame",
+      "category": "board",
+      "macos": "PageUp",
+      "desktop": "PageUp"
+    },
+    {
+      "id": "board_find",
+      "scope": "board",
+      "label_key": "board.find",
+      "category": "board",
+      "macos": "Cmd+F",
+      "desktop": "Ctrl+F"
+    },
+    {
+      "id": "board_undo",
+      "scope": "board",
+      "label_key": "doc.undo",
+      "category": "board",
+      "macos": "Cmd+Z",
+      "desktop": "Ctrl+Z"
+    },
+    {
+      "id": "board_redo",
+      "scope": "board",
+      "label_key": "doc.redo",
+      "category": "board",
+      "macos": "Cmd+Shift+Z",
+      "desktop": "Ctrl+Shift+Z|Ctrl+Y"
+    },
+    {
+      "id": "board_export_pdf",
+      "scope": "board",
+      "label_key": "doc.export_pdf",
+      "category": "board",
+      "macos": "Cmd+Shift+E",
+      "desktop": "Ctrl+Shift+E"
     }
   ]
 }

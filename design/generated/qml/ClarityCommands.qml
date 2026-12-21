@@ -59,6 +59,42 @@ QtObject {
     readonly property string chord_activityToggleRead: "M"
     readonly property string chord_activityMarkAllRead: "Shift+M"
     readonly property string chord_activityClearSelection: "Escape"
+    readonly property string chord_boardToolSelect: "V|1"
+    readonly property string chord_boardToolHand: "H"
+    readonly property string chord_boardToolRectangle: "R|2"
+    readonly property string chord_boardToolDiamond: "D|3"
+    readonly property string chord_boardToolEllipse: "O|4"
+    readonly property string chord_boardToolArrow: "A|5"
+    readonly property string chord_boardToolLine: "L|6"
+    readonly property string chord_boardToolDraw: "P|7"
+    readonly property string chord_boardToolText: "T|8"
+    readonly property string chord_boardToolImage: "9"
+    readonly property string chord_boardToolFrame: "F"
+    readonly property string chord_boardToolEraser: "E|0"
+    readonly property string chord_boardToolLaser: "K"
+    readonly property string chord_boardToolLock: "Q"
+    readonly property string chord_boardZoomIn: "Ctrl++"
+    readonly property string chord_boardZoomOut: "Ctrl+-"
+    readonly property string chord_boardZoomReset: "Ctrl+0"
+    readonly property string chord_boardZoomFit: "Shift+1"
+    readonly property string chord_boardZoomSelection: "Shift+2"
+    readonly property string chord_boardGroup: "Ctrl+G"
+    readonly property string chord_boardUngroup: "Ctrl+Shift+G"
+    readonly property string chord_boardForward: "Ctrl+]"
+    readonly property string chord_boardBackward: "Ctrl+["
+    readonly property string chord_boardToFront: "Ctrl+Shift+]"
+    readonly property string chord_boardToBack: "Ctrl+Shift+["
+    readonly property string chord_boardDuplicate: "Ctrl+D"
+    readonly property string chord_boardSelectAll: "Ctrl+A"
+    readonly property string chord_boardDelete: "Delete|Backspace"
+    readonly property string chord_boardToggleGrid: "Ctrl+'"
+    readonly property string chord_boardToggleSnap: "Alt+S"
+    readonly property string chord_boardNextFrame: "PageDown"
+    readonly property string chord_boardPrevFrame: "PageUp"
+    readonly property string chord_boardFind: "Ctrl+F"
+    readonly property string chord_boardUndo: "Ctrl+Z"
+    readonly property string chord_boardRedo: "Ctrl+Shift+Z|Ctrl+Y"
+    readonly property string chord_boardExportPdf: "Ctrl+Shift+E"
 
     readonly property var all: [
         { id: "quick_switcher", labelKey: "quick_switcher.placeholder", category: "navigation", desktop: "Ctrl+K", macos: "Cmd+K", scope: "app" },
@@ -114,5 +150,41 @@ QtObject {
         { id: "activity_toggle_read", labelKey: "feed.toggle_read", category: "activity", desktop: "M", macos: "M", scope: "activity" },
         { id: "activity_mark_all_read", labelKey: "feed.mark_all_read", category: "activity", desktop: "Shift+M", macos: "Shift+M", scope: "activity" },
         { id: "activity_clear_selection", labelKey: "feed.activity_clear", category: "activity", desktop: "Escape", macos: "Escape", scope: "activity" },
+        { id: "board_tool_select", labelKey: "board.tool_select", category: "board", desktop: "V|1", macos: "V|1", scope: "board" },
+        { id: "board_tool_hand", labelKey: "board.tool_hand", category: "board", desktop: "H", macos: "H", scope: "board" },
+        { id: "board_tool_rectangle", labelKey: "board.tool_rectangle", category: "board", desktop: "R|2", macos: "R|2", scope: "board" },
+        { id: "board_tool_diamond", labelKey: "board.tool_diamond", category: "board", desktop: "D|3", macos: "D|3", scope: "board" },
+        { id: "board_tool_ellipse", labelKey: "board.tool_ellipse", category: "board", desktop: "O|4", macos: "O|4", scope: "board" },
+        { id: "board_tool_arrow", labelKey: "board.tool_arrow", category: "board", desktop: "A|5", macos: "A|5", scope: "board" },
+        { id: "board_tool_line", labelKey: "board.tool_line", category: "board", desktop: "L|6", macos: "L|6", scope: "board" },
+        { id: "board_tool_draw", labelKey: "board.tool_draw", category: "board", desktop: "P|7", macos: "P|7", scope: "board" },
+        { id: "board_tool_text", labelKey: "board.tool_text", category: "board", desktop: "T|8", macos: "T|8", scope: "board" },
+        { id: "board_tool_image", labelKey: "board.tool_image", category: "board", desktop: "9", macos: "9", scope: "board" },
+        { id: "board_tool_frame", labelKey: "board.tool_frame", category: "board", desktop: "F", macos: "F", scope: "board" },
+        { id: "board_tool_eraser", labelKey: "board.tool_eraser", category: "board", desktop: "E|0", macos: "E|0", scope: "board" },
+        { id: "board_tool_laser", labelKey: "board.tool_laser", category: "board", desktop: "K", macos: "K", scope: "board" },
+        { id: "board_tool_lock", labelKey: "board.tool_lock", category: "board", desktop: "Q", macos: "Q", scope: "board" },
+        { id: "board_zoom_in", labelKey: "board.zoom_in", category: "board", desktop: "Ctrl++", macos: "Cmd++", scope: "board" },
+        { id: "board_zoom_out", labelKey: "board.zoom_out", category: "board", desktop: "Ctrl+-", macos: "Cmd+-", scope: "board" },
+        { id: "board_zoom_reset", labelKey: "board.zoom_reset", category: "board", desktop: "Ctrl+0", macos: "Cmd+0", scope: "board" },
+        { id: "board_zoom_fit", labelKey: "board.zoom_fit", category: "board", desktop: "Shift+1", macos: "Shift+1", scope: "board" },
+        { id: "board_zoom_selection", labelKey: "board.zoom_selection", category: "board", desktop: "Shift+2", macos: "Shift+2", scope: "board" },
+        { id: "board_group", labelKey: "board.group", category: "board", desktop: "Ctrl+G", macos: "Cmd+G", scope: "board" },
+        { id: "board_ungroup", labelKey: "board.ungroup", category: "board", desktop: "Ctrl+Shift+G", macos: "Cmd+Shift+G", scope: "board" },
+        { id: "board_forward", labelKey: "board.arrange_forward", category: "board", desktop: "Ctrl+]", macos: "Cmd+]", scope: "board" },
+        { id: "board_backward", labelKey: "board.arrange_backward", category: "board", desktop: "Ctrl+[", macos: "Cmd+[", scope: "board" },
+        { id: "board_to_front", labelKey: "board.arrange_front", category: "board", desktop: "Ctrl+Shift+]", macos: "Cmd+Shift+]", scope: "board" },
+        { id: "board_to_back", labelKey: "board.arrange_back", category: "board", desktop: "Ctrl+Shift+[", macos: "Cmd+Shift+[", scope: "board" },
+        { id: "board_duplicate", labelKey: "board.duplicate", category: "board", desktop: "Ctrl+D", macos: "Cmd+D", scope: "board" },
+        { id: "board_select_all", labelKey: "board.select_all", category: "board", desktop: "Ctrl+A", macos: "Cmd+A", scope: "board" },
+        { id: "board_delete", labelKey: "board.delete", category: "board", desktop: "Delete|Backspace", macos: "Delete|Backspace", scope: "board" },
+        { id: "board_toggle_grid", labelKey: "board.view_grid", category: "board", desktop: "Ctrl+'", macos: "Cmd+'", scope: "board" },
+        { id: "board_toggle_snap", labelKey: "board.view_snap", category: "board", desktop: "Alt+S", macos: "Option+S", scope: "board" },
+        { id: "board_next_frame", labelKey: "board.next_frame", category: "board", desktop: "PageDown", macos: "PageDown", scope: "board" },
+        { id: "board_prev_frame", labelKey: "board.prev_frame", category: "board", desktop: "PageUp", macos: "PageUp", scope: "board" },
+        { id: "board_find", labelKey: "board.find", category: "board", desktop: "Ctrl+F", macos: "Cmd+F", scope: "board" },
+        { id: "board_undo", labelKey: "doc.undo", category: "board", desktop: "Ctrl+Z", macos: "Cmd+Z", scope: "board" },
+        { id: "board_redo", labelKey: "doc.redo", category: "board", desktop: "Ctrl+Shift+Z|Ctrl+Y", macos: "Cmd+Shift+Z", scope: "board" },
+        { id: "board_export_pdf", labelKey: "doc.export_pdf", category: "board", desktop: "Ctrl+Shift+E", macos: "Cmd+Shift+E", scope: "board" },
     ]
 }
