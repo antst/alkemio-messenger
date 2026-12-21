@@ -18,24 +18,39 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
+import uniffi.alkemio_ffi.FfiAccountPrivacySettings
 import uniffi.alkemio_ffi.FfiActorProfile
 import uniffi.alkemio_ffi.FfiAlkemioNotificationsPage
 import uniffi.alkemio_ffi.FfiAppPreferences
 import uniffi.alkemio_ffi.FfiBadgeSummary
 import uniffi.alkemio_ffi.FfiChatFilter
+import uniffi.alkemio_ffi.FfiChatFolder
+import uniffi.alkemio_ffi.FfiChatFolderKind
 import uniffi.alkemio_ffi.FfiChatFolderSummary
 import uniffi.alkemio_ffi.FfiCoreEvent
 import uniffi.alkemio_ffi.FfiEventListener
 import uniffi.alkemio_ffi.FfiException
+import uniffi.alkemio_ffi.FfiLinkSpan
 import uniffi.alkemio_ffi.FfiLoginRequest
 import uniffi.alkemio_ffi.FfiMentionSpan
 import uniffi.alkemio_ffi.FfiMessageReader
 import uniffi.alkemio_ffi.FfiOutboxReceipt
+import uniffi.alkemio_ffi.FfiQuickSwitcherItem
+import uniffi.alkemio_ffi.FfiReactionSender
+import uniffi.alkemio_ffi.FfiRoomMember
 import uniffi.alkemio_ffi.FfiRoomSummary
+import uniffi.alkemio_ffi.FfiSearchResults
 import uniffi.alkemio_ffi.FfiSecureStore
+import uniffi.alkemio_ffi.FfiSendMediaRequest
+import uniffi.alkemio_ffi.FfiSharedContentCounts
+import uniffi.alkemio_ffi.FfiSharedContentItem
+import uniffi.alkemio_ffi.FfiSharedContentKind
 import uniffi.alkemio_ffi.FfiSyncStatus
 import uniffi.alkemio_ffi.FfiTimelineItem
 import uniffi.alkemio_ffi.FfiTimelinePage
+import uniffi.alkemio_ffi.FfiUpdateActorProfileInput
+import uniffi.alkemio_ffi.FfiUrlPreview
+import uniffi.alkemio_ffi.FfiUserDirectoryEntry
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class AlkemioStoreTest {
@@ -120,16 +135,33 @@ class AlkemioStoreTest {
 
         override fun topReactionEmojis(limit: UInt): List<String> = listOf("👍", "🚀", "❤️")
         override fun listChatFolders(): List<FfiChatFolderSummary> = folders.toList()
+        override suspend fun createChatFolder(title: String, iconEmoji: String?, roomUuids: List<String>): FfiChatFolder =
+            FfiChatFolder("folder-new", FfiChatFolderKind.CUSTOM, title, iconEmoji, 5u, false, true)
+        override suspend fun updateChatFolder(
+            folderId: String,
+            title: String?,
+            iconEmoji: String?,
+            clearIcon: Boolean,
+            isHidden: Boolean?,
+            showsUnreadCount: Boolean?,
+        ): FfiChatFolder = FfiChatFolder(folderId, FfiChatFolderKind.CUSTOM, title, iconEmoji, 5u, isHidden ?: false, showsUnreadCount ?: true)
+        override suspend fun deleteChatFolder(folderId: String) {}
         override suspend fun reorderChatFolders(orderedFolderIds: List<String>) {
             reorderedIds = orderedFolderIds
         }
-
+        override suspend fun setChatFolderMembership(folderId: String, roomUuid: String, isMember: Boolean) {}
         override suspend fun markFolderRead(folderId: String): UInt = 0u
         override fun cachedTimeline(roomUuid: String, beforeTsMs: Long?, limit: UInt): List<FfiTimelineItem> =
             DemoFixtureFactory.timeline(roomUuid)
-
+        override fun cachedThread(roomUuid: String, threadRootUuid: String, limit: UInt): List<FfiTimelineItem> =
+            DemoFixtureFactory.threadReplies(roomUuid, threadRootUuid)
         override suspend fun fetchRoomHistory(roomUuid: String, fromToken: String?, limit: UInt): FfiTimelinePage =
             FfiTimelinePage(DemoFixtureFactory.timeline(roomUuid), null, emptyList())
+        override suspend fun fetchThreadReplies(roomUuid: String, rootUuid: String, fromToken: String?, limit: UInt): FfiTimelinePage =
+            FfiTimelinePage(DemoFixtureFactory.threadReplies(roomUuid, rootUuid), null, emptyList())
+        override fun getThreadDraft(roomUuid: String, threadRootUuid: String): String? = null
+        override fun saveThreadDraft(roomUuid: String, threadRootUuid: String, text: String): ULong = 1UL
+        override fun clearThreadDraft(roomUuid: String, threadRootUuid: String) {}
 
         override suspend fun sendTextMessage(
             roomUuid: String,
@@ -141,11 +173,26 @@ class AlkemioStoreTest {
             mentionSpans: List<FfiMentionSpan>,
             mentionRoom: Boolean,
         ): FfiOutboxReceipt = FfiOutboxReceipt("txn-1", "ev-1")
-
+        override suspend fun sendMediaFile(req: FfiSendMediaRequest): FfiOutboxReceipt = FfiOutboxReceipt("txn-m", "ev-m")
+        override suspend fun editMessage(
+            roomUuid: String,
+            targetUuid: String,
+            plain: String,
+            html: String?,
+            mentionUserIds: List<String>,
+            mentionSpans: List<FfiMentionSpan>,
+            preservedLinks: List<FfiLinkSpan>,
+            mentionRoom: Boolean,
+        ): String = "ev-edit"
+        override suspend fun forwardMessage(sourceRoomUuid: String, messageUuid: String, targetRoomUuid: String): FfiOutboxReceipt =
+            FfiOutboxReceipt("txn-fwd", "ev-fwd")
         override suspend fun redactMessage(roomUuid: String, targetUuid: String, reason: String?): String = "red-1"
         override suspend fun toggleReaction(roomUuid: String, targetUuid: String, emojiKey: String): Boolean = true
+        override suspend fun listMessageReactions(roomUuid: String, targetUuid: String): List<FfiReactionSender> =
+            DemoFixtureFactory.sampleReactors()
         override fun listMessageReaders(roomUuid: String, messageUuid: String): List<FfiMessageReader> =
             DemoFixtureFactory.sampleReaders()
+        override suspend fun fetchUrlPreview(url: String): FfiUrlPreview? = DemoFixtureFactory.urlPreviews()[url]
 
         override suspend fun markRead(
             roomUuid: String,
@@ -158,6 +205,7 @@ class AlkemioStoreTest {
         override suspend fun setRoomMuted(roomUuid: String, muted: Boolean) {}
         override suspend fun setRoomArchived(roomUuid: String, archived: Boolean) {}
         override suspend fun setRoomMarkedUnread(roomUuid: String, markedUnread: Boolean) {}
+        override suspend fun leaveRoom(roomUuid: String) {}
         override fun saveDraft(
             roomUuid: String,
             text: String,
@@ -165,6 +213,19 @@ class AlkemioStoreTest {
             threadRootUuid: String?,
             editingUuid: String?,
         ): ULong = 1UL
+        override suspend fun searchMessages(term: String, roomUuids: List<String>?, limit: UInt, nextBatch: String?): FfiSearchResults =
+            FfiSearchResults(emptyList(), 0UL, null)
+        override fun quickSwitcherSearch(query: String, limit: UInt): List<FfiQuickSwitcherItem> = emptyList()
+        override suspend fun searchUsers(term: String, limit: UInt): List<FfiUserDirectoryEntry> =
+            DemoFixtureFactory.directoryUsers()
+        override suspend fun openOrCreateDirect(peerActorUuid: String): String = "room-sofia"
+        override suspend fun createGroup(name: String?, topic: String?, inviteeUuids: List<String>, avatarMxc: String?): String =
+            "room-design"
+        override suspend fun listMembers(roomUuid: String): List<FfiRoomMember> = DemoFixtureFactory.roomMembers()
+        override fun roomSharedContentCounts(roomUuid: String): FfiSharedContentCounts =
+            DemoFixtureFactory.sharedContentCounts()
+        override fun listRoomSharedContent(roomUuid: String, kind: FfiSharedContentKind, beforeTsMs: Long?, limit: UInt): List<FfiSharedContentItem> =
+            DemoFixtureFactory.sharedContent(roomUuid, kind)
         override suspend fun listAlkemioNotifications(
             first: UInt,
             afterCursor: String?,
@@ -182,9 +243,20 @@ class AlkemioStoreTest {
             getMyProfileCalls += 1
             return DemoFixtureFactory.myProfile()
         }
+        override suspend fun updateMyProfile(input: FfiUpdateActorProfileInput): FfiActorProfile =
+            DemoFixtureFactory.myProfile().copy(displayName = input.displayName)
+        override suspend fun uploadMyAvatar(bytes: ByteArray, mimeType: String, filename: String, aspectRatio: Double?): FfiActorProfile =
+            DemoFixtureFactory.myProfile()
+        override suspend fun removeMyAvatar(): FfiActorProfile = DemoFixtureFactory.myProfile()
+        override suspend fun getAccountPrivacySettings(): FfiAccountPrivacySettings =
+            DemoFixtureFactory.defaultAccountPrivacy()
+        override suspend fun updateAccountPrivacySettings(settings: FfiAccountPrivacySettings): FfiAccountPrivacySettings = settings
 
         override suspend fun fetchMediaPath(mxcUri: String, thumbWidth: UInt?, thumbHeight: UInt?): String =
             "/tmp/fake-avatar.png"
+        override suspend fun fetchMediaPathTracked(mxcUri: String, thumbWidth: UInt?, thumbHeight: UInt?, transferId: String, roomUuid: String?): String =
+            "/tmp/fake-media.png"
+        override suspend fun cancelMediaTransfer(transferId: String): Boolean = true
 
         override fun close() {}
     }

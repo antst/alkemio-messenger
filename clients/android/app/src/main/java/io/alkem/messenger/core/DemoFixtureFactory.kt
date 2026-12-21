@@ -1,5 +1,6 @@
 package io.alkem.messenger.core
 
+import uniffi.alkemio_ffi.FfiAccountPrivacySettings
 import uniffi.alkemio_ffi.FfiActorCapabilities
 import uniffi.alkemio_ffi.FfiActorKind
 import uniffi.alkemio_ffi.FfiActorProfile
@@ -12,25 +13,39 @@ import uniffi.alkemio_ffi.FfiChatFolder
 import uniffi.alkemio_ffi.FfiChatFolderKind
 import uniffi.alkemio_ffi.FfiChatFolderSummary
 import uniffi.alkemio_ffi.FfiInlineSpan
+import uniffi.alkemio_ffi.FfiMediaKind
+import uniffi.alkemio_ffi.FfiMemberRole
 import uniffi.alkemio_ffi.FfiMessageReader
 import uniffi.alkemio_ffi.FfiNotificationScope
 import uniffi.alkemio_ffi.FfiNotificationSound
 import uniffi.alkemio_ffi.FfiPresenceState
+import uniffi.alkemio_ffi.FfiProfileVisibility
 import uniffi.alkemio_ffi.FfiReactionGroup
+import uniffi.alkemio_ffi.FfiReactionSender
 import uniffi.alkemio_ffi.FfiRichBlock
 import uniffi.alkemio_ffi.FfiRoomKind
+import uniffi.alkemio_ffi.FfiRoomMember
 import uniffi.alkemio_ffi.FfiRoomSummary
 import uniffi.alkemio_ffi.FfiSendKeyBehavior
 import uniffi.alkemio_ffi.FfiSendState
+import uniffi.alkemio_ffi.FfiSharedContentCounts
+import uniffi.alkemio_ffi.FfiSharedContentItem
+import uniffi.alkemio_ffi.FfiSharedContentKind
 import uniffi.alkemio_ffi.FfiSyncStatus
 import uniffi.alkemio_ffi.FfiTimelineItem
+import uniffi.alkemio_ffi.FfiUrlPreview
+import uniffi.alkemio_ffi.FfiUserContactPolicy
+import uniffi.alkemio_ffi.FfiUserDirectoryEntry
 
 /**
  * Synthetic, zero-PII Demo/Fixture data factory used for interactive Demo Mode and
- * automated screenshot QA across phone and tablet breakpoints.
+ * automated Visual QA screenshots across phone and tablet breakpoints.
  */
 object DemoFixtureFactory {
     const val MY_ACTOR_ID = "demo-actor-me"
+    const val DEMO_IMAGE_MXC = "mxc://alkem.io/demo-clarity-preview"
+    const val DEMO_VOICE_MXC = "mxc://alkem.io/demo-voice-note"
+    const val DEMO_FILE_MXC = "mxc://alkem.io/demo-clarity-spec-pdf"
     private const val BASE_TS_MS = 1_766_200_000_000L
 
     fun defaultPreferences(): FfiAppPreferences = FfiAppPreferences(
@@ -52,6 +67,13 @@ object DemoFixtureFactory {
         badgeMode = FfiAppBadgeMode.UNREAD_MESSAGES,
     )
 
+    fun defaultAccountPrivacy(): FfiAccountPrivacySettings = FfiAccountPrivacySettings(
+        chatContact = FfiUserContactPolicy.ANY_REGISTERED,
+        allowEmailContact = false,
+        profileVisibility = FfiProfileVisibility.REGISTERED,
+        showContributionRolesPublicly = true,
+    )
+
     fun myProfile(): FfiActorProfile = FfiActorProfile(
         id = MY_ACTOR_ID,
         isSelf = true,
@@ -60,7 +82,7 @@ object DemoFixtureFactory {
         handle = "elena",
         displayName = "Elena Vance",
         tagline = "Design Systems Lead",
-        description = null,
+        description = "Building calm, fast messaging across mobile and desktop.",
         avatarFileId = null,
         avatarMxcUri = null,
         avatarMonogram = "EV",
@@ -113,8 +135,8 @@ object DemoFixtureFactory {
             isMarkedUnread = false,
             draftText = null,
             peerPresence = null,
-            fullyReadEventId = "demo-m5",
-            fullyReadUpToTsMs = BASE_TS_MS - 60_000L,
+            fullyReadEventId = "demo-m4",
+            fullyReadUpToTsMs = BASE_TS_MS - 180_000L,
             peerReadEventId = "demo-m4",
             peerReadUpToTsMs = BASE_TS_MS - 120_000L,
             directPeerId = null,
@@ -359,6 +381,20 @@ object DemoFixtureFactory {
         ),
     )
 
+    fun roomMembers(): List<FfiRoomMember> = listOf(
+        FfiRoomMember(MY_ACTOR_ID, "@elena:alkem.io", "Elena Vance", null, "EV", 0u, FfiMemberRole.ADMIN, FfiPresenceState.ONLINE),
+        FfiRoomMember("demo-marcus", "@marcus:alkem.io", "Marcus Chen", null, "MC", 1u, FfiMemberRole.MODERATOR, FfiPresenceState.ONLINE),
+        FfiRoomMember("demo-priya", "@priya:alkem.io", "Priya Patel", null, "PP", 2u, FfiMemberRole.MEMBER, FfiPresenceState.UNAVAILABLE),
+        FfiRoomMember("demo-sofia", "@sofia:alkem.io", "Sofia Lind", null, "SL", 4u, FfiMemberRole.MEMBER, FfiPresenceState.ONLINE),
+    )
+
+    fun directoryUsers(): List<FfiUserDirectoryEntry> = listOf(
+        FfiUserDirectoryEntry("demo-sofia", "@sofia:alkem.io", "Sofia Lind", null, "SL", 4u),
+        FfiUserDirectoryEntry("demo-marcus", "@marcus:alkem.io", "Marcus Chen", null, "MC", 1u),
+        FfiUserDirectoryEntry("demo-priya", "@priya:alkem.io", "Priya Patel", null, "PP", 2u),
+        FfiUserDirectoryEntry("demo-noah", "@noah:alkem.io", "Noah Becker", null, "NB", 5u),
+    )
+
     fun timeline(roomId: String): List<FfiTimelineItem> {
         val reactions = listOf(
             FfiReactionGroup("👍", 4u, true, "r1", listOf("Elena Vance", "Marcus Chen")),
@@ -375,16 +411,28 @@ object DemoFixtureFactory {
                 senderAvatarMonogram = "MC",
                 senderAvatarColorIndex = 1u,
                 timestampMs = BASE_TS_MS - 600_000L,
-                bodyPlain = "Kicking off the Android Jetpack Compose Clarity shell today.",
+                bodyPlain = "Kicking off the Android Jetpack Compose Clarity shell today. Spec: https://alkem.io/clarity",
                 bodyHtml = null,
                 richBlocks = listOf(
                     FfiRichBlock.Paragraph(
-                        listOf(FfiInlineSpan.Text("Kicking off the Android Jetpack Compose Clarity shell today.")),
+                        listOf(
+                            FfiInlineSpan.Text("Kicking off the Android Jetpack Compose Clarity shell today. Spec: "),
+                            FfiInlineSpan.Link("alkem.io/clarity", "https://alkem.io/clarity"),
+                        ),
+                    ),
+                    FfiRichBlock.Quote(
+                        listOf(FfiInlineSpan.Text("Calm visual hierarchy, zero matrix jargon, instant SQLite paint.")),
                     ),
                 ),
                 displayRichBlocks = listOf(
                     FfiRichBlock.Paragraph(
-                        listOf(FfiInlineSpan.Text("Kicking off the Android Jetpack Compose Clarity shell today.")),
+                        listOf(
+                            FfiInlineSpan.Text("Kicking off the Android Jetpack Compose Clarity shell today. Spec: "),
+                            FfiInlineSpan.Link("alkem.io/clarity", "https://alkem.io/clarity"),
+                        ),
+                    ),
+                    FfiRichBlock.Quote(
+                        listOf(FfiInlineSpan.Text("Calm visual hierarchy, zero matrix jargon, instant SQLite paint.")),
                     ),
                 ),
                 mentionedUserIds = emptyList(),
@@ -429,10 +477,12 @@ object DemoFixtureFactory {
                 ),
                 mentionedUserIds = emptyList(),
                 mentionsRoom = false,
-                mediaMxcUri = null,
-                mediaMimeType = null,
-                mediaFilename = null,
-                isVoiceNote = false,
+                mediaMxcUri = DEMO_VOICE_MXC,
+                mediaMimeType = "audio/mp4",
+                mediaFilename = "voice-note.m4a",
+                mediaKind = FfiMediaKind.VOICE_NOTE,
+                mediaDurationMs = 24_000UL,
+                isVoiceNote = true,
                 isRedacted = false,
                 isEdited = false,
                 replyToId = null,
@@ -459,12 +509,20 @@ object DemoFixtureFactory {
                 bodyHtml = null,
                 richBlocks = listOf(
                     FfiRichBlock.Paragraph(
-                        listOf(FfiInlineSpan.Text("Awesome! Our outgoing turn stays in one continuous surfaceOwn panel with zero interior seams.")),
+                        listOf(
+                            FfiInlineSpan.Text("Awesome! Our outgoing turn stays in one continuous "),
+                            FfiInlineSpan.Code("surfaceOwn"),
+                            FfiInlineSpan.Text(" panel with zero interior seams."),
+                        ),
                     ),
                 ),
                 displayRichBlocks = listOf(
                     FfiRichBlock.Paragraph(
-                        listOf(FfiInlineSpan.Text("Awesome! Our outgoing turn stays in one continuous surfaceOwn panel with zero interior seams.")),
+                        listOf(
+                            FfiInlineSpan.Text("Awesome! Our outgoing turn stays in one continuous "),
+                            FfiInlineSpan.Code("surfaceOwn"),
+                            FfiInlineSpan.Text(" panel with zero interior seams."),
+                        ),
                     ),
                 ),
                 mentionedUserIds = emptyList(),
@@ -498,23 +556,33 @@ object DemoFixtureFactory {
                 senderAvatarMonogram = "EV",
                 senderAvatarColorIndex = 0u,
                 timestampMs = BASE_TS_MS - 180_000L,
-                bodyPlain = "And nested quote cards flip cleanly to surfaceCanvas with a 3 dp accent rail.",
+                bodyPlain = "Nested code blocks and file cards flip cleanly to surfaceCanvas:",
                 bodyHtml = null,
                 richBlocks = listOf(
                     FfiRichBlock.Paragraph(
-                        listOf(FfiInlineSpan.Text("And nested quote cards flip cleanly to surfaceCanvas with a 3 dp accent rail.")),
+                        listOf(FfiInlineSpan.Text("Nested code blocks and file cards flip cleanly to surfaceCanvas:")),
+                    ),
+                    FfiRichBlock.CodeBlock(
+                        language = "kotlin",
+                        code = "val surfaceOwn = ClarityTheme.colors.surfaceOwn // #F6F9FA / #1F2327",
                     ),
                 ),
                 displayRichBlocks = listOf(
                     FfiRichBlock.Paragraph(
-                        listOf(FfiInlineSpan.Text("And nested quote cards flip cleanly to surfaceCanvas with a 3 dp accent rail.")),
+                        listOf(FfiInlineSpan.Text("Nested code blocks and file cards flip cleanly to surfaceCanvas:")),
+                    ),
+                    FfiRichBlock.CodeBlock(
+                        language = "kotlin",
+                        code = "val surfaceOwn = ClarityTheme.colors.surfaceOwn // #F6F9FA / #1F2327",
                     ),
                 ),
                 mentionedUserIds = emptyList(),
                 mentionsRoom = false,
-                mediaMxcUri = null,
-                mediaMimeType = null,
-                mediaFilename = null,
+                mediaMxcUri = DEMO_FILE_MXC,
+                mediaMimeType = "application/pdf",
+                mediaFilename = "Clarity-Android-Spec-v1.pdf",
+                mediaKind = FfiMediaKind.FILE,
+                mediaSizeBytes = 1_248_000UL,
                 isVoiceNote = false,
                 isRedacted = false,
                 isEdited = false,
@@ -552,9 +620,12 @@ object DemoFixtureFactory {
                 ),
                 mentionedUserIds = emptyList(),
                 mentionsRoom = false,
-                mediaMxcUri = null,
-                mediaMimeType = null,
-                mediaFilename = null,
+                mediaMxcUri = DEMO_IMAGE_MXC,
+                mediaMimeType = "image/png",
+                mediaFilename = "clarity-palette-preview.png",
+                mediaKind = FfiMediaKind.IMAGE,
+                mediaWidth = 800u,
+                mediaHeight = 450u,
                 isVoiceNote = false,
                 isRedacted = false,
                 isEdited = false,
@@ -570,6 +641,195 @@ object DemoFixtureFactory {
             ),
         )
     }
+
+    fun threadReplies(roomId: String, rootId: String): List<FfiTimelineItem> = listOf(
+        FfiTimelineItem(
+            id = "demo-t1",
+            matrixEventId = "\$demo-t1",
+            roomId = roomId,
+            senderId = "demo-marcus",
+            senderName = "Marcus Chen",
+            senderAvatarMxc = null,
+            senderAvatarMonogram = "MC",
+            senderAvatarColorIndex = 1u,
+            timestampMs = BASE_TS_MS - 300_000L,
+            bodyPlain = "Double-checked High Contrast borders — 1 dp separator perimeter looks super sharp.",
+            bodyHtml = null,
+            richBlocks = listOf(
+                FfiRichBlock.Paragraph(
+                    listOf(FfiInlineSpan.Text("Double-checked High Contrast borders — 1 dp separator perimeter looks super sharp.")),
+                ),
+            ),
+            displayRichBlocks = listOf(
+                FfiRichBlock.Paragraph(
+                    listOf(FfiInlineSpan.Text("Double-checked High Contrast borders — 1 dp separator perimeter looks super sharp.")),
+                ),
+            ),
+            mentionedUserIds = emptyList(),
+            mentionsRoom = false,
+            mediaMxcUri = null,
+            mediaMimeType = null,
+            mediaFilename = null,
+            isVoiceNote = false,
+            isRedacted = false,
+            isEdited = false,
+            replyToId = null,
+            threadRootId = rootId,
+            threadReplyCount = 0u,
+            reactions = emptyList(),
+            sendState = FfiSendState.SENT,
+            localEchoId = null,
+            serverTsObserved = true,
+            isGroupedWithPrevious = false,
+            startsNewDayUtc = false,
+        ),
+        FfiTimelineItem(
+            id = "demo-t2",
+            matrixEventId = "\$demo-t2",
+            roomId = roomId,
+            senderId = MY_ACTOR_ID,
+            senderName = "Elena Vance",
+            senderAvatarMxc = null,
+            senderAvatarMonogram = "EV",
+            senderAvatarColorIndex = 0u,
+            timestampMs = BASE_TS_MS - 270_000L,
+            bodyPlain = "Agreed — locking this in across Android, iOS, macOS, and Linux.",
+            bodyHtml = null,
+            richBlocks = listOf(
+                FfiRichBlock.Paragraph(
+                    listOf(FfiInlineSpan.Text("Agreed — locking this in across Android, iOS, macOS, and Linux.")),
+                ),
+            ),
+            displayRichBlocks = listOf(
+                FfiRichBlock.Paragraph(
+                    listOf(FfiInlineSpan.Text("Agreed — locking this in across Android, iOS, macOS, and Linux.")),
+                ),
+            ),
+            mentionedUserIds = emptyList(),
+            mentionsRoom = false,
+            mediaMxcUri = null,
+            mediaMimeType = null,
+            mediaFilename = null,
+            isVoiceNote = false,
+            isRedacted = false,
+            isEdited = false,
+            replyToId = null,
+            threadRootId = rootId,
+            threadReplyCount = 0u,
+            reactions = emptyList(),
+            sendState = FfiSendState.SENT,
+            localEchoId = null,
+            serverTsObserved = true,
+            isGroupedWithPrevious = false,
+            startsNewDayUtc = false,
+        ),
+    )
+
+    fun sharedContentCounts(): FfiSharedContentCounts = FfiSharedContentCounts(
+        mediaCount = 1u,
+        filesCount = 2u,
+        linksCount = 1u,
+    )
+
+    fun sharedContent(roomId: String, kind: FfiSharedContentKind): List<FfiSharedContentItem> = when (kind) {
+        FfiSharedContentKind.MEDIA -> listOf(
+            FfiSharedContentItem(
+                messageId = "demo-m5",
+                roomId = roomId,
+                senderId = "demo-priya",
+                senderName = "Priya Patel",
+                timestampMs = BASE_TS_MS - 60_000L,
+                kind = FfiSharedContentKind.MEDIA,
+                mediaKind = FfiMediaKind.IMAGE,
+                mxcUri = DEMO_IMAGE_MXC,
+                mimeType = "image/png",
+                filename = "clarity-palette-preview.png",
+                width = 800u,
+                height = 450u,
+                sizeBytes = 94_000UL,
+                durationMs = null,
+                isVoiceNote = false,
+                url = null,
+                urlDomain = null,
+                textSnippet = null,
+            ),
+        )
+        FfiSharedContentKind.FILES -> listOf(
+            FfiSharedContentItem(
+                messageId = "demo-m4",
+                roomId = roomId,
+                senderId = MY_ACTOR_ID,
+                senderName = "Elena Vance",
+                timestampMs = BASE_TS_MS - 180_000L,
+                kind = FfiSharedContentKind.FILES,
+                mediaKind = FfiMediaKind.FILE,
+                mxcUri = DEMO_FILE_MXC,
+                mimeType = "application/pdf",
+                filename = "Clarity-Android-Spec-v1.pdf",
+                width = null,
+                height = null,
+                sizeBytes = 1_248_000UL,
+                durationMs = null,
+                isVoiceNote = false,
+                url = null,
+                urlDomain = null,
+                textSnippet = null,
+            ),
+            FfiSharedContentItem(
+                messageId = "demo-m2",
+                roomId = roomId,
+                senderId = "demo-sofia",
+                senderName = "Sofia Lind",
+                timestampMs = BASE_TS_MS - 360_000L,
+                kind = FfiSharedContentKind.FILES,
+                mediaKind = FfiMediaKind.VOICE_NOTE,
+                mxcUri = DEMO_VOICE_MXC,
+                mimeType = "audio/mp4",
+                filename = "voice-note.m4a",
+                width = null,
+                height = null,
+                sizeBytes = 192_000UL,
+                durationMs = 24_000UL,
+                isVoiceNote = true,
+                url = null,
+                urlDomain = null,
+                textSnippet = null,
+            ),
+        )
+        FfiSharedContentKind.LINKS -> listOf(
+            FfiSharedContentItem(
+                messageId = "demo-m1",
+                roomId = roomId,
+                senderId = "demo-marcus",
+                senderName = "Marcus Chen",
+                timestampMs = BASE_TS_MS - 600_000L,
+                kind = FfiSharedContentKind.LINKS,
+                mediaKind = null,
+                mxcUri = null,
+                mimeType = null,
+                filename = null,
+                width = null,
+                height = null,
+                sizeBytes = null,
+                durationMs = null,
+                isVoiceNote = false,
+                url = "https://alkem.io/clarity",
+                urlDomain = "alkem.io",
+                textSnippet = "Alkemio Clarity Design System Specification",
+            ),
+        )
+    }
+
+    fun urlPreviews(): Map<String, FfiUrlPreview> = mapOf(
+        "https://alkem.io/clarity" to FfiUrlPreview(
+            url = "https://alkem.io/clarity",
+            canonicalUrl = "https://alkem.io/clarity",
+            siteName = "Alkemio",
+            title = "Alkemio Clarity — Cross-Platform Design System",
+            description = "Unified calm tokens, typography, and adaptive mobile/desktop layouts.",
+            imageLocalPath = null,
+        ),
+    )
 
     fun notifications(): List<FfiAlkemioNotificationItem> = listOf(
         FfiAlkemioNotificationItem(
@@ -635,16 +895,23 @@ object DemoFixtureFactory {
         ),
     )
 
+    fun sampleReactors(): List<FfiReactionSender> = listOf(
+        FfiReactionSender("👍", MY_ACTOR_ID, "Elena Vance", null, "EV", 0u, "r1", BASE_TS_MS - 350_000L),
+        FfiReactionSender("👍", "demo-marcus", "Marcus Chen", null, "MC", 1u, "r2", BASE_TS_MS - 340_000L),
+        FfiReactionSender("🚀", "demo-sofia", "Sofia Lind", null, "SL", 4u, "r3", BASE_TS_MS - 330_000L),
+    )
+
     fun buildDemoState(
         scene: String? = null,
         appearanceOverride: FfiAppearancePreference? = null,
+        demoImagePath: String? = null,
     ): AlkemioUiState {
         val prefs = defaultPreferences().let {
             if (appearanceOverride != null) it.copy(appearance = appearanceOverride) else it
         }
         val demoRooms = rooms()
         val selectedRoomId = when (scene) {
-            "phone-timeline", "tablet-medium", "tablet-wide" -> "room-design"
+            "phone-timeline", "phone-longpress", "phone-lightbox", "phone-thread", "tablet-medium", "tablet-wide" -> "room-design"
             else -> null
         }
         val selectedTab = when (scene) {
@@ -654,14 +921,31 @@ object DemoFixtureFactory {
         }
         val inspectorMode = when (scene) {
             "tablet-wide" -> InspectorMode.RoomInfo
+            "phone-thread" -> InspectorMode.Thread("demo-m2")
             else -> InspectorMode.None
         }
         val notifications = notifications()
+        val tl = selectedRoomId?.let { timeline(it) } ?: emptyList()
+        val mediaCache = if (demoImagePath != null) mapOf(DEMO_IMAGE_MXC to demoImagePath) else emptyMap()
+        val lightbox = if (scene == "phone-lightbox") {
+            val imgItem = tl.firstOrNull { it.mediaKind == FfiMediaKind.IMAGE }
+            if (imgItem != null) {
+                MediaLightboxState(
+                    items = listOf(imgItem),
+                    currentIndex = 0,
+                )
+            } else {
+                null
+            }
+        } else {
+            null
+        }
         return AlkemioUiState(
             sessionState = SessionState.SignedIn,
             syncStatus = FfiSyncStatus.Syncing,
             connectionConfig = AppConnectionConfig(),
             myProfile = myProfile(),
+            accountPrivacySettings = defaultAccountPrivacy(),
             rooms = demoRooms,
             allNonArchivedRooms = demoRooms,
             chatFolders = folders(),
@@ -669,7 +953,18 @@ object DemoFixtureFactory {
             badgeSummary = FfiBadgeSummary(unreadChats = 2u, unreadMessages = 6u, mentions = 1u),
             effectiveBadgeCount = 6u,
             selectedRoomId = selectedRoomId,
-            timeline = selectedRoomId?.let { timeline(it) } ?: emptyList(),
+            timeline = tl,
+            roomMembers = roomMembers(),
+            sharedContentCounts = sharedContentCounts(),
+            sharedMediaItems = sharedContent("room-design", FfiSharedContentKind.MEDIA),
+            sharedFileItems = sharedContent("room-design", FfiSharedContentKind.FILES),
+            sharedLinkItems = sharedContent("room-design", FfiSharedContentKind.LINKS),
+            urlPreviews = urlPreviews(),
+            mediaPathCache = mediaCache,
+            lightboxState = lightbox,
+            initialLongPressItemId = if (scene == "phone-longpress") "demo-m3" else null,
+            activeThreadRoot = if (scene == "phone-thread") tl.firstOrNull { it.id == "demo-m2" } else null,
+            threadReplies = if (scene == "phone-thread") threadReplies("room-design", "demo-m2") else emptyList(),
             topReactionEmojis = listOf("👍", "❤️", "😂", "🔥", "👀", "🚀"),
             alkemioNotifications = notifications,
             alkemioNotificationsUnreadCount = notifications.count { !it.isRead }.toUInt(),

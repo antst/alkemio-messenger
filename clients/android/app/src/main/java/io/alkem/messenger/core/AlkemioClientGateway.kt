@@ -1,23 +1,37 @@
 package io.alkem.messenger.core
 
 import uniffi.alkemio_ffi.AlkemioClient
+import uniffi.alkemio_ffi.FfiAccountPrivacySettings
 import uniffi.alkemio_ffi.FfiActorProfile
 import uniffi.alkemio_ffi.FfiAlkemioNotificationsPage
 import uniffi.alkemio_ffi.FfiAppPreferences
 import uniffi.alkemio_ffi.FfiBadgeSummary
 import uniffi.alkemio_ffi.FfiChatFilter
+import uniffi.alkemio_ffi.FfiChatFolder
 import uniffi.alkemio_ffi.FfiChatFolderSummary
 import uniffi.alkemio_ffi.FfiEngineConfig
 import uniffi.alkemio_ffi.FfiEventListener
+import uniffi.alkemio_ffi.FfiLinkSpan
 import uniffi.alkemio_ffi.FfiLoginRequest
 import uniffi.alkemio_ffi.FfiMentionSpan
 import uniffi.alkemio_ffi.FfiMessageReader
 import uniffi.alkemio_ffi.FfiOutboxReceipt
+import uniffi.alkemio_ffi.FfiQuickSwitcherItem
+import uniffi.alkemio_ffi.FfiReactionSender
+import uniffi.alkemio_ffi.FfiRoomMember
 import uniffi.alkemio_ffi.FfiRoomSummary
+import uniffi.alkemio_ffi.FfiSearchResults
 import uniffi.alkemio_ffi.FfiSecureStore
+import uniffi.alkemio_ffi.FfiSendMediaRequest
+import uniffi.alkemio_ffi.FfiSharedContentCounts
+import uniffi.alkemio_ffi.FfiSharedContentItem
+import uniffi.alkemio_ffi.FfiSharedContentKind
 import uniffi.alkemio_ffi.FfiSubscription
 import uniffi.alkemio_ffi.FfiTimelineItem
 import uniffi.alkemio_ffi.FfiTimelinePage
+import uniffi.alkemio_ffi.FfiUpdateActorProfileInput
+import uniffi.alkemio_ffi.FfiUrlPreview
+import uniffi.alkemio_ffi.FfiUserDirectoryEntry
 
 interface EventSubscriptionHandle {
     fun cancel()
@@ -46,11 +60,33 @@ interface AlkemioClientGateway {
     fun topReactionEmojis(limit: UInt): List<String>
 
     fun listChatFolders(): List<FfiChatFolderSummary>
+    suspend fun createChatFolder(title: String, iconEmoji: String?, roomUuids: List<String>): FfiChatFolder
+    suspend fun updateChatFolder(
+        folderId: String,
+        title: String?,
+        iconEmoji: String?,
+        clearIcon: Boolean,
+        isHidden: Boolean?,
+        showsUnreadCount: Boolean?,
+    ): FfiChatFolder
+    suspend fun deleteChatFolder(folderId: String)
     suspend fun reorderChatFolders(orderedFolderIds: List<String>)
+    suspend fun setChatFolderMembership(folderId: String, roomUuid: String, isMember: Boolean)
     suspend fun markFolderRead(folderId: String): UInt
 
     fun cachedTimeline(roomUuid: String, beforeTsMs: Long?, limit: UInt): List<FfiTimelineItem>
+    fun cachedThread(roomUuid: String, threadRootUuid: String, limit: UInt): List<FfiTimelineItem>
     suspend fun fetchRoomHistory(roomUuid: String, fromToken: String?, limit: UInt): FfiTimelinePage
+    suspend fun fetchThreadReplies(
+        roomUuid: String,
+        rootUuid: String,
+        fromToken: String?,
+        limit: UInt,
+    ): FfiTimelinePage
+    fun getThreadDraft(roomUuid: String, threadRootUuid: String): String?
+    fun saveThreadDraft(roomUuid: String, threadRootUuid: String, text: String): ULong
+    fun clearThreadDraft(roomUuid: String, threadRootUuid: String)
+
     suspend fun sendTextMessage(
         roomUuid: String,
         plain: String,
@@ -61,9 +97,27 @@ interface AlkemioClientGateway {
         mentionSpans: List<FfiMentionSpan> = emptyList(),
         mentionRoom: Boolean = false,
     ): FfiOutboxReceipt
+    suspend fun sendMediaFile(req: FfiSendMediaRequest): FfiOutboxReceipt
+    suspend fun editMessage(
+        roomUuid: String,
+        targetUuid: String,
+        plain: String,
+        html: String? = null,
+        mentionUserIds: List<String> = emptyList(),
+        mentionSpans: List<FfiMentionSpan> = emptyList(),
+        preservedLinks: List<FfiLinkSpan> = emptyList(),
+        mentionRoom: Boolean = false,
+    ): String
+    suspend fun forwardMessage(
+        sourceRoomUuid: String,
+        messageUuid: String,
+        targetRoomUuid: String,
+    ): FfiOutboxReceipt
     suspend fun redactMessage(roomUuid: String, targetUuid: String, reason: String? = null): String
     suspend fun toggleReaction(roomUuid: String, targetUuid: String, emojiKey: String): Boolean
+    suspend fun listMessageReactions(roomUuid: String, targetUuid: String): List<FfiReactionSender>
     fun listMessageReaders(roomUuid: String, messageUuid: String): List<FfiMessageReader>
+    suspend fun fetchUrlPreview(url: String): FfiUrlPreview?
 
     suspend fun markRead(
         roomUuid: String,
@@ -76,6 +130,7 @@ interface AlkemioClientGateway {
     suspend fun setRoomMuted(roomUuid: String, muted: Boolean)
     suspend fun setRoomArchived(roomUuid: String, archived: Boolean)
     suspend fun setRoomMarkedUnread(roomUuid: String, markedUnread: Boolean)
+    suspend fun leaveRoom(roomUuid: String)
     fun saveDraft(
         roomUuid: String,
         text: String,
@@ -84,6 +139,30 @@ interface AlkemioClientGateway {
         editingUuid: String? = null,
     ): ULong
 
+    suspend fun searchMessages(
+        term: String,
+        roomUuids: List<String>?,
+        limit: UInt,
+        nextBatch: String?,
+    ): FfiSearchResults
+    fun quickSwitcherSearch(query: String, limit: UInt): List<FfiQuickSwitcherItem>
+    suspend fun searchUsers(term: String, limit: UInt): List<FfiUserDirectoryEntry>
+    suspend fun openOrCreateDirect(peerActorUuid: String): String
+    suspend fun createGroup(
+        name: String?,
+        topic: String?,
+        inviteeUuids: List<String>,
+        avatarMxc: String?,
+    ): String
+    suspend fun listMembers(roomUuid: String): List<FfiRoomMember>
+    fun roomSharedContentCounts(roomUuid: String): FfiSharedContentCounts
+    fun listRoomSharedContent(
+        roomUuid: String,
+        kind: FfiSharedContentKind,
+        beforeTsMs: Long?,
+        limit: UInt,
+    ): List<FfiSharedContentItem>
+
     suspend fun listAlkemioNotifications(
         first: UInt,
         afterCursor: String?,
@@ -91,7 +170,26 @@ interface AlkemioClientGateway {
     suspend fun markAlkemioNotificationsRead(notificationUuids: List<String>): UInt
 
     suspend fun getMyProfile(): FfiActorProfile
+    suspend fun updateMyProfile(input: FfiUpdateActorProfileInput): FfiActorProfile
+    suspend fun uploadMyAvatar(
+        bytes: ByteArray,
+        mimeType: String,
+        filename: String,
+        aspectRatio: Double? = null,
+    ): FfiActorProfile
+    suspend fun removeMyAvatar(): FfiActorProfile
+    suspend fun getAccountPrivacySettings(): FfiAccountPrivacySettings
+    suspend fun updateAccountPrivacySettings(settings: FfiAccountPrivacySettings): FfiAccountPrivacySettings
+
     suspend fun fetchMediaPath(mxcUri: String, thumbWidth: UInt?, thumbHeight: UInt?): String
+    suspend fun fetchMediaPathTracked(
+        mxcUri: String,
+        thumbWidth: UInt?,
+        thumbHeight: UInt?,
+        transferId: String,
+        roomUuid: String?,
+    ): String
+    suspend fun cancelMediaTransfer(transferId: String): Boolean
 
     fun close()
 }
@@ -113,55 +211,65 @@ class RealAlkemioClientGateway(
     }
 
     override suspend fun beginLogin(): FfiLoginRequest = client.beginLogin()
-
     override suspend fun completeLogin(code: String, state: String) = client.completeLogin(code, state)
-
     override suspend fun restoreSession(): Boolean = client.restoreSession()
-
     override suspend fun startSync() = client.startSync()
-
     override suspend fun stopSync() = client.stopSync()
-
     override suspend fun shutdown(timeoutMs: ULong?) = client.shutdown(timeoutMs)
-
     override suspend fun forceShutdown() = client.forceShutdown()
-
     override suspend fun logout() = client.logout()
 
-    override fun cachedConversations(
-        filter: FfiChatFilter,
-        includeArchived: Boolean,
-    ): List<FfiRoomSummary> = client.cachedConversations(filter, includeArchived)
+    override fun cachedConversations(filter: FfiChatFilter, includeArchived: Boolean): List<FfiRoomSummary> =
+        client.cachedConversations(filter, includeArchived)
 
     override fun badgeSummary(): FfiBadgeSummary = client.badgeSummary()
-
     override fun effectiveBadgeCount(): UInt = client.effectiveBadgeCount()
-
     override fun appPreferences(): FfiAppPreferences = client.appPreferences()
-
     override suspend fun updateAppPreferences(preferences: FfiAppPreferences): FfiAppPreferences =
         client.updateAppPreferences(preferences)
-
     override fun topReactionEmojis(limit: UInt): List<String> = client.topReactionEmojis(limit)
 
     override fun listChatFolders(): List<FfiChatFolderSummary> = client.listChatFolders()
+    override suspend fun createChatFolder(
+        title: String,
+        iconEmoji: String?,
+        roomUuids: List<String>,
+    ): FfiChatFolder = client.createChatFolder(title, iconEmoji, roomUuids)
 
+    override suspend fun updateChatFolder(
+        folderId: String,
+        title: String?,
+        iconEmoji: String?,
+        clearIcon: Boolean,
+        isHidden: Boolean?,
+        showsUnreadCount: Boolean?,
+    ): FfiChatFolder = client.updateChatFolder(folderId, title, iconEmoji, clearIcon, isHidden, showsUnreadCount)
+
+    override suspend fun deleteChatFolder(folderId: String) = client.deleteChatFolder(folderId)
     override suspend fun reorderChatFolders(orderedFolderIds: List<String>) =
         client.reorderChatFolders(orderedFolderIds)
-
+    override suspend fun setChatFolderMembership(folderId: String, roomUuid: String, isMember: Boolean) =
+        client.setChatFolderMembership(folderId, roomUuid, isMember)
     override suspend fun markFolderRead(folderId: String): UInt = client.markFolderRead(folderId)
 
-    override fun cachedTimeline(
+    override fun cachedTimeline(roomUuid: String, beforeTsMs: Long?, limit: UInt): List<FfiTimelineItem> =
+        client.cachedTimeline(roomUuid, beforeTsMs, limit)
+    override fun cachedThread(roomUuid: String, threadRootUuid: String, limit: UInt): List<FfiTimelineItem> =
+        client.cachedThread(roomUuid, threadRootUuid, limit)
+    override suspend fun fetchRoomHistory(roomUuid: String, fromToken: String?, limit: UInt): FfiTimelinePage =
+        client.fetchRoomHistory(roomUuid, fromToken, limit)
+    override suspend fun fetchThreadReplies(
         roomUuid: String,
-        beforeTsMs: Long?,
-        limit: UInt,
-    ): List<FfiTimelineItem> = client.cachedTimeline(roomUuid, beforeTsMs, limit)
-
-    override suspend fun fetchRoomHistory(
-        roomUuid: String,
+        rootUuid: String,
         fromToken: String?,
         limit: UInt,
-    ): FfiTimelinePage = client.fetchRoomHistory(roomUuid, fromToken, limit)
+    ): FfiTimelinePage = client.fetchThreadReplies(roomUuid, rootUuid, fromToken, limit)
+    override fun getThreadDraft(roomUuid: String, threadRootUuid: String): String? =
+        client.getThreadDraft(roomUuid, threadRootUuid)
+    override fun saveThreadDraft(roomUuid: String, threadRootUuid: String, text: String): ULong =
+        client.saveThreadDraft(roomUuid, threadRootUuid, text)
+    override fun clearThreadDraft(roomUuid: String, threadRootUuid: String) =
+        client.clearThreadDraft(roomUuid, threadRootUuid)
 
     override suspend fun sendTextMessage(
         roomUuid: String,
@@ -183,20 +291,43 @@ class RealAlkemioClientGateway(
         mentionRoom = mentionRoom,
     )
 
-    override suspend fun redactMessage(
+    override suspend fun sendMediaFile(req: FfiSendMediaRequest): FfiOutboxReceipt = client.sendMediaFile(req)
+
+    override suspend fun editMessage(
         roomUuid: String,
         targetUuid: String,
-        reason: String?,
-    ): String = client.redactMessage(roomUuid, targetUuid, reason)
+        plain: String,
+        html: String?,
+        mentionUserIds: List<String>,
+        mentionSpans: List<FfiMentionSpan>,
+        preservedLinks: List<FfiLinkSpan>,
+        mentionRoom: Boolean,
+    ): String = client.editMessage(
+        roomUuid = roomUuid,
+        targetUuid = targetUuid,
+        plain = plain,
+        html = html,
+        mentionUserIds = mentionUserIds,
+        mentionSpans = mentionSpans,
+        preservedLinks = preservedLinks,
+        mentionRoom = mentionRoom,
+    )
 
-    override suspend fun toggleReaction(
-        roomUuid: String,
-        targetUuid: String,
-        emojiKey: String,
-    ): Boolean = client.toggleReaction(roomUuid, targetUuid, emojiKey)
+    override suspend fun forwardMessage(
+        sourceRoomUuid: String,
+        messageUuid: String,
+        targetRoomUuid: String,
+    ): FfiOutboxReceipt = client.forwardMessage(sourceRoomUuid, messageUuid, targetRoomUuid)
 
+    override suspend fun redactMessage(roomUuid: String, targetUuid: String, reason: String?): String =
+        client.redactMessage(roomUuid, targetUuid, reason)
+    override suspend fun toggleReaction(roomUuid: String, targetUuid: String, emojiKey: String): Boolean =
+        client.toggleReaction(roomUuid, targetUuid, emojiKey)
+    override suspend fun listMessageReactions(roomUuid: String, targetUuid: String): List<FfiReactionSender> =
+        client.listMessageReactions(roomUuid, targetUuid)
     override fun listMessageReaders(roomUuid: String, messageUuid: String): List<FfiMessageReader> =
         client.listMessageReaders(roomUuid, messageUuid)
+    override suspend fun fetchUrlPreview(url: String): FfiUrlPreview? = client.fetchUrlPreview(url)
 
     override suspend fun markRead(
         roomUuid: String,
@@ -204,21 +335,13 @@ class RealAlkemioClientGateway(
         isPrivate: Boolean,
         threadRootUuid: String?,
     ) = client.markRead(roomUuid, eventUuid, isPrivate, threadRootUuid)
-
     override suspend fun markRoomAsRead(roomUuid: String): Boolean = client.markRoomAsRead(roomUuid)
-
-    override suspend fun setRoomPinned(roomUuid: String, pinned: Boolean) =
-        client.setRoomPinned(roomUuid, pinned)
-
-    override suspend fun setRoomMuted(roomUuid: String, muted: Boolean) =
-        client.setRoomMuted(roomUuid, muted)
-
-    override suspend fun setRoomArchived(roomUuid: String, archived: Boolean) =
-        client.setRoomArchived(roomUuid, archived)
-
+    override suspend fun setRoomPinned(roomUuid: String, pinned: Boolean) = client.setRoomPinned(roomUuid, pinned)
+    override suspend fun setRoomMuted(roomUuid: String, muted: Boolean) = client.setRoomMuted(roomUuid, muted)
+    override suspend fun setRoomArchived(roomUuid: String, archived: Boolean) = client.setRoomArchived(roomUuid, archived)
     override suspend fun setRoomMarkedUnread(roomUuid: String, markedUnread: Boolean) =
         client.setRoomMarkedUnread(roomUuid, markedUnread)
-
+    override suspend fun leaveRoom(roomUuid: String) = client.leaveRoom(roomUuid)
     override fun saveDraft(
         roomUuid: String,
         text: String,
@@ -227,21 +350,65 @@ class RealAlkemioClientGateway(
         editingUuid: String?,
     ): ULong = client.saveDraft(roomUuid, text, replyToUuid, threadRootUuid, editingUuid)
 
-    override suspend fun listAlkemioNotifications(
-        first: UInt,
-        afterCursor: String?,
-    ): FfiAlkemioNotificationsPage = client.listAlkemioNotifications(first, afterCursor)
+    override suspend fun searchMessages(
+        term: String,
+        roomUuids: List<String>?,
+        limit: UInt,
+        nextBatch: String?,
+    ): FfiSearchResults = client.searchMessages(term, roomUuids, limit, nextBatch)
+    override fun quickSwitcherSearch(query: String, limit: UInt): List<FfiQuickSwitcherItem> =
+        client.quickSwitcherSearch(query, limit)
+    override suspend fun searchUsers(term: String, limit: UInt): List<FfiUserDirectoryEntry> =
+        client.searchUsers(term, limit)
+    override suspend fun openOrCreateDirect(peerActorUuid: String): String =
+        client.openOrCreateDirect(peerActorUuid)
+    override suspend fun createGroup(
+        name: String?,
+        topic: String?,
+        inviteeUuids: List<String>,
+        avatarMxc: String?,
+    ): String = client.createGroup(name, topic, inviteeUuids, avatarMxc)
+    override suspend fun listMembers(roomUuid: String): List<FfiRoomMember> = client.listMembers(roomUuid)
+    override fun roomSharedContentCounts(roomUuid: String): FfiSharedContentCounts =
+        client.roomSharedContentCounts(roomUuid)
+    override fun listRoomSharedContent(
+        roomUuid: String,
+        kind: FfiSharedContentKind,
+        beforeTsMs: Long?,
+        limit: UInt,
+    ): List<FfiSharedContentItem> = client.listRoomSharedContent(roomUuid, kind, beforeTsMs, limit)
 
+    override suspend fun listAlkemioNotifications(first: UInt, afterCursor: String?): FfiAlkemioNotificationsPage =
+        client.listAlkemioNotifications(first, afterCursor)
     override suspend fun markAlkemioNotificationsRead(notificationUuids: List<String>): UInt =
         client.markAlkemioNotificationsRead(notificationUuids)
 
     override suspend fun getMyProfile(): FfiActorProfile = client.getMyProfile()
+    override suspend fun updateMyProfile(input: FfiUpdateActorProfileInput): FfiActorProfile =
+        client.updateMyProfile(input)
+    override suspend fun uploadMyAvatar(
+        bytes: ByteArray,
+        mimeType: String,
+        filename: String,
+        aspectRatio: Double?,
+    ): FfiActorProfile = client.uploadMyAvatar(bytes, mimeType, filename, aspectRatio)
+    override suspend fun removeMyAvatar(): FfiActorProfile = client.removeMyAvatar()
+    override suspend fun getAccountPrivacySettings(): FfiAccountPrivacySettings =
+        client.getAccountPrivacySettings()
+    override suspend fun updateAccountPrivacySettings(settings: FfiAccountPrivacySettings): FfiAccountPrivacySettings =
+        client.updateAccountPrivacySettings(settings)
 
-    override suspend fun fetchMediaPath(
+    override suspend fun fetchMediaPath(mxcUri: String, thumbWidth: UInt?, thumbHeight: UInt?): String =
+        client.fetchMediaPath(mxcUri, thumbWidth, thumbHeight)
+    override suspend fun fetchMediaPathTracked(
         mxcUri: String,
         thumbWidth: UInt?,
         thumbHeight: UInt?,
-    ): String = client.fetchMediaPath(mxcUri, thumbWidth, thumbHeight)
+        transferId: String,
+        roomUuid: String?,
+    ): String = client.fetchMediaPathTracked(mxcUri, thumbWidth, thumbHeight, transferId, roomUuid)
+    override suspend fun cancelMediaTransfer(transferId: String): Boolean =
+        client.cancelMediaTransfer(transferId)
 
     override fun close() = client.close()
 

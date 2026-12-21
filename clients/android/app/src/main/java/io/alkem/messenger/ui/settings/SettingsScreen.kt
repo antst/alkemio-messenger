@@ -44,10 +44,13 @@ import io.alkem.messenger.design.ClarityRadius
 import io.alkem.messenger.design.ClaritySpace
 import io.alkem.messenger.design.ClarityStrings
 import io.alkem.messenger.design.ClarityTheme
+import uniffi.alkemio_ffi.FfiAccountPrivacySettings
 import uniffi.alkemio_ffi.FfiAppPreferences
 import uniffi.alkemio_ffi.FfiAppearancePreference
 import uniffi.alkemio_ffi.FfiNotificationScope
+import uniffi.alkemio_ffi.FfiProfileVisibility
 import uniffi.alkemio_ffi.FfiSyncStatus
+import uniffi.alkemio_ffi.FfiUserContactPolicy
 
 /**
  * Single-column Clarity Mobile Settings (and tablet dialog content).
@@ -61,7 +64,9 @@ fun SettingsScreen(
     uiState: AlkemioUiState,
     showCloseButton: Boolean,
     onClose: () -> Unit,
+    onOpenProfileEditor: () -> Unit,
     onUpdatePreferences: ((FfiAppPreferences) -> FfiAppPreferences) -> Unit,
+    onUpdateAccountPrivacy: ((FfiAccountPrivacySettings) -> FfiAccountPrivacySettings) -> Unit,
     onToggleHighContrast: (Boolean) -> Unit,
     onSignOut: () -> Unit,
     modifier: Modifier = Modifier,
@@ -125,6 +130,7 @@ fun SettingsScreen(
                     .clip(RoundedCornerShape(ClarityRadius.r14.dp))
                     .background(colors.surfaceRaised)
                     .border(1.dp, colors.separator, RoundedCornerShape(ClarityRadius.r14.dp))
+                    .clickable(onClick = onOpenProfileEditor)
                     .padding(ClaritySpace.s16.dp),
             ) {
                 ClarityAvatar(
@@ -236,7 +242,7 @@ fun SettingsScreen(
                             onClick = {
                                 onUpdatePreferences { it.copy(notificationScope = FfiNotificationScope.ALL_MESSAGES) }
                             },
-                            modifier = Modifier.weight(1f),
+                            modifier = Modifier.weight(1.05f),
                         )
                         AppearanceOptionChip(
                             label = ClarityStrings.settingsNotificationsScopeMentions,
@@ -244,7 +250,7 @@ fun SettingsScreen(
                             onClick = {
                                 onUpdatePreferences { it.copy(notificationScope = FfiNotificationScope.MENTIONS_AND_PEOPLE) }
                             },
-                            modifier = Modifier.weight(1f),
+                            modifier = Modifier.weight(1.35f),
                         )
                         AppearanceOptionChip(
                             label = ClarityStrings.settingsNotificationsScopeOff,
@@ -252,7 +258,7 @@ fun SettingsScreen(
                             onClick = {
                                 onUpdatePreferences { it.copy(notificationScope = FfiNotificationScope.NOTHING) }
                             },
-                            modifier = Modifier.weight(1f),
+                            modifier = Modifier.weight(0.85f),
                         )
                     }
                 }
@@ -308,6 +314,101 @@ fun SettingsScreen(
                         onUpdatePreferences { it.copy(showArchivedChats = archived) }
                     },
                 )
+            }
+
+            // Alkemio Account Privacy Card (Server-backed contactability & visibility)
+            val privacy = uiState.accountPrivacySettings
+            if (privacy != null) {
+                SettingsSectionLabel(ClarityStrings.settingsAccountContactabilityHeader)
+                SettingsCard {
+                    Column(
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.padding(ClaritySpace.s16.dp),
+                    ) {
+                        Text(
+                            text = ClarityStrings.settingsAccountWhoCanMessage,
+                            style = type.bodySmall,
+                            color = colors.textPrimary,
+                        )
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            AppearanceOptionChip(
+                                label = ClarityStrings.settingsAccountContactAnyone,
+                                selected = privacy.chatContact == FfiUserContactPolicy.ANY_REGISTERED,
+                                onClick = {
+                                    onUpdateAccountPrivacy { it.copy(chatContact = FfiUserContactPolicy.ANY_REGISTERED) }
+                                },
+                                modifier = Modifier.weight(1f),
+                            )
+                            AppearanceOptionChip(
+                                label = ClarityStrings.settingsAccountContactNobody,
+                                selected = privacy.chatContact == FfiUserContactPolicy.NOBODY,
+                                onClick = {
+                                    onUpdateAccountPrivacy { it.copy(chatContact = FfiUserContactPolicy.NOBODY) }
+                                },
+                                modifier = Modifier.weight(1f),
+                            )
+                        }
+                    }
+                    HorizontalDivider(color = colors.separator)
+                    Column(
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.padding(ClaritySpace.s16.dp),
+                    ) {
+                        Text(
+                            text = ClarityStrings.settingsAccountProfileVisibility,
+                            style = type.bodySmall,
+                            color = colors.textPrimary,
+                        )
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            AppearanceOptionChip(
+                                label = ClarityStrings.settingsAccountVisibilityPublic,
+                                selected = privacy.profileVisibility == FfiProfileVisibility.PUBLIC,
+                                onClick = {
+                                    onUpdateAccountPrivacy { it.copy(profileVisibility = FfiProfileVisibility.PUBLIC) }
+                                },
+                                modifier = Modifier.weight(1f),
+                            )
+                            AppearanceOptionChip(
+                                label = ClarityStrings.settingsAccountVisibilityRegistered,
+                                selected = privacy.profileVisibility == FfiProfileVisibility.REGISTERED,
+                                onClick = {
+                                    onUpdateAccountPrivacy { it.copy(profileVisibility = FfiProfileVisibility.REGISTERED) }
+                                },
+                                modifier = Modifier.weight(1f),
+                            )
+                            AppearanceOptionChip(
+                                label = ClarityStrings.settingsAccountVisibilityMembers,
+                                selected = privacy.profileVisibility == FfiProfileVisibility.MEMBERS,
+                                onClick = {
+                                    onUpdateAccountPrivacy { it.copy(profileVisibility = FfiProfileVisibility.MEMBERS) }
+                                },
+                                modifier = Modifier.weight(1f),
+                            )
+                        }
+                    }
+                    HorizontalDivider(color = colors.separator)
+                    SettingsToggleRow(
+                        title = ClarityStrings.settingsAccountAllowEmailContact,
+                        checked = privacy.allowEmailContact,
+                        onCheckedChange = { allow ->
+                            onUpdateAccountPrivacy { it.copy(allowEmailContact = allow) }
+                        },
+                    )
+                    HorizontalDivider(color = colors.separator)
+                    SettingsToggleRow(
+                        title = ClarityStrings.settingsAccountShowRoles,
+                        checked = privacy.showContributionRolesPublicly,
+                        onCheckedChange = { show ->
+                            onUpdateAccountPrivacy { it.copy(showContributionRolesPublicly = show) }
+                        },
+                    )
+                }
             }
 
             // Account & Sign Out Card

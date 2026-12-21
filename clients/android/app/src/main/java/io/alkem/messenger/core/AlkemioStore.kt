@@ -4,6 +4,7 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import io.alkem.messenger.platform.OAuthAuthorizer
 import io.alkem.messenger.platform.OAuthError
+import io.alkem.messenger.platform.PickedLocalFile
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
@@ -16,26 +17,40 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import uniffi.alkemio_ffi.FfiAccountPrivacySettings
 import uniffi.alkemio_ffi.FfiActorProfile
 import uniffi.alkemio_ffi.FfiAlkemioNotificationItem
 import uniffi.alkemio_ffi.FfiAppPreferences
 import uniffi.alkemio_ffi.FfiAppearancePreference
 import uniffi.alkemio_ffi.FfiBadgeSummary
 import uniffi.alkemio_ffi.FfiChatFilter
+import uniffi.alkemio_ffi.FfiChatFolder
 import uniffi.alkemio_ffi.FfiChatFolderKind
 import uniffi.alkemio_ffi.FfiChatFolderSummary
 import uniffi.alkemio_ffi.FfiCoreEvent
 import uniffi.alkemio_ffi.FfiEventListener
 import uniffi.alkemio_ffi.FfiInlineSpan
+import uniffi.alkemio_ffi.FfiMediaKind
 import uniffi.alkemio_ffi.FfiMessageReader
+import uniffi.alkemio_ffi.FfiQuickSwitcherItem
 import uniffi.alkemio_ffi.FfiReactionGroup
+import uniffi.alkemio_ffi.FfiReactionSender
 import uniffi.alkemio_ffi.FfiRichBlock
 import uniffi.alkemio_ffi.FfiRoomKind
+import uniffi.alkemio_ffi.FfiRoomMember
 import uniffi.alkemio_ffi.FfiRoomSummary
+import uniffi.alkemio_ffi.FfiSearchHit
 import uniffi.alkemio_ffi.FfiSecureStore
+import uniffi.alkemio_ffi.FfiSendMediaRequest
 import uniffi.alkemio_ffi.FfiSendState
+import uniffi.alkemio_ffi.FfiSharedContentCounts
+import uniffi.alkemio_ffi.FfiSharedContentItem
+import uniffi.alkemio_ffi.FfiSharedContentKind
 import uniffi.alkemio_ffi.FfiSyncStatus
 import uniffi.alkemio_ffi.FfiTimelineItem
+import uniffi.alkemio_ffi.FfiUpdateActorProfileInput
+import uniffi.alkemio_ffi.FfiUrlPreview
+import uniffi.alkemio_ffi.FfiUserDirectoryEntry
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
@@ -53,9 +68,53 @@ enum class MobileRootTab {
     Settings,
 }
 
-enum class InspectorMode {
-    None,
-    RoomInfo,
+sealed class InspectorMode {
+    data object None : InspectorMode()
+    data object RoomInfo : InspectorMode()
+    data class Thread(val rootMessageId: String) : InspectorMode()
+    data object Search : InspectorMode()
+}
+
+sealed class ComposerMode {
+    data object Normal : ComposerMode()
+    data class Reply(val target: FfiTimelineItem, val quoteExcerpt: String? = null) : ComposerMode()
+    data class Edit(val target: FfiTimelineItem) : ComposerMode()
+}
+
+data class MediaTransferState(
+    val transferId: String,
+    val roomId: String?,
+    val mxcUri: String?,
+    val isUpload: Boolean,
+    val bytesTransferred: ULong,
+    val totalBytes: ULong?,
+) {
+    val fraction: Float?
+        get() = totalBytes?.takeIf { it > 0UL }?.let { total ->
+            (bytesTransferred.toDouble() / total.toDouble()).toFloat().coerceIn(0f, 1f)
+        }
+}
+
+data class StagedAttachment(
+    val id: String = UUID.randomUUID().toString(),
+    val localPath: String,
+    val filename: String,
+    val mimeType: String,
+    val sizeBytes: Long,
+    val isVoiceNote: Boolean = false,
+)
+
+data class MediaLightboxState(
+    val items: List<FfiTimelineItem>,
+    val currentIndex: Int,
+) {
+    val currentItem: FfiTimelineItem?
+        get() = items.getOrNull(currentIndex)
+}
+
+sealed class FolderEditorTarget {
+    data object Create : FolderEditorTarget()
+    data class Edit(val summary: FfiChatFolderSummary) : FolderEditorTarget()
 }
 
 data class AlkemioUiState(
@@ -64,6 +123,9 @@ data class AlkemioUiState(
     val syncStatus: FfiSyncStatus = FfiSyncStatus.Idle,
     val connectionConfig: AppConnectionConfig = AppConnectionConfig(),
     val myProfile: FfiActorProfile? = null,
+    val accountPrivacySettings: FfiAccountPrivacySettings? = null,
+    val isLoadingAccountPrivacy: Boolean = false,
+    val isUploadingAvatar: Boolean = false,
     val rooms: List<FfiRoomSummary> = emptyList(),
     val allNonArchivedRooms: List<FfiRoomSummary> = emptyList(),
     val chatFolders: List<FfiChatFolderSummary> = emptyList(),
@@ -75,9 +137,37 @@ data class AlkemioUiState(
     val ownSendNonce: Long = 0L,
     val isLoadingHistory: Boolean = false,
     val composerText: String = "",
-    val replyTarget: FfiTimelineItem? = null,
+    val composerMode: ComposerMode = ComposerMode.Normal,
+    val stagedAttachments: List<StagedAttachment> = emptyList(),
+    val isRecordingVoiceNote: Boolean = false,
     val topReactionEmojis: List<String> = DEFAULT_QUICK_REACTIONS,
     val chatListSearchQuery: String = "",
+    val roomMembers: List<FfiRoomMember> = emptyList(),
+    val sharedContentCounts: FfiSharedContentCounts = FfiSharedContentCounts(0u, 0u, 0u),
+    val sharedMediaItems: List<FfiSharedContentItem> = emptyList(),
+    val sharedFileItems: List<FfiSharedContentItem> = emptyList(),
+    val sharedLinkItems: List<FfiSharedContentItem> = emptyList(),
+    val activeThreadRoot: FfiTimelineItem? = null,
+    val threadReplies: List<FfiTimelineItem> = emptyList(),
+    val threadComposerText: String = "",
+    val isLoadingThread: Boolean = false,
+    val roomSearchQuery: String = "",
+    val roomSearchHits: List<FfiSearchHit> = emptyList(),
+    val isSearchingRoom: Boolean = false,
+    val highlightedMessageId: String? = null,
+    val jumpToMessageId: String? = null,
+    val jumpToMessageNonce: Long = 0L,
+    val quickSwitcherResults: List<FfiQuickSwitcherItem> = emptyList(),
+    val directorySearchResults: List<FfiUserDirectoryEntry> = emptyList(),
+    val isSearchingDirectory: Boolean = false,
+    val urlPreviews: Map<String, FfiUrlPreview> = emptyMap(),
+    val mediaTransfers: Map<String, MediaTransferState> = emptyMap(),
+    val lightboxState: MediaLightboxState? = null,
+    val initialLongPressItemId: String? = null,
+    val forwardingMessage: FfiTimelineItem? = null,
+    val showNewChatSheet: Boolean = false,
+    val showProfileEditorSheet: Boolean = false,
+    val folderEditorTarget: FolderEditorTarget? = null,
     val alkemioNotifications: List<FfiAlkemioNotificationItem> = emptyList(),
     val alkemioNotificationsUnreadCount: UInt = 0u,
     val alkemioNotificationsEndCursor: String? = null,
@@ -99,6 +189,9 @@ data class AlkemioUiState(
         get() = selectedRoomId?.let { id ->
             rooms.firstOrNull { it.id == id } ?: allNonArchivedRooms.firstOrNull { it.id == id }
         }
+
+    val replyTarget: FfiTimelineItem?
+        get() = (composerMode as? ComposerMode.Reply)?.target
 
     val visibleChatFolders: List<FfiChatFolderSummary>
         get() = chatFolders.filter { !it.folder.isHidden }.sortedBy { it.folder.position }
@@ -138,14 +231,20 @@ fun reorderFolderIds(
 }
 
 /**
+ * Extracts a trailing `@mention` query from composer text (e.g. `"Hey @sof"` -> `"sof"`),
+ * or `null` if the cursor is not in a mention token.
+ */
+fun extractTrailingMentionQuery(text: String): Pair<Int, String>? {
+    val atIdx = text.lastIndexOf('@')
+    if (atIdx < 0) return null
+    if (atIdx > 0 && !text[atIdx - 1].isWhitespace()) return null
+    val tail = text.substring(atIdx + 1)
+    if (tail.contains('\n') || tail.length > 32) return null
+    return atIdx to tail
+}
+
+/**
  * Unified reactive state store (`ViewModel` + `StateFlow`) wrapping Rust `AlkemioClient`.
- *
- * Architectural guarantees:
- * - Every FFI call executes strictly off the main thread on [ioDispatcher].
- * - Monotonic [sessionEpoch] fences stale `FfiEventListener` events from prior sessions.
- * - Loads `myProfile` immediately upon transitioning to [SessionState.SignedIn].
- * - Persists last-selected chat folder and High Contrast preference across restarts.
- * - Performs clean `logout()` and bounded `shutdown(5000ms)` on sign-out / ViewModel teardown.
  */
 class AlkemioStore(
     private val dataDir: String,
@@ -157,6 +256,7 @@ class AlkemioStore(
     private val appShutdownScope: CoroutineScope = CoroutineScope(SupervisorJob() + ioDispatcher),
     demoScene: String? = null,
     demoAppearance: FfiAppearancePreference? = null,
+    demoImagePath: String? = null,
 ) : ViewModel() {
 
     private val initialConfig = localPrefs.loadConnectionConfig()
@@ -165,7 +265,7 @@ class AlkemioStore(
 
     private val _uiState = MutableStateFlow(
         if (demoScene != null) {
-            DemoFixtureFactory.buildDemoState(demoScene, demoAppearance).copy(
+            DemoFixtureFactory.buildDemoState(demoScene, demoAppearance, demoImagePath).copy(
                 highContrastEnabled = initialHighContrast,
             )
         } else {
@@ -181,15 +281,24 @@ class AlkemioStore(
 
     private val bootstrapped = AtomicBoolean(false)
     private val sessionEpoch = AtomicLong(1L)
-    private val roomsRefreshGen = AtomicLong(0L)
-    private val foldersRefreshGen = AtomicLong(0L)
-    private val timelineRefreshGen = AtomicLong(0L)
+
+    // Single-flight coalesced refresh guards (prevent starvation under busy Sliding Sync bursts)
+    private val refreshLock = Any()
+    private var roomsRefreshInFlight = false
+    private var roomsRefreshDirty = false
+    private var foldersRefreshInFlight = false
+    private var foldersRefreshDirty = false
+    private var timelineRefreshInFlight = false
+    private var timelineRefreshDirtyRoomId: String? = null
+
     private val clientLock = Any()
     private var client: AlkemioClientGateway? = null
     private var subscription: EventSubscriptionHandle? = null
     private var signInJob: Job? = null
     private val inFlightMedia = mutableSetOf<String>()
+    private val inFlightUrlPreviews = mutableSetOf<String>()
     private val demoTimelines = mutableMapOf<String, MutableList<FfiTimelineItem>>()
+    private val demoThreads = mutableMapOf<String, MutableList<FfiTimelineItem>>()
 
     init {
         if (demoScene != null) {
@@ -197,14 +306,10 @@ class AlkemioStore(
             for (room in DemoFixtureFactory.rooms()) {
                 demoTimelines[room.id] = DemoFixtureFactory.timeline(room.id).toMutableList()
             }
+            demoThreads["demo-m2"] = DemoFixtureFactory.threadReplies("room-design", "demo-m2").toMutableList()
         }
     }
 
-    /**
-     * Idempotent once-per-ViewModel bootstrap. Safe to call unconditionally from
-     * `Activity.onCreate` so process-death recreation (non-null `savedInstanceState` + fresh
-     * ViewModel) always restores the session while configuration changes do not re-bootstrap.
-     */
     fun bootstrapOnce() {
         if (bootstrapped.compareAndSet(false, true)) {
             bootstrap()
@@ -270,29 +375,18 @@ class AlkemioStore(
                 if (sessionEpoch.get() != epoch) return@launch
 
                 _uiState.update { it.copy(canCancelSignIn = false) }
-                withContext(ioDispatcher) {
-                    gw.completeLogin(callback.code, callback.state)
-                }
+                withContext(ioDispatcher) { gw.completeLogin(callback.code, callback.state) }
                 if (sessionEpoch.get() != epoch) return@launch
 
                 onSignedInTransition(gw, epoch)
             } catch (e: CancellationException) {
                 if (sessionEpoch.get() == epoch) {
-                    _uiState.update {
-                        it.copy(
-                            sessionState = SessionState.SignedOut,
-                            canCancelSignIn = false,
-                        )
-                    }
+                    _uiState.update { it.copy(sessionState = SessionState.SignedOut, canCancelSignIn = false) }
                 }
             } catch (e: OAuthError.Cancelled) {
                 if (sessionEpoch.get() == epoch) {
                     _uiState.update {
-                        it.copy(
-                            sessionState = SessionState.SignedOut,
-                            canCancelSignIn = false,
-                            errorBanner = null,
-                        )
+                        it.copy(sessionState = SessionState.SignedOut, canCancelSignIn = false, errorBanner = null)
                     }
                 }
             } catch (e: Exception) {
@@ -314,11 +408,7 @@ class AlkemioStore(
         signInJob?.cancel()
         signInJob = null
         _uiState.update {
-            it.copy(
-                sessionState = SessionState.SignedOut,
-                canCancelSignIn = false,
-                errorBanner = null,
-            )
+            it.copy(sessionState = SessionState.SignedOut, canCancelSignIn = false, errorBanner = null)
         }
     }
 
@@ -328,6 +418,7 @@ class AlkemioStore(
         for (room in DemoFixtureFactory.rooms()) {
             demoTimelines[room.id] = DemoFixtureFactory.timeline(room.id).toMutableList()
         }
+        demoThreads["demo-m2"] = DemoFixtureFactory.threadReplies("room-design", "demo-m2").toMutableList()
         val demoState = DemoFixtureFactory.buildDemoState(scene).copy(
             highContrastEnabled = _uiState.value.highContrastEnabled,
         )
@@ -336,15 +427,12 @@ class AlkemioStore(
 
     fun signOut() {
         if (_uiState.value.isDemoMode) {
-            _uiState.update {
-                AlkemioUiState(
-                    sessionState = SessionState.SignedOut,
-                    connectionConfig = localPrefs.loadConnectionConfig(),
-                    selectedFolderId = "all",
-                    highContrastEnabled = it.highContrastEnabled,
-                    isDemoMode = false,
-                )
-            }
+            _uiState.value = AlkemioUiState(
+                sessionState = SessionState.SignedOut,
+                connectionConfig = localPrefs.loadConnectionConfig(),
+                selectedFolderId = "all",
+                highContrastEnabled = _uiState.value.highContrastEnabled,
+            )
             return
         }
 
@@ -398,7 +486,6 @@ class AlkemioStore(
             pair
         }
         if (activeClient != null) {
-            // Hand teardown off to application-scoped background coroutine; never block Main thread
             appShutdownScope.launch(ioDispatcher) {
                 runCatching { activeSub?.cancel() }
                 runCatching { activeClient.shutdown(5000UL) }
@@ -407,7 +494,7 @@ class AlkemioStore(
         }
     }
 
-    // MARK: - Navigation & Folder Selection
+    // MARK: - Navigation & Sheets
 
     fun selectCompactTab(tab: MobileRootTab) {
         _uiState.update { it.copy(activeCompactTab = tab) }
@@ -416,6 +503,8 @@ class AlkemioStore(
             !_uiState.value.isLoadingAlkemioNotifications
         ) {
             loadAlkemioNotifications(reset = true)
+        } else if (tab == MobileRootTab.Settings && _uiState.value.accountPrivacySettings == null) {
+            loadAccountPrivacySettings()
         }
     }
 
@@ -431,25 +520,55 @@ class AlkemioStore(
 
     fun setTabletSettingsVisible(visible: Boolean) {
         _uiState.update { it.copy(showTabletSettingsDialog = visible) }
+        if (visible && _uiState.value.accountPrivacySettings == null) {
+            loadAccountPrivacySettings()
+        }
     }
 
     fun setQuickSwitcherVisible(visible: Boolean) {
         _uiState.update { it.copy(showQuickSwitcher = visible) }
+        if (visible) {
+            searchQuickSwitcher("")
+        }
+    }
+
+    fun setNewChatSheetVisible(visible: Boolean) {
+        _uiState.update { it.copy(showNewChatSheet = visible) }
+        if (visible) {
+            searchDirectoryUsers("")
+        }
+    }
+
+    fun setProfileEditorVisible(visible: Boolean) {
+        _uiState.update { it.copy(showProfileEditorSheet = visible) }
+    }
+
+    fun setFolderEditorTarget(target: FolderEditorTarget?) {
+        _uiState.update { it.copy(folderEditorTarget = target) }
+    }
+
+    fun setForwardingMessage(item: FfiTimelineItem?) {
+        _uiState.update { it.copy(forwardingMessage = item) }
     }
 
     fun setInspectorMode(mode: InspectorMode) {
         _uiState.update { it.copy(inspectorMode = mode) }
+        val roomId = _uiState.value.selectedRoomId ?: return
+        if (mode is InspectorMode.RoomInfo) {
+            loadRoomInspectorData(roomId)
+        }
     }
 
     fun toggleInspector(mode: InspectorMode) {
-        _uiState.update {
-            it.copy(inspectorMode = if (it.inspectorMode == mode) InspectorMode.None else mode)
-        }
+        val next = if (_uiState.value.inspectorMode == mode) InspectorMode.None else mode
+        setInspectorMode(next)
     }
 
     fun updateChatListSearch(query: String) {
         _uiState.update { it.copy(chatListSearchQuery = query) }
     }
+
+    // MARK: - Folders (Select, Reorder, Create, Edit, Delete)
 
     fun selectFolder(folderId: String) {
         localPrefs.saveLastSelectedFolderId(folderId)
@@ -468,7 +587,6 @@ class AlkemioStore(
     }
 
     fun reorderChatFoldersByIds(orderedIds: List<String>) {
-        // Optimistically update local folder order immediately for snappy UI
         _uiState.update { state ->
             val byId = state.chatFolders.associateBy { it.folder.id }
             val reordered = orderedIds.mapIndexedNotNull { idx, id ->
@@ -492,7 +610,146 @@ class AlkemioStore(
         }
     }
 
-    // MARK: - Room Selection & Actions
+    fun createChatFolder(title: String, iconEmoji: String?, roomIds: List<String>) {
+        val cleanTitle = title.trim()
+        if (cleanTitle.isEmpty()) return
+        if (_uiState.value.isDemoMode) {
+            val newId = "folder-${UUID.randomUUID().toString().take(6)}"
+            val nextPos = _uiState.value.chatFolders.size.toUInt()
+            val newSummary = FfiChatFolderSummary(
+                folder = FfiChatFolder(newId, FfiChatFolderKind.CUSTOM, cleanTitle, iconEmoji?.takeIf { it.isNotBlank() }, nextPos, false, true),
+                chatCount = roomIds.size.toUInt(),
+                unreadChatCount = 0u,
+                mutedUnreadChatCount = 0u,
+                mentionCount = 0u,
+            )
+            _uiState.update { state ->
+                val updatedRooms = state.allNonArchivedRooms.map { r ->
+                    if (roomIds.contains(r.id)) r.copy(folderIds = (r.folderIds + newId).distinct()) else r
+                }
+                state.copy(
+                    chatFolders = state.chatFolders + newSummary,
+                    allNonArchivedRooms = updatedRooms,
+                    folderEditorTarget = null,
+                )
+            }
+            applyDemoFolderFilter(_uiState.value.selectedFolderId)
+            return
+        }
+        val gw = currentClient() ?: return
+        viewModelScope.launch {
+            runCatching {
+                withContext(ioDispatcher) {
+                    gw.createChatFolder(cleanTitle, iconEmoji?.takeIf { it.isNotBlank() }, roomIds)
+                }
+            }.onFailure { err ->
+                _uiState.update { it.copy(errorBanner = UserFacingError.message(err)) }
+            }
+            _uiState.update { it.copy(folderEditorTarget = null) }
+            refreshFoldersFromCache()
+            refreshRoomsFromCache()
+        }
+    }
+
+    fun updateChatFolder(
+        folderId: String,
+        title: String,
+        iconEmoji: String?,
+        isHidden: Boolean,
+        showsUnreadCount: Boolean,
+        includedRoomIds: Set<String>,
+    ) {
+        val cleanTitle = title.trim()
+        if (_uiState.value.isDemoMode) {
+            _uiState.update { state ->
+                val updatedFolders = state.chatFolders.map { s ->
+                    if (s.folder.id == folderId) {
+                        s.copy(
+                            folder = s.folder.copy(
+                                title = cleanTitle.ifEmpty { s.folder.title },
+                                iconEmoji = iconEmoji?.takeIf { it.isNotBlank() },
+                                isHidden = isHidden,
+                                showsUnreadCount = showsUnreadCount,
+                            ),
+                            chatCount = includedRoomIds.size.toUInt(),
+                        )
+                    } else {
+                        s
+                    }
+                }
+                val updatedRooms = state.allNonArchivedRooms.map { r ->
+                    val hasFolder = includedRoomIds.contains(r.id)
+                    val nextIds = if (hasFolder) (r.folderIds + folderId).distinct() else r.folderIds.filter { it != folderId }
+                    r.copy(folderIds = nextIds)
+                }
+                state.copy(
+                    chatFolders = updatedFolders,
+                    allNonArchivedRooms = updatedRooms,
+                    folderEditorTarget = null,
+                )
+            }
+            applyDemoFolderFilter(_uiState.value.selectedFolderId)
+            return
+        }
+        val gw = currentClient() ?: return
+        val prevRooms = _uiState.value.allNonArchivedRooms
+        viewModelScope.launch {
+            runCatching {
+                withContext(ioDispatcher) {
+                    val emojiClean = iconEmoji?.trim()?.takeIf { it.isNotEmpty() }
+                    gw.updateChatFolder(
+                        folderId = folderId,
+                        title = cleanTitle.takeIf { it.isNotEmpty() },
+                        iconEmoji = emojiClean,
+                        clearIcon = emojiClean == null,
+                        isHidden = isHidden,
+                        showsUnreadCount = showsUnreadCount,
+                    )
+                    for (room in prevRooms) {
+                        val wasIn = room.folderIds.contains(folderId)
+                        val shouldBeIn = includedRoomIds.contains(room.id)
+                        if (wasIn != shouldBeIn) {
+                            gw.setChatFolderMembership(folderId, room.id, shouldBeIn)
+                        }
+                    }
+                }
+            }.onFailure { err ->
+                _uiState.update { it.copy(errorBanner = UserFacingError.message(err)) }
+            }
+            _uiState.update { it.copy(folderEditorTarget = null) }
+            refreshFoldersFromCache()
+            refreshRoomsFromCache()
+        }
+    }
+
+    fun deleteChatFolder(folderId: String) {
+        if (_uiState.value.isDemoMode) {
+            _uiState.update { state ->
+                state.copy(
+                    chatFolders = state.chatFolders.filter { it.folder.id != folderId },
+                    selectedFolderId = if (state.selectedFolderId == folderId) "all" else state.selectedFolderId,
+                    folderEditorTarget = null,
+                )
+            }
+            applyDemoFolderFilter(_uiState.value.selectedFolderId)
+            return
+        }
+        val gw = currentClient() ?: return
+        viewModelScope.launch {
+            runCatching { withContext(ioDispatcher) { gw.deleteChatFolder(folderId) } }
+                .onFailure { err -> _uiState.update { it.copy(errorBanner = UserFacingError.message(err)) } }
+            _uiState.update { state ->
+                state.copy(
+                    selectedFolderId = if (state.selectedFolderId == folderId) "all" else state.selectedFolderId,
+                    folderEditorTarget = null,
+                )
+            }
+            refreshFoldersFromCache()
+            refreshRoomsFromCache()
+        }
+    }
+
+    // MARK: - Room Selection, Inspector & Actions
 
     fun selectRoom(roomId: String) {
         val currentState = _uiState.value
@@ -510,30 +767,42 @@ class AlkemioStore(
                 activeCompactTab = MobileRootTab.Chats,
                 showTabletActivityFeed = false,
                 composerText = targetRoom?.draftText.orEmpty(),
-                replyTarget = null,
+                composerMode = ComposerMode.Normal,
+                stagedAttachments = emptyList(),
+                activeThreadRoot = null,
+                threadReplies = emptyList(),
+                roomSearchQuery = "",
+                roomSearchHits = emptyList(),
+                highlightedMessageId = null,
                 errorBanner = null,
             )
         }
 
         if (_uiState.value.isDemoMode) {
             val items = demoTimelines[roomId]?.toList() ?: DemoFixtureFactory.timeline(roomId)
-            _uiState.update { it.copy(timeline = items) }
+            _uiState.update {
+                it.copy(
+                    timeline = items,
+                    roomMembers = DemoFixtureFactory.roomMembers(),
+                    sharedContentCounts = DemoFixtureFactory.sharedContentCounts(),
+                    sharedMediaItems = DemoFixtureFactory.sharedContent(roomId, FfiSharedContentKind.MEDIA),
+                    sharedFileItems = DemoFixtureFactory.sharedContent(roomId, FfiSharedContentKind.FILES),
+                    sharedLinkItems = DemoFixtureFactory.sharedContent(roomId, FfiSharedContentKind.LINKS),
+                )
+            }
             markDemoRoomRead(roomId)
             return
         }
 
         refreshTimelineFromCache(roomId)
+        loadRoomInspectorData(roomId)
         viewModelScope.launch {
             val gw = currentClient() ?: return@launch
             try {
                 _uiState.update { it.copy(isLoadingHistory = true) }
-                withContext(ioDispatcher) {
-                    gw.fetchRoomHistory(roomId, null, 50u)
-                }
+                withContext(ioDispatcher) { gw.fetchRoomHistory(roomId, null, 50u) }
                 refreshTimelineFromCache(roomId)
-                withContext(ioDispatcher) {
-                    gw.markRoomAsRead(roomId)
-                }
+                withContext(ioDispatcher) { gw.markRoomAsRead(roomId) }
                 refreshRoomsFromCache()
             } catch (_: Exception) {
                 // Keep cached timeline visible cleanly
@@ -553,9 +822,40 @@ class AlkemioStore(
             it.copy(
                 selectedRoomId = null,
                 timeline = emptyList(),
-                replyTarget = null,
+                composerMode = ComposerMode.Normal,
+                stagedAttachments = emptyList(),
+                activeThreadRoot = null,
+                threadReplies = emptyList(),
                 inspectorMode = InspectorMode.None,
             )
+        }
+    }
+
+    private fun loadRoomInspectorData(roomId: String) {
+        if (_uiState.value.isDemoMode) return
+        val gw = currentClient() ?: return
+        val epoch = sessionEpoch.get()
+        viewModelScope.launch {
+            val result = withContext(ioDispatcher) {
+                runCatching {
+                    val members = gw.listMembers(roomId)
+                    val counts = gw.roomSharedContentCounts(roomId)
+                    val media = gw.listRoomSharedContent(roomId, FfiSharedContentKind.MEDIA, null, 30u)
+                    val files = gw.listRoomSharedContent(roomId, FfiSharedContentKind.FILES, null, 30u)
+                    val links = gw.listRoomSharedContent(roomId, FfiSharedContentKind.LINKS, null, 30u)
+                    InspectorSnapshot(members, counts, media, files, links)
+                }.getOrNull()
+            } ?: return@launch
+            if (sessionEpoch.get() != epoch || _uiState.value.selectedRoomId != roomId) return@launch
+            _uiState.update {
+                it.copy(
+                    roomMembers = result.members,
+                    sharedContentCounts = result.counts,
+                    sharedMediaItems = result.media,
+                    sharedFileItems = result.files,
+                    sharedLinkItems = result.links,
+                )
+            }
         }
     }
 
@@ -618,79 +918,266 @@ class AlkemioStore(
         }
     }
 
-    // MARK: - Composer & Timeline Actions
+    fun leaveRoom(roomId: String) {
+        if (_uiState.value.isDemoMode) {
+            _uiState.update { state ->
+                state.copy(
+                    allNonArchivedRooms = state.allNonArchivedRooms.filter { it.id != roomId },
+                    rooms = state.rooms.filter { it.id != roomId },
+                    selectedRoomId = if (state.selectedRoomId == roomId) null else state.selectedRoomId,
+                    inspectorMode = InspectorMode.None,
+                )
+            }
+            return
+        }
+        val gw = currentClient() ?: return
+        viewModelScope.launch {
+            runCatching { withContext(ioDispatcher) { gw.leaveRoom(roomId) } }
+                .onSuccess {
+                    if (_uiState.value.selectedRoomId == roomId) {
+                        deselectRoom()
+                    }
+                    refreshRoomsFromCache()
+                }
+                .onFailure { err -> _uiState.update { it.copy(errorBanner = UserFacingError.message(err)) } }
+        }
+    }
+
+    // MARK: - Composer, Attachments, Mentions, Edits, Replies, Forward, Voice Notes
 
     fun updateComposerText(text: String) {
         _uiState.update { it.copy(composerText = text) }
     }
 
-    fun setReplyTarget(item: FfiTimelineItem?) {
-        _uiState.update { it.copy(replyTarget = item) }
+    fun setReplyTarget(item: FfiTimelineItem?, quoteExcerpt: String? = null) {
+        _uiState.update {
+            it.copy(
+                composerMode = if (item == null) ComposerMode.Normal else ComposerMode.Reply(item, quoteExcerpt),
+            )
+        }
+    }
+
+    fun startEditingMessage(item: FfiTimelineItem) {
+        _uiState.update {
+            it.copy(
+                composerMode = ComposerMode.Edit(item),
+                composerText = item.bodyPlain,
+            )
+        }
+    }
+
+    fun clearComposerMode() {
+        val wasEdit = _uiState.value.composerMode is ComposerMode.Edit
+        _uiState.update {
+            it.copy(
+                composerMode = ComposerMode.Normal,
+                composerText = if (wasEdit) "" else it.composerText,
+            )
+        }
+    }
+
+    fun stagePickedFile(picked: PickedLocalFile, isVoiceNote: Boolean = false) {
+        val attachment = StagedAttachment(
+            localPath = picked.file.absolutePath,
+            filename = picked.filename,
+            mimeType = picked.mimeType,
+            sizeBytes = picked.sizeBytes,
+            isVoiceNote = isVoiceNote,
+        )
+        _uiState.update { it.copy(stagedAttachments = it.stagedAttachments + attachment) }
+    }
+
+    fun removeStagedAttachment(id: String) {
+        _uiState.update { it.copy(stagedAttachments = it.stagedAttachments.filter { a -> a.id != id }) }
+    }
+
+    fun setRecordingVoiceNote(recording: Boolean) {
+        _uiState.update { it.copy(isRecordingVoiceNote = recording) }
+    }
+
+    fun sendVoiceNote(localPath: String, mimeType: String, sizeBytes: Long) {
+        val attachment = StagedAttachment(
+            localPath = localPath,
+            filename = "voice-message.m4a",
+            mimeType = mimeType,
+            sizeBytes = sizeBytes,
+            isVoiceNote = true,
+        )
+        _uiState.update { it.copy(isRecordingVoiceNote = false, stagedAttachments = it.stagedAttachments + attachment) }
+        sendCurrentMessage()
+    }
+
+    fun insertMention(displayName: String) {
+        val current = _uiState.value.composerText
+        val query = extractTrailingMentionQuery(current) ?: return
+        val prefix = current.substring(0, query.first)
+        _uiState.update { it.copy(composerText = "$prefix@$displayName ") }
     }
 
     fun sendCurrentMessage() {
         val state = _uiState.value
         val roomId = state.selectedRoomId ?: return
-        val plain = state.composerText.trim()
-        if (plain.isEmpty()) return
-        val reply = state.replyTarget
+        val rawPlain = state.composerText.trim()
+        val attachments = state.stagedAttachments
+        val mode = state.composerMode
 
-        _uiState.update { it.copy(composerText = "", replyTarget = null, errorBanner = null) }
+        if (rawPlain.isEmpty() && attachments.isEmpty()) return
+
+        // Handle Edit mode
+        if (mode is ComposerMode.Edit) {
+            if (rawPlain.isEmpty()) return
+            _uiState.update { it.copy(composerText = "", composerMode = ComposerMode.Normal, errorBanner = null) }
+            if (state.isDemoMode) {
+                val list = demoTimelines[roomId] ?: return
+                val idx = list.indexOfFirst { it.id == mode.target.id }
+                if (idx >= 0) {
+                    list[idx] = list[idx].copy(
+                        bodyPlain = rawPlain,
+                        richBlocks = listOf(FfiRichBlock.Paragraph(listOf(FfiInlineSpan.Text(rawPlain)))),
+                        displayRichBlocks = listOf(FfiRichBlock.Paragraph(listOf(FfiInlineSpan.Text(rawPlain)))),
+                        isEdited = true,
+                    )
+                    _uiState.update { it.copy(timeline = list.toList()) }
+                }
+                return
+            }
+            val gw = currentClient() ?: return
+            viewModelScope.launch {
+                runCatching {
+                    withContext(ioDispatcher) {
+                        gw.editMessage(roomUuid = roomId, targetUuid = mode.target.id, plain = rawPlain)
+                    }
+                }.onFailure { err -> _uiState.update { it.copy(errorBanner = UserFacingError.message(err)) } }
+                refreshTimelineFromCache(roomId)
+            }
+            return
+        }
+
+        val reply = mode as? ComposerMode.Reply
+        val finalPlain = if (!reply?.quoteExcerpt.isNullOrBlank() && rawPlain.isNotEmpty()) {
+            val quotedLines = reply!!.quoteExcerpt!!.lines().joinToString("\n") { "> $it" }
+            "$quotedLines\n\n$rawPlain"
+        } else {
+            rawPlain
+        }
+
+        // Resolve @mentions against room members
+        val mentionRoom = finalPlain.contains("@everyone", ignoreCase = true)
+        val mentionedUserIds = state.roomMembers.mapNotNull { m ->
+            val name = m.displayName?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
+            if (finalPlain.contains("@$name", ignoreCase = true)) m.matrixUserId else null
+        }
+
+        _uiState.update {
+            it.copy(
+                composerText = "",
+                composerMode = ComposerMode.Normal,
+                stagedAttachments = emptyList(),
+                errorBanner = null,
+            )
+        }
 
         if (state.isDemoMode) {
             val myId = state.myProfile?.id ?: DemoFixtureFactory.MY_ACTOR_ID
             val myName = state.myProfile?.displayName ?: "You"
-            val lastItem = state.timeline.lastOrNull()
-            val newItem = FfiTimelineItem(
-                id = "demo-${UUID.randomUUID()}",
-                matrixEventId = "\$demo-${System.currentTimeMillis()}",
-                roomId = roomId,
-                senderId = myId,
-                senderName = myName,
-                senderAvatarMxc = null,
-                senderAvatarMonogram = state.myProfile?.avatarMonogram ?: "EV",
-                senderAvatarColorIndex = state.myProfile?.avatarColorIndex ?: 0u,
-                timestampMs = System.currentTimeMillis(),
-                bodyPlain = plain,
-                bodyHtml = null,
-                richBlocks = listOf(FfiRichBlock.Paragraph(listOf(FfiInlineSpan.Text(plain)))),
-                displayRichBlocks = listOf(FfiRichBlock.Paragraph(listOf(FfiInlineSpan.Text(plain)))),
-                mentionedUserIds = emptyList(),
-                mentionsRoom = false,
-                mediaMxcUri = null,
-                mediaMimeType = null,
-                mediaFilename = null,
-                isVoiceNote = false,
-                isRedacted = false,
-                isEdited = false,
-                replyToId = reply?.id,
-                replySenderName = reply?.senderName,
-                replyPreviewSnippet = reply?.bodyPlain,
-                replyQuoteExcerpt = null,
-                threadRootId = null,
-                threadReplyCount = 0u,
-                reactions = emptyList(),
-                sendState = FfiSendState.SENT,
-                localEchoId = null,
-                serverTsObserved = true,
-                isGroupedWithPrevious = lastItem?.senderId == myId,
-                startsNewDayUtc = false,
-            )
             val list = demoTimelines.getOrPut(roomId) { mutableListOf() }
-            list.add(newItem)
+            if (attachments.isNotEmpty()) {
+                attachments.forEachIndexed { idx, att ->
+                    val caption = if (idx == 0) finalPlain else ""
+                    val kind = when {
+                        att.isVoiceNote -> FfiMediaKind.VOICE_NOTE
+                        att.mimeType.startsWith("image/") -> FfiMediaKind.IMAGE
+                        att.mimeType.startsWith("video/") -> FfiMediaKind.VIDEO
+                        att.mimeType.startsWith("audio/") -> FfiMediaKind.AUDIO
+                        else -> FfiMediaKind.FILE
+                    }
+                    val item = FfiTimelineItem(
+                        id = "demo-${UUID.randomUUID()}",
+                        matrixEventId = "\$demo-${System.currentTimeMillis()}-$idx",
+                        roomId = roomId,
+                        senderId = myId,
+                        senderName = myName,
+                        senderAvatarMxc = null,
+                        senderAvatarMonogram = state.myProfile?.avatarMonogram ?: "EV",
+                        senderAvatarColorIndex = state.myProfile?.avatarColorIndex ?: 0u,
+                        timestampMs = System.currentTimeMillis(),
+                        bodyPlain = caption.ifBlank { att.filename },
+                        bodyHtml = null,
+                        richBlocks = if (caption.isNotBlank()) listOf(FfiRichBlock.Paragraph(listOf(FfiInlineSpan.Text(caption)))) else emptyList(),
+                        displayRichBlocks = if (caption.isNotBlank()) listOf(FfiRichBlock.Paragraph(listOf(FfiInlineSpan.Text(caption)))) else emptyList(),
+                        mentionedUserIds = mentionedUserIds,
+                        mentionsRoom = mentionRoom,
+                        mediaMxcUri = "mxc://demo/${att.id}",
+                        mediaMimeType = att.mimeType,
+                        mediaFilename = att.filename,
+                        mediaKind = kind,
+                        mediaSizeBytes = att.sizeBytes.toULong(),
+                        isVoiceNote = att.isVoiceNote,
+                        isRedacted = false,
+                        isEdited = false,
+                        replyToId = if (idx == 0) reply?.target?.id else null,
+                        replySenderName = if (idx == 0) reply?.target?.senderName else null,
+                        replyPreviewSnippet = if (idx == 0) reply?.target?.bodyPlain else null,
+                        replyQuoteExcerpt = if (idx == 0) reply?.quoteExcerpt else null,
+                        threadRootId = null,
+                        threadReplyCount = 0u,
+                        reactions = emptyList(),
+                        sendState = FfiSendState.SENT,
+                        localEchoId = null,
+                        serverTsObserved = true,
+                        isGroupedWithPrevious = list.lastOrNull()?.senderId == myId,
+                        startsNewDayUtc = false,
+                    )
+                    list.add(item)
+                    _uiState.update { st -> st.copy(mediaPathCache = st.mediaPathCache + ("mxc://demo/${att.id}" to att.localPath)) }
+                }
+            } else {
+                val lastItem = list.lastOrNull()
+                val newItem = FfiTimelineItem(
+                    id = "demo-${UUID.randomUUID()}",
+                    matrixEventId = "\$demo-${System.currentTimeMillis()}",
+                    roomId = roomId,
+                    senderId = myId,
+                    senderName = myName,
+                    senderAvatarMxc = null,
+                    senderAvatarMonogram = state.myProfile?.avatarMonogram ?: "EV",
+                    senderAvatarColorIndex = state.myProfile?.avatarColorIndex ?: 0u,
+                    timestampMs = System.currentTimeMillis(),
+                    bodyPlain = finalPlain,
+                    bodyHtml = null,
+                    richBlocks = listOf(FfiRichBlock.Paragraph(listOf(FfiInlineSpan.Text(rawPlain)))),
+                    displayRichBlocks = listOf(FfiRichBlock.Paragraph(listOf(FfiInlineSpan.Text(rawPlain)))),
+                    mentionedUserIds = mentionedUserIds,
+                    mentionsRoom = mentionRoom,
+                    mediaMxcUri = null,
+                    mediaMimeType = null,
+                    mediaFilename = null,
+                    isVoiceNote = false,
+                    isRedacted = false,
+                    isEdited = false,
+                    replyToId = reply?.target?.id,
+                    replySenderName = reply?.target?.senderName,
+                    replyPreviewSnippet = reply?.target?.bodyPlain,
+                    replyQuoteExcerpt = reply?.quoteExcerpt,
+                    threadRootId = null,
+                    threadReplyCount = 0u,
+                    reactions = emptyList(),
+                    sendState = FfiSendState.SENT,
+                    localEchoId = null,
+                    serverTsObserved = true,
+                    isGroupedWithPrevious = lastItem?.senderId == myId,
+                    startsNewDayUtc = false,
+                )
+                list.add(newItem)
+            }
             mutateDemoRoom(roomId) {
                 it.copy(
-                    lastMessagePreview = plain,
-                    lastMessageTsMs = newItem.timestampMs,
+                    lastMessagePreview = rawPlain.ifBlank { attachments.firstOrNull()?.filename ?: "Attachment" },
+                    lastMessageTsMs = System.currentTimeMillis(),
                     draftText = null,
                 )
             }
-            _uiState.update {
-                it.copy(
-                    timeline = list.toList(),
-                    ownSendNonce = it.ownSendNonce + 1L,
-                )
-            }
+            _uiState.update { it.copy(timeline = list.toList(), ownSendNonce = it.ownSendNonce + 1L) }
             return
         }
 
@@ -699,17 +1186,60 @@ class AlkemioStore(
             try {
                 withContext(ioDispatcher) {
                     gw.saveDraft(roomId, "", null)
-                    gw.sendTextMessage(
-                        roomUuid = roomId,
-                        plain = plain,
-                        replyToUuid = reply?.id,
-                    )
+                    if (attachments.isNotEmpty()) {
+                        attachments.forEachIndexed { idx, att ->
+                            gw.sendMediaFile(
+                                FfiSendMediaRequest(
+                                    roomUuid = roomId,
+                                    localPath = att.localPath,
+                                    filename = att.filename,
+                                    mimeType = att.mimeType,
+                                    captionPlain = if (idx == 0) finalPlain.takeIf { it.isNotBlank() } else null,
+                                    isVoiceNote = att.isVoiceNote,
+                                    replyToUuid = if (idx == 0) reply?.target?.id else null,
+                                    threadRootUuid = null,
+                                    mentionUserIds = if (idx == 0) mentionedUserIds else emptyList(),
+                                    mentionRoom = idx == 0 && mentionRoom,
+                                    clearDraftRev = null,
+                                    expectedMembershipGen = null,
+                                ),
+                            )
+                        }
+                    } else {
+                        gw.sendTextMessage(
+                            roomUuid = roomId,
+                            plain = finalPlain,
+                            replyToUuid = reply?.target?.id,
+                            mentionUserIds = mentionedUserIds,
+                            mentionRoom = mentionRoom,
+                        )
+                    }
                 }
                 _uiState.update { it.copy(ownSendNonce = it.ownSendNonce + 1L) }
                 refreshTimelineFromCache(roomId)
                 refreshRoomsFromCache()
             } catch (e: Exception) {
                 _uiState.update { it.copy(errorBanner = UserFacingError.message(e)) }
+            }
+        }
+    }
+
+    fun forwardMessage(item: FfiTimelineItem, targetRoomId: String) {
+        _uiState.update { it.copy(forwardingMessage = null) }
+        if (_uiState.value.isDemoMode) {
+            val list = demoTimelines.getOrPut(targetRoomId) { mutableListOf() }
+            list.add(item.copy(id = "demo-fwd-${UUID.randomUUID()}", roomId = targetRoomId, timestampMs = System.currentTimeMillis()))
+            selectRoom(targetRoomId)
+            return
+        }
+        val gw = currentClient() ?: return
+        viewModelScope.launch {
+            runCatching {
+                withContext(ioDispatcher) { gw.forwardMessage(item.roomId, item.id, targetRoomId) }
+            }.onSuccess {
+                selectRoom(targetRoomId)
+            }.onFailure { err ->
+                _uiState.update { it.copy(errorBanner = UserFacingError.message(err)) }
             }
         }
     }
@@ -749,6 +1279,14 @@ class AlkemioStore(
         }
     }
 
+    suspend fun loadMessageReactions(roomId: String, messageId: String): List<FfiReactionSender> {
+        if (_uiState.value.isDemoMode) return DemoFixtureFactory.sampleReactors()
+        val gw = currentClient() ?: return emptyList()
+        return withContext(ioDispatcher) {
+            runCatching { gw.listMessageReactions(roomId, messageId) }.getOrDefault(emptyList())
+        }
+    }
+
     fun redactMessage(item: FfiTimelineItem) {
         if (_uiState.value.isDemoMode) {
             val list = demoTimelines[item.roomId] ?: return
@@ -771,12 +1309,482 @@ class AlkemioStore(
     }
 
     suspend fun loadMessageReaders(roomId: String, messageId: String): List<FfiMessageReader> {
-        if (_uiState.value.isDemoMode) {
-            return DemoFixtureFactory.sampleReaders()
-        }
+        if (_uiState.value.isDemoMode) return DemoFixtureFactory.sampleReaders()
         val gw = currentClient() ?: return emptyList()
         return withContext(ioDispatcher) {
             runCatching { gw.listMessageReaders(roomId, messageId) }.getOrDefault(emptyList())
+        }
+    }
+
+    // MARK: - Threads
+
+    fun openThread(rootItem: FfiTimelineItem) {
+        _uiState.update {
+            it.copy(
+                activeThreadRoot = rootItem,
+                inspectorMode = InspectorMode.Thread(rootItem.id),
+                isLoadingThread = !it.isDemoMode,
+            )
+        }
+        if (_uiState.value.isDemoMode) {
+            val replies = demoThreads[rootItem.id]?.toList()
+                ?: DemoFixtureFactory.threadReplies(rootItem.roomId, rootItem.id)
+            _uiState.update { it.copy(threadReplies = replies, isLoadingThread = false) }
+            return
+        }
+        val gw = currentClient() ?: return
+        viewModelScope.launch {
+            val cached = withContext(ioDispatcher) {
+                val draft = runCatching { gw.getThreadDraft(rootItem.roomId, rootItem.id) }.getOrNull().orEmpty()
+                val items = runCatching { gw.cachedThread(rootItem.roomId, rootItem.id, 60u) }.getOrDefault(emptyList())
+                draft to items
+            }
+            _uiState.update { it.copy(threadComposerText = cached.first, threadReplies = cached.second) }
+            runCatching {
+                withContext(ioDispatcher) { gw.fetchThreadReplies(rootItem.roomId, rootItem.id, null, 60u) }
+            }
+            val fresh = withContext(ioDispatcher) {
+                runCatching { gw.cachedThread(rootItem.roomId, rootItem.id, 60u) }.getOrDefault(cached.second)
+            }
+            _uiState.update { it.copy(threadReplies = fresh, isLoadingThread = false) }
+        }
+    }
+
+    fun updateThreadComposerText(text: String) {
+        _uiState.update { it.copy(threadComposerText = text) }
+        val root = _uiState.value.activeThreadRoot ?: return
+        if (!_uiState.value.isDemoMode) {
+            val gw = currentClient() ?: return
+            viewModelScope.launch {
+                withContext(ioDispatcher) { runCatching { gw.saveThreadDraft(root.roomId, root.id, text) } }
+            }
+        }
+    }
+
+    fun sendThreadReply() {
+        val state = _uiState.value
+        val root = state.activeThreadRoot ?: return
+        val plain = state.threadComposerText.trim()
+        if (plain.isEmpty()) return
+
+        _uiState.update { it.copy(threadComposerText = "") }
+
+        if (state.isDemoMode) {
+            val myId = state.myProfile?.id ?: DemoFixtureFactory.MY_ACTOR_ID
+            val reply = FfiTimelineItem(
+                id = "demo-tr-${UUID.randomUUID()}",
+                matrixEventId = "\$demo-tr-${System.currentTimeMillis()}",
+                roomId = root.roomId,
+                senderId = myId,
+                senderName = state.myProfile?.displayName ?: "Elena Vance",
+                senderAvatarMxc = null,
+                senderAvatarMonogram = state.myProfile?.avatarMonogram ?: "EV",
+                senderAvatarColorIndex = state.myProfile?.avatarColorIndex ?: 0u,
+                timestampMs = System.currentTimeMillis(),
+                bodyPlain = plain,
+                bodyHtml = null,
+                richBlocks = listOf(FfiRichBlock.Paragraph(listOf(FfiInlineSpan.Text(plain)))),
+                displayRichBlocks = listOf(FfiRichBlock.Paragraph(listOf(FfiInlineSpan.Text(plain)))),
+                mentionedUserIds = emptyList(),
+                mentionsRoom = false,
+                mediaMxcUri = null,
+                mediaMimeType = null,
+                mediaFilename = null,
+                isVoiceNote = false,
+                isRedacted = false,
+                isEdited = false,
+                replyToId = null,
+                threadRootId = root.id,
+                threadReplyCount = 0u,
+                reactions = emptyList(),
+                sendState = FfiSendState.SENT,
+                localEchoId = null,
+                serverTsObserved = true,
+                isGroupedWithPrevious = false,
+                startsNewDayUtc = false,
+            )
+            val list = demoThreads.getOrPut(root.id) { mutableListOf() }
+            list.add(reply)
+            _uiState.update { it.copy(threadReplies = list.toList()) }
+            return
+        }
+
+        val gw = currentClient() ?: return
+        viewModelScope.launch {
+            runCatching {
+                withContext(ioDispatcher) {
+                    gw.clearThreadDraft(root.roomId, root.id)
+                    gw.sendTextMessage(roomUuid = root.roomId, plain = plain, threadRootUuid = root.id)
+                }
+            }.onFailure { err -> _uiState.update { it.copy(errorBanner = UserFacingError.message(err)) } }
+            val fresh = withContext(ioDispatcher) {
+                runCatching { gw.cachedThread(root.roomId, root.id, 60u) }.getOrDefault(emptyList())
+            }
+            _uiState.update { it.copy(threadReplies = fresh) }
+            refreshTimelineFromCache(root.roomId)
+        }
+    }
+
+    // MARK: - Search, Quick Switcher & New Chat / New Group
+
+    fun searchInRoom(query: String) {
+        val roomId = _uiState.value.selectedRoomId ?: return
+        _uiState.update { it.copy(roomSearchQuery = query) }
+        val trimmed = query.trim()
+        if (trimmed.isEmpty()) {
+            _uiState.update { it.copy(roomSearchHits = emptyList(), isSearchingRoom = false) }
+            return
+        }
+        if (_uiState.value.isDemoMode) {
+            val hits = _uiState.value.timeline
+                .filter { it.bodyPlain.contains(trimmed, ignoreCase = true) }
+                .map { FfiSearchHit(roomId, it, 1f, emptyList(), emptyList()) }
+            _uiState.update { it.copy(roomSearchHits = hits, isSearchingRoom = false) }
+            return
+        }
+        val gw = currentClient() ?: return
+        viewModelScope.launch {
+            _uiState.update { it.copy(isSearchingRoom = true) }
+            val results = withContext(ioDispatcher) {
+                runCatching { gw.searchMessages(trimmed, listOf(roomId), 30u, null) }.getOrNull()
+            }
+            _uiState.update {
+                it.copy(
+                    roomSearchHits = results?.hits.orEmpty(),
+                    isSearchingRoom = false,
+                )
+            }
+        }
+    }
+
+    fun jumpToMessage(messageId: String) {
+        _uiState.update {
+            it.copy(
+                highlightedMessageId = messageId,
+                jumpToMessageId = messageId,
+                jumpToMessageNonce = it.jumpToMessageNonce + 1L,
+            )
+        }
+    }
+
+    fun clearHighlightedMessage() {
+        _uiState.update { it.copy(highlightedMessageId = null) }
+    }
+
+    fun searchQuickSwitcher(query: String) {
+        if (_uiState.value.isDemoMode) {
+            val q = query.trim().lowercase()
+            val roomHits = _uiState.value.allNonArchivedRooms
+                .filter { q.isEmpty() || it.title.lowercase().contains(q) }
+                .map { r ->
+                    FfiQuickSwitcherItem(
+                        kind = uniffi.alkemio_ffi.FfiQuickSwitcherKind.CHAT,
+                        id = r.id,
+                        title = r.title,
+                        subtitle = r.lastMessagePreview,
+                        avatarMxc = r.avatarMxc,
+                        avatarMonogram = r.avatarMonogram,
+                        avatarColorIndex = r.avatarColorIndex,
+                        iconEmoji = null,
+                        unreadCount = r.unreadCount,
+                        isMuted = r.isMuted,
+                        matchScore = 100u,
+                    )
+                }
+            _uiState.update { it.copy(quickSwitcherResults = roomHits) }
+            return
+        }
+        val gw = currentClient() ?: return
+        viewModelScope.launch {
+            val hits = withContext(ioDispatcher) {
+                runCatching { gw.quickSwitcherSearch(query, 20u) }.getOrDefault(emptyList())
+            }
+            _uiState.update { it.copy(quickSwitcherResults = hits) }
+        }
+    }
+
+    fun searchDirectoryUsers(query: String) {
+        if (_uiState.value.isDemoMode) {
+            val q = query.trim().lowercase()
+            val hits = DemoFixtureFactory.directoryUsers().filter {
+                q.isEmpty() || (it.displayName?.lowercase()?.contains(q) == true) || it.matrixUserId.lowercase().contains(q)
+            }
+            _uiState.update { it.copy(directorySearchResults = hits, isSearchingDirectory = false) }
+            return
+        }
+        val gw = currentClient() ?: return
+        viewModelScope.launch {
+            _uiState.update { it.copy(isSearchingDirectory = true) }
+            val users = withContext(ioDispatcher) {
+                runCatching { gw.searchUsers(query, 25u) }.getOrDefault(emptyList())
+            }
+            _uiState.update { it.copy(directorySearchResults = users, isSearchingDirectory = false) }
+        }
+    }
+
+    fun openOrCreateDirectChat(actorId: String) {
+        _uiState.update { it.copy(showNewChatSheet = false) }
+        if (_uiState.value.isDemoMode) {
+            val existing = _uiState.value.allNonArchivedRooms.firstOrNull { it.directPeerId == actorId }
+            if (existing != null) {
+                selectRoom(existing.id)
+            } else {
+                val user = DemoFixtureFactory.directoryUsers().firstOrNull { it.actorId == actorId }
+                val newRoomId = "room-${UUID.randomUUID().toString().take(6)}"
+                val newRoom = DemoFixtureFactory.rooms().first { it.kind == FfiRoomKind.DIRECT }.copy(
+                    id = newRoomId,
+                    title = user?.displayName ?: "New Chat",
+                    avatarMonogram = user?.avatarMonogram ?: "NC",
+                    avatarColorIndex = user?.avatarColorIndex ?: 3u,
+                    directPeerId = actorId,
+                    unreadCount = 0u,
+                    lastMessagePreview = null,
+                    draftText = null,
+                )
+                demoTimelines[newRoomId] = mutableListOf()
+                _uiState.update { it.copy(allNonArchivedRooms = listOf(newRoom) + it.allNonArchivedRooms) }
+                applyDemoFolderFilter(_uiState.value.selectedFolderId)
+                selectRoom(newRoomId)
+            }
+            return
+        }
+        val gw = currentClient() ?: return
+        viewModelScope.launch {
+            runCatching { withContext(ioDispatcher) { gw.openOrCreateDirect(actorId) } }
+                .onSuccess { roomId ->
+                    refreshRoomsFromCache()
+                    selectRoom(roomId)
+                }
+                .onFailure { err -> _uiState.update { it.copy(errorBanner = UserFacingError.message(err)) } }
+        }
+    }
+
+    fun createGroupChat(name: String, topic: String?, inviteeActorIds: List<String>) {
+        val cleanName = name.trim()
+        if (cleanName.isEmpty()) return
+        _uiState.update { it.copy(showNewChatSheet = false) }
+        if (_uiState.value.isDemoMode) {
+            val newRoomId = "room-grp-${UUID.randomUUID().toString().take(6)}"
+            val newRoom = DemoFixtureFactory.rooms().first { it.kind == FfiRoomKind.GROUP }.copy(
+                id = newRoomId,
+                title = cleanName,
+                topic = topic?.takeIf { it.isNotBlank() },
+                avatarMonogram = UserFacingError.participantInitials(cleanName),
+                unreadCount = 0u,
+                highlightCount = 0u,
+                isPinned = false,
+                lastMessagePreview = null,
+            )
+            demoTimelines[newRoomId] = mutableListOf()
+            _uiState.update { it.copy(allNonArchivedRooms = listOf(newRoom) + it.allNonArchivedRooms) }
+            applyDemoFolderFilter(_uiState.value.selectedFolderId)
+            selectRoom(newRoomId)
+            return
+        }
+        val gw = currentClient() ?: return
+        viewModelScope.launch {
+            runCatching {
+                withContext(ioDispatcher) {
+                    gw.createGroup(cleanName, topic?.takeIf { it.isNotBlank() }, inviteeActorIds, null)
+                }
+            }.onSuccess { roomId ->
+                refreshRoomsFromCache()
+                selectRoom(roomId)
+            }.onFailure { err ->
+                _uiState.update { it.copy(errorBanner = UserFacingError.message(err)) }
+            }
+        }
+    }
+
+    // MARK: - Media, Lightbox & URL Previews
+
+    fun openMediaLightbox(clickedItem: FfiTimelineItem) {
+        val mediaItems = _uiState.value.timeline.filter {
+            it.mediaKind == FfiMediaKind.IMAGE ||
+                it.mediaKind == FfiMediaKind.VIDEO ||
+                it.mediaMimeType?.startsWith("image/") == true
+        }.ifEmpty { listOf(clickedItem) }
+        val index = mediaItems.indexOfFirst { it.id == clickedItem.id }.coerceAtLeast(0)
+        _uiState.update { it.copy(lightboxState = MediaLightboxState(mediaItems, index)) }
+        clickedItem.mediaMxcUri?.let { requestMedia(it, fullSize = true, roomId = clickedItem.roomId) }
+    }
+
+    fun setLightboxIndex(index: Int) {
+        _uiState.update { state ->
+            val lb = state.lightboxState ?: return@update state
+            val clamped = index.coerceIn(0, (lb.items.size - 1).coerceAtLeast(0))
+            state.copy(lightboxState = lb.copy(currentIndex = clamped))
+        }
+    }
+
+    fun closeMediaLightbox() {
+        _uiState.update { it.copy(lightboxState = null) }
+    }
+
+    fun requestAvatarMedia(mxcUri: String?) = requestMedia(mxcUri, fullSize = false, roomId = null)
+
+    fun requestMedia(mxcUri: String?, fullSize: Boolean, roomId: String?) {
+        if (mxcUri.isNullOrBlank() || _uiState.value.isDemoMode) return
+        if (_uiState.value.mediaPathCache.containsKey(mxcUri)) return
+        synchronized(inFlightMedia) {
+            if (!inFlightMedia.add(mxcUri)) return
+        }
+        val gw = currentClient() ?: return
+        val transferId = "dl-${UUID.randomUUID()}"
+        viewModelScope.launch {
+            try {
+                val path = withContext(ioDispatcher) {
+                    if (fullSize) {
+                        gw.fetchMediaPathTracked(mxcUri, null, null, transferId, roomId)
+                    } else {
+                        gw.fetchMediaPath(mxcUri, 256u, 256u)
+                    }
+                }
+                _uiState.update { it.copy(mediaPathCache = it.mediaPathCache + (mxcUri to path)) }
+            } catch (_: Exception) {
+                // Keep placeholder cleanly
+            } finally {
+                synchronized(inFlightMedia) { inFlightMedia.remove(mxcUri) }
+            }
+        }
+    }
+
+    fun cancelMediaTransfer(transferId: String) {
+        val gw = currentClient() ?: return
+        viewModelScope.launch {
+            runCatching { withContext(ioDispatcher) { gw.cancelMediaTransfer(transferId) } }
+            _uiState.update { it.copy(mediaTransfers = it.mediaTransfers - transferId) }
+        }
+    }
+
+    fun requestUrlPreview(url: String) {
+        if (!_uiState.value.appPreferences.showLinkPreviews || _uiState.value.isDemoMode) return
+        if (_uiState.value.urlPreviews.containsKey(url)) return
+        synchronized(inFlightUrlPreviews) {
+            if (!inFlightUrlPreviews.add(url)) return
+        }
+        val gw = currentClient() ?: return
+        viewModelScope.launch {
+            try {
+                val preview = withContext(ioDispatcher) { gw.fetchUrlPreview(url) }
+                if (preview != null) {
+                    _uiState.update { it.copy(urlPreviews = it.urlPreviews + (url to preview)) }
+                }
+            } catch (_: Exception) {
+                // Silently omit preview on failure
+            } finally {
+                synchronized(inFlightUrlPreviews) { inFlightUrlPreviews.remove(url) }
+            }
+        }
+    }
+
+    // MARK: - Profile & Account Privacy
+
+    fun updateMyProfile(displayName: String, tagline: String?, description: String?) {
+        val cleanName = displayName.trim()
+        if (cleanName.isEmpty()) return
+        if (_uiState.value.isDemoMode) {
+            _uiState.update { state ->
+                state.copy(
+                    myProfile = state.myProfile?.copy(
+                        displayName = cleanName,
+                        tagline = tagline?.takeIf { it.isNotBlank() },
+                        description = description?.takeIf { it.isNotBlank() },
+                        avatarMonogram = UserFacingError.participantInitials(cleanName),
+                    ),
+                    showProfileEditorSheet = false,
+                )
+            }
+            return
+        }
+        val gw = currentClient() ?: return
+        viewModelScope.launch {
+            runCatching {
+                withContext(ioDispatcher) {
+                    gw.updateMyProfile(
+                        FfiUpdateActorProfileInput(
+                            displayName = cleanName,
+                            tagline = tagline?.trim(),
+                            description = description?.trim(),
+                            handle = null,
+                            firstName = null,
+                            lastName = null,
+                            phone = null,
+                        ),
+                    )
+                }
+            }.onSuccess { updated ->
+                _uiState.update { it.copy(myProfile = updated, showProfileEditorSheet = false) }
+            }.onFailure { err ->
+                _uiState.update { it.copy(errorBanner = UserFacingError.message(err)) }
+            }
+        }
+    }
+
+    fun uploadMyAvatar(bytes: ByteArray, mimeType: String, filename: String) {
+        if (_uiState.value.isDemoMode) return
+        val gw = currentClient() ?: return
+        viewModelScope.launch {
+            _uiState.update { it.copy(isUploadingAvatar = true) }
+            runCatching {
+                withContext(ioDispatcher) { gw.uploadMyAvatar(bytes, mimeType, filename, 1.0) }
+            }.onSuccess { updated ->
+                _uiState.update { it.copy(myProfile = updated, isUploadingAvatar = false) }
+                requestAvatarMedia(updated.avatarMxcUri)
+            }.onFailure { err ->
+                _uiState.update {
+                    it.copy(isUploadingAvatar = false, errorBanner = UserFacingError.message(err))
+                }
+            }
+        }
+    }
+
+    fun removeMyAvatar() {
+        if (_uiState.value.isDemoMode) {
+            _uiState.update { it.copy(myProfile = it.myProfile?.copy(avatarMxcUri = null)) }
+            return
+        }
+        val gw = currentClient() ?: return
+        viewModelScope.launch {
+            runCatching { withContext(ioDispatcher) { gw.removeMyAvatar() } }
+                .onSuccess { updated -> _uiState.update { it.copy(myProfile = updated) } }
+                .onFailure { err -> _uiState.update { it.copy(errorBanner = UserFacingError.message(err)) } }
+        }
+    }
+
+    fun loadAccountPrivacySettings() {
+        if (_uiState.value.isDemoMode) {
+            _uiState.update {
+                it.copy(
+                    accountPrivacySettings = it.accountPrivacySettings ?: DemoFixtureFactory.defaultAccountPrivacy(),
+                    isLoadingAccountPrivacy = false,
+                )
+            }
+            return
+        }
+        val gw = currentClient() ?: return
+        viewModelScope.launch {
+            _uiState.update { it.copy(isLoadingAccountPrivacy = true) }
+            val loaded = withContext(ioDispatcher) {
+                runCatching { gw.getAccountPrivacySettings() }.getOrNull()
+            }
+            _uiState.update { it.copy(accountPrivacySettings = loaded, isLoadingAccountPrivacy = false) }
+        }
+    }
+
+    fun updateAccountPrivacySettings(transform: (FfiAccountPrivacySettings) -> FfiAccountPrivacySettings) {
+        val current = _uiState.value.accountPrivacySettings ?: DemoFixtureFactory.defaultAccountPrivacy()
+        val updated = transform(current)
+        _uiState.update { it.copy(accountPrivacySettings = updated) }
+        if (_uiState.value.isDemoMode) return
+        val gw = currentClient() ?: return
+        viewModelScope.launch {
+            runCatching {
+                val persisted = withContext(ioDispatcher) { gw.updateAccountPrivacySettings(updated) }
+                _uiState.update { it.copy(accountPrivacySettings = persisted) }
+            }.onFailure { err ->
+                _uiState.update { it.copy(errorBanner = UserFacingError.message(err)) }
+            }
         }
     }
 
@@ -798,17 +1806,10 @@ class AlkemioStore(
         }
         val gw = currentClient() ?: return
         viewModelScope.launch {
-            _uiState.update {
-                it.copy(
-                    isLoadingAlkemioNotifications = true,
-                    alkemioNotificationsError = null,
-                )
-            }
+            _uiState.update { it.copy(isLoadingAlkemioNotifications = true, alkemioNotificationsError = null) }
             try {
                 val cursor = if (reset) null else _uiState.value.alkemioNotificationsEndCursor
-                val page = withContext(ioDispatcher) {
-                    gw.listAlkemioNotifications(first = 25u, afterCursor = cursor)
-                }
+                val page = withContext(ioDispatcher) { gw.listAlkemioNotifications(first = 25u, afterCursor = cursor) }
                 _uiState.update { state ->
                     val merged = if (reset) page.items else state.alkemioNotifications + page.items
                     state.copy(
@@ -821,10 +1822,7 @@ class AlkemioStore(
                 }
             } catch (e: Exception) {
                 _uiState.update {
-                    it.copy(
-                        isLoadingAlkemioNotifications = false,
-                        alkemioNotificationsError = UserFacingError.message(e),
-                    )
+                    it.copy(isLoadingAlkemioNotifications = false, alkemioNotificationsError = UserFacingError.message(e))
                 }
             }
         }
@@ -873,7 +1871,7 @@ class AlkemioStore(
         }
     }
 
-    // MARK: - Settings & Preferences
+    // MARK: - Preferences
 
     fun updateAppPreferences(transform: (FfiAppPreferences) -> FfiAppPreferences) {
         val updated = transform(_uiState.value.appPreferences)
@@ -895,30 +1893,15 @@ class AlkemioStore(
         _uiState.update { it.copy(highContrastEnabled = enabled) }
     }
 
+    fun setErrorBanner(message: String?) {
+        _uiState.update { it.copy(errorBanner = message) }
+    }
+
     fun dismissErrorBanner() {
         _uiState.update { it.copy(errorBanner = null) }
     }
 
-    fun requestAvatarMedia(mxcUri: String?) {
-        if (mxcUri.isNullOrBlank() || _uiState.value.isDemoMode) return
-        if (_uiState.value.mediaPathCache.containsKey(mxcUri)) return
-        synchronized(inFlightMedia) {
-            if (!inFlightMedia.add(mxcUri)) return
-        }
-        val gw = currentClient() ?: return
-        viewModelScope.launch {
-            try {
-                val path = withContext(ioDispatcher) { gw.fetchMediaPath(mxcUri, 128u, 128u) }
-                _uiState.update { it.copy(mediaPathCache = it.mediaPathCache + (mxcUri to path)) }
-            } catch (_: Exception) {
-                // Keep monogram fallback cleanly
-            } finally {
-                synchronized(inFlightMedia) { inFlightMedia.remove(mxcUri) }
-            }
-        }
-    }
-
-    // MARK: - Internal Rust Wiring
+    // MARK: - Internal Rust Wiring & Single-Flight Coalesced Cache Refresh
 
     private fun currentClient(): AlkemioClientGateway? = synchronized(clientLock) { client }
 
@@ -941,9 +1924,7 @@ class AlkemioStore(
             val gw = clientFactory(config.toFfiConfig(dataDir), secureStore)
             val listener = object : FfiEventListener {
                 override fun onEvent(event: FfiCoreEvent) {
-                    viewModelScope.launch {
-                        handleCoreEvent(event, epoch)
-                    }
+                    viewModelScope.launch { handleCoreEvent(event, epoch) }
                 }
             }
             val sub = gw.subscribeEvents(listener)
@@ -985,11 +1966,8 @@ class AlkemioStore(
             )
         }
 
-        // Load own profile immediately on `.SignedIn` (locked-in mobile UX requirement).
         viewModelScope.launch {
-            val profile = withContext(ioDispatcher) {
-                runCatching { gw.getMyProfile() }.getOrNull()
-            }
+            val profile = withContext(ioDispatcher) { runCatching { gw.getMyProfile() }.getOrNull() }
             if (sessionEpoch.get() == epoch && profile != null) {
                 _uiState.update { it.copy(myProfile = profile) }
                 requestAvatarMedia(profile.avatarMxcUri)
@@ -1044,6 +2022,25 @@ class AlkemioStore(
                 }
                 refreshRoomsFromCache()
             }
+            is FfiCoreEvent.MediaTransferProgress -> {
+                _uiState.update { state ->
+                    val next = if (event.done) {
+                        state.mediaTransfers - event.transferId
+                    } else {
+                        state.mediaTransfers + (
+                            event.transferId to MediaTransferState(
+                                transferId = event.transferId,
+                                roomId = event.roomId,
+                                mxcUri = event.mxcUri,
+                                isUpload = event.isUpload,
+                                bytesTransferred = event.bytesTransferred,
+                                totalBytes = event.totalBytes,
+                            )
+                            )
+                    }
+                    state.copy(mediaTransfers = next)
+                }
+            }
             is FfiCoreEvent.Error -> {
                 _uiState.update {
                     it.copy(errorBanner = UserFacingError.sanitizeBannerMessage(event.message))
@@ -1052,9 +2049,8 @@ class AlkemioStore(
             is FfiCoreEvent.CallStateChanged,
             is FfiCoreEvent.IncomingCall,
             is FfiCoreEvent.CallDeclined,
-            is FfiCoreEvent.MediaTransferProgress,
             -> {
-                // Handled in WP-M5b / WP-M5c
+                // Handled in WP-M5c (LiveKit calls)
             }
         }
     }
@@ -1067,67 +2063,159 @@ class AlkemioStore(
         else -> FfiChatFilter.Folder(id = folderId)
     }
 
+    /** Single-flight coalesced rooms cache refresh: never starves under rapid Sliding Sync bursts. */
     private fun refreshRoomsFromCache() {
-        val gw = currentClient() ?: return
-        val epoch = sessionEpoch.get()
-        val gen = roomsRefreshGen.incrementAndGet()
-        val folderId = _uiState.value.selectedFolderId
-        val includeArchived = _uiState.value.appPreferences.showArchivedChats
-        viewModelScope.launch {
-            val snapshot = withContext(ioDispatcher) {
-                runCatching {
-                    val filtered = gw.cachedConversations(activeFfiFilter(folderId), includeArchived)
-                    val allRooms = gw.cachedConversations(FfiChatFilter.All, false)
-                    val badge = gw.badgeSummary()
-                    val effective = gw.effectiveBadgeCount()
-                    RoomCacheSnapshot(filtered, allRooms, badge, effective)
-                }.getOrNull()
-            } ?: return@launch
-            if (sessionEpoch.get() != epoch || roomsRefreshGen.get() != gen) return@launch
-            _uiState.update {
-                it.copy(
-                    rooms = snapshot.rooms,
-                    allNonArchivedRooms = snapshot.allNonArchivedRooms,
-                    badgeSummary = snapshot.badgeSummary,
-                    effectiveBadgeCount = snapshot.effectiveBadgeCount,
-                )
+        val shouldStart = synchronized(refreshLock) {
+            if (roomsRefreshInFlight) {
+                roomsRefreshDirty = true
+                false
+            } else {
+                roomsRefreshInFlight = true
+                roomsRefreshDirty = false
+                true
             }
         }
-    }
+        if (!shouldStart) return
 
-    private fun refreshFoldersFromCache() {
-        val gw = currentClient() ?: return
-        val epoch = sessionEpoch.get()
-        val gen = foldersRefreshGen.incrementAndGet()
         viewModelScope.launch {
-            val folders = withContext(ioDispatcher) {
-                runCatching { gw.listChatFolders() }.getOrDefault(emptyList())
-            }
-            if (sessionEpoch.get() != epoch || foldersRefreshGen.get() != gen) return@launch
-            if (folders.isNotEmpty()) {
-                _uiState.update { state ->
-                    val validSelected = if (folders.any { it.folder.id == state.selectedFolderId }) {
-                        state.selectedFolderId
-                    } else {
-                        "all"
+            try {
+                while (true) {
+                    val gw = currentClient() ?: break
+                    val epoch = sessionEpoch.get()
+                    val folderId = _uiState.value.selectedFolderId
+                    val includeArchived = _uiState.value.appPreferences.showArchivedChats
+                    val snapshot = withContext(ioDispatcher) {
+                        runCatching {
+                            val filtered = gw.cachedConversations(activeFfiFilter(folderId), includeArchived)
+                            val allRooms = gw.cachedConversations(FfiChatFilter.All, false)
+                            val badge = gw.badgeSummary()
+                            val effective = gw.effectiveBadgeCount()
+                            RoomCacheSnapshot(filtered, allRooms, badge, effective)
+                        }.getOrNull()
                     }
-                    state.copy(chatFolders = folders, selectedFolderId = validSelected)
+                    if (snapshot != null && sessionEpoch.get() == epoch) {
+                        _uiState.update {
+                            it.copy(
+                                rooms = snapshot.rooms,
+                                allNonArchivedRooms = snapshot.allNonArchivedRooms,
+                                badgeSummary = snapshot.badgeSummary,
+                                effectiveBadgeCount = snapshot.effectiveBadgeCount,
+                            )
+                        }
+                    }
+                    val runAgain = synchronized(refreshLock) {
+                        if (roomsRefreshDirty) {
+                            roomsRefreshDirty = false
+                            true
+                        } else {
+                            roomsRefreshInFlight = false
+                            false
+                        }
+                    }
+                    if (!runAgain) break
+                }
+            } finally {
+                synchronized(refreshLock) {
+                    roomsRefreshInFlight = false
+                    roomsRefreshDirty = false
                 }
             }
         }
     }
 
-    private fun refreshTimelineFromCache(roomId: String) {
-        val gw = currentClient() ?: return
-        val epoch = sessionEpoch.get()
-        val gen = timelineRefreshGen.incrementAndGet()
-        viewModelScope.launch {
-            val items = withContext(ioDispatcher) {
-                runCatching { gw.cachedTimeline(roomId, null, 80u) }.getOrDefault(emptyList())
+    /** Single-flight coalesced folders cache refresh. */
+    private fun refreshFoldersFromCache() {
+        val shouldStart = synchronized(refreshLock) {
+            if (foldersRefreshInFlight) {
+                foldersRefreshDirty = true
+                false
+            } else {
+                foldersRefreshInFlight = true
+                foldersRefreshDirty = false
+                true
             }
-            if (sessionEpoch.get() != epoch || timelineRefreshGen.get() != gen) return@launch
-            if (_uiState.value.selectedRoomId == roomId) {
-                _uiState.update { it.copy(timeline = items) }
+        }
+        if (!shouldStart) return
+
+        viewModelScope.launch {
+            try {
+                while (true) {
+                    val gw = currentClient() ?: break
+                    val epoch = sessionEpoch.get()
+                    val folders = withContext(ioDispatcher) {
+                        runCatching { gw.listChatFolders() }.getOrDefault(emptyList())
+                    }
+                    if (folders.isNotEmpty() && sessionEpoch.get() == epoch) {
+                        _uiState.update { state ->
+                            val validSelected = if (folders.any { it.folder.id == state.selectedFolderId }) {
+                                state.selectedFolderId
+                            } else {
+                                "all"
+                            }
+                            state.copy(chatFolders = folders, selectedFolderId = validSelected)
+                        }
+                    }
+                    val runAgain = synchronized(refreshLock) {
+                        if (foldersRefreshDirty) {
+                            foldersRefreshDirty = false
+                            true
+                        } else {
+                            foldersRefreshInFlight = false
+                            false
+                        }
+                    }
+                    if (!runAgain) break
+                }
+            } finally {
+                synchronized(refreshLock) {
+                    foldersRefreshInFlight = false
+                    foldersRefreshDirty = false
+                }
+            }
+        }
+    }
+
+    /** Single-flight coalesced timeline cache refresh. */
+    private fun refreshTimelineFromCache(roomId: String) {
+        val shouldStart = synchronized(refreshLock) {
+            if (timelineRefreshInFlight) {
+                timelineRefreshDirtyRoomId = roomId
+                false
+            } else {
+                timelineRefreshInFlight = true
+                timelineRefreshDirtyRoomId = null
+                true
+            }
+        }
+        if (!shouldStart) return
+
+        viewModelScope.launch {
+            var nextRoomId: String? = roomId
+            try {
+                while (nextRoomId != null) {
+                    val target = nextRoomId
+                    val gw = currentClient() ?: break
+                    val epoch = sessionEpoch.get()
+                    val items = withContext(ioDispatcher) {
+                        runCatching { gw.cachedTimeline(target, null, 80u) }.getOrDefault(emptyList())
+                    }
+                    if (sessionEpoch.get() == epoch && _uiState.value.selectedRoomId == target) {
+                        _uiState.update { it.copy(timeline = items) }
+                    }
+                    nextRoomId = synchronized(refreshLock) {
+                        val dirty = timelineRefreshDirtyRoomId
+                        timelineRefreshDirtyRoomId = null
+                        if (dirty == null) {
+                            timelineRefreshInFlight = false
+                        }
+                        dirty
+                    }
+                }
+            } finally {
+                synchronized(refreshLock) {
+                    timelineRefreshInFlight = false
+                    timelineRefreshDirtyRoomId = null
+                }
             }
         }
     }
@@ -1139,13 +2227,11 @@ class AlkemioStore(
         }
         val gw = currentClient() ?: return
         viewModelScope.launch {
-            withContext(ioDispatcher) {
-                runCatching { gw.saveDraft(roomId, text, replyToId) }
-            }
+            withContext(ioDispatcher) { runCatching { gw.saveDraft(roomId, text, replyToId) } }
         }
     }
 
-    // MARK: - Demo Mode Local Helpers
+    // MARK: - Demo Mode Helpers
 
     private fun applyDemoFolderFilter(folderId: String) {
         _uiState.update { state ->
@@ -1185,5 +2271,13 @@ class AlkemioStore(
         val allNonArchivedRooms: List<FfiRoomSummary>,
         val badgeSummary: FfiBadgeSummary,
         val effectiveBadgeCount: UInt,
+    )
+
+    private data class InspectorSnapshot(
+        val members: List<FfiRoomMember>,
+        val counts: FfiSharedContentCounts,
+        val media: List<FfiSharedContentItem>,
+        val files: List<FfiSharedContentItem>,
+        val links: List<FfiSharedContentItem>,
     )
 }

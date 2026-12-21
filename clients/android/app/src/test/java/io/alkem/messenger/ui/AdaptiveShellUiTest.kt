@@ -147,10 +147,10 @@ class AdaptiveShellUiTest {
         ).assertIsDisplayed()
 
         // Verify QuoteReplyCard is strictly capped <= 520 dp on wide tablet (`widthIn(max = 520.dp)` before `fillMaxWidth()`)
-        val quoteSnippetNode = composeRule.onAllNodesWithText(
+        val quoteNodes = composeRule.onAllNodesWithText(
             "Verified the 4 · 8 · 16 spacing tokens and whisper-subtle surfaceOwn tint.",
-        )[1]
-        val quoteWidth = quoteSnippetNode.getUnclippedBoundsInRoot().width
+        )
+        val quoteWidth = quoteNodes[0].getUnclippedBoundsInRoot().width
         assertTrue("Expected quote card width <= 520.dp, got $quoteWidth", quoteWidth <= 520.dp)
     }
 

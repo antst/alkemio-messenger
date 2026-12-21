@@ -79,11 +79,35 @@ class ClarityLayoutAndTimelineTest {
 
         assertTrue(isMessageReadByPeer(room, ownBurstEnd))
 
-        val unreadFutureMsg = ownBurstEnd.copy(timestampMs = (room.peerReadUpToTsMs ?: 0L) + 10_000L)
+        val unreadFutureMsg = ownBurstEnd.copy(
+            id = "demo-future",
+            matrixEventId = "\$demo-future",
+            timestampMs = (room.peerReadUpToTsMs ?: 0L) + 10_000L,
+        )
         assertFalse(isMessageReadByPeer(room, unreadFutureMsg))
 
         val localEcho = ownBurstEnd.copy(sendState = FfiSendState.LOCAL_ECHO)
         assertFalse(isMessageReadByPeer(room, localEcho))
+
+        // peerReadEventId match triggers teal checkmark even without peerReadUpToTsMs
+        val idOnlyRoom = room.copy(peerReadUpToTsMs = null, peerReadEventId = ownBurstEnd.matrixEventId)
+        assertTrue(isMessageReadByPeer(idOnlyRoom, ownBurstEnd))
+    }
+
+    @Test
+    fun unreadDividerSplitsTurnsAndMentionQueryParsesCleanly() {
+        val items = DemoFixtureFactory.timeline("room-design")
+        val turns = groupTimelineIntoTurns(
+            items = items,
+            myActorId = DemoFixtureFactory.MY_ACTOR_ID,
+            fullyReadEventId = "demo-m4",
+            fullyReadUpToTsMs = null,
+        )
+        assertTrue("Expected unread divider on first peer turn after demo-m4", turns.last().startsUnreadDivider)
+        assertFalse(turns.first().startsUnreadDivider)
+
+        assertEquals(4 to "sof", io.alkem.messenger.core.extractTrailingMentionQuery("Hey @sof"))
+        assertNull(io.alkem.messenger.core.extractTrailingMentionQuery("user@alkem.io"))
     }
 
     @Test
