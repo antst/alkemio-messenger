@@ -18,6 +18,18 @@ ApplicationWindow {
     property bool quitSavingDialogVisible: false
     property var openDocumentWindows: ({})
 
+    function syncWindowActive() {
+        if (AlkemioApp && typeof AlkemioApp.setWindowActive === "function") {
+            const isVisibleAndFocused = window.active && window.visible &&
+                window.visibility !== Window.Minimized
+            AlkemioApp.setWindowActive(isVisibleAndFocused)
+        }
+    }
+
+    onActiveChanged: syncWindowActive()
+    onVisibleChanged: syncWindowActive()
+    onVisibilityChanged: syncWindowActive()
+
     function isTextInputFocused() {
         const item = window.activeFocusItem
         if (!item) return false
@@ -334,6 +346,7 @@ ApplicationWindow {
     Component.onCompleted: {
         if (AlkemioApp) {
             AlkemioApp.syncNativeWindowTheme(window)
+            window.syncWindowActive()
         }
         if (typeof AlkemioInitialScene === "undefined") return
         if (AlkemioInitialScene === "lightbox" || AlkemioInitialScene === "lightbox-zoom") {

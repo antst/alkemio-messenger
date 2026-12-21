@@ -1025,6 +1025,16 @@ Item {
 
                             property bool pinnedToBottom: true
                             property bool _adjustingGeometry: false
+                            property int _pinRetryCount: 0
+                            property string _lastRoomId: root.appController ? root.appController.selectedRoomId : ""
+
+                            function syncTimelineAtBottom() {
+                                if (root.appController && typeof root.appController.setTimelineAtBottom === "function") {
+                                    root.appController.setTimelineAtBottom(pinnedToBottom)
+                                }
+                            }
+
+                            onPinnedToBottomChanged: syncTimelineAtBottom()
 
                             function updateBottomAnchor() {
                                 const desired = Math.max(ClarityTokens.space_s12, height - contentHeight)
@@ -1041,14 +1051,27 @@ Item {
                                     _adjustingGeometry = true
                                     positionViewAtEnd()
                                     _adjustingGeometry = false
+                                    if (height > 0 && contentHeight > 0 && !atYEnd && _pinRetryCount < 3) {
+                                        _pinRetryCount += 1
+                                        Qt.callLater(pinIfSticky)
+                                        return
+                                    }
                                 }
+                                _pinRetryCount = 0
                             }
 
                             function scrollToBottom() {
+                                _pinRetryCount = 0
                                 pinnedToBottom = true
+                                syncTimelineAtBottom()
                                 pinIfSticky()
                             }
 
+                            onAtYEndChanged: {
+                                if (!_adjustingGeometry && atYEnd) {
+                                    pinnedToBottom = true
+                                }
+                            }
                             onDraggingVerticallyChanged: {
                                 if (!draggingVertically && !_adjustingGeometry) {
                                     pinnedToBottom = atYEnd
@@ -1089,16 +1112,40 @@ Item {
                                 }
                             }
 
-                            onCountChanged: Qt.callLater(pinIfSticky)
+                            onCountChanged: {
+                                _pinRetryCount = 0
+                                Qt.callLater(pinIfSticky)
+                            }
                             onHeightChanged: pinIfSticky()
-                            onWidthChanged: Qt.callLater(pinIfSticky)
-                            onContentHeightChanged: Qt.callLater(pinIfSticky)
-                            Component.onCompleted: Qt.callLater(scrollToBottom)
+                            onWidthChanged: {
+                                _pinRetryCount = 0
+                                Qt.callLater(pinIfSticky)
+                            }
+                            onContentHeightChanged: {
+                                _pinRetryCount = 0
+                                Qt.callLater(pinIfSticky)
+                            }
+                            Component.onCompleted: {
+                                syncTimelineAtBottom()
+                                Qt.callLater(scrollToBottom)
+                            }
+
+                            Connections {
+                                target: timelineListView.model
+                                function onModelReset() {
+                                    timelineListView._pinRetryCount = 0
+                                    Qt.callLater(timelineListView.pinIfSticky)
+                                }
+                            }
 
                             Connections {
                                 target: root.appController
                                 function onSelectedRoomChanged() {
-                                    Qt.callLater(timelineListView.scrollToBottom)
+                                    const nextId = root.appController ? root.appController.selectedRoomId : ""
+                                    if (nextId !== timelineListView._lastRoomId) {
+                                        timelineListView._lastRoomId = nextId
+                                        Qt.callLater(timelineListView.scrollToBottom)
+                                    }
                                 }
                             }
 

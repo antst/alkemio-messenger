@@ -52,6 +52,8 @@ class AlkemioController final : public QObject {
     Q_PROPERTY(MemberListModel *members READ members CONSTANT)
 
     Q_PROPERTY(QString activeNavSection READ activeNavSection WRITE setActiveNavSection NOTIFY activeNavSectionChanged)
+    Q_PROPERTY(bool windowActive READ windowActive WRITE setWindowActive NOTIFY windowActiveChanged)
+    Q_PROPERTY(bool timelineAtBottom READ timelineAtBottom WRITE setTimelineAtBottom NOTIFY timelineAtBottomChanged)
     Q_PROPERTY(QString selectedNotificationId READ selectedNotificationId NOTIFY selectedNotificationChanged)
     Q_PROPERTY(QVariantMap selectedNotification READ selectedNotificationMap NOTIFY selectedNotificationChanged)
     Q_PROPERTY(QVariantMap preferences READ preferencesMap NOTIFY preferencesChanged)
@@ -190,6 +192,10 @@ public:
 
     QString activeNavSection() const { return m_activeNavSection; }
     void setActiveNavSection(const QString &section);
+    bool windowActive() const { return m_windowActive; }
+    Q_INVOKABLE void setWindowActive(bool active);
+    bool timelineAtBottom() const { return m_timelineAtBottom; }
+    Q_INVOKABLE void setTimelineAtBottom(bool atBottom);
 
     QString selectedNotificationId() const { return m_selectedNotificationId; }
     QVariantMap selectedNotificationMap() const;
@@ -456,6 +462,8 @@ signals:
     void syncStateChanged();
     void appearanceChanged();
     void activeNavSectionChanged();
+    void windowActiveChanged();
+    void timelineAtBottomChanged();
     void selectedNotificationChanged();
     void preferencesChanged();
     void selectedContactProfileChanged();
@@ -484,6 +492,7 @@ signals:
 
 private:
     void setAuthState(const QString &state);
+    void maybeMarkActiveRoomRead();
     void refreshRoomsAndSelection();
     void refreshFoldersAndBadges();
     void persistLastSelectedFolderId(const QString &folderId);
@@ -544,6 +553,10 @@ private:
     QString m_localParticipantId;
 
     QString m_activeNavSection = QStringLiteral("chats");
+    bool m_windowActive = false;
+    bool m_timelineAtBottom = true;
+    QHash<QString, QString> m_markReadInFlightByRoom;
+    QHash<QString, QString> m_lastMarkedReadEventByRoom;
     QString m_selectedNotificationId;
     QString m_dwellNotificationId;
     QTimer m_activityDwellTimer;
