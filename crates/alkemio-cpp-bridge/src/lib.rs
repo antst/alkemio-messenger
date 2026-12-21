@@ -430,6 +430,11 @@ pub mod ffi {
         pub is_read: bool,
         pub created_at_ms: i64,
         pub browser_url: String,
+        pub has_document_target: bool,
+        pub document_id: String,
+        pub document_kind: CppDocumentKind,
+        pub document_title: String,
+        pub document_url: String,
     }
 
     #[derive(Debug, Clone)]
@@ -2498,6 +2503,23 @@ fn map_notification_decision(d: NotificationDecision) -> ffi::CppNotificationDec
 }
 
 fn map_alkemio_notification_item(n: AlkemioNotificationItem) -> ffi::CppAlkemioNotificationItem {
+    let (has_document_target, document_id, document_kind, document_title, document_url) =
+        match n.document_target {
+            Some(target) => (
+                true,
+                target.id.0.to_string(),
+                target.kind.into(),
+                target.title,
+                target.url.unwrap_or_default(),
+            ),
+            None => (
+                false,
+                String::new(),
+                ffi::CppDocumentKind::Memo,
+                String::new(),
+                String::new(),
+            ),
+        };
     ffi::CppAlkemioNotificationItem {
         id: n.id.to_string(),
         category: n.category,
@@ -2511,6 +2533,11 @@ fn map_alkemio_notification_item(n: AlkemioNotificationItem) -> ffi::CppAlkemioN
         is_read: n.is_read,
         created_at_ms: n.created_at_ms,
         browser_url: n.browser_url.unwrap_or_default(),
+        has_document_target,
+        document_id,
+        document_kind,
+        document_title,
+        document_url,
     }
 }
 

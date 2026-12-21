@@ -17,18 +17,18 @@ use alkemio_auth::{
 use alkemio_domain::{
     AccountPrivacySettings, ActorId, ActorKind, ActorProfile, AgentKind, AlkemioNotificationItem,
     AlkemioNotificationsPage, AppPreferences, AuthSession, BadgeSummary, ChatFilter, ChatFolder,
-    ChatFolderId, ChatFolderSummary, DeviceId, DomainError, DomainResult, Draft, HierarchyNode,
-    HierarchyScope, IncomingCall, LiveKitJoinCredentials, MATRIX_CHAT_FOLDERS_ACCOUNT_DATA_TYPE,
-    MatrixIdCodec, MediaAttachment, MediaVariant, MentionRangeTarget, MentionSpan, Mentions,
-    MessageBody, MessageContent, MessageId, MessageReader, ObservedActorProfile,
-    ObservedReactionSender, OutboxItem, OutboxPayload, OutboxState, PresenceState,
-    PreservedLinkSpan, PushSubscriptionInfo, PushTransport, QuickSwitcherItem, ReactionSender,
-    RoomId, RoomKind, RoomMember, RoomMemberRole, RoomSummary, SearchResults, SendState,
-    SharedContentCounts, SharedContentItem, SharedContentKind, SyncStatus, TimelineItem,
-    TimelinePage, UpdateActorProfileInput, UrlPreview, UserDirectoryEntry, ViewerProfile,
-    compute_avatar_color_index, compute_avatar_monogram, compute_effective_badge_count,
-    format_message_markdown, format_message_markdown_with_mention_ranges,
-    rank_quick_switcher_items,
+    ChatFolderId, ChatFolderSummary, DeviceId, DocumentKind, DomainError, DomainResult, Draft,
+    HierarchyNode, HierarchyScope, IncomingCall, LiveKitJoinCredentials,
+    MATRIX_CHAT_FOLDERS_ACCOUNT_DATA_TYPE, MatrixIdCodec, MediaAttachment, MediaVariant,
+    MentionRangeTarget, MentionSpan, Mentions, MessageBody, MessageContent, MessageId,
+    MessageReader, NotificationDocumentTarget, ObservedActorProfile, ObservedReactionSender,
+    OutboxItem, OutboxPayload, OutboxState, PresenceState, PreservedLinkSpan, PushSubscriptionInfo,
+    PushTransport, QuickSwitcherItem, ReactionSender, RoomId, RoomKind, RoomMember, RoomMemberRole,
+    RoomSummary, SearchResults, SendState, SharedContentCounts, SharedContentItem,
+    SharedContentKind, SyncStatus, TimelineItem, TimelinePage, UpdateActorProfileInput, UrlPreview,
+    UserDirectoryEntry, ViewerProfile, compute_avatar_color_index, compute_avatar_monogram,
+    compute_effective_badge_count, format_message_markdown,
+    format_message_markdown_with_mention_ranges, rank_quick_switcher_items,
 };
 
 mod url_preview;
@@ -3953,26 +3953,17 @@ impl MessengerEngine {
         // belonging to locally synced Matrix rooms (preventing double-reporting with Chats).
         struct ParsedRaw {
             node: alkemio_graphql::RawNotificationNode,
-            referenced_rooms: Vec<RoomId>,
-            actor_ids: Vec<Uuid>,
-            target_ids: Vec<Uuid>,
+            refs: NotificationPayloadRefs,
         }
         let mut kept = Vec::new();
         let mut all_ref_ids = Vec::new();
         for node in raw_page.items {
-            let (rooms, actors, targets) = extract_notification_payload_refs(&node.payload);
-            if rooms.iter().any(|r| synced_rooms.contains(r)) {
+            let refs = extract_notification_payload_refs(&node.payload);
+            if refs.rooms.iter().any(|r| synced_rooms.contains(r)) {
                 continue;
             }
-            for &id in actors.iter().chain(targets.iter()) {
-                all_ref_ids.push(id);
-            }
-            kept.push(ParsedRaw {
-                node,
-                referenced_rooms: rooms,
-                actor_ids: actors,
-                target_ids: targets,
-            });
+            all_ref_ids.extend(refs.resolvable_ref_ids());
+            kept.push(ParsedRaw { node, refs });
         }
 
         let resolved = rt
@@ -3984,65 +3975,16 @@ impl MessengerEngine {
         let mut items = Vec::with_capacity(kept.len());
         let mut unread_count = 0u32;
         for entry in kept {
-            let is_read = entry.node.state != "UNREAD";
-            if !is_read {
+            let item = assemble_alkemio_notification_item(
+                entry.node,
+                entry.refs,
+                &resolved,
+                &self.config.homeserver_url,
+            );
+            if !item.is_read {
                 unread_count = unread_count.saturating_add(1);
             }
-            let actor_id = entry.actor_ids.first().copied();
-            let actor_name = actor_id
-                .and_then(|id| resolved.get(&id))
-                .and_then(|r| r.display_name.clone());
-            let target_meta = entry
-                .target_ids
-                .iter()
-                .find_map(|id| resolved.get(id))
-                .or_else(|| actor_id.and_then(|id| resolved.get(&id)));
-            let target_name = target_meta.and_then(|r| r.display_name.clone());
-
-            let browser_url = entry
-                .target_ids
-                .iter()
-                .chain(entry.actor_ids.iter())
-                .find_map(|id| resolved.get(id).and_then(|r| r.url.as_deref()))
-                .and_then(|raw_url| {
-                    resolve_notification_browser_url(raw_url, &self.config.homeserver_url)
-                });
-
-            let title = build_notification_title(
-                &entry.node.kind,
-                actor_name.as_deref(),
-                target_name.as_deref(),
-            );
-            let body = build_notification_body(
-                entry.node.message_text.as_deref(),
-                entry.node.message_media_kind.as_deref(),
-                target_name.as_deref(),
-            );
-            let monogram_seed = actor_name
-                .as_deref()
-                .or(target_name.as_deref())
-                .unwrap_or(&title);
-            let actor_avatar_monogram = compute_avatar_monogram(monogram_seed);
-            let color_seed = actor_id
-                .or_else(|| entry.target_ids.first().copied())
-                .unwrap_or(entry.node.id);
-            let created_at_ms = parse_rfc3339_ms(&entry.node.created_at).unwrap_or(0);
-
-            items.push(AlkemioNotificationItem {
-                id: entry.node.id,
-                category: entry.node.category,
-                kind: entry.node.kind,
-                title,
-                body,
-                actor_name,
-                actor_avatar_mxc: None,
-                actor_avatar_monogram,
-                actor_avatar_color_index: compute_avatar_color_index(&color_seed.to_string()),
-                is_read,
-                created_at_ms,
-                browser_url,
-                referenced_room_ids: entry.referenced_rooms,
-            });
+            items.push(item);
         }
 
         Ok(AlkemioNotificationsPage {
@@ -10839,14 +10781,38 @@ fn is_duplicate_direct_room_error(message: &str) -> bool {
         .contains("direct conversation already exists")
 }
 
-fn extract_notification_payload_refs(
-    payload: &serde_json::Value,
-) -> (Vec<RoomId>, Vec<Uuid>, Vec<Uuid>) {
-    let mut rooms = Vec::new();
-    let mut actors = Vec::new();
-    let mut targets = Vec::new();
+#[derive(Debug, Default, PartialEq, Eq)]
+struct NotificationPayloadRefs {
+    rooms: Vec<RoomId>,
+    actors: Vec<Uuid>,
+    documents: Vec<Uuid>,
+    posts: Vec<Uuid>,
+    spaces: Vec<Uuid>,
+    other_targets: Vec<Uuid>,
+}
+
+impl NotificationPayloadRefs {
+    /// Deterministic entity target order: direct documents -> posts -> spaces -> other targets.
+    fn entity_target_ids(&self) -> impl Iterator<Item = Uuid> + '_ {
+        self.documents
+            .iter()
+            .chain(self.posts.iter())
+            .chain(self.spaces.iter())
+            .chain(self.other_targets.iter())
+            .copied()
+    }
+
+    /// GraphQL `Node` / `readMeta` resolvable UUIDs (excludes Matrix rooms and non-Node
+    /// `messages` / `requests` refs).
+    fn resolvable_ref_ids(&self) -> impl Iterator<Item = Uuid> + '_ {
+        self.actors.iter().copied().chain(self.entity_target_ids())
+    }
+}
+
+fn extract_notification_payload_refs(payload: &serde_json::Value) -> NotificationPayloadRefs {
+    let mut out = NotificationPayloadRefs::default();
     let Some(refs) = payload.get("refs").and_then(|v| v.as_object()) else {
-        return (rooms, actors, targets);
+        return out;
     };
     for (role, val) in refs {
         let mut parsed_ids = Vec::new();
@@ -10860,23 +10826,123 @@ fn extract_notification_payload_refs(
             parsed_ids.push(id);
         }
         let role_lower = role.to_ascii_lowercase();
-        if matches!(
-            role_lower.as_str(),
-            "rooms" | "room" | "conversations" | "conversation"
-        ) {
-            for id in parsed_ids {
-                rooms.push(RoomId(id));
+        match role_lower.as_str() {
+            "rooms" | "room" | "conversations" | "conversation" => {
+                for id in parsed_ids {
+                    out.rooms.push(RoomId(id));
+                }
             }
-        } else if matches!(
-            role_lower.as_str(),
-            "actors" | "actor" | "senders" | "sender" | "authors" | "author" | "users" | "user"
-        ) {
-            actors.extend(parsed_ids);
-        } else {
-            targets.extend(parsed_ids);
+            "actors" | "actor" | "senders" | "sender" | "authors" | "author" | "users" | "user" => {
+                out.actors.extend(parsed_ids);
+            }
+            "documents" | "document" => {
+                out.documents.extend(parsed_ids);
+            }
+            "posts" | "post" => {
+                out.posts.extend(parsed_ids);
+            }
+            "spaces" | "space" => {
+                out.spaces.extend(parsed_ids);
+            }
+            // Non-Node carrier UUIDs on server-go: skip to avoid noisy partial GraphQL errors.
+            "messages" | "message" | "requests" | "request" => {}
+            _ => {
+                out.other_targets.extend(parsed_ids);
+            }
         }
     }
-    (rooms, actors, targets)
+    out
+}
+
+fn default_document_kind_title(kind: DocumentKind) -> &'static str {
+    match kind {
+        DocumentKind::Memo => "Memo",
+        DocumentKind::Whiteboard => "Whiteboard",
+    }
+}
+
+fn assemble_alkemio_notification_item(
+    node: alkemio_graphql::RawNotificationNode,
+    refs: NotificationPayloadRefs,
+    resolved: &HashMap<Uuid, alkemio_graphql::ResolvedNotificationRef>,
+    homeserver_url: &Url,
+) -> AlkemioNotificationItem {
+    let is_read = node.state != "UNREAD";
+    let actor_id = refs.actors.first().copied();
+    let actor_name = actor_id
+        .and_then(|id| resolved.get(&id))
+        .and_then(|r| r.display_name.clone());
+    let target_meta = refs
+        .entity_target_ids()
+        .find_map(|id| resolved.get(&id))
+        .or_else(|| actor_id.and_then(|id| resolved.get(&id)));
+    let target_name = target_meta.and_then(|r| r.display_name.clone());
+
+    let document_target = refs
+        .documents
+        .iter()
+        .chain(refs.posts.iter())
+        .chain(refs.other_targets.iter())
+        .find_map(|id| {
+            let resolved_ref = resolved.get(id)?;
+            let doc = resolved_ref.document.as_ref()?;
+            let title = doc
+                .title
+                .clone()
+                .or_else(|| resolved_ref.display_name.clone())
+                .unwrap_or_else(|| default_document_kind_title(doc.kind).to_string());
+            let url = doc
+                .url
+                .as_deref()
+                .or(resolved_ref.url.as_deref())
+                .and_then(|raw| resolve_notification_browser_url(raw, homeserver_url));
+            Some(NotificationDocumentTarget {
+                id: doc.id,
+                kind: doc.kind,
+                title,
+                url,
+            })
+        });
+
+    let browser_url = refs
+        .entity_target_ids()
+        .chain(refs.actors.iter().copied())
+        .find_map(|id| resolved.get(&id).and_then(|r| r.url.as_deref()))
+        .and_then(|raw_url| resolve_notification_browser_url(raw_url, homeserver_url))
+        .or_else(|| document_target.as_ref().and_then(|d| d.url.clone()));
+
+    let title = build_notification_title(&node.kind, actor_name.as_deref(), target_name.as_deref());
+    let body = build_notification_body(
+        node.message_text.as_deref(),
+        node.message_media_kind.as_deref(),
+        target_name.as_deref(),
+    );
+    let monogram_seed = actor_name
+        .as_deref()
+        .or(target_name.as_deref())
+        .unwrap_or(&title);
+    let actor_avatar_monogram = compute_avatar_monogram(monogram_seed);
+    let color_seed = actor_id
+        .or_else(|| refs.entity_target_ids().next())
+        .unwrap_or(node.id);
+    let created_at_ms = parse_rfc3339_ms(&node.created_at).unwrap_or(0);
+
+    AlkemioNotificationItem {
+        id: node.id,
+        category: node.category,
+        kind: node.kind,
+        title,
+        body,
+        actor_name,
+        actor_avatar_mxc: None,
+        actor_avatar_monogram,
+        actor_avatar_color_index: compute_avatar_color_index(&color_seed.to_string()),
+        is_read,
+        created_at_ms,
+        browser_url,
+        document_target,
+        referenced_room_ids: refs.rooms,
+    }
 }
 
 fn resolve_notification_browser_url(raw_url: &str, homeserver_url: &Url) -> Option<String> {
@@ -11190,18 +11256,34 @@ mod tests {
     fn notification_payload_refs_browser_url_and_rfc3339_parse_cleanly() {
         let room_uuid = Uuid::new_v4();
         let actor_uuid = Uuid::new_v4();
+        let doc_uuid = Uuid::new_v4();
+        let post_uuid = Uuid::new_v4();
         let space_uuid = Uuid::new_v4();
+        let message_uuid = Uuid::new_v4();
+        let request_uuid = Uuid::new_v4();
         let payload = serde_json::json!({
             "refs": {
                 "rooms": [room_uuid.to_string()],
                 "actors": [actor_uuid.to_string()],
-                "spaces": [space_uuid.to_string()]
+                "documents": [doc_uuid.to_string()],
+                "posts": [post_uuid.to_string()],
+                "spaces": [space_uuid.to_string()],
+                "messages": [message_uuid.to_string()],
+                "requests": [request_uuid.to_string()]
             }
         });
-        let (rooms, actors, targets) = extract_notification_payload_refs(&payload);
-        assert_eq!(rooms, vec![RoomId(room_uuid)]);
-        assert_eq!(actors, vec![actor_uuid]);
-        assert_eq!(targets, vec![space_uuid]);
+        let refs = extract_notification_payload_refs(&payload);
+        assert_eq!(refs.rooms, vec![RoomId(room_uuid)]);
+        assert_eq!(refs.actors, vec![actor_uuid]);
+        assert_eq!(refs.documents, vec![doc_uuid]);
+        assert_eq!(refs.posts, vec![post_uuid]);
+        assert_eq!(refs.spaces, vec![space_uuid]);
+        // Non-Node message/request refs are never sent to GraphQL node(id:).
+        let resolvable: Vec<Uuid> = refs.resolvable_ref_ids().collect();
+        assert_eq!(
+            resolvable,
+            vec![actor_uuid, doc_uuid, post_uuid, space_uuid]
+        );
 
         let base = Url::parse("https://alkem.io").unwrap();
         assert_eq!(
@@ -11218,6 +11300,191 @@ mod tests {
         assert_eq!(
             parse_rfc3339_ms("2026-12-19T12:00:00Z"),
             Some(1_797_681_600_000)
+        );
+    }
+
+    #[test]
+    fn assemble_notification_item_attaches_yjs_document_target_with_fallbacks() {
+        use alkemio_domain::DocumentId;
+        use alkemio_graphql::{
+            RawNotificationNode, ResolvedNotificationDocument, ResolvedNotificationRef,
+        };
+
+        let base = Url::parse("https://alkem.io").unwrap();
+        let actor_id = Uuid::new_v4();
+        let space_id = Uuid::new_v4();
+        let comment_room_id = Uuid::new_v4();
+        let msg_id = Uuid::new_v4();
+        let memo_post_id = Uuid::new_v4();
+        let memo_doc_id = Uuid::new_v4();
+        let board_post_id = Uuid::new_v4();
+        let board_doc_id = Uuid::new_v4();
+        let wopi_post_id = Uuid::new_v4();
+
+        let mut resolved = HashMap::new();
+        resolved.insert(
+            actor_id,
+            ResolvedNotificationRef {
+                display_name: Some("Maya Lin".into()),
+                url: Some("/users/maya".into()),
+                type_name: Some("User".into()),
+                document: None,
+            },
+        );
+        resolved.insert(
+            space_id,
+            ResolvedNotificationRef {
+                display_name: Some("Climate Lab".into()),
+                url: Some("/hub/climate-lab".into()),
+                type_name: Some("Space".into()),
+                document: None,
+            },
+        );
+        // Post-wrapped Memo where Document.about & Document.url were null, falling back to readMeta/Post.url.
+        resolved.insert(
+            memo_post_id,
+            ResolvedNotificationRef {
+                display_name: Some("Q4 Roadmap Memo".into()),
+                url: Some("/hub/climate-lab/collaboration/q4-roadmap".into()),
+                type_name: Some("Post".into()),
+                document: Some(ResolvedNotificationDocument {
+                    id: DocumentId(memo_doc_id),
+                    kind: DocumentKind::Memo,
+                    title: None,
+                    url: None,
+                }),
+            },
+        );
+        // Post-wrapped Whiteboard with neither Document.about nor readMeta -> default "Whiteboard" title.
+        resolved.insert(
+            board_post_id,
+            ResolvedNotificationRef {
+                display_name: None,
+                url: Some("/hub/climate-lab/collaboration/arch-board".into()),
+                type_name: Some("Post".into()),
+                document: Some(ResolvedNotificationDocument {
+                    id: DocumentId(board_doc_id),
+                    kind: DocumentKind::Whiteboard,
+                    title: None,
+                    url: Some("/hub/climate-lab/collaboration/arch-board".into()),
+                }),
+            },
+        );
+        // WOPI / non-Yjs Post -> document: None, browser_url preserved.
+        resolved.insert(
+            wopi_post_id,
+            ResolvedNotificationRef {
+                display_name: Some("Budget Sheet".into()),
+                url: Some("/hub/climate-lab/collaboration/budget".into()),
+                type_name: Some("Post".into()),
+                document: None,
+            },
+        );
+
+        // 1) Comment mention on a Memo callout (unsynced Post comments room + messages + posts + spaces)
+        let memo_payload = serde_json::json!({
+            "refs": {
+                "actors": [actor_id.to_string()],
+                "rooms": [comment_room_id.to_string()],
+                "messages": [msg_id.to_string()],
+                "posts": [memo_post_id.to_string()],
+                "spaces": [space_id.to_string()]
+            }
+        });
+        let memo_refs = extract_notification_payload_refs(&memo_payload);
+        assert_eq!(memo_refs.rooms, vec![RoomId(comment_room_id)]);
+        let memo_item = assemble_alkemio_notification_item(
+            RawNotificationNode {
+                id: Uuid::new_v4(),
+                kind: "mention".into(),
+                category: "MESSAGES".into(),
+                payload: memo_payload,
+                state: "UNREAD".into(),
+                created_at: "2026-12-21T02:00:00Z".into(),
+                read_at: None,
+                message_text: Some("Check section 2".into()),
+                message_media_kind: None,
+            },
+            memo_refs,
+            &resolved,
+            &base,
+        );
+        assert_eq!(
+            memo_item.document_target,
+            Some(NotificationDocumentTarget {
+                id: DocumentId(memo_doc_id),
+                kind: DocumentKind::Memo,
+                title: "Q4 Roadmap Memo".into(),
+                url: Some("https://alkem.io/hub/climate-lab/collaboration/q4-roadmap".into()),
+            })
+        );
+        assert_eq!(
+            memo_item.browser_url.as_deref(),
+            Some("https://alkem.io/hub/climate-lab/collaboration/q4-roadmap")
+        );
+
+        // 2) Published Whiteboard callout falls back to "Whiteboard" when display names are absent
+        let board_payload = serde_json::json!({
+            "refs": {
+                "actors": [actor_id.to_string()],
+                "posts": [board_post_id.to_string()],
+                "spaces": [space_id.to_string()]
+            }
+        });
+        let board_item = assemble_alkemio_notification_item(
+            RawNotificationNode {
+                id: Uuid::new_v4(),
+                kind: "post_published".into(),
+                category: "COLLABORATION".into(),
+                payload: board_payload.clone(),
+                state: "READ".into(),
+                created_at: "2026-12-21T02:05:00Z".into(),
+                read_at: Some("2026-12-21T02:06:00Z".into()),
+                message_text: None,
+                message_media_kind: None,
+            },
+            extract_notification_payload_refs(&board_payload),
+            &resolved,
+            &base,
+        );
+        assert_eq!(
+            board_item.document_target,
+            Some(NotificationDocumentTarget {
+                id: DocumentId(board_doc_id),
+                kind: DocumentKind::Whiteboard,
+                title: "Whiteboard".into(),
+                url: Some("https://alkem.io/hub/climate-lab/collaboration/arch-board".into()),
+            })
+        );
+
+        // 3) Non-Yjs / WOPI notification keeps document_target = None and preserves browser_url
+        let wopi_payload = serde_json::json!({
+            "refs": {
+                "actors": [actor_id.to_string()],
+                "posts": [wopi_post_id.to_string()],
+                "spaces": [space_id.to_string()]
+            }
+        });
+        let wopi_item = assemble_alkemio_notification_item(
+            RawNotificationNode {
+                id: Uuid::new_v4(),
+                kind: "space_collaboration_callout_reaction".into(),
+                category: "COLLABORATION".into(),
+                payload: wopi_payload.clone(),
+                state: "UNREAD".into(),
+                created_at: "2026-12-21T02:10:00Z".into(),
+                read_at: None,
+                message_text: None,
+                message_media_kind: None,
+            },
+            extract_notification_payload_refs(&wopi_payload),
+            &resolved,
+            &base,
+        );
+        assert!(wopi_item.document_target.is_none());
+        assert_eq!(
+            wopi_item.browser_url.as_deref(),
+            Some("https://alkem.io/hub/climate-lab/collaboration/budget")
         );
     }
 

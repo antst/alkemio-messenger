@@ -57,6 +57,15 @@ int main() {
     auto unresolvedDocument = client->resolve_document_link("https://example.test/memos/sample");
     assert(!unresolvedDocument.error.has_error && !unresolvedDocument.value.found);
 
+    alkemio::cpp_bridge::CppAlkemioNotificationItem notifSample{};
+    notifSample.has_document_target = true;
+    notifSample.document_id = "00000000-0000-0000-0000-000000000001";
+    notifSample.document_kind = alkemio::cpp_bridge::CppDocumentKind::Memo;
+    notifSample.document_title = "Sample Memo";
+    notifSample.document_url = "https://alkem.io/hub/demo/memos/sample";
+    assert(notifSample.has_document_target &&
+           notifSample.document_kind == alkemio::cpp_bridge::CppDocumentKind::Memo);
+
     client->cancel_login();
     auto wait = std::async(std::launch::async, [&] {
         return client->wait_document_change(*documentEvents.events, 5000);

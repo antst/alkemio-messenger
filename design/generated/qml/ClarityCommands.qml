@@ -36,37 +36,69 @@ QtObject {
     readonly property string chord_closeWindow: "Ctrl+W"
     readonly property string chord_quitApp: "Ctrl+Q"
     readonly property string chord_selectRailSection1To4: "Alt+1..4"
+    readonly property string chord_memoStrikethrough: "Ctrl+Shift+S"
+    readonly property string chord_memoInlineCode: "Ctrl+E"
+    readonly property string chord_memoHighlight: "Ctrl+Shift+H"
+    readonly property string chord_memoLink: "Ctrl+K"
+    readonly property string chord_memoParagraph: "Ctrl+Shift+0"
+    readonly property string chord_memoHeading: "Ctrl+Shift+1..6"
+    readonly property string chord_memoNumberedList: "Ctrl+Shift+7"
+    readonly property string chord_memoBulletList: "Ctrl+Shift+8"
+    readonly property string chord_memoQuote: "Ctrl+Shift+B"
+    readonly property string chord_memoCodeBlock: "Ctrl+Shift+C"
+    readonly property string chord_memoIndent: "Tab"
+    readonly property string chord_memoOutdent: "Shift+Tab"
+    readonly property string chord_memoFind: "Ctrl+F"
+    readonly property string chord_docUndo: "Ctrl+Z"
+    readonly property string chord_docRedo: "Ctrl+Shift+Z|Ctrl+Y"
+    readonly property string chord_docExportPdf: "Ctrl+Shift+E"
 
     readonly property var all: [
-        { id: "quick_switcher", labelKey: "quick_switcher.placeholder", category: "navigation", desktop: "Ctrl+K", macos: "Cmd+K" },
-        { id: "new_chat", labelKey: "chatlist.new_chat", category: "navigation", desktop: "Ctrl+N", macos: "Cmd+N" },
-        { id: "open_settings", labelKey: "settings.title", category: "app", desktop: "Ctrl+,", macos: "Cmd+," },
-        { id: "search_in_chat", labelKey: "header.search_in_chat", category: "navigation", desktop: "Ctrl+F", macos: "Cmd+F" },
-        { id: "search_everywhere", labelKey: "chatlist.search_placeholder", category: "navigation", desktop: "Ctrl+Shift+F", macos: "Cmd+Shift+F" },
-        { id: "select_folder_1_to_9", labelKey: "settings.tab_folders", category: "folders", desktop: "Ctrl+1..9", macos: "Cmd+1..9" },
-        { id: "next_folder", labelKey: "settings.tab_folders", category: "folders", desktop: "Ctrl+Tab", macos: "Ctrl+Tab" },
-        { id: "previous_folder", labelKey: "settings.tab_folders", category: "folders", desktop: "Ctrl+Shift+Tab", macos: "Ctrl+Shift+Tab" },
-        { id: "next_chat", labelKey: "nav.chats", category: "navigation", desktop: "Alt+Down", macos: "Option+Down" },
-        { id: "previous_chat", labelKey: "nav.chats", category: "navigation", desktop: "Alt+Up", macos: "Option+Up" },
-        { id: "next_unread_chat", labelKey: "filter.unread", category: "navigation", desktop: "Alt+Shift+Down", macos: "Option+Shift+Down" },
-        { id: "previous_unread_chat", labelKey: "filter.unread", category: "navigation", desktop: "Alt+Shift+Up", macos: "Option+Shift+Up" },
-        { id: "toggle_chat_info", labelKey: "header.chat_info", category: "navigation", desktop: "Ctrl+Shift+I", macos: "Cmd+Shift+I" },
-        { id: "send_message", labelKey: "composer.placeholder_chat", category: "composer", desktop: "Enter|Ctrl+Enter", macos: "Return|Cmd+Return" },
-        { id: "insert_newline", labelKey: "composer.placeholder_chat", category: "composer", desktop: "Shift+Enter", macos: "Shift+Return" },
-        { id: "format_bold", labelKey: "composer.placeholder_chat", category: "formatting", desktop: "Ctrl+B", macos: "Cmd+B" },
-        { id: "format_italic", labelKey: "composer.placeholder_chat", category: "formatting", desktop: "Ctrl+I", macos: "Cmd+I" },
-        { id: "format_underline", labelKey: "composer.placeholder_chat", category: "formatting", desktop: "Ctrl+U", macos: "Cmd+U" },
-        { id: "format_link", labelKey: "composer.placeholder_chat", category: "formatting", desktop: "Ctrl+Shift+K", macos: "Cmd+Shift+K" },
-        { id: "edit_last_message", labelKey: "timeline.edit_message", category: "composer", desktop: "Up", macos: "Up" },
-        { id: "cancel_action", labelKey: "signin.cancel", category: "general", desktop: "Escape", macos: "Escape" },
-        { id: "toggle_mute_mic", labelKey: "header.voice_call", category: "calls", desktop: "Ctrl+D", macos: "Cmd+D" },
-        { id: "toggle_camera", labelKey: "header.video_call", category: "calls", desktop: "Ctrl+E", macos: "Cmd+E" },
-        { id: "lightbox_zoom_in", labelKey: "inspector.shared_media", category: "lightbox", desktop: "Ctrl++", macos: "Cmd++" },
-        { id: "lightbox_zoom_out", labelKey: "inspector.shared_media", category: "lightbox", desktop: "Ctrl+-", macos: "Cmd+-" },
-        { id: "lightbox_zoom_fit", labelKey: "inspector.shared_media", category: "lightbox", desktop: "Ctrl+0", macos: "Cmd+0" },
-        { id: "lightbox_zoom_100", labelKey: "inspector.shared_media", category: "lightbox", desktop: "Ctrl+1", macos: "Cmd+1" },
-        { id: "close_window", labelKey: "inspector.close", category: "app", desktop: "Ctrl+W", macos: "Cmd+W" },
-        { id: "quit_app", labelKey: "app.name", category: "app", desktop: "Ctrl+Q", macos: "Cmd+Q" },
-        { id: "select_rail_section_1_to_4", labelKey: "nav.chats", category: "navigation", desktop: "Alt+1..4", macos: "Option+Cmd+1..4" },
+        { id: "quick_switcher", labelKey: "quick_switcher.placeholder", category: "navigation", desktop: "Ctrl+K", macos: "Cmd+K", scope: "app" },
+        { id: "new_chat", labelKey: "chatlist.new_chat", category: "navigation", desktop: "Ctrl+N", macos: "Cmd+N", scope: "app" },
+        { id: "open_settings", labelKey: "settings.title", category: "app", desktop: "Ctrl+,", macos: "Cmd+,", scope: "app" },
+        { id: "search_in_chat", labelKey: "header.search_in_chat", category: "navigation", desktop: "Ctrl+F", macos: "Cmd+F", scope: "app" },
+        { id: "search_everywhere", labelKey: "chatlist.search_placeholder", category: "navigation", desktop: "Ctrl+Shift+F", macos: "Cmd+Shift+F", scope: "app" },
+        { id: "select_folder_1_to_9", labelKey: "settings.tab_folders", category: "folders", desktop: "Ctrl+1..9", macos: "Cmd+1..9", scope: "app" },
+        { id: "next_folder", labelKey: "settings.tab_folders", category: "folders", desktop: "Ctrl+Tab", macos: "Ctrl+Tab", scope: "app" },
+        { id: "previous_folder", labelKey: "settings.tab_folders", category: "folders", desktop: "Ctrl+Shift+Tab", macos: "Ctrl+Shift+Tab", scope: "app" },
+        { id: "next_chat", labelKey: "nav.chats", category: "navigation", desktop: "Alt+Down", macos: "Option+Down", scope: "app" },
+        { id: "previous_chat", labelKey: "nav.chats", category: "navigation", desktop: "Alt+Up", macos: "Option+Up", scope: "app" },
+        { id: "next_unread_chat", labelKey: "filter.unread", category: "navigation", desktop: "Alt+Shift+Down", macos: "Option+Shift+Down", scope: "app" },
+        { id: "previous_unread_chat", labelKey: "filter.unread", category: "navigation", desktop: "Alt+Shift+Up", macos: "Option+Shift+Up", scope: "app" },
+        { id: "toggle_chat_info", labelKey: "header.chat_info", category: "navigation", desktop: "Ctrl+Shift+I", macos: "Cmd+Shift+I", scope: "app" },
+        { id: "send_message", labelKey: "composer.placeholder_chat", category: "composer", desktop: "Enter|Ctrl+Enter", macos: "Return|Cmd+Return", scope: "app" },
+        { id: "insert_newline", labelKey: "composer.placeholder_chat", category: "composer", desktop: "Shift+Enter", macos: "Shift+Return", scope: "app" },
+        { id: "format_bold", labelKey: "composer.placeholder_chat", category: "formatting", desktop: "Ctrl+B", macos: "Cmd+B", scope: "app" },
+        { id: "format_italic", labelKey: "composer.placeholder_chat", category: "formatting", desktop: "Ctrl+I", macos: "Cmd+I", scope: "app" },
+        { id: "format_underline", labelKey: "composer.placeholder_chat", category: "formatting", desktop: "Ctrl+U", macos: "Cmd+U", scope: "app" },
+        { id: "format_link", labelKey: "composer.placeholder_chat", category: "formatting", desktop: "Ctrl+Shift+K", macos: "Cmd+Shift+K", scope: "app" },
+        { id: "edit_last_message", labelKey: "timeline.edit_message", category: "composer", desktop: "Up", macos: "Up", scope: "app" },
+        { id: "cancel_action", labelKey: "signin.cancel", category: "general", desktop: "Escape", macos: "Escape", scope: "app" },
+        { id: "toggle_mute_mic", labelKey: "header.voice_call", category: "calls", desktop: "Ctrl+D", macos: "Cmd+D", scope: "app" },
+        { id: "toggle_camera", labelKey: "header.video_call", category: "calls", desktop: "Ctrl+E", macos: "Cmd+E", scope: "app" },
+        { id: "lightbox_zoom_in", labelKey: "inspector.shared_media", category: "lightbox", desktop: "Ctrl++", macos: "Cmd++", scope: "app" },
+        { id: "lightbox_zoom_out", labelKey: "inspector.shared_media", category: "lightbox", desktop: "Ctrl+-", macos: "Cmd+-", scope: "app" },
+        { id: "lightbox_zoom_fit", labelKey: "inspector.shared_media", category: "lightbox", desktop: "Ctrl+0", macos: "Cmd+0", scope: "app" },
+        { id: "lightbox_zoom_100", labelKey: "inspector.shared_media", category: "lightbox", desktop: "Ctrl+1", macos: "Cmd+1", scope: "app" },
+        { id: "close_window", labelKey: "inspector.close", category: "app", desktop: "Ctrl+W", macos: "Cmd+W", scope: "app" },
+        { id: "quit_app", labelKey: "app.name", category: "app", desktop: "Ctrl+Q", macos: "Cmd+Q", scope: "app" },
+        { id: "select_rail_section_1_to_4", labelKey: "nav.chats", category: "navigation", desktop: "Alt+1..4", macos: "Option+Cmd+1..4", scope: "app" },
+        { id: "memo_strikethrough", labelKey: "memo.strikethrough", category: "memo", desktop: "Ctrl+Shift+S", macos: "Cmd+Shift+S", scope: "memo" },
+        { id: "memo_inline_code", labelKey: "memo.inline_code", category: "memo", desktop: "Ctrl+E", macos: "Cmd+E", scope: "memo" },
+        { id: "memo_highlight", labelKey: "memo.highlight", category: "memo", desktop: "Ctrl+Shift+H", macos: "Cmd+Shift+H", scope: "memo" },
+        { id: "memo_link", labelKey: "memo.link", category: "memo", desktop: "Ctrl+K", macos: "Cmd+K", scope: "memo" },
+        { id: "memo_paragraph", labelKey: "memo.style_text", category: "memo", desktop: "Ctrl+Shift+0", macos: "Cmd+Option+0", scope: "memo" },
+        { id: "memo_heading", labelKey: "memo.heading", category: "memo", desktop: "Ctrl+Shift+1..6", macos: "Cmd+Option+1..6", scope: "memo" },
+        { id: "memo_numbered_list", labelKey: "memo.numbered_list", category: "memo", desktop: "Ctrl+Shift+7", macos: "Cmd+Shift+7", scope: "memo" },
+        { id: "memo_bullet_list", labelKey: "memo.bullet_list", category: "memo", desktop: "Ctrl+Shift+8", macos: "Cmd+Shift+8", scope: "memo" },
+        { id: "memo_quote", labelKey: "memo.quote", category: "memo", desktop: "Ctrl+Shift+B", macos: "Cmd+Shift+B", scope: "memo" },
+        { id: "memo_code_block", labelKey: "memo.code_block", category: "memo", desktop: "Ctrl+Shift+C", macos: "Cmd+Option+C", scope: "memo" },
+        { id: "memo_indent", labelKey: "memo.indent", category: "memo", desktop: "Tab", macos: "Tab", scope: "memo" },
+        { id: "memo_outdent", labelKey: "memo.outdent", category: "memo", desktop: "Shift+Tab", macos: "Shift+Tab", scope: "memo" },
+        { id: "memo_find", labelKey: "memo.find", category: "memo", desktop: "Ctrl+F", macos: "Cmd+F", scope: "memo" },
+        { id: "doc_undo", labelKey: "doc.undo", category: "document", desktop: "Ctrl+Z", macos: "Cmd+Z", scope: "memo" },
+        { id: "doc_redo", labelKey: "doc.redo", category: "document", desktop: "Ctrl+Shift+Z|Ctrl+Y", macos: "Cmd+Shift+Z", scope: "memo" },
+        { id: "doc_export_pdf", labelKey: "doc.export_pdf", category: "document", desktop: "Ctrl+Shift+E", macos: "Cmd+Shift+E", scope: "memo" },
     ]
 }

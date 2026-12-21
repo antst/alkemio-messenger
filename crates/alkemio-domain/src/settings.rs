@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 use url::Url;
 use uuid::Uuid;
 
-use crate::{BadgeSummary, RoomId, RoomKind};
+use crate::{BadgeSummary, DocumentId, DocumentKind, RoomId, RoomKind};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SendKeyBehavior {
@@ -245,6 +245,16 @@ pub fn evaluate_message_notification(input: &NotificationPolicyInput<'_>) -> Not
     }
 }
 
+/// Native Alkemio collaborative document (Memo or Whiteboard) resolved from a notification's
+/// `payload.refs` (`Document` or `Post.content` `DocumentContent`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NotificationDocumentTarget {
+    pub id: DocumentId,
+    pub kind: DocumentKind,
+    pub title: String,
+    pub url: Option<String>,
+}
+
 /// Non-chat Alkemio in-app notification item resolved from GraphQL `Notification.payload.refs`
 /// (with any notification tied to a locally synced Matrix room deduplicated out).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -262,6 +272,10 @@ pub struct AlkemioNotificationItem {
     pub created_at_ms: i64,
     /// Validated `https://` (or local `http://`) Alkemio web URL opened in the default browser.
     pub browser_url: Option<String>,
+    /// Native Yjs Memo or Whiteboard target when this notification references a readable
+    /// collaborative document (`engine == "yjs"`, `RICHTEXT` or `EXCALIDRAW`).
+    #[serde(default)]
+    pub document_target: Option<NotificationDocumentTarget>,
     /// Referenced Matrix room UUIDs (used to deduplicate notifications already shown in Chats).
     #[serde(default)]
     pub referenced_room_ids: Vec<RoomId>,
