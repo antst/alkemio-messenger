@@ -1,0 +1,459 @@
+import AlkemioFFI
+import SwiftUI
+
+#if os(macOS)
+import AppKit
+#else
+import UIKit
+#endif
+
+/// Column 3 Master-Detail Activity Canvas (`ADR-0016` / `WP-UX2`).
+///
+/// Renders either:
+/// - A calm empty state when no notification is selected (with unread summary + "Mark all read"), or
+/// - A typed Clarity detail card (`680 pt` max measure, `surfaceRaised` / `r10` / hairline border)
+///   with full title, selectable body, actor metadata, read/unread toggle (`M`), copy link, and
+///   target-aware primary CTA (`Open Memo`, `Open Whiteboard`, `Open Chat`, or `Open in Browser`).
+///
+/// Invariant: Memos ALWAYS open in their own pop-out window (macOS) or full-screen editor
+/// (iOS/iPadOS) — never embedded inside Column 3.
+public struct ActivityDetailCanvasView: View {
+    @Bindable var store: MessengerStore
+    private let explicitNotificationId: String?
+
+    @Environment(\.openURL) private var openURL
+    @State private var copiedLinkFeedback: Bool = false
+
+    public init(store: MessengerStore, notificationId: String? = nil) {
+        self.store = store
+        self.explicitNotificationId = notificationId
+    }
+
+    private var activeId: String? {
+        explicitNotificationId ?? store.selectedNotificationId
+    }
+
+    private var selectedItem: FfiAlkemioNotificationItem? {
+        guard let id = activeId else { return nil }
+        return store.alkemioNotifications.first(where: { $0.id == id })
+    }
+
+    public var body: some View {
+        VStack(spacing: 0) {
+            if let item = selectedItem {
+                detailHeader(for: item)
+                Rectangle()
+                    .fill(ClarityTokens.Colors.separator)
+                    .frame(height: 1)
+                detailBody(for: item)
+            } else {
+                emptyCanvas
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(ClarityTokens.Colors.surfaceCanvas)
+    }
+
+    // MARK: - Empty Canvas (No Selection / All Caught Up)
+
+    private var emptyCanvas: some View {
+        VStack(spacing: ClarityTokens.Space.s12) {
+            Spacer()
+
+            ZStack {
+                Circle()
+                    .fill(ClarityTokens.Colors.surfaceRaised)
+                    .frame(width: 56, height: 56)
+                ClarityIconView(.navActivity, size: 24, lineWidth: 1.6)
+                    .foregroundStyle(ClarityTokens.Colors.accent)
+            }
+
+            if store.alkemioNotifications.isEmpty {
+                Text(ClarityStrings.feedEmptyTitle)
+                    .font(ClarityTokens.Typography.title.font)
+                    .foregroundStyle(ClarityTokens.Colors.textPrimary)
+                Text(ClarityStrings.feedEmptyBody)
+                    .font(ClarityTokens.Typography.secondary.font)
+                    .foregroundStyle(ClarityTokens.Colors.textSecondary)
+                    .multilineTextAlignment(.center)
+                    .frame(maxWidth: 360)
+            } else {
+                Text(ClarityStrings.feedSelectTitle)
+                    .font(ClarityTokens.Typography.title.font)
+                    .foregroundStyle(ClarityTokens.Colors.textPrimary)
+                Text(ClarityStrings.feedSelectBody)
+                    .font(ClarityTokens.Typography.secondary.font)
+                    .foregroundStyle(ClarityTokens.Colors.textSecondary)
+                    .multilineTextAlignment(.center)
+                    .frame(maxWidth: 380)
+
+                if store.alkemioNotificationsUnreadCount > 0 {
+                    let count = store.alkemioNotificationsUnreadCount
+                    let countLabel = count == 1
+                        ? ClarityStrings.feedUnreadCountOne
+                        : ClarityStrings.feedUnreadCountMany.replacingOccurrences(of: "{count}", with: "\(count)")
+
+                    HStack(spacing: ClarityTokens.Space.s12) {
+                        Text(countLabel)
+                            .font(ClarityTokens.Typography.caption.font.weight(.medium))
+                            .foregroundStyle(ClarityTokens.Colors.textSecondary)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                            .background(ClarityTokens.Colors.surfaceRaised, in: Capsule(style: .circular))
+                            .overlay(
+                                Capsule(style: .circular)
+                                    .strokeBorder(ClarityTokens.Colors.separator, lineWidth: 1)
+                            )
+
+                        Button {
+                            Task { await store.markAllAlkemioNotificationsRead() }
+                        } label: {
+                            Text(ClarityStrings.feedMarkAllRead)
+                                .font(ClarityTokens.Typography.caption.font.weight(.semibold))
+                                .foregroundStyle(ClarityTokens.Colors.textOnAccent)
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 6)
+                                .background(
+                                    ClarityTokens.Colors.accent,
+                                    in: RoundedRectangle(cornerRadius: ClarityTokens.Radius.r6, style: .continuous)
+                                )
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    .padding(.top, ClarityTokens.Space.s8)
+                }
+            }
+
+            Spacer()
+        }
+        .padding(ClarityTokens.Space.s24)
+        .frame(maxWidth: ClarityTokens.Layout.textMeasure)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    // MARK: - 52 pt Detail Header
+
+    private func detailHeader(for item: FfiAlkemioNotificationItem) -> some View {
+        HStack(spacing: ClarityTokens.Space.s8) {
+            kindBadge(for: item)
+            readStatusPill(isRead: item.isRead)
+
+            Spacer(minLength: 8)
+
+            Button {
+                Task { await store.toggleAlkemioNotificationRead(id: item.id) }
+            } label: {
+                HStack(spacing: 5) {
+                    ClarityIconView(item.isRead ? .navActivity : .actionCheck, size: 13.5, lineWidth: 1.75)
+                    Text(item.isRead ? ClarityStrings.feedMarkUnread : ClarityStrings.feedMarkRead)
+                        .font(ClarityTokens.Typography.caption.font.weight(.medium))
+                }
+                .foregroundStyle(ClarityTokens.Colors.textSecondary)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .background(
+                    ClarityTokens.Colors.surfaceRaised,
+                    in: RoundedRectangle(cornerRadius: ClarityTokens.Radius.r6, style: .continuous)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: ClarityTokens.Radius.r6, style: .continuous)
+                        .strokeBorder(ClarityTokens.Colors.separator, lineWidth: 1)
+                )
+            }
+            .buttonStyle(.plain)
+            .help(item.isRead ? ClarityStrings.feedMarkUnread : ClarityStrings.feedMarkRead)
+
+            if let url = resolvedUrl(for: item) {
+                Button {
+                    copyLink(url.absoluteString)
+                } label: {
+                    HStack(spacing: 5) {
+                        ClarityIconView(copiedLinkFeedback ? .actionCheck : .messageLink, size: 13.5, lineWidth: 1.75)
+                        Text(copiedLinkFeedback ? "Copied" : ClarityStrings.feedCopyLink)
+                            .font(ClarityTokens.Typography.caption.font.weight(.medium))
+                    }
+                    .foregroundStyle(
+                        copiedLinkFeedback ? ClarityTokens.Colors.accent : ClarityTokens.Colors.textSecondary
+                    )
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(
+                        ClarityTokens.Colors.surfaceRaised,
+                        in: RoundedRectangle(cornerRadius: ClarityTokens.Radius.r6, style: .continuous)
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: ClarityTokens.Radius.r6, style: .continuous)
+                            .strokeBorder(ClarityTokens.Colors.separator, lineWidth: 1)
+                    )
+                }
+                .buttonStyle(.plain)
+                .help(ClarityStrings.feedCopyLink)
+            }
+        }
+        .padding(.horizontal, ClarityTokens.Space.s20)
+        .frame(height: ClarityTokens.Layout.headerHeight)
+        .background(ClarityTokens.Colors.surfaceCanvas)
+    }
+
+    // MARK: - Detail Card (680 pt Centered Measure)
+
+    private func detailBody(for item: FfiAlkemioNotificationItem) -> some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: ClarityTokens.Space.s16) {
+                VStack(alignment: .leading, spacing: ClarityTokens.Space.s16) {
+                    // Actor header
+                    HStack(spacing: ClarityTokens.Space.s12) {
+                        AvatarView(
+                            monogram: item.actorAvatarMonogram,
+                            colorIndex: item.actorAvatarColorIndex,
+                            avatarMxc: item.actorAvatarMxc,
+                            size: 42,
+                            store: store
+                        )
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(item.actorName ?? item.title)
+                                .font(ClarityTokens.Typography.rowTitle.font.weight(.semibold))
+                                .foregroundStyle(ClarityTokens.Colors.textPrimary)
+                            Text(formatFullTimestamp(item.createdAtMs))
+                                .font(ClarityTokens.Typography.caption.font)
+                                .foregroundStyle(ClarityTokens.Colors.textSecondary)
+                        }
+                        Spacer()
+                    }
+
+                    // Full notification title
+                    Text(item.title)
+                        .font(ClarityTokens.Typography.title.font)
+                        .foregroundStyle(ClarityTokens.Colors.textPrimary)
+                        .textSelection(.enabled)
+                        .fixedSize(horizontal: false, vertical: true)
+
+                    // Full body excerpt
+                    if !item.body.isEmpty {
+                        Text(item.body)
+                            .font(ClarityTokens.Typography.body.font)
+                            .foregroundStyle(ClarityTokens.Colors.textSecondary)
+                            .textSelection(.enabled)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+
+                    Rectangle()
+                        .fill(ClarityTokens.Colors.separator)
+                        .frame(height: 1)
+
+                    // Typed CTA row
+                    actionRow(for: item)
+
+                    if let hint = browserHint(for: item) {
+                        Text(hint)
+                            .font(ClarityTokens.Typography.caption.font)
+                            .foregroundStyle(ClarityTokens.Colors.textSecondary)
+                    }
+                }
+                .padding(ClarityTokens.Space.s20)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(
+                    ClarityTokens.Colors.surfaceRaised,
+                    in: RoundedRectangle(cornerRadius: ClarityTokens.Radius.r10, style: .continuous)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: ClarityTokens.Radius.r10, style: .continuous)
+                        .strokeBorder(ClarityTokens.Colors.separator, lineWidth: 1)
+                )
+            }
+            .frame(maxWidth: ClarityTokens.Layout.textMeasure, alignment: .leading)
+            .padding(.horizontal, ClarityTokens.Space.s24)
+            .padding(.vertical, ClarityTokens.Space.s24)
+            .frame(maxWidth: .infinity)
+        }
+    }
+
+    @ViewBuilder
+    private func actionRow(for item: FfiAlkemioNotificationItem) -> some View {
+        HStack(spacing: ClarityTokens.Space.s12) {
+            if let target = item.documentTarget, target.kind == .memo {
+                primaryActionButton(title: ClarityStrings.feedOpenMemo, icon: .docMemo) {
+                    store.openNotificationTarget(
+                        item,
+                        openInBrowser: { openURL($0) },
+                        forceBrowser: false
+                    )
+                }
+                if let url = resolvedUrl(for: item) {
+                    secondaryActionButton(title: ClarityStrings.feedOpenInBrowserAction, icon: .messageExternalLink) {
+                        Task { await store.markAlkemioNotificationRead(id: item.id) }
+                        openURL(url)
+                    }
+                }
+            } else if let target = item.documentTarget, target.kind == .whiteboard {
+                primaryActionButton(title: ClarityStrings.feedOpenWhiteboard, icon: .docWhiteboard) {
+                    store.openNotificationTarget(
+                        item,
+                        openInBrowser: { openURL($0) },
+                        forceBrowser: false
+                    )
+                }
+            } else if store.matchedChatRoomId(for: item) != nil {
+                primaryActionButton(title: ClarityStrings.feedOpenChat, icon: .navChats) {
+                    store.openNotificationTarget(
+                        item,
+                        openInBrowser: { openURL($0) },
+                        forceBrowser: false
+                    )
+                }
+            } else if let url = resolvedUrl(for: item) {
+                primaryActionButton(title: ClarityStrings.feedOpenInBrowserAction, icon: .messageExternalLink) {
+                    Task { await store.markAlkemioNotificationRead(id: item.id) }
+                    openURL(url)
+                }
+            }
+            Spacer(minLength: 0)
+        }
+    }
+
+    private func primaryActionButton(
+        title: String,
+        icon: ClarityIcon,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            HStack(spacing: 6) {
+                ClarityIconView(icon, size: 15, lineWidth: 1.85)
+                Text(title)
+                    .font(ClarityTokens.Typography.secondary.font.weight(.semibold))
+            }
+            .foregroundStyle(ClarityTokens.Colors.textOnAccent)
+            .padding(.horizontal, 14)
+            .padding(.vertical, 8)
+            .background(
+                ClarityTokens.Colors.accent,
+                in: RoundedRectangle(cornerRadius: ClarityTokens.Radius.r6, style: .continuous)
+            )
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func secondaryActionButton(
+        title: String,
+        icon: ClarityIcon,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            HStack(spacing: 6) {
+                ClarityIconView(icon, size: 14, lineWidth: 1.75)
+                Text(title)
+                    .font(ClarityTokens.Typography.secondary.font.weight(.medium))
+            }
+            .foregroundStyle(ClarityTokens.Colors.textPrimary)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+            .background(
+                ClarityTokens.Colors.surfaceCanvas,
+                in: RoundedRectangle(cornerRadius: ClarityTokens.Radius.r6, style: .continuous)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: ClarityTokens.Radius.r6, style: .continuous)
+                    .strokeBorder(ClarityTokens.Colors.separator, lineWidth: 1)
+            )
+        }
+        .buttonStyle(.plain)
+    }
+
+    // MARK: - Kind & Status Helpers
+
+    private func kindBadge(for item: FfiAlkemioNotificationItem) -> some View {
+        let (icon, label): (ClarityIcon, String) = Self.kindPresentation(for: item)
+        return HStack(spacing: 5) {
+            ClarityIconView(icon, size: 13, lineWidth: 1.75)
+            Text(label)
+                .font(ClarityTokens.Typography.badge.font.weight(.semibold))
+        }
+        .foregroundStyle(ClarityTokens.Colors.accent)
+        .padding(.horizontal, 9)
+        .padding(.vertical, 4)
+        .background(ClarityTokens.Colors.surfaceSelected, in: Capsule(style: .circular))
+    }
+
+    private func readStatusPill(isRead: Bool) -> some View {
+        HStack(spacing: 5) {
+            Circle()
+                .fill(isRead ? ClarityTokens.Colors.textTertiary : ClarityTokens.Colors.accent)
+                .frame(width: 6, height: 6)
+            Text(isRead ? ClarityStrings.feedStatusRead : ClarityStrings.feedStatusUnread)
+                .font(ClarityTokens.Typography.badge.font.weight(.medium))
+        }
+        .foregroundStyle(isRead ? ClarityTokens.Colors.textSecondary : ClarityTokens.Colors.textPrimary)
+        .padding(.horizontal, 9)
+        .padding(.vertical, 4)
+        .background(ClarityTokens.Colors.surfaceRaised, in: Capsule(style: .circular))
+        .overlay(
+            Capsule(style: .circular)
+                .strokeBorder(ClarityTokens.Colors.separator, lineWidth: 1)
+        )
+    }
+
+    public static func kindPresentation(for item: FfiAlkemioNotificationItem) -> (ClarityIcon, String) {
+        if let target = item.documentTarget {
+            switch target.kind {
+            case .memo: return (.docMemo, ClarityStrings.feedKindMemo)
+            case .whiteboard: return (.docWhiteboard, ClarityStrings.feedKindWhiteboard)
+            }
+        }
+        let upper = "\(item.category) \(item.kind)".uppercased()
+        if upper.contains("INVIT") {
+            return (.peopleUserPlus, ClarityStrings.feedKindInvitation)
+        }
+        if upper.contains("MENTION") {
+            return (.navActivity, ClarityStrings.feedKindMention)
+        }
+        if upper.contains("SPACE") || upper.contains("CHALLENGE") || upper.contains("HUB") {
+            return (.navSpaces, ClarityStrings.feedKindSpace)
+        }
+        return (.navActivity, ClarityStrings.feedKindUpdate)
+    }
+
+    private func browserHint(for item: FfiAlkemioNotificationItem) -> String? {
+        if let target = item.documentTarget {
+            return target.kind == .whiteboard ? ClarityStrings.feedWhiteboardBrowserHint : nil
+        }
+        if store.matchedChatRoomId(for: item) != nil {
+            return nil
+        }
+        return resolvedUrl(for: item) != nil ? ClarityStrings.feedSpaceBrowserHint : nil
+    }
+
+    private func resolvedUrl(for item: FfiAlkemioNotificationItem) -> URL? {
+        guard let raw = item.documentTarget?.url ?? item.browserUrl,
+              let url = URL(string: raw),
+              let scheme = url.scheme?.lowercased(),
+              scheme == "https" || scheme == "http"
+        else { return nil }
+        return url
+    }
+
+    private func copyLink(_ text: String) {
+        #if os(macOS)
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(text, forType: .string)
+        #else
+        UIPasteboard.general.string = text
+        #endif
+        copiedLinkFeedback = true
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 1_500_000_000)
+            copiedLinkFeedback = false
+        }
+    }
+
+    private func formatFullTimestamp(_ epochMs: Int64) -> String {
+        let date = Date(timeIntervalSince1970: TimeInterval(epochMs) / 1000.0)
+        return Self.fullDateFormatter.string(from: date)
+    }
+
+    private static let fullDateFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.dateStyle = .medium
+        f.timeStyle = .short
+        return f
+    }()
+}

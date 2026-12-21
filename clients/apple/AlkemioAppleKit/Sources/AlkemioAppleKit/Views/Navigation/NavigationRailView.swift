@@ -25,28 +25,21 @@ public struct NavigationRailView: View {
             ForEach(store.featureFlags.visibleSections) { section in
                 railSectionButton(
                     section: section,
-                    isSelected: !store.showAlkemioNotificationsFeed && store.selectedNavSection == section,
+                    isSelected: !store.isActivitySectionActive && store.selectedNavSection == section,
                     badgeCount: section == .chats ? railUnreadCount : 0
                 ) {
-                    store.showAlkemioNotificationsFeed = false
-                    store.selectedNavSection = section
-                    if section == .spaces {
-                        store.loadHierarchyScope(scopeId: nil)
-                    }
+                    store.selectNavSection(section)
                 }
             }
 
-            // Alkemio In-App Notifications Feed trigger (`WP-UI4`)
+            // Alkemio Activity section trigger (`WP-UI4` + `ADR-0016` section-owned Column 3)
             railIconButton(
                 icon: .navActivity,
-                title: ClarityStrings.feedTitle,
-                isSelected: store.showAlkemioNotificationsFeed,
+                title: ClarityStrings.navActivity,
+                isSelected: store.isActivitySectionActive,
                 badgeCount: store.alkemioNotificationsUnreadCount
             ) {
-                store.showAlkemioNotificationsFeed.toggle()
-                if store.showAlkemioNotificationsFeed {
-                    Task { await store.loadAlkemioNotifications(reset: true) }
-                }
+                store.selectNavSection(.activity)
             }
 
             Spacer()

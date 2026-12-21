@@ -13,6 +13,7 @@ import AppKit
 public struct MessengerShellView: View {
     @Bindable var store: MessengerStore
 
+    @Environment(\.openURL) private var openURL
     @AppStorage("alkemio.clarity.sidebarWidth")
     private var persistedSidebarWidth: Double = Double(ClarityTokens.Layout.sidebarDefaultWidth)
     @State private var sidebarWidth: CGFloat = ClarityTokens.Layout.sidebarDefaultWidth
@@ -174,20 +175,34 @@ public struct MessengerShellView: View {
                     if store.callSurfaceMode == .stage {
                         CallStageView(store: store)
                             .frame(minWidth: 400, maxWidth: .infinity, maxHeight: .infinity)
-                    } else {
-                        if store.showAlkemioNotificationsFeed {
-                            AlkemioNotificationsFeedView(store: store)
-                            Rectangle().fill(ClarityTokens.Colors.separator).frame(width: 1)
-                        } else {
-                            sidebarForCurrentSection
-                                .frame(width: sidebarWidth)
+                    } else if store.isActivitySectionActive {
+                        // ADR-0016: Activity owns both Column 2 (feed) and Column 3 (detail canvas) —
+                        // switching from Chats to Activity never leaves a stale chat timeline visible.
+                        AlkemioNotificationsFeedView(
+                            store: store,
+                            showCloseButton: false,
+                            isCompactPhone: false
+                        )
+                        .frame(width: sidebarWidth)
 
-                            ClarityPaneResizeHandle(
-                                width: $sidebarWidth,
-                                range: 240...360,
-                                direction: 1
-                            )
-                        }
+                        ClarityPaneResizeHandle(
+                            width: $sidebarWidth,
+                            range: 240...360,
+                            direction: 1
+                        )
+
+                        ActivityDetailCanvasView(store: store)
+                            .frame(minWidth: 400, maxWidth: .infinity, maxHeight: .infinity)
+                            .background(ClarityTokens.Colors.surfaceCanvas)
+                    } else {
+                        sidebarForCurrentSection
+                            .frame(width: sidebarWidth)
+
+                        ClarityPaneResizeHandle(
+                            width: $sidebarWidth,
+                            range: 240...360,
+                            direction: 1
+                        )
 
                         TimelineView(store: store)
                             .frame(minWidth: 400, maxWidth: .infinity, maxHeight: .infinity)
@@ -215,9 +230,84 @@ public struct MessengerShellView: View {
             }
         }
         .background(ClarityTokens.Colors.surfaceCanvas)
+        .background {
+            if store.isActivitySectionActive {
+                activityKeyboardTriageTriggers
+            }
+        }
         .environment(\.openURL, OpenURLAction { url in
             store.handleInAppURL(url) ? .handled : .systemAction
         })
+    }
+
+    /// `scope: "activity"` keyboard triage shortcuts (`ADR-0016` / `AlkemioCommands.swift`).
+    /// Guarded on macOS so typing in any active text field is never intercepted.
+    private var activityKeyboardTriageTriggers: some View {
+        Group {
+            Button("") {
+                guard !isTextInputFocused else { return }
+                store.selectNextNotification()
+            }
+            .keyboardShortcut(.downArrow, modifiers: [])
+
+            Button("") {
+                guard !isTextInputFocused else { return }
+                store.selectNextNotification()
+            }
+            .keyboardShortcut("j", modifiers: [])
+
+            Button("") {
+                guard !isTextInputFocused else { return }
+                store.selectPreviousNotification()
+            }
+            .keyboardShortcut(.upArrow, modifiers: [])
+
+            Button("") {
+                guard !isTextInputFocused else { return }
+                store.selectPreviousNotification()
+            }
+            .keyboardShortcut("k", modifiers: [])
+
+            Button("") {
+                guard !isTextInputFocused else { return }
+                store.openSelectedNotification(openInBrowser: { openURL($0) }, forceBrowser: false)
+            }
+            .keyboardShortcut(.return, modifiers: [])
+
+            Button("") {
+                guard !isTextInputFocused else { return }
+                store.openSelectedNotification(openInBrowser: { openURL($0) }, forceBrowser: true)
+            }
+            .keyboardShortcut(.return, modifiers: .command)
+
+            Button("") {
+                guard !isTextInputFocused else { return }
+                store.toggleSelectedNotificationRead()
+            }
+            .keyboardShortcut("m", modifiers: [])
+
+            Button("") {
+                guard !isTextInputFocused else { return }
+                Task { await store.markAllAlkemioNotificationsRead() }
+            }
+            .keyboardShortcut("m", modifiers: .shift)
+
+            Button("") {
+                guard !isTextInputFocused else { return }
+                store.clearSelectedNotification()
+            }
+            .keyboardShortcut(.escape, modifiers: [])
+        }
+        .opacity(0)
+        .allowsHitTesting(false)
+    }
+
+    private var isTextInputFocused: Bool {
+        #if os(macOS)
+        return NSApp.keyWindow?.firstResponder is NSTextView
+        #else
+        return false
+        #endif
     }
 
     @ViewBuilder

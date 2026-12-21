@@ -46,6 +46,7 @@ public struct AdaptiveMessengerShellView: View {
 
     @State private var selectedTab: MobileRootTab = .chats
     @State private var compactNavigationPath: [String] = []
+    @State private var compactActivityPath: [String] = []
     @State private var localSearchQuery: String = ""
     @State private var longPressedMessage: FfiTimelineItem?
     @State private var confirmDeleteItem: FfiTimelineItem?
@@ -268,15 +269,32 @@ public struct AdaptiveMessengerShellView: View {
                                 }
                         }
                     case .activity:
-                        AlkemioNotificationsFeedView(
-                            store: store,
-                            showCloseButton: false,
-                            titleOverride: "Alkemio Activity"
-                        )
+                        NavigationStack(path: $compactActivityPath) {
+                            AlkemioNotificationsFeedView(
+                                store: store,
+                                showCloseButton: false,
+                                titleOverride: "Alkemio Activity",
+                                isCompactPhone: true,
+                                onPushDetail: { notificationId in
+                                    compactActivityPath = [notificationId]
+                                }
+                            )
+                            #if os(iOS)
+                            .toolbar(.hidden, for: .navigationBar)
+                            #endif
+                            .navigationDestination(for: String.self) { notificationId in
+                                ActivityDetailCanvasView(store: store, notificationId: notificationId)
+                                    #if os(iOS)
+                                    .navigationBarTitleDisplayMode(.inline)
+                                    #endif
+                            }
+                        }
                     case .settings:
                         compactSettingsTabView
                     }
-                    if selectedTab != .chats || compactNavigationPath.isEmpty {
+                    if (selectedTab != .chats || compactNavigationPath.isEmpty)
+                        && (selectedTab != .activity || compactActivityPath.isEmpty)
+                    {
                         compactBottomTabBar
                     }
                 }
@@ -669,8 +687,12 @@ public struct AdaptiveMessengerShellView: View {
                     Button {
                         MobileHaptics.selection()
                         selectedTab = tab
-                        if tab == .activity && store.alkemioNotifications.isEmpty && !store.isLoadingAlkemioNotifications {
-                            Task { await store.loadAlkemioNotifications(reset: true) }
+                        if tab == .activity {
+                            store.selectNavSection(.activity)
+                        } else if tab == .chats {
+                            store.selectNavSection(.chats)
+                        } else {
+                            store.cancelNotificationDwellTimer()
                         }
                     } label: {
                         VStack(spacing: 4) {
@@ -717,15 +739,23 @@ public struct AdaptiveMessengerShellView: View {
                 if store.callSurfaceMode == .stage {
                     CallStageView(store: store, fixedElapsedSeconds: fixedCallElapsedSeconds)
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else if store.isActivitySectionActive {
+                    // ADR-0016: Activity owns both Column 2 (feed) and Column 3 (detail canvas).
+                    AlkemioNotificationsFeedView(
+                        store: store,
+                        showCloseButton: false,
+                        isCompactPhone: false
+                    )
+                    .frame(width: breakpoint.sidebarWidth)
+                    Rectangle().fill(ClarityTokens.Colors.separator).frame(width: 1)
+
+                    ActivityDetailCanvasView(store: store)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .background(ClarityTokens.Colors.surfaceCanvas)
                 } else {
-                    if store.showAlkemioNotificationsFeed {
-                        AlkemioNotificationsFeedView(store: store)
-                        Rectangle().fill(ClarityTokens.Colors.separator).frame(width: 1)
-                    } else {
-                        ChatListView(store: store)
-                            .frame(width: breakpoint.sidebarWidth)
-                        Rectangle().fill(ClarityTokens.Colors.separator).frame(width: 1)
-                    }
+                    ChatListView(store: store)
+                        .frame(width: breakpoint.sidebarWidth)
+                    Rectangle().fill(ClarityTokens.Colors.separator).frame(width: 1)
 
                     TimelineView(
                         store: store,

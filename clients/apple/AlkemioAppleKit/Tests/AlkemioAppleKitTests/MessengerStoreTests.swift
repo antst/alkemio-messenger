@@ -267,6 +267,10 @@ private final class MockAlkemioClient: AlkemioClientProtocol, @unchecked Sendabl
     func markAlkemioNotificationsRead(notificationUuids: [String]) async throws -> UInt32 {
         UInt32(notificationUuids.count)
     }
+
+    func markAlkemioNotificationsUnread(notificationUuids: [String]) async throws -> UInt32 {
+        UInt32(notificationUuids.count)
+    }
     func topReactionEmojis(limit: UInt32) throws -> [String] {
         Array(["👍", "❤️", "😂", "🎉", "👀", "🔥"].prefix(Int(limit)))
     }

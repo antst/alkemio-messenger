@@ -413,6 +413,20 @@ public final class MessengerStore {
     public var alkemioNotificationsEndCursor: String?
     public var alkemioNotificationsHasMore: Bool = false
     public var isLoadingAlkemioNotifications: Bool = false
+    /// Section-owned selection for `Activity` Column 3 (`ADR-0016`). Preserved independently of
+    /// `selectedRoomId` (owned by `Chats`).
+    public var selectedNotificationId: String? = nil
+    public var activityFilter: AlkemioFeedFilter = .all
+    /// Configurable dwell duration before marking a previewed unread notification read (default 1000 ms).
+    public var notificationDwellDelayNs: UInt64 = 1_000_000_000
+    @ObservationIgnored private var notificationDwellTask: Task<Void, Never>?
+    /// Optional test override for `markAlkemioNotificationsUnread`.
+    public var alkemioNotificationsMarkUnreadOverride: (([String]) async throws -> UInt32)?
+
+    /// True whenever the `Activity` section owns Column 2 & Column 3 (`ADR-0016`).
+    public var isActivitySectionActive: Bool {
+        showAlkemioNotificationsFeed || selectedNavSection == .activity
+    }
     public var alkemioNotificationsError: String?
     private var alkemioNotificationsRequestEpoch: UInt64 = 0
     var alkemioNotificationsLoaderOverride: ((UInt32, String?) async throws -> FfiAlkemioNotificationsPage)?
@@ -1575,6 +1589,9 @@ public final class MessengerStore {
         inspectorDirectPeerProfileCache = [:]
         inspectorDirectPeerProfileRequestEpoch &+= 1
         showAlkemioNotificationsFeed = false
+        selectedNotificationId = nil
+        activityFilter = .all
+        cancelNotificationDwellTimer()
         alkemioNotifications = []
         alkemioNotificationsUnreadCount = 0
         alkemioNotificationsEndCursor = nil
@@ -6840,6 +6857,7 @@ public final class MessengerStore {
     }
 
     public func markAlkemioNotificationRead(id: String) async {
+        cancelNotificationDwellTimer()
         guard let idx = alkemioNotifications.firstIndex(where: { $0.id == id }),
               !alkemioNotifications[idx].isRead
         else { return }
@@ -6865,6 +6883,173 @@ public final class MessengerStore {
                 errorBanner = describeError(error)
             }
         }
+    }
+
+    public func markAlkemioNotificationUnread(id: String) async {
+        cancelNotificationDwellTimer()
+        guard let idx = alkemioNotifications.firstIndex(where: { $0.id == id }),
+              alkemioNotifications[idx].isRead
+        else { return }
+        alkemioNotifications[idx].isRead = false
+        alkemioNotificationsUnreadCount += 1
+        let capturedSession = sessionEpoch
+        let clientBox = ClientBox(client)
+        let opId = beginProfileOperation()
+        defer {
+            clientBox.client = nil
+            endProfileOperation(opId)
+        }
+        do {
+            if let override = alkemioNotificationsMarkUnreadOverride {
+                _ = try await override([id])
+            } else {
+                _ = try await clientBox.client?.markAlkemioNotificationsUnread(notificationUuids: [id])
+            }
+        } catch {
+            if sessionEpoch == capturedSession {
+                errorBanner = describeError(error)
+            }
+        }
+    }
+
+    public func toggleAlkemioNotificationRead(id: String) async {
+        guard let item = alkemioNotifications.first(where: { $0.id == id }) else { return }
+        if item.isRead {
+            await markAlkemioNotificationUnread(id: id)
+        } else {
+            await markAlkemioNotificationRead(id: id)
+        }
+    }
+
+    /// Switches the active top-level navigation section while preserving each section's own
+    /// Column 3 selection (`Chats` owns `selectedRoomId`; `Activity` owns `selectedNotificationId`).
+    public func selectNavSection(_ section: NavSection) {
+        if section != .activity {
+            cancelNotificationDwellTimer()
+        }
+        selectedNavSection = section
+        showAlkemioNotificationsFeed = (section == .activity)
+        if section == .spaces {
+            loadHierarchyScope(scopeId: nil)
+        } else if section == .activity && alkemioNotifications.isEmpty && !isLoadingAlkemioNotifications {
+            Task { await loadAlkemioNotifications(reset: true) }
+        }
+    }
+
+    /// Selects a notification in Activity Column 3 and starts a cancellable 1-second dwell timer
+    /// to mark it read (prevents accidental skim-reads when arrowing rapidly through the feed).
+    public func selectNotification(_ id: String?, startDwellTimer: Bool = true) {
+        cancelNotificationDwellTimer()
+        selectedNotificationId = id
+        guard startDwellTimer,
+              let id,
+              let item = alkemioNotifications.first(where: { $0.id == id }),
+              !item.isRead
+        else { return }
+
+        let delayNs = notificationDwellDelayNs
+        let capturedEpoch = sessionEpoch
+        notificationDwellTask = Task { @MainActor [weak self] in
+            if delayNs > 0 {
+                try? await Task.sleep(nanoseconds: delayNs)
+            }
+            guard !Task.isCancelled,
+                  let self,
+                  self.sessionEpoch == capturedEpoch,
+                  self.selectedNotificationId == id,
+                  self.isActivitySectionActive
+            else { return }
+            await self.markAlkemioNotificationRead(id: id)
+        }
+    }
+
+    public func cancelNotificationDwellTimer() {
+        notificationDwellTask?.cancel()
+        notificationDwellTask = nil
+    }
+
+    /// Returns a synced Matrix room ID if `item` points directly to a known chat room.
+    public func matchedChatRoomId(for item: FfiAlkemioNotificationItem) -> String? {
+        guard item.documentTarget == nil, let raw = item.browserUrl else { return nil }
+        if case .openChat(let roomUuid) = routeAlkemioPushUrl(
+            rawUrl: raw,
+            homeserverUrl: connectionConfig.homeserverURL
+        ) {
+            if rooms.contains(where: { $0.id == roomUuid }) {
+                return roomUuid
+            }
+        }
+        return nil
+    }
+
+    /// Opens a notification's target (marking it read immediately and cancelling any dwell timer).
+    /// Chat targets switch to `Chats` and select the room; Memos open in their own pop-out/full-screen
+    /// editor; Whiteboards and web links open in the browser.
+    public func openNotificationTarget(
+        _ item: FfiAlkemioNotificationItem,
+        openInBrowser: (URL) -> Void,
+        forceBrowser: Bool = false
+    ) {
+        cancelNotificationDwellTimer()
+        Task { await markAlkemioNotificationRead(id: item.id) }
+        if !forceBrowser, let roomId = matchedChatRoomId(for: item) {
+            selectNavSection(.chats)
+            selectRoom(roomId)
+            return
+        }
+        handleNotificationDocumentTap(item, openInBrowser: openInBrowser, forceBrowser: forceBrowser)
+    }
+
+    // MARK: - Activity Keyboard Triage (`scope: "activity"`)
+
+    public var filteredActivityNotifications: [FfiAlkemioNotificationItem] {
+        AlkemioNotificationsFeedView.filteredItems(alkemioNotifications, filter: activityFilter)
+    }
+
+    public func selectNextNotification() {
+        let items = filteredActivityNotifications
+        guard !items.isEmpty else { return }
+        guard let currentId = selectedNotificationId,
+              let idx = items.firstIndex(where: { $0.id == currentId })
+        else {
+            selectNotification(items.first?.id, startDwellTimer: true)
+            return
+        }
+        let nextIdx = min(idx + 1, items.count - 1)
+        if items[nextIdx].id != currentId {
+            selectNotification(items[nextIdx].id, startDwellTimer: true)
+        }
+    }
+
+    public func selectPreviousNotification() {
+        let items = filteredActivityNotifications
+        guard !items.isEmpty else { return }
+        guard let currentId = selectedNotificationId,
+              let idx = items.firstIndex(where: { $0.id == currentId })
+        else {
+            selectNotification(items.last?.id, startDwellTimer: true)
+            return
+        }
+        let prevIdx = max(idx - 1, 0)
+        if items[prevIdx].id != currentId {
+            selectNotification(items[prevIdx].id, startDwellTimer: true)
+        }
+    }
+
+    public func openSelectedNotification(openInBrowser: (URL) -> Void, forceBrowser: Bool = false) {
+        guard let id = selectedNotificationId,
+              let item = alkemioNotifications.first(where: { $0.id == id })
+        else { return }
+        openNotificationTarget(item, openInBrowser: openInBrowser, forceBrowser: forceBrowser)
+    }
+
+    public func toggleSelectedNotificationRead() {
+        guard let id = selectedNotificationId else { return }
+        Task { await toggleAlkemioNotificationRead(id: id) }
+    }
+
+    public func clearSelectedNotification() {
+        selectNotification(nil, startDwellTimer: false)
     }
 
     public func markAllAlkemioNotificationsRead() async {
