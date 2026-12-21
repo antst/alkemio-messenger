@@ -66,6 +66,7 @@ import io.alkem.messenger.design.ClarityStrings
 import io.alkem.messenger.design.ClarityTheme
 import io.alkem.messenger.platform.AudioPlaybackState
 import io.alkem.messenger.platform.MediaFileHelper
+import io.alkem.messenger.platform.ShareFileResult
 import kotlinx.coroutines.launch
 import uniffi.alkemio_ffi.FfiReactionSender
 import uniffi.alkemio_ffi.FfiRoomSummary
@@ -212,8 +213,8 @@ fun InlineFileCard(
             .clickable {
                 if (!localPath.isNullOrBlank()) {
                     scope.launch {
-                        val shared = MediaFileHelper.shareFile(context, File(localPath), item.mediaMimeType ?: "*/*")
-                        if (!shared) onRequestMedia()
+                        val result = MediaFileHelper.shareFile(context, File(localPath), item.mediaMimeType ?: "*/*")
+                        if (result == ShareFileResult.FileMissing) onRequestMedia()
                     }
                 } else {
                     onRequestMedia()

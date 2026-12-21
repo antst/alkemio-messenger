@@ -29,6 +29,12 @@ sealed class AvatarReadResult {
     data class Error(val message: String) : AvatarReadResult()
 }
 
+enum class ShareFileResult {
+    Launched,
+    FileMissing,
+    Failed,
+}
+
 /**
  * Safe Android `ContentResolver` -> app-cache file staging, 20 MiB pre-read avatar guard
  * (ADR-0013), `MediaStore` save, and `FileProvider` sharing.
@@ -141,13 +147,15 @@ object MediaFileHelper {
 
     /**
      * Stages the file into `shared_exports/` on [Dispatchers.IO] when needed, then launches the
-     * Android share sheet on [Dispatchers.Main]. Returns `false` if the source file does not exist.
+     * Android share sheet on [Dispatchers.Main]. Distinguishes missing files from chooser errors
+     * so callers only re-download when [ShareFileResult.FileMissing] is returned.
      */
-    suspend fun shareFile(context: Context, localFile: File, mimeType: String): Boolean {
+    suspend fun shareFile(context: Context, localFile: File, mimeType: String): ShareFileResult {
+        val exists = withContext(Dispatchers.IO) { localFile.exists() }
+        if (!exists) return ShareFileResult.FileMissing
         val shareable = withContext(Dispatchers.IO) {
-            if (!localFile.exists()) return@withContext null
             runCatching { ensureInShareableCacheDir(context, localFile) }.getOrNull()
-        } ?: return false
+        } ?: return ShareFileResult.Failed
         return withContext(Dispatchers.Main) {
             runCatching {
                 val contentUri = FileProvider.getUriForFile(
@@ -161,8 +169,8 @@ object MediaFileHelper {
                     addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                 }
                 context.startActivity(Intent.createChooser(intent, ClarityStrings.mediaShare))
-                true
-            }.getOrDefault(false)
+                ShareFileResult.Launched
+            }.getOrDefault(ShareFileResult.Failed)
         }
     }
 

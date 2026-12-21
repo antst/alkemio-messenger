@@ -103,6 +103,9 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import io.alkem.messenger.core.AlkemioUiState
 import io.alkem.messenger.core.ComposerMode
 import io.alkem.messenger.core.InspectorMode
@@ -285,6 +288,10 @@ fun TimelinePane(
     onBack: (() -> Unit)?,
     onToggleInfo: () -> Unit,
     onToggleSearch: () -> Unit,
+    canStartCall: Boolean = false,
+    onStartVoiceCall: () -> Unit = {},
+    onStartVideoCall: () -> Unit = {},
+    onJoinActiveCall: () -> Unit = {},
     onComposerTextChanged: (String) -> Unit,
     onSendMessage: () -> Unit,
     onSetReplyTarget: (FfiTimelineItem?, String?) -> Unit,
@@ -327,7 +334,7 @@ fun TimelinePane(
     }
     val listState = rememberLazyListState()
 
-    val audioPlayer = remember(uiState.selectedRoomId) { AudioPlaybackManager(scope) }
+    val audioPlayer = remember(uiState.selectedRoomId, context) { AudioPlaybackManager(scope, context) }
     val audioState by audioPlayer.state.collectAsState()
     val voiceRecorder = remember(context, uiState.selectedRoomId) { VoiceNoteRecorder(context) }
     var recordingRoomId by remember(uiState.selectedRoomId) { mutableStateOf<String?>(null) }
@@ -337,6 +344,25 @@ fun TimelinePane(
             audioPlayer.stop()
             voiceRecorder.cancelRecording()
             recordingRoomId = null
+        }
+    }
+
+    // Pause audio playback and cancel active voice-note recording when the app backgrounds (ON_STOP)
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner, audioPlayer, voiceRecorder) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_STOP) {
+                audioPlayer.pause()
+                if (recordingRoomId != null) {
+                    voiceRecorder.cancelRecording()
+                    recordingRoomId = null
+                    onSetRecordingVoiceNote(false)
+                }
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
         }
     }
 
@@ -390,8 +416,9 @@ fun TimelinePane(
     }
 
     // Jump to searched/replied message: start highlight clear timeout ONLY after scrolling the
-    // loaded target into view (never clear jumpToMessageId while history is still paging!)
-    LaunchedEffect(uiState.jumpToMessageNonce, uiState.isJumpingToMessage, turns.size) {
+    // loaded target into view. Keyed strictly on (jumpToMessageNonce, isJumpingToMessage) so
+    // unrelated incoming messages during the 2s highlight never re-trigger scroll!
+    LaunchedEffect(uiState.jumpToMessageNonce, uiState.isJumpingToMessage) {
         if (uiState.isJumpingToMessage) return@LaunchedEffect
         val targetId = uiState.jumpToMessageId ?: uiState.highlightedMessageId ?: return@LaunchedEffect
         val turnIdx = turns.indexOfFirst { turn -> turn.items.any { it.id == targetId } }
@@ -470,10 +497,45 @@ fun TimelinePane(
                     showBackButton = onBack != null,
                     isInfoOpen = uiState.inspectorMode is InspectorMode.RoomInfo,
                     isSearchOpen = uiState.inspectorMode is InspectorMode.Search,
+                    canStartCall = canStartCall,
                     onBack = onBack,
+                    onStartVoiceCall = onStartVoiceCall,
+                    onStartVideoCall = onStartVideoCall,
                     onToggleInfo = onToggleInfo,
                     onToggleSearch = onToggleSearch,
                 )
+
+                val roomHasOngoingCall = (!room.activeCallId.isNullOrBlank() || room.activeCallParticipants.isNotEmpty()) &&
+                    uiState.activeCall?.roomId != room.id &&
+                    canStartCall
+                if (roomHasOngoingCall) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(colors.surfaceSelected)
+                            .clickable(onClick = onJoinActiveCall)
+                            .padding(horizontal = ClaritySpace.s16.dp, vertical = 9.dp),
+                    ) {
+                        ClarityIconView(icon = ClarityIcon.CallPhone, size = 16.dp, tint = colors.accent)
+                        Text(
+                            text = "Call in progress",
+                            style = type.bodySmall.copy(fontWeight = FontWeight.SemiBold),
+                            color = colors.textPrimary,
+                            modifier = Modifier.weight(1f),
+                        )
+                        Text(
+                            text = ClarityStrings.callsAccept,
+                            style = type.caption.copy(fontWeight = FontWeight.SemiBold),
+                            color = colors.textOnAccent,
+                            modifier = Modifier
+                                .clip(CircleShape)
+                                .background(colors.accent)
+                                .padding(horizontal = 12.dp, vertical = 4.dp),
+                        )
+                    }
+                }
 
                 HorizontalDivider(color = colors.separator)
 
@@ -818,7 +880,10 @@ private fun TimelineHeader(
     showBackButton: Boolean,
     isInfoOpen: Boolean,
     isSearchOpen: Boolean,
+    canStartCall: Boolean,
     onBack: (() -> Unit)?,
+    onStartVoiceCall: () -> Unit,
+    onStartVideoCall: () -> Unit,
     onToggleInfo: () -> Unit,
     onToggleSearch: () -> Unit,
 ) {
@@ -890,10 +955,41 @@ private fun TimelineHeader(
             }
         }
 
+        if (canStartCall) {
+            Box(
+                contentAlignment = Alignment.Center,
+                modifier = Modifier
+                    .size(44.dp)
+                    .clip(CircleShape)
+                    .clickable(onClick = onStartVoiceCall)
+                    .semantics { contentDescription = ClarityStrings.a11yStartVoiceCall },
+            ) {
+                ClarityIconView(
+                    icon = ClarityIcon.CallPhone,
+                    size = 18.dp,
+                    tint = colors.textSecondary,
+                )
+            }
+            Box(
+                contentAlignment = Alignment.Center,
+                modifier = Modifier
+                    .size(44.dp)
+                    .clip(CircleShape)
+                    .clickable(onClick = onStartVideoCall)
+                    .semantics { contentDescription = ClarityStrings.a11yStartVideoCall },
+            ) {
+                ClarityIconView(
+                    icon = ClarityIcon.CallVideo,
+                    size = 18.dp,
+                    tint = colors.textSecondary,
+                )
+            }
+        }
+
         Box(
             contentAlignment = Alignment.Center,
             modifier = Modifier
-                .size(48.dp)
+                .size(44.dp)
                 .clip(CircleShape)
                 .background(if (isSearchOpen) colors.surfaceSelected else Color.Transparent)
                 .clickable(onClick = onToggleSearch)
@@ -909,7 +1005,7 @@ private fun TimelineHeader(
         Box(
             contentAlignment = Alignment.Center,
             modifier = Modifier
-                .size(48.dp)
+                .size(44.dp)
                 .clip(CircleShape)
                 .background(if (isInfoOpen) colors.surfaceSelected else Color.Transparent)
                 .clickable(onClick = onToggleInfo)

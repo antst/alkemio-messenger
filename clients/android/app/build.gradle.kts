@@ -28,13 +28,34 @@ android {
         }
     }
 
+    signingConfigs {
+        val storePath = System.getenv("ALKEMIO_RELEASE_STORE_FILE")
+        val storePass = System.getenv("ALKEMIO_RELEASE_STORE_PASSWORD")
+        val keyAliasEnv = System.getenv("ALKEMIO_RELEASE_KEY_ALIAS")
+        val keyPass = System.getenv("ALKEMIO_RELEASE_KEY_PASSWORD")
+        if (!storePath.isNullOrBlank() &&
+            !storePass.isNullOrBlank() &&
+            !keyAliasEnv.isNullOrBlank() &&
+            !keyPass.isNullOrBlank()
+        ) {
+            create("release") {
+                storeFile = file(storePath)
+                storePassword = storePass
+                keyAlias = keyAliasEnv
+                keyPassword = keyPass
+            }
+        }
+    }
+
     buildTypes {
         release {
-            isMinifyEnabled = false
+            isMinifyEnabled = true
+            isShrinkResources = true
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
             )
+            signingConfigs.findByName("release")?.let { signingConfig = it }
         }
     }
 
@@ -135,6 +156,7 @@ dependencies {
     implementation(libs.androidx.navigation.compose)
     implementation(libs.androidx.browser)
     implementation(libs.coil.compose)
+    implementation(libs.livekit.android)
     implementation(libs.kotlinx.coroutines.android)
     implementation("${libs.jna.aar.get()}@aar")
 

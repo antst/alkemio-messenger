@@ -214,4 +214,32 @@ class VisualQaScreenshotTest {
     @Test
     @Config(sdk = [34], qualifiers = "w1280dp-h800dp-xhdpi")
     fun captureTabletWideDark() = captureScene("tablet-wide", FfiAppearancePreference.DARK, 1280, "tablet-wide-dark.png")
+
+    @Test
+    @Config(sdk = [34], qualifiers = "w393dp-h852dp-xxhdpi")
+    fun captureCallStageGridDark() = captureScene("call-stage-grid", FfiAppearancePreference.DARK, 393, "call-stage-grid-dark.png")
+
+    @Test
+    @Config(sdk = [34], qualifiers = "w393dp-h852dp-xxhdpi")
+    fun captureCallStageShareDark() = captureScene("call-stage-share", FfiAppearancePreference.DARK, 393, "call-stage-share-dark.png")
+
+    @Test
+    @Config(sdk = [34], qualifiers = "w1280dp-h800dp-xhdpi")
+    fun captureCallStageShareTabletDark() = captureScene("call-stage-share", FfiAppearancePreference.DARK, 1280, "call-stage-share-tablet-dark.png")
+
+    @Test
+    @Config(sdk = [34], qualifiers = "w393dp-h852dp-xxhdpi")
+    fun captureCallMinimizedLight() = captureScene("call-minimized", FfiAppearancePreference.LIGHT, 393, "call-minimized-light.png")
+
+    @Test
+    @Config(sdk = [34], qualifiers = "w393dp-h852dp-xxhdpi")
+    fun captureCallMinimizedDark() = captureScene("call-minimized", FfiAppearancePreference.DARK, 393, "call-minimized-dark.png")
+
+    @Test
+    @Config(sdk = [34], qualifiers = "w393dp-h852dp-xxhdpi")
+    fun captureCallIncomingLight() = captureScene("call-incoming", FfiAppearancePreference.LIGHT, 393, "call-incoming-light.png")
+
+    @Test
+    @Config(sdk = [34], qualifiers = "w393dp-h852dp-xxhdpi")
+    fun captureCallIncomingDark() = captureScene("call-incoming", FfiAppearancePreference.DARK, 393, "call-incoming-dark.png")
 }
