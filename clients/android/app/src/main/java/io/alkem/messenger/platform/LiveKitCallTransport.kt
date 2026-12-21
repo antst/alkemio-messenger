@@ -45,6 +45,7 @@ class LiveKitCallTransport(
     private var eventCollectorJob: Job? = null
     private var audioFocusRequest: AudioFocusRequest? = null
     private var activeAudioRoute: CallAudioRoute = CallAudioRoute.Speaker
+    private var isFrontCamera: Boolean = true
     private val initializedRenderers = java.util.Collections.newSetFromMap(
         java.util.IdentityHashMap<SurfaceViewRenderer, Boolean>(),
     )
@@ -58,6 +59,7 @@ class LiveKitCallTransport(
         enableCamera: Boolean,
     ) {
         disconnect()
+        isFrontCamera = true
         requestCallAudioFocus()
         configureInitialAudioRoute(preferSpeaker = enableCamera)
 
@@ -139,7 +141,10 @@ class LiveKitCallTransport(
         val videoTrack = lkRoom.localParticipant
             .getTrackPublication(Track.Source.CAMERA)
             ?.track as? LocalVideoTrack
-        videoTrack?.switchCamera()
+            ?: return
+        videoTrack.switchCamera()
+        isFrontCamera = !isFrontCamera
+        rebindAllRenderers(lkRoom)
     }
 
     override suspend fun startScreenShare(mediaProjectionPermissionResultData: Intent) {
@@ -199,6 +204,7 @@ class LiveKitCallTransport(
     override suspend fun disconnect() {
         eventCollectorJob?.cancel()
         eventCollectorJob = null
+        isFrontCamera = true
         val current = room
         room = null
         attachedTracks.forEach { (surfaceRenderer, track) ->
@@ -228,6 +234,17 @@ class LiveKitCallTransport(
     ) {
         if (initializedRenderers.add(surfaceRenderer)) {
             runCatching { lkRoom.initVideoRenderer(surfaceRenderer) }
+        }
+        val localIdentity = lkRoom.localParticipant.identity?.value
+        val isLocal = participantId == localIdentity || participantId == "local"
+        runCatching {
+            surfaceRenderer.setMirror(
+                CallContractHelpers.shouldMirrorVideoRenderer(
+                    isLocal = isLocal,
+                    isScreenShare = isScreenShare,
+                    isFrontCamera = isFrontCamera,
+                ),
+            )
         }
         val targetTrack = resolveVideoTrack(lkRoom, participantId, isScreenShare)
         val existingTrack = attachedTracks[surfaceRenderer]
