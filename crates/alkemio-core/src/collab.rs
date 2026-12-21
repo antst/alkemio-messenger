@@ -90,6 +90,7 @@ impl MemoDocument {
             return Ok(None);
         }
         *windows += 1;
+        self.signal_pending.store(false, Ordering::Release);
         Ok(Some(Arc::new(MemoSession {
             document: self.clone(),
             cursor: Mutex::new(Some(MemoCursor::default())),
