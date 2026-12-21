@@ -16,6 +16,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.ui.Modifier
 import io.alkem.messenger.core.ActiveAlkemioStoreHolder
 import io.alkem.messenger.design.AlkemioClarityTheme
+import io.alkem.messenger.ui.ClarityBreakpoint
 import io.alkem.messenger.ui.collab.MemoEditorScreen
 import io.alkem.messenger.ui.collab.WhiteboardViewerScreen
 import uniffi.alkemio_ffi.DocumentKind
@@ -49,7 +50,7 @@ class DocumentActivity : ComponentActivity() {
             return
         }
 
-        val isTablet = resources.configuration.smallestScreenWidthDp >= 600
+        val isTablet = ClarityBreakpoint.isTabletDeviceClass(this)
         if (documentKind == DocumentKind.WHITEBOARD) {
             store.openWhiteboardDocument(
                 documentId = documentId,

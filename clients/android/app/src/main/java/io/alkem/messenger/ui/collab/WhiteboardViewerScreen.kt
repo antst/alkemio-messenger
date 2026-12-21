@@ -9,6 +9,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.focusable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -50,6 +51,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEventType
@@ -89,8 +92,6 @@ import uniffi.alkemio_ffi.BoardCursor
 import uniffi.alkemio_ffi.BoardFrameInfo
 import uniffi.alkemio_ffi.BoardRect
 import uniffi.alkemio_ffi.BoardTool
-import uniffi.alkemio_ffi.CollabBanner
-import uniffi.alkemio_ffi.CollabPhase
 import java.io.File
 import kotlin.math.roundToInt
 
@@ -131,9 +132,36 @@ fun WhiteboardViewerScreen(
     var showTimerSheet by remember { mutableStateOf(false) }
     var showUnsavedDialog by remember { mutableStateOf(false) }
     var activeFrameIndex by remember(board.documentId) { mutableIntStateOf(-1) }
+    var activeInlineTextDraft by remember(board.textEdit?.elementId) { mutableStateOf(board.textEdit?.text.orEmpty()) }
+    var preEraserTool by remember(board.documentId) { mutableStateOf<BoardTool?>(null) }
+    var dismissedBanner by remember(board.documentId, board.status.banner) { mutableStateOf(false) }
+    val rootFocusRequester = remember { FocusRequester() }
 
     val canEdit = isTablet && board.isEditable
     val boardUi = board.ui
+
+    // Keep board root focused when no inline text editor or sheet/dialog is active so tablet keyboard shortcuts work
+    LaunchedEffect(
+        board.textEdit,
+        showReactionsSheet,
+        showTimerSheet,
+        showFramesSheet,
+        showPresenceSheet,
+        showExportFrameSheet,
+        showUnsavedDialog,
+    ) {
+        if (isTablet &&
+            board.textEdit == null &&
+            !showReactionsSheet &&
+            !showTimerSheet &&
+            !showFramesSheet &&
+            !showPresenceSheet &&
+            !showExportFrameSheet &&
+            !showUnsavedDialog
+        ) {
+            runCatching { rootFocusRequester.requestFocus() }
+        }
+    }
 
     var viewportWidthPx by remember { mutableFloatStateOf(0f) }
     var viewportHeightPx by remember { mutableFloatStateOf(0f) }
@@ -155,13 +183,34 @@ fun WhiteboardViewerScreen(
         scope.launch {
             val payload = withContext(Dispatchers.IO) {
                 runCatching {
-                    val mime = context.contentResolver.getType(uri) ?: "image/png"
-                    val bytes = context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
-                        ?: return@runCatching null
+                    val maxUploadBytes = 20L * 1024L * 1024L
+                    // Pre-check file length when known before loading bytes into RAM
+                    val declaredLen = context.contentResolver.openAssetFileDescriptor(uri, "r")?.use { it.length } ?: -1L
+                    if (declaredLen > maxUploadBytes) return@runCatching null
+
+                    // Pre-validate decodable image bounds before reading entire byte buffer
                     val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-                    BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
-                    val rawW = opts.outWidth.coerceAtLeast(1).toDouble()
-                    val rawH = opts.outHeight.coerceAtLeast(1).toDouble()
+                    context.contentResolver.openInputStream(uri)?.use { stream ->
+                        BitmapFactory.decodeStream(stream, null, opts)
+                    }
+                    if (opts.outWidth <= 0 || opts.outHeight <= 0) return@runCatching null
+
+                    val mime = context.contentResolver.getType(uri) ?: "image/png"
+                    val bytes = context.contentResolver.openInputStream(uri)?.use { stream ->
+                        val out = java.io.ByteArrayOutputStream()
+                        val buf = ByteArray(16 * 1024)
+                        var total = 0L
+                        while (true) {
+                            val n = stream.read(buf)
+                            if (n <= 0) break
+                            total += n
+                            if (total > maxUploadBytes) return@use null
+                            out.write(buf, 0, n)
+                        }
+                        out.toByteArray()
+                    } ?: return@runCatching null
+                    val rawW = opts.outWidth.toDouble()
+                    val rawH = opts.outHeight.toDouble()
                     val scale = minOf(1.0, 420.0 / maxOf(rawW, rawH))
                     Triple(mime, bytes, (rawW * scale) to (rawH * scale))
                 }.getOrNull()
@@ -283,8 +332,12 @@ fun WhiteboardViewerScreen(
         raw.trim().lowercase().replace(Regex("[^a-z0-9]+"), "-").trim('-').ifEmpty { "whiteboard" }
 
     BackHandler {
+        val activeEdit = board.textEdit
         when {
-            board.textEdit != null -> store.boardCommand(board.documentId, BoardCommand.CancelTextEdit)
+            activeEdit != null -> store.boardCommand(
+                board.documentId,
+                BoardCommand.CommitTextEdit(activeEdit.elementId, activeInlineTextDraft),
+            )
             showReactionsSheet -> showReactionsSheet = false
             showTimerSheet -> showTimerSheet = false
             showFramesSheet -> showFramesSheet = false
@@ -306,6 +359,8 @@ fun WhiteboardViewerScreen(
         modifier = modifier
             .fillMaxSize()
             .background(colors.surfaceCanvas)
+            .focusRequester(rootFocusRequester)
+            .focusable()
             .onPreviewKeyEvent { event ->
                 // Suppress board shortcuts while inline text editor or any modal sheet/dialog is active
                 if (board.textEdit != null ||
@@ -403,8 +458,16 @@ fun WhiteboardViewerScreen(
                             store.boardCommand(board.documentId, BoardCommand.GroupSelection)
                             true
                         }
+                        event.key == Key.RightBracket && event.isShiftPressed -> {
+                            store.boardCommand(board.documentId, BoardCommand.BringToFront)
+                            true
+                        }
                         event.key == Key.RightBracket -> {
                             store.boardCommand(board.documentId, BoardCommand.BringForward)
+                            true
+                        }
+                        event.key == Key.LeftBracket && event.isShiftPressed -> {
+                            store.boardCommand(board.documentId, BoardCommand.SendToBack)
                             true
                         }
                         event.key == Key.LeftBracket -> {
@@ -921,50 +984,33 @@ fun WhiteboardViewerScreen(
             HorizontalDivider(color = colors.separator)
         }
 
-        // Connection / Status Banner
-        val bannerText = board.statusMessage ?: when (board.status.banner) {
-            CollabBanner.OFFLINE -> ClarityStrings.docBannerOffline
-            CollabBanner.UNAVAILABLE -> ClarityStrings.docBannerUnavailable
-            CollabBanner.DOCUMENT_DELETED -> ClarityStrings.docBannerDeleted
-            CollabBanner.ROOM_FULL -> ClarityStrings.docBannerFull
-            else -> if (board.status.phase == CollabPhase.RECONNECTING) {
-                ClarityStrings.docStatusReconnecting
-            } else {
-                null
-            }
-        }
-        if (!bannerText.isNullOrBlank()) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .background(colors.surfaceRaised)
-                    .padding(horizontal = ClaritySpace.s16.dp, vertical = 8.dp),
-            ) {
-                ClarityIconView(icon = ClarityIcon.StatusAlert, size = 16.dp, tint = colors.warning)
-                Text(
-                    text = bannerText,
-                    style = type.caption,
-                    color = colors.textPrimary,
-                    modifier = Modifier.weight(1f),
-                )
-                if (board.status.banner == CollabBanner.OFFLINE || board.status.banner == CollabBanner.UNAVAILABLE) {
-                    TextButton(onClick = { store.boardRetry(board.documentId) }) {
-                        Text(
-                            text = ClarityStrings.actionRetry,
-                            style = type.caption.copy(fontWeight = FontWeight.SemiBold),
-                            color = colors.accent,
-                        )
-                    }
-                } else {
-                    TextButton(onClick = { store.boardClearStatusMessage(board.documentId) }) {
-                        Text(text = "Dismiss", style = type.caption, color = colors.textSecondary)
-                    }
+        // Full 11-banner recovery strip (real status.banner takes priority over transient statusMessage)
+        val effectiveBanner = if (!dismissedBanner) board.status.banner else null
+        BoardStatusBanner(
+            banner = effectiveBanner,
+            statusMessage = board.statusMessage,
+            phase = board.status.phase,
+            hasSafeBrowserUrl = safeBrowserUrl != null,
+            onExportMyVersion = {
+                store.boardExportExcalidrawJson(board.documentId) { json ->
+                    shareExportedFile(
+                        "${sanitizedSlug(board.title)}.excalidraw",
+                        "application/json",
+                        json.toByteArray(Charsets.UTF_8),
+                    )
                 }
-            }
-            HorizontalDivider(color = colors.separator)
-        }
+            },
+            onRetry = { store.boardRetry(board.documentId) },
+            onOpenBrowser = { safeBrowserUrl?.let { openSafeBrowserUrl(context, it) } },
+            onClose = onClose,
+            onDismiss = {
+                if (effectiveBanner != null) {
+                    dismissedBanner = true
+                } else {
+                    store.boardClearStatusMessage(board.documentId)
+                }
+            },
+        )
 
         // Main Canvas Viewport + Tablet Floating Tool Palette, Style Inspector & Zoom HUD
         Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
@@ -1001,6 +1047,22 @@ fun WhiteboardViewerScreen(
                 onPointerBatch = { samples, ffiCam ->
                     store.boardPointerBatch(board.documentId, samples, ffiCam)
                 },
+                onStylusEraserToolOverride = { eraserActive ->
+                    if (eraserActive) {
+                        val cur = boardUi?.tool
+                        if (cur != null && cur != BoardTool.ERASER) {
+                            preEraserTool = cur
+                            store.boardCommand(board.documentId, BoardCommand.SetTool(BoardTool.ERASER))
+                        }
+                    } else {
+                        val prev = preEraserTool
+                        preEraserTool = null
+                        if (prev != null) {
+                            store.boardCommand(board.documentId, BoardCommand.SetTool(prev))
+                        }
+                    }
+                },
+                onTextDraftChanged = { activeInlineTextDraft = it },
                 onCommitTextEdit = { elementId, text ->
                     store.boardCommand(board.documentId, BoardCommand.CommitTextEdit(elementId, text))
                 },
@@ -1346,13 +1408,35 @@ fun WhiteboardViewerScreen(
         }
     }
 
-    // Unsaved-close confirmation dialog (shown ONLY on unsaveable error banners)
+    // Unsaved-close confirmation dialog (shown ONLY on unsaveable error banners; matches MemoEditorScreen)
     if (showUnsavedDialog) {
         AlertDialog(
             onDismissRequest = { showUnsavedDialog = false },
             containerColor = colors.surfaceOverlay,
             title = { Text(ClarityStrings.docUnsavedTitle, style = type.title, color = colors.textPrimary) },
-            text = { Text(ClarityStrings.docUnsavedBody, style = type.bodySmall, color = colors.textSecondary) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(ClarityStrings.docUnsavedBody, style = type.bodySmall, color = colors.textSecondary)
+                    TextButton(
+                        onClick = {
+                            showUnsavedDialog = false
+                            store.boardExportExcalidrawJson(board.documentId) { json ->
+                                shareExportedFile(
+                                    "${sanitizedSlug(board.title)}.excalidraw",
+                                    "application/json",
+                                    json.toByteArray(Charsets.UTF_8),
+                                )
+                            }
+                        },
+                    ) {
+                        Text(
+                            text = ClarityStrings.docActionExportMine,
+                            style = type.bodySmall.copy(fontWeight = FontWeight.SemiBold),
+                            color = colors.accent,
+                        )
+                    }
+                }
+            },
             confirmButton = {
                 TextButton(
                     onClick = {
@@ -1365,7 +1449,7 @@ fun WhiteboardViewerScreen(
             },
             dismissButton = {
                 TextButton(onClick = { showUnsavedDialog = false }) {
-                    Text(ClarityStrings.signinCancel, color = colors.textPrimary)
+                    Text(ClarityStrings.docActionKeepOpen, color = colors.textPrimary)
                 }
             },
         )

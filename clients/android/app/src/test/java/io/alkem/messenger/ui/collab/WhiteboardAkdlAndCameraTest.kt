@@ -264,9 +264,36 @@ class WhiteboardAkdlAndCameraTest {
         )
         assertEquals(ClarityStrings.docStatusSaved, resolveBoardStatusPill(liveSaved, isEditable = true, closingBlocked = false).label)
         assertEquals(ClarityStrings.boardViewOnly, resolveBoardStatusPill(liveSaved, isEditable = false, closingBlocked = false).label)
+        // Calm "Saved" parity with MemoEditorScreen: Live + SAVING/UNCONFIRMED stays calmly on "Saved"
+        assertEquals(
+            ClarityStrings.docStatusSaved,
+            resolveBoardStatusPill(liveSaved.copy(save = uniffi.alkemio_ffi.CollabSaveState.SAVING), isEditable = true, closingBlocked = false).label,
+        )
+        assertEquals(
+            ClarityStrings.docStatusSaved,
+            resolveBoardStatusPill(liveSaved.copy(save = uniffi.alkemio_ffi.CollabSaveState.UNCONFIRMED), isEditable = true, closingBlocked = false).label,
+        )
+        // "Saving…" shows ONLY when DRAINING with unsaved edits
         assertEquals(
             ClarityStrings.docStatusSaving,
-            resolveBoardStatusPill(liveSaved.copy(save = uniffi.alkemio_ffi.CollabSaveState.SAVING), isEditable = true, closingBlocked = false).label,
+            resolveBoardStatusPill(
+                liveSaved.copy(
+                    phase = uniffi.alkemio_ffi.CollabPhase.DRAINING,
+                    hasUnsavedEdits = true,
+                    save = uniffi.alkemio_ffi.CollabSaveState.SAVING,
+                ),
+                isEditable = true,
+                closingBlocked = false,
+            ).label,
+        )
+        // CONNECTING / LOADING take priority over !isEditable so tablets never flash "View only" while connecting
+        assertEquals(
+            ClarityStrings.docStatusConnecting,
+            resolveBoardStatusPill(
+                liveSaved.copy(phase = uniffi.alkemio_ffi.CollabPhase.CONNECTING, editable = false, viewOnly = true),
+                isEditable = false,
+                closingBlocked = false,
+            ).label,
         )
         assertEquals(
             ClarityStrings.docStatusSaveDelayed,
@@ -300,5 +327,88 @@ class WhiteboardAkdlAndCameraTest {
         assertTrue(shouldShowBoardStyleInspector(baseUi.copy(selectionCount = 1uL)))
         assertTrue(shouldShowBoardStyleInspector(baseUi.copy(tool = uniffi.alkemio_ffi.BoardTool.RECTANGLE)))
         assertTrue(shouldShowBoardStyleInspector(baseUi.copy(tool = uniffi.alkemio_ffi.BoardTool.DRAW)))
+    }
+
+    @Test
+    fun gestureStateMachineRejectsPenPalmEnforces150msPinchWindowAndCancelsExactlyOnce() {
+        // 1. PEN stroke ignores resting TOUCH palm completely and finishes cleanly with UP
+        val penSm = BoardGestureStateMachine()
+        assertEquals(
+            GestureDecision.EmitDown,
+            penSm.onPrimaryDown(
+                device = uniffi.alkemio_ffi.BoardPointerDevice.PEN,
+                timestampMs = 1000L,
+                isEditable = true,
+                activeTool = uniffi.alkemio_ffi.BoardTool.DRAW,
+                fingerDrawEnabled = true,
+            ),
+        )
+        assertTrue(penSm.shouldIgnoreTouchPointers())
+        assertEquals(GestureDecision.IgnoreSecondary, penSm.onSecondPointerDown(elapsedMs = 40L))
+        assertEquals(GestureDecision.EmitUp, penSm.onAllPointersUp(aborted = false))
+        assertEquals(GestureDecision.None, penSm.onCoroutineCancelled())
+
+        // 2. TOUCH stroke + 2nd finger within 150ms emits exactly ONE CANCEL and transitions to local pinch/pan
+        val pinchSm = BoardGestureStateMachine()
+        assertEquals(
+            GestureDecision.EmitDown,
+            pinchSm.onPrimaryDown(
+                device = uniffi.alkemio_ffi.BoardPointerDevice.TOUCH,
+                timestampMs = 2000L,
+                isEditable = true,
+                activeTool = uniffi.alkemio_ffi.BoardTool.DRAW,
+                fingerDrawEnabled = true,
+            ),
+        )
+        assertEquals(GestureDecision.EmitCancelAndPan, pinchSm.onSecondPointerDown(elapsedMs = 80L))
+        assertTrue(pinchSm.isLocalPanActive)
+        assertFalse(pinchSm.isEditStrokeActive)
+        assertEquals(GestureDecision.SyncCameraAfterPan, pinchSm.onAllPointersUp(aborted = false))
+        assertEquals(GestureDecision.None, pinchSm.onCoroutineCancelled())
+
+        // 3. TOUCH stroke + 2nd finger AFTER 150ms ignores secondary touch so deliberate stroke is not aborted
+        val lateTouchSm = BoardGestureStateMachine()
+        lateTouchSm.onPrimaryDown(
+            device = uniffi.alkemio_ffi.BoardPointerDevice.TOUCH,
+            timestampMs = 3000L,
+            isEditable = true,
+            activeTool = uniffi.alkemio_ffi.BoardTool.DRAW,
+            fingerDrawEnabled = true,
+        )
+        assertEquals(GestureDecision.IgnoreSecondary, lateTouchSm.onSecondPointerDown(elapsedMs = 240L))
+        assertTrue(lateTouchSm.isEditStrokeActive)
+        // Aborted release (ACTION_CANCEL / consumed) emits CANCEL once; finally emits None
+        assertEquals(GestureDecision.EmitCancel, lateTouchSm.onAllPointersUp(aborted = true))
+        assertEquals(GestureDecision.None, lateTouchSm.onCoroutineCancelled())
+
+        // 4. Coroutine cancellation mid-stroke emits CANCEL exactly once
+        val cancelSm = BoardGestureStateMachine()
+        cancelSm.onPrimaryDown(
+            device = uniffi.alkemio_ffi.BoardPointerDevice.PEN,
+            timestampMs = 4000L,
+            isEditable = true,
+            activeTool = uniffi.alkemio_ffi.BoardTool.RECTANGLE,
+            fingerDrawEnabled = false,
+        )
+        assertEquals(GestureDecision.EmitCancel, cancelSm.onCoroutineCancelled())
+        assertEquals(GestureDecision.None, cancelSm.onCoroutineCancelled())
+    }
+
+    @Test
+    fun boardOverlayAccentUsesBoardLuminanceAndAll11BannersMapCleanly() {
+        // Light board uses deep teal (#0B7285, 5.56:1 on white); dark board uses bright cyan (#2EC4DA)
+        assertEquals(0xFF0B7285.toInt(), boardOverlayAccentArgb(0xFFF8F9FA.toInt()))
+        assertEquals(0xFF0B7285.toInt(), boardOverlayAccentArgb(0xFFFFFFFF.toInt()))
+        assertEquals(0xFF2EC4DA.toInt(), boardOverlayAccentArgb(0xFF1C1E22.toInt()))
+
+        // All 11 CollabBanner variants map to non-blank ClarityStrings
+        for (banner in uniffi.alkemio_ffi.CollabBanner.entries) {
+            assertTrue(resolveBoardBannerText(banner).isNotBlank())
+        }
+        assertTrue(isBoardBannerDanger(uniffi.alkemio_ffi.CollabBanner.EDITS_NOT_SAVED))
+        assertTrue(isBoardBannerDanger(uniffi.alkemio_ffi.CollabBanner.SIZE_LIMIT))
+        assertTrue(isBoardBannerDanger(uniffi.alkemio_ffi.CollabBanner.DOCUMENT_DELETED))
+        assertFalse(isBoardBannerDanger(uniffi.alkemio_ffi.CollabBanner.OFFLINE))
+        assertFalse(isBoardBannerDanger(uniffi.alkemio_ffi.CollabBanner.JOURNAL_RESTORED))
     }
 }

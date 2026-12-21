@@ -2342,4 +2342,125 @@ class AlkemioStoreTest {
             assertFalse(readOnlyAfterDowngrade.isEditable)
             assertNull(readOnlyAfterDowngrade.ui)
         }
+
+    @Test
+    fun whiteboardSerialMutationQueuePreservesStrictFifoOrderAndCoalescesMoveBatches() = runTest(testDispatcher) {
+        val executionLog = mutableListOf<String>()
+        var framePulls = 0
+
+        val serialBoard = object : BoardSessionGateway {
+            override fun sessionId(): String = "board-serial-1"
+            override fun documentId(): String = "doc-serial"
+            override fun status(): uniffi.alkemio_ffi.CollabStatus = uniffi.alkemio_ffi.CollabStatus(
+                phase = uniffi.alkemio_ffi.CollabPhase.LIVE,
+                save = uniffi.alkemio_ffi.CollabSaveState.SAVED,
+                banner = null,
+                users = 1u,
+                editable = true,
+                viewOnly = false,
+                hasUnsavedEdits = false,
+            )
+            override fun takeFrame(sinceRev: ULong?): uniffi.alkemio_ffi.BoardFrame {
+                framePulls += 1
+                return uniffi.alkemio_ffi.BoardFrame(
+                    rev = (sinceRev ?: 0uL) + 1uL,
+                    full = sinceRev == null,
+                    upserts = emptyList(),
+                    removes = emptyList(),
+                    order = emptyList(),
+                    backgroundColor = "#ffffff",
+                    sceneBounds = null,
+                    frames = emptyList(),
+                    overlay = null,
+                    cameraRequest = null,
+                    effects = emptyList(),
+                    assetRequests = emptyList(),
+                )
+            }
+            override fun pointerBatch(
+                samples: List<uniffi.alkemio_ffi.BoardPointerSample>,
+                camera: uniffi.alkemio_ffi.BoardCamera,
+            ) {
+                executionLog.add("BATCH:" + samples.joinToString(",") { "${it.phase.name}@${it.position.x.toInt()}" })
+            }
+            override fun command(command: uniffi.alkemio_ffi.BoardCommand) {
+                executionLog.add("CMD:${command::class.simpleName}")
+            }
+            override fun setViewport(rect: uniffi.alkemio_ffi.BoardRect) {}
+            override fun setPointer(
+                point: uniffi.alkemio_ffi.BoardPoint?,
+                button: uniffi.alkemio_ffi.BoardPointerButton,
+                tool: uniffi.alkemio_ffi.BoardPointerTool,
+            ) {}
+            override fun follow(clientId: ULong?) {}
+            override fun fitScene() {}
+            override fun fitFrame(id: String) {}
+            override fun exportSvg(frameId: String?): String = "<svg/>"
+            override suspend fun exportPdf(frameId: String?): ByteArray = "%PDF".toByteArray()
+            override suspend fun resolveAsset(storageId: String, size: uniffi.alkemio_ffi.BoardImageSize): String = ""
+            override fun park() {}
+            override fun retry() {}
+            override fun closeWindow() {}
+        }
+
+        val liveGateway = object : AlkemioClientGateway by FakeGateway(restoreResult = true) {
+            override suspend fun subscribeDocumentEvents(
+                listener: uniffi.alkemio_ffi.FfiDocumentEventListener,
+            ): EventSubscriptionHandle = object : EventSubscriptionHandle {
+                override fun cancel() {}
+            }
+            override suspend fun openWhiteboard(
+                id: String,
+                intent: uniffi.alkemio_ffi.DocumentIntent,
+                identity: uniffi.alkemio_ffi.CollabIdentity,
+            ): BoardSessionGateway = serialBoard
+        }
+
+        val store = AlkemioStore(
+            dataDir = java.nio.file.Files.createTempDirectory("alkemio-board-serial").toFile().absolutePath,
+            secureStore = FakeSecureStore(),
+            oauthAuthorizer = FakeOAuthAuthorizer(),
+            localPrefs = InMemoryLocalPreferencesStore(),
+            clientFactory = { _, _ -> liveGateway },
+            ioDispatcher = testDispatcher,
+            appShutdownScope = this,
+        )
+        store.bootstrap()
+        advanceUntilIdle()
+        store.openWhiteboardDocument("doc-serial", intent = uniffi.alkemio_ffi.DocumentIntent.EDIT)
+        advanceUntilIdle()
+        val pullsAfterOpen = framePulls
+
+        fun mkSample(phase: uniffi.alkemio_ffi.BoardPointerPhase, x: Double) = uniffi.alkemio_ffi.BoardPointerSample(
+            position = uniffi.alkemio_ffi.BoardPoint(x, 10.0),
+            phase = phase,
+            device = uniffi.alkemio_ffi.BoardPointerDevice.PEN,
+            modifiers = uniffi.alkemio_ffi.BoardModifiers(false, false, false),
+            pressure = 0.5,
+            predicted = false,
+            clickCount = 1u,
+        )
+        val cam = uniffi.alkemio_ffi.BoardCamera(uniffi.alkemio_ffi.BoardPoint(0.0, 0.0), 1.0)
+
+        // Rapid burst: DOWN -> MOVE 1 -> MOVE 2 -> MOVE 3 -> UP -> CommitTextEdit
+        store.boardPointerBatch("doc-serial", listOf(mkSample(uniffi.alkemio_ffi.BoardPointerPhase.DOWN, 1.0)), cam)
+        store.boardPointerBatch("doc-serial", listOf(mkSample(uniffi.alkemio_ffi.BoardPointerPhase.MOVE, 2.0)), cam)
+        store.boardPointerBatch("doc-serial", listOf(mkSample(uniffi.alkemio_ffi.BoardPointerPhase.MOVE, 3.0)), cam)
+        store.boardPointerBatch("doc-serial", listOf(mkSample(uniffi.alkemio_ffi.BoardPointerPhase.MOVE, 4.0)), cam)
+        store.boardPointerBatch("doc-serial", listOf(mkSample(uniffi.alkemio_ffi.BoardPointerPhase.UP, 5.0)), cam)
+        store.boardCommand("doc-serial", uniffi.alkemio_ffi.BoardCommand.CommitTextEdit("el-1", "Done"))
+        advanceUntilIdle()
+
+        assertEquals(
+            listOf(
+                "BATCH:DOWN@1",
+                "BATCH:MOVE@2,MOVE@3,MOVE@4",
+                "BATCH:UP@5",
+                "CMD:CommitTextEdit",
+            ),
+            executionLog,
+        )
+        // Consolidated single pull after burst drains
+        assertEquals(pullsAfterOpen + 1, framePulls)
+    }
 }

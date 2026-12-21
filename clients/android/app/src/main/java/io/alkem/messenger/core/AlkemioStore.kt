@@ -26,6 +26,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -44,6 +45,7 @@ import uniffi.alkemio_ffi.BoardFrame
 import uniffi.alkemio_ffi.BoardFrameInfo
 import uniffi.alkemio_ffi.BoardImageUpload
 import uniffi.alkemio_ffi.BoardOverlay
+import uniffi.alkemio_ffi.BoardPointerPhase
 import uniffi.alkemio_ffi.BoardPointerSample
 import uniffi.alkemio_ffi.BoardRect
 import uniffi.alkemio_ffi.BoardTextEditRequest
@@ -921,6 +923,10 @@ class AlkemioStore(
             openBoardSessions.clear()
             boardOpenTokens.clear()
             boardPullMutexes.clear()
+            boardMutationQueues.values.forEach { it.close() }
+            boardMutationQueues.clear()
+            boardMutationWorkers.values.forEach { it.cancel() }
+            boardMutationWorkers.clear()
             boardViewportJobs.values.forEach { it.cancel() }
             boardViewportJobs.clear()
             boardInFlightAssets.clear()
@@ -998,6 +1004,10 @@ class AlkemioStore(
         openBoardSessions.clear()
         boardOpenTokens.clear()
         boardPullMutexes.clear()
+        boardMutationQueues.values.forEach { it.close() }
+        boardMutationQueues.clear()
+        boardMutationWorkers.values.forEach { it.cancel() }
+        boardMutationWorkers.clear()
         boardViewportJobs.values.forEach { it.cancel() }
         boardViewportJobs.clear()
         boardInFlightAssets.clear()
@@ -3822,9 +3832,23 @@ class AlkemioStore(
     private val memoOpenTokens = java.util.concurrent.ConcurrentHashMap<String, Long>()
     private val memoCommandMutexes = java.util.concurrent.ConcurrentHashMap<String, Mutex>()
     private val memoEditSeqCounters = java.util.concurrent.ConcurrentHashMap<String, AtomicLong>()
+    private sealed interface BoardMutation {
+        data class PointerBatch(
+            val samples: List<BoardPointerSample>,
+            val camera: BoardCamera,
+        ) : BoardMutation
+
+        data class Command(val command: BoardCommand) : BoardMutation
+        data class SendReaction(val emoji: String, val x: Double, val y: Double) : BoardMutation
+        data class StartTimer(val durationSecs: UInt) : BoardMutation
+        data object CancelTimer : BoardMutation
+    }
+
     private val openBoardSessions = java.util.concurrent.ConcurrentHashMap<String, BoardSessionGateway>()
     private val boardOpenTokens = java.util.concurrent.ConcurrentHashMap<String, Long>()
     private val boardPullMutexes = java.util.concurrent.ConcurrentHashMap<String, Mutex>()
+    private val boardMutationQueues = java.util.concurrent.ConcurrentHashMap<String, Channel<BoardMutation>>()
+    private val boardMutationWorkers = java.util.concurrent.ConcurrentHashMap<String, Job>()
     private val boardViewportJobs = java.util.concurrent.ConcurrentHashMap<String, Job>()
     private val boardPendingViewports = java.util.concurrent.ConcurrentHashMap<String, BoardRect>()
     private val boardInFlightAssets = java.util.Collections.synchronizedSet(mutableSetOf<String>())
@@ -4759,7 +4783,7 @@ class AlkemioStore(
                 openBoardSessions[cleanId] = session
                 pendingDocRefreshBeforeAttach.set(false)
                 pullBoardFrame(cleanId)
-            }.onFailure { err ->
+            }.onFailure {
                 updateBoardState(cleanId) {
                     it.copy(
                         isLoading = false,
@@ -4769,7 +4793,7 @@ class AlkemioStore(
                             editable = false,
                             banner = CollabBanner.UNAVAILABLE,
                         ),
-                        statusMessage = err.message ?: ClarityStrings.docUnavailableToast,
+                        statusMessage = ClarityStrings.docUnavailableToast,
                     )
                 }
             }
@@ -5020,19 +5044,104 @@ class AlkemioStore(
         }
     }
 
+    /**
+     * Enqueues a Whiteboard mutation into the board's strict FIFO serial channel so DOWN/MOVE/UP/CANCEL
+     * and commands (`CommitTextEdit`, `SetStyle`, `SetTool`) can never overtake each other.
+     * Consecutive pure-MOVE batches are coalesced in order without reordering non-MOVE events.
+     */
+    private fun enqueueBoardMutation(documentId: String, mutation: BoardMutation) {
+        val queue = boardMutationQueues.computeIfAbsent(documentId) { Channel(Channel.UNLIMITED) }
+        queue.trySend(mutation)
+        if (boardMutationWorkers[documentId]?.isActive == true) return
+        boardMutationWorkers[documentId] = viewModelScope.launch {
+            var carryOver: BoardMutation? = null
+            while (true) {
+                val first = carryOver ?: queue.receiveCatching().getOrNull() ?: break
+                carryOver = null
+
+                val session = openBoardSessions[documentId] ?: continue
+                var executedAny = false
+
+                // Drain a coalesced unit while preserving strict FIFO ordering
+                if (first is BoardMutation.PointerBatch && first.samples.all { it.phase == BoardPointerPhase.MOVE }) {
+                    val mergedSamples = ArrayList<BoardPointerSample>(first.samples)
+                    var latestCamera = first.camera
+                    while (true) {
+                        val next = queue.tryReceive().getOrNull() ?: break
+                        if (next is BoardMutation.PointerBatch && next.samples.all { it.phase == BoardPointerPhase.MOVE }) {
+                            mergedSamples.addAll(next.samples)
+                            latestCamera = next.camera
+                        } else {
+                            carryOver = next
+                            break
+                        }
+                    }
+                    withContext(ioDispatcher) {
+                        runCatching { session.pointerBatch(mergedSamples, latestCamera) }
+                    }
+                    executedAny = true
+                } else {
+                    when (first) {
+                        is BoardMutation.PointerBatch -> {
+                            withContext(ioDispatcher) {
+                                runCatching { session.pointerBatch(first.samples, first.camera) }
+                            }
+                            executedAny = true
+                        }
+                        is BoardMutation.Command -> {
+                            val res = withContext(ioDispatcher) {
+                                runCatching { session.command(first.command) }
+                            }
+                            res.onFailure {
+                                updateBoardState(documentId) {
+                                    it.copy(statusMessage = ClarityStrings.docBannerChangeRefused)
+                                }
+                            }
+                            executedAny = true
+                        }
+                        is BoardMutation.SendReaction -> {
+                            withContext(ioDispatcher) {
+                                runCatching { session.sendReaction(first.emoji, first.x, first.y) }
+                            }
+                            executedAny = true
+                        }
+                        is BoardMutation.StartTimer -> {
+                            withContext(ioDispatcher) {
+                                runCatching { session.startTimer(first.durationSecs) }
+                            }
+                            executedAny = true
+                        }
+                        BoardMutation.CancelTimer -> {
+                            withContext(ioDispatcher) {
+                                runCatching { session.cancelTimer() }
+                            }
+                            executedAny = true
+                        }
+                    }
+                }
+
+                // Pull one consolidated frame whenever no immediately-queued follow-up mutation is waiting,
+                // or after any non-MOVE command/completion so UI chrome reflects the update immediately.
+                if (executedAny && carryOver == null) {
+                    val peeked = queue.tryReceive().getOrNull()
+                    if (peeked != null) {
+                        carryOver = peeked
+                    } else {
+                        pullBoardFrame(documentId)
+                    }
+                }
+            }
+        }
+    }
+
     fun boardPointerBatch(
         documentId: String,
         samples: List<BoardPointerSample>,
         camera: BoardCamera,
     ) {
         if (samples.isEmpty() || _uiState.value.isDemoMode) return
-        val session = openBoardSessions[documentId] ?: return
-        viewModelScope.launch {
-            withContext(ioDispatcher) {
-                runCatching { session.pointerBatch(samples, camera) }
-            }
-            pullBoardFrame(documentId)
-        }
+        if (!openBoardSessions.containsKey(documentId)) return
+        enqueueBoardMutation(documentId, BoardMutation.PointerBatch(samples, camera))
     }
 
     fun boardCommand(documentId: String, command: BoardCommand) {
@@ -5077,16 +5186,8 @@ class AlkemioStore(
             }
             return
         }
-        val session = openBoardSessions[documentId] ?: return
-        viewModelScope.launch {
-            val res = withContext(ioDispatcher) { runCatching { session.command(command) } }
-            res.onFailure { err ->
-                updateBoardState(documentId) {
-                    it.copy(statusMessage = err.message ?: ClarityStrings.docBannerChangeRefused)
-                }
-            }
-            pullBoardFrame(documentId)
-        }
+        if (!openBoardSessions.containsKey(documentId)) return
+        enqueueBoardMutation(documentId, BoardMutation.Command(command))
     }
 
     fun boardSendReaction(documentId: String, emoji: String, x: Double, y: Double) {
@@ -5116,11 +5217,8 @@ class AlkemioStore(
             }
             return
         }
-        val session = openBoardSessions[documentId] ?: return
-        viewModelScope.launch {
-            withContext(ioDispatcher) { runCatching { session.sendReaction(emoji, x, y) } }
-            pullBoardFrame(documentId)
-        }
+        if (!openBoardSessions.containsKey(documentId)) return
+        enqueueBoardMutation(documentId, BoardMutation.SendReaction(emoji, x, y))
     }
 
     fun boardStartTimer(documentId: String, durationSecs: UInt) {
@@ -5132,11 +5230,8 @@ class AlkemioStore(
             }
             return
         }
-        val session = openBoardSessions[documentId] ?: return
-        viewModelScope.launch {
-            withContext(ioDispatcher) { runCatching { session.startTimer(durationSecs) } }
-            pullBoardFrame(documentId)
-        }
+        if (!openBoardSessions.containsKey(documentId)) return
+        enqueueBoardMutation(documentId, BoardMutation.StartTimer(durationSecs))
     }
 
     fun boardCancelTimer(documentId: String) {
@@ -5146,11 +5241,8 @@ class AlkemioStore(
             }
             return
         }
-        val session = openBoardSessions[documentId] ?: return
-        viewModelScope.launch {
-            withContext(ioDispatcher) { runCatching { session.cancelTimer() } }
-            pullBoardFrame(documentId)
-        }
+        if (!openBoardSessions.containsKey(documentId)) return
+        enqueueBoardMutation(documentId, BoardMutation.CancelTimer)
     }
 
     fun boardUploadImage(
@@ -5229,6 +5321,8 @@ class AlkemioStore(
         boardOpenTokens.remove(documentId)
         val session = openBoardSessions.remove(documentId)
         boardPullMutexes.remove(documentId)
+        boardMutationQueues.remove(documentId)?.close()
+        boardMutationWorkers.remove(documentId)?.cancel()
         boardViewportJobs.remove(documentId)?.cancel()
         boardPendingViewports.remove(documentId)
         _uiState.update { st ->

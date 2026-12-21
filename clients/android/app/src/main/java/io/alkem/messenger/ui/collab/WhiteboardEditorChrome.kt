@@ -72,32 +72,163 @@ internal data class BoardStatusPillSpec(
 
 /**
  * Resolves the calm Clarity status pill matching `MemoEditorScreen` & `client-web` 1:1:
- * `Live + Saved` -> calm `"Saved"`, `Saving` -> `"Saving…"`, `Delayed` -> `"Saving is taking longer than usual…"`,
- * read-only -> `"View only"`, offline/reconnecting/problem -> semantic status.
+ * - `CONNECTING` / `LOADING` checked before `!isEditable` so tablets never flash `"View only"` while connecting.
+ * - `Live + (SAVED | SAVING | UNCONFIRMED)` -> calm `"Saved"`; `"Saving…"` only when `DRAINING` with unsaved edits.
  */
 internal fun resolveBoardStatusPill(
     status: CollabStatus,
     isEditable: Boolean,
     closingBlocked: Boolean,
-): BoardStatusPillSpec = when {
-    closingBlocked || status.banner == CollabBanner.DOCUMENT_DELETED || status.banner == CollabBanner.UNAVAILABLE ->
-        BoardStatusPillSpec(ClarityIcon.StatusAlert, ClarityStrings.docStatusProblem, isDanger = true)
-    !isEditable || status.viewOnly || status.banner == CollabBanner.SINGLE_EDITOR || status.banner == CollabBanner.NO_EDIT_PERMISSION ->
-        BoardStatusPillSpec(ClarityIcon.DocViewOnly, ClarityStrings.boardViewOnly, isTintedSelection = true)
-    status.phase == CollabPhase.CONNECTING ->
-        BoardStatusPillSpec(ClarityIcon.StatusRefresh, ClarityStrings.docStatusConnecting)
-    status.phase == CollabPhase.LOADING ->
-        BoardStatusPillSpec(ClarityIcon.StatusRefresh, ClarityStrings.docStatusLoading)
-    status.phase == CollabPhase.RECONNECTING ->
-        BoardStatusPillSpec(ClarityIcon.StatusRefresh, ClarityStrings.docStatusReconnecting)
-    status.phase == CollabPhase.OFFLINE ->
-        BoardStatusPillSpec(ClarityIcon.DocOffline, ClarityStrings.docStatusOffline, isWarning = true)
-    status.save == CollabSaveState.DELAYED ->
-        BoardStatusPillSpec(ClarityIcon.DocSaveDelayed, ClarityStrings.docStatusSaveDelayed, isWarning = true)
-    status.save == CollabSaveState.SAVING ->
-        BoardStatusPillSpec(ClarityIcon.DocSaving, ClarityStrings.docStatusSaving)
-    else ->
-        BoardStatusPillSpec(ClarityIcon.DocSaved, ClarityStrings.docStatusSaved)
+): BoardStatusPillSpec {
+    val isDrainingUnsaved = status.phase == CollabPhase.DRAINING &&
+        status.hasUnsavedEdits &&
+        (status.save == CollabSaveState.SAVING || status.save == CollabSaveState.UNCONFIRMED)
+    return when {
+        closingBlocked || status.banner == CollabBanner.DOCUMENT_DELETED || status.banner == CollabBanner.UNAVAILABLE ->
+            BoardStatusPillSpec(ClarityIcon.StatusAlert, ClarityStrings.docStatusProblem, isDanger = true)
+        status.phase == CollabPhase.CONNECTING ->
+            BoardStatusPillSpec(ClarityIcon.StatusRefresh, ClarityStrings.docStatusConnecting)
+        status.phase == CollabPhase.LOADING ->
+            BoardStatusPillSpec(ClarityIcon.StatusRefresh, ClarityStrings.docStatusLoading)
+        !isEditable || status.viewOnly || status.banner == CollabBanner.SINGLE_EDITOR || status.banner == CollabBanner.NO_EDIT_PERMISSION ->
+            BoardStatusPillSpec(ClarityIcon.DocViewOnly, ClarityStrings.boardViewOnly, isTintedSelection = true)
+        status.phase == CollabPhase.RECONNECTING ->
+            BoardStatusPillSpec(ClarityIcon.StatusRefresh, ClarityStrings.docStatusReconnecting)
+        status.phase == CollabPhase.OFFLINE ->
+            BoardStatusPillSpec(ClarityIcon.DocOffline, ClarityStrings.docStatusOffline, isWarning = true)
+        status.save == CollabSaveState.DELAYED ->
+            BoardStatusPillSpec(ClarityIcon.DocSaveDelayed, ClarityStrings.docStatusSaveDelayed, isWarning = true)
+        isDrainingUnsaved ->
+            BoardStatusPillSpec(ClarityIcon.DocSaving, ClarityStrings.docStatusSaving)
+        else ->
+            BoardStatusPillSpec(ClarityIcon.DocSaved, ClarityStrings.docStatusSaved)
+    }
+}
+
+/**
+ * Maps all 11 [CollabBanner] variants to Clarity strings matching `MemoEditorScreen` 1:1.
+ */
+internal fun resolveBoardBannerText(banner: CollabBanner): String = when (banner) {
+    CollabBanner.DOCUMENT_DELETED -> ClarityStrings.docBannerDeleted
+    CollabBanner.UNAVAILABLE -> ClarityStrings.docBannerUnavailable
+    CollabBanner.EDITS_NOT_SAVED -> ClarityStrings.docBannerNotSaved
+    CollabBanner.SIZE_LIMIT -> ClarityStrings.docBannerSizeLimit
+    CollabBanner.CONTENT_REFUSED -> ClarityStrings.docBannerChangeRefused
+    CollabBanner.ACCESS_CHANGED_WITH_LOCAL_EDITS -> ClarityStrings.docBannerAccessChanged
+    CollabBanner.SINGLE_EDITOR -> ClarityStrings.docBannerSingleEditor
+    CollabBanner.NO_EDIT_PERMISSION -> ClarityStrings.docBannerNoEditAccess
+    CollabBanner.ROOM_FULL -> ClarityStrings.docBannerFull
+    CollabBanner.OFFLINE -> ClarityStrings.docBannerOffline
+    CollabBanner.JOURNAL_RESTORED -> ClarityStrings.docBannerRestored
+}
+
+internal fun isBoardBannerDanger(banner: CollabBanner): Boolean = when (banner) {
+    CollabBanner.DOCUMENT_DELETED,
+    CollabBanner.UNAVAILABLE,
+    CollabBanner.EDITS_NOT_SAVED,
+    CollabBanner.SIZE_LIMIT,
+    CollabBanner.CONTENT_REFUSED,
+    CollabBanner.ACCESS_CHANGED_WITH_LOCAL_EDITS,
+    -> true
+    else -> false
+}
+
+@Composable
+internal fun BoardStatusBanner(
+    banner: CollabBanner?,
+    statusMessage: String?,
+    phase: CollabPhase,
+    hasSafeBrowserUrl: Boolean,
+    onExportMyVersion: () -> Unit,
+    onRetry: () -> Unit,
+    onOpenBrowser: () -> Unit,
+    onClose: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val colors = ClarityTheme.colors
+    val type = ClarityTheme.typography
+    val text = when {
+        banner != null -> resolveBoardBannerText(banner)
+        !statusMessage.isNullOrBlank() -> statusMessage
+        phase == CollabPhase.RECONNECTING -> ClarityStrings.docStatusReconnecting
+        else -> return
+    }
+    val isDanger = banner != null && isBoardBannerDanger(banner)
+
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(colors.surfaceRaised)
+            .padding(horizontal = ClaritySpace.s16.dp, vertical = 8.dp),
+    ) {
+        ClarityIconView(
+            icon = ClarityIcon.StatusAlert,
+            size = 16.dp,
+            tint = if (isDanger) colors.danger else colors.warning,
+        )
+        Text(
+            text = text,
+            style = type.caption,
+            color = colors.textPrimary,
+            modifier = Modifier.weight(1f),
+        )
+        when (banner) {
+            CollabBanner.DOCUMENT_DELETED -> {
+                TextButton(onClick = onExportMyVersion) {
+                    Text(ClarityStrings.docActionExportMine, style = type.caption.copy(fontWeight = FontWeight.SemiBold), color = colors.accent)
+                }
+                TextButton(onClick = onClose) {
+                    Text(ClarityStrings.inspectorClose, style = type.caption, color = colors.textSecondary)
+                }
+            }
+            CollabBanner.UNAVAILABLE -> {
+                if (hasSafeBrowserUrl) {
+                    TextButton(onClick = onOpenBrowser) {
+                        Text(ClarityStrings.docOpenInBrowser, style = type.caption.copy(fontWeight = FontWeight.SemiBold), color = colors.accent)
+                    }
+                }
+                TextButton(onClick = onRetry) {
+                    Text(ClarityStrings.actionRetry, style = type.caption.copy(fontWeight = FontWeight.SemiBold), color = colors.accent)
+                }
+            }
+            CollabBanner.EDITS_NOT_SAVED,
+            CollabBanner.SIZE_LIMIT,
+            CollabBanner.ACCESS_CHANGED_WITH_LOCAL_EDITS,
+            -> {
+                TextButton(onClick = onExportMyVersion) {
+                    Text(ClarityStrings.docActionExportMine, style = type.caption.copy(fontWeight = FontWeight.SemiBold), color = colors.accent)
+                }
+                TextButton(onClick = onRetry) {
+                    Text(ClarityStrings.docActionTryAgain, style = type.caption.copy(fontWeight = FontWeight.SemiBold), color = colors.accent)
+                }
+            }
+            CollabBanner.CONTENT_REFUSED -> {
+                TextButton(onClick = onDismiss) {
+                    Text(ClarityStrings.inspectorClose, style = type.caption, color = colors.textSecondary)
+                }
+            }
+            CollabBanner.SINGLE_EDITOR -> {
+                TextButton(onClick = onRetry) {
+                    Text(ClarityStrings.docActionTryAgain, style = type.caption.copy(fontWeight = FontWeight.SemiBold), color = colors.accent)
+                }
+            }
+            CollabBanner.ROOM_FULL,
+            CollabBanner.OFFLINE,
+            -> {
+                TextButton(onClick = onRetry) {
+                    Text(ClarityStrings.docActionRetryNow, style = type.caption.copy(fontWeight = FontWeight.SemiBold), color = colors.accent)
+                }
+            }
+            else -> {
+                TextButton(onClick = onDismiss) {
+                    Text(ClarityStrings.inspectorClose, style = type.caption, color = colors.textSecondary)
+                }
+            }
+        }
+    }
+    HorizontalDivider(color = colors.separator)
 }
 
 @Composable
@@ -424,10 +555,10 @@ internal fun FloatingBoardStyleInspector(
             }
         }
 
-        // Stroke width & dash style
+        // Stroke width
         InspectorSectionHeader(
             title = ClarityStrings.boardStyleWidth,
-            isMixed = BoardStyleField.STROKE_WIDTH in mixed || BoardStyleField.STROKE_STYLE in mixed,
+            isMixed = BoardStyleField.STROKE_WIDTH in mixed,
         )
         Row(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
             listOf(1.0 to "Thin", 2.0 to "Med", 4.0 to "Bold").forEach { (w, label) ->
@@ -438,6 +569,11 @@ internal fun FloatingBoardStyleInspector(
                 )
             }
         }
+        // Stroke style (dash)
+        InspectorSectionHeader(
+            title = ClarityStrings.boardStyleDash,
+            isMixed = BoardStyleField.STROKE_STYLE in mixed,
+        )
         Row(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
             listOf(
                 BoardStrokeStyle.SOLID to "Solid",
@@ -530,7 +666,7 @@ internal fun FloatingBoardStyleInspector(
             }
         }
 
-        // Text controls (when Text tool or font properties present)
+        // Text controls (separate Size & Align rows so there are never two adjacent `L` chips)
         if (ui.tool == BoardTool.TEXT || values.fontSize != null || values.textAlign != null) {
             InspectorSectionHeader(
                 title = ClarityStrings.boardStyleTextSize,
@@ -544,10 +680,12 @@ internal fun FloatingBoardStyleInspector(
                         onClick = { patch { copy(fontSize = sz) } },
                     )
                 }
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
                 listOf(
-                    BoardTextAlign.LEFT to "L",
-                    BoardTextAlign.CENTER to "C",
-                    BoardTextAlign.RIGHT to "R",
+                    BoardTextAlign.LEFT to "Left",
+                    BoardTextAlign.CENTER to "Center",
+                    BoardTextAlign.RIGHT to "Right",
                 ).forEach { (al, label) ->
                     InspectorChip(
                         label = label,
@@ -618,21 +756,21 @@ internal fun FloatingBoardStyleInspector(
             }
         }
 
-        // View aids: Grid / Snap / Finger draw
+        // View aids: Show Grid / Snap to Objects / Draw with Finger (ClarityStrings keys)
         HorizontalDivider(color = colors.separator)
         FlowRow(horizontalArrangement = Arrangement.spacedBy(5.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
             InspectorChip(
-                label = "Grid",
+                label = ClarityStrings.boardViewGrid,
                 isSelected = ui.gridEnabled,
                 onClick = { onCommand(BoardCommand.ToggleGrid) },
             )
             InspectorChip(
-                label = "Snap",
+                label = ClarityStrings.boardViewSnap,
                 isSelected = ui.snapEnabled,
                 onClick = { onCommand(BoardCommand.ToggleSnap) },
             )
             InspectorChip(
-                label = "Finger",
+                label = ClarityStrings.boardViewFingerDraw,
                 isSelected = fingerDrawEnabled,
                 onClick = { onToggleFingerDraw(!fingerDrawEnabled) },
             )
@@ -683,16 +821,24 @@ private fun ColorSwatchButton(
     val colors = ClarityTheme.colors
     val isTransparent = hex.equals("transparent", ignoreCase = true)
     val fillColor = if (isTransparent) colors.surfaceCanvas else Color(parseBoardColor(hex, 0xFF0B7285.toInt()))
+    // >= 3:1 outline against surfaceOverlay in both Light (#FFFFFF) and Dark (#2A2D33)
+    val unselectedBorder = if (colors.isDark) Color(0xFF9AA3AD) else Color(0xFF6B7280)
+
     Box(
         contentAlignment = Alignment.Center,
         modifier = Modifier
-            .size(24.dp)
+            .size(28.dp)
             .clip(CircleShape)
-            .background(fillColor)
-            .border(
-                width = if (isSelected) 2.dp else 1.dp,
-                color = if (isSelected) colors.accent else colors.separator,
-                shape = CircleShape,
+            .then(
+                if (isSelected) {
+                    // Distinct high-contrast textPrimary outer ring + 2 dp panel gap so active ring is
+                    // unmistakable on every swatch color (including teal on Light and black on Dark)
+                    Modifier
+                        .border(2.dp, colors.textPrimary, CircleShape)
+                        .padding(3.dp)
+                } else {
+                    Modifier.padding(2.dp)
+                },
             )
             .clickable(onClick = onClick)
             .semantics {
@@ -700,13 +846,22 @@ private fun ColorSwatchButton(
                 selected = isSelected
             },
     ) {
-        if (isTransparent) {
-            Box(
-                modifier = Modifier
-                    .width(14.dp)
-                    .height(1.5.dp)
-                    .background(colors.danger),
-            )
+        Box(
+            contentAlignment = Alignment.Center,
+            modifier = Modifier
+                .size(if (isSelected) 20.dp else 22.dp)
+                .clip(CircleShape)
+                .background(fillColor)
+                .border(1.dp, unselectedBorder, CircleShape),
+        ) {
+            if (isTransparent) {
+                Box(
+                    modifier = Modifier
+                        .width(13.dp)
+                        .height(1.5.dp)
+                        .background(colors.danger),
+                )
+            }
         }
     }
 }

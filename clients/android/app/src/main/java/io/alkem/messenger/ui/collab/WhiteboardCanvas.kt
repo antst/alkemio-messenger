@@ -17,6 +17,7 @@ import android.util.LruCache
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.calculateCentroid
@@ -24,15 +25,23 @@ import androidx.compose.foundation.gestures.calculatePan
 import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectTransformGestures
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -40,11 +49,14 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
@@ -66,6 +78,8 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -261,6 +275,8 @@ fun WhiteboardCanvas(
     fingerDrawEnabled: Boolean = true,
     textEdit: BoardTextEditRequest? = null,
     onPointerBatch: (List<BoardPointerSample>, BoardCamera) -> Unit = { _, _ -> },
+    onStylusEraserToolOverride: (active: Boolean) -> Unit = {},
+    onTextDraftChanged: (String) -> Unit = {},
     onCommitTextEdit: (elementId: String, text: String) -> Unit = { _, _ -> },
     onCancelTextEdit: () -> Unit = {},
 ) {
@@ -275,7 +291,11 @@ fun WhiteboardCanvas(
     val latestIsEditable by rememberUpdatedState(isEditable)
     val latestActiveTool by rememberUpdatedState(activeTool)
     val latestFingerDraw by rememberUpdatedState(fingerDrawEnabled)
+    val latestTextEdit by rememberUpdatedState(textEdit)
     val latestOnPointerBatch by rememberUpdatedState(onPointerBatch)
+    val latestOnStylusEraserOverride by rememberUpdatedState(onStylusEraserToolOverride)
+    val latestOnCommitTextEdit by rememberUpdatedState(onCommitTextEdit)
+    var latestInlineDraft by remember(textEdit?.elementId) { mutableStateOf(textEdit?.text.orEmpty()) }
 
     val decodedCache = remember { LruCache<DecodedItemKey, List<AkdlOp>>(2048) }
     val tileCache = remember { LruCache<TilePatternKey, CachedTileShader>(64) }
@@ -408,10 +428,18 @@ fun WhiteboardCanvas(
 
                 awaitEachGesture {
                     val firstDown = awaitFirstDown(requireUnconsumed = false)
+                    val isStylusEraser = firstDown.type == PointerType.Eraser
                     val firstDevice = toDevice(firstDown.type)
                     val firstEvent = currentEvent
                     val firstMods = toModifiers(firstEvent)
                     val nowMs = firstDown.uptimeMillis
+
+                    // Tapping outside an active inline text editor commits the current draft first
+                    val activeEdit = latestTextEdit
+                    if (activeEdit != null) {
+                        latestOnCommitTextEdit(activeEdit.elementId, latestInlineDraft)
+                    }
+
                     val isDoubleClick = (nowMs - lastDownTimeMs) <= 320L &&
                         hypot(
                             (firstDown.position.x - lastDownPos.x).toDouble(),
@@ -420,17 +448,22 @@ fun WhiteboardCanvas(
                     lastDownTimeMs = nowMs
                     lastDownPos = firstDown.position
 
-                    // Decide whether this single-pointer gesture pans locally or edits via Rust
-                    val handPanOnly = latestActiveTool == BoardTool.HAND ||
-                        (firstDevice == BoardPointerDevice.TOUCH && !latestFingerDraw)
+                    if (isStylusEraser && latestIsEditable) {
+                        latestOnStylusEraserOverride(true)
+                    }
 
-                    var activeStrokeSent = false
-                    var inMultiTouchPan = false
+                    val sm = BoardGestureStateMachine()
+                    val startAction = sm.onPrimaryDown(
+                        device = firstDevice,
+                        timestampMs = nowMs,
+                        isEditable = latestIsEditable,
+                        activeTool = if (isStylusEraser) BoardTool.ERASER else latestActiveTool,
+                        fingerDrawEnabled = latestFingerDraw,
+                    )
                     var lastSinglePos = firstDown.position
-                    val strokeStartMs = nowMs
+                    var lastMods = firstMods
 
-                    if (!handPanOnly && latestIsEditable) {
-                        activeStrokeSent = true
+                    if (startAction == GestureDecision.EmitDown) {
                         val downSample = makeSample(
                             posPx = firstDown.position,
                             phase = BoardPointerPhase.DOWN,
@@ -442,97 +475,157 @@ fun WhiteboardCanvas(
                         latestOnPointerBatch(listOf(downSample), latestCamera.toFfiCamera(densityScale))
                     }
 
-                    while (true) {
-                        val event = awaitPointerEvent()
-                        val pressedChanges = event.changes.filter { it.pressed }
-                        val mods = toModifiers(event)
+                    try {
+                        while (true) {
+                            val event = awaitPointerEvent()
+                            val mods = toModifiers(event)
+                            lastMods = mods
+                            val pressedChanges = event.changes.filter { it.pressed }
 
-                        if (pressedChanges.size >= 2) {
-                            // 2nd finger landed -> cancel active touch stroke (especially within 150 ms)
-                            // and transition smoothly to 100% local pinch/pan with zero FFI calls.
-                            if (activeStrokeSent) {
-                                val elapsed = (event.changes.firstOrNull()?.uptimeMillis ?: strokeStartMs) - strokeStartMs
-                                if (firstDevice == BoardPointerDevice.TOUCH || elapsed <= 150L) {
-                                    val cancelSample = makeSample(
-                                        posPx = lastSinglePos,
-                                        phase = BoardPointerPhase.CANCEL,
-                                        device = firstDevice,
-                                        modifiers = mods,
-                                        pressure = 0f,
-                                    )
-                                    latestOnPointerBatch(listOf(cancelSample), latestCamera.toFfiCamera(densityScale))
+                            // Palm rejection: while a PEN stroke is active, completely ignore TOUCH pointers
+                            val relevantPressed = if (sm.shouldIgnoreTouchPointers()) {
+                                pressedChanges.filter { toDevice(it.type) != BoardPointerDevice.TOUCH }
+                            } else {
+                                pressedChanges
+                            }
+
+                            if (relevantPressed.size >= 2) {
+                                val elapsed = (relevantPressed.firstOrNull()?.uptimeMillis ?: nowMs) - nowMs
+                                when (sm.onSecondPointerDown(elapsedMs = elapsed)) {
+                                    GestureDecision.EmitCancelAndPan -> {
+                                        val cancelSample = makeSample(
+                                            posPx = lastSinglePos,
+                                            phase = BoardPointerPhase.CANCEL,
+                                            device = firstDevice,
+                                            modifiers = mods,
+                                            pressure = 0f,
+                                        )
+                                        latestOnPointerBatch(listOf(cancelSample), latestCamera.toFfiCamera(densityScale))
+                                    }
+                                    GestureDecision.IgnoreSecondary -> {
+                                        // After 150ms of deliberate finger drawing, ignore accidental resting touch
+                                        val primaryOnly = relevantPressed.firstOrNull { it.id == firstDown.id }
+                                        if (primaryOnly != null && sm.isEditStrokeActive) {
+                                            lastSinglePos = primaryOnly.position
+                                            val moveSample = makeSample(
+                                                posPx = primaryOnly.position,
+                                                phase = BoardPointerPhase.MOVE,
+                                                device = firstDevice,
+                                                modifiers = mods,
+                                                pressure = primaryOnly.pressure,
+                                            )
+                                            latestOnPointerBatch(listOf(moveSample), latestCamera.toFfiCamera(densityScale))
+                                            primaryOnly.consume()
+                                        }
+                                        continue
+                                    }
+                                    else -> Unit
                                 }
-                                activeStrokeSent = false
+                                val zoom = event.calculateZoom()
+                                val pan = event.calculatePan()
+                                val centroid = event.calculateCentroid(useCurrent = true)
+                                var next = latestCamera.panBy(pan.x, pan.y)
+                                if (zoom != 1f && zoom.isFinite() && zoom > 0f && centroid != Offset.Unspecified) {
+                                    next = next.zoomAround(zoom.toDouble(), centroid.x, centroid.y)
+                                }
+                                latestOnCameraChange(next, true)
+                                event.changes.forEach { it.consume() }
+                                continue
                             }
-                            inMultiTouchPan = true
-                            val zoom = event.calculateZoom()
-                            val pan = event.calculatePan()
-                            val centroid = event.calculateCentroid(useCurrent = true)
-                            var next = latestCamera.panBy(pan.x, pan.y)
-                            if (zoom != 1f && zoom.isFinite() && zoom > 0f && centroid != Offset.Unspecified) {
-                                next = next.zoomAround(zoom.toDouble(), centroid.x, centroid.y)
-                            }
-                            latestOnCameraChange(next, true)
-                            event.changes.forEach { it.consume() }
-                            continue
-                        }
 
-                        if (pressedChanges.isEmpty()) {
-                            // Pointer lifted / cancelled
-                            if (activeStrokeSent) {
+                            if (relevantPressed.isEmpty()) {
                                 val endChange = event.changes.firstOrNull { it.id == firstDown.id }
                                     ?: event.changes.firstOrNull()
                                 val endPos = endChange?.position ?: lastSinglePos
-                                val phase = if (event.type == PointerEventType.Exit) {
-                                    BoardPointerPhase.CANCEL
-                                } else {
-                                    BoardPointerPhase.UP
+                                val wasAborted = event.type == PointerEventType.Exit ||
+                                    (endChange != null && endChange.isConsumed)
+                                when (sm.onAllPointersUp(aborted = wasAborted)) {
+                                    GestureDecision.EmitUp -> {
+                                        val upSample = makeSample(
+                                            posPx = endPos,
+                                            phase = BoardPointerPhase.UP,
+                                            device = firstDevice,
+                                            modifiers = mods,
+                                            pressure = endChange?.pressure ?: 0f,
+                                        )
+                                        latestOnPointerBatch(listOf(upSample), latestCamera.toFfiCamera(densityScale))
+                                    }
+                                    GestureDecision.EmitCancel -> {
+                                        val cancelSample = makeSample(
+                                            posPx = endPos,
+                                            phase = BoardPointerPhase.CANCEL,
+                                            device = firstDevice,
+                                            modifiers = mods,
+                                            pressure = 0f,
+                                        )
+                                        latestOnPointerBatch(listOf(cancelSample), latestCamera.toFfiCamera(densityScale))
+                                    }
+                                    GestureDecision.SyncCameraAfterPan -> {
+                                        // Sync updated local zoom to Rust once after pinch/pan settles
+                                        // so handle & rotate hit-testing remains crisp at the new zoom level.
+                                        val hoverSample = makeSample(
+                                            posPx = endPos,
+                                            phase = BoardPointerPhase.HOVER,
+                                            device = firstDevice,
+                                            modifiers = mods,
+                                            pressure = 0f,
+                                        )
+                                        latestOnPointerBatch(listOf(hoverSample), latestCamera.toFfiCamera(densityScale))
+                                    }
+                                    else -> Unit
                                 }
-                                val upSample = makeSample(
-                                    posPx = endPos,
-                                    phase = phase,
-                                    device = firstDevice,
-                                    modifiers = mods,
-                                    pressure = endChange?.pressure ?: 0f,
-                                )
-                                latestOnPointerBatch(listOf(upSample), latestCamera.toFfiCamera(densityScale))
+                                break
                             }
-                            break
-                        }
 
-                        val primary = pressedChanges.firstOrNull { it.id == firstDown.id } ?: pressedChanges.first()
-                        val delta = primary.position - lastSinglePos
-                        lastSinglePos = primary.position
+                            val primary = relevantPressed.firstOrNull { it.id == firstDown.id } ?: relevantPressed.first()
+                            val delta = primary.position - lastSinglePos
+                            lastSinglePos = primary.position
 
-                        if (inMultiTouchPan || handPanOnly) {
-                            if (delta != Offset.Zero) {
-                                latestOnCameraChange(latestCamera.panBy(delta.x, delta.y), true)
-                            }
-                            primary.consume()
-                        } else if (activeStrokeSent) {
-                            val samples = ArrayList<BoardPointerSample>(primary.historical.size + 1)
-                            for (hist in primary.historical) {
+                            if (sm.isLocalPanActive) {
+                                if (delta != Offset.Zero) {
+                                    latestOnCameraChange(latestCamera.panBy(delta.x, delta.y), true)
+                                }
+                                primary.consume()
+                            } else if (sm.isEditStrokeActive) {
+                                val samples = ArrayList<BoardPointerSample>(primary.historical.size + 1)
+                                for (hist in primary.historical) {
+                                    samples.add(
+                                        makeSample(
+                                            posPx = hist.position,
+                                            phase = BoardPointerPhase.MOVE,
+                                            device = firstDevice,
+                                            modifiers = mods,
+                                            pressure = primary.pressure,
+                                        ),
+                                    )
+                                }
                                 samples.add(
                                     makeSample(
-                                        posPx = hist.position,
+                                        posPx = primary.position,
                                         phase = BoardPointerPhase.MOVE,
                                         device = firstDevice,
                                         modifiers = mods,
                                         pressure = primary.pressure,
                                     ),
                                 )
+                                latestOnPointerBatch(samples, latestCamera.toFfiCamera(densityScale))
+                                primary.consume()
                             }
-                            samples.add(
-                                makeSample(
-                                    posPx = primary.position,
-                                    phase = BoardPointerPhase.MOVE,
-                                    device = firstDevice,
-                                    modifiers = mods,
-                                    pressure = primary.pressure,
-                                ),
+                        }
+                    } finally {
+                        // Guaranteed single CANCEL if pointerInput is cancelled/disposed mid-stroke
+                        if (sm.onCoroutineCancelled() == GestureDecision.EmitCancel) {
+                            val cancelSample = makeSample(
+                                posPx = lastSinglePos,
+                                phase = BoardPointerPhase.CANCEL,
+                                device = firstDevice,
+                                modifiers = lastMods,
+                                pressure = 0f,
                             )
-                            latestOnPointerBatch(samples, latestCamera.toFfiCamera(densityScale))
-                            primary.consume()
+                            latestOnPointerBatch(listOf(cancelSample), latestCamera.toFfiCamera(densityScale))
+                        }
+                        if (isStylusEraser) {
+                            latestOnStylusEraserOverride(false)
                         }
                     }
                 }
@@ -616,6 +709,10 @@ fun WhiteboardCanvas(
                 request = textEdit,
                 camera = camera,
                 density = densityScale,
+                onDraftChanged = { updated ->
+                    latestInlineDraft = updated
+                    onTextDraftChanged(updated)
+                },
                 onCommit = { committed -> onCommitTextEdit(textEdit.elementId, committed) },
                 onCancel = onCancelTextEdit,
             )
@@ -628,61 +725,233 @@ private fun InlineBoardTextEditor(
     request: BoardTextEditRequest,
     camera: BoardCameraState,
     density: Float,
+    onDraftChanged: (String) -> Unit,
     onCommit: (String) -> Unit,
     onCancel: () -> Unit,
 ) {
     val colors = ClarityTheme.colors
+    val type = ClarityTheme.typography
     var draft by remember(request.elementId, request.text) { mutableStateOf(request.text) }
+    var settled by remember(request.elementId) { mutableStateOf(false) }
+    var hadFocus by remember(request.elementId) { mutableStateOf(false) }
+    val latestOnCommit by rememberUpdatedState(onCommit)
+    val latestOnCancel by rememberUpdatedState(onCancel)
     val focusRequester = remember { FocusRequester() }
+
+    fun commitOnce() {
+        if (settled) return
+        settled = true
+        latestOnCommit(draft)
+    }
+
+    fun cancelOnce() {
+        if (settled) return
+        settled = true
+        latestOnCancel()
+    }
+
     LaunchedEffect(request.elementId) {
+        onDraftChanged(draft)
         runCatching { focusRequester.requestFocus() }
+    }
+
+    // If Rust replaces textEdit with another element before explicit commit/cancel, preserve draft
+    DisposableEffect(request.elementId) {
+        onDispose {
+            if (!settled) {
+                settled = true
+                latestOnCommit(draft)
+            }
+        }
     }
 
     val screenX = camera.sceneToScreenX(request.bounds.x).roundToInt()
     val screenY = camera.sceneToScreenY(request.bounds.y).roundToInt()
-    val minWidthDp = ((request.bounds.width * camera.zoom) / density).coerceAtLeast(80.0).dp
-    val minHeightDp = ((request.bounds.height * camera.zoom) / density).coerceAtLeast(32.0).dp
-    val scaledSp = ((request.fontSize * camera.zoom) / density).coerceIn(11.0, 72.0).sp
+    val minWidthDp = ((request.bounds.width * camera.zoom) / density).coerceAtLeast(110.0).dp
+    val minHeightDp = ((request.bounds.height * camera.zoom) / density).coerceAtLeast(36.0).dp
+    val scaledSp = ((request.fontSize * camera.zoom) / density).coerceIn(12.0, 72.0).sp
     val family = when (request.fontFamily.toInt()) {
         3, 8 -> FontFamily.Monospace
         1, 4 -> FontFamily.Serif
         else -> FontFamily.SansSerif
     }
 
-    Box(
-        modifier = Modifier
-            .offset { IntOffset(screenX, screenY) }
-            .defaultMinSize(minWidth = minWidthDp, minHeight = minHeightDp)
-            .background(colors.surfaceOverlay.copy(alpha = 0.94f), RoundedCornerShape(ClarityRadius.r6.dp))
-            .border(1.5.dp, colors.accent, RoundedCornerShape(ClarityRadius.r6.dp))
-            .padding(horizontal = 6.dp, vertical = 4.dp),
+    Column(
+        verticalArrangement = Arrangement.spacedBy(4.dp),
+        modifier = Modifier.offset { IntOffset(screenX, screenY) },
     ) {
-        BasicTextField(
-            value = draft,
-            onValueChange = { draft = it },
-            textStyle = TextStyle(
-                color = colors.textPrimary,
-                fontSize = scaledSp,
-                fontFamily = family,
-            ),
-            cursorBrush = SolidColor(colors.accent),
+        Box(
             modifier = Modifier
-                .focusRequester(focusRequester)
-                .onPreviewKeyEvent { event ->
-                    if (event.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
-                    when {
-                        event.key == Key.Escape -> {
-                            onCancel()
-                            true
-                        }
-                        event.key == Key.Enter && event.isCtrlPressed -> {
-                            onCommit(draft)
-                            true
-                        }
-                        else -> false
-                    }
+                .defaultMinSize(minWidth = minWidthDp, minHeight = minHeightDp)
+                .background(colors.surfaceOverlay.copy(alpha = 0.96f), RoundedCornerShape(ClarityRadius.r6.dp))
+                .border(1.5.dp, colors.accent, RoundedCornerShape(ClarityRadius.r6.dp))
+                .padding(horizontal = 8.dp, vertical = 6.dp),
+        ) {
+            BasicTextField(
+                value = draft,
+                onValueChange = {
+                    draft = it
+                    onDraftChanged(it)
                 },
-        )
+                textStyle = TextStyle(
+                    color = colors.textPrimary,
+                    fontSize = scaledSp,
+                    fontFamily = family,
+                ),
+                cursorBrush = SolidColor(colors.accent),
+                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                keyboardActions = KeyboardActions(onDone = { commitOnce() }),
+                modifier = Modifier
+                    .focusRequester(focusRequester)
+                    .onFocusChanged { focusState ->
+                        if (focusState.isFocused) {
+                            hadFocus = true
+                        } else if (hadFocus) {
+                            commitOnce()
+                        }
+                    }
+                    .onPreviewKeyEvent { event ->
+                        if (event.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
+                        when {
+                            event.key == Key.Escape -> {
+                                cancelOnce()
+                                true
+                            }
+                            event.key == Key.Enter && event.isCtrlPressed -> {
+                                commitOnce()
+                                true
+                            }
+                            else -> false
+                        }
+                    },
+            )
+        }
+        // Compact touch/soft-keyboard action strip (Done / Cancel)
+        Row(
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                text = "Done",
+                style = type.badge.copy(fontWeight = FontWeight.SemiBold),
+                color = colors.textOnAccent,
+                modifier = Modifier
+                    .clip(CircleShape)
+                    .background(colors.accent)
+                    .clickable(onClick = ::commitOnce)
+                    .padding(horizontal = 10.dp, vertical = 4.dp),
+            )
+            Text(
+                text = ClarityStrings.signinCancel,
+                style = type.badge.copy(fontWeight = FontWeight.Medium),
+                color = colors.textPrimary,
+                modifier = Modifier
+                    .clip(CircleShape)
+                    .background(colors.surfaceOverlay)
+                    .border(1.dp, colors.separator, CircleShape)
+                    .clickable(onClick = ::cancelOnce)
+                    .padding(horizontal = 10.dp, vertical = 4.dp),
+            )
+        }
+    }
+}
+
+internal enum class GestureDecision {
+    None,
+    EmitDown,
+    EmitUp,
+    EmitCancel,
+    EmitCancelAndPan,
+    IgnoreSecondary,
+    SyncCameraAfterPan,
+}
+
+/**
+ * Pure deterministic pointer gesture state machine for editable tablets:
+ * - PEN strokes reject resting TOUCH palms completely.
+ * - TOUCH strokes interrupted by a 2nd finger within `150 ms` emit exactly one `CANCEL`
+ *   and transition to local 2-finger pinch/pan; after `150 ms`, accidental secondary touch is ignored.
+ * - System cancel, consumed release, or coroutine disposal ALWAYS emits at most one `CANCEL`.
+ */
+internal class BoardGestureStateMachine {
+    private var primaryDevice: BoardPointerDevice? = null
+    private var editStrokeActive: Boolean = false
+    private var localPanActive: Boolean = false
+    private var cancelEmitted: Boolean = false
+
+    val isEditStrokeActive: Boolean get() = editStrokeActive
+    val isLocalPanActive: Boolean get() = localPanActive
+
+    fun shouldIgnoreTouchPointers(): Boolean = primaryDevice == BoardPointerDevice.PEN && editStrokeActive
+
+    fun onPrimaryDown(
+        device: BoardPointerDevice,
+        timestampMs: Long,
+        isEditable: Boolean,
+        activeTool: BoardTool,
+        fingerDrawEnabled: Boolean,
+    ): GestureDecision {
+        primaryDevice = device
+        cancelEmitted = false
+        val handPanOnly = activeTool == BoardTool.HAND ||
+            (device == BoardPointerDevice.TOUCH && !fingerDrawEnabled)
+        return if (!handPanOnly && isEditable && timestampMs >= 0L) {
+            editStrokeActive = true
+            localPanActive = false
+            GestureDecision.EmitDown
+        } else {
+            editStrokeActive = false
+            localPanActive = true
+            GestureDecision.None
+        }
+    }
+
+    fun onSecondPointerDown(elapsedMs: Long): GestureDecision {
+        if (primaryDevice == BoardPointerDevice.PEN && editStrokeActive) {
+            return GestureDecision.IgnoreSecondary
+        }
+        if (editStrokeActive) {
+            return if (primaryDevice == BoardPointerDevice.TOUCH && elapsedMs <= PINCH_OVERRIDE_WINDOW_MS) {
+                editStrokeActive = false
+                localPanActive = true
+                cancelEmitted = true
+                GestureDecision.EmitCancelAndPan
+            } else {
+                GestureDecision.IgnoreSecondary
+            }
+        }
+        localPanActive = true
+        return GestureDecision.None
+    }
+
+    fun onAllPointersUp(aborted: Boolean): GestureDecision {
+        if (editStrokeActive) {
+            editStrokeActive = false
+            return if (aborted) {
+                if (cancelEmitted) {
+                    GestureDecision.None
+                } else {
+                    cancelEmitted = true
+                    GestureDecision.EmitCancel
+                }
+            } else {
+                GestureDecision.EmitUp
+            }
+        }
+        val wasPan = localPanActive
+        localPanActive = false
+        return if (wasPan) GestureDecision.SyncCameraAfterPan else GestureDecision.None
+    }
+
+    fun onCoroutineCancelled(): GestureDecision {
+        if (!editStrokeActive || cancelEmitted) return GestureDecision.None
+        editStrokeActive = false
+        cancelEmitted = true
+        return GestureDecision.EmitCancel
+    }
+
+    companion object {
+        const val PINCH_OVERRIDE_WINDOW_MS: Long = 150L
     }
 }
 
@@ -703,6 +972,18 @@ private class BoardNativeRenderer(
     private val srcRect = Rect()
     private val dstRectF = RectF()
     private val overlayPath = Path()
+    private val placeholderDashEffect = DashPathEffect(floatArrayOf(6f, 4f), 0f)
+    private var cachedSnapDashDensity: Float = -1f
+    private var cachedSnapDashEffect: DashPathEffect? = null
+
+    private fun snapDashEffect(density: Float): DashPathEffect {
+        val existing = cachedSnapDashEffect
+        if (existing != null && cachedSnapDashDensity == density) return existing
+        val created = DashPathEffect(floatArrayOf(5f * density, 4f * density), 0f)
+        cachedSnapDashDensity = density
+        cachedSnapDashEffect = created
+        return created
+    }
 
     fun drawScene(
         canvas: AndroidCanvas,
@@ -776,8 +1057,11 @@ private class BoardNativeRenderer(
         canvas.restore()
 
         // 4. Constant screen-size overlays (editing chrome + collaborative presence)
+        // Compute selection/marquee/binding contrast accent from BOARD luminance (never app Dark Mode!)
+        val boardAccentArgb = boardOverlayAccentArgb(backgroundArgb)
+
         overlay?.bindingHalo?.let { halo ->
-            drawBindingHalo(canvas, halo, camera, density, accentArgb)
+            drawBindingHalo(canvas, halo, camera, density, boardAccentArgb)
         }
 
         overlay?.snapGuides?.takeIf { it.isNotEmpty() }?.let { guides ->
@@ -785,11 +1069,11 @@ private class BoardNativeRenderer(
         }
 
         overlay?.marquee?.let { marquee ->
-            drawMarquee(canvas, marquee, camera, density, accentArgb)
+            drawMarquee(canvas, marquee, camera, density, boardAccentArgb)
         }
 
         overlay?.selectionBox?.let { selBox ->
-            drawSelectionBox(canvas, selBox, camera, density, accentArgb)
+            drawSelectionBox(canvas, selBox, camera, density, boardAccentArgb)
         }
 
         overlay?.eraserTrail?.takeIf { it.size >= 2 }?.let { trail ->
@@ -926,7 +1210,8 @@ private class BoardNativeRenderer(
     ) {
         overlayStrokePaint.color = 0xFFE11D48.toInt()
         overlayStrokePaint.strokeWidth = 1.25f * density
-        overlayStrokePaint.pathEffect = DashPathEffect(floatArrayOf(5f * density, 4f * density), 0f)
+        overlayStrokePaint.strokeCap = Paint.Cap.BUTT
+        overlayStrokePaint.pathEffect = snapDashEffect(density)
         for (guide in guides) {
             canvas.drawLine(
                 camera.sceneToScreenX(guide.start.x),
@@ -956,6 +1241,7 @@ private class BoardNativeRenderer(
         overlayStrokePaint.strokeJoin = Paint.Join.ROUND
         overlayStrokePaint.pathEffect = null
         canvas.drawPath(overlayPath, overlayStrokePaint)
+        overlayStrokePaint.strokeCap = Paint.Cap.BUTT
     }
 
     private fun drawSelectionBox(
@@ -979,6 +1265,8 @@ private class BoardNativeRenderer(
         dstRectF.set(left, top, right, bottom)
         overlayStrokePaint.color = accentArgb
         overlayStrokePaint.strokeWidth = 1.5f * density
+        overlayStrokePaint.strokeCap = Paint.Cap.BUTT
+        overlayStrokePaint.strokeJoin = Paint.Join.MITER
         overlayStrokePaint.pathEffect = null
         canvas.drawRect(dstRectF, overlayStrokePaint)
         canvas.restore()
@@ -1330,7 +1618,7 @@ private class BoardNativeRenderer(
         strokePaint.strokeWidth = 1.5f
         strokePaint.strokeCap = Paint.Cap.ROUND
         strokePaint.strokeJoin = Paint.Join.ROUND
-        strokePaint.pathEffect = DashPathEffect(floatArrayOf(6f, 4f), 0f)
+        strokePaint.pathEffect = placeholderDashEffect
         canvas.drawRoundRect(dstRectF, corner, corner, strokePaint)
         strokePaint.pathEffect = null
 
@@ -1604,6 +1892,14 @@ internal fun bestContrastTextArgb(bgArgb: Int): Int {
 }
 
 private fun isLightArgb(argb: Int): Boolean = relativeLuminance(argb) > 0.35
+
+/**
+ * Picks high-contrast selection/marquee/binding overlay accent from the BOARD background luminance
+ * (`#0B7285` on light boards -> 5.56:1 on white, `#2EC4DA` on dark boards -> > 7.5:1), never from
+ * the app's Dark Mode UI theme.
+ */
+internal fun boardOverlayAccentArgb(boardBgArgb: Int): Int =
+    if (isLightArgb(boardBgArgb)) 0xFF0B7285.toInt() else 0xFF2EC4DA.toInt()
 
 /**
  * Bounded byte-budget LRU coordinator for board images with a per-viewport eviction guard
