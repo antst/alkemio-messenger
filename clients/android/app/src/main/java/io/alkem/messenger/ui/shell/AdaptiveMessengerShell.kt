@@ -50,7 +50,10 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.isAltPressed
 import androidx.compose.ui.input.key.isCtrlPressed
+import androidx.compose.ui.input.key.isMetaPressed
+import androidx.compose.ui.input.key.isShiftPressed
 import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
@@ -80,6 +83,7 @@ import io.alkem.messenger.design.ClarityStrings
 import io.alkem.messenger.design.ClarityTheme
 import io.alkem.messenger.platform.NotificationCoordinator
 import io.alkem.messenger.ui.ClarityBreakpoint
+import io.alkem.messenger.ui.activity.ActivityDetailCanvas
 import io.alkem.messenger.ui.activity.ActivityFeedScreen
 import io.alkem.messenger.ui.auth.SignInScreen
 import io.alkem.messenger.ui.call.CallStageScreen
@@ -97,7 +101,10 @@ import io.alkem.messenger.ui.sheets.QuickSwitcherDialog
 import io.alkem.messenger.ui.timeline.ForwardMessageBottomSheet
 import io.alkem.messenger.ui.timeline.TimelinePane
 import io.alkem.messenger.ui.timeline.openSafeBrowserUrl
+import uniffi.alkemio_ffi.DocumentKind
+import uniffi.alkemio_ffi.FfiAlkemioNotificationItem
 import uniffi.alkemio_ffi.FfiCallSurfaceMode
+import uniffi.alkemio_ffi.FfiNotificationDocumentTarget
 
 @Composable
 fun AdaptiveMessengerShell(
@@ -257,19 +264,79 @@ private fun SignedInAdaptiveWorkspace(
         }
     }
 
+    fun openMemoTarget(target: FfiNotificationDocumentTarget) {
+        if (breakpoint.isCompact || uiState.isDemoMode) {
+            store.openMemoDocument(
+                documentId = target.id,
+                title = target.title,
+                browserUrl = target.url,
+                openInlineInPhoneShell = true,
+            )
+        } else {
+            // Android tablet (`sw >= 600dp`): launch dedicated DocumentActivity (1 Recents entry per doc).
+            val intent = DocumentActivity.createLaunchIntent(
+                context = context,
+                documentId = target.id,
+                title = target.title,
+                url = target.url,
+            )
+            runCatching { context.startActivity(intent) }.onFailure {
+                store.openMemoDocument(
+                    documentId = target.id,
+                    title = target.title,
+                    browserUrl = target.url,
+                    openInlineInPhoneShell = true,
+                )
+            }
+        }
+    }
+
+    fun openNotificationTarget(
+        item: FfiAlkemioNotificationItem,
+        forceBrowser: Boolean = false,
+    ) {
+        store.markAlkemioNotificationRead(item.id)
+        val docTarget = item.documentTarget
+        val fallbackUrl = (docTarget?.url ?: item.browserUrl)?.trim()?.takeIf { it.isNotEmpty() }
+        if (forceBrowser) {
+            if (fallbackUrl != null) {
+                openSafeBrowserUrl(context, fallbackUrl)
+            }
+            return
+        }
+        when {
+            docTarget != null && docTarget.kind == DocumentKind.MEMO -> openMemoTarget(docTarget)
+            docTarget != null && docTarget.kind == DocumentKind.WHITEBOARD -> {
+                if (fallbackUrl != null) {
+                    openSafeBrowserUrl(context, fallbackUrl)
+                }
+            }
+            else -> {
+                val chatRoomId = store.resolveNotificationChatRoomId(item)
+                when {
+                    chatRoomId != null -> store.openChatFromNotification(chatRoomId, item.id)
+                    fallbackUrl != null -> openSafeBrowserUrl(context, fallbackUrl)
+                }
+            }
+        }
+    }
+
     Box(modifier = Modifier.fillMaxSize()) {
         if (breakpoint.isCompact) {
             val saveableStateHolder = rememberSaveableStateHolder()
             val isInPushedChat = uiState.activeCompactTab == MobileRootTab.Chats && uiState.selectedRoomId != null
+            val isInPushedActivityDetail = uiState.activeCompactTab == MobileRootTab.Activity && uiState.selectedNotification != null
 
             BackHandler(
                 enabled = isInPushedChat ||
+                    isInPushedActivityDetail ||
                     uiState.inspectorMode != InspectorMode.None ||
                     uiState.activeCompactTab != MobileRootTab.Chats,
             ) {
                 when {
                     uiState.inspectorMode != InspectorMode.None -> store.setInspectorMode(InspectorMode.None)
                     isInPushedChat -> store.deselectRoom()
+                    isInPushedActivityDetail -> store.clearNotificationSelection()
                     uiState.activeCompactTab != MobileRootTab.Chats -> store.selectCompactTab(MobileRootTab.Chats)
                 }
             }
@@ -294,6 +361,7 @@ private fun SignedInAdaptiveWorkspace(
                 Box(modifier = Modifier.weight(1f)) {
                     val stateKey = when {
                         isInPushedChat -> "tab-chats-timeline"
+                        isInPushedActivityDetail -> "tab-activity-detail"
                         else -> "tab-${uiState.activeCompactTab.name}"
                     }
                     saveableStateHolder.SaveableStateProvider(key = stateKey) {
@@ -372,23 +440,45 @@ private fun SignedInAdaptiveWorkspace(
                                 }
                             }
                             MobileRootTab.Activity -> {
-                                ActivityFeedScreen(
-                                    uiState = uiState,
-                                    showCloseButton = false,
-                                    onClose = {},
-                                    onRefresh = { store.loadAlkemioNotifications(reset = true) },
-                                    onLoadMore = { store.loadAlkemioNotifications(reset = false) },
-                                    onMarkRead = { store.markAlkemioNotificationRead(it) },
-                                    onMarkAllRead = { store.markAllAlkemioNotificationsRead() },
-                                    onOpenDocument = { target ->
-                                        store.openMemoDocument(
-                                            documentId = target.id,
-                                            title = target.title,
-                                            browserUrl = target.url,
-                                            openInlineInPhoneShell = true,
-                                        )
-                                    },
-                                )
+                                if (isInPushedActivityDetail) {
+                                    ActivityDetailCanvas(
+                                        uiState = uiState,
+                                        showBackButton = true,
+                                        resolveChatRoomId = { store.resolveNotificationChatRoomId(it) },
+                                        onBack = { store.clearNotificationSelection() },
+                                        onOpenDocument = { target, notifId ->
+                                            store.markAlkemioNotificationRead(notifId)
+                                            if (target.kind == DocumentKind.MEMO) {
+                                                openMemoTarget(target)
+                                            } else {
+                                                target.url?.takeIf { it.isNotBlank() }?.let { openSafeBrowserUrl(context, it) }
+                                            }
+                                        },
+                                        onOpenChat = { roomId, notifId ->
+                                            store.openChatFromNotification(roomId, notifId)
+                                        },
+                                        onOpenInBrowser = { url, notifId ->
+                                            store.markAlkemioNotificationRead(notifId)
+                                            openSafeBrowserUrl(context, url)
+                                        },
+                                        onToggleRead = { notifId -> store.toggleNotificationRead(notifId) },
+                                        onMarkAllRead = { store.markAllAlkemioNotificationsRead() },
+                                    )
+                                } else {
+                                    ActivityFeedScreen(
+                                        uiState = uiState,
+                                        isCompact = true,
+                                        showCloseButton = false,
+                                        resolveChatRoomId = { store.resolveNotificationChatRoomId(it) },
+                                        onClose = {},
+                                        onRefresh = { store.loadAlkemioNotifications(reset = true) },
+                                        onLoadMore = { store.loadAlkemioNotifications(reset = false) },
+                                        onSelectFilter = { store.setActivityFilter(it) },
+                                        onSelectNotification = { store.selectNotification(it) },
+                                        onOpenNotification = { openNotificationTarget(it) },
+                                        onMarkAllRead = { store.markAllAlkemioNotificationsRead() },
+                                    )
+                                }
                             }
                             MobileRootTab.Settings -> {
                                 SettingsScreen(
@@ -406,7 +496,7 @@ private fun SignedInAdaptiveWorkspace(
                     }
                 }
 
-                if (!isInPushedChat) {
+                if (!isInPushedChat && !isInPushedActivityDetail) {
                     CompactBottomTabBar(
                         selectedTab = uiState.activeCompactTab,
                         chatsUnreadBadge = uiState.effectiveBadgeCount.toInt(),
@@ -442,9 +532,19 @@ private fun SignedInAdaptiveWorkspace(
                 }
             }
         } else {
-            // Medium (600–1099 dp) & Wide (>= 1100 dp) Tablet Workspace
-            BackHandler(enabled = uiState.inspectorMode != InspectorMode.None) {
-                store.setInspectorMode(InspectorMode.None)
+            // Medium (600–1099 dp) & Wide (>= 1100 dp) Tablet Workspace (ADR-0016 section-owned Column 3)
+            val isMasterDetailActivity = breakpoint.usesMasterDetailActivity(totalWidthDp)
+
+            BackHandler(
+                enabled = (!uiState.showTabletActivityFeed && uiState.inspectorMode != InspectorMode.None) ||
+                    (uiState.showTabletActivityFeed && uiState.selectedNotificationId != null),
+            ) {
+                when {
+                    uiState.showTabletActivityFeed && uiState.selectedNotificationId != null ->
+                        store.clearNotificationSelection()
+                    uiState.inspectorMode != InspectorMode.None ->
+                        store.setInspectorMode(InspectorMode.None)
+                }
             }
 
             Box(
@@ -454,23 +554,75 @@ private fun SignedInAdaptiveWorkspace(
                     .statusBarsPadding()
                     .navigationBarsPadding()
                     .onPreviewKeyEvent { event ->
-                        // Respect command scope: `app` shortcuts do not fire while a Memo editor is focused.
+                        // Respect command scope: `app` & `activity` shortcuts do not fire while a Memo editor is focused.
                         if (uiState.activePhoneMemoId != null) return@onPreviewKeyEvent false
-                        if (event.type == KeyEventType.KeyDown && event.isCtrlPressed) {
+                        if (event.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
+
+                        // App-scoped shortcuts
+                        if (event.isCtrlPressed && !event.isAltPressed && !event.isMetaPressed) {
                             when (event.key) {
                                 Key.K -> {
                                     store.setQuickSwitcherVisible(true)
-                                    true
+                                    return@onPreviewKeyEvent true
                                 }
                                 Key.Comma -> {
                                     store.setTabletSettingsVisible(true)
-                                    true
+                                    return@onPreviewKeyEvent true
                                 }
-                                else -> false
+                                else -> Unit
                             }
-                        } else {
-                            false
                         }
+
+                        // Activity-scoped hardware keyboard triage (`design/commands.json`, ADR-0016)
+                        val activityShortcutsActive = uiState.showTabletActivityFeed &&
+                            !uiState.showQuickSwitcher &&
+                            !uiState.showTabletSettingsDialog &&
+                            uiState.activeCall?.stageExpanded != true
+                        if (activityShortcutsActive && !event.isAltPressed && !event.isMetaPressed) {
+                            when {
+                                !event.isCtrlPressed && !event.isShiftPressed &&
+                                    (event.key == Key.DirectionDown || event.key == Key.J) -> {
+                                    store.stepNotificationSelection(+1)
+                                    return@onPreviewKeyEvent true
+                                }
+                                !event.isCtrlPressed && !event.isShiftPressed &&
+                                    (event.key == Key.DirectionUp || event.key == Key.K) -> {
+                                    store.stepNotificationSelection(-1)
+                                    return@onPreviewKeyEvent true
+                                }
+                                event.key == Key.Enter && event.isCtrlPressed -> {
+                                    val selected = uiState.selectedNotification
+                                    if (selected != null) {
+                                        openNotificationTarget(selected, forceBrowser = true)
+                                        return@onPreviewKeyEvent true
+                                    }
+                                }
+                                event.key == Key.Enter && !event.isCtrlPressed -> {
+                                    val selected = uiState.selectedNotification
+                                    if (selected != null) {
+                                        openNotificationTarget(selected, forceBrowser = false)
+                                        return@onPreviewKeyEvent true
+                                    }
+                                }
+                                event.key == Key.M && event.isShiftPressed && !event.isCtrlPressed -> {
+                                    store.markAllAlkemioNotificationsRead()
+                                    return@onPreviewKeyEvent true
+                                }
+                                event.key == Key.M && !event.isShiftPressed && !event.isCtrlPressed -> {
+                                    if (uiState.selectedNotificationId != null) {
+                                        store.toggleSelectedNotificationRead()
+                                        return@onPreviewKeyEvent true
+                                    }
+                                }
+                                event.key == Key.Escape && !event.isCtrlPressed -> {
+                                    if (uiState.selectedNotificationId != null) {
+                                        store.clearNotificationSelection()
+                                        return@onPreviewKeyEvent true
+                                    }
+                                }
+                            }
+                        }
+                        false
                     },
             ) {
                 Column(modifier = Modifier.fillMaxSize()) {
@@ -486,157 +638,230 @@ private fun SignedInAdaptiveWorkspace(
                         HorizontalDivider(color = colors.separator)
                     }
                     Row(modifier = Modifier.weight(1f).fillMaxWidth()) {
-                    TabletNavigationRail(
-                        uiState = uiState,
-                        onSelectChats = { store.setTabletActivityFeedVisible(false) },
-                        onSelectActivity = { store.setTabletActivityFeedVisible(!uiState.showTabletActivityFeed) },
-                        onOpenSettings = { store.setTabletSettingsVisible(true) },
-                        onOpenProfile = { store.setProfileEditorVisible(true) },
-                    )
+                        TabletNavigationRail(
+                            uiState = uiState,
+                            onSelectChats = { store.setTabletActivityFeedVisible(false) },
+                            onSelectActivity = { store.setTabletActivityFeedVisible(true) },
+                            onOpenSettings = { store.setTabletSettingsVisible(true) },
+                            onOpenProfile = { store.setProfileEditorVisible(true) },
+                        )
 
-                    VerticalDivider(color = colors.separator)
+                        VerticalDivider(color = colors.separator)
 
-                    Box(
-                        modifier = Modifier
-                            .width(breakpoint.sidebarWidth(totalWidthDp))
-                            .fillMaxHeight(),
-                    ) {
                         if (uiState.showTabletActivityFeed) {
-                            ActivityFeedScreen(
+                            // ADR-0016: Activity owns Columns 2 & 3 cleanly — never leaks stale Chat timeline or Inspector.
+                            if (isMasterDetailActivity) {
+                                Box(
+                                    modifier = Modifier
+                                        .width(breakpoint.sidebarWidth(totalWidthDp))
+                                        .fillMaxHeight(),
+                                ) {
+                                    ActivityFeedScreen(
+                                        uiState = uiState,
+                                        isCompact = false,
+                                        showCloseButton = false,
+                                        resolveChatRoomId = { store.resolveNotificationChatRoomId(it) },
+                                        onClose = { store.setTabletActivityFeedVisible(false) },
+                                        onRefresh = { store.loadAlkemioNotifications(reset = true) },
+                                        onLoadMore = { store.loadAlkemioNotifications(reset = false) },
+                                        onSelectFilter = { store.setActivityFilter(it) },
+                                        onSelectNotification = { store.selectNotification(it) },
+                                        onOpenNotification = { openNotificationTarget(it) },
+                                        onMarkAllRead = { store.markAllAlkemioNotificationsRead() },
+                                    )
+                                }
+
+                                VerticalDivider(color = colors.separator)
+
+                                ActivityDetailCanvas(
+                                    uiState = uiState,
+                                    showBackButton = false,
+                                    resolveChatRoomId = { store.resolveNotificationChatRoomId(it) },
+                                    onBack = { store.clearNotificationSelection() },
+                                    onOpenDocument = { target, notifId ->
+                                        store.markAlkemioNotificationRead(notifId)
+                                        if (target.kind == DocumentKind.MEMO) {
+                                            openMemoTarget(target)
+                                        } else {
+                                            target.url?.takeIf { it.isNotBlank() }?.let { openSafeBrowserUrl(context, it) }
+                                        }
+                                    },
+                                    onOpenChat = { roomId, notifId ->
+                                        store.openChatFromNotification(roomId, notifId)
+                                    },
+                                    onOpenInBrowser = { url, notifId ->
+                                        store.markAlkemioNotificationRead(notifId)
+                                        openSafeBrowserUrl(context, url)
+                                    },
+                                    onToggleRead = { notifId -> store.toggleNotificationRead(notifId) },
+                                    onMarkAllRead = { store.markAllAlkemioNotificationsRead() },
+                                    modifier = Modifier.weight(1f).fillMaxHeight(),
+                                )
+                            } else {
+                                // Medium (600–839 dp): Full-width Activity list + slide-over detail sheet below
+                                ActivityFeedScreen(
+                                    uiState = uiState,
+                                    isCompact = false,
+                                    showCloseButton = false,
+                                    resolveChatRoomId = { store.resolveNotificationChatRoomId(it) },
+                                    onClose = { store.setTabletActivityFeedVisible(false) },
+                                    onRefresh = { store.loadAlkemioNotifications(reset = true) },
+                                    onLoadMore = { store.loadAlkemioNotifications(reset = false) },
+                                    onSelectFilter = { store.setActivityFilter(it) },
+                                    onSelectNotification = { store.selectNotification(it) },
+                                    onOpenNotification = { openNotificationTarget(it) },
+                                    onMarkAllRead = { store.markAllAlkemioNotificationsRead() },
+                                    modifier = Modifier.weight(1f).fillMaxHeight(),
+                                )
+                            }
+                        } else {
+                            Box(
+                                modifier = Modifier
+                                    .width(breakpoint.sidebarWidth(totalWidthDp))
+                                    .fillMaxHeight(),
+                            ) {
+                                ChatListPane(
+                                    uiState = uiState,
+                                    breakpoint = breakpoint,
+                                    listState = chatListState,
+                                    onSelectRoom = { store.selectRoom(it) },
+                                    onSelectFolder = { store.selectFolder(it) },
+                                    onReorderFolders = { m, t -> store.reorderChatFolders(m, t) },
+                                    onOpenNewChat = { store.setNewChatSheetVisible(true) },
+                                    onOpenFolderEditor = { store.setFolderEditorTarget(it) },
+                                    onSearchQueryChanged = { store.updateChatListSearch(it) },
+                                    onSetPinned = { id, p -> store.setPinned(id, p) },
+                                    onSetMuted = { id, m -> store.setMuted(id, m) },
+                                    onSetArchived = { id, a -> store.setArchived(id, a) },
+                                    onSetMarkedUnread = { id, u -> store.setMarkedUnread(id, u) },
+                                    onRequestAvatarMedia = { store.requestAvatarMedia(it) },
+                                    onOpenProfile = { store.setProfileEditorVisible(true) },
+                                )
+                            }
+
+                            VerticalDivider(color = colors.separator)
+
+                            TimelinePane(
                                 uiState = uiState,
-                                showCloseButton = true,
-                                onClose = { store.setTabletActivityFeedVisible(false) },
-                                onRefresh = { store.loadAlkemioNotifications(reset = true) },
-                                onLoadMore = { store.loadAlkemioNotifications(reset = false) },
-                                onMarkRead = { store.markAlkemioNotificationRead(it) },
-                                onMarkAllRead = { store.markAllAlkemioNotificationsRead() },
-                                onOpenDocument = { target ->
-                                    if (uiState.isDemoMode) {
-                                        store.openMemoDocument(
-                                            documentId = target.id,
-                                            title = target.title,
-                                            browserUrl = target.url,
-                                            openInlineInPhoneShell = true,
-                                        )
-                                    } else {
-                                        // Android tablet (`sw >= 600dp`): launch dedicated DocumentActivity (1 Recents entry per doc).
-                                        val intent = DocumentActivity.createLaunchIntent(
-                                            context = context,
-                                            documentId = target.id,
-                                            title = target.title,
-                                            url = target.url,
-                                        )
-                                        runCatching { context.startActivity(intent) }.onFailure {
-                                            store.openMemoDocument(
-                                                documentId = target.id,
-                                                title = target.title,
-                                                browserUrl = target.url,
-                                                openInlineInPhoneShell = true,
-                                            )
+                                breakpoint = breakpoint,
+                                onBack = null,
+                                onToggleInfo = { store.toggleInspector(InspectorMode.RoomInfo) },
+                                onToggleSearch = { store.toggleInspector(InspectorMode.Search) },
+                                canStartCall = store.canStartCall(uiState.selectedRoom),
+                                onStartVoiceCall = {
+                                    uiState.selectedRoomId?.let { rid ->
+                                        requestCallPermissionsAndRun(withVideo = false) { _ ->
+                                            store.startOrJoinCall(rid, withVideo = false)
                                         }
                                     }
                                 },
+                                onStartVideoCall = {
+                                    uiState.selectedRoomId?.let { rid ->
+                                        requestCallPermissionsAndRun(withVideo = true) { effectiveVideo ->
+                                            store.startOrJoinCall(rid, withVideo = effectiveVideo)
+                                        }
+                                    }
+                                },
+                                onJoinActiveCall = {
+                                    uiState.selectedRoomId?.let { rid ->
+                                        requestCallPermissionsAndRun(withVideo = false) { _ ->
+                                            store.startOrJoinCall(rid, withVideo = false)
+                                        }
+                                    }
+                                },
+                                onComposerTextChanged = { store.updateComposerText(it) },
+                                onSendMessage = { store.sendCurrentMessage() },
+                                onSetReplyTarget = { item, quote -> store.setReplyTarget(item, quote) },
+                                onStartEditingMessage = { store.startEditingMessage(it) },
+                                onClearComposerMode = { store.clearComposerMode() },
+                                onInsertMention = { actorId, name -> store.insertMention(actorId, name) },
+                                onStagePickedFile = { store.stagePickedFile(it) },
+                                onRemoveStagedAttachment = { store.removeStagedAttachment(it) },
+                                onSetRecordingVoiceNote = { store.setRecordingVoiceNote(it) },
+                                onSendVoiceNote = { p, m, s -> store.sendVoiceNote(p, m, s) },
+                                onToggleReaction = { item, emoji -> store.toggleReaction(item, emoji) },
+                                onOpenThread = { store.openThread(it) },
+                                onOpenMediaLightbox = { store.openMediaLightbox(it) },
+                                onRequestMedia = { mxc, full, r -> store.requestMedia(mxc, full, r) },
+                                onCancelMediaTransfer = { store.cancelMediaTransfer(it) },
+                                onRequestUrlPreview = { store.requestUrlPreview(it) },
+                                onForwardMessage = { store.setForwardingMessage(it) },
+                                onRedactMessage = { store.redactMessage(it) },
+                                onLoadMessageReaders = { roomId, msgId -> store.loadMessageReaders(roomId, msgId) },
+                                onLoadMessageReactions = { roomId, msgId -> store.loadMessageReactions(roomId, msgId) },
+                                onClearHighlightedMessage = { store.clearHighlightedMessage() },
+                                onReportError = { store.setErrorBanner(it) },
+                                modifier = Modifier.weight(1f),
                             )
-                        } else {
-                            ChatListPane(
-                                uiState = uiState,
-                                breakpoint = breakpoint,
-                                listState = chatListState,
-                                onSelectRoom = { store.selectRoom(it) },
-                                onSelectFolder = { store.selectFolder(it) },
-                                onReorderFolders = { m, t -> store.reorderChatFolders(m, t) },
-                                onOpenNewChat = { store.setNewChatSheetVisible(true) },
-                                onOpenFolderEditor = { store.setFolderEditorTarget(it) },
-                                onSearchQueryChanged = { store.updateChatListSearch(it) },
-                                onSetPinned = { id, p -> store.setPinned(id, p) },
-                                onSetMuted = { id, m -> store.setMuted(id, m) },
-                                onSetArchived = { id, a -> store.setArchived(id, a) },
-                                onSetMarkedUnread = { id, u -> store.setMarkedUnread(id, u) },
-                                onRequestAvatarMedia = { store.requestAvatarMedia(it) },
-                                onOpenProfile = { store.setProfileEditorVisible(true) },
-                            )
+
+                            if (breakpoint.usesDockedInspector && uiState.inspectorMode != InspectorMode.None) {
+                                VerticalDivider(color = colors.separator)
+                                InspectorPanel(
+                                    uiState = uiState,
+                                    showCloseButton = true,
+                                    onClose = { store.setInspectorMode(InspectorMode.None) },
+                                    onTogglePinned = { store.setPinned(it.id, !it.isPinned) },
+                                    onToggleMuted = { store.setMuted(it.id, !it.isMuted) },
+                                    onToggleArchived = { store.setArchived(it.id, !it.isArchived) },
+                                    onLeaveRoom = { store.leaveRoom(it.id) },
+                                    onThreadTextChanged = { store.updateThreadComposerText(it) },
+                                    onSendThreadReply = { store.sendThreadReply() },
+                                    onSearchInRoom = { store.searchInRoom(it) },
+                                    onJumpToMessage = { store.jumpToMessage(it) },
+                                    modifier = Modifier
+                                        .width(340.dp)
+                                        .fillMaxHeight()
+                                        .background(colors.surfaceSidebar),
+                                )
+                            }
                         }
-                    }
-
-                    VerticalDivider(color = colors.separator)
-
-                    TimelinePane(
-                        uiState = uiState,
-                        breakpoint = breakpoint,
-                        onBack = null,
-                        onToggleInfo = { store.toggleInspector(InspectorMode.RoomInfo) },
-                        onToggleSearch = { store.toggleInspector(InspectorMode.Search) },
-                        canStartCall = store.canStartCall(uiState.selectedRoom),
-                        onStartVoiceCall = {
-                            uiState.selectedRoomId?.let { rid ->
-                                requestCallPermissionsAndRun(withVideo = false) { _ ->
-                                    store.startOrJoinCall(rid, withVideo = false)
-                                }
-                            }
-                        },
-                        onStartVideoCall = {
-                            uiState.selectedRoomId?.let { rid ->
-                                requestCallPermissionsAndRun(withVideo = true) { effectiveVideo ->
-                                    store.startOrJoinCall(rid, withVideo = effectiveVideo)
-                                }
-                            }
-                        },
-                        onJoinActiveCall = {
-                            uiState.selectedRoomId?.let { rid ->
-                                requestCallPermissionsAndRun(withVideo = false) { _ ->
-                                    store.startOrJoinCall(rid, withVideo = false)
-                                }
-                            }
-                        },
-                        onComposerTextChanged = { store.updateComposerText(it) },
-                        onSendMessage = { store.sendCurrentMessage() },
-                        onSetReplyTarget = { item, quote -> store.setReplyTarget(item, quote) },
-                        onStartEditingMessage = { store.startEditingMessage(it) },
-                        onClearComposerMode = { store.clearComposerMode() },
-                        onInsertMention = { actorId, name -> store.insertMention(actorId, name) },
-                        onStagePickedFile = { store.stagePickedFile(it) },
-                        onRemoveStagedAttachment = { store.removeStagedAttachment(it) },
-                        onSetRecordingVoiceNote = { store.setRecordingVoiceNote(it) },
-                        onSendVoiceNote = { p, m, s -> store.sendVoiceNote(p, m, s) },
-                        onToggleReaction = { item, emoji -> store.toggleReaction(item, emoji) },
-                        onOpenThread = { store.openThread(it) },
-                        onOpenMediaLightbox = { store.openMediaLightbox(it) },
-                        onRequestMedia = { mxc, full, r -> store.requestMedia(mxc, full, r) },
-                        onCancelMediaTransfer = { store.cancelMediaTransfer(it) },
-                        onRequestUrlPreview = { store.requestUrlPreview(it) },
-                        onForwardMessage = { store.setForwardingMessage(it) },
-                        onRedactMessage = { store.redactMessage(it) },
-                        onLoadMessageReaders = { roomId, msgId -> store.loadMessageReaders(roomId, msgId) },
-                        onLoadMessageReactions = { roomId, msgId -> store.loadMessageReactions(roomId, msgId) },
-                        onClearHighlightedMessage = { store.clearHighlightedMessage() },
-                        onReportError = { store.setErrorBanner(it) },
-                        modifier = Modifier.weight(1f),
-                    )
-
-                    if (breakpoint.usesDockedInspector && uiState.inspectorMode != InspectorMode.None) {
-                        VerticalDivider(color = colors.separator)
-                        InspectorPanel(
-                            uiState = uiState,
-                            showCloseButton = true,
-                            onClose = { store.setInspectorMode(InspectorMode.None) },
-                            onTogglePinned = { store.setPinned(it.id, !it.isPinned) },
-                            onToggleMuted = { store.setMuted(it.id, !it.isMuted) },
-                            onToggleArchived = { store.setArchived(it.id, !it.isArchived) },
-                            onLeaveRoom = { store.leaveRoom(it.id) },
-                            onThreadTextChanged = { store.updateThreadComposerText(it) },
-                            onSendThreadReply = { store.sendThreadReply() },
-                            onSearchInRoom = { store.searchInRoom(it) },
-                            onJumpToMessage = { store.jumpToMessage(it) },
-                            modifier = Modifier
-                                .width(340.dp)
-                                .fillMaxHeight()
-                                .background(colors.surfaceSidebar),
-                        )
-                    }
                     }
                 }
 
-                if (breakpoint.usesSlideOverInspector && uiState.inspectorMode != InspectorMode.None) {
+                // Medium (600–839 dp) Activity Detail slide-over sheet
+                if (uiState.showTabletActivityFeed && !isMasterDetailActivity && uiState.selectedNotification != null) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .background(Color.Black.copy(alpha = 0.28f))
+                            .clickable { store.clearNotificationSelection() },
+                    ) {
+                        ActivityDetailCanvas(
+                            uiState = uiState,
+                            showBackButton = true,
+                            resolveChatRoomId = { store.resolveNotificationChatRoomId(it) },
+                            onBack = { store.clearNotificationSelection() },
+                            onOpenDocument = { target, notifId ->
+                                store.markAlkemioNotificationRead(notifId)
+                                if (target.kind == DocumentKind.MEMO) {
+                                    openMemoTarget(target)
+                                } else {
+                                    target.url?.takeIf { it.isNotBlank() }?.let { openSafeBrowserUrl(context, it) }
+                                }
+                            },
+                            onOpenChat = { roomId, notifId ->
+                                store.openChatFromNotification(roomId, notifId)
+                            },
+                            onOpenInBrowser = { url, notifId ->
+                                store.markAlkemioNotificationRead(notifId)
+                                openSafeBrowserUrl(context, url)
+                            },
+                            onToggleRead = { notifId -> store.toggleNotificationRead(notifId) },
+                            onMarkAllRead = { store.markAllAlkemioNotificationsRead() },
+                            modifier = Modifier
+                                .align(Alignment.CenterEnd)
+                                .width((totalWidthDp * 0.78f).coerceIn(380.dp, 560.dp))
+                                .fillMaxHeight()
+                                .background(colors.surfaceCanvas)
+                                .clickable(enabled = false, onClick = {}),
+                        )
+                    }
+                }
+
+                if (!uiState.showTabletActivityFeed &&
+                    breakpoint.usesSlideOverInspector &&
+                    uiState.inspectorMode != InspectorMode.None
+                ) {
                     Box(
                         modifier = Modifier
                             .fillMaxSize()

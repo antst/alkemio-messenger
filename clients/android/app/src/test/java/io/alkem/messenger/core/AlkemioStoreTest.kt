@@ -24,7 +24,9 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.advanceUntilIdle
+import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.setMain
@@ -140,6 +142,10 @@ class AlkemioStoreTest {
         var unconditionalLeaveCallCount: Int = 0
         val registeredPushTokens: MutableList<Pair<FfiPushTransport, String>> = mutableListOf()
         var resetPushBadgeCalls: Int = 0
+        val markedReadNotificationIds: MutableList<String> = mutableListOf()
+        val markedUnreadNotificationIds: MutableList<String> = mutableListOf()
+        var failNextMarkNotificationRead: Boolean = false
+        var failNextMarkNotificationUnread: Boolean = false
         var threadDrafts: MutableMap<String, String> = mutableMapOf()
         var prefs: FfiAppPreferences = DemoFixtureFactory.defaultPreferences()
         val folders: MutableList<FfiChatFolderSummary> = DemoFixtureFactory.folders().toMutableList()
@@ -292,15 +298,33 @@ class AlkemioStoreTest {
         override suspend fun listAlkemioNotifications(
             first: UInt,
             afterCursor: String?,
-        ): FfiAlkemioNotificationsPage = FfiAlkemioNotificationsPage(
-            items = DemoFixtureFactory.notifications(),
-            unreadCount = 2u,
-            endCursor = null,
-            hasNextPage = false,
-        )
+        ): FfiAlkemioNotificationsPage {
+            val items = DemoFixtureFactory.notifications()
+            return FfiAlkemioNotificationsPage(
+                items = items,
+                unreadCount = items.count { !it.isRead }.toUInt(),
+                endCursor = null,
+                hasNextPage = false,
+            )
+        }
 
-        override suspend fun markAlkemioNotificationsRead(notificationUuids: List<String>): UInt =
-            notificationUuids.size.toUInt()
+        override suspend fun markAlkemioNotificationsRead(notificationUuids: List<String>): UInt {
+            if (failNextMarkNotificationRead) {
+                failNextMarkNotificationRead = false
+                throw FfiException.Network("offline")
+            }
+            markedReadNotificationIds.addAll(notificationUuids)
+            return notificationUuids.size.toUInt()
+        }
+
+        override suspend fun markAlkemioNotificationsUnread(notificationUuids: List<String>): UInt {
+            if (failNextMarkNotificationUnread) {
+                failNextMarkNotificationUnread = false
+                throw FfiException.Network("offline")
+            }
+            markedUnreadNotificationIds.addAll(notificationUuids)
+            return notificationUuids.size.toUInt()
+        }
 
         override suspend fun getMyProfile(): FfiActorProfile {
             getMyProfileCalls += 1
@@ -1150,7 +1174,7 @@ class AlkemioStoreTest {
             appShutdownScope = this,
         )
         val notifications = store.uiState.value.alkemioNotifications
-        assertEquals(3, notifications.size)
+        assertEquals(4, notifications.size)
         val memoTarget = notifications[0].documentTarget
         assertEquals("doc-memo-policy", memoTarget?.id)
         assertEquals(uniffi.alkemio_ffi.DocumentKind.MEMO, memoTarget?.kind)
@@ -1542,5 +1566,195 @@ class AlkemioStoreTest {
         val after = store.uiState.value.openMemos["doc-b2"]!!
         assertEquals(droppedSeq, after.lastCompletedEditSeq)
         assertTrue(after.resyncNonce > before.resyncNonce)
+    }
+
+    @Test
+    fun activitySectionOwnsSelectionIndependentlyFromChats() = runTest(testDispatcher) {
+        val gateway = FakeGateway(restoreResult = true)
+        val store = AlkemioStore(
+            dataDir = java.nio.file.Files.createTempDirectory("alkemio-ux2-section").toFile().absolutePath,
+            secureStore = FakeSecureStore(),
+            oauthAuthorizer = FakeOAuthAuthorizer(),
+            localPrefs = InMemoryLocalPreferencesStore(),
+            clientFactory = { _, _ -> gateway },
+            ioDispatcher = testDispatcher,
+            appShutdownScope = this,
+        )
+        store.bootstrap()
+        advanceUntilIdle()
+
+        store.selectRoom("room-design")
+        advanceUntilIdle()
+        assertEquals("room-design", store.uiState.value.selectedRoomId)
+
+        // Switch to Activity -> loads notifications, room selection stays preserved
+        store.setTabletActivityFeedVisible(true)
+        advanceUntilIdle()
+        assertTrue(store.uiState.value.showTabletActivityFeed)
+        assertEquals("room-design", store.uiState.value.selectedRoomId)
+        assertNull(store.uiState.value.selectedNotificationId)
+
+        // Select a notification, switch back to Chats, return to Activity -> both selections intact
+        store.selectNotification("notif-1", startDwellTimer = false)
+        assertEquals("notif-1", store.uiState.value.selectedNotificationId)
+        store.setTabletActivityFeedVisible(false)
+        assertEquals("room-design", store.uiState.value.selectedRoomId)
+        assertEquals("notif-1", store.uiState.value.selectedNotificationId)
+        store.setTabletActivityFeedVisible(true)
+        assertEquals("notif-1", store.uiState.value.selectedNotificationId)
+    }
+
+    @Test
+    fun activityDwellTimerMarksReadAfterOneSecondAndCancelsOnSkimOrLeave() = runTest(testDispatcher) {
+        val gateway = FakeGateway(restoreResult = true)
+        val store = AlkemioStore(
+            dataDir = java.nio.file.Files.createTempDirectory("alkemio-ux2-dwell").toFile().absolutePath,
+            secureStore = FakeSecureStore(),
+            oauthAuthorizer = FakeOAuthAuthorizer(),
+            localPrefs = InMemoryLocalPreferencesStore(),
+            clientFactory = { _, _ -> gateway },
+            ioDispatcher = testDispatcher,
+            appShutdownScope = this,
+        )
+        store.bootstrap()
+        advanceUntilIdle()
+        store.setTabletActivityFeedVisible(true)
+        advanceUntilIdle()
+
+        // 1. Selecting unread notif-1 keeps it unread before 1s, then marks read at 1s
+        store.selectNotification("notif-1")
+        advanceTimeBy(900L)
+        runCurrent()
+        assertFalse(store.uiState.value.alkemioNotifications.first { it.id == "notif-1" }.isRead)
+        assertTrue(gateway.markedReadNotificationIds.isEmpty())
+
+        advanceTimeBy(150L)
+        runCurrent()
+        assertTrue(store.uiState.value.alkemioNotifications.first { it.id == "notif-1" }.isRead)
+        assertEquals(listOf("notif-1"), gateway.markedReadNotificationIds)
+
+        // 2. Skimming notif-2 -> notif-4 before 1s cancels notif-2's timer so notif-2 stays unread
+        store.selectNotification("notif-2")
+        advanceTimeBy(500L)
+        runCurrent()
+        store.selectNotification("notif-4")
+        advanceTimeBy(1_100L)
+        runCurrent()
+        assertFalse(store.uiState.value.alkemioNotifications.first { it.id == "notif-2" }.isRead)
+        assertTrue(store.uiState.value.alkemioNotifications.first { it.id == "notif-4" }.isRead)
+
+        // 3. Leaving Activity before 1s cancels pending dwell timer
+        store.selectNotification("notif-2")
+        advanceTimeBy(500L)
+        runCurrent()
+        store.setTabletActivityFeedVisible(false)
+        advanceTimeBy(1_500L)
+        runCurrent()
+        assertFalse(store.uiState.value.alkemioNotifications.first { it.id == "notif-2" }.isRead)
+    }
+
+    @Test
+    fun activityToggleReadUnreadSupportsRollbackAndCancelsDwell() = runTest(testDispatcher) {
+        val gateway = FakeGateway(restoreResult = true)
+        val store = AlkemioStore(
+            dataDir = java.nio.file.Files.createTempDirectory("alkemio-ux2-unread").toFile().absolutePath,
+            secureStore = FakeSecureStore(),
+            oauthAuthorizer = FakeOAuthAuthorizer(),
+            localPrefs = InMemoryLocalPreferencesStore(),
+            clientFactory = { _, _ -> gateway },
+            ioDispatcher = testDispatcher,
+            appShutdownScope = this,
+        )
+        store.bootstrap()
+        advanceUntilIdle()
+        store.setTabletActivityFeedVisible(true)
+        advanceUntilIdle()
+
+        val initialUnread = store.uiState.value.alkemioNotificationsUnreadCount
+        assertEquals(3u, initialUnread)
+
+        // Mark notif-1 read immediately
+        store.markAlkemioNotificationRead("notif-1")
+        advanceUntilIdle()
+        assertTrue(store.uiState.value.alkemioNotifications.first { it.id == "notif-1" }.isRead)
+        assertEquals(2u, store.uiState.value.alkemioNotificationsUnreadCount)
+
+        // Toggle back to unread via gateway
+        store.toggleNotificationRead("notif-1")
+        advanceUntilIdle()
+        assertFalse(store.uiState.value.alkemioNotifications.first { it.id == "notif-1" }.isRead)
+        assertEquals(3u, store.uiState.value.alkemioNotificationsUnreadCount)
+        assertEquals(listOf("notif-1"), gateway.markedUnreadNotificationIds)
+
+        // Mark read again, then fail next markUnread -> optimistic toggle rolls back cleanly
+        store.markAlkemioNotificationRead("notif-1")
+        advanceUntilIdle()
+        assertEquals(2u, store.uiState.value.alkemioNotificationsUnreadCount)
+
+        gateway.failNextMarkNotificationUnread = true
+        store.markAlkemioNotificationUnread("notif-1")
+        advanceUntilIdle()
+        assertTrue(store.uiState.value.alkemioNotifications.first { it.id == "notif-1" }.isRead)
+        assertEquals(2u, store.uiState.value.alkemioNotificationsUnreadCount)
+        assertNotNull(store.uiState.value.errorBanner)
+
+        // Marking unread cancels any pending dwell timer on the same item
+        store.selectNotification("notif-2")
+        advanceTimeBy(400L)
+        runCurrent()
+        store.markAlkemioNotificationRead("notif-2")
+        advanceUntilIdle()
+        store.markAlkemioNotificationUnread("notif-2")
+        advanceTimeBy(1_200L)
+        runCurrent()
+        assertFalse(store.uiState.value.alkemioNotifications.first { it.id == "notif-2" }.isRead)
+    }
+
+    @Test
+    fun activityFiltersKeyboardSteppingAndOpenChatWorkCleanly() = runTest(testDispatcher) {
+        val gateway = FakeGateway(restoreResult = true)
+        val store = AlkemioStore(
+            dataDir = java.nio.file.Files.createTempDirectory("alkemio-ux2-filter").toFile().absolutePath,
+            secureStore = FakeSecureStore(),
+            oauthAuthorizer = FakeOAuthAuthorizer(),
+            localPrefs = InMemoryLocalPreferencesStore(),
+            clientFactory = { _, _ -> gateway },
+            ioDispatcher = testDispatcher,
+            appShutdownScope = this,
+        )
+        store.bootstrap()
+        advanceUntilIdle()
+        store.setTabletActivityFeedVisible(true)
+        advanceUntilIdle()
+
+        assertEquals(4, store.uiState.value.filteredAlkemioNotifications.size)
+
+        store.setActivityFilter(ActivityFeedFilter.Unread)
+        assertEquals(3, store.uiState.value.filteredAlkemioNotifications.size)
+
+        store.setActivityFilter(ActivityFeedFilter.Mentions)
+        assertEquals(listOf("notif-1"), store.uiState.value.filteredAlkemioNotifications.map { it.id })
+
+        store.setActivityFilter(ActivityFeedFilter.Invitations)
+        assertEquals(listOf("notif-4"), store.uiState.value.filteredAlkemioNotifications.map { it.id })
+
+        // Keyboard stepping across All
+        store.setActivityFilter(ActivityFeedFilter.All)
+        store.stepNotificationSelection(+1)
+        assertEquals("notif-1", store.uiState.value.selectedNotificationId)
+        store.stepNotificationSelection(+1)
+        assertEquals("notif-2", store.uiState.value.selectedNotificationId)
+        store.stepNotificationSelection(-1)
+        assertEquals("notif-1", store.uiState.value.selectedNotificationId)
+        store.clearNotificationSelection()
+        assertNull(store.uiState.value.selectedNotificationId)
+
+        // Opening a chat from notification marks it read immediately & switches to Chats
+        store.openChatFromNotification("room-sofia", "notif-2")
+        advanceUntilIdle()
+        assertFalse(store.uiState.value.showTabletActivityFeed)
+        assertEquals(MobileRootTab.Chats, store.uiState.value.activeCompactTab)
+        assertEquals("room-sofia", store.uiState.value.selectedRoomId)
+        assertTrue(store.uiState.value.alkemioNotifications.first { it.id == "notif-2" }.isRead)
     }
 }

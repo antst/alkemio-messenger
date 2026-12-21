@@ -23,6 +23,9 @@ enum class ClarityBreakpoint {
     val usesSlideOverInspector: Boolean get() = this == Medium
     val usesDockedInspector: Boolean get() = this == Wide
 
+    /** ADR-0016: Wide tablet (`>= 840 dp`) renders 3-pane Activity master-detail (`Rail | List | Detail`). */
+    fun usesMasterDetailActivity(totalWidthDp: Dp): Boolean = totalWidthDp >= ACTIVITY_MASTER_DETAIL_MIN_DP.dp
+
     fun sidebarWidth(totalWidthDp: Dp): Dp = when (this) {
         Compact -> 0.dp
         Medium -> if (totalWidthDp < 840.dp) 300.dp else 320.dp
@@ -55,6 +58,7 @@ enum class ClarityBreakpoint {
 
     companion object {
         const val MEDIUM_MIN_WIDTH_DP = 600
+        const val ACTIVITY_MASTER_DETAIL_MIN_DP = 840
         const val WIDE_MIN_WIDTH_DP = 1100
 
         fun fromWidthDp(widthDp: Int): ClarityBreakpoint = when {

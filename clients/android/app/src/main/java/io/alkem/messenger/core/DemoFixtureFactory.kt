@@ -957,7 +957,7 @@ object DemoFixtureFactory {
             category = "post",
             kind = "comment",
             title = "Alkemio Release Notes",
-            body = "Priya Patel commented on Native Android v0.0.1 roadmap.",
+            body = "Priya Patel commented on Native Android v0.0.1 roadmap: \"Adaptive master-detail Activity triage feels super crisp on both Pixel phones and wide tablets.\"",
             actorName = "Priya Patel",
             actorAvatarMxc = null,
             actorAvatarMonogram = "PP",
@@ -965,6 +965,21 @@ object DemoFixtureFactory {
             isRead = true,
             createdAtMs = BASE_TS_MS - 10_800_000L,
             browserUrl = "https://example.org/posts/android-roadmap",
+            documentTarget = null,
+        ),
+        FfiAlkemioNotificationItem(
+            id = "notif-4",
+            category = "space",
+            kind = "invitation",
+            title = "Invitation · Open Energy Transition",
+            body = "Noah Becker invited you to collaborate as a contributor in Open Energy Transition.",
+            actorName = "Noah Becker",
+            actorAvatarMxc = null,
+            actorAvatarMonogram = "NB",
+            actorAvatarColorIndex = 5u,
+            isRead = false,
+            createdAtMs = BASE_TS_MS - 18_000_000L,
+            browserUrl = "https://example.org/spaces/open-energy",
             documentTarget = null,
         ),
     )
@@ -1268,6 +1283,8 @@ object DemoFixtureFactory {
             "phone-thread",
             "tablet-medium",
             "tablet-wide",
+            "tablet-activity-empty",
+            "tablet-activity-detail-memo",
             "call-stage-grid",
             "call-stage-share",
             "call-minimized",
@@ -1276,9 +1293,15 @@ object DemoFixtureFactory {
             else -> null
         }
         val selectedTab = when (scene) {
-            "phone-activity" -> MobileRootTab.Activity
+            "phone-activity", "phone-activity-detail-space" -> MobileRootTab.Activity
             "phone-settings" -> MobileRootTab.Settings
             else -> MobileRootTab.Chats
+        }
+        val showTabletActivity = scene == "tablet-activity-empty" || scene == "tablet-activity-detail-memo"
+        val selectedNotifId = when (scene) {
+            "tablet-activity-detail-memo" -> "notif-1"
+            "phone-activity-detail-space" -> "notif-3"
+            else -> null
         }
         val inspectorMode = when (scene) {
             "tablet-wide" -> InspectorMode.RoomInfo
@@ -1393,6 +1416,7 @@ object DemoFixtureFactory {
             topReactionEmojis = listOf("👍", "❤️", "😂", "🔥", "👀", "🚀"),
             alkemioNotifications = notifications,
             alkemioNotificationsUnreadCount = notifications.count { !it.isRead }.toUInt(),
+            selectedNotificationId = selectedNotifId,
             openMemos = if (scene == "phone-memo" || scene == "tablet-memo") {
                 mapOf("doc-memo-policy" to sampleMemoState())
             } else {
@@ -1401,6 +1425,7 @@ object DemoFixtureFactory {
             activePhoneMemoId = if (scene == "phone-memo" || scene == "tablet-memo") "doc-memo-policy" else null,
             appPreferences = prefs,
             activeCompactTab = selectedTab,
+            showTabletActivityFeed = showTabletActivity,
             inspectorMode = inspectorMode,
             activeCall = activeCall,
             incomingCall = incomingCall,

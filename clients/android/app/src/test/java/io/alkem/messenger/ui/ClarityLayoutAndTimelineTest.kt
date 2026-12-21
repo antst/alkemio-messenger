@@ -51,6 +51,12 @@ class ClarityLayoutAndTimelineTest {
         assertEquals(64.dp, wide.railWidth)
         assertFalse(wide.usesSlideOverInspector)
         assertTrue(wide.usesDockedInspector)
+
+        // ADR-0016 master-detail Activity threshold (>= 840 dp)
+        assertFalse(compact.usesMasterDetailActivity(412.dp))
+        assertFalse(medium.usesMasterDetailActivity(720.dp))
+        assertTrue(medium.usesMasterDetailActivity(840.dp))
+        assertTrue(wide.usesMasterDetailActivity(1280.dp))
     }
 
     @Test
@@ -188,5 +194,20 @@ class ClarityLayoutAndTimelineTest {
         assertEquals(InspectorMode.RoomInfo, tabletWide.inspectorMode)
         assertNotNull(tabletWide.selectedRoom)
         assertTrue(tabletWide.timeline.isNotEmpty())
+
+        val tabletActivityEmpty = DemoFixtureFactory.buildDemoState("tablet-activity-empty")
+        assertTrue(tabletActivityEmpty.showTabletActivityFeed)
+        assertNull(tabletActivityEmpty.selectedNotificationId)
+        assertEquals("room-design", tabletActivityEmpty.selectedRoomId)
+
+        val tabletActivityDetail = DemoFixtureFactory.buildDemoState("tablet-activity-detail-memo")
+        assertTrue(tabletActivityDetail.showTabletActivityFeed)
+        assertEquals("notif-1", tabletActivityDetail.selectedNotificationId)
+        assertNotNull(tabletActivityDetail.selectedNotification)
+
+        val phoneActivityDetail = DemoFixtureFactory.buildDemoState("phone-activity-detail-space")
+        assertEquals(MobileRootTab.Activity, phoneActivityDetail.activeCompactTab)
+        assertEquals("notif-3", phoneActivityDetail.selectedNotificationId)
+        assertNotNull(phoneActivityDetail.selectedNotification)
     }
 }

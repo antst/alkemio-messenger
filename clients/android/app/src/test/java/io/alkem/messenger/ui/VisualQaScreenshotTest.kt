@@ -258,4 +258,28 @@ class VisualQaScreenshotTest {
     @Test
     @Config(sdk = [34], qualifiers = "w1280dp-h800dp-xhdpi")
     fun captureTabletMemoDark() = captureScene("tablet-memo", FfiAppearancePreference.DARK, 1280, "tablet-memo-dark.png")
+
+    @Test
+    @Config(sdk = [34], qualifiers = "w1280dp-h800dp-xhdpi")
+    fun captureTabletActivityEmptyLight() = captureScene("tablet-activity-empty", FfiAppearancePreference.LIGHT, 1280, "tablet-activity-empty-light.png")
+
+    @Test
+    @Config(sdk = [34], qualifiers = "w1280dp-h800dp-xhdpi")
+    fun captureTabletActivityEmptyDark() = captureScene("tablet-activity-empty", FfiAppearancePreference.DARK, 1280, "tablet-activity-empty-dark.png")
+
+    @Test
+    @Config(sdk = [34], qualifiers = "w1280dp-h800dp-xhdpi")
+    fun captureTabletActivityDetailMemoLight() = captureScene("tablet-activity-detail-memo", FfiAppearancePreference.LIGHT, 1280, "tablet-activity-detail-memo-light.png")
+
+    @Test
+    @Config(sdk = [34], qualifiers = "w1280dp-h800dp-xhdpi")
+    fun captureTabletActivityDetailMemoDark() = captureScene("tablet-activity-detail-memo", FfiAppearancePreference.DARK, 1280, "tablet-activity-detail-memo-dark.png")
+
+    @Test
+    @Config(sdk = [34], qualifiers = "w393dp-h852dp-xxhdpi")
+    fun capturePhoneActivityDetailSpaceLight() = captureScene("phone-activity-detail-space", FfiAppearancePreference.LIGHT, 393, "phone-activity-detail-space-light.png")
+
+    @Test
+    @Config(sdk = [34], qualifiers = "w393dp-h852dp-xxhdpi")
+    fun capturePhoneActivityDetailSpaceDark() = captureScene("phone-activity-detail-space", FfiAppearancePreference.DARK, 393, "phone-activity-detail-space-dark.png")
 }
