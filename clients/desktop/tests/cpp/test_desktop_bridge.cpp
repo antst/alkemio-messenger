@@ -2598,28 +2598,30 @@ private slots:
         QCOMPARE(layoutSpy.count(), 0);
         QVERIFY(docCtrl->flowTextForSegment(0).startsWith(QStringLiteral("Hello ")));
 
-        // Q3: Stale revision refreshes, remaps offsets, and retries once without dropping keystrokes
+        // Q3 + Q-B5: Stale revision refreshes, remaps offsets, retries once, and exposes remapped caret
         docCtrl->simulateRemotePrependForTest(QStringLiteral("[Sync] "));
         QVERIFY(docCtrl->applyTextEdit(0, -1, 6, 6, QStringLiteral("World ")));
         QVERIFY(docCtrl->flowTextForSegment(0).contains(QStringLiteral("[Sync] Hello World ")));
+        QCOMPARE(docCtrl->lastRemappedCaret(), 7 + 6 + 6);
+        QCOMPARE(docCtrl->remapUtf16Offset(QStringLiteral("Hello"), QStringLiteral("[Sync] Hello"), 5), 12);
 
-        // Q4: Enter -> Split, Shift+Enter -> HardBreak, Cross-paragraph delete -> Splice
+        // Q4: Collapsed Enter -> Split, Cross-paragraph join & multi-line paste & Shift+Enter -> atomic Replace
         const int newlineBefore = docCtrl->flowTextForSegment(0).count(QLatin1Char('\n'));
         QVERIFY(docCtrl->applyTextEdit(0, -1, 5, 5, QStringLiteral("\n")));
         QCOMPARE(docCtrl->flowTextForSegment(0).count(QLatin1Char('\n')), newlineBefore + 1);
 
-        // Cross-paragraph merge deletes across the newly inserted `\n` at offset 5
+        // Cross-paragraph join deletes across the `\n` atomically via Replace
         QVERIFY(docCtrl->applyTextEdit(0, -1, 4, 7, QStringLiteral("-")));
         QCOMPARE(docCtrl->flowTextForSegment(0).count(QLatin1Char('\n')), newlineBefore);
 
-        // Shift+Enter inserts U+2028 HardBreak via schema-valid Splice
+        // Shift+Enter inserts U+2028 HardBreak atomically via Replace
         QVERIFY(docCtrl->insertHardBreak(0, -1, 3));
         QVERIFY(docCtrl->flowTextForSegment(0).contains(QChar(0x2028)));
 
-        // Q7: Table cell text has trailing `\n` stripped and edits succeed without refusal
+        // Q7 + Q-B7: Minimal UTF-16 table-cell edit preserves adjacent text and strips trailing `\n`
         QCOMPARE(docCtrl->flowTextForSegment(1, 5), QStringLiteral("Ready"));
-        QVERIFY(docCtrl->applyTextEdit(1, 5, 0, 5, QStringLiteral("Verified")));
-        QCOMPARE(docCtrl->flowTextForSegment(1, 5), QStringLiteral("Verified"));
+        QVERIFY(docCtrl->applyTextEdit(1, 5, 5, 5, QStringLiteral("!")));
+        QCOMPARE(docCtrl->flowTextForSegment(1, 5), QStringLiteral("Ready!"));
 
         controller.closeDocumentWindow(QStringLiteral("doc-memo-policy"));
     }

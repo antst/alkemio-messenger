@@ -229,6 +229,7 @@ data class ActiveMemoState(
     val findCurrentIndex: Int = -1,
     val statusMessage: String? = null,
     val resyncNonce: Long = 0L,
+    val lastCompletedEditSeq: Long = 0L,
 ) {
     val closingBlocked: Boolean
         get() = when (status.banner) {
@@ -3548,17 +3549,24 @@ class AlkemioStore(
         }
     }
 
-    private suspend fun refreshMemoFromSession(documentId: String, bumpResync: Boolean = false) {
+    private suspend fun refreshMemoFromSession(
+        documentId: String,
+        bumpResync: Boolean = false,
+        completedEditSeq: Long = 0L,
+    ) {
         val session = openMemoSessions[documentId] ?: return
         val fetched = withContext(ioDispatcher) {
             runCatching {
-                val sid = session.sessionId()
-                val status = session.status()
-                val snapshot = session.snapshot()
-                // A1: Re-arm the edge-triggered `signal_pending` latch in `alkemio-core` after every pull
-                // (`status()` + `snapshot()`), so live sessions never stay stuck on `Connecting…`.
-                runCatching { session.park() }
-                Triple(sid, status, snapshot)
+                try {
+                    val sid = session.sessionId()
+                    val status = session.status()
+                    val snapshot = session.snapshot()
+                    Triple(sid, status, snapshot)
+                } finally {
+                    // A1: Always re-arm the edge-triggered `signal_pending` latch in `alkemio-core`
+                    // after every pull attempt so live sessions never stay stuck on `Connecting…`.
+                    runCatching { session.park() }
+                }
             }
         }.getOrNull() ?: return
         val (sid, status, snapshot) = fetched
@@ -3569,6 +3577,7 @@ class AlkemioStore(
                 snapshot = snapshot,
                 isLoading = false,
                 resyncNonce = if (bumpResync) st.resyncNonce + 1L else st.resyncNonce,
+                lastCompletedEditSeq = maxOf(st.lastCompletedEditSeq, completedEditSeq),
             )
             recomputeMemoFindMatches(updated)
         }
@@ -3598,32 +3607,6 @@ class AlkemioStore(
 
     private fun emptyMemoAttrs(): MemoAttributes =
         MemoAttributes(null, null, null, null, null, null, null, null, null, null, null, emptyList())
-
-    private fun sliceMemoRuns(
-        runs: List<MemoRun>,
-        relStart: Int,
-        relEnd: Int,
-        stripMarks: Boolean,
-    ): List<MemoRun> {
-        if (relEnd <= relStart) return emptyList()
-        val out = mutableListOf<MemoRun>()
-        var pos = 0
-        for (run in runs) {
-            val len = run.text.length
-            val s = maxOf(relStart, pos)
-            val e = minOf(relEnd, pos + len)
-            if (e > s) {
-                out.add(
-                    run.copy(
-                        text = run.text.substring(s - pos, e - pos),
-                        marks = if (stripMarks) emptyList() else run.marks,
-                    ),
-                )
-            }
-            pos += len
-        }
-        return out
-    }
 
     /**
      * Builds schema-valid inline child nodes (`TEXT`, `HARD_BREAK`, `IMAGE`) at [childDepth]
@@ -3776,11 +3759,14 @@ class AlkemioStore(
         anchorOffset: Int,
         headOffset: Int,
         text: String,
+        baseRevision: ULong? = null,
+        baseText: String? = null,
+        clientEditSeq: Long = 0L,
     ) {
         val initial = _uiState.value.openMemos[documentId] ?: return
         if (!initial.status.editable) return
-        val lo = minOf(anchorOffset, headOffset).coerceAtLeast(0)
-        val hi = maxOf(anchorOffset, headOffset).coerceAtLeast(lo)
+        val rawLo = minOf(anchorOffset, headOffset).coerceAtLeast(0)
+        val rawHi = maxOf(anchorOffset, headOffset).coerceAtLeast(rawLo)
         val normalized = text.replace("\r\n", "\n").replace("\r", "\n").replace("\uFFFC", "")
 
         val session = openMemoSessions[documentId]
@@ -3790,15 +3776,15 @@ class AlkemioStore(
             val seg = nextSegs.getOrNull(segment)
             if (seg is MemoSegment.Flow && cell == null) {
                 val base = stripTrailingNewline(seg.flow.text)
-                val cLo = lo.coerceIn(0, base.length)
-                val cHi = hi.coerceIn(cLo, base.length)
+                val cLo = rawLo.coerceIn(0, base.length)
+                val cHi = rawHi.coerceIn(cLo, base.length)
                 val nextBody = base.replaceRange(cLo, cHi, normalized)
                 nextSegs[segment] = MemoSegment.Flow(seg.flow.copy(text = "$nextBody\n"))
             } else if (seg is MemoSegment.Table && cell != null && cell in seg.cells.indices) {
                 val cells = seg.cells.toMutableList()
                 val base = stripTrailingNewline(cells[cell].flow.text)
-                val cLo = lo.coerceIn(0, base.length)
-                val cHi = hi.coerceIn(cLo, base.length)
+                val cLo = rawLo.coerceIn(0, base.length)
+                val cHi = rawHi.coerceIn(cLo, base.length)
                 val nextBody = base.replaceRange(cLo, cHi, normalized.replace("\n", " "))
                 cells[cell] = cells[cell].copy(flow = cells[cell].flow.copy(text = "$nextBody\n"))
                 nextSegs[segment] = seg.copy(cells = cells)
@@ -3813,6 +3799,7 @@ class AlkemioStore(
                             segments = nextSegs,
                             canUndo = true,
                         ),
+                        lastCompletedEditSeq = maxOf(it.lastCompletedEditSeq, clientEditSeq),
                     ),
                 )
             }
@@ -3824,153 +3811,43 @@ class AlkemioStore(
                 val currentState = _uiState.value.openMemos[documentId] ?: return@withLock
                 if (!currentState.status.editable) return@withLock
                 val snap = currentState.snapshot
+                // A-B4: If a remote snapshot advanced revision while this edit was queued or composed,
+                // remap UTF-16 offsets against the UI's baseText before sending to Rust.
+                val liveText = displayTextFor(snap, segment, cell)
+                val lo = if (baseRevision != null && baseRevision != snap.revision && baseText != null) {
+                    remapUtf16Offset(baseText, liveText, rawLo)
+                } else {
+                    rawLo
+                }
+                val hi = if (baseRevision != null && baseRevision != snap.revision && baseText != null) {
+                    maxOf(lo, remapUtf16Offset(baseText, liveText, rawHi))
+                } else {
+                    rawHi
+                }
 
                 val result = withContext(ioDispatcher) {
-                    // A10: Brand-new empty Memo (no segments yet) -> Replace(0..0, lines[0]) + Split/Replace
-                    if (snap.segments.isEmpty()) {
-                        val lines = normalized.split('\n')
-                        if (lines.first().isNotEmpty()) {
-                            val r0 = executeSingleReplaceWithRetry(documentId, session, 0, null, 0, 0, lines.first())
-                            if (r0.isFailure) return@withContext r0
-                            refreshMemoFromSession(documentId)
-                        }
-                        var cursor = lines.first().length
-                        for (i in 1 until lines.size) {
-                            val rs = executeSplitWithRetry(documentId, session, 0, null, cursor)
-                            if (rs.isFailure) return@withContext rs
-                            refreshMemoFromSession(documentId)
-                            cursor += 1
-                            if (lines[i].isNotEmpty()) {
-                                val rl = executeSingleReplaceWithRetry(documentId, session, 0, null, cursor, cursor, lines[i])
-                                if (rl.isFailure) return@withContext rl
-                                refreshMemoFromSession(documentId)
-                                cursor += lines[i].length
-                            }
-                        }
-                        return@withContext Result.success(Unit)
+                    // Collapsed Enter uses MemoCommand.Split so Enter inside a list creates a new item.
+                    if (lo == hi && normalized == "\n") {
+                        return@withContext executeSplitWithRetry(documentId, session, segment, cell, lo)
                     }
-
-                    val paras = paragraphsFor(snap, segment, cell)
-                    val startParaIdx = paras.indexOfFirst { lo.toUInt() in it.start..it.end }
-                    val endParaIdx = paras.indexOfFirst { hi.toUInt() in it.start..it.end }
-                    val spansMultiple = (startParaIdx >= 0 && endParaIdx >= 0 && startParaIdx != endParaIdx) ||
-                        (startParaIdx < 0 || endParaIdx < 0)
-
-                    if (spansMultiple && paras.size >= 2) {
-                        val lines = normalized.split('\n')
-                        val sIdx = if (startParaIdx >= 0) startParaIdx else 0
-                        val eIdx = if (endParaIdx >= 0) endParaIdx else paras.lastIndex
-                        val firstP = paras[minOf(sIdx, eIdx)]
-                        val lastP = paras[maxOf(sIdx, eIdx)]
-                        if (firstP.path.isNotEmpty() && lastP.path.isNotEmpty()) {
-                            var common = 0
-                            val minDepth = minOf(firstP.path.size, lastP.path.size) - 1
-                            while (common < minDepth && firstP.path[common] == lastP.path[common]) common++
-                            val parentPath = firstP.path.take(common)
-                            val spliceIdx = firstP.path[common]
-                            val lastSib = lastP.path[common]
-                            val deleteCount = if (lastSib >= spliceIdx) (lastSib - spliceIdx + 1u) else 1u
-                            val isCode = firstP.kind == MemoNodeKind.CODE_BLOCK
-                            val mergedRuns = mutableListOf<MemoRun>()
-                            mergedRuns.addAll(
-                                sliceMemoRuns(firstP.runs, 0, (lo - firstP.start.toInt()).coerceAtLeast(0), isCode),
-                            )
-                            if (lines.first().isNotEmpty()) {
-                                mergedRuns.add(MemoRun(lines.first(), emptyList(), null, emptyMemoAttrs()))
-                            }
-                            mergedRuns.addAll(
-                                sliceMemoRuns(
-                                    lastP.runs,
-                                    (hi - lastP.start.toInt()).coerceAtLeast(0),
-                                    (lastP.end - lastP.start).toInt(),
-                                    isCode,
-                                ),
-                            )
-                            val nodeKind = when (firstP.kind) {
-                                MemoNodeKind.HEADING, MemoNodeKind.CODE_BLOCK -> firstP.kind
-                                else -> MemoNodeKind.PARAGRAPH
-                            }
-                            val nodeAttrs = if (nodeKind == MemoNodeKind.HEADING) {
-                                emptyMemoAttrs().copy(level = firstP.attributes.level ?: 1u)
-                            } else if (nodeKind == MemoNodeKind.CODE_BLOCK) {
-                                emptyMemoAttrs().copy(language = firstP.attributes.language)
-                            } else {
-                                emptyMemoAttrs()
-                            }
-                            val nodes = mutableListOf(MemoNode(0u, nodeKind, nodeAttrs, emptyList()))
-                            appendInlineChildNodes(nodes, 1u, mergedRuns, isCode)
-                            val mergeRes = runCatching {
-                                session.command(snap.revision, MemoCommand.Splice(parentPath, spliceIdx, deleteCount, nodes))
-                            }
-                            if (mergeRes.isFailure) return@withContext mergeRes
-                            refreshMemoFromSession(documentId)
-                            var cursor = lo + lines.first().length
-                            for (i in 1 until lines.size) {
-                                val rs = executeSplitWithRetry(documentId, session, segment, cell, cursor)
-                                if (rs.isFailure) return@withContext rs
-                                refreshMemoFromSession(documentId)
-                                cursor += 1
-                                if (lines[i].isNotEmpty()) {
-                                    val rl = executeSingleReplaceWithRetry(documentId, session, segment, cell, cursor, cursor, lines[i])
-                                    if (rl.isFailure) return@withContext rl
-                                    refreshMemoFromSession(documentId)
-                                    cursor += lines[i].length
-                                }
-                            }
-                            return@withContext Result.success(Unit)
-                        }
-                    }
-
-                    val targetKind = paras.getOrNull(startParaIdx)?.kind ?: MemoNodeKind.PARAGRAPH
-                    if (targetKind == MemoNodeKind.CODE_BLOCK) {
-                        return@withContext executeSingleReplaceWithRetry(
-                            documentId,
-                            session,
-                            segment,
-                            cell,
-                            lo,
-                            hi,
-                            normalized.replace('\u2028', '\n'),
-                        )
-                    }
-
-                    if (!normalized.contains('\n') && !normalized.contains('\u2028')) {
-                        return@withContext executeSingleReplaceWithRetry(documentId, session, segment, cell, lo, hi, normalized)
-                    }
-
-                    val lines = normalized.split('\n')
-                    val firstClean = lines.first().replace("\u2028", "")
-                    if (hi > lo || firstClean.isNotEmpty()) {
-                        val r0 = executeSingleReplaceWithRetry(documentId, session, segment, cell, lo, hi, firstClean)
-                        if (r0.isFailure) return@withContext r0
-                        refreshMemoFromSession(documentId)
-                    }
-                    var cursor = lo + firstClean.length
-                    for (i in 1 until lines.size) {
-                        val rs = executeSplitWithRetry(documentId, session, segment, cell, cursor)
-                        if (rs.isFailure) return@withContext rs
-                        refreshMemoFromSession(documentId)
-                        cursor += 1
-                        val nextClean = lines[i].replace("\u2028", "")
-                        if (nextClean.isNotEmpty()) {
-                            val rl = executeSingleReplaceWithRetry(documentId, session, segment, cell, cursor, cursor, nextClean)
-                            if (rl.isFailure) return@withContext rl
-                            refreshMemoFromSession(documentId)
-                            cursor += nextClean.length
-                        }
-                    }
-                    Result.success(Unit)
+                    // Rust `alkemio-collab` (`d730287`) handles single-paragraph edits, cross-paragraph
+                    // Backspace/Delete joins, `\u2028` hard breaks, multi-line paste, empty Memos, and
+                    // formatted table-cell minimal diffs atomically in ONE `MemoCommand.Replace`.
+                    executeSingleReplaceWithRetry(documentId, session, segment, cell, lo, hi, normalized)
                 }
 
                 if (result.isFailure) {
                     val err = result.exceptionOrNull()
                     updateMemoState(documentId) {
-                        it.copy(statusMessage = err?.message ?: ClarityStrings.docBannerChangeRefused)
+                        it.copy(
+                            statusMessage = err?.message ?: ClarityStrings.docBannerChangeRefused,
+                            lastCompletedEditSeq = maxOf(it.lastCompletedEditSeq, clientEditSeq),
+                        )
                     }
                     // A6: Resync authoritative Rust snapshot + bump resyncNonce so EditText rolls back cleanly.
-                    refreshMemoFromSession(documentId, bumpResync = true)
+                    refreshMemoFromSession(documentId, bumpResync = true, completedEditSeq = clientEditSeq)
                 } else {
-                    refreshMemoFromSession(documentId)
+                    refreshMemoFromSession(documentId, completedEditSeq = clientEditSeq)
                 }
             }
         }
@@ -3986,49 +3863,7 @@ class AlkemioStore(
     ) = memoApplyTextEdit(documentId, segment, cell, anchorOffset, headOffset, text)
 
     fun memoInsertHardBreak(documentId: String, segment: Int, cell: Int?, offset: Int) {
-        val st = _uiState.value.openMemos[documentId] ?: return
-        if (!st.status.editable) return
-        val session = openMemoSessions[documentId] ?: return
-        viewModelScope.launch {
-            memoMutexFor(documentId).withLock {
-                val cur = _uiState.value.openMemos[documentId] ?: return@withLock
-                val target = paragraphsFor(cur.snapshot, segment, cell)
-                    .firstOrNull { offset.toUInt() in it.start..it.end } ?: return@withLock
-                val res = withContext(ioDispatcher) {
-                    if (target.kind == MemoNodeKind.CODE_BLOCK) {
-                        executeSingleReplaceWithRetry(documentId, session, segment, cell, offset, offset, "\n")
-                    } else if (target.path.isNotEmpty()) {
-                        val rel = (offset - target.start.toInt()).coerceIn(0, (target.end - target.start).toInt())
-                        val before = sliceMemoRuns(target.runs, 0, rel, false)
-                        val after = sliceMemoRuns(target.runs, rel, (target.end - target.start).toInt(), false)
-                        val nodeKind = if (target.kind == MemoNodeKind.HEADING) MemoNodeKind.HEADING else MemoNodeKind.PARAGRAPH
-                        val attrs = if (nodeKind == MemoNodeKind.HEADING) {
-                            emptyMemoAttrs().copy(level = target.attributes.level ?: 1u)
-                        } else {
-                            emptyMemoAttrs()
-                        }
-                        val nodes = mutableListOf(MemoNode(0u, nodeKind, attrs, emptyList()))
-                        appendInlineChildNodes(nodes, 1u, before, false)
-                        nodes.add(MemoNode(1u, MemoNodeKind.HARD_BREAK, emptyMemoAttrs(), emptyList()))
-                        appendInlineChildNodes(nodes, 1u, after, false)
-                        runCatching {
-                            session.command(
-                                cur.snapshot.revision,
-                                MemoCommand.Splice(target.path.dropLast(1), target.path.last(), 1u, nodes),
-                            )
-                        }
-                    } else {
-                        Result.success(Unit)
-                    }
-                }
-                if (res.isFailure) {
-                    updateMemoState(documentId) { it.copy(statusMessage = res.exceptionOrNull()?.message) }
-                    refreshMemoFromSession(documentId, bumpResync = true)
-                } else {
-                    refreshMemoFromSession(documentId)
-                }
-            }
-        }
+        memoApplyTextEdit(documentId, segment, cell, offset, offset, "\u2028")
     }
 
     private fun selectionHasMark(

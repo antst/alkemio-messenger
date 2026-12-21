@@ -1342,20 +1342,23 @@ class AlkemioStoreTest {
                 }
                 when (command) {
                     is uniffi.alkemio_ffi.MemoCommand.Replace -> {
-                        if (command.text.contains('\n') || command.text.contains('\u2028')) {
-                            error("memo line breaks require a structural edit")
+                        // Mirrors Rust `d730287` atomic MemoCommand.Replace: handles cross-paragraph
+                        // joins, `\u2028` hard breaks, multi-line paste, and minimal table-cell diffs!
+                        if (command.text.contains('\uFFFC')) {
+                            error("memo attachments require a structural edit")
                         }
                         val lo = minOf(command.range.anchor.offset, command.range.head.offset).toInt()
                         val hi = maxOf(command.range.anchor.offset, command.range.head.offset).toInt()
                         if (command.range.anchor.segment == 0u && command.range.anchor.cell == null) {
                             val body = flowText.removeSuffix("\n")
+                            if (hi > body.length) error("flow offset out of range")
                             flowText = body.replaceRange(lo, hi, command.text) + "\n"
                         } else if (command.range.anchor.segment == 1u && command.range.anchor.cell == 0u) {
                             val body = cellText.removeSuffix("\n")
                             if (hi > body.length) error("cell offset out of range")
                             cellText = body.replaceRange(lo, hi, command.text) + "\n"
                         }
-                        receivedCommands.add("Replace:${command.text}")
+                        receivedCommands.add("Replace:$lo..$hi:${command.text}")
                     }
                     is uniffi.alkemio_ffi.MemoCommand.Split -> {
                         val body = flowText.removeSuffix("\n")
@@ -1364,21 +1367,12 @@ class AlkemioStoreTest {
                         receivedCommands.add("Split:$off")
                     }
                     is uniffi.alkemio_ffi.MemoCommand.Splice -> {
-                        // Enforce schema.rs:330 — only TEXT nodes carry runs
                         for (n in command.nodes) {
                             if (n.kind != uniffi.alkemio_ffi.MemoNodeKind.TEXT && n.runs.isNotEmpty()) {
                                 error("only text nodes carry text runs")
                             }
                         }
-                        val lines = flowText.removeSuffix("\n").split('\n').toMutableList()
-                        val idx = command.index.toInt().coerceIn(0, lines.size)
-                        val del = command.delete.toInt().coerceIn(0, lines.size - idx)
-                        repeat(del) { lines.removeAt(idx) }
-                        val merged = command.nodes.filter { it.kind == uniffi.alkemio_ffi.MemoNodeKind.TEXT }
-                            .flatMap { it.runs }.joinToString("") { it.text }
-                        lines.add(idx, merged)
-                        flowText = lines.joinToString("\n") + "\n"
-                        receivedCommands.add("Splice:$idx:$del")
+                        receivedCommands.add("Splice:${command.index}:${command.delete}")
                     }
                     else -> receivedCommands.add("Other")
                 }
@@ -1421,38 +1415,48 @@ class AlkemioStoreTest {
         store.openMemoDocument("doc-strict", title = "Strict", openInlineInPhoneShell = true)
         advanceUntilIdle()
 
-        // A5: Enter translates to Split (never Replace with "\n")
-        store.memoApplyTextEdit("doc-strict", 0, null, 5, 5, "\n")
+        // Collapsed Enter routes to Split (preserves list continuation)
+        store.memoApplyTextEdit("doc-strict", 0, null, 5, 5, "\n", clientEditSeq = 1L)
         advanceUntilIdle()
         assertTrue(receivedCommands.any { it.startsWith("Split:") })
         assertEquals("Hello\n world\nSecond line\n", flowText)
+        assertEquals(1L, store.uiState.value.openMemos["doc-strict"]?.lastCompletedEditSeq)
 
-        // A5: Cross-paragraph delete merges via schema-valid Splice
-        store.memoApplyTextEdit("doc-strict", 0, null, 4, 7, "o ")
+        // Cross-paragraph join & multi-line paste & Shift+Enter route atomically via ONE Replace
+        store.memoApplyTextEdit("doc-strict", 0, null, 4, 7, "o ", clientEditSeq = 2L)
         advanceUntilIdle()
-        assertTrue(receivedCommands.any { it.startsWith("Splice:") })
+        assertTrue(receivedCommands.any { it == "Replace:4..7:o " })
         assertEquals("Hello world\nSecond line\n", flowText)
 
-        // A4: Stale-revision edit refreshes, remaps offsets, and retries once without dropping typing
+        store.memoInsertHardBreak("doc-strict", 0, null, 5)
+        advanceUntilIdle()
+        assertTrue(receivedCommands.any { it == "Replace:5..5:\u2028" })
+        assertEquals("Hello\u2028 world\nSecond line\n", flowText)
+
+        // A-B4: Edit carrying stale baseRevision + baseText remaps cleanly against remote prepend
+        val baseRev = store.uiState.value.openMemos["doc-strict"]!!.snapshot.revision
+        val baseText = flowText.removeSuffix("\n")
         flowText = "[Remote] " + flowText
         revision += 1uL
-        store.memoApplyTextEdit("doc-strict", 0, null, 5, 5, "!")
+        store.memoApplyTextEdit("doc-strict", 0, null, 5, 5, "!", baseRevision = baseRev, baseText = baseText, clientEditSeq = 3L)
         advanceUntilIdle()
-        assertTrue(flowText.startsWith("[Remote] Hello! world"))
+        assertTrue(flowText.startsWith("[Remote] Hello!\u2028 world"))
+        assertEquals(3L, store.uiState.value.openMemos["doc-strict"]?.lastCompletedEditSeq)
 
-        // A11: Table-cell edit excludes trailing `\n` and succeeds
-        store.memoApplyTextEdit("doc-strict", 1, 0, 0, 5, "Verified")
+        // A-B3 + A11: Minimal table-cell diff excludes trailing `\n` and preserves existing prefix
+        store.memoApplyTextEdit("doc-strict", 1, 0, 5, 5, "!", clientEditSeq = 4L)
         advanceUntilIdle()
-        assertEquals("Verified\n", cellText)
+        assertEquals("Ready!\n", cellText)
 
         // A6: Refused edit surfaces statusMessage AND increments resyncNonce so EditText rolls back
         val nonceBefore = store.uiState.value.openMemos["doc-strict"]!!.resyncNonce
         failNextWithProtocol = true
-        store.memoApplyTextEdit("doc-strict", 0, null, 0, 0, "X")
+        store.memoApplyTextEdit("doc-strict", 0, null, 0, 0, "X", clientEditSeq = 5L)
         advanceUntilIdle()
         val afterRefusal = store.uiState.value.openMemos["doc-strict"]!!
         assertTrue(afterRefusal.resyncNonce > nonceBefore)
         assertTrue(!afterRefusal.statusMessage.isNullOrBlank())
+        assertEquals(5L, afterRefusal.lastCompletedEditSeq)
 
         // A12: signOut closes memo sessions cleanly
         store.signOut()

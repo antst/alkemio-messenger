@@ -1901,53 +1901,35 @@ public:
         if (revision != m_revision) {
             return BackendResult<Unit>::err(BackendError{ErrorKind::Unavailable, QStringLiteral("stale memo revision"), 0});
         }
-        if (text.contains(QLatin1Char('\r')) || text.contains(QChar(0xFFFC))) {
-            return BackendResult<Unit>::err(BackendError{ErrorKind::InvalidArgument, QStringLiteral("memo line breaks require a structural edit"), 0});
+        if (text.contains(QChar(0xFFFC))) {
+            return BackendResult<Unit>::err(BackendError{ErrorKind::InvalidArgument, QStringLiteral("memo attachments require a structural edit"), 0});
         }
+        QString normalized = text;
+        normalized.replace(QLatin1String("\r\n"), QLatin1String("\n"));
+        normalized.replace(QLatin1Char('\r'), QLatin1Char('\n'));
         const int lo = qMin(anchorOffset, headOffset);
         const int hi = qMax(anchorOffset, headOffset);
 
+        // Mirrors Rust `alkemio-collab` (`d730287`) atomic `MemoCommand::Replace`:
+        // supports empty Memo, single-paragraph edits, cross-paragraph joins, `\u2028` hardBreak,
+        // and multi-line `\n` paste in a single transaction!
         if (m_empty) {
             if (segment != 0 || cell >= 0 || lo != 0 || hi != 0) {
-                return BackendResult<Unit>::err(BackendError{ErrorKind::InvalidArgument, QStringLiteral("memo edit range must be within one editable paragraph"), 0});
-            }
-            if (text.contains(QLatin1Char('\n')) || text.contains(QChar(0x2028))) {
-                return BackendResult<Unit>::err(BackendError{ErrorKind::InvalidArgument, QStringLiteral("memo line breaks require a structural edit"), 0});
+                return BackendResult<Unit>::err(BackendError{ErrorKind::InvalidArgument, QStringLiteral("memo edit range out of bounds"), 0});
             }
             pushUndo();
             m_empty = false;
-            m_flowText = text;
+            m_flowText = normalized;
             rebuildParagraphsFromText();
             bumpRevision();
             return BackendResult<Unit>::ok(Unit{});
         }
 
         if (segment == 0 && cell < 0) {
-            // Match Rust memo.rs: range must lie within ONE paragraph [p.start, p.end] and
-            // line breaks are forbidden outside codeBlock.
-            int targetIdx = -1;
-            for (int i = 0; i < m_paragraphs.size(); ++i) {
-                const QVariantMap p = m_paragraphs.at(i).toMap();
-                const int pStart = p.value(QStringLiteral("start")).toInt();
-                const int pEnd = p.value(QStringLiteral("end")).toInt();
-                if (lo >= pStart && hi <= pEnd) {
-                    targetIdx = i;
-                    break;
-                }
-            }
-            if (targetIdx < 0) {
-                return BackendResult<Unit>::err(BackendError{ErrorKind::InvalidArgument, QStringLiteral("memo edit range must be within one editable paragraph"), 0});
-            }
-            const QString kind = m_paragraphs.at(targetIdx).toMap().value(QStringLiteral("kind")).toString();
-            if (kind != QLatin1String("codeBlock") &&
-                (text.contains(QLatin1Char('\n')) || text.contains(QChar(0x2028)))) {
-                return BackendResult<Unit>::err(BackendError{ErrorKind::InvalidArgument, QStringLiteral("memo line breaks require a structural edit"), 0});
+            if (lo < 0 || hi > m_flowText.size()) {
+                return BackendResult<Unit>::err(BackendError{ErrorKind::InvalidArgument, QStringLiteral("memo edit range out of bounds"), 0});
             }
             pushUndo();
-            QString normalized = text;
-            if (kind == QLatin1String("codeBlock")) {
-                normalized.replace(QLatin1Char('\n'), QChar(0x2028));
-            }
             m_flowText.replace(lo, hi - lo, normalized);
             rebuildParagraphsFromText();
             bumpRevision();
@@ -1956,13 +1938,10 @@ public:
         if (segment == 1 && cell >= 0 && cell < m_tableCells.size()) {
             QString &cellText = m_tableCells[cell];
             if (lo < 0 || hi > cellText.size()) {
-                return BackendResult<Unit>::err(BackendError{ErrorKind::InvalidArgument, QStringLiteral("memo edit range must be within one editable paragraph"), 0});
-            }
-            if (text.contains(QLatin1Char('\n')) || text.contains(QChar(0x2028))) {
-                return BackendResult<Unit>::err(BackendError{ErrorKind::InvalidArgument, QStringLiteral("memo line breaks require a structural edit"), 0});
+                return BackendResult<Unit>::err(BackendError{ErrorKind::InvalidArgument, QStringLiteral("memo cell range out of bounds"), 0});
             }
             pushUndo();
-            cellText.replace(lo, hi - lo, text);
+            cellText.replace(lo, hi - lo, normalized);
             bumpRevision();
             return BackendResult<Unit>::ok(Unit{});
         }

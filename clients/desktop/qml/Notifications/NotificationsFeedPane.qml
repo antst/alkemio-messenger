@@ -146,8 +146,8 @@ Rectangle {
                             visible: !notifDelegate.isRead
                             anchors.top: parent.top
                             anchors.right: parent.right
-                            anchors.topMargin: ClarityTokens.space_s10
-                            anchors.rightMargin: ClarityTokens.space_s12
+                            anchors.topMargin: ClarityTokens.space_s16
+                            anchors.rightMargin: ClarityTokens.space_s16
                             width: 8
                             height: 8
                             radius: 4

@@ -68,8 +68,10 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -90,6 +92,7 @@ import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextOverflow
@@ -635,6 +638,7 @@ fun MemoEditorScreen(
                                     flow = seg.flow,
                                     revision = memo.snapshot.revision,
                                     resyncNonce = memo.resyncNonce,
+                                    lastCompletedEditSeq = memo.lastCompletedEditSeq,
                                     editable = memo.status.editable,
                                     isTablet = isTablet,
                                     palette = colors,
@@ -651,18 +655,40 @@ fun MemoEditorScreen(
                                             ),
                                         )
                                     },
-                                    onTextEdit = { start, end, inserted ->
-                                        store.memoApplyTextEdit(memo.documentId, segIdx, null, start, end, inserted)
+                                    onTextEdit = { start, end, inserted, baseRev, baseText, editSeq ->
+                                        store.memoApplyTextEdit(
+                                            documentId = memo.documentId,
+                                            segment = segIdx,
+                                            cell = null,
+                                            anchorOffset = start,
+                                            headOffset = end,
+                                            text = inserted,
+                                            baseRevision = baseRev,
+                                            baseText = baseText,
+                                            clientEditSeq = editSeq,
+                                        )
                                     },
                                 )
                             }
                             is MemoSegment.Table -> {
                                 MemoTableSegmentView(
                                     table = seg,
+                                    revision = memo.snapshot.revision,
                                     editable = memo.status.editable,
                                     resyncNonce = memo.resyncNonce,
-                                    onCellChanged = { cellIdx, origLen, next ->
-                                        store.memoApplyTextEdit(memo.documentId, segIdx, cellIdx, 0, origLen, next)
+                                    lastCompletedEditSeq = memo.lastCompletedEditSeq,
+                                    onCellDiff = { cellIdx, lo, hi, inserted, baseRev, baseText, editSeq ->
+                                        store.memoApplyTextEdit(
+                                            documentId = memo.documentId,
+                                            segment = segIdx,
+                                            cell = cellIdx,
+                                            anchorOffset = lo,
+                                            headOffset = hi,
+                                            text = inserted,
+                                            baseRevision = baseRev,
+                                            baseText = baseText,
+                                            clientEditSeq = editSeq,
+                                        )
                                     },
                                 )
                             }
@@ -910,15 +936,17 @@ private class FlowEditBridgeState(
     var palette: ClarityPalette,
     var collaborators: List<Collaborator>,
     var onSelectionChanged: (Int, Int) -> Unit,
-    var onTextEdit: (Int, Int, String) -> Unit,
+    var onTextEdit: (Int, Int, String, ULong, String, Long) -> Unit,
 ) {
     var syncing: Boolean = false
     var appliedRevision: ULong = ULong.MAX_VALUE
     var appliedResyncNonce: Long = -1L
     var appliedPalette: ClarityPalette? = null
     var lastSubmittedText: String = ""
+    var submittedEditSeq: Long = 0L
     var composingActive: Boolean = false
     var compositionBaseText: String = ""
+    var compositionBaseRevision: ULong = 0u
     var pendingStyledSnapshot: SpannableStringBuilder? = null
     var pendingDisplayText: String? = null
     var pendingRevision: ULong = 0u
@@ -946,6 +974,7 @@ private class FlowMirrorEditText(
             if (isComposingObject(what) && !b.composingActive) {
                 b.composingActive = true
                 b.compositionBaseText = b.lastSubmittedText
+                b.compositionBaseRevision = b.appliedRevision
             }
         }
 
@@ -986,6 +1015,7 @@ private class FlowMirrorEditText(
                         if (!b.composingActive) {
                             b.composingActive = true
                             b.compositionBaseText = b.lastSubmittedText
+                            b.compositionBaseRevision = b.appliedRevision
                         }
                         return
                     }
@@ -993,7 +1023,7 @@ private class FlowMirrorEditText(
                         commitFinishedCompositionIfNeeded()
                         return
                     }
-                    submitDiffFrom(b.lastSubmittedText, s.toString())
+                    submitDiffFrom(b.lastSubmittedText, s.toString(), b.appliedRevision)
                 }
             },
         )
@@ -1050,8 +1080,13 @@ private class FlowMirrorEditText(
         b.composingActive = false
         val curr = text?.toString().orEmpty()
         val base = b.compositionBaseText
+        val baseRev = b.compositionBaseRevision
         if (b.editable && curr != base) {
-            submitDiffFrom(base, curr)
+            submitDiffFrom(base, curr, baseRev)
+            // Wait for our newly submitted edit to complete before applying deferred remote snapshot (A-B5).
+            b.pendingStyledSnapshot = null
+            b.pendingDisplayText = null
+            return
         }
         // Apply any remote snapshot that arrived while IME composition was active (A9).
         val pendingStyled = b.pendingStyledSnapshot
@@ -1063,7 +1098,7 @@ private class FlowMirrorEditText(
         }
     }
 
-    private fun submitDiffFrom(prev: String, curr: String) {
+    private fun submitDiffFrom(prev: String, curr: String, baseRevision: ULong) {
         val b = bridge ?: return
         if (curr == prev) return
         var prefix = 0
@@ -1075,8 +1110,9 @@ private class FlowMirrorEditText(
             prevEnd--
             currEnd--
         }
+        val seq = ++b.submittedEditSeq
         b.lastSubmittedText = curr
-        b.onTextEdit(prefix, prevEnd, curr.substring(prefix, currEnd))
+        b.onTextEdit(prefix, prevEnd, curr.substring(prefix, currEnd), baseRevision, prev, seq)
     }
 
     fun applyAuthoritativeSnapshot(
@@ -1133,19 +1169,22 @@ private class FlowMirrorEditText(
         val totalLen = text?.length ?: 0
         if (totalLen <= 0) return
 
-        // Android Visual QA #1: Draw pixel-exact inline remote collaborator caret + high-contrast name pill!
+        // Android Visual QA #1: Draw pixel-exact inline remote collaborator caret (offset -1.5 dp left
+        // of glyph edge so it never crowds "native") + high-contrast name pill (Dark bar >= 4.5:1)!
+        val isDarkCanvas = b.palette.surfaceCanvas.red < 0.25f
         for (peer in b.collaborators) {
             val head = peer.selection?.head ?: continue
             val offset = head.offset.toInt().coerceIn(0, totalLen)
             val line = textLayout.getLineForOffset(offset)
-            val x = (paddingLeft + textLayout.getPrimaryHorizontal(offset))
+            val x = (paddingLeft + textLayout.getPrimaryHorizontal(offset) - 1.5f * density)
                 .coerceIn(paddingLeft.toFloat(), (width - paddingRight - 2 * density).coerceAtLeast(paddingLeft.toFloat()))
             val lineTop = (paddingTop + textLayout.getLineTop(line)).toFloat()
             val lineBottom = (paddingTop + textLayout.getLineBottom(line)).toFloat()
             val caretHeight = (lineBottom - lineTop).coerceAtLeast(18f * density)
-            val peerColor = parseHexColorOrDefault(peer.color, b.palette.accent).toArgb()
+            val pillColor = parseHexColorOrDefault(peer.color, b.palette.accent).toArgb()
+            val barColor = if (isDarkCanvas) android.graphics.Color.parseColor("#38BDF8") else pillColor
 
-            caretPaint.color = peerColor
+            caretPaint.color = barColor
             val barWidth = 2f * density
             canvas.drawRect(x, lineTop, x + barWidth, lineTop + caretHeight, caretPaint)
 
@@ -1162,7 +1201,7 @@ private class FlowMirrorEditText(
                 } else {
                     lineBottom + 2f * density
                 }
-                pillPaint.color = peerColor
+                pillPaint.color = pillColor
                 val rect = RectF(pillLeft, pillTop, pillLeft + pillW, pillTop + pillHeight)
                 canvas.drawRoundRect(rect, 3f * density, 3f * density, pillPaint)
                 val fm = pillTextPaint.fontMetrics
@@ -1178,12 +1217,13 @@ private fun NativeFlowMirrorEditText(
     flow: MemoFlow,
     revision: ULong,
     resyncNonce: Long,
+    lastCompletedEditSeq: Long,
     editable: Boolean,
     isTablet: Boolean,
     palette: ClarityPalette,
     collaborators: List<Collaborator>,
     onSelectionChanged: (Int, Int) -> Unit,
-    onTextEdit: (Int, Int, String) -> Unit,
+    onTextEdit: (Int, Int, String, ULong, String, Long) -> Unit,
 ) {
     val density = LocalDensity.current.density
     val displayText = remember(flow.text) { stripTrailingNewlineForDisplay(flow.text) }
@@ -1226,11 +1266,15 @@ private fun NativeFlowMirrorEditText(
             editText.setTextColor(palette.textPrimary.toArgb())
 
             val composing = editText.text?.let { BaseInputConnection.getComposingSpanStart(it) >= 0 } ?: false
+            val forcedResync = resyncNonce != bridge.appliedResyncNonce
+            // A-B5: While local edits are still draining in the serialized queue (and none were refused),
+            // do NOT overwrite the EditText with older intermediate snapshots so "abc" never reverses!
+            val localEditsInFlight = bridge.submittedEditSeq > lastCompletedEditSeq && !forcedResync
             val needsSync = revision != bridge.appliedRevision ||
-                resyncNonce != bridge.appliedResyncNonce ||
+                forcedResync ||
                 palette != bridge.appliedPalette
 
-            if (needsSync) {
+            if (needsSync && !localEditsInFlight) {
                 if (composing) {
                     // A9: Defer remote snapshot until IME composition finishes so composed text isn't clobbered.
                     bridge.pendingStyledSnapshot = styled
@@ -1409,9 +1453,11 @@ internal fun buildSpannableFromFlow(
 @Composable
 private fun MemoTableSegmentView(
     table: MemoSegment.Table,
+    revision: ULong,
     editable: Boolean,
     resyncNonce: Long,
-    onCellChanged: (Int, Int, String) -> Unit,
+    lastCompletedEditSeq: Long,
+    onCellDiff: (Int, Int, Int, String, ULong, String, Long) -> Unit,
 ) {
     val colors = ClarityTheme.colors
     val type = ClarityTheme.typography
@@ -1443,14 +1489,29 @@ private fun MemoTableSegmentView(
                         )
                     }
                     val cellFlatIndex = table.cells.indexOf(cell)
-                    // A11: Strip trailing `\n` from cell text and guard IME composition with TextFieldValue.
+                    // A11 + A-B3: Strip trailing `\n`, preserve selection across echoes (NEVER reset
+                    // TextFieldValue to caret 0!), and emit minimal UTF-16 diffs.
                     val displayCellText = remember(cell.flow.text) { stripTrailingNewlineForDisplay(cell.flow.text) }
-                    var cellValue by remember(displayCellText, resyncNonce) {
-                        mutableStateOf(TextFieldValue(displayCellText))
+                    var cellValue by remember(cellFlatIndex) {
+                        mutableStateOf(TextFieldValue(displayCellText, TextRange(displayCellText.length)))
                     }
-                    var lastSubmitted by remember(displayCellText, resyncNonce) {
-                        mutableStateOf(displayCellText)
+                    var lastSubmitted by remember(cellFlatIndex) { mutableStateOf(displayCellText) }
+                    var cellEditSeq by remember(cellFlatIndex) { mutableLongStateOf(0L) }
+                    var lastAppliedResync by remember(cellFlatIndex) { mutableLongStateOf(resyncNonce) }
+
+                    LaunchedEffect(displayCellText, resyncNonce, lastCompletedEditSeq) {
+                        val forced = resyncNonce != lastAppliedResync
+                        val localInFlight = cellEditSeq > lastCompletedEditSeq && !forced
+                        if (!localInFlight && (displayCellText != cellValue.text || forced)) {
+                            val prev = cellValue.text
+                            val mStart = remapCaretOffset(prev, displayCellText, cellValue.selection.start)
+                            val mEnd = remapCaretOffset(prev, displayCellText, cellValue.selection.end)
+                            cellValue = TextFieldValue(displayCellText, TextRange(mStart, mEnd))
+                            lastSubmitted = displayCellText
+                            lastAppliedResync = resyncNonce
+                        }
                     }
+
                     val cellMod = if (useEqualWeights) {
                         Modifier.weight(1f).fillMaxHeight()
                     } else {
@@ -1466,12 +1527,26 @@ private fun MemoTableSegmentView(
                                 value = cellValue,
                                 onValueChange = { next ->
                                     cellValue = next
-                                    if (next.composition == null) {
-                                        val clean = next.text.replace("\r\n", " ").replace('\n', ' ').replace('\r', ' ')
-                                        if (clean != lastSubmitted && cellFlatIndex >= 0) {
-                                            val origLen = lastSubmitted.length
+                                    if (next.composition == null && cellFlatIndex >= 0) {
+                                        val clean = next.text.replace("\r\n", "\n").replace('\r', '\n')
+                                        val prev = lastSubmitted
+                                        if (clean != prev) {
+                                            var prefix = 0
+                                            val minLen = minOf(prev.length, clean.length)
+                                            while (prefix < minLen && prev[prefix] == clean[prefix]) prefix++
+                                            var prevEnd = prev.length
+                                            var currEnd = clean.length
+                                            while (prevEnd > prefix && currEnd > prefix &&
+                                                prev[prevEnd - 1] == clean[currEnd - 1]
+                                            ) {
+                                                prevEnd--
+                                                currEnd--
+                                            }
+                                            val inserted = clean.substring(prefix, currEnd)
+                                            val nextSeq = cellEditSeq + 1L
+                                            cellEditSeq = nextSeq
                                             lastSubmitted = clean
-                                            onCellChanged(cellFlatIndex, origLen, clean)
+                                            onCellDiff(cellFlatIndex, prefix, prevEnd, inserted, revision, prev, nextSeq)
                                         }
                                     }
                                 },
@@ -1505,6 +1580,11 @@ private class BlockVerticalSpacingSpan(
     private val bottomPx: Int,
     private val minLineHeightPx: Int,
 ) : LineHeightSpan {
+    private var origAscent: Int = Int.MIN_VALUE
+    private var origTop: Int = Int.MIN_VALUE
+    private var origDescent: Int = Int.MIN_VALUE
+    private var origBottom: Int = Int.MIN_VALUE
+
     override fun chooseHeight(
         text: CharSequence,
         start: Int,
@@ -1513,6 +1593,20 @@ private class BlockVerticalSpacingSpan(
         lineHeight: Int,
         fm: Paint.FontMetricsInt,
     ) {
+        // Record baseline font metrics on first line of this paragraph and restore on every wrapped line
+        // so Android StaticLayout never bleeds first-line topPx into subsequent wrapped lines!
+        if (origAscent == Int.MIN_VALUE) {
+            origAscent = fm.ascent
+            origTop = fm.top
+            origDescent = fm.descent
+            origBottom = fm.bottom
+        } else {
+            fm.ascent = origAscent
+            fm.top = origTop
+            fm.descent = origDescent
+            fm.bottom = origBottom
+        }
+
         val currentHeight = fm.descent - fm.ascent
         if (currentHeight < minLineHeightPx) {
             val extra = minLineHeightPx - currentHeight
@@ -1522,11 +1616,13 @@ private class BlockVerticalSpacingSpan(
             fm.descent += (extra - half)
             fm.bottom += (extra - half)
         }
-        if (start <= spanStart && topPx > 0) {
+        val isFirstLine = start <= spanStart
+        val isLastLine = end >= spanEnd
+        if (isFirstLine && topPx > 0) {
             fm.ascent -= topPx
             fm.top -= topPx
         }
-        if (end >= spanEnd && bottomPx > 0) {
+        if (isLastLine && bottomPx > 0) {
             fm.descent += bottomPx
             fm.bottom += bottomPx
         }

@@ -417,19 +417,30 @@ Item {
                             function syncFlowDocument() {
                                 if (!root.docController || segDelegate.modelData.kind !== "flow") return
                                 const hadFocus = flowEdit.activeFocus
+                                const prevText = root.docController.readRawFlowText(flowEdit.textDocument)
                                 const savedPos = flowEdit.cursorPosition
                                 const savedSelStart = flowEdit.selectionStart
                                 const savedSelEnd = flowEdit.selectionEnd
                                 syncingFromModel = true
                                 root.docController.applyFlowToTextDocument(
                                     flowEdit.textDocument, segDelegate.index, ClarityTokens.dark)
-                                lastSyncedText = root.docController.readRawFlowText(flowEdit.textDocument)
+                                const nextText = root.docController.readRawFlowText(flowEdit.textDocument)
+                                lastSyncedText = nextText
                                 blockDecorations = root.docController.decoratedBlocksForSegment(segDelegate.index)
                                 const maxLen = flowEdit.length
                                 if (savedSelEnd !== savedSelStart) {
-                                    flowEdit.select(Math.min(savedSelStart, maxLen), Math.min(savedSelEnd, maxLen))
+                                    const mStart = (prevText === nextText)
+                                        ? savedSelStart
+                                        : root.docController.remapUtf16Offset(prevText, nextText, savedSelStart)
+                                    const mEnd = (prevText === nextText)
+                                        ? savedSelEnd
+                                        : root.docController.remapUtf16Offset(prevText, nextText, savedSelEnd)
+                                    flowEdit.select(Math.min(mStart, maxLen), Math.min(mEnd, maxLen))
                                 } else {
-                                    flowEdit.cursorPosition = Math.min(savedPos, maxLen)
+                                    const mPos = (prevText === nextText)
+                                        ? savedPos
+                                        : root.docController.remapUtf16Offset(prevText, nextText, savedPos)
+                                    flowEdit.cursorPosition = Math.min(mPos, maxLen)
                                 }
                                 if (hadFocus && !flowEdit.activeFocus) {
                                     flowEdit.forceActiveFocus()
@@ -610,7 +621,9 @@ Item {
                                     const accepted = root.docController.applyTextEdit(
                                         segDelegate.index, -1, prefix, prevEnd, inserted)
                                     if (accepted) {
-                                        flowEdit.cursorPosition = Math.min(targetCaret, flowEdit.length)
+                                        const remapped = root.docController.lastRemappedCaret()
+                                        const finalCaret = remapped >= 0 ? remapped : targetCaret
+                                        flowEdit.cursorPosition = Math.min(finalCaret, flowEdit.length)
                                     }
                                 }
 
@@ -647,14 +660,21 @@ Item {
                                         return flowEdit.positionToRectangle(
                                             Math.max(0, Math.min(modelData.head.offset, _len)))
                                     }
-                                    x: caretRect.x
+                                    // Offset 1.5 px left of glyph edge so caret never collides with the first letter
+                                    x: Math.max(0, caretRect.x - 1.5)
                                     y: caretRect.y
                                     z: 20
+
+                                    readonly property color barColor: {
+                                        const base = caretOverlay.modelData.color || ClarityTokens.accent
+                                        return ClarityTokens.dark ? Qt.lighter(base, 1.55) : base
+                                    }
+                                    readonly property color pillColor: caretOverlay.modelData.color || ClarityTokens.accent
 
                                     Rectangle {
                                         width: 2
                                         height: Math.max(18, caretOverlay.caretRect.height)
-                                        color: caretOverlay.modelData.color || ClarityTokens.accent
+                                        color: caretOverlay.barColor
                                     }
 
                                     Rectangle {
@@ -662,7 +682,7 @@ Item {
                                         // otherwise tuck neatly below the line so it never clips or covers H1.
                                         y: caretOverlay.caretRect.y >= 22 ? -18 : (caretOverlay.caretRect.height + 2)
                                         radius: 3
-                                        color: caretOverlay.modelData.color || ClarityTokens.accent
+                                        color: caretOverlay.pillColor
                                         implicitWidth: caretNameText.implicitWidth + 8
                                         implicitHeight: 17
 
@@ -739,17 +759,24 @@ Item {
                                                 font.weight: cellBox.isHeader ? Font.DemiBold : Font.Normal
 
                                                 property bool syncingCell: false
+                                                property bool cellHasPendingEdit: false
                                                 property string lastSyncedCellText: ""
 
                                                 function syncCell() {
                                                     if (!root.docController) return
+                                                    // Q-B6: Never wipe in-progress typing in a focused cell while an edit is uncommitted.
+                                                    if (activeFocus && cellHasPendingEdit) return
                                                     const next = root.docController.flowTextForSegment(segDelegate.index, cellBox.index)
-                                                    if (next !== text || lastSyncedCellText !== next) {
-                                                        const pos = cursorPosition
+                                                    const currRaw = root.docController.readRawFlowText(cellEdit.textDocument)
+                                                    if (next !== currRaw || lastSyncedCellText !== next) {
+                                                        const savedPos = cursorPosition
                                                         syncingCell = true
                                                         text = next
                                                         lastSyncedCellText = next
-                                                        cursorPosition = Math.min(pos, text.length)
+                                                        const mapped = (currRaw === next)
+                                                            ? savedPos
+                                                            : root.docController.remapUtf16Offset(currRaw, next, savedPos)
+                                                        cursorPosition = Math.min(mapped, cellEdit.length)
                                                         syncingCell = false
                                                     }
                                                 }
@@ -761,13 +788,54 @@ Item {
                                                     function onSnapshotChanged() { cellEdit.syncCell() }
                                                 }
 
-                                                onEditingFinished: {
-                                                    if (syncingCell || !root.docController || readOnly) return
-                                                    const orig = lastSyncedCellText
-                                                    const nextClean = text.replace(/\r?\n/g, " ")
-                                                    if (nextClean !== orig) {
-                                                        root.docController.applyTextEdit(
-                                                            segDelegate.index, cellBox.index, 0, orig.length, nextClean)
+                                                Keys.onPressed: (event) => {
+                                                    if (!root.docController || readOnly) return
+                                                    const ctrl = (event.modifiers & Qt.ControlModifier) !== 0
+                                                    const shift = (event.modifiers & Qt.ShiftModifier) !== 0
+                                                    if (ctrl && event.key === Qt.Key_Z) {
+                                                        event.accepted = true
+                                                        if (shift) root.docController.redo()
+                                                        else root.docController.undo()
+                                                        return
+                                                    }
+                                                    if (ctrl && event.key === Qt.Key_Y) {
+                                                        event.accepted = true
+                                                        root.docController.redo()
+                                                        return
+                                                    }
+                                                }
+
+                                                // Q-B6 & Q-B7: Use toRawText() + minimal UTF-16 diffs on every edit so
+                                                // formatting marks and U+00A0/U+2028 survive untouched!
+                                                onTextChanged: {
+                                                    if (syncingCell || inputMethodComposing || !root.docController || readOnly) return
+                                                    const current = root.docController.readRawFlowText(cellEdit.textDocument)
+                                                    const prev = lastSyncedCellText
+                                                    if (current === prev) return
+                                                    let prefix = 0
+                                                    const minLen = Math.min(prev.length, current.length)
+                                                    while (prefix < minLen && prev.charCodeAt(prefix) === current.charCodeAt(prefix)) {
+                                                        prefix++
+                                                    }
+                                                    let prevEnd = prev.length
+                                                    let currEnd = current.length
+                                                    while (prevEnd > prefix && currEnd > prefix &&
+                                                           prev.charCodeAt(prevEnd - 1) === current.charCodeAt(currEnd - 1)) {
+                                                        prevEnd--
+                                                        currEnd--
+                                                    }
+                                                    const inserted = current.slice(prefix, currEnd)
+                                                    const targetCaret = prefix + inserted.length
+                                                    cellHasPendingEdit = true
+                                                    const accepted = root.docController.applyTextEdit(
+                                                        segDelegate.index, cellBox.index, prefix, prevEnd, inserted)
+                                                    cellHasPendingEdit = false
+                                                    if (accepted) {
+                                                        const remapped = root.docController.lastRemappedCaret()
+                                                        const finalCaret = remapped >= 0 ? remapped : targetCaret
+                                                        cellEdit.cursorPosition = Math.min(finalCaret, cellEdit.length)
+                                                    } else {
+                                                        syncCell()
                                                     }
                                                 }
                                             }

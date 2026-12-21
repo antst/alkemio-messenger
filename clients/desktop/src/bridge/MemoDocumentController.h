@@ -97,6 +97,8 @@ public:
     /// Reads the raw flow text from `quickDoc` (`toRawText()`, mapping `U+2029` -> `\n`)
     /// so `U+2028` hard breaks and `U+00A0` non-breaking spaces stay 1:1 with Rust.
     Q_INVOKABLE QString readRawFlowText(QQuickTextDocument *quickDoc) const;
+    Q_INVOKABLE int remapUtf16Offset(const QString &oldText, const QString &newText, int oldPos) const;
+    Q_INVOKABLE int lastRemappedCaret() const { return m_lastRemappedCaret; }
 
     /// Returns `{kind: "blockquote"|"codeBlock", start, end}` entries for painting crisp block visuals.
     Q_INVOKABLE QVariantList decoratedBlocksForSegment(int segmentIndex) const;
@@ -114,7 +116,7 @@ public:
                                    int headOffset,
                                    const QString &text);
 
-    /// Inserts a soft line break (`Shift+Enter`): `\n` in code blocks or `HardBreak` via `Splice`.
+    /// Inserts a soft line break (`Shift+Enter`) via atomic Rust `MemoCommand::Replace("\u2028")`.
     Q_INVOKABLE bool insertHardBreak(int segment, int cell, int offset);
 
     /// Reports a local typing/deletion inside a flow segment or table cell.
@@ -186,12 +188,7 @@ private:
     bool selectionHasMark(int segment, int cell, int anchorOffset, int headOffset, const QString &markKind) const;
     QVariantList paragraphsFor(int segment, int cell) const;
     quint32 rootInsertIndexAfter(int segment, int offset) const;
-    bool replaceSingleParagraphWithRetry(int segment, int cell, int lo, int hi, const QString &text);
-    bool mergeCrossParagraphRange(int segment,
-                                  int cell,
-                                  int lo,
-                                  int hi,
-                                  const QString &firstLineText);
+    bool replaceWithRetry(int segment, int cell, int lo, int hi, const QString &text);
 
     QPointer<AlkemioBackend> m_backend;
     QString m_documentId;
@@ -216,6 +213,7 @@ private:
     QString m_findQuery;
     QVector<int> m_findMatches;
     int m_findCurrentIndex = -1;
+    int m_lastRemappedCaret = -1;
     QString m_statusToast;
 };
 

@@ -91,32 +91,6 @@ int remapOffset(const QString &oldText, const QString &newText, int oldPos) {
     return qBound(0, newSuffixEnd, newText.size());
 }
 
-/// Slices a paragraph's `runs` to `[relStart, relEnd)` (UTF-16 offsets relative to paragraph start).
-QVariantList sliceRuns(const QVariantList &runs, int relStart, int relEnd, bool stripMarks) {
-    QVariantList out;
-    if (relEnd <= relStart) {
-        return out;
-    }
-    int pos = 0;
-    for (const auto &rv : runs) {
-        const QVariantMap run = rv.toMap();
-        const QString txt = run.value(QStringLiteral("text")).toString();
-        const int len = txt.size();
-        const int segStart = qMax(relStart, pos);
-        const int segEnd = qMin(relEnd, pos + len);
-        if (segEnd > segStart) {
-            QVariantMap sliced = run;
-            sliced.insert(QStringLiteral("text"), txt.mid(segStart - pos, segEnd - segStart));
-            if (stripMarks) {
-                sliced.insert(QStringLiteral("marks"), QVariantList{});
-            }
-            out.append(sliced);
-        }
-        pos += len;
-    }
-    return out;
-}
-
 /// Appends schema-valid inline child nodes (`Text`, `HardBreak`, `Image`) at `childDepth`
 /// under a `Paragraph`/`Heading`/`CodeBlock` node per `crates/alkemio-collab/src/memo/schema.rs`:
 /// - Only `Text` nodes carry `runs` (and `runs` must be non-empty with non-empty text).
@@ -345,6 +319,12 @@ QString MemoDocumentController::readRawFlowText(QQuickTextDocument *quickDoc) co
         return {};
     }
     return rawTextAsFlowText(quickDoc->textDocument());
+}
+
+int MemoDocumentController::remapUtf16Offset(const QString &oldText,
+                                             const QString &newText,
+                                             int oldPos) const {
+    return remapOffset(oldText, newText, oldPos);
 }
 
 QVariantList MemoDocumentController::decoratedBlocksForSegment(int segmentIndex) const {
@@ -682,25 +662,29 @@ quint32 MemoDocumentController::rootInsertIndexAfter(int segment, int offset) co
     return foundAny ? (maxRoot + 1u) : 0u;
 }
 
-bool MemoDocumentController::replaceSingleParagraphWithRetry(int segment,
-                                                             int cell,
-                                                             int lo,
-                                                             int hi,
-                                                             const QString &text) {
+bool MemoDocumentController::replaceWithRetry(int segment,
+                                              int cell,
+                                              int lo,
+                                              int hi,
+                                              const QString &text) {
     if (!m_session || !m_status.editable) {
         return false;
     }
+    m_lastRemappedCaret = -1;
     const quint64 oldRev = m_revision;
     const QString oldText = flowTextForSegment(segment, cell);
     auto res = m_session->replace(m_revision, segment, cell, lo, hi, text);
+    int appliedCaret = lo + text.size();
     if (!res.isOk() && res.error->kind == ErrorKind::Unavailable) {
-        // Q3: Refresh, remap UTF-16 offsets against the updated snapshot, and retry ONCE on stale revision.
+        // Q3 + Q-B5: Refresh, remap UTF-16 offsets against the updated snapshot, retry ONCE,
+        // and record the remapped caret position so QML never jumps back to the stale offset.
         refreshFromSession();
         if (m_revision != oldRev && m_status.editable) {
             const QString newText = flowTextForSegment(segment, cell);
             const int mappedLo = remapOffset(oldText, newText, lo);
             const int mappedHi = qMax(mappedLo, remapOffset(oldText, newText, hi));
             res = m_session->replace(m_revision, segment, cell, mappedLo, mappedHi, text);
+            appliedCaret = mappedLo + text.size();
         }
     }
     if (!res.isOk()) {
@@ -708,105 +692,7 @@ bool MemoDocumentController::replaceSingleParagraphWithRetry(int segment,
         refreshFromSession();
         return false;
     }
-    refreshFromSession();
-    return true;
-}
-
-bool MemoDocumentController::mergeCrossParagraphRange(int segment,
-                                                      int cell,
-                                                      int lo,
-                                                      int hi,
-                                                      const QString &firstLineText) {
-    const QVariantList paras = paragraphsFor(segment, cell);
-    if (paras.size() < 2) {
-        return false;
-    }
-    int startIdx = -1;
-    int endIdx = -1;
-    for (int i = 0; i < paras.size(); ++i) {
-        const QVariantMap p = paras.at(i).toMap();
-        const int pStart = p.value(QStringLiteral("start")).toInt();
-        const int pEnd = p.value(QStringLiteral("end")).toInt();
-        if (startIdx < 0 && lo >= pStart && lo <= pEnd + 1) {
-            startIdx = i;
-        }
-        if (hi >= pStart && hi <= pEnd + 1) {
-            endIdx = i;
-        }
-    }
-    if (startIdx < 0) startIdx = 0;
-    if (endIdx < 0) endIdx = paras.size() - 1;
-    if (startIdx >= endIdx) {
-        return false;
-    }
-
-    const QVariantMap firstP = paras.at(startIdx).toMap();
-    const QVariantMap lastP = paras.at(endIdx).toMap();
-    const QVariantList firstPath = firstP.value(QStringLiteral("path")).toList();
-    const QVariantList lastPath = lastP.value(QStringLiteral("path")).toList();
-    if (firstPath.isEmpty() || lastPath.isEmpty()) {
-        return false;
-    }
-
-    // Find lowest common parent path so Splice replaces the spanned siblings cleanly.
-    int common = 0;
-    const int minDepth = qMin(firstPath.size(), lastPath.size()) - 1;
-    while (common < minDepth && firstPath.at(common).toInt() == lastPath.at(common).toInt()) {
-        ++common;
-    }
-    QVector<quint32> parentPath;
-    for (int i = 0; i < common; ++i) {
-        parentPath.append(static_cast<quint32>(firstPath.at(i).toInt()));
-    }
-    const quint32 spliceIndex = static_cast<quint32>(firstPath.at(common).toInt());
-    const quint32 lastSibling = static_cast<quint32>(lastPath.at(common).toInt());
-    const quint32 deleteCount = (lastSibling >= spliceIndex) ? (lastSibling - spliceIndex + 1u) : 1u;
-
-    const QString survivingKind = firstP.value(QStringLiteral("kind")).toString();
-    const bool isCodeBlock = (survivingKind == QLatin1String("codeBlock"));
-    const QVariantMap survivingAttrs = firstP.value(QStringLiteral("attributes")).toMap();
-
-    const int firstRelEnd = qMax(0, lo - firstP.value(QStringLiteral("start")).toInt());
-    const int lastRelStart = qMax(0, hi - lastP.value(QStringLiteral("start")).toInt());
-    const int lastLen = lastP.value(QStringLiteral("end")).toInt() - lastP.value(QStringLiteral("start")).toInt();
-
-    QVariantList mergedRuns = sliceRuns(firstP.value(QStringLiteral("runs")).toList(), 0, firstRelEnd, isCodeBlock);
-    if (!firstLineText.isEmpty()) {
-        mergedRuns.append(QVariantMap{
-            {QStringLiteral("text"), firstLineText},
-            {QStringLiteral("marks"), QVariantList{}},
-        });
-    }
-    const QVariantList tailRuns = sliceRuns(lastP.value(QStringLiteral("runs")).toList(), lastRelStart, lastLen, isCodeBlock);
-    for (const auto &tr : tailRuns) {
-        mergedRuns.append(tr);
-    }
-
-    QVariantList nodes;
-    const QString nodeKind = (survivingKind == QLatin1String("heading") || survivingKind == QLatin1String("codeBlock"))
-        ? survivingKind
-        : QStringLiteral("paragraph");
-    QVariantMap nodeAttrs;
-    if (nodeKind == QLatin1String("heading")) {
-        nodeAttrs.insert(QStringLiteral("level"), qBound(1, survivingAttrs.value(QStringLiteral("level"), 1).toInt(), 6));
-    } else if (nodeKind == QLatin1String("codeBlock") && survivingAttrs.contains(QStringLiteral("language"))) {
-        nodeAttrs.insert(QStringLiteral("language"), survivingAttrs.value(QStringLiteral("language")));
-    }
-
-    nodes.append(QVariantMap{
-        {QStringLiteral("depth"), 0},
-        {QStringLiteral("kind"), nodeKind},
-        {QStringLiteral("attributes"), nodeAttrs},
-        {QStringLiteral("runs"), QVariantList{}},
-    });
-    appendInlineChildren(nodes, 1, mergedRuns, isCodeBlock);
-
-    auto res = m_session->splice(m_revision, parentPath, spliceIndex, deleteCount, nodes);
-    if (!res.isOk()) {
-        showStatusToast(UserFacingError::message(*res.error));
-        refreshFromSession();
-        return false;
-    }
+    m_lastRemappedCaret = appliedCaret;
     refreshFromSession();
     return true;
 }
@@ -827,187 +713,23 @@ bool MemoDocumentController::applyTextEdit(int segment,
     normalized.replace(QLatin1Char('\r'), QLatin1Char('\n'));
     normalized.remove(QChar(0xFFFC));
 
-    // Q6: Empty Memo — handle single-line or multi-line input cleanly at segment 0.
-    if (m_segments.isEmpty()) {
-        const QStringList lines = normalized.split(QLatin1Char('\n'), Qt::KeepEmptyParts);
-        if (!lines.first().isEmpty()) {
-            if (!replaceSingleParagraphWithRetry(0, -1, 0, 0, lines.first())) {
-                return false;
-            }
-        }
-        int cursor = lines.first().size();
-        for (int i = 1; i < lines.size(); ++i) {
-            if (!splitAt(0, -1, cursor)) {
-                return false;
-            }
-            cursor += 1;
-            if (!lines.at(i).isEmpty()) {
-                if (!replaceSingleParagraphWithRetry(0, -1, cursor, cursor, lines.at(i))) {
-                    return false;
-                }
-                cursor += lines.at(i).size();
-            }
-        }
-        return true;
+    // Collapsed Enter uses MemoCommand::Split so Enter inside a list item creates a new item.
+    if (lo == hi && normalized == QLatin1String("\n")) {
+        return splitAt(segment, cell, lo);
     }
 
-    const QVariantList paras = paragraphsFor(segment, cell);
-    int startParaIdx = -1;
-    int endParaIdx = -1;
-    for (int i = 0; i < paras.size(); ++i) {
-        const QVariantMap p = paras.at(i).toMap();
-        const int pStart = p.value(QStringLiteral("start")).toInt();
-        const int pEnd = p.value(QStringLiteral("end")).toInt();
-        if (startParaIdx < 0 && lo >= pStart && lo <= pEnd) {
-            startParaIdx = i;
-        }
-        if (hi >= pStart && hi <= pEnd) {
-            endParaIdx = i;
-        }
-    }
-
-    // Cross-paragraph selection delete / Backspace across newline / multi-paragraph replace (Q4).
-    const bool spansMultipleParagraphs =
-        (startParaIdx >= 0 && endParaIdx >= 0 && startParaIdx != endParaIdx) ||
-        (startParaIdx < 0 || endParaIdx < 0);
-
-    if (spansMultipleParagraphs && paras.size() >= 2) {
-        const QStringList lines = normalized.split(QLatin1Char('\n'), Qt::KeepEmptyParts);
-        if (!mergeCrossParagraphRange(segment, cell, lo, hi, lines.first())) {
-            return false;
-        }
-        int cursor = lo + lines.first().size();
-        for (int i = 1; i < lines.size(); ++i) {
-            if (!splitAt(segment, cell, cursor)) {
-                return false;
-            }
-            cursor += 1;
-            if (!lines.at(i).isEmpty()) {
-                if (!replaceSingleParagraphWithRetry(segment, cell, cursor, cursor, lines.at(i))) {
-                    return false;
-                }
-                cursor += lines.at(i).size();
-            }
-        }
-        return true;
-    }
-
-    // Single paragraph edit.
-    const QString paraKind = (startParaIdx >= 0)
-        ? paras.at(startParaIdx).toMap().value(QStringLiteral("kind")).toString()
-        : QStringLiteral("paragraph");
-
-    if (paraKind == QLatin1String("codeBlock")) {
-        normalized.replace(QChar(0x2028), QLatin1Char('\n'));
-        return replaceSingleParagraphWithRetry(segment, cell, lo, hi, normalized);
-    }
-
-    // Outside codeBlock, `\u2028` requires HardBreak and `\n` requires Split (Q4).
-    if (!normalized.contains(QLatin1Char('\n')) && !normalized.contains(QChar(0x2028))) {
-        return replaceSingleParagraphWithRetry(segment, cell, lo, hi, normalized);
-    }
-
-    if (normalized == QString(QChar(0x2028))) {
-        if (hi > lo && !replaceSingleParagraphWithRetry(segment, cell, lo, hi, QString())) {
-            return false;
-        }
-        return insertHardBreak(segment, cell, lo);
-    }
-
-    const QStringList lines = normalized.split(QLatin1Char('\n'), Qt::KeepEmptyParts);
-    QString firstClean = lines.first();
-    firstClean.remove(QChar(0x2028));
-    if (hi > lo || !firstClean.isEmpty()) {
-        if (!replaceSingleParagraphWithRetry(segment, cell, lo, hi, firstClean)) {
-            return false;
-        }
-    }
-    int cursor = lo + firstClean.size();
-    for (int i = 1; i < lines.size(); ++i) {
-        if (!splitAt(segment, cell, cursor)) {
-            return false;
-        }
-        cursor += 1;
-        QString nextClean = lines.at(i);
-        nextClean.remove(QChar(0x2028));
-        if (!nextClean.isEmpty()) {
-            if (!replaceSingleParagraphWithRetry(segment, cell, cursor, cursor, nextClean)) {
-                return false;
-            }
-            cursor += nextClean.size();
-        }
-    }
-    return true;
+    // Rust `alkemio-collab` (`d730287`) natively handles single-paragraph edits, cross-paragraph
+    // Backspace/Delete joins, `\u2028` hard breaks, multi-line paste, and empty Memos atomically
+    // in ONE `MemoCommand::Replace`.
+    return replaceWithRetry(segment, cell, lo, hi, normalized);
 }
 
 bool MemoDocumentController::insertHardBreak(int segment, int cell, int offset) {
     if (!m_session || !m_status.editable) {
         return false;
     }
-    const QVariantList paras = paragraphsFor(segment, cell);
-    QVariantMap targetPara;
-    for (const auto &pv : paras) {
-        const QVariantMap p = pv.toMap();
-        const int start = p.value(QStringLiteral("start")).toInt();
-        const int end = p.value(QStringLiteral("end")).toInt();
-        if (offset >= start && offset <= end) {
-            targetPara = p;
-            break;
-        }
-    }
-    if (targetPara.isEmpty()) {
-        return false;
-    }
-    const QString kind = targetPara.value(QStringLiteral("kind")).toString();
-    if (kind == QLatin1String("codeBlock")) {
-        return replaceSingleParagraphWithRetry(segment, cell, offset, offset, QStringLiteral("\n"));
-    }
-
-    const QVariantList path = targetPara.value(QStringLiteral("path")).toList();
-    if (path.isEmpty()) {
-        return false;
-    }
-    QVector<quint32> parentPath;
-    for (int i = 0; i + 1 < path.size(); ++i) {
-        parentPath.append(static_cast<quint32>(path.at(i).toInt()));
-    }
-    const quint32 index = static_cast<quint32>(path.last().toInt());
-    const int pStart = targetPara.value(QStringLiteral("start")).toInt();
-    const int pLen = targetPara.value(QStringLiteral("end")).toInt() - pStart;
-    const int rel = qBound(0, offset - pStart, pLen);
-    const QVariantList runs = targetPara.value(QStringLiteral("runs")).toList();
-    const QVariantList beforeRuns = sliceRuns(runs, 0, rel, false);
-    const QVariantList afterRuns = sliceRuns(runs, rel, pLen, false);
-
-    QVariantMap attrs;
-    if (kind == QLatin1String("heading")) {
-        attrs.insert(QStringLiteral("level"), qBound(1, targetPara.value(QStringLiteral("attributes")).toMap().value(QStringLiteral("level"), 1).toInt(), 6));
-    }
-
-    QVariantList nodes;
-    nodes.append(QVariantMap{
-        {QStringLiteral("depth"), 0},
-        {QStringLiteral("kind"), kind == QLatin1String("heading") ? QStringLiteral("heading") : QStringLiteral("paragraph")},
-        {QStringLiteral("attributes"), attrs},
-        {QStringLiteral("runs"), QVariantList{}},
-    });
-    appendInlineChildren(nodes, 1, beforeRuns, false);
-    nodes.append(QVariantMap{
-        {QStringLiteral("depth"), 1},
-        {QStringLiteral("kind"), QStringLiteral("hardBreak")},
-        {QStringLiteral("attributes"), QVariantMap{}},
-        {QStringLiteral("runs"), QVariantList{}},
-    });
-    appendInlineChildren(nodes, 1, afterRuns, false);
-
-    const auto res = m_session->splice(m_revision, parentPath, index, 1, nodes);
-    if (!res.isOk()) {
-        showStatusToast(UserFacingError::message(*res.error));
-        refreshFromSession();
-        return false;
-    }
-    refreshFromSession();
-    return true;
+    const int pos = qMax(0, offset);
+    return replaceWithRetry(segment, cell, pos, pos, QString(QChar(0x2028)));
 }
 
 bool MemoDocumentController::replaceRange(int segment,
