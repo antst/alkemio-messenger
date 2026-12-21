@@ -263,9 +263,9 @@ pub(super) fn inspect_segments(arrow: &BoardElement) -> (Vec<u64>, Vec<u64>) {
         .filter(|&index| Heading::between(points[index - 1], points[index]).is_some())
         .map(|index| index as u64)
         .collect::<Vec<_>>();
-    let pinned = stored_segments(arrow)
+    let pinned = pins(arrow, point(0., 0.))
         .into_iter()
-        .map(|segment| segment.index as u64)
+        .map(|(index, _)| index as u64)
         .filter(|index| valid.binary_search(index).is_ok())
         .collect();
     (valid, pinned)
@@ -285,11 +285,13 @@ pub(super) fn set_pin(
     if Heading::between(points[index - 1], points[index]).is_none() {
         return Err(protocol("only orthogonal elbow segments can be pinned"));
     }
-    let mut segments = stored_segments(arrow);
-    if segments.iter().any(|segment| segment.index == index) == pinned {
+    let existing = pins(arrow, point(0., 0.));
+    if existing.iter().any(|(i, _)| *i == index) == pinned {
         return Ok(());
     }
     if pinned {
+        let mut segments = stored_segments(arrow);
+        segments.retain(|segment| segment.index != index);
         // Store the original local endpoints. Rotating to world and back
         // risks losing orthogonality or shifting a nonzero first point.
         let local = arrow.points();
@@ -301,7 +303,7 @@ pub(super) fn set_pin(
         segments.sort_by_key(|segment| segment.index);
         edit.set(&arrow.id, "fixedSegments", json!(segments));
     } else {
-        let next = pins(arrow, point(0., 0.))
+        let next = existing
             .into_iter()
             .filter(|(i, _)| *i != index)
             .map(|(_, pin)| pin)
@@ -998,6 +1000,40 @@ mod tests {
             assert_eq!(stored_segments(&pinned)[0].start, [45., 10.]);
             assert_eq!(stored_segments(&pinned)[0].end, [45., 50.]);
         }
+    }
+
+    #[test]
+    fn inspect_segments_ignores_pins_the_router_cannot_use() {
+        let arrow = BoardElement {
+            id: "arrow".into(),
+            fields: [
+                (
+                    "points".into(),
+                    json!([[0., 0.], [10., 0.], [10., 10.], [30., 10.], [30., 20.]]),
+                ),
+                (
+                    "fixedSegments".into(),
+                    json!([
+                        {"index": 2, "start": [10., 0.], "end": [11., 10.]},
+                        {"index": 3, "start": [10., 10.], "end": [30., 10.]},
+                        {"index": 4, "start": [30., 10.], "end": [30., 20.]},
+                    ]),
+                ),
+            ]
+            .into(),
+            bound_elements: Default::default(),
+        };
+        assert_eq!(inspect_segments(&arrow), (vec![2, 3], vec![3]));
+
+        let scene = Scene::default();
+        let base = Edit::default();
+        let obstacles = Obstacles::new(&scene, &base);
+        let mut edit = Edit::default();
+        set_pin(&mut edit, &arrow, &obstacles, 2, true).unwrap();
+        assert_eq!(
+            inspect_segments(&edit.project(&arrow).unwrap()),
+            (vec![2, 3], vec![2, 3])
+        );
     }
 
     fn shape(board: &mut Board, id: &str, x: f64, y: f64, width: f64, height: f64) {

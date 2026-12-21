@@ -21,7 +21,7 @@ use yrs::{ReadTxn, Transact, Update, sync::SyncMessage, updates::decoder::Decode
 use crate::{
     JournalStore, REMOTE,
     board::{Board, editor::Editor, presence::Presence, scene::Scene},
-    net::{self, Connection, ConnectionState, Incoming, Outgoing, Transport},
+    net::{self, Connection, ConnectionState, Incoming, Outgoing, SessionEnd, Transport},
     protocol,
     session::{
         Barrier, SAVE_DEBOUNCE, append_pending, capture_updates, connection_from_journal,
@@ -500,9 +500,11 @@ impl BoardViewer {
     pub async fn persist(&self) -> DomainResult<()> {
         let confirmation = self.with(|state| {
             if state.connection.phase != CollabPhase::Live {
-                return Err(DomainError::Unavailable(
-                    "connect the whiteboard before confirming its save".into(),
-                ));
+                return Err(state.connection.end_error.clone().unwrap_or_else(|| {
+                    DomainError::Unavailable(
+                        "connect the whiteboard before confirming its save".into(),
+                    )
+                }));
             }
             if !state.has_edits() {
                 return Ok(None);
@@ -685,6 +687,7 @@ impl BoardViewer {
             state.connection.retry += 1;
             state.connection.phase = CollabPhase::Connecting;
             state.connection.banner = None;
+            state.connection.end_error = None;
             self.shared.notify.notify_one();
             self.shared.signal();
             Ok(())
@@ -734,6 +737,7 @@ impl BoardViewer {
                 };
             }
             state.connection.banner = None;
+            state.connection.end_error = None;
             state.connection.phase = if reconnect {
                 CollabPhase::Connecting
             } else {
@@ -840,9 +844,10 @@ impl State {
             users: self.users,
         }
     }
-    fn reject_waiters(&mut self, reason: &str) {
+    fn reject_waiters(&mut self, fallback: DomainError) {
+        let error = self.connection.end_error.as_ref().unwrap_or(&fallback);
         for (_, reply) in self.waiters.drain(..) {
-            let _ = reply.send(Err(DomainError::Unavailable(reason.into())));
+            let _ = reply.send(Err(error.clone()));
         }
     }
     fn effect(&mut self, effect: BoardEffect) {
@@ -867,7 +872,9 @@ impl ConnectionState for State {
         self.sent = None;
         self.due = None;
         self.barrier = None;
-        self.reject_waiters("connection lost before confirming the whiteboard save");
+        self.reject_waiters(DomainError::Network(
+            "connection lost before confirming the whiteboard save".into(),
+        ));
         self.events.clear();
         self.timer = None;
         self.presence.disconnect();
@@ -1016,22 +1023,9 @@ impl Transport for Shared {
     fn state_changed(&self, state: &mut State) {
         state.clear_disabled_gestures();
     }
-    fn ended(&self, state: &mut State, banner: CollabBanner) -> bool {
-        let failure = match banner {
-            CollabBanner::DocumentDeleted => {
-                Some(DomainError::NotFound("the whiteboard was deleted".into()))
-            }
-            CollabBanner::AccessChangedWithLocalEdits => Some(DomainError::Forbidden(
-                "whiteboard editing is no longer allowed".into(),
-            )),
-            _ => None,
-        };
-        if let Some(error) = failure {
-            for (_, reply) in state.waiters.drain(..) {
-                let _ = reply.send(Err(error.clone()));
-            }
-        }
-        record_blocked(&*self.store, self.id, !state.pending.is_empty(), banner)
+    fn ended(&self, state: &mut State, end: &SessionEnd) -> bool {
+        state.reject_waiters(end.error.clone());
+        record_blocked(&*self.store, self.id, !state.pending.is_empty(), end.banner)
     }
 
     fn signal_incoming(&self) {}
@@ -1095,7 +1089,12 @@ impl Transport for Shared {
                         {
                             return Ok(Incoming::Reconnect);
                         }
-                        return Ok(Incoming::End(CollabBanner::AccessChangedWithLocalEdits));
+                        return Ok(Incoming::End(SessionEnd {
+                            banner: CollabBanner::AccessChangedWithLocalEdits,
+                            error: DomainError::Forbidden(
+                                "editing this document is no longer allowed".into(),
+                            ),
+                        }));
                     }
                     state.connection.phase = CollabPhase::Live;
                     if state.admitted == Some(true)
@@ -1145,31 +1144,48 @@ impl Transport for Shared {
                         .as_ref()
                         .is_some_and(|b| b.id == msg.request_id) =>
                 {
-                    let barrier = state.barrier.take().expect("correlated durability reply");
                     if msg.kind == "persisted" {
-                        self.persisted(state, barrier.through)?;
-                    } else {
-                        state.save = CollabSaveState::Delayed;
-                        state.reject_waiters(
-                            "the collaboration service could not confirm the whiteboard save",
-                        );
-                        self.signal();
-                        if state.connection.closing {
-                            return Ok(Incoming::Finish);
+                        if state.connection.end_error.is_none() {
+                            let barrier =
+                                state.barrier.take().expect("correlated durability reply");
+                            self.persisted(state, barrier.through)?;
                         }
-                        // Re-establish the causal state before another barrier.
-                        return Ok(Incoming::Reconnect);
+                        return Ok(Incoming::Continue);
                     }
-                    Ok(Incoming::Continue)
+                    state.save = CollabSaveState::Delayed;
+                    self.signal();
+                    // server-go fails outstanding barriers before sending the
+                    // authoritative session-end on the same connection. Keep
+                    // the existing barrier deadline while waiting for its code.
+                    if matches!(
+                        msg.error.as_str(),
+                        "the update this request covered was rejected"
+                            | "the room ended before the document could be persisted"
+                    ) {
+                        state.connection.end_error = Some(protocol(msg.error));
+                        return Ok(Incoming::Continue);
+                    }
+                    state.barrier = None;
+                    let failure = if msg.error == "this session is read-only" {
+                        DomainError::Forbidden(msg.error)
+                    } else {
+                        DomainError::Unavailable(
+                            "the collaboration service could not confirm the whiteboard save"
+                                .into(),
+                        )
+                    };
+                    state.reject_waiters(failure);
+                    if state.connection.closing {
+                        return Ok(Incoming::Finish);
+                    }
+                    // Re-establish the causal state before another barrier.
+                    Ok(Incoming::Reconnect)
                 }
-                "session-end" if msg.disposition == "transient" => Ok(Incoming::Reconnect),
-                "session-end" => Ok(Incoming::End(match msg.code.as_str() {
-                    "document-deleted" => CollabBanner::DocumentDeleted,
-                    "edits-not-saved" => CollabBanner::EditsNotSaved,
-                    "content-refused" => CollabBanner::ContentRefused,
-                    "document-size-limit-exceeded" => CollabBanner::SizeLimit,
-                    _ => CollabBanner::Unavailable,
-                })),
+                "session-end" if msg.disposition == "transient" => {
+                    state.connection.end_error = None;
+                    Ok(Incoming::Reconnect)
+                }
+                "session-end" => Ok(Incoming::End(SessionEnd::from_code(&msg.code))),
                 "update-rejected" => Ok(Incoming::Refused),
                 _ => Ok(Incoming::Continue),
             },
@@ -1204,7 +1220,9 @@ impl Transport for Shared {
         if state.barrier.as_ref().is_some_and(|b| b.deadline <= now) {
             state.barrier = None;
             state.save = CollabSaveState::Delayed;
-            state.reject_waiters("no durability reply from the collaboration service");
+            state.reject_waiters(DomainError::Network(
+                "no durability reply from the collaboration service".into(),
+            ));
             self.signal();
             if state.connection.closing {
                 return Ok(Outgoing {

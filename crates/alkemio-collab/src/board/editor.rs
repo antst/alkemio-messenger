@@ -121,10 +121,11 @@ impl Editor {
             bound_elements: BTreeMap::new(),
         };
         let (image, arrow) = match selection.as_slice() {
-            [image] if image.string("type") == Some("image") => (Some(*image), None),
-            [arrow] if arrow.string("type") == Some("arrow") && flag(arrow, "elbowed") => {
-                (None, Some(*arrow))
-            }
+            [element] if !locked(element) => match element.string("type") {
+                Some("image") => (Some(*element), None),
+                Some("arrow") if flag(element, "elbowed") => (None, Some(*element)),
+                _ => (None, None),
+            },
             _ => (None, None),
         };
         let (interior, pinned) = arrow.map(elbow::inspect_segments).unwrap_or_default();
@@ -1511,21 +1512,26 @@ fn normalize_crop(mut crop: BoardImageCrop) -> DomainResult<BoardImageCrop> {
     // the shell. Accept its rounding error without storing pixels outside
     // the source image.
     const CROP_EPSILON: f64 = 1e-6;
-    let clip = |x: f64, width: f64, limit: f64| {
-        let overshoot = x + width - limit;
+    let clip = |origin: &mut f64, mut size: f64, limit: f64| {
+        let end = *origin + size;
+        if (-CROP_EPSILON..0.).contains(origin) {
+            *origin = 0.;
+            size = end;
+        }
+        let overshoot = end - limit;
         if overshoot > 0. && overshoot <= CROP_EPSILON {
-            let width = limit - x;
-            if x + width > limit {
-                width.next_down()
+            let extent = limit - *origin;
+            if *origin + extent > limit {
+                extent.next_down()
             } else {
-                width
+                extent
             }
         } else {
-            width
+            size
         }
     };
-    crop.width = clip(crop.x, crop.width, crop.natural_width);
-    crop.height = clip(crop.y, crop.height, crop.natural_height);
+    crop.width = clip(&mut crop.x, crop.width, crop.natural_width);
+    crop.height = clip(&mut crop.y, crop.height, crop.natural_height);
     if crop.is_valid() {
         Ok(crop)
     } else {
