@@ -65,6 +65,24 @@ QtObject {
     readonly property real fontSize_mono: 12.5
     readonly property real lineHeight_mono: 18
     readonly property int fontWeight_mono: Font.Normal
+    readonly property real fontSize_docBody: 15
+    readonly property real lineHeight_docBody: 24
+    readonly property int fontWeight_docBody: Font.Normal
+    readonly property real fontSize_docH1: 24
+    readonly property real lineHeight_docH1: 32
+    readonly property int fontWeight_docH1: Font.DemiBold
+    readonly property real fontSize_docH2: 19
+    readonly property real lineHeight_docH2: 26
+    readonly property int fontWeight_docH2: Font.DemiBold
+    readonly property real fontSize_docH3: 16
+    readonly property real lineHeight_docH3: 24
+    readonly property int fontWeight_docH3: Font.DemiBold
+    readonly property real fontSize_docH4: 15
+    readonly property real lineHeight_docH4: 24
+    readonly property int fontWeight_docH4: Font.DemiBold
+    readonly property real fontSize_docCode: 13
+    readonly property real lineHeight_docCode: 20
+    readonly property int fontWeight_docCode: Font.Normal
 
     // Spacing
     readonly property real space_s2: 2
@@ -122,6 +140,12 @@ QtObject {
     readonly property real layout_reactionPopoverMaxRows: 8
     readonly property real layout_hoverToolbarWidth: 200
     readonly property real layout_hoverToolbarHeight: 32
+    readonly property real layout_docBannerHeight: 36
+    readonly property real layout_boardPaletteButton: 36
+    readonly property real layout_boardInspectorWidth: 232
+    readonly property real layout_boardMinimapWidth: 176
+    readonly property real layout_boardMinimapHeight: 110
+    readonly property real layout_boardHandleSize: 8
 
     // Elevation
     readonly property color shadowColor_e1: Qt.rgba(0.0000, 0.0000, 0.0000, 0.1000)
@@ -143,4 +167,8 @@ QtObject {
     readonly property int motion_hoverToolbarExitGraceMs: 120
     readonly property int motion_reactionTooltipDelayMs: 400
     readonly property int motion_lightboxHudAutoHideMs: 2500
+    readonly property int motion_cursorLerpMs: 80
+    readonly property int motion_cameraFlyMs: 320
+    readonly property int motion_reactionLifetimeMs: 1800
+    readonly property int motion_caretLabelHoldMs: 2000
 }

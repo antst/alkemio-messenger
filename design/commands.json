@@ -211,6 +211,134 @@
       "category": "navigation",
       "macos": "Option+Cmd+1..4",
       "desktop": "Alt+1..4"
+    },
+    {
+      "id": "memo_strikethrough",
+      "scope": "memo",
+      "label_key": "memo.strikethrough",
+      "category": "memo",
+      "macos": "Cmd+Shift+S",
+      "desktop": "Ctrl+Shift+S"
+    },
+    {
+      "id": "memo_inline_code",
+      "scope": "memo",
+      "label_key": "memo.inline_code",
+      "category": "memo",
+      "macos": "Cmd+E",
+      "desktop": "Ctrl+E"
+    },
+    {
+      "id": "memo_highlight",
+      "scope": "memo",
+      "label_key": "memo.highlight",
+      "category": "memo",
+      "macos": "Cmd+Shift+H",
+      "desktop": "Ctrl+Shift+H"
+    },
+    {
+      "id": "memo_link",
+      "scope": "memo",
+      "label_key": "memo.link",
+      "category": "memo",
+      "macos": "Cmd+K",
+      "desktop": "Ctrl+K"
+    },
+    {
+      "id": "memo_paragraph",
+      "scope": "memo",
+      "label_key": "memo.style_text",
+      "category": "memo",
+      "macos": "Cmd+Option+0",
+      "desktop": "Ctrl+Shift+0"
+    },
+    {
+      "id": "memo_heading",
+      "scope": "memo",
+      "label_key": "memo.heading",
+      "category": "memo",
+      "macos": "Cmd+Option+1..6",
+      "desktop": "Ctrl+Shift+1..6"
+    },
+    {
+      "id": "memo_numbered_list",
+      "scope": "memo",
+      "label_key": "memo.numbered_list",
+      "category": "memo",
+      "macos": "Cmd+Shift+7",
+      "desktop": "Ctrl+Shift+7"
+    },
+    {
+      "id": "memo_bullet_list",
+      "scope": "memo",
+      "label_key": "memo.bullet_list",
+      "category": "memo",
+      "macos": "Cmd+Shift+8",
+      "desktop": "Ctrl+Shift+8"
+    },
+    {
+      "id": "memo_quote",
+      "scope": "memo",
+      "label_key": "memo.quote",
+      "category": "memo",
+      "macos": "Cmd+Shift+B",
+      "desktop": "Ctrl+Shift+B"
+    },
+    {
+      "id": "memo_code_block",
+      "scope": "memo",
+      "label_key": "memo.code_block",
+      "category": "memo",
+      "macos": "Cmd+Option+C",
+      "desktop": "Ctrl+Shift+C"
+    },
+    {
+      "id": "memo_indent",
+      "scope": "memo",
+      "label_key": "memo.indent",
+      "category": "memo",
+      "macos": "Tab",
+      "desktop": "Tab"
+    },
+    {
+      "id": "memo_outdent",
+      "scope": "memo",
+      "label_key": "memo.outdent",
+      "category": "memo",
+      "macos": "Shift+Tab",
+      "desktop": "Shift+Tab"
+    },
+    {
+      "id": "memo_find",
+      "scope": "memo",
+      "label_key": "memo.find",
+      "category": "memo",
+      "macos": "Cmd+F",
+      "desktop": "Ctrl+F"
+    },
+    {
+      "id": "doc_undo",
+      "scope": "memo",
+      "label_key": "doc.undo",
+      "category": "document",
+      "macos": "Cmd+Z",
+      "desktop": "Ctrl+Z"
+    },
+    {
+      "id": "doc_redo",
+      "scope": "memo",
+      "label_key": "doc.redo",
+      "category": "document",
+      "macos": "Cmd+Shift+Z",
+      "desktop": "Ctrl+Shift+Z|Ctrl+Y"
+    },
+    {
+      "id": "doc_export_pdf",
+      "scope": "memo",
+      "label_key": "doc.export_pdf",
+      "category": "document",
+      "macos": "Cmd+Shift+E",
+      "desktop": "Ctrl+Shift+E"
     }
   ]
 }

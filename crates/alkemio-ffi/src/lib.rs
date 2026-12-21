@@ -12,17 +12,18 @@ use alkemio_domain::{
     AgentKind, AlkemioNotificationItem, AlkemioNotificationsPage, AppBadgeMode, AppPreferences,
     AppearancePreference, BadgeSummary, BreadcrumbItem, CallConnectionState, CallLayoutMode,
     CallParticipantView, CallSessionView, CallSurfaceMode, ChatFilter, ChatFolder, ChatFolderId,
-    ChatFolderKind, ChatFolderSummary, ContainerKind, DomainError, DomainResult, Draft, EmojiEntry,
-    EmojiShortcodeQuery, HierarchyNode, HierarchyScope, InlineSpan, LiveKitJoinCredentials,
-    MediaKind, MediaVariant, MentionCandidate, MentionQuery, MentionSpan, Mentions, MessageBody,
-    MessageContent, MessageId, MessageReader, NotificationDecision, NotificationPolicyInput,
-    NotificationScope, NotificationSound, OutboxItem, PresenceState, PreservedLinkSpan,
-    ProfileVisibility, PushRouteTarget, PushTransport, QuickSwitcherItem, QuickSwitcherKind,
-    ReactionGroup, ReactionSender, RichBlock, RoomId, RoomKind, RoomMember, RoomMemberRole,
-    RoomSummary, ScreenShareCapabilities, ScreenShareOptimization, ScreenShareOptions, SearchHit,
-    SendKeyBehavior, SendState, SharedContentCounts, SharedContentItem, SharedContentKind,
-    SyncStatus, TimelineItem, UpdateActorProfileInput, UrlPreview, UserContactPolicy,
-    UserDirectoryEntry, can_start_call_in_room as domain_can_start_call_in_room,
+    ChatFolderKind, ChatFolderSummary, ContainerKind, DocumentKind, DomainError, DomainResult,
+    Draft, EmojiEntry, EmojiShortcodeQuery, HierarchyNode, HierarchyScope, InlineSpan,
+    LiveKitJoinCredentials, MediaKind, MediaVariant, MentionCandidate, MentionQuery, MentionSpan,
+    Mentions, MessageBody, MessageContent, MessageId, MessageReader, NotificationDecision,
+    NotificationDocumentTarget, NotificationPolicyInput, NotificationScope, NotificationSound,
+    OutboxItem, PresenceState, PreservedLinkSpan, ProfileVisibility, PushRouteTarget,
+    PushTransport, QuickSwitcherItem, QuickSwitcherKind, ReactionGroup, ReactionSender, RichBlock,
+    RoomId, RoomKind, RoomMember, RoomMemberRole, RoomSummary, ScreenShareCapabilities,
+    ScreenShareOptimization, ScreenShareOptions, SearchHit, SendKeyBehavior, SendState,
+    SharedContentCounts, SharedContentItem, SharedContentKind, SyncStatus, TimelineItem,
+    UpdateActorProfileInput, UrlPreview, UserContactPolicy, UserDirectoryEntry,
+    can_start_call_in_room as domain_can_start_call_in_room,
     check_markdown_link_ranges as domain_check_link_ranges,
     check_markdown_prose_ranges as domain_check_prose_ranges, classify_push_url,
     compute_avatar_color_index as domain_compute_avatar_color_index,
@@ -586,6 +587,25 @@ impl From<NotificationDecision> for FfiNotificationDecision {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiNotificationDocumentTarget {
+    pub id: String,
+    pub kind: DocumentKind,
+    pub title: String,
+    pub url: Option<String>,
+}
+
+impl From<NotificationDocumentTarget> for FfiNotificationDocumentTarget {
+    fn from(t: NotificationDocumentTarget) -> Self {
+        Self {
+            id: t.id.0.to_string(),
+            kind: t.kind,
+            title: t.title,
+            url: t.url,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct FfiAlkemioNotificationItem {
     pub id: String,
     pub category: String,
@@ -599,6 +619,8 @@ pub struct FfiAlkemioNotificationItem {
     pub is_read: bool,
     pub created_at_ms: i64,
     pub browser_url: Option<String>,
+    #[uniffi(default = None)]
+    pub document_target: Option<FfiNotificationDocumentTarget>,
 }
 
 impl From<AlkemioNotificationItem> for FfiAlkemioNotificationItem {
@@ -616,6 +638,7 @@ impl From<AlkemioNotificationItem> for FfiAlkemioNotificationItem {
             is_read: n.is_read,
             created_at_ms: n.created_at_ms,
             browser_url: n.browser_url,
+            document_target: n.document_target.map(Into::into),
         }
     }
 }

@@ -6,9 +6,10 @@ use std::sync::Arc;
 use alkemio_auth::TokenProvider;
 use alkemio_domain::{
     AccountPrivacySettings, ActorCapabilities, ActorId, ActorKind, ActorLink, ActorLocation,
-    ActorProfile, AgentKind, DomainError, DomainResult, ProfileVisibility, PushSubscriptionInfo,
-    PushTransport, RoomCapabilities, RoomId, UpdateActorProfileInput, UserContactPolicy,
-    ViewerProfile, compute_avatar_color_index, compute_avatar_monogram, resolve_same_origin_url,
+    ActorProfile, AgentKind, DocumentId, DocumentKind, DomainError, DomainResult,
+    ProfileVisibility, PushSubscriptionInfo, PushTransport, RoomCapabilities, RoomId,
+    UpdateActorProfileInput, UserContactPolicy, ViewerProfile, compute_avatar_color_index,
+    compute_avatar_monogram, resolve_same_origin_url,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -36,11 +37,20 @@ pub struct RawNotificationsPage {
     pub total_count: u32,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedNotificationDocument {
+    pub id: DocumentId,
+    pub kind: DocumentKind,
+    pub title: Option<String>,
+    pub url: Option<String>,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ResolvedNotificationRef {
     pub display_name: Option<String>,
     pub url: Option<String>,
     pub type_name: Option<String>,
+    pub document: Option<ResolvedNotificationDocument>,
 }
 
 /// Signed 5-minute file upload grant returned by `Mutation.requestUpload` (`files.graphql`).
@@ -771,7 +781,7 @@ impl AlkemioGraphqlClient {
             query.push_str(") { readMeta(ids: $ids) { id meta { displayName } }");
             for idx in 0..chunk.len() {
                 query.push_str(&format!(
-                    " n{idx}: node(id: $n{idx}) {{ __typename ... on Actor {{ url }} ... on Space {{ url about {{ displayName }} }} ... on Post {{ url }} }}"
+                    " n{idx}: node(id: $n{idx}) {{ __typename ... on Actor {{ url }} ... on Space {{ url about {{ displayName }} }} ... on Document {{ id docType engine url docAbout: about {{ displayName }} }} ... on Post {{ url about {{ displayName }} content {{ __typename ... on DocumentContent {{ document {{ id docType engine url about {{ displayName }} }} }} }} }} }}"
                 ));
             }
             query.push_str(" }");
@@ -815,26 +825,32 @@ impl AlkemioGraphqlClient {
                     continue;
                 };
                 let entry = out.entry(*id).or_default();
-                if let Some(tn) = node.get("__typename").and_then(|v| v.as_str()) {
+                let type_name = node.get("__typename").and_then(|v| v.as_str());
+                if let Some(tn) = type_name {
                     entry.type_name = Some(tn.to_string());
                 }
-                if let Some(url) = node
-                    .get("url")
-                    .and_then(|v| v.as_str())
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
+                let node_url = trimmed_non_empty(node.get("url"));
+                if let Some(url) = node_url {
                     entry.url = Some(url.to_string());
                 }
+                let node_about_name = node
+                    .get("about")
+                    .or_else(|| node.get("docAbout"))
+                    .and_then(|a| trimmed_non_empty(a.get("displayName")));
                 if entry.display_name.is_none()
-                    && let Some(name) = node
-                        .get("about")
-                        .and_then(|a| a.get("displayName"))
-                        .and_then(|v| v.as_str())
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
+                    && let Some(name) = node_about_name
                 {
                     entry.display_name = Some(name.to_string());
+                }
+                if type_name == Some("Document") {
+                    entry.document = parse_resolved_notification_document(node, None, None);
+                } else if type_name == Some("Post")
+                    && let Some(content) = node.get("content").and_then(|v| v.as_object())
+                    && content.get("__typename").and_then(|v| v.as_str()) == Some("DocumentContent")
+                    && let Some(doc_obj) = content.get("document").and_then(|v| v.as_object())
+                {
+                    entry.document =
+                        parse_resolved_notification_document(doc_obj, node_about_name, node_url);
                 }
             }
         }
@@ -1523,6 +1539,45 @@ fn extract_avatar_file_id(facets: &[WireAboutFacet]) -> Option<Uuid> {
         .or_else(|| obj.get("id"))
         .and_then(|v| v.as_str())?;
     Uuid::parse_str(raw).ok()
+}
+
+fn trimmed_non_empty(val: Option<&serde_json::Value>) -> Option<&str> {
+    val.and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+fn parse_resolved_notification_document(
+    doc: &serde_json::Map<String, serde_json::Value>,
+    fallback_title: Option<&str>,
+    fallback_url: Option<&str>,
+) -> Option<ResolvedNotificationDocument> {
+    let id = doc
+        .get("id")
+        .and_then(|v| v.as_str())
+        .and_then(|s| Uuid::parse_str(s.trim()).ok())?;
+    let engine = trimmed_non_empty(doc.get("engine"))?;
+    let doc_type = trimmed_non_empty(doc.get("docType"))?;
+    let kind = match (engine, doc_type) {
+        ("yjs", "RICHTEXT") => DocumentKind::Memo,
+        ("yjs", "EXCALIDRAW") => DocumentKind::Whiteboard,
+        _ => return None,
+    };
+    let title = doc
+        .get("about")
+        .or_else(|| doc.get("docAbout"))
+        .and_then(|a| trimmed_non_empty(a.get("displayName")))
+        .or(fallback_title)
+        .map(str::to_string);
+    let url = trimmed_non_empty(doc.get("url"))
+        .or(fallback_url)
+        .map(str::to_string);
+    Some(ResolvedNotificationDocument {
+        id: DocumentId(id),
+        kind,
+        title,
+        url,
+    })
 }
 
 fn sanitize_upload_filename(raw: &str, mime_type: &str) -> String {

@@ -264,6 +264,36 @@ public enum ClarityTokens {
         #else
         public static let mono = TypeToken(size: 13.5, lineHeight: 19, weight: .regular, monospaced: true, monospacedDigits: true)
         #endif
+        #if os(macOS)
+        public static let docBody = TypeToken(size: 15, lineHeight: 24, weight: .regular, monospaced: false, monospacedDigits: false)
+        #else
+        public static let docBody = TypeToken(size: 17, lineHeight: 26, weight: .regular, monospaced: false, monospacedDigits: false)
+        #endif
+        #if os(macOS)
+        public static let docH1 = TypeToken(size: 24, lineHeight: 32, weight: .semibold, monospaced: false, monospacedDigits: false)
+        #else
+        public static let docH1 = TypeToken(size: 28, lineHeight: 34, weight: .bold, monospaced: false, monospacedDigits: false)
+        #endif
+        #if os(macOS)
+        public static let docH2 = TypeToken(size: 19, lineHeight: 26, weight: .semibold, monospaced: false, monospacedDigits: false)
+        #else
+        public static let docH2 = TypeToken(size: 22, lineHeight: 28, weight: .semibold, monospaced: false, monospacedDigits: false)
+        #endif
+        #if os(macOS)
+        public static let docH3 = TypeToken(size: 16, lineHeight: 24, weight: .semibold, monospaced: false, monospacedDigits: false)
+        #else
+        public static let docH3 = TypeToken(size: 19, lineHeight: 26, weight: .semibold, monospaced: false, monospacedDigits: false)
+        #endif
+        #if os(macOS)
+        public static let docH4 = TypeToken(size: 15, lineHeight: 24, weight: .semibold, monospaced: false, monospacedDigits: false)
+        #else
+        public static let docH4 = TypeToken(size: 17, lineHeight: 26, weight: .semibold, monospaced: false, monospacedDigits: false)
+        #endif
+        #if os(macOS)
+        public static let docCode = TypeToken(size: 13, lineHeight: 20, weight: .regular, monospaced: true, monospacedDigits: true)
+        #else
+        public static let docCode = TypeToken(size: 14.5, lineHeight: 22, weight: .regular, monospaced: true, monospacedDigits: true)
+        #endif
     }
 
     public enum Space {
@@ -325,6 +355,12 @@ public enum ClarityTokens {
         public static let reactionPopoverMaxRows: CGFloat = 8
         public static let hoverToolbarWidth: CGFloat = 200
         public static let hoverToolbarHeight: CGFloat = 32
+        public static let docBannerHeight: CGFloat = 36
+        public static let boardPaletteButton: CGFloat = 36
+        public static let boardInspectorWidth: CGFloat = 232
+        public static let boardMinimapWidth: CGFloat = 176
+        public static let boardMinimapHeight: CGFloat = 110
+        public static let boardHandleSize: CGFloat = 8
     }
 
     public struct ShadowToken: Sendable {
@@ -349,6 +385,10 @@ public enum ClarityTokens {
         public static let hoverToolbarExitGraceMs: Int = 120
         public static let reactionTooltipDelayMs: Int = 400
         public static let lightboxHudAutoHideMs: Int = 2500
+        public static let cursorLerpMs: Int = 80
+        public static let cameraFlyMs: Int = 320
+        public static let reactionLifetimeMs: Int = 1800
+        public static let caretLabelHoldMs: Int = 2000
         public static let fast: Animation = .easeOut(duration: fastSeconds)
         public static let standard: Animation = .easeInOut(duration: standardSeconds)
         public static let spring: Animation = .spring(response: springResponse, dampingFraction: springDamping)

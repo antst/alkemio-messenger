@@ -77,6 +77,36 @@ public enum ClarityIcon: String, CaseIterable, Hashable, Sendable {
     case statusLock = "status.lock"
     case statusLogOut = "status.log_out"
     case statusRefresh = "status.refresh"
+    case docMemo = "doc.memo"
+    case docWhiteboard = "doc.whiteboard"
+    case docPopOut = "doc.pop_out"
+    case docSaved = "doc.saved"
+    case docSaving = "doc.saving"
+    case docOffline = "doc.offline"
+    case docSaveDelayed = "doc.save_delayed"
+    case docViewOnly = "doc.view_only"
+    case docExport = "doc.export"
+    case docShare = "doc.share"
+    case docFollow = "doc.follow"
+    case docPeople = "doc.people"
+    case memoHeading = "memo.heading"
+    case memoBold = "memo.bold"
+    case memoItalic = "memo.italic"
+    case memoUnderline = "memo.underline"
+    case memoStrikethrough = "memo.strikethrough"
+    case memoCode = "memo.code"
+    case memoHighlight = "memo.highlight"
+    case memoBulletList = "memo.bullet_list"
+    case memoNumberedList = "memo.numbered_list"
+    case memoIndent = "memo.indent"
+    case memoOutdent = "memo.outdent"
+    case memoQuote = "memo.quote"
+    case memoCodeBlock = "memo.code_block"
+    case memoDivider = "memo.divider"
+    case memoTable = "memo.table"
+    case memoImage = "memo.image"
+    case memoUndo = "memo.undo"
+    case memoRedo = "memo.redo"
 
     public var lucideName: String {
         switch self {
@@ -151,6 +181,36 @@ public enum ClarityIcon: String, CaseIterable, Hashable, Sendable {
         case .statusLock: return "lock"
         case .statusLogOut: return "log-out"
         case .statusRefresh: return "refresh-cw"
+        case .docMemo: return "file-text"
+        case .docWhiteboard: return "presentation"
+        case .docPopOut: return "picture-in-picture-2"
+        case .docSaved: return "cloud-check"
+        case .docSaving: return "cloud-upload"
+        case .docOffline: return "cloud-off"
+        case .docSaveDelayed: return "cloud-alert"
+        case .docViewOnly: return "eye"
+        case .docExport: return "download"
+        case .docShare: return "share-2"
+        case .docFollow: return "locate-fixed"
+        case .docPeople: return "users"
+        case .memoHeading: return "heading"
+        case .memoBold: return "bold"
+        case .memoItalic: return "italic"
+        case .memoUnderline: return "underline"
+        case .memoStrikethrough: return "strikethrough"
+        case .memoCode: return "code"
+        case .memoHighlight: return "highlighter"
+        case .memoBulletList: return "list"
+        case .memoNumberedList: return "list-ordered"
+        case .memoIndent: return "indent-increase"
+        case .memoOutdent: return "indent-decrease"
+        case .memoQuote: return "text-quote"
+        case .memoCodeBlock: return "square-code"
+        case .memoDivider: return "minus"
+        case .memoTable: return "table"
+        case .memoImage: return "image"
+        case .memoUndo: return "undo-2"
+        case .memoRedo: return "redo-2"
         }
     }
 }
@@ -238,6 +298,18 @@ public struct ClarityIconShape: Shape {
             p.addCurve(to: pt(14.829, 2.709), control1: pt(10.509, 1.781), control2: pt(12.877, 1.665))
             p.addCurve(to: pt(18.000, 8.000), control1: pt(16.781, 3.753), control2: pt(18.000, 5.786))
             p.addCurve(to: pt(19.707, 14.050), control1: pt(18.000, 10.687), control2: pt(18.770, 12.653))
+        case "bold":
+            p.move(to: pt(6.000, 12.000))
+            p.addLine(to: pt(15.000, 12.000))
+            p.addCurve(to: pt(19.000, 16.000), control1: pt(17.209, 12.000), control2: pt(19.000, 13.791))
+            p.addCurve(to: pt(15.000, 20.000), control1: pt(19.000, 18.209), control2: pt(17.209, 20.000))
+            p.addLine(to: pt(7.000, 20.000))
+            p.addCurve(to: pt(6.000, 19.000), control1: pt(6.448, 20.000), control2: pt(6.000, 19.552))
+            p.addLine(to: pt(6.000, 5.000))
+            p.addCurve(to: pt(7.000, 4.000), control1: pt(6.000, 4.448), control2: pt(6.448, 4.000))
+            p.addLine(to: pt(14.000, 4.000))
+            p.addCurve(to: pt(18.000, 8.000), control1: pt(16.209, 4.000), control2: pt(18.000, 5.791))
+            p.addCurve(to: pt(14.000, 12.000), control1: pt(18.000, 10.209), control2: pt(16.209, 12.000))
         case "calendar":
             p.move(to: pt(8.000, 2.000))
             p.addLine(to: pt(8.000, 5.000))
@@ -298,6 +370,63 @@ public struct ClarityIconShape: Shape {
             p.addLine(to: pt(12.000, 12.000))
             p.move(to: pt(12.000, 16.000))
             p.addLine(to: pt(12.010, 16.000))
+        case "cloud-alert":
+            p.move(to: pt(12.000, 12.000))
+            p.addLine(to: pt(12.000, 16.000))
+            p.move(to: pt(12.000, 20.000))
+            p.addLine(to: pt(12.010, 20.000))
+            p.move(to: pt(8.128, 16.949))
+            p.addCurve(to: pt(2.004, 10.097), control1: pt(4.663, 16.512), control2: pt(2.050, 13.589))
+            p.addCurve(to: pt(7.945, 3.084), control1: pt(1.957, 6.604), control2: pt(4.492, 3.612))
+            p.addCurve(to: pt(15.710, 8.000), control1: pt(11.397, 2.556), control2: pt(14.710, 4.654))
+            p.addLine(to: pt(17.500, 8.000))
+            p.addCurve(to: pt(22.000, 12.500), control1: pt(19.985, 8.000), control2: pt(22.000, 10.015))
+            p.addCurve(to: pt(17.500, 17.000), control1: pt(22.000, 14.985), control2: pt(19.985, 17.000))
+            p.addLine(to: pt(15.858, 17.000))
+        case "cloud-check":
+            p.move(to: pt(17.000, 15.000))
+            p.addLine(to: pt(11.500, 20.500))
+            p.addLine(to: pt(9.000, 18.000))
+            p.move(to: pt(5.516, 16.070))
+            p.addCurve(to: pt(2.221, 8.261), control1: pt(2.788, 14.503), control2: pt(1.440, 11.309))
+            p.addCurve(to: pt(8.866, 3.001), control1: pt(3.002, 5.214), control2: pt(5.720, 3.062))
+            p.addCurve(to: pt(15.710, 8.000), control1: pt(12.012, 2.940), control2: pt(14.811, 4.985))
+            p.addLine(to: pt(17.500, 8.000))
+            p.addCurve(to: pt(21.560, 10.560), control1: pt(19.233, 8.000), control2: pt(20.813, 8.996))
+            p.addCurve(to: pt(21.001, 15.327), control1: pt(22.308, 12.124), control2: pt(22.090, 13.978))
+        case "cloud-off":
+            p.move(to: pt(10.940, 5.274))
+            p.addCurve(to: pt(15.710, 10.000), control1: pt(13.231, 5.934), control2: pt(15.029, 7.715))
+            p.addLine(to: pt(17.500, 10.000))
+            p.addCurve(to: pt(21.192, 11.927), control1: pt(18.972, 10.000), control2: pt(20.350, 10.720))
+            p.addCurve(to: pt(21.722, 16.057), control1: pt(22.033, 13.134), control2: pt(22.231, 14.676))
+            p.move(to: pt(18.796, 18.810))
+            p.addCurve(to: pt(17.500, 19.000), control1: pt(18.376, 18.936), control2: pt(17.939, 19.000))
+            p.addLine(to: pt(9.000, 19.000))
+            p.addCurve(to: pt(2.199, 13.652), control1: pt(5.771, 18.999), control2: pt(2.961, 16.790))
+            p.addCurve(to: pt(5.790, 5.780), control1: pt(1.437, 10.514), control2: pt(2.921, 7.261))
+            p.move(to: pt(2.000, 2.000))
+            p.addLine(to: pt(22.000, 22.000))
+        case "cloud-upload":
+            p.move(to: pt(12.000, 13.000))
+            p.addLine(to: pt(12.000, 21.000))
+            p.move(to: pt(5.000, 16.750))
+            p.addCurve(to: pt(2.336, 8.880), control1: pt(2.483, 14.994), control2: pt(1.403, 11.804))
+            p.addCurve(to: pt(9.067, 4.009), control1: pt(3.269, 5.956), control2: pt(5.998, 3.981))
+            p.addCurve(to: pt(15.710, 9.000), control1: pt(12.136, 4.036), control2: pt(14.829, 6.060))
+            p.addLine(to: pt(17.500, 9.000))
+            p.addCurve(to: pt(21.933, 12.739), control1: pt(19.691, 9.001), control2: pt(21.563, 10.580))
+            p.addCurve(to: pt(19.000, 17.742), control1: pt(22.304, 14.898), control2: pt(21.065, 17.011))
+            p.move(to: pt(9.000, 16.000))
+            p.addLine(to: pt(12.000, 13.000))
+            p.addLine(to: pt(15.000, 16.000))
+        case "code":
+            p.move(to: pt(16.000, 18.000))
+            p.addLine(to: pt(22.000, 12.000))
+            p.addLine(to: pt(16.000, 6.000))
+            p.move(to: pt(8.000, 6.000))
+            p.addLine(to: pt(2.000, 12.000))
+            p.addLine(to: pt(8.000, 18.000))
         case "compass":
             p.addEllipse(in: CGRect(x: ox + 2.000 * s, y: oy + 2.000 * s, width: 20.000 * s, height: 20.000 * s))
             p.move(to: pt(16.240, 7.760))
@@ -345,6 +474,15 @@ public struct ClarityIconShape: Shape {
             p.addLine(to: pt(3.000, 8.000))
             p.addCurve(to: pt(5.000, 6.000), control1: pt(3.000, 6.895), control2: pt(3.895, 6.000))
             p.addLine(to: pt(11.000, 6.000))
+        case "eye":
+            p.move(to: pt(2.062, 12.348))
+            p.addCurve(to: pt(2.062, 11.652), control1: pt(1.979, 12.123), control2: pt(1.979, 11.877))
+            p.addCurve(to: pt(12.000, 5.001), control1: pt(3.722, 7.627), control2: pt(7.646, 5.001))
+            p.addCurve(to: pt(21.938, 11.652), control1: pt(16.354, 5.001), control2: pt(20.278, 7.627))
+            p.addCurve(to: pt(21.938, 12.348), control1: pt(22.021, 11.877), control2: pt(22.021, 12.123))
+            p.addCurve(to: pt(12.000, 18.999), control1: pt(20.278, 16.373), control2: pt(16.354, 18.999))
+            p.addCurve(to: pt(2.062, 12.348), control1: pt(7.646, 18.999), control2: pt(3.722, 16.373))
+            p.addEllipse(in: CGRect(x: ox + 9.000 * s, y: oy + 9.000 * s, width: 6.000 * s, height: 6.000 * s))
         case "file-text":
             p.move(to: pt(6.000, 22.000))
             p.addCurve(to: pt(4.000, 20.000), control1: pt(4.895, 22.000), control2: pt(4.000, 21.105))
@@ -443,6 +581,25 @@ public struct ClarityIconShape: Shape {
             p.addLine(to: pt(4.000, 16.000))
             p.addCurve(to: pt(8.000, 12.000), control1: pt(4.000, 13.791), control2: pt(5.791, 12.000))
             p.addLine(to: pt(20.000, 12.000))
+        case "heading":
+            p.move(to: pt(18.000, 20.000))
+            p.addLine(to: pt(18.000, 4.000))
+            p.move(to: pt(6.000, 12.000))
+            p.addLine(to: pt(18.000, 12.000))
+            p.move(to: pt(6.000, 20.000))
+            p.addLine(to: pt(6.000, 4.000))
+        case "highlighter":
+            p.move(to: pt(9.000, 11.000))
+            p.addLine(to: pt(3.000, 17.000))
+            p.addLine(to: pt(3.000, 20.000))
+            p.addLine(to: pt(12.000, 20.000))
+            p.addLine(to: pt(15.000, 17.000))
+            p.move(to: pt(22.000, 12.000))
+            p.addLine(to: pt(17.400, 16.600))
+            p.addCurve(to: pt(14.600, 16.600), control1: pt(16.622, 17.362), control2: pt(15.378, 17.362))
+            p.addLine(to: pt(9.400, 11.400))
+            p.addCurve(to: pt(9.400, 8.600), control1: pt(8.638, 10.622), control2: pt(8.638, 9.378))
+            p.addLine(to: pt(14.000, 4.000))
         case "image":
             p.addRoundedRect(in: CGRect(x: ox + 3.000 * s, y: oy + 3.000 * s, width: 18.000 * s, height: 18.000 * s), cornerSize: CGSize(width: 2.000 * s, height: 2.000 * s))
             p.addEllipse(in: CGRect(x: ox + 7.000 * s, y: oy + 7.000 * s, width: 4.000 * s, height: 4.000 * s))
@@ -450,12 +607,39 @@ public struct ClarityIconShape: Shape {
             p.addLine(to: pt(17.914, 11.914))
             p.addCurve(to: pt(15.086, 11.914), control1: pt(17.133, 11.133), control2: pt(15.867, 11.133))
             p.addLine(to: pt(6.000, 21.000))
+        case "indent-decrease":
+            p.move(to: pt(21.000, 5.000))
+            p.addLine(to: pt(11.000, 5.000))
+            p.move(to: pt(21.000, 12.000))
+            p.addLine(to: pt(11.000, 12.000))
+            p.move(to: pt(21.000, 19.000))
+            p.addLine(to: pt(11.000, 19.000))
+            p.move(to: pt(7.000, 8.000))
+            p.addLine(to: pt(3.000, 12.000))
+            p.addLine(to: pt(7.000, 16.000))
+        case "indent-increase":
+            p.move(to: pt(21.000, 5.000))
+            p.addLine(to: pt(11.000, 5.000))
+            p.move(to: pt(21.000, 12.000))
+            p.addLine(to: pt(11.000, 12.000))
+            p.move(to: pt(21.000, 19.000))
+            p.addLine(to: pt(11.000, 19.000))
+            p.move(to: pt(3.000, 8.000))
+            p.addLine(to: pt(7.000, 12.000))
+            p.addLine(to: pt(3.000, 16.000))
         case "info":
             p.addEllipse(in: CGRect(x: ox + 2.000 * s, y: oy + 2.000 * s, width: 20.000 * s, height: 20.000 * s))
             p.move(to: pt(12.000, 16.000))
             p.addLine(to: pt(12.000, 12.000))
             p.move(to: pt(12.000, 8.000))
             p.addLine(to: pt(12.010, 8.000))
+        case "italic":
+            p.move(to: pt(19.000, 4.000))
+            p.addLine(to: pt(10.000, 4.000))
+            p.move(to: pt(14.000, 20.000))
+            p.addLine(to: pt(5.000, 20.000))
+            p.move(to: pt(15.000, 4.000))
+            p.addLine(to: pt(9.000, 20.000))
         case "link":
             p.move(to: pt(11.000, 6.000))
             p.addLine(to: pt(12.500, 4.500))
@@ -471,6 +655,47 @@ public struct ClarityIconShape: Shape {
             p.addLine(to: pt(6.000, 11.000))
             p.move(to: pt(9.000, 15.000))
             p.addLine(to: pt(15.000, 9.000))
+        case "list":
+            p.move(to: pt(3.000, 5.000))
+            p.addLine(to: pt(3.010, 5.000))
+            p.move(to: pt(3.000, 12.000))
+            p.addLine(to: pt(3.010, 12.000))
+            p.move(to: pt(3.000, 19.000))
+            p.addLine(to: pt(3.010, 19.000))
+            p.move(to: pt(8.000, 5.000))
+            p.addLine(to: pt(21.000, 5.000))
+            p.move(to: pt(8.000, 12.000))
+            p.addLine(to: pt(21.000, 12.000))
+            p.move(to: pt(8.000, 19.000))
+            p.addLine(to: pt(21.000, 19.000))
+        case "list-ordered":
+            p.move(to: pt(11.000, 5.000))
+            p.addLine(to: pt(21.000, 5.000))
+            p.move(to: pt(11.000, 12.000))
+            p.addLine(to: pt(21.000, 12.000))
+            p.move(to: pt(11.000, 19.000))
+            p.addLine(to: pt(21.000, 19.000))
+            p.move(to: pt(4.000, 4.000))
+            p.addLine(to: pt(5.000, 4.000))
+            p.addLine(to: pt(5.000, 9.000))
+            p.move(to: pt(4.000, 9.000))
+            p.addLine(to: pt(6.000, 9.000))
+            p.move(to: pt(6.500, 20.000))
+            p.addLine(to: pt(3.400, 20.000))
+            p.addCurve(to: pt(6.000, 16.500), control1: pt(3.400, 19.000), control2: pt(6.000, 18.075))
+            p.addCurve(to: pt(5.048, 15.103), control1: pt(6.000, 15.883), control2: pt(5.622, 15.329))
+            p.addCurve(to: pt(3.400, 15.480), control1: pt(4.473, 14.878), control2: pt(3.820, 15.027))
+        case "locate-fixed":
+            p.move(to: pt(2.000, 12.000))
+            p.addLine(to: pt(5.000, 12.000))
+            p.move(to: pt(19.000, 12.000))
+            p.addLine(to: pt(22.000, 12.000))
+            p.move(to: pt(12.000, 2.000))
+            p.addLine(to: pt(12.000, 5.000))
+            p.move(to: pt(12.000, 19.000))
+            p.addLine(to: pt(12.000, 22.000))
+            p.addEllipse(in: CGRect(x: ox + 5.000 * s, y: oy + 5.000 * s, width: 14.000 * s, height: 14.000 * s))
+            p.addEllipse(in: CGRect(x: ox + 9.000 * s, y: oy + 9.000 * s, width: 6.000 * s, height: 6.000 * s))
         case "lock":
             p.addRoundedRect(in: CGRect(x: ox + 3.000 * s, y: oy + 11.000 * s, width: 18.000 * s, height: 11.000 * s), cornerSize: CGSize(width: 2.000 * s, height: 2.000 * s))
             p.move(to: pt(7.000, 11.000))
@@ -663,6 +888,16 @@ public struct ClarityIconShape: Shape {
             p.addLine(to: pt(7.732, 8.951))
             p.addCurve(to: pt(7.440, 10.184), control1: pt(7.353, 9.240), control2: pt(7.231, 9.756))
             p.addCurve(to: pt(7.684, 10.657), control1: pt(7.518, 10.343), control2: pt(7.600, 10.501))
+        case "picture-in-picture-2":
+            p.move(to: pt(21.000, 9.000))
+            p.addLine(to: pt(21.000, 6.000))
+            p.addCurve(to: pt(19.000, 4.000), control1: pt(21.000, 4.895), control2: pt(20.105, 4.000))
+            p.addLine(to: pt(4.000, 4.000))
+            p.addCurve(to: pt(2.000, 6.000), control1: pt(2.895, 4.000), control2: pt(2.000, 4.895))
+            p.addLine(to: pt(2.000, 16.000))
+            p.addCurve(to: pt(4.000, 18.000), control1: pt(2.000, 17.100), control2: pt(2.900, 18.000))
+            p.addLine(to: pt(8.000, 18.000))
+            p.addRoundedRect(in: CGRect(x: ox + 12.000 * s, y: oy + 13.000 * s, width: 10.000 * s, height: 7.000 * s), cornerSize: CGSize(width: 2.000 * s, height: 2.000 * s))
         case "pin":
             p.move(to: pt(12.000, 17.000))
             p.addLine(to: pt(12.000, 22.000))
@@ -722,6 +957,27 @@ public struct ClarityIconShape: Shape {
             p.addLine(to: pt(19.000, 12.000))
             p.move(to: pt(12.000, 5.000))
             p.addLine(to: pt(12.000, 19.000))
+        case "presentation":
+            p.move(to: pt(2.000, 3.000))
+            p.addLine(to: pt(22.000, 3.000))
+            p.move(to: pt(21.000, 3.000))
+            p.addLine(to: pt(21.000, 14.000))
+            p.addCurve(to: pt(19.000, 16.000), control1: pt(21.000, 15.105), control2: pt(20.105, 16.000))
+            p.addLine(to: pt(5.000, 16.000))
+            p.addCurve(to: pt(3.000, 14.000), control1: pt(3.895, 16.000), control2: pt(3.000, 15.105))
+            p.addLine(to: pt(3.000, 3.000))
+            p.move(to: pt(7.000, 21.000))
+            p.addLine(to: pt(12.000, 16.000))
+            p.addLine(to: pt(17.000, 21.000))
+        case "redo-2":
+            p.move(to: pt(15.000, 14.000))
+            p.addLine(to: pt(20.000, 9.000))
+            p.addLine(to: pt(15.000, 4.000))
+            p.move(to: pt(20.000, 9.000))
+            p.addLine(to: pt(9.500, 9.000))
+            p.addCurve(to: pt(4.000, 14.500), control1: pt(6.462, 9.000), control2: pt(4.000, 11.462))
+            p.addCurve(to: pt(9.500, 20.000), control1: pt(4.000, 17.538), control2: pt(6.462, 20.000))
+            p.addLine(to: pt(13.000, 20.000))
         case "refresh-cw":
             p.move(to: pt(3.000, 12.000))
             p.addCurve(to: pt(12.000, 3.000), control1: pt(3.000, 7.029), control2: pt(7.029, 3.000))
@@ -788,6 +1044,14 @@ public struct ClarityIconShape: Shape {
             p.addLine(to: pt(18.000, 22.000))
             p.addCurve(to: pt(20.000, 20.000), control1: pt(19.105, 22.000), control2: pt(20.000, 21.105))
             p.addLine(to: pt(20.000, 12.000))
+        case "share-2":
+            p.addEllipse(in: CGRect(x: ox + 15.000 * s, y: oy + 2.000 * s, width: 6.000 * s, height: 6.000 * s))
+            p.addEllipse(in: CGRect(x: ox + 3.000 * s, y: oy + 9.000 * s, width: 6.000 * s, height: 6.000 * s))
+            p.addEllipse(in: CGRect(x: ox + 15.000 * s, y: oy + 16.000 * s, width: 6.000 * s, height: 6.000 * s))
+            p.move(to: pt(8.590, 13.510))
+            p.addLine(to: pt(15.420, 17.490))
+            p.move(to: pt(15.410, 6.510))
+            p.addLine(to: pt(8.590, 10.490))
         case "sliders-horizontal":
             p.move(to: pt(10.000, 5.000))
             p.addLine(to: pt(3.000, 5.000))
@@ -860,6 +1124,14 @@ public struct ClarityIconShape: Shape {
             p.move(to: pt(22.000, 4.000))
             p.addLine(to: pt(18.000, 4.000))
             p.addEllipse(in: CGRect(x: ox + 2.000 * s, y: oy + 18.000 * s, width: 4.000 * s, height: 4.000 * s))
+        case "square-code":
+            p.move(to: pt(10.000, 9.000))
+            p.addLine(to: pt(7.000, 12.000))
+            p.addLine(to: pt(10.000, 15.000))
+            p.move(to: pt(14.000, 15.000))
+            p.addLine(to: pt(17.000, 12.000))
+            p.addLine(to: pt(14.000, 9.000))
+            p.addRoundedRect(in: CGRect(x: ox + 3.000 * s, y: oy + 3.000 * s, width: 18.000 * s, height: 18.000 * s), cornerSize: CGSize(width: 2.000 * s, height: 2.000 * s))
         case "square-pen":
             p.move(to: pt(12.000, 3.000))
             p.addLine(to: pt(5.000, 3.000))
@@ -880,6 +1152,34 @@ public struct ClarityIconShape: Shape {
             p.addLine(to: pt(8.856, 12.491))
             p.addCurve(to: pt(9.362, 11.639), control1: pt(8.951, 12.169), control2: pt(9.125, 11.876))
             p.closeSubpath()
+        case "strikethrough":
+            p.move(to: pt(16.000, 4.000))
+            p.addLine(to: pt(9.000, 4.000))
+            p.addCurve(to: pt(6.549, 5.267), control1: pt(8.026, 3.999), control2: pt(7.112, 4.472))
+            p.addCurve(to: pt(6.170, 8.000), control1: pt(5.987, 6.063), control2: pt(5.845, 7.082))
+            p.move(to: pt(14.000, 12.000))
+            p.addCurve(to: pt(18.000, 16.000), control1: pt(16.209, 12.000), control2: pt(18.000, 13.791))
+            p.addCurve(to: pt(14.000, 20.000), control1: pt(18.000, 18.209), control2: pt(16.209, 20.000))
+            p.addLine(to: pt(6.000, 20.000))
+            p.move(to: pt(4.000, 12.000))
+            p.addLine(to: pt(20.000, 12.000))
+        case "table":
+            p.move(to: pt(12.000, 3.000))
+            p.addLine(to: pt(12.000, 21.000))
+            p.addRoundedRect(in: CGRect(x: ox + 3.000 * s, y: oy + 3.000 * s, width: 18.000 * s, height: 18.000 * s), cornerSize: CGSize(width: 2.000 * s, height: 2.000 * s))
+            p.move(to: pt(3.000, 9.000))
+            p.addLine(to: pt(21.000, 9.000))
+            p.move(to: pt(3.000, 15.000))
+            p.addLine(to: pt(21.000, 15.000))
+        case "text-quote":
+            p.move(to: pt(17.000, 5.000))
+            p.addLine(to: pt(3.000, 5.000))
+            p.move(to: pt(21.000, 12.000))
+            p.addLine(to: pt(8.000, 12.000))
+            p.move(to: pt(21.000, 19.000))
+            p.addLine(to: pt(8.000, 19.000))
+            p.move(to: pt(3.000, 12.000))
+            p.addLine(to: pt(3.000, 19.000))
         case "trash-2":
             p.move(to: pt(10.000, 11.000))
             p.addLine(to: pt(10.000, 17.000))
@@ -899,6 +1199,23 @@ public struct ClarityIconShape: Shape {
             p.addLine(to: pt(14.000, 2.000))
             p.addCurve(to: pt(16.000, 4.000), control1: pt(15.105, 2.000), control2: pt(16.000, 2.895))
             p.addLine(to: pt(16.000, 6.000))
+        case "underline":
+            p.move(to: pt(6.000, 4.000))
+            p.addLine(to: pt(6.000, 10.000))
+            p.addCurve(to: pt(12.000, 16.000), control1: pt(6.000, 13.314), control2: pt(8.686, 16.000))
+            p.addCurve(to: pt(18.000, 10.000), control1: pt(15.314, 16.000), control2: pt(18.000, 13.314))
+            p.addLine(to: pt(18.000, 4.000))
+            p.move(to: pt(4.000, 20.000))
+            p.addLine(to: pt(20.000, 20.000))
+        case "undo-2":
+            p.move(to: pt(9.000, 14.000))
+            p.addLine(to: pt(4.000, 9.000))
+            p.addLine(to: pt(9.000, 4.000))
+            p.move(to: pt(4.000, 9.000))
+            p.addLine(to: pt(14.500, 9.000))
+            p.addCurve(to: pt(20.000, 14.500), control1: pt(17.538, 9.000), control2: pt(20.000, 11.462))
+            p.addCurve(to: pt(14.500, 20.000), control1: pt(20.000, 17.538), control2: pt(17.538, 20.000))
+            p.addLine(to: pt(11.000, 20.000))
         case "user":
             p.move(to: pt(19.000, 21.000))
             p.addLine(to: pt(19.000, 19.000))

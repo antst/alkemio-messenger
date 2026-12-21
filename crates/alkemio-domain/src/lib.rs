@@ -75,9 +75,10 @@ pub use room::{ActiveCallMembership, PresenceState, RoomCapabilities, RoomKind, 
 pub use session::{AuthSession, PushSubscriptionInfo, PushTransport, ViewerProfile};
 pub use settings::{
     AlkemioNotificationItem, AlkemioNotificationsPage, AppBadgeMode, AppPreferences,
-    AppearancePreference, NotificationDecision, NotificationPolicyInput, NotificationScope,
-    NotificationSound, PushRouteTarget, SendKeyBehavior, classify_push_url,
-    compute_effective_badge_count, evaluate_message_notification, resolve_same_origin_url,
+    AppearancePreference, NotificationDecision, NotificationDocumentTarget,
+    NotificationPolicyInput, NotificationScope, NotificationSound, PushRouteTarget,
+    SendKeyBehavior, classify_push_url, compute_effective_badge_count,
+    evaluate_message_notification, resolve_same_origin_url,
 };
 pub use url_preview::{
     extract_html_url_preview, is_public_unicast_ip, sanitize_external_preview_url,

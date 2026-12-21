@@ -655,6 +655,169 @@ async fn graphql_resolve_notification_refs_tolerates_partial_errors_and_chunks_o
 }
 
 #[tokio::test]
+async fn graphql_resolve_notification_refs_resolves_yjs_documents_and_filters_non_yjs() {
+    let memo_post_id = Uuid::new_v4();
+    let memo_doc_id = Uuid::new_v4();
+    let board_post_id = Uuid::new_v4();
+    let board_doc_id = Uuid::new_v4();
+    let standalone_doc_id = Uuid::new_v4();
+    let wopi_post_id = Uuid::new_v4();
+    let wopi_doc_id = Uuid::new_v4();
+    let unreadable_post_id = Uuid::new_v4();
+
+    let (base, recorded) = mock_gql(move |req| {
+        assert_eq!(req.auth.as_deref(), Some("Bearer gql-jwt-docs"));
+        let body: Value = serde_json::from_str(&req.body).unwrap_or_default();
+        let query = body["query"].as_str().unwrap_or("");
+        assert!(
+            query.contains(
+                "... on Document { id docType engine url docAbout: about { displayName } }"
+            )
+        );
+        assert!(query.contains("... on DocumentContent { document { id docType engine url about { displayName } } }"));
+
+        (
+            200,
+            json!({
+                "data": {
+                    "readMeta": [
+                        { "id": memo_post_id.to_string(), "meta": { "displayName": "Q4 Strategy Memo" } },
+                        { "id": board_post_id.to_string(), "meta": { "displayName": "System Map" } },
+                        { "id": wopi_post_id.to_string(), "meta": { "displayName": "Budget Sheet" } },
+                        { "id": unreadable_post_id.to_string(), "meta": { "displayName": "Private Callout" } }
+                    ],
+                    // Post-wrapped Memo: server-go returns Document.about = null and Document.url = null.
+                    "n0": {
+                        "__typename": "Post",
+                        "url": "/hub/climate/collaboration/q4-strategy",
+                        "about": { "displayName": "Q4 Strategy Memo" },
+                        "content": {
+                            "__typename": "DocumentContent",
+                            "document": {
+                                "id": memo_doc_id.to_string(),
+                                "docType": "RICHTEXT",
+                                "engine": "yjs",
+                                "url": null,
+                                "about": null
+                            }
+                        }
+                    },
+                    // Post-wrapped Whiteboard
+                    "n1": {
+                        "__typename": "Post",
+                        "url": "/hub/climate/collaboration/system-map",
+                        "about": { "displayName": "System Map" },
+                        "content": {
+                            "__typename": "DocumentContent",
+                            "document": {
+                                "id": board_doc_id.to_string(),
+                                "docType": "EXCALIDRAW",
+                                "engine": "yjs",
+                                "url": null,
+                                "about": null
+                            }
+                        }
+                    },
+                    // Standalone Document with own aliased docAbout & url (avoids GraphQL
+                    // OverlappingFieldsCanBeMerged conflict between Document.about: About and
+                    // Space.about / Post.about: About!)
+                    "n2": {
+                        "__typename": "Document",
+                        "id": standalone_doc_id.to_string(),
+                        "docType": "RICHTEXT",
+                        "engine": "yjs",
+                        "url": "/hub/climate/memos/standalone-notes",
+                        "docAbout": { "displayName": "Standalone Notes" }
+                    },
+                    // WOPI / Office document MUST NOT resolve as a native Yjs target
+                    "n3": {
+                        "__typename": "Post",
+                        "url": "/hub/climate/collaboration/budget-sheet",
+                        "about": { "displayName": "Budget Sheet" },
+                        "content": {
+                            "__typename": "DocumentContent",
+                            "document": {
+                                "id": wopi_doc_id.to_string(),
+                                "docType": "OFFICE_SHEET",
+                                "engine": "wopi",
+                                "url": null,
+                                "about": null
+                            }
+                        }
+                    },
+                    // Unreadable content document returns content: null on server-go
+                    "n4": {
+                        "__typename": "Post",
+                        "url": "/hub/climate/collaboration/private-callout",
+                        "about": { "displayName": "Private Callout" },
+                        "content": null
+                    }
+                }
+            }),
+        )
+    })
+    .await;
+
+    let client = AlkemioGraphqlClient::new(
+        reqwest::Client::new(),
+        base,
+        Arc::new(StaticToken("gql-jwt-docs".into())),
+    );
+    let resolved = client
+        .resolve_notification_refs(&[
+            memo_post_id,
+            board_post_id,
+            standalone_doc_id,
+            wopi_post_id,
+            unreadable_post_id,
+        ])
+        .await
+        .unwrap();
+
+    assert_eq!(recorded.lock().unwrap().len(), 1);
+
+    let memo = resolved[&memo_post_id].document.as_ref().expect("memo doc");
+    assert_eq!(memo.id, alkemio_domain::DocumentId(memo_doc_id));
+    assert_eq!(memo.kind, alkemio_domain::DocumentKind::Memo);
+    assert_eq!(memo.title.as_deref(), Some("Q4 Strategy Memo"));
+    assert_eq!(
+        memo.url.as_deref(),
+        Some("/hub/climate/collaboration/q4-strategy")
+    );
+
+    let board = resolved[&board_post_id]
+        .document
+        .as_ref()
+        .expect("board doc");
+    assert_eq!(board.id, alkemio_domain::DocumentId(board_doc_id));
+    assert_eq!(board.kind, alkemio_domain::DocumentKind::Whiteboard);
+    assert_eq!(board.title.as_deref(), Some("System Map"));
+    assert_eq!(
+        board.url.as_deref(),
+        Some("/hub/climate/collaboration/system-map")
+    );
+
+    let standalone = resolved[&standalone_doc_id]
+        .document
+        .as_ref()
+        .expect("standalone doc");
+    assert_eq!(standalone.id, alkemio_domain::DocumentId(standalone_doc_id));
+    assert_eq!(standalone.kind, alkemio_domain::DocumentKind::Memo);
+    assert_eq!(standalone.title.as_deref(), Some("Standalone Notes"));
+    assert_eq!(
+        standalone.url.as_deref(),
+        Some("/hub/climate/memos/standalone-notes")
+    );
+
+    assert!(resolved[&wopi_post_id].document.is_none());
+    assert_eq!(
+        resolved[&wopi_post_id].url.as_deref(),
+        Some("/hub/climate/collaboration/budget-sheet")
+    );
+    assert!(resolved[&unreadable_post_id].document.is_none());
+}
+
+#[tokio::test]
 async fn graphql_notifications_accepts_null_total_count_matching_prod_alkemio() {
     let notif_id = Uuid::new_v4();
     let (base, _recorded) = mock_gql(move |_req| {
