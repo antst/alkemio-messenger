@@ -7,6 +7,7 @@
 #include <QPainterPath>
 #include <QPen>
 #include <QPixmap>
+#include <QStringDecoder>
 #include <QTransform>
 #include <QtMath>
 #include <cmath>
@@ -101,7 +102,8 @@ public:
             return false;
         }
         return std::isfinite(out.x) && std::isfinite(out.y) &&
-               out.width >= 0.0 && out.height >= 0.0;
+               out.width >= 0.0 && out.height >= 0.0 &&
+               std::isfinite(out.x + out.width) && std::isfinite(out.y + out.height);
     }
 
     bool readUtf8(QString &out) {
@@ -111,7 +113,13 @@ public:
         }
         const char *ptr = reinterpret_cast<const char *>(m_data + m_pos);
         m_pos += len;
-        out = QString::fromUtf8(ptr, static_cast<qsizetype>(len));
+        QStringDecoder decoder(QStringDecoder::Utf8,
+                               QStringDecoder::Flag::Stateless | QStringDecoder::Flag::ConvertInitialBom);
+        QString decoded = decoder.decode(QByteArrayView(ptr, static_cast<qsizetype>(len)));
+        if (decoder.hasError()) {
+            return false;
+        }
+        out = std::move(decoded);
         return true;
     }
 
@@ -206,7 +214,7 @@ QPixmap cachedTilePixmap(const AkdlTileFillOp &tile, double tileScale) {
     tp.setRenderHint(QPainter::Antialiasing, true);
     tp.scale(actualScale, actualScale);
 
-    QPen pen(tile.color.toQColor(), tile.width, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin);
+    QPen pen(tile.color.toQColor(), tile.width, Qt::SolidLine, Qt::FlatCap, Qt::RoundJoin);
     tp.setPen(pen);
     tp.setBrush(Qt::NoBrush);
 

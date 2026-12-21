@@ -2760,6 +2760,9 @@ private:
             ops.append(AkdlCubicOp{0.0, ry - ry * k, rx - rx * k, 0.0, rx, 0.0});
             ops.append(AkdlCloseOp{});
             ops.append(AkdlFillOp{AkdlColor{232, 247, 238, 255}});
+            // Cross-hatch AKDL v2 pattern fill (two orthogonal tiled passes)
+            ops.append(AkdlTileFillOp{AkdlColor{31, 157, 85, 72}, 15.0, 0.785398, 1.2, 7.5, 6.2, false});
+            ops.append(AkdlTileFillOp{AkdlColor{31, 157, 85, 72}, 15.0, -0.785398, 1.2, 7.5, 8.8, false});
             ops.append(AkdlStrokeOp{AkdlColor{31, 157, 85, 255}, 2.2, 1, 1, {}, 0.0});
             ops.append(AkdlTextLineOp{2, 15.0, AkdlColor{18, 72, 42, 255}, rx, 61.0, 170.0, 1,
                                       QStringLiteral("EV Micro-Grid")});

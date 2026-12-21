@@ -25,6 +25,21 @@ QColor parseColorOr(const QString &hex, const QColor &fallback) {
     const QColor c(hex);
     return c.isValid() ? c : fallback;
 }
+
+QColor contrastTextForFill(const QColor &bg) {
+    const double luma = 0.2126 * bg.redF() + 0.7152 * bg.greenF() + 0.0722 * bg.blueF();
+    return luma > 0.56 ? QColor(0x11, 0x13, 0x16) : QColor(Qt::white);
+}
+
+QColor resolveCanvasBackground(const alkemio::bridge::WhiteboardDocumentController *ctrl, bool darkMode) {
+    if (ctrl && !ctrl->backgroundColor().isEmpty()) {
+        const QColor parsed(ctrl->backgroundColor());
+        if (parsed.isValid() && parsed.alpha() > 0) {
+            return parsed;
+        }
+    }
+    return darkMode ? QColor(0x18, 0x1A, 0x1F) : QColor(0xF8, 0xFA, 0xFC);
+}
 } // namespace
 
 void registerBoardQmlTypes() {
@@ -334,16 +349,8 @@ void WhiteboardCanvasItem::paint(QPainter *painter) {
 }
 
 void WhiteboardCanvasItem::paintBackgroundAndGrid(QPainter &painter, const QRectF &visScene) const {
-    QColor bg = m_darkMode ? QColor(0x18, 0x1A, 0x1F) : QColor(0xF8, 0xFA, 0xFC);
-    if (m_controller && !m_controller->backgroundColor().isEmpty()) {
-        const QColor parsed(m_controller->backgroundColor());
-        if (parsed.isValid()) {
-            const bool isNearWhite = parsed.red() > 235 && parsed.green() > 235 && parsed.blue() > 235;
-            if (!m_darkMode || !isNearWhite) {
-                bg = parsed;
-            }
-        }
-    }
+    const QColor bg = resolveCanvasBackground(m_controller.data(), m_darkMode);
+    const bool canvasIsDark = (0.2126 * bg.redF() + 0.7152 * bg.greenF() + 0.0722 * bg.blueF()) < 0.45;
     painter.fillRect(boundingRect(), bg);
 
     if (!m_showGrid || m_zoom < 0.25) {
@@ -357,7 +364,7 @@ void WhiteboardCanvasItem::paintBackgroundAndGrid(QPainter &painter, const QRect
     }
     const double startX = std::floor(visScene.left() / step) * step;
     const double startY = std::floor(visScene.top() / step) * step;
-    const QColor dotColor = m_darkMode ? QColor(255, 255, 255, 22) : QColor(15, 23, 42, 24);
+    const QColor dotColor = canvasIsDark ? QColor(255, 255, 255, 22) : QColor(15, 23, 42, 24);
     painter.setPen(Qt::NoPen);
     painter.setBrush(dotColor);
     for (double sy = startY; sy <= visScene.bottom() + step; sy += step) {
@@ -453,7 +460,9 @@ void WhiteboardCanvasItem::paintFrameLabels(QPainter &painter) const {
     QFont f = excalidrawFontForId(2, 12.0);
     f.setWeight(QFont::DemiBold);
     painter.setFont(f);
-    const QColor textColor = m_darkMode ? QColor(0xA3, 0xAC, 0xB5) : QColor(0x47, 0x55, 0x69);
+    const QColor bg = resolveCanvasBackground(m_controller.data(), m_darkMode);
+    const bool canvasIsDark = (0.2126 * bg.redF() + 0.7152 * bg.greenF() + 0.0722 * bg.blueF()) < 0.45;
+    const QColor textColor = canvasIsDark ? QColor(0xA3, 0xAC, 0xB5) : QColor(0x47, 0x55, 0x69);
 
     for (const auto &fr : labels) {
         const QString name = fr.name.trimmed();
@@ -524,7 +533,7 @@ void WhiteboardCanvasItem::paintCollaboratorCursors(QPainter &painter) const {
         painter.drawRoundedRect(pillRect, 10.0, 10.0);
 
         painter.setFont(nameFont);
-        painter.setPen(Qt::white);
+        painter.setPen(contrastTextForFill(color));
         painter.drawText(pillRect, Qt::AlignCenter, label);
         painter.restore();
     }

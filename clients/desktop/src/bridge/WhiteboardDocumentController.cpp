@@ -2,10 +2,12 @@
 #include "bridge/UserFacingError.h"
 
 #include <QClipboard>
+#include <QColor>
 #include <QDateTime>
 #include <QFile>
 #include <QGuiApplication>
 #include <QImageReader>
+#include <QSaveFile>
 #include <QUrl>
 
 namespace alkemio::bridge {
@@ -28,6 +30,15 @@ QString monogramForName(const QString &name) {
         return parts.first().left(2).toUpper();
     }
     return QStringLiteral("AL");
+}
+
+QString contrastTextHexForColor(const QString &hexColor) {
+    const QColor c(hexColor);
+    if (!c.isValid()) {
+        return QStringLiteral("#FFFFFF");
+    }
+    const double luma = 0.2126 * c.redF() + 0.7152 * c.greenF() + 0.0722 * c.blueF();
+    return luma > 0.56 ? QStringLiteral("#111316") : QStringLiteral("#FFFFFF");
 }
 
 } // namespace
@@ -81,6 +92,7 @@ WhiteboardDocumentController::~WhiteboardDocumentController() {
     m_viewportTimer.stop();
     m_pointerTimer.stop();
     m_reactionTimer.stop();
+    m_assetPool.clear();
     m_assetPool.waitForDone();
 }
 
@@ -194,12 +206,13 @@ void WhiteboardDocumentController::applyFrame(const BoardFrameDto &frame) {
         sceneDirty = true;
     }
 
-    if (frame.sceneBounds.has_value()) {
+    if (frame.sceneBounds.has_value() || frame.full) {
         m_sceneBounds = frame.sceneBounds;
         sceneDirty = true;
     }
 
-    if (frame.full || !frame.frames.isEmpty()) {
+    if (frame.full || !frame.upserts.isEmpty() || !frame.removes.isEmpty() ||
+        frame.hasOrder || !frame.frames.isEmpty()) {
         m_frames = frame.frames;
         if (m_activeFrameIndex >= m_frames.size()) {
             m_activeFrameIndex = m_frames.isEmpty() ? -1 : 0;
@@ -339,11 +352,13 @@ QVariantList WhiteboardDocumentController::collaboratorsVariant() const {
         const QString name = c.displayName.trimmed().isEmpty()
                                  ? QStringLiteral("Collaborator")
                                  : c.displayName.trimmed();
+        const QString fillHex = c.color.isEmpty() ? QStringLiteral("#0B7285") : c.color;
         out.append(QVariantMap{
             {QStringLiteral("clientId"), QString::number(c.clientId)},
             {QStringLiteral("name"), name},
             {QStringLiteral("monogram"), monogramForName(name)},
-            {QStringLiteral("color"), c.color.isEmpty() ? QStringLiteral("#0B7285") : c.color},
+            {QStringLiteral("color"), fillHex},
+            {QStringLiteral("textColor"), contrastTextHexForColor(fillHex)},
             {QStringLiteral("isFollowed"), c.isFollowed},
             {QStringLiteral("hasViewport"), c.viewportBounds.has_value() && c.viewportBounds->isValid()},
         });
@@ -401,6 +416,7 @@ void WhiteboardDocumentController::stopFollowing() {
 }
 
 void WhiteboardDocumentController::fitScene() {
+    stopFollowing();
     if (m_session) {
         (void)m_session->fitScene();
         pullFrame(/*forceFull=*/false);
@@ -416,6 +432,7 @@ void WhiteboardDocumentController::fitFrame(const QString &frameId) {
     if (trimmed.isEmpty()) {
         return;
     }
+    stopFollowing();
     for (int i = 0; i < m_frames.size(); ++i) {
         if (m_frames.at(i).id == trimmed) {
             if (m_activeFrameIndex != i) {
@@ -505,13 +522,15 @@ void WhiteboardDocumentController::exportPdfToFile(const QString &filePath, cons
             self->showToast(UserFacingError::message(*res.error));
             return;
         }
-        QFile f(filePath);
-        if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+        QSaveFile f(filePath);
+        if (!f.open(QIODevice::WriteOnly)) {
             self->showToast(QStringLiteral("Exporting failed. Try again."));
             return;
         }
-        f.write(*res.value);
-        f.close();
+        if (f.write(*res.value) != res.value->size() || !f.commit()) {
+            self->showToast(QStringLiteral("Exporting failed. Try again."));
+            return;
+        }
         self->showToast(QStringLiteral("PDF exported"));
     });
 }
@@ -527,13 +546,16 @@ bool WhiteboardDocumentController::exportSvgToFile(const QString &filePath, cons
         showToast(UserFacingError::message(*res.error));
         return false;
     }
-    QFile f(filePath);
-    if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+    QSaveFile f(filePath);
+    if (!f.open(QIODevice::WriteOnly)) {
         showToast(QStringLiteral("Exporting failed. Try again."));
         return false;
     }
-    f.write(res.value->toUtf8());
-    f.close();
+    const QByteArray bytes = res.value->toUtf8();
+    if (f.write(bytes) != bytes.size() || !f.commit()) {
+        showToast(QStringLiteral("Exporting failed. Try again."));
+        return false;
+    }
     showToast(QStringLiteral("SVG exported"));
     return true;
 }
@@ -556,6 +578,12 @@ void WhiteboardDocumentController::openInBrowser() {
 
 void WhiteboardDocumentController::retry() {
     if (!m_session) {
+        m_loading = true;
+        m_status.phase = QStringLiteral("connecting");
+        m_status.banner.clear();
+        emit sessionChanged();
+        emit statusChanged();
+        emit reopenRequested();
         return;
     }
     (void)m_session->retry();
@@ -612,6 +640,15 @@ void WhiteboardDocumentController::showToast(const QString &msg) {
     m_statusToast = msg.trimmed();
     emit statusToastChanged();
     m_toastTimer.start();
+}
+
+QString contrastTextHexForColor(const QString &hexColor) {
+    const QColor c(hexColor);
+    if (!c.isValid()) {
+        return QStringLiteral("#FFFFFF");
+    }
+    const double luma = 0.2126 * c.redF() + 0.7152 * c.greenF() + 0.0722 * c.blueF();
+    return luma > 0.56 ? QStringLiteral("#111316") : QStringLiteral("#FFFFFF");
 }
 
 } // namespace alkemio::bridge

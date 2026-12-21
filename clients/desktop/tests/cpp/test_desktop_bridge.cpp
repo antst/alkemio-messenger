@@ -2875,6 +2875,141 @@ private slots:
         QVERIFY(!decodeAkdl(QByteArray("NOPE\x01\x00", 6)).ok);
         QVERIFY(!decodeAkdl(QByteArray("AKDL\x03\x00", 6)).ok);
         QVERIFY(!decodeAkdl(v2Bytes.left(v2Bytes.size() - 3)).ok);
+
+        // 5. Strict negative AKDL validation parity (Rust/Android/Qt)
+        auto mkHeader = [](std::uint16_t ver) {
+            QByteArray b("AKDL", 4);
+            b.append(static_cast<char>(ver & 0xFF));
+            b.append(static_cast<char>((ver >> 8) & 0xFF));
+            return b;
+        };
+        auto putF64 = [](QByteArray &b, double v) {
+            std::uint64_t bits = 0;
+            std::memcpy(&bits, &v, sizeof(bits));
+            for (int i = 0; i < 8; ++i) b.append(static_cast<char>((bits >> (i * 8)) & 0xFF));
+        };
+        auto putU32 = [](QByteArray &b, std::uint32_t v) {
+            for (int i = 0; i < 4; ++i) b.append(static_cast<char>((v >> (i * 8)) & 0xFF));
+        };
+        auto putU16 = [](QByteArray &b, std::uint16_t v) {
+            b.append(static_cast<char>(v & 0xFF));
+            b.append(static_cast<char>((v >> 8) & 0xFF));
+        };
+        auto withPathPoint = [&](std::uint16_t ver) {
+            QByteArray b = mkHeader(ver);
+            b.append(char(1)).append(char(0)); // PATH_BEGIN(0)
+            b.append(char(2)); putF64(b, 0.0); putF64(b, 0.0); // MOVE(0,0)
+            return b;
+        };
+
+        // MOVE outside path
+        {
+            QByteArray b = mkHeader(1);
+            b.append(char(2)); putF64(b, 1.0); putF64(b, 2.0);
+            QVERIFY(!decodeAkdl(b).ok);
+        }
+        // LINE / FILL / STROKE without active point (after PATH_BEGIN before MOVE)
+        {
+            QByteArray b = mkHeader(1);
+            b.append(char(1)).append(char(0)).append(char(3));
+            putF64(b, 5.0); putF64(b, 6.0);
+            QVERIFY(!decodeAkdl(b).ok);
+        }
+        {
+            QByteArray b = mkHeader(1);
+            b.append(char(1)).append(char(0)).append(char(7)).append("\x01\x02\x03\xFF", 4);
+            QVERIFY(!decodeAkdl(b).ok);
+        }
+        {
+            QByteArray b = mkHeader(1);
+            b.append(char(1)).append(char(0)).append(char(8)).append("\x01\x02\x03\xFF", 4);
+            putF64(b, 1.0); b.append(char(0)).append(char(0)); putU32(b, 0); putF64(b, 0.0);
+            QVERIFY(!decodeAkdl(b).ok);
+        }
+        // NaN / Inf coordinate
+        for (double bad : {std::numeric_limits<double>::quiet_NaN(),
+                           std::numeric_limits<double>::infinity(),
+                           -std::numeric_limits<double>::infinity()}) {
+            QByteArray b = mkHeader(1);
+            b.append(char(1)).append(char(0)).append(char(2));
+            putF64(b, bad); putF64(b, 0.0);
+            QVERIFY(!decodeAkdl(b).ok);
+        }
+        // Negative stroke width / dash length / text size
+        {
+            QByteArray b = withPathPoint(1);
+            b.append(char(8)).append("\x00\x00\x00\xFF", 4);
+            putF64(b, -1.0); b.append(char(0)).append(char(0)); putU32(b, 0); putF64(b, 0.0);
+            QVERIFY(!decodeAkdl(b).ok);
+        }
+        {
+            QByteArray b = withPathPoint(1);
+            b.append(char(8)).append("\x00\x00\x00\xFF", 4);
+            putF64(b, 1.0); b.append(char(0)).append(char(0)); putU32(b, 1); putF64(b, -2.0); putF64(b, 0.0);
+            QVERIFY(!decodeAkdl(b).ok);
+        }
+        {
+            QByteArray b = mkHeader(1);
+            b.append(char(9)); putU16(b, 2); putF64(b, -12.0);
+            b.append("\x00\x00\x00\xFF", 4);
+            putF64(b, 0.0); putF64(b, 10.0); putF64(b, 20.0); b.append(char(0)); putU32(b, 1); b.append('A');
+            QVERIFY(!decodeAkdl(b).ok);
+        }
+        // TILE_FILL in v1, zigzag=2, and every tile-geometry invariant
+        auto makeTileStream = [&](std::uint16_t ver, double size, double width, double edgeY, double midY, std::uint8_t zz) {
+            QByteArray b = withPathPoint(ver);
+            b.append(char(12)).append("\x00\x00\x00\xFF", 4);
+            putF64(b, size); putF64(b, 0.5); putF64(b, width); putF64(b, edgeY); putF64(b, midY);
+            b.append(static_cast<char>(zz));
+            return b;
+        };
+        QVERIFY(!decodeAkdl(makeTileStream(1, 12.0, 1.0, 6.0, 6.0, 0)).ok);  // TILE_FILL in v1
+        QVERIFY(!decodeAkdl(makeTileStream(2, 12.0, 1.0, 6.0, 6.0, 2)).ok);  // zigzag=2
+        QVERIFY(!decodeAkdl(makeTileStream(2, 0.0, 1.0, 0.0, 0.0, 0)).ok);   // size<=0
+        QVERIFY(!decodeAkdl(makeTileStream(2, -4.0, 1.0, 0.0, 0.0, 0)).ok);  // size<0
+        QVERIFY(!decodeAkdl(makeTileStream(2, 12.0, 0.0, 6.0, 6.0, 0)).ok);  // width<=0
+        QVERIFY(!decodeAkdl(makeTileStream(2, 12.0, 13.0, 6.0, 6.0, 0)).ok); // width>size
+        QVERIFY(!decodeAkdl(makeTileStream(2, 12.0, 1.0, -0.1, 6.0, 0)).ok); // edgeY<0
+        QVERIFY(!decodeAkdl(makeTileStream(2, 12.0, 1.0, 12.1, 6.0, 0)).ok); // edgeY>size
+        QVERIFY(!decodeAkdl(makeTileStream(2, 12.0, 1.0, 6.0, -0.1, 0)).ok); // middleY<0
+        QVERIFY(!decodeAkdl(makeTileStream(2, 12.0, 1.0, 6.0, 12.1, 0)).ok); // middleY>size
+        // Image flip flag = 4
+        {
+            QByteArray b = mkHeader(1);
+            b.append(char(10)); putU32(b, 1); b.append('f');
+            putF64(b, 0.0); putF64(b, 0.0); putF64(b, 10.0); putF64(b, 10.0);
+            putF64(b, 0.0); putF64(b, 0.0); putF64(b, 1.0); putF64(b, 1.0);
+            b.append(char(4));
+            QVERIFY(!decodeAkdl(b).ok);
+        }
+        // Rect sum overflow (DBL_MAX + DBL_MAX -> Inf)
+        {
+            const double maxD = std::numeric_limits<double>::max();
+            QByteArray b = mkHeader(1);
+            b.append(char(11)).append(char(0));
+            putF64(b, maxD); putF64(b, 0.0); putF64(b, maxD); putF64(b, 10.0);
+            putU32(b, 1); b.append('x');
+            QVERIFY(!decodeAkdl(b).ok);
+        }
+        {
+            const double maxD = std::numeric_limits<double>::max();
+            QByteArray b = mkHeader(1);
+            b.append(char(11)).append(char(0));
+            putF64(b, 0.0); putF64(b, maxD); putF64(b, 10.0); putF64(b, maxD);
+            putU32(b, 1); b.append('x');
+            QVERIFY(!decodeAkdl(b).ok);
+        }
+        // Invalid UTF-8 bytes (standalone 0xFF, truncated 2-byte 0xC3, surrogate 0xED 0xA0 0x80)
+        for (const QByteArray &badUtf8 : {QByteArray("\xFF", 1),
+                                          QByteArray("\xC3", 1),
+                                          QByteArray("\xED\xA0\x80", 3)}) {
+            QByteArray b = mkHeader(1);
+            b.append(char(11)).append(char(2));
+            putF64(b, 0.0); putF64(b, 0.0); putF64(b, 10.0); putF64(b, 10.0);
+            putU32(b, static_cast<std::uint32_t>(badUtf8.size()));
+            b.append(badUtf8);
+            QVERIFY(!decodeAkdl(b).ok);
+        }
     }
 
     void whiteboardLifecycleIncrementalDeltaParkFollowAndExports() {
@@ -2949,17 +3084,17 @@ private slots:
         QCOMPARE(boardCtrl->retainedOrder().last(), QStringLiteral("el-delta-note"));
         QVERIFY(boardCtrl->sessionParkCountForTest() > parksAfterOpen);
 
-        // 3. Follow collaborator camera request + Stop Following + Frame jumper
+        // 3. Follow collaborator camera request + manual fitFrame clears follow WITHOUT false "left" toast
         QSignalSpy cameraSpy(boardCtrl, &WhiteboardDocumentController::cameraFitRequested);
         boardCtrl->followCollaborator(QStringLiteral("5101"));
         QCOMPARE(boardCtrl->followedClientId(), QStringLiteral("5101"));
         QCOMPARE(boardCtrl->followedUserName(), QStringLiteral("Maya Lin"));
         QVERIFY(cameraSpy.count() >= 1);
-        boardCtrl->stopFollowing();
-        QCOMPARE(boardCtrl->followedClientId(), QString());
 
         const int camBeforeFrame = cameraSpy.count();
         boardCtrl->fitFrame(QStringLiteral("frame-pilots"));
+        QCOMPARE(boardCtrl->followedClientId(), QString());
+        QCOMPARE(boardCtrl->statusToast(), QString());
         QCOMPARE(boardCtrl->activeFrameIndex(), 1);
         QVERIFY(cameraSpy.count() > camBeforeFrame);
         boardCtrl->stepFrame(1);

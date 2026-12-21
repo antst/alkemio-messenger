@@ -88,7 +88,8 @@ Window {
     function exportPdfInteractive(frameId) {
         if (!appController || !docController) return
         const baseName = (docController.title || "whiteboard").replace(/[^a-zA-Z0-9._-]+/g, "-")
-        const suffix = (frameId && frameId.length > 0) ? ("-" + frameId) : ""
+        const safeFrame = (frameId && frameId.length > 0) ? frameId.replace(/[^a-zA-Z0-9._-]+/g, "-") : ""
+        const suffix = safeFrame.length > 0 ? ("-" + safeFrame) : ""
         const dest = appController.promptSaveDocumentFile(baseName + suffix + ".pdf", "PDF Document (*.pdf)")
         if (dest && dest.length > 0) {
             docController.exportPdfToFile(dest, frameId || "")
@@ -98,7 +99,8 @@ Window {
     function exportSvgInteractive(frameId) {
         if (!appController || !docController) return
         const baseName = (docController.title || "whiteboard").replace(/[^a-zA-Z0-9._-]+/g, "-")
-        const suffix = (frameId && frameId.length > 0) ? ("-" + frameId) : ""
+        const safeFrame = (frameId && frameId.length > 0) ? frameId.replace(/[^a-zA-Z0-9._-]+/g, "-") : ""
+        const suffix = safeFrame.length > 0 ? ("-" + safeFrame) : ""
         const dest = appController.promptSaveDocumentFile(baseName + suffix + ".svg", "SVG Image (*.svg)")
         if (dest && dest.length > 0) {
             docController.exportSvgToFile(dest, frameId || "")
@@ -110,7 +112,7 @@ Window {
         switch (docController.banner) {
         case "documentDeleted": return ClarityStrings.docBannerDeleted
         case "unavailable": return ClarityStrings.docBannerUnavailable
-        case "offline": return ClarityStrings.docBannerOffline
+        case "offline": return ClarityStrings.errorOffline
         case "roomFull": return ClarityStrings.docBannerFull
         default: return ""
         }
@@ -310,7 +312,7 @@ Window {
                                 Text {
                                     anchors.centerIn: parent
                                     text: modelData.monogram || "AL"
-                                    color: "#FFFFFF"
+                                    color: modelData.textColor || "#FFFFFF"
                                     font.pixelSize: 10
                                     font.weight: Font.DemiBold
                                 }
@@ -377,7 +379,7 @@ Window {
                                         Text {
                                             anchors.centerIn: parent
                                             text: modelData.monogram || "AL"
-                                            color: "#FFFFFF"
+                                            color: modelData.textColor || "#FFFFFF"
                                             font.pixelSize: 10
                                             font.weight: Font.DemiBold
                                         }

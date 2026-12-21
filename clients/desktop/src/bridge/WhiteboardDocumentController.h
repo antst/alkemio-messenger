@@ -132,6 +132,7 @@ signals:
     void statusToastChanged();
     void cameraFitRequested(double x, double y, double width, double height);
     void openInBrowserRequested(const QString &url);
+    void reopenRequested();
 
 private:
     void pullFrame(bool forceFull);

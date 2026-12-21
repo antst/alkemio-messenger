@@ -1735,35 +1735,40 @@ void AlkemioController::openDocument(const QString &documentId,
         emit openDocumentIdsChanged();
         emit documentWindowRequested(docId);
 
-        if (!m_backend) {
-            return;
-        }
-
-        QString userName = m_myProfile.value(QStringLiteral("displayName")).toString().trimmed();
-        if (userName.isEmpty()) {
-            userName = QStringLiteral("You");
-        }
-        const QString userColor = QStringLiteral("#0B7285");
-
-        QPointer<AlkemioController> self(this);
-        QPointer<WhiteboardDocumentController> ctrlPtr(ctrl);
-        m_backend->documentInfo(docId, [ctrlPtr](BackendResult<DocumentInfoDto> res) {
-            if (ctrlPtr && res.isOk()) {
-                ctrlPtr->applyDocumentInfo(*res.value);
+        auto startOpenSession = [this, docId, ctrlPtr = QPointer<WhiteboardDocumentController>(ctrl)]() {
+            if (!m_backend || !ctrlPtr || m_whiteboardControllers.value(docId) != ctrlPtr) {
+                return;
             }
-        });
-        m_backend->openWhiteboard(
-            docId, QStringLiteral("view"), userName, userColor,
-            [self, ctrlPtr](BackendResult<std::shared_ptr<BoardSessionBridge>> res) {
-                if (!self || !ctrlPtr) {
-                    return;
+            QString userName = m_myProfile.value(QStringLiteral("displayName")).toString().trimmed();
+            if (userName.isEmpty()) {
+                userName = QStringLiteral("You");
+            }
+            const QString userColor = QStringLiteral("#0B7285");
+
+            QPointer<AlkemioController> self(this);
+            m_backend->documentInfo(docId, [ctrlPtr](BackendResult<DocumentInfoDto> res) {
+                if (ctrlPtr && res.isOk()) {
+                    ctrlPtr->applyDocumentInfo(*res.value);
                 }
-                if (!res.isOk()) {
-                    ctrlPtr->setOpenFailed(*res.error);
-                    return;
-                }
-                ctrlPtr->attachSession(*res.value);
             });
+            m_backend->openWhiteboard(
+                docId, QStringLiteral("view"), userName, userColor,
+                [self, docId, ctrlPtr](BackendResult<std::shared_ptr<BoardSessionBridge>> res) {
+                    if (!self || !ctrlPtr || self->m_whiteboardControllers.value(docId) != ctrlPtr) {
+                        if (res.isOk() && res.value && *res.value) {
+                            (void)(*res.value)->closeWindow();
+                        }
+                        return;
+                    }
+                    if (!res.isOk()) {
+                        ctrlPtr->setOpenFailed(*res.error);
+                        return;
+                    }
+                    ctrlPtr->attachSession(*res.value);
+                });
+        };
+        connect(ctrl, &WhiteboardDocumentController::reopenRequested, this, startOpenSession);
+        startOpenSession();
         return;
     }
     if (documentKind != QLatin1String("memo")) {
