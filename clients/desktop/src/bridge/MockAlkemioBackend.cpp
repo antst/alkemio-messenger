@@ -2719,6 +2719,42 @@ public:
             emitChanged();
             return BackendResult<Unit>::ok(Unit{});
         }
+        if (cmd.kind == QLatin1String("setImageCrop")) {
+            m_lastCropElementId = cmd.elementId;
+            m_lastCropWasReset = !cmd.hasCrop;
+            if (cmd.hasCrop) {
+                m_ui.selectedImageCrop = cmd.crop;
+            } else {
+                m_ui.selectedImageCrop.reset();
+            }
+            m_ui.canUndo = true;
+            m_ui.canRedo = false;
+            ++m_rev;
+            emitChanged();
+            return BackendResult<Unit>::ok(Unit{});
+        }
+        if (cmd.kind == QLatin1String("pinElbowSegment")) {
+            m_lastPinnedElbow = qMakePair(cmd.segmentIndex, cmd.pinned);
+            if (cmd.pinned) {
+                if (!m_ui.selectedElbowPinnedSegments.contains(cmd.segmentIndex)) {
+                    m_ui.selectedElbowPinnedSegments.append(cmd.segmentIndex);
+                }
+            } else {
+                // Mirror Rust `elbow.rs` reroute re-indexing: removing a pinned segment shifts
+                // higher pinned segment indices down by 1 (clamped >= 2).
+                QVector<quint64> reindexed;
+                for (const quint64 seg : m_ui.selectedElbowPinnedSegments) {
+                    if (seg == cmd.segmentIndex) continue;
+                    reindexed.append(seg > cmd.segmentIndex ? qMax<quint64>(2, seg - 1) : seg);
+                }
+                m_ui.selectedElbowPinnedSegments = std::move(reindexed);
+            }
+            m_ui.canUndo = true;
+            m_ui.canRedo = false;
+            ++m_rev;
+            emitChanged();
+            return BackendResult<Unit>::ok(Unit{});
+        }
         if (cmd.kind == QLatin1String("deleteSelection") ||
             cmd.kind == QLatin1String("duplicateSelection") ||
             cmd.kind == QLatin1String("bringForward") ||
@@ -2817,6 +2853,95 @@ public:
         return BackendResult<Unit>::ok(Unit{});
     }
 
+    BackendResult<BoardMinimapDto> minimap() const override {
+        ++m_minimapCallCount;
+        BoardMinimapDto out;
+        out.sceneBounds = m_sceneBounds;
+        if (m_lastViewport.isValid()) {
+            out.viewport = m_lastViewport;
+        }
+        const bool anySelected = m_ui.selectionCount > 0;
+        const bool multiSelected = m_ui.selectionCount >= 2;
+        for (const QString &id : m_order) {
+            if (!m_items.contains(id)) continue;
+            const auto &item = m_items.value(id);
+            BoardMinimapItemDto mi;
+            mi.id = id;
+            mi.bounds = item.bounds;
+            mi.isFrame = id.startsWith(QLatin1String("el-frame-"));
+            mi.isSelected = (anySelected && id == QLatin1String("el-rect-hub")) ||
+                            (multiSelected && id == QLatin1String("el-diamond-gate"));
+            if (mi.isFrame) {
+                mi.fillColor = QStringLiteral("#FFFFFF");
+                mi.strokeColor = QStringLiteral("#C6D0DA");
+            } else if (id == QLatin1String("el-rect-hub")) {
+                mi.fillColor = QStringLiteral("#E6F7FA");
+                mi.strokeColor = QStringLiteral("#0B7285");
+            } else if (id == QLatin1String("el-diamond-gate")) {
+                mi.fillColor = QStringLiteral("#FFF8E8");
+                mi.strokeColor = QStringLiteral("#C77700");
+            } else if (id == QLatin1String("el-ellipse-grid")) {
+                mi.fillColor = QStringLiteral("#E8F7EE");
+                mi.strokeColor = QStringLiteral("#1F9D55");
+            } else if (id == QLatin1String("el-text-metrics") || id == QLatin1String("el-embed-dash")) {
+                mi.fillColor = QStringLiteral("#F1F3F6");
+                mi.strokeColor = QStringLiteral("#9AA3AD");
+            } else if (id == QLatin1String("el-image-brand")) {
+                mi.fillColor = QStringLiteral("#FFFFFF");
+                mi.strokeColor = QStringLiteral("#0B7285");
+            } else {
+                mi.strokeColor = QStringLiteral("#475569");
+            }
+            out.items.append(std::move(mi));
+        }
+        return BackendResult<BoardMinimapDto>::ok(std::move(out));
+    }
+
+    BackendResult<QVector<BoardSearchHitDto>> findText(const QString &query) const override {
+        const QString needle = query.trimmed().toLower();
+        QVector<BoardSearchHitDto> hits;
+        if (needle.isEmpty()) {
+            return BackendResult<QVector<BoardSearchHitDto>>::ok(std::move(hits));
+        }
+        for (const auto &fr : m_frames) {
+            if (fr.name.toLower().contains(needle)) {
+                hits.append(BoardSearchHitDto{
+                    fr.id, fr.name, BoardRectDto{fr.x, fr.y, fr.width, fr.height}, true});
+            }
+        }
+        const QVector<QPair<QString, QString>> searchable = {
+            {QStringLiteral("el-rect-hub"), QStringLiteral("Transit Hubs · 14 multimodal nodes")},
+            {QStringLiteral("el-diamond-gate"), QStringLiteral("Policy Gate")},
+            {QStringLiteral("el-ellipse-grid"), QStringLiteral("EV Micro-Grid")},
+            {QStringLiteral("el-text-metrics"), QStringLiteral("Regional Pilot Benchmarks (Q4)")},
+            {QStringLiteral("el-embed-dash"), QStringLiteral("Embedded content · Circular Cities Telemetry")},
+        };
+        for (const auto &entry : searchable) {
+            if (entry.second.toLower().contains(needle) && m_items.contains(entry.first)) {
+                hits.append(BoardSearchHitDto{
+                    entry.first, entry.second, m_items.value(entry.first).bounds, false});
+            }
+        }
+        return BackendResult<QVector<BoardSearchHitDto>>::ok(std::move(hits));
+    }
+
+    BackendResult<Unit> fitElement(const QString &elementId) override {
+        for (const auto &fr : m_frames) {
+            if (fr.id == elementId) {
+                m_pendingCameraFit = BoardRectDto{fr.x, fr.y, fr.width, fr.height};
+                emitChanged();
+                return BackendResult<Unit>::ok(Unit{});
+            }
+        }
+        if (m_items.contains(elementId)) {
+            m_pendingCameraFit = m_items.value(elementId).bounds;
+            emitChanged();
+            return BackendResult<Unit>::ok(Unit{});
+        }
+        return BackendResult<Unit>::err(
+            BackendError{ErrorKind::NotFound, QStringLiteral("element not found"), 0});
+    }
+
     BackendResult<Unit> fitScene() override {
         m_pendingCameraFit = m_sceneBounds;
         emitChanged();
@@ -2878,6 +3003,30 @@ public:
 
     void park() override { ++m_parkCount; }
 
+    BackendResult<Unit> discardLocalEdits() override {
+        ++m_discardCount;
+        m_status.hasUnsavedEdits = false;
+        m_status.banner.clear();
+        m_status.phase = QStringLiteral("ended");
+        m_items.clear();
+        m_order.clear();
+        m_activeTextEdit.reset();
+        ++m_rev;
+        emitChanged();
+        return BackendResult<Unit>::ok(Unit{});
+    }
+
+    BackendResult<Unit> reloadSaved() override {
+        ++m_reloadSavedCount;
+        m_status.hasUnsavedEdits = false;
+        m_status.banner.clear();
+        m_status.phase = QStringLiteral("live");
+        m_activeTextEdit.reset();
+        ++m_rev;
+        emitChanged();
+        return BackendResult<Unit>::ok(Unit{});
+    }
+
     BackendResult<Unit> retry() override {
         m_status.phase = QStringLiteral("live");
         m_status.banner.clear();
@@ -2902,8 +3051,37 @@ public:
         }
         emitChanged();
     }
+    bool lastCropWasResetForTest() const override { return m_lastCropWasReset; }
+    std::optional<QPair<quint64, bool>> lastPinnedElbowForTest() const override { return m_lastPinnedElbow; }
 
     int parkCountForTest() const override { return m_parkCount; }
+    int minimapCallCountForTest() const override { return m_minimapCallCount; }
+    int discardCountForTest() const override { return m_discardCount; }
+    int reloadSavedCountForTest() const override { return m_reloadSavedCount; }
+    void simulateSelectionForTest(const QString &imageId,
+                                  const std::optional<BoardImageCropDto> &crop,
+                                  const QString &elbowId,
+                                  const QVector<quint64> &interior,
+                                  const QVector<quint64> &pinned) override {
+        m_ui.selectedIds.clear();
+        if (!imageId.isEmpty()) {
+            m_ui.selectedIds.append(imageId);
+            m_ui.selectedImageId = imageId;
+        } else {
+            m_ui.selectedImageId.reset();
+        }
+        m_ui.selectedImageCrop = crop;
+        if (!elbowId.isEmpty()) {
+            m_ui.selectedIds.append(elbowId);
+            m_ui.selectedElbowId = elbowId;
+        } else {
+            m_ui.selectedElbowId.reset();
+        }
+        m_ui.selectedElbowInteriorSegments = interior;
+        m_ui.selectedElbowPinnedSegments = pinned;
+        m_ui.selectionCount = static_cast<quint64>(m_ui.selectedIds.size());
+        emitChanged();
+    }
 
     void pushDeltaForTest(const BoardFrameDto &delta) override {
         BoardFrameDto copy = delta;
@@ -3342,10 +3520,16 @@ private:
     std::optional<BoardFrameDto> m_pendingDelta;
     BoardRectDto m_lastViewport;
     int m_parkCount = 0;
+    mutable int m_minimapCallCount = 0;
+    int m_discardCount = 0;
+    int m_reloadSavedCount = 0;
     int m_pointerBatchCount = 0;
     int m_drawnSeq = 0;
     BoardPointDto m_lastPointerWorldPoint;
     int m_pointerCancelCount = 0;
+    QString m_lastCropElementId;
+    bool m_lastCropWasReset = false;
+    std::optional<QPair<quint64, bool>> m_lastPinnedElbow;
 };
 
 } // namespace

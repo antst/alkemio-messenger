@@ -96,6 +96,9 @@ public:
                                            bool buttonDown,
                                            bool isLaser) = 0;
     virtual BackendResult<Unit> follow(std::optional<quint64> clientId) = 0;
+    virtual BackendResult<BoardMinimapDto> minimap() const = 0;
+    virtual BackendResult<QVector<BoardSearchHitDto>> findText(const QString &query) const = 0;
+    virtual BackendResult<Unit> fitElement(const QString &elementId) = 0;
     virtual BackendResult<Unit> fitScene() = 0;
     virtual BackendResult<Unit> fitFrame(const QString &frameId) = 0;
     virtual BackendResult<QString> exportSvg(std::optional<QString> frameId) const = 0;
@@ -105,14 +108,26 @@ public:
                               const QString &size,
                               std::function<void(BackendResult<QString>)> cb) = 0;
     virtual void park() = 0;
+    virtual BackendResult<Unit> discardLocalEdits() = 0;
+    virtual BackendResult<Unit> reloadSaved() = 0;
     virtual BackendResult<Unit> retry() = 0;
     virtual BackendResult<Unit> closeWindow() = 0;
     virtual int parkCountForTest() const { return 0; }
+    virtual int minimapCallCountForTest() const { return 0; }
+    virtual int discardCountForTest() const { return 0; }
+    virtual int reloadSavedCountForTest() const { return 0; }
     virtual void pushDeltaForTest(const BoardFrameDto & /*delta*/) {}
     virtual BoardPointDto lastPointerWorldPointForTest() const { return {}; }
     virtual int pointerCancelCountForTest() const { return 0; }
     virtual void setSimulatedStatusForTest(const CollabStatusDto & /*status*/) {}
     virtual void simulateRemoteCursorTickForTest() {}
+    virtual void simulateSelectionForTest(const QString & /*imageId*/,
+                                          const std::optional<BoardImageCropDto> & /*crop*/,
+                                          const QString & /*elbowId*/,
+                                          const QVector<quint64> & /*interior*/,
+                                          const QVector<quint64> & /*pinned*/) {}
+    virtual bool lastCropWasResetForTest() const { return false; }
+    virtual std::optional<QPair<quint64, bool>> lastPinnedElbowForTest() const { return std::nullopt; }
 };
 
 /// Abstract backend interface mirrored directly from `alkemio-ffi`'s `AlkemioClient`.

@@ -3376,6 +3376,158 @@ private slots:
 
         controller.closeDocumentWindow(QStringLiteral("doc-board-mobility"));
     }
+
+    void whiteboardMinimapFindCropElbowAndEditabilityDrop() {
+        auto mock = std::make_unique<MockAlkemioBackend>(true);
+        auto platform = createPlatformShim();
+        AlkemioController controller(std::move(mock), std::move(platform));
+        controller.setPersistLayoutEnabled(false);
+        controller.bootstrap();
+        controller.refreshNotificationsFeed(false);
+
+        controller.openNotificationItem(
+            QStringLiteral("notif-2"),
+            QStringLiteral("https://alkem.io/circular-cities/collaboration/mobility-map"),
+            true,
+            QStringLiteral("doc-board-mobility"),
+            QStringLiteral("whiteboard"),
+            QStringLiteral("Circular Mobility System Map"),
+            QStringLiteral("https://alkem.io/circular-cities/collaboration/mobility-map"),
+            false);
+
+        auto *boardCtrl = qobject_cast<WhiteboardDocumentController *>(
+            controller.documentController(QStringLiteral("doc-board-mobility")));
+        QVERIFY(boardCtrl != nullptr);
+
+        // 1. Visibility-gated refreshMinimap(): 0 FFI calls while hidden, live fetch once active
+        QCOMPARE(boardCtrl->minimapActive(), false);
+        const int minimapBeforeHiddenEdits = boardCtrl->sessionForTest()->minimapCallCountForTest();
+        boardCtrl->sendSimpleCommand(QStringLiteral("selectAll"));
+        QCOMPARE(boardCtrl->sessionForTest()->minimapCallCountForTest(), minimapBeforeHiddenEdits);
+
+        boardCtrl->setMinimapActive(true);
+        QVERIFY(boardCtrl->sessionForTest()->minimapCallCountForTest() > minimapBeforeHiddenEdits);
+        const auto &mm = boardCtrl->minimapData();
+        QVERIFY(mm.sceneBounds.has_value() && mm.sceneBounds->isValid());
+        QVERIFY(mm.items.size() >= 8);
+        bool sawFrame = false;
+        bool sawSelected = false;
+        for (const auto &it : mm.items) {
+            if (it.isFrame) sawFrame = true;
+            if (it.isSelected) sawSelected = true;
+            QVERIFY(it.strokeColor.startsWith(QLatin1Char('#')));
+        }
+        QVERIFY(sawFrame);
+        QVERIFY(sawSelected);
+
+        class TestCanvas final : public alkemio::board::WhiteboardCanvasItem {
+        public:
+            void pressLeft(const QPointF &pos) {
+                QMouseEvent ev(QEvent::MouseButtonPress, pos, pos, Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
+                mousePressEvent(&ev);
+            }
+        };
+        TestCanvas canvas;
+        canvas.setSize(QSizeF(1000.0, 700.0));
+        canvas.setDocController(boardCtrl);
+        const double prevOffsetX = canvas.offsetX();
+        canvas.centerOnScenePoint(820.0, 310.0);
+        QVERIFY(!qFuzzyCompare(canvas.offsetX(), prevOffsetX));
+
+        // 2. Find on Canvas (findText + fitElement + Prev/Next + Clear) & Shift+2 fitSelection
+        QSignalSpy fitSpy(boardCtrl, &WhiteboardDocumentController::cameraFitRequested);
+        boardCtrl->setFindQuery(QStringLiteral("Pilot"), true);
+        QCOMPARE(boardCtrl->findMatchCount(), 2);
+        QCOMPARE(boardCtrl->findCurrentIndex(), 0);
+        QVERIFY(boardCtrl->findCurrentSnippet().contains(QStringLiteral("Pilot")));
+        QCOMPARE(fitSpy.count(), 1);
+
+        boardCtrl->findNext();
+        QCOMPARE(boardCtrl->findCurrentIndex(), 1);
+        QCOMPARE(fitSpy.count(), 2);
+
+        boardCtrl->findPrev();
+        QCOMPARE(boardCtrl->findCurrentIndex(), 0);
+        QCOMPARE(fitSpy.count(), 3);
+
+        boardCtrl->clearFind();
+        QCOMPARE(boardCtrl->findMatchCount(), 0);
+        QCOMPARE(boardCtrl->findCurrentIndex(), -1);
+
+        const int fitsBeforeSelection = fitSpy.count();
+        boardCtrl->fitSelection();
+        QCOMPARE(fitSpy.count(), fitsBeforeSelection + 1);
+
+        // 3. Authoritative BoardUiState Image Crop (cropSelectedImage / resetSelectedImageCrop)
+        boardCtrl->sessionForTest()->simulateSelectionForTest(
+            QStringLiteral("el-image-brand"), std::nullopt, QString(), {}, {});
+        QCOMPARE(boardCtrl->selectedImageId(), QStringLiteral("el-image-brand"));
+        QCOMPARE(boardCtrl->selectedImageHasCrop(), false);
+        boardCtrl->cropSelectedImage();
+        QCOMPARE(boardCtrl->canUndo(), true);
+        QCOMPARE(boardCtrl->selectedImageHasCrop(), true);
+        QCOMPARE(boardCtrl->sessionForTest()->lastCropWasResetForTest(), false);
+        boardCtrl->resetSelectedImageCrop();
+        QCOMPARE(boardCtrl->selectedImageHasCrop(), false);
+        QCOMPARE(boardCtrl->sessionForTest()->lastCropWasResetForTest(), true);
+
+        // 4. Authoritative BoardUiState Elbow Pinning (interior segment >= 2, Pin Mid, re-index-safe Reset Pins)
+        boardCtrl->pinElbowSegment(QStringLiteral("el-arrow-1"), 1, true);
+        QCOMPARE(boardCtrl->sessionForTest()->lastPinnedElbowForTest().has_value(), false);
+        boardCtrl->sessionForTest()->simulateSelectionForTest(
+            QString(), std::nullopt, QStringLiteral("el-arrow-1"), {2, 3, 4}, {});
+        QCOMPARE(boardCtrl->selectedElbowId(), QStringLiteral("el-arrow-1"));
+        QCOMPARE(boardCtrl->selectedElbowInteriorSegmentsVariant().size(), 3);
+        boardCtrl->pinMiddleElbowSegment(); // pins middle interior segment = 3
+        QVERIFY(boardCtrl->sessionForTest()->lastPinnedElbowForTest().has_value());
+        QCOMPARE(boardCtrl->sessionForTest()->lastPinnedElbowForTest()->first, quint64(3));
+        QCOMPARE(boardCtrl->sessionForTest()->lastPinnedElbowForTest()->second, true);
+        // Pin segment 4 too; unpinning 3 re-indexes 4 -> 3 in Mock/Rust, proving re-index-safe loop!
+        boardCtrl->pinElbowSegment(QStringLiteral("el-arrow-1"), 4, true);
+        QCOMPARE(boardCtrl->selectedElbowPinnedSegmentsVariant().size(), 2);
+        boardCtrl->resetAllElbowPins();
+        QCOMPARE(boardCtrl->selectedElbowPinnedSegmentsVariant().size(), 0);
+
+        // 5. Real WP-COLLAB-5a reloadSaved() (keeps live board) & discardLocalEdits() (ends session cleanly)
+        CollabStatusDto unsaveable;
+        unsaveable.phase = QStringLiteral("live");
+        unsaveable.editable = true;
+        unsaveable.viewOnly = false;
+        unsaveable.hasUnsavedEdits = true;
+        unsaveable.banner = QStringLiteral("accessChangedWithLocalEdits");
+        boardCtrl->sessionForTest()->setSimulatedStatusForTest(unsaveable);
+        QCOMPARE(boardCtrl->closingBlocked(), true);
+        boardCtrl->reloadSaved();
+        QCOMPARE(boardCtrl->sessionForTest()->reloadSavedCountForTest(), 1);
+        QCOMPARE(boardCtrl->phase(), QStringLiteral("live"));
+        QCOMPARE(boardCtrl->closingBlocked(), false);
+        QCOMPARE(boardCtrl->banner(), QString());
+        QVERIFY(boardCtrl->retainedItemCountForTest() >= 8);
+
+        // 6. Mid-stroke editability drop clears local pointer state WITHOUT spurious network CANCEL
+        boardCtrl->setTool(QStringLiteral("rectangle"));
+        canvas.pressLeft(QPointF(260.0, 200.0));
+        QCOMPARE(boardCtrl->sessionForTest()->pointerCancelCountForTest(), 0);
+        CollabStatusDto demoted;
+        demoted.phase = QStringLiteral("live");
+        demoted.editable = false;
+        demoted.viewOnly = true;
+        demoted.banner = QStringLiteral("noEditPermission");
+        boardCtrl->sessionForTest()->setSimulatedStatusForTest(demoted);
+        QCOMPARE(boardCtrl->editable(), false);
+        QCOMPARE(boardCtrl->sessionForTest()->pointerCancelCountForTest(), 0);
+
+        // 7. discardLocalEdits() (used by close dialog "Discard and Close") transitions to ended & unblocks close
+        unsaveable.banner = QStringLiteral("editsNotSaved");
+        boardCtrl->sessionForTest()->setSimulatedStatusForTest(unsaveable);
+        QCOMPARE(boardCtrl->closingBlocked(), true);
+        boardCtrl->discardLocalEdits();
+        QCOMPARE(boardCtrl->sessionForTest()->discardCountForTest(), 1);
+        QCOMPARE(boardCtrl->phase(), QStringLiteral("ended"));
+        QCOMPARE(boardCtrl->closingBlocked(), false);
+
+        controller.closeDocumentWindow(QStringLiteral("doc-board-mobility"));
+    }
 };
 
 QTEST_MAIN(DesktopBridgeTest)

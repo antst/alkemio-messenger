@@ -1280,6 +1280,8 @@ Item {
             compare(ClarityCommands.chord_boardNextFrame, "PageDown")
             compare(ClarityCommands.chord_boardPrevFrame, "PageUp")
             compare(ClarityCommands.chord_boardExportPdf, "Ctrl+Shift+E")
+            compare(ClarityCommands.chord_boardFind, "Ctrl+F")
+            compare(ClarityCommands.chord_boardZoomSelection, "Shift+2")
             compare(ClarityCommands.chord_boardToolRectangle, "R|2")
             compare(ClarityCommands.chord_boardUndo, "Ctrl+Z")
             compare(ClarityCommands.chord_boardGroup, "Ctrl+G")
@@ -1315,10 +1317,20 @@ Item {
                     property bool showStyleInspector: false
                     property bool hasTextEdit: false
                     property var activeTextEdit: ({})
+                    property bool minimapActive: false
+                    property string selectedImageId: ""
+                    property bool selectedImageHasCrop: false
+                    property string selectedElbowId: ""
+                    property var selectedElbowInteriorSegments: []
+                    property var selectedElbowPinnedSegments: []
                     property int activeFrameIndex: 0
                     property string followedClientId: ""
                     property string followedUserName: ""
                     property string statusToast: ""
+                    property string findQuery: ""
+                    property int findMatchCount: 0
+                    property int findCurrentIndex: -1
+                    property string findCurrentSnippet: ""
                     property var activeTimer: ({ active: true, startedBy: "Maya Lin", remainingSeconds: 272, formattedText: "04:32" })
                     property var frames: [
                         { frameId: "frame-core", name: "1 · Urban Mobility Core", index: 0 },
@@ -1332,8 +1344,32 @@ Item {
                     property string lastTool: ""
                     property int toolLockToggleCount: 0
                     property string lastCommand: ""
+                    property int minimapRefreshCount: 0
+                    property int findNextCount: 0
+                    property int findPrevCount: 0
+                    property int findClearCount: 0
+                    property int cropCount: 0
+                    property int resetCropCount: 0
+                    property int pinMidCount: 0
+                    property int resetPinsCount: 0
+                    property int discardCount: 0
+                    property int reloadSavedCount: 0
+                    property string lastCommittedText: ""
+                    signal textEditSessionStarted(string elementId, string initialText)
                     function refreshDocumentInfo() {}
+                    function refreshMinimap() { minimapRefreshCount += 1 }
+                    function cropSelectedImage() { cropCount += 1; selectedImageHasCrop = true }
+                    function resetSelectedImageCrop() { resetCropCount += 1; selectedImageHasCrop = false }
+                    function pinMiddleElbowSegment() { pinMidCount += 1; selectedElbowPinnedSegments = [3] }
+                    function resetAllElbowPins() { resetPinsCount += 1; selectedElbowPinnedSegments = [] }
+                    function discardLocalEdits() { discardCount += 1 }
+                    function reloadSaved() { reloadSavedCount += 1 }
+                    function setFindQuery(q, nav) { findQuery = q; findMatchCount = q.length > 0 ? 2 : 0; findCurrentIndex = q.length > 0 ? 0 : -1 }
+                    function findNext() { findNextCount += 1; if (findMatchCount > 0) findCurrentIndex = (findCurrentIndex + 1) % findMatchCount }
+                    function findPrev() { findPrevCount += 1; if (findMatchCount > 0) findCurrentIndex = (findCurrentIndex - 1 + findMatchCount) % findMatchCount }
+                    function clearFind() { findClearCount += 1; findQuery = ""; findMatchCount = 0; findCurrentIndex = -1 }
                     function fitScene() { fitSceneCount += 1 }
+                    function fitSelection() {}
                     function fitFrame(id) {}
                     function stepFrame(d) {}
                     function followCollaborator(id) { lastFollowed = id; followedClientId = id; followedUserName = "Maya Lin" }
@@ -1342,7 +1378,7 @@ Item {
                     function toggleToolLocked() { toolLockToggleCount += 1; toolLocked = !toolLocked }
                     function sendSimpleCommand(cmd) { lastCommand = cmd }
                     function applyStylePatch(patch) {}
-                    function commitTextEdit(id, txt) { hasTextEdit = false }
+                    function commitTextEdit(id, txt) { lastCommittedText = txt; hasTextEdit = false }
                     function cancelTextEdit() { hasTextEdit = false }
                     function sendReaction(emoji, x, y) {}
                     function startTimer(secs) {}
@@ -1350,7 +1386,6 @@ Item {
                     function openInBrowser() {}
                     function copyLinkToClipboard() {}
                     function retry() {}
-                    function reloadSaved() {}
                 }
             `, testRoot)
 
@@ -1383,6 +1418,14 @@ Item {
                 const zoomResetBtn = findChild(win.contentItem, "boardHudZoomResetBtn")
                 const fitBtn = findChild(win.contentItem, "boardHudFitBtn")
                 const gridBtn = findChild(win.contentItem, "boardHudGridBtn")
+                const minimapBtn = findChild(win.contentItem, "boardHudMinimapBtn")
+                const minimapCard = findChild(win.contentItem, "whiteboardMinimapCard")
+                const findBar = findChild(win.contentItem, "whiteboardFindBar")
+                const findCounter = findChild(win.contentItem, "whiteboardFindCounter")
+                const findNextBtn = findChild(win.contentItem, "boardFindNextBtn")
+                const findPrevBtn = findChild(win.contentItem, "boardFindPrevBtn")
+                const findCloseBtn = findChild(win.contentItem, "boardFindCloseBtn")
+                const inlineEdit = findChild(win.contentItem, "whiteboardInlineTextEdit")
                 const rectBtn = findChild(win.contentItem, "boardToolBtn_rectangle")
                 const lockBtn = findChild(win.contentItem, "boardToolLockBtn")
 
@@ -1429,22 +1472,87 @@ Item {
                 mockBoardCtrl.styleValues = { strokeColor: "#1A1D21", backgroundColor: "#E6F7FA", fillStyle: "solid", strokeWidth: 2, strokeStyle: "solid", roughness: 1, rounded: true, opacity: 0, arrowType: "curved", endArrowhead: "arrow", fontSize: 20, fontFamily: 2, textAlign: "left" }
                 compare(opacityValue.text, "0%")
 
-                // 5. Banner action matrix: editsNotSaved shows Export + Reload (no Try Again); journalRestored shows 0 buttons
+                // 5. Banner action matrix: editsNotSaved shows Export + Reload (no Try Again);
+                //    accessChangedWithLocalEdits "Discard" calls reloadSaved() (live board!);
+                //    close dialog "Discard and Close" calls discardLocalEdits()!
+                const bannerDiscardBtn = findChild(win.contentItem, "boardBannerDiscardBtn")
+                const dialogDiscardBtn = findChild(win, "unsavedBoardDiscardBtn")
                 mockBoardCtrl.banner = "editsNotSaved"
                 compare(bannerExportBtn.visible, true)
                 compare(bannerReloadBtn.visible, true)
                 compare(bannerTryAgainBtn.visible, false)
+                mockBoardCtrl.banner = "accessChangedWithLocalEdits"
+                compare(bannerDiscardBtn.visible, true)
+                bannerDiscardBtn.clicked()
+                compare(mockBoardCtrl.reloadSavedCount, 1)
+                compare(mockBoardCtrl.discardCount, 0)
                 mockBoardCtrl.banner = "journalRestored"
                 compare(bannerExportBtn.visible, false)
                 compare(bannerReloadBtn.visible, false)
                 compare(bannerTryAgainBtn.visible, false)
                 mockBoardCtrl.banner = ""
+                verify(dialogDiscardBtn !== null)
+                dialogDiscardBtn.clicked()
+                compare(mockBoardCtrl.discardCount, 1)
 
-                // 6. Inline TextEdit overlay appears when editable && hasTextEdit
+                // 6. Minimap toggle button (visibility-gated minimapActive) & Find on Canvas bar
+                compare(minimapCard.visible, false)
+                compare(mockBoardCtrl.minimapActive, false)
+                minimapBtn.clicked()
+                compare(minimapCard.visible, true)
+                compare(mockBoardCtrl.minimapActive, true)
+
+                // 6b. Authoritative Image Crop & Elbow Segment Inspector sections
+                const imgSection = findChild(win.contentItem, "boardStyleImageCropSection")
+                const cropBtn = findChild(win.contentItem, "boardCropImageBtn")
+                const resetCropBtn = findChild(win.contentItem, "boardResetCropBtn")
+                const elbowSection = findChild(win.contentItem, "boardStyleElbowSection")
+                const pinMidBtn = findChild(win.contentItem, "boardPinMidSegmentBtn")
+                const resetPinsBtn = findChild(win.contentItem, "boardResetPinsBtn")
+                compare(imgSection.visible, false)
+                compare(elbowSection.visible, false)
+                mockBoardCtrl.selectedImageId = "el-image-brand"
+                compare(imgSection.visible, true)
+                cropBtn.clicked()
+                compare(mockBoardCtrl.cropCount, 1)
+                resetCropBtn.clicked()
+                compare(mockBoardCtrl.resetCropCount, 1)
+                mockBoardCtrl.selectedImageId = ""
+                mockBoardCtrl.selectedElbowId = "el-arrow-1"
+                mockBoardCtrl.selectedElbowInteriorSegments = [2, 3, 4]
+                compare(elbowSection.visible, true)
+                pinMidBtn.clicked()
+                compare(mockBoardCtrl.pinMidCount, 1)
+                resetPinsBtn.clicked()
+                compare(mockBoardCtrl.resetPinsCount, 1)
+                mockBoardCtrl.selectedElbowId = ""
+                mockBoardCtrl.selectedElbowInteriorSegments = []
+
+                compare(findBar.visible, false)
+                win.openFindBar("Pilot", false)
+                compare(findBar.visible, true)
+                compare(findCounter.text, "1 / 2")
+                findNextBtn.clicked()
+                compare(mockBoardCtrl.findNextCount, 1)
+                compare(findCounter.text, "2 / 2")
+                findPrevBtn.clicked()
+                compare(mockBoardCtrl.findPrevCount, 1)
+                compare(findCounter.text, "1 / 2")
+                findCloseBtn.clicked()
+                compare(findBar.visible, false)
+                compare(mockBoardCtrl.findClearCount, 1)
+
+                // 7. Inline TextEdit overlay appears when editable && hasTextEdit, and commits on close!
                 compare(textOverlay.visible, false)
                 mockBoardCtrl.activeTextEdit = { elementId: "el-t1", text: "Hello", x: 100, y: 120, width: 160, height: 40, fontSize: 18, angle: 0 }
                 mockBoardCtrl.hasTextEdit = true
+                mockBoardCtrl.textEditSessionStarted("el-t1", "Hello")
                 compare(textOverlay.visible, true)
+                inlineEdit.text = "Hello Updated"
+                win.show()
+                waitForRendering(win.contentItem)
+                win.close()
+                compare(mockBoardCtrl.lastCommittedText, "Hello Updated")
 
                 const initialZoom = canvas.zoom
                 zoomInBtn.clicked()

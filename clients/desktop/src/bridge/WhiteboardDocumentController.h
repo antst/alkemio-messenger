@@ -80,6 +80,19 @@ class WhiteboardDocumentController final : public QObject {
     Q_PROPERTY(bool showStyleInspector READ showStyleInspector NOTIFY uiStateChanged)
     Q_PROPERTY(bool hasTextEdit READ hasTextEdit NOTIFY textEditChanged)
     Q_PROPERTY(QVariantMap activeTextEdit READ activeTextEditVariant NOTIFY textEditChanged)
+    Q_PROPERTY(QVariantMap minimap READ minimapVariant NOTIFY minimapChanged)
+    Q_PROPERTY(bool minimapActive READ minimapActive WRITE setMinimapActive NOTIFY minimapActiveChanged)
+    Q_PROPERTY(QString findQuery READ findQuery NOTIFY findStateChanged)
+    Q_PROPERTY(int findMatchCount READ findMatchCount NOTIFY findStateChanged)
+    Q_PROPERTY(int findCurrentIndex READ findCurrentIndex NOTIFY findStateChanged)
+    Q_PROPERTY(QString findCurrentSnippet READ findCurrentSnippet NOTIFY findStateChanged)
+    Q_PROPERTY(QStringList selectedIds READ selectedIds NOTIFY uiStateChanged)
+    Q_PROPERTY(QString selectedImageId READ selectedImageId NOTIFY uiStateChanged)
+    Q_PROPERTY(bool selectedImageHasCrop READ selectedImageHasCrop NOTIFY uiStateChanged)
+    Q_PROPERTY(QVariantMap selectedImageCrop READ selectedImageCropVariant NOTIFY uiStateChanged)
+    Q_PROPERTY(QString selectedElbowId READ selectedElbowId NOTIFY uiStateChanged)
+    Q_PROPERTY(QVariantList selectedElbowInteriorSegments READ selectedElbowInteriorSegmentsVariant NOTIFY uiStateChanged)
+    Q_PROPERTY(QVariantList selectedElbowPinnedSegments READ selectedElbowPinnedSegmentsVariant NOTIFY uiStateChanged)
 
 public:
     WhiteboardDocumentController(AlkemioBackend *backend,
@@ -134,15 +147,53 @@ public:
     bool showStyleInspector() const;
     bool hasTextEdit() const { return m_activeTextEdit.has_value(); }
     QVariantMap activeTextEditVariant() const;
+    QVariantMap minimapVariant() const;
+    bool minimapActive() const { return m_minimapActive; }
+    void setMinimapActive(bool active);
+    QString findQuery() const { return m_findQuery; }
+    int findMatchCount() const { return m_findHits.size(); }
+    int findCurrentIndex() const { return m_findCurrentIndex; }
+    QString findCurrentSnippet() const;
+    QStringList selectedIds() const { return m_uiState.selectedIds; }
+    QString selectedImageId() const { return m_uiState.selectedImageId.value_or(QString()); }
+    bool selectedImageHasCrop() const { return m_uiState.selectedImageCrop.has_value(); }
+    QVariantMap selectedImageCropVariant() const;
+    QString selectedElbowId() const { return m_uiState.selectedElbowId.value_or(QString()); }
+    QVariantList selectedElbowInteriorSegmentsVariant() const;
+    QVariantList selectedElbowPinnedSegmentsVariant() const;
 
-    // Direct C++ scene accessors for `WhiteboardCanvasItem` (zero QVariant marshalling per paint frame!)
+    // Direct C++ scene accessors for `WhiteboardCanvasItem` & `WhiteboardMinimapItem`
     const QHash<QString, DecodedBoardItem> &retainedItems() const { return m_items; }
     const QStringList &retainedOrder() const { return m_order; }
     const QHash<QString, QImage> &resolvedImages() const { return m_images; }
     const BoardOverlayDto &overlay() const { return m_overlay; }
+    const BoardMinimapDto &minimapData() const { return m_minimap; }
+    const QVector<BoardSearchHitDto> &findHits() const { return m_findHits; }
     const std::optional<BoardRectDto> &sceneBounds() const { return m_sceneBounds; }
     const QVector<BoardFrameInfoDto> &frameList() const { return m_frames; }
     const QVector<ActiveBoardReaction> &activeReactions() const { return m_activeReactions; }
+
+    // WP-COLLAB-4b & 5b: Minimap, Find on Canvas, Authoritative Image Crop & Elbow Pinning, Recovery
+    Q_INVOKABLE void refreshMinimap();
+    Q_INVOKABLE void setFindQuery(const QString &query, bool navigateToFirst = true);
+    Q_INVOKABLE void findNext();
+    Q_INVOKABLE void findPrev();
+    Q_INVOKABLE void clearFind();
+    Q_INVOKABLE void fitElement(const QString &elementId);
+    Q_INVOKABLE void fitSelection();
+    Q_INVOKABLE void setImageCrop(const QString &elementId,
+                                  double x,
+                                  double y,
+                                  double width,
+                                  double height,
+                                  double naturalWidth,
+                                  double naturalHeight);
+    Q_INVOKABLE void resetImageCrop(const QString &elementId);
+    Q_INVOKABLE void cropSelectedImage();
+    Q_INVOKABLE void resetSelectedImageCrop();
+    Q_INVOKABLE void pinElbowSegment(const QString &elementId, int segmentIndex, bool pinned);
+    Q_INVOKABLE void pinMiddleElbowSegment();
+    Q_INVOKABLE void resetAllElbowPins();
 
     // WP-COLLAB-3b: Editing commands, pointer batches, reactions, timer, image upload, .excalidraw export
     void sendPointerBatch(const QVector<BoardPointerSampleDto> &samples, const BoardCameraDto &camera);
@@ -170,6 +221,7 @@ public:
     Q_INVOKABLE void copyLinkToClipboard();
     Q_INVOKABLE void openInBrowser();
     Q_INVOKABLE void retry();
+    Q_INVOKABLE void discardLocalEdits();
     Q_INVOKABLE void reloadSaved();
     Q_INVOKABLE void refreshDocumentInfo();
     Q_INVOKABLE void drainAndClose();
@@ -187,6 +239,9 @@ signals:
     void uiStateChanged();
     void textEditChanged();
     void textEditSessionStarted(const QString &elementId, const QString &initialText);
+    void minimapChanged();
+    void minimapActiveChanged();
+    void findStateChanged();
     void activeFrameChanged();
     void statusToastChanged();
     void cameraFitRequested(double x, double y, double width, double height);
@@ -219,8 +274,13 @@ private:
     QHash<QString, QImage> m_images;
     QSet<QString> m_inflightAssets;
     BoardOverlayDto m_overlay;
+    BoardMinimapDto m_minimap;
+    bool m_minimapActive = false;
     BoardUiStateDto m_uiState;
     std::optional<BoardTextEditRequestDto> m_activeTextEdit;
+    QString m_findQuery;
+    QVector<BoardSearchHitDto> m_findHits;
+    int m_findCurrentIndex = -1;
     QString m_followedClientId;
     QString m_followedUserName;
     int m_activeFrameIndex = -1;

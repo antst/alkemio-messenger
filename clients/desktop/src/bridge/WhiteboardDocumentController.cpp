@@ -325,6 +325,9 @@ void WhiteboardDocumentController::applyFrame(const BoardFrameDto &frame) {
     if (overlayDirty) {
         emit overlayChanged();
     }
+    if (m_minimapActive && (sceneDirty || uiDirty)) {
+        refreshMinimap();
+    }
     if (uiDirty) {
         emit uiStateChanged();
     }
@@ -504,6 +507,327 @@ QVariantMap WhiteboardDocumentController::activeTextEditVariant() const {
         {QStringLiteral("fontFamily"), static_cast<int>(te.fontFamily)},
         {QStringLiteral("fontSize"), te.fontSize},
     };
+}
+
+QVariantMap WhiteboardDocumentController::minimapVariant() const {
+    QVariantMap out;
+    if (m_minimap.sceneBounds.has_value() && m_minimap.sceneBounds->isValid()) {
+        out.insert(QStringLiteral("sceneBounds"), QVariantMap{
+            {QStringLiteral("x"), m_minimap.sceneBounds->x},
+            {QStringLiteral("y"), m_minimap.sceneBounds->y},
+            {QStringLiteral("width"), m_minimap.sceneBounds->width},
+            {QStringLiteral("height"), m_minimap.sceneBounds->height},
+        });
+    }
+    if (m_minimap.viewport.has_value() && m_minimap.viewport->isValid()) {
+        out.insert(QStringLiteral("viewport"), QVariantMap{
+            {QStringLiteral("x"), m_minimap.viewport->x},
+            {QStringLiteral("y"), m_minimap.viewport->y},
+            {QStringLiteral("width"), m_minimap.viewport->width},
+            {QStringLiteral("height"), m_minimap.viewport->height},
+        });
+    }
+    QVariantList items;
+    items.reserve(m_minimap.items.size());
+    for (const auto &it : m_minimap.items) {
+        items.append(QVariantMap{
+            {QStringLiteral("id"), it.id},
+            {QStringLiteral("x"), it.bounds.x},
+            {QStringLiteral("y"), it.bounds.y},
+            {QStringLiteral("width"), it.bounds.width},
+            {QStringLiteral("height"), it.bounds.height},
+            {QStringLiteral("fillColor"), it.fillColor.value_or(QString())},
+            {QStringLiteral("strokeColor"), it.strokeColor},
+            {QStringLiteral("isFrame"), it.isFrame},
+            {QStringLiteral("isSelected"), it.isSelected},
+        });
+    }
+    out.insert(QStringLiteral("items"), items);
+    return out;
+}
+
+QString WhiteboardDocumentController::findCurrentSnippet() const {
+    if (m_findCurrentIndex < 0 || m_findCurrentIndex >= m_findHits.size()) {
+        return {};
+    }
+    return m_findHits.at(m_findCurrentIndex).snippet;
+}
+
+void WhiteboardDocumentController::setMinimapActive(bool active) {
+    if (m_minimapActive == active) {
+        return;
+    }
+    m_minimapActive = active;
+    emit minimapActiveChanged();
+    if (m_minimapActive) {
+        refreshMinimap();
+    }
+}
+
+QVariantMap WhiteboardDocumentController::selectedImageCropVariant() const {
+    if (!m_uiState.selectedImageCrop.has_value()) {
+        return {};
+    }
+    const auto &c = *m_uiState.selectedImageCrop;
+    return {
+        {QStringLiteral("x"), c.x},
+        {QStringLiteral("y"), c.y},
+        {QStringLiteral("width"), c.width},
+        {QStringLiteral("height"), c.height},
+        {QStringLiteral("naturalWidth"), c.naturalWidth},
+        {QStringLiteral("naturalHeight"), c.naturalHeight},
+    };
+}
+
+QVariantList WhiteboardDocumentController::selectedElbowInteriorSegmentsVariant() const {
+    QVariantList out;
+    out.reserve(m_uiState.selectedElbowInteriorSegments.size());
+    for (const auto seg : m_uiState.selectedElbowInteriorSegments) {
+        out.append(static_cast<qulonglong>(seg));
+    }
+    return out;
+}
+
+QVariantList WhiteboardDocumentController::selectedElbowPinnedSegmentsVariant() const {
+    QVariantList out;
+    out.reserve(m_uiState.selectedElbowPinnedSegments.size());
+    for (const auto seg : m_uiState.selectedElbowPinnedSegments) {
+        out.append(static_cast<qulonglong>(seg));
+    }
+    return out;
+}
+
+void WhiteboardDocumentController::refreshMinimap() {
+    if (!m_session) {
+        return;
+    }
+    const auto res = m_session->minimap();
+    if (res.isOk()) {
+        m_minimap = *res.value;
+        emit minimapChanged();
+    }
+}
+
+void WhiteboardDocumentController::setFindQuery(const QString &query, bool navigateToFirst) {
+    m_findQuery = query;
+    m_findHits.clear();
+    m_findCurrentIndex = -1;
+    if (m_session && !query.trimmed().isEmpty()) {
+        const auto res = m_session->findText(query);
+        if (res.isOk()) {
+            m_findHits = *res.value;
+            if (!m_findHits.isEmpty()) {
+                m_findCurrentIndex = 0;
+            }
+        }
+    }
+    emit findStateChanged();
+    if (navigateToFirst && m_findCurrentIndex >= 0 && m_findCurrentIndex < m_findHits.size()) {
+        fitElement(m_findHits.at(m_findCurrentIndex).elementId);
+    }
+}
+
+void WhiteboardDocumentController::findNext() {
+    if (m_findHits.isEmpty()) {
+        return;
+    }
+    m_findCurrentIndex = (m_findCurrentIndex + 1) % m_findHits.size();
+    emit findStateChanged();
+    fitElement(m_findHits.at(m_findCurrentIndex).elementId);
+}
+
+void WhiteboardDocumentController::findPrev() {
+    if (m_findHits.isEmpty()) {
+        return;
+    }
+    m_findCurrentIndex = (m_findCurrentIndex - 1 + m_findHits.size()) % m_findHits.size();
+    emit findStateChanged();
+    fitElement(m_findHits.at(m_findCurrentIndex).elementId);
+}
+
+void WhiteboardDocumentController::clearFind() {
+    if (m_findQuery.isEmpty() && m_findHits.isEmpty()) {
+        return;
+    }
+    m_findQuery.clear();
+    m_findHits.clear();
+    m_findCurrentIndex = -1;
+    emit findStateChanged();
+}
+
+void WhiteboardDocumentController::fitElement(const QString &elementId) {
+    const QString trimmed = elementId.trimmed();
+    if (trimmed.isEmpty()) {
+        return;
+    }
+    stopFollowing();
+    if (m_session) {
+        const auto res = m_session->fitElement(trimmed);
+        if (res.isOk()) {
+            pullFrame(/*forceFull=*/false);
+            return;
+        }
+    }
+    if (m_items.contains(trimmed)) {
+        const auto &b = m_items.value(trimmed).meta.bounds;
+        if (b.isValid()) {
+            emit cameraFitRequested(b.x, b.y, b.width, b.height);
+        }
+    }
+}
+
+void WhiteboardDocumentController::fitSelection() {
+    if (!m_overlay.selectionBox.has_value() || !m_overlay.selectionBox->bounds.isValid()) {
+        return;
+    }
+    stopFollowing();
+    const auto &b = m_overlay.selectionBox->bounds;
+    emit cameraFitRequested(b.x, b.y, b.width, b.height);
+}
+
+void WhiteboardDocumentController::setImageCrop(const QString &elementId,
+                                                double x,
+                                                double y,
+                                                double width,
+                                                double height,
+                                                double naturalWidth,
+                                                double naturalHeight) {
+    if (!m_session || !editable() || elementId.trimmed().isEmpty() || width <= 0.0 || height <= 0.0) {
+        return;
+    }
+    BoardCommandDto cmd;
+    cmd.kind = QStringLiteral("setImageCrop");
+    cmd.elementId = elementId.trimmed();
+    cmd.hasCrop = true;
+    cmd.crop = BoardImageCropDto{x, y, width, height, naturalWidth, naturalHeight};
+    const auto res = m_session->command(cmd);
+    if (!res.isOk()) {
+        showToast(UserFacingError::message(*res.error));
+        return;
+    }
+    pullFrame(/*forceFull=*/false);
+}
+
+void WhiteboardDocumentController::resetImageCrop(const QString &elementId) {
+    if (!m_session || !editable() || elementId.trimmed().isEmpty()) {
+        return;
+    }
+    BoardCommandDto cmd;
+    cmd.kind = QStringLiteral("setImageCrop");
+    cmd.elementId = elementId.trimmed();
+    cmd.hasCrop = false;
+    const auto res = m_session->command(cmd);
+    if (!res.isOk()) {
+        showToast(UserFacingError::message(*res.error));
+        return;
+    }
+    pullFrame(/*forceFull=*/false);
+}
+
+void WhiteboardDocumentController::cropSelectedImage() {
+    if (!m_uiState.selectedImageId.has_value() || m_uiState.selectedImageId->isEmpty()) {
+        return;
+    }
+    const QString &id = *m_uiState.selectedImageId;
+    double natW = 0.0;
+    double natH = 0.0;
+    if (m_uiState.selectedImageCrop.has_value() &&
+        m_uiState.selectedImageCrop->naturalWidth > 0.0 &&
+        m_uiState.selectedImageCrop->naturalHeight > 0.0) {
+        natW = m_uiState.selectedImageCrop->naturalWidth;
+        natH = m_uiState.selectedImageCrop->naturalHeight;
+    } else if (m_items.contains(id)) {
+        const auto &decoded = m_items.value(id);
+        for (const auto &op : decoded.stream.ops) {
+            if (const auto *imgOp = std::get_if<alkemio::board::AkdlImageOp>(&op)) {
+                if (m_images.contains(imgOp->fileId)) {
+                    const QImage &img = m_images.value(imgOp->fileId);
+                    if (!img.isNull() && img.width() > 0 && img.height() > 0) {
+                        natW = static_cast<double>(img.width());
+                        natH = static_cast<double>(img.height());
+                    }
+                }
+                break;
+            }
+        }
+        if (natW <= 0.0 || natH <= 0.0) {
+            natW = qMax(1.0, decoded.meta.bounds.width);
+            natH = qMax(1.0, decoded.meta.bounds.height);
+        }
+    }
+    if (natW <= 0.0 || natH <= 0.0) {
+        return;
+    }
+    setImageCrop(id, natW * 0.1, natH * 0.1, natW * 0.8, natH * 0.8, natW, natH);
+}
+
+void WhiteboardDocumentController::resetSelectedImageCrop() {
+    if (!m_uiState.selectedImageId.has_value() || m_uiState.selectedImageId->isEmpty()) {
+        return;
+    }
+    resetImageCrop(*m_uiState.selectedImageId);
+}
+
+void WhiteboardDocumentController::pinElbowSegment(const QString &elementId,
+                                                   int segmentIndex,
+                                                   bool pinned) {
+    // Rust `elbow.rs` only accepts interior segment indices (`segment_index >= 2`).
+    if (!m_session || !editable() || elementId.trimmed().isEmpty() || segmentIndex < 2) {
+        return;
+    }
+    BoardCommandDto cmd;
+    cmd.kind = QStringLiteral("pinElbowSegment");
+    cmd.elementId = elementId.trimmed();
+    cmd.segmentIndex = static_cast<quint64>(segmentIndex);
+    cmd.pinned = pinned;
+    const auto res = m_session->command(cmd);
+    if (!res.isOk()) {
+        showToast(UserFacingError::message(*res.error));
+        return;
+    }
+    pullFrame(/*forceFull=*/false);
+}
+
+void WhiteboardDocumentController::pinMiddleElbowSegment() {
+    if (!m_uiState.selectedElbowId.has_value() || m_uiState.selectedElbowId->isEmpty() ||
+        m_uiState.selectedElbowInteriorSegments.isEmpty()) {
+        return;
+    }
+    const auto &segs = m_uiState.selectedElbowInteriorSegments;
+    const quint64 midSeg = segs.at(segs.size() / 2);
+    if (midSeg < 2) {
+        return;
+    }
+    pinElbowSegment(*m_uiState.selectedElbowId, static_cast<int>(midSeg), true);
+}
+
+void WhiteboardDocumentController::resetAllElbowPins() {
+    if (!m_session || !editable() ||
+        !m_uiState.selectedElbowId.has_value() || m_uiState.selectedElbowId->isEmpty() ||
+        m_uiState.selectedElbowPinnedSegments.isEmpty()) {
+        return;
+    }
+    const QString id = *m_uiState.selectedElbowId;
+    // Each unpin in Rust (`elbow.rs`) reroutes and re-indexes remaining pinned segments,
+    // so unpin the current first pinned segment and pull fresh UI state each pass.
+    const int maxPasses = m_uiState.selectedElbowPinnedSegments.size();
+    for (int pass = 0; pass < maxPasses && !m_uiState.selectedElbowPinnedSegments.isEmpty(); ++pass) {
+        const quint64 seg = m_uiState.selectedElbowPinnedSegments.first();
+        if (seg < 2) {
+            break;
+        }
+        BoardCommandDto cmd;
+        cmd.kind = QStringLiteral("pinElbowSegment");
+        cmd.elementId = id;
+        cmd.segmentIndex = seg;
+        cmd.pinned = false;
+        const auto res = m_session->command(cmd);
+        if (!res.isOk()) {
+            showToast(UserFacingError::message(*res.error));
+            break;
+        }
+        pullFrame(/*forceFull=*/false);
+    }
 }
 
 void WhiteboardDocumentController::sendPointerBatch(const QVector<BoardPointerSampleDto> &samples,
@@ -934,25 +1258,43 @@ void WhiteboardDocumentController::retry() {
     pullFrame(/*forceFull=*/true);
 }
 
-void WhiteboardDocumentController::reloadSaved() {
-    m_viewportTimer.stop();
-    m_pointerTimer.stop();
-    if (m_session) {
-        (void)m_session->closeWindow();
-        m_session.reset();
+void WhiteboardDocumentController::discardLocalEdits() {
+    if (!m_session) {
+        return;
     }
-    const bool hadTextEdit = m_activeTextEdit.has_value();
-    m_activeTextEdit.reset();
-    m_loading = true;
-    m_status.phase = QStringLiteral("connecting");
-    m_status.banner.clear();
-    m_status.hasUnsavedEdits = false;
-    emit sessionChanged();
-    emit statusChanged();
-    if (hadTextEdit) {
+    const auto res = m_session->discardLocalEdits();
+    if (!res.isOk()) {
+        showToast(UserFacingError::message(*res.error));
+        return;
+    }
+    if (m_activeTextEdit.has_value()) {
+        m_activeTextEdit.reset();
         emit textEditChanged();
     }
-    emit reopenRequested();
+    pullFrame(/*forceFull=*/true);
+}
+
+void WhiteboardDocumentController::reloadSaved() {
+    if (!m_session) {
+        m_loading = true;
+        m_status.phase = QStringLiteral("connecting");
+        m_status.banner.clear();
+        m_status.hasUnsavedEdits = false;
+        emit sessionChanged();
+        emit statusChanged();
+        emit reopenRequested();
+        return;
+    }
+    const auto res = m_session->reloadSaved();
+    if (!res.isOk()) {
+        showToast(UserFacingError::message(*res.error));
+        return;
+    }
+    if (m_activeTextEdit.has_value()) {
+        m_activeTextEdit.reset();
+        emit textEditChanged();
+    }
+    pullFrame(/*forceFull=*/true);
 }
 
 void WhiteboardDocumentController::refreshDocumentInfo() {

@@ -442,6 +442,15 @@ struct BoardStylePatchDto {
     std::optional<QString> arrowType;   // "straight"|"curved"|"elbow"
 };
 
+struct BoardImageCropDto {
+    double x = 0.0;
+    double y = 0.0;
+    double width = 0.0;
+    double height = 0.0;
+    double naturalWidth = 0.0;
+    double naturalHeight = 0.0;
+};
+
 struct BoardStyleSummaryDto {
     BoardStylePatchDto values;
     QStringList mixedFields;
@@ -459,6 +468,12 @@ struct BoardUiStateDto {
     bool gridEnabled = true;
     bool snapEnabled = true;
     QString cursorKind = QStringLiteral("default");
+    QStringList selectedIds;
+    std::optional<QString> selectedImageId;
+    std::optional<BoardImageCropDto> selectedImageCrop;
+    std::optional<QString> selectedElbowId;
+    QVector<quint64> selectedElbowInteriorSegments;
+    QVector<quint64> selectedElbowPinnedSegments;
 };
 
 struct BoardTextEditRequestDto {
@@ -488,8 +503,30 @@ struct BoardPointerSampleDto {
     quint8 clickCount = 1;
 };
 
+struct BoardMinimapItemDto {
+    QString id;
+    BoardRectDto bounds;
+    std::optional<QString> fillColor;
+    QString strokeColor;
+    bool isFrame = false;
+    bool isSelected = false;
+};
+
+struct BoardMinimapDto {
+    std::optional<BoardRectDto> sceneBounds;
+    std::optional<BoardRectDto> viewport;
+    QVector<BoardMinimapItemDto> items;
+};
+
+struct BoardSearchHitDto {
+    QString elementId;
+    QString snippet;
+    BoardRectDto bounds;
+    bool isFrame = false;
+};
+
 struct BoardCommandDto {
-    QString kind; // setTool|setToolLocked|selectAll|clearSelection|deleteSelection|duplicateSelection|groupSelection|ungroupSelection|bringForward|sendBackward|bringToFront|sendToBack|toggleLockSelection|toggleGrid|toggleSnap|setStyle|undo|redo|commitTextEdit|cancelTextEdit|insertImage
+    QString kind; // setTool|setToolLocked|selectAll|clearSelection|deleteSelection|duplicateSelection|groupSelection|ungroupSelection|bringForward|sendBackward|bringToFront|sendToBack|toggleLockSelection|toggleGrid|toggleSnap|setStyle|undo|redo|commitTextEdit|cancelTextEdit|insertImage|setImageCrop|pinElbowSegment
     QString tool;
     bool locked = false;
     BoardStylePatchDto patch;
@@ -501,6 +538,10 @@ struct BoardCommandDto {
     double imageY = 0.0;
     double imageWidth = 0.0;
     double imageHeight = 0.0;
+    bool hasCrop = false;
+    BoardImageCropDto crop;
+    quint64 segmentIndex = 0;
+    bool pinned = false;
 };
 
 struct BoardImageUploadDto {

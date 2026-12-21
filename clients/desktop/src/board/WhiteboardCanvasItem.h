@@ -23,6 +23,7 @@ class WhiteboardCanvasItem : public QQuickPaintedItem {
     Q_PROPERTY(bool contentOffscreen READ contentOffscreen NOTIFY cameraChanged)
     Q_PROPERTY(double leftInset READ leftInset WRITE setLeftInset NOTIFY insetsChanged)
     Q_PROPERTY(double topInset READ topInset WRITE setTopInset NOTIFY insetsChanged)
+    Q_PROPERTY(double bottomInset READ bottomInset WRITE setBottomInset NOTIFY insetsChanged)
 
 public:
     explicit WhiteboardCanvasItem(QQuickItem *parent = nullptr);
@@ -45,12 +46,15 @@ public:
     void setLeftInset(double inset);
     double topInset() const { return m_topInset; }
     void setTopInset(double inset);
+    double bottomInset() const { return m_bottomInset; }
+    void setBottomInset(double inset);
 
     Q_INVOKABLE void zoomIn();
     Q_INVOKABLE void zoomOut();
     Q_INVOKABLE void resetZoom();
     Q_INVOKABLE void zoomAroundPoint(double factor, double viewX, double viewY);
     Q_INVOKABLE void panBy(double dx, double dy);
+    Q_INVOKABLE void centerOnScenePoint(double sx, double sy);
     Q_INVOKABLE void fitRect(double x, double y, double width, double height, double paddingPx = 48.0);
     Q_INVOKABLE void fitToScene();
     Q_INVOKABLE QPointF sceneToView(double sx, double sy) const;
@@ -97,6 +101,7 @@ private:
     void paintSceneItems(QPainter &painter, const QRectF &visScene, bool lifted) const;
     void paintLaserTrails(QPainter &painter) const;
     void paintEditingChrome(QPainter &painter) const;
+    void paintFindHighlights(QPainter &painter) const;
     void paintFrameLabels(QPainter &painter) const;
     void paintCollaboratorCursors(QPainter &painter) const;
     void paintReactions(QPainter &painter) const;
@@ -109,6 +114,7 @@ private:
     double m_offsetY = 0.0;
     double m_leftInset = 0.0;
     double m_topInset = 0.0;
+    double m_bottomInset = 0.0;
     bool m_hasAutoFitted = false;
     bool m_userAdjustedCamera = false;
     bool m_dragging = false;
@@ -121,7 +127,75 @@ private:
     QTimer m_zoomHoverSyncTimer;
 };
 
-/// Registers `WhiteboardCanvasItem` under `Alkemio.Board 1.0` for QML.
+/// Native synchronous `QQuickPaintedItem` minimap overview (`WP-COLLAB-4b`).
+/// Click or drag smoothly pans the local camera via `navigateToScenePoint(sx, sy)` with zero FFI spam.
+class WhiteboardMinimapItem : public QQuickPaintedItem {
+    Q_OBJECT
+    Q_PROPERTY(QObject *docController READ docController WRITE setDocController NOTIFY docControllerChanged)
+    Q_PROPERTY(bool darkMode READ darkMode WRITE setDarkMode NOTIFY appearanceChanged)
+    Q_PROPERTY(double canvasOffsetX READ canvasOffsetX WRITE setCanvasOffsetX NOTIFY viewportChanged)
+    Q_PROPERTY(double canvasOffsetY READ canvasOffsetY WRITE setCanvasOffsetY NOTIFY viewportChanged)
+    Q_PROPERTY(double canvasZoom READ canvasZoom WRITE setCanvasZoom NOTIFY viewportChanged)
+    Q_PROPERTY(double canvasWidth READ canvasWidth WRITE setCanvasWidth NOTIFY viewportChanged)
+    Q_PROPERTY(double canvasHeight READ canvasHeight WRITE setCanvasHeight NOTIFY viewportChanged)
+
+public:
+    explicit WhiteboardMinimapItem(QQuickItem *parent = nullptr);
+
+    QObject *docController() const { return m_controller.data(); }
+    void setDocController(QObject *obj);
+
+    bool darkMode() const { return m_darkMode; }
+    void setDarkMode(bool dark);
+
+    double canvasOffsetX() const { return m_canvasOffsetX; }
+    void setCanvasOffsetX(double v);
+    double canvasOffsetY() const { return m_canvasOffsetY; }
+    void setCanvasOffsetY(double v);
+    double canvasZoom() const { return m_canvasZoom; }
+    void setCanvasZoom(double v);
+    double canvasWidth() const { return m_canvasWidth; }
+    void setCanvasWidth(double v);
+    double canvasHeight() const { return m_canvasHeight; }
+    void setCanvasHeight(double v);
+
+    void paint(QPainter *painter) override;
+
+signals:
+    void docControllerChanged();
+    void appearanceChanged();
+    void viewportChanged();
+    void navigateToScenePoint(double sx, double sy);
+
+protected:
+    void mousePressEvent(QMouseEvent *event) override;
+    void mouseMoveEvent(QMouseEvent *event) override;
+    void mouseReleaseEvent(QMouseEvent *event) override;
+    void mouseUngrabEvent() override;
+
+private:
+    struct Mapping {
+        QRectF worldBounds;
+        double scale = 1.0;
+        double padX = 0.0;
+        double padY = 0.0;
+        bool valid = false;
+    };
+    Mapping computeMapping() const;
+    void navigateForMinimapPos(const QPointF &pos, const Mapping &mapping);
+
+    QPointer<alkemio::bridge::WhiteboardDocumentController> m_controller;
+    bool m_darkMode = false;
+    double m_canvasOffsetX = 0.0;
+    double m_canvasOffsetY = 0.0;
+    double m_canvasZoom = 1.0;
+    double m_canvasWidth = 0.0;
+    double m_canvasHeight = 0.0;
+    bool m_dragging = false;
+    Mapping m_dragMapping;
+};
+
+/// Registers `WhiteboardCanvasItem` & `WhiteboardMinimapItem` under `Alkemio.Board 1.0` for QML.
 void registerBoardQmlTypes();
 
 } // namespace alkemio::board
