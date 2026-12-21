@@ -1,0 +1,183 @@
+package io.alkem.messenger.design
+
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.defaultMinSize
+import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import coil.compose.AsyncImage
+import io.alkem.messenger.R
+import uniffi.alkemio_ffi.FfiPresenceState
+import java.io.File
+import java.time.Instant
+import java.time.LocalDate
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
+
+@Composable
+fun AlkemioAppMark(
+    size: Dp = 72.dp,
+    cornerRadius: Dp = size * 0.24f,
+    modifier: Modifier = Modifier,
+) {
+    Image(
+        painter = painterResource(id = R.drawable.ic_alkemio_mark),
+        contentDescription = "Alkemio Messenger",
+        contentScale = ContentScale.Crop,
+        modifier = modifier
+            .size(size)
+            .clip(RoundedCornerShape(cornerRadius)),
+    )
+}
+
+@Composable
+fun ClarityAvatar(
+    monogram: String,
+    colorIndex: UByte,
+    size: Dp,
+    localImagePath: String? = null,
+    presence: FfiPresenceState? = null,
+    presenceBorderColor: Color = ClarityTheme.colors.surfaceCanvas,
+    modifier: Modifier = Modifier,
+) {
+    val bgColor = avatarPaletteColor(colorIndex)
+    val fontSize = (size.value * 0.37f).coerceIn(10f, 34f).sp
+
+    Box(modifier = modifier.size(size)) {
+        Box(
+            contentAlignment = Alignment.Center,
+            modifier = Modifier
+                .size(size)
+                .clip(CircleShape)
+                .background(bgColor),
+        ) {
+            Text(
+                text = monogram.ifBlank { "?" },
+                color = Color.White,
+                fontSize = fontSize,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+                softWrap = false,
+                overflow = TextOverflow.Clip,
+            )
+
+            if (!localImagePath.isNullOrBlank()) {
+                AsyncImage(
+                    model = File(localImagePath),
+                    contentDescription = null,
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier
+                        .size(size)
+                        .clip(CircleShape),
+                )
+            }
+        }
+
+        if (presence != null && presence != FfiPresenceState.OFFLINE) {
+            val dotColor = if (presence == FfiPresenceState.ONLINE) {
+                ClarityTheme.colors.success
+            } else {
+                ClarityTheme.colors.warning
+            }
+            val dotSize = if (size >= 48.dp) 13.dp else 11.dp
+            Box(
+                modifier = Modifier
+                    .align(Alignment.BottomEnd)
+                    .offset(x = 1.dp, y = 1.dp)
+                    .size(dotSize)
+                    .clip(CircleShape)
+                    .background(dotColor)
+                    .border(2.dp, presenceBorderColor, CircleShape),
+            )
+        }
+    }
+}
+
+@Composable
+fun ClarityCountBadge(
+    count: Int,
+    isMuted: Boolean = false,
+    modifier: Modifier = Modifier,
+) {
+    if (count <= 0) return
+    val colors = ClarityTheme.colors
+    val label = if (count > 99) "99+" else count.toString()
+    val bgColor = if (isMuted) colors.separator else colors.accent
+    val textColor = if (isMuted) colors.textSecondary else colors.textOnAccent
+
+    Box(
+        contentAlignment = Alignment.Center,
+        modifier = modifier
+            .defaultMinSize(minWidth = 20.dp, minHeight = 20.dp)
+            .clip(CircleShape)
+            .background(bgColor)
+            .padding(horizontal = 6.dp, vertical = 1.dp),
+    ) {
+        Text(
+            text = label,
+            style = ClarityTheme.typography.badge,
+            color = textColor,
+            maxLines = 1,
+        )
+    }
+}
+
+private val TIME_FMT: DateTimeFormatter = DateTimeFormatter.ofPattern("HH:mm")
+private val WEEKDAY_FMT: DateTimeFormatter = DateTimeFormatter.ofPattern("EEE")
+private val MONTH_DAY_FMT: DateTimeFormatter = DateTimeFormatter.ofPattern("MMM d")
+private val FULL_DATE_PILL_FMT: DateTimeFormatter = DateTimeFormatter.ofPattern("EEE, MMM d")
+
+fun formatCompactTimestamp(
+    timestampMs: Long,
+    zoneId: ZoneId = ZoneId.systemDefault(),
+    today: LocalDate = LocalDate.now(zoneId),
+): String {
+    val zoned = Instant.ofEpochMilli(timestampMs).atZone(zoneId)
+    val date = zoned.toLocalDate()
+    return when {
+        date == today -> TIME_FMT.format(zoned)
+        date == today.minusDays(1) -> "Yesterday"
+        date.isAfter(today.minusDays(7)) -> WEEKDAY_FMT.format(zoned)
+        else -> MONTH_DAY_FMT.format(zoned)
+    }
+}
+
+fun formatMessageTime(
+    timestampMs: Long,
+    zoneId: ZoneId = ZoneId.systemDefault(),
+): String {
+    val zoned = Instant.ofEpochMilli(timestampMs).atZone(zoneId)
+    return TIME_FMT.format(zoned)
+}
+
+fun formatDatePill(
+    timestampMs: Long,
+    zoneId: ZoneId = ZoneId.systemDefault(),
+    today: LocalDate = LocalDate.now(zoneId),
+): String {
+    val zoned = Instant.ofEpochMilli(timestampMs).atZone(zoneId)
+    val date = zoned.toLocalDate()
+    return when {
+        date == today -> "Today"
+        date == today.minusDays(1) -> "Yesterday"
+        else -> FULL_DATE_PILL_FMT.format(zoned)
+    }
+}
