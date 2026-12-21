@@ -572,7 +572,7 @@ public struct CallStageView: View {
             return AnyView(
                 VStack(spacing: 14) {
                     ZStack(alignment: .topLeading) {
-                        SwiftUIVideoView(track, layoutMode: screenShareFillMode ? .fill : .fit)
+                        SwiftUIVideoView(track, layoutMode: screenShareFillMode ? .fill : .fit, mirrorMode: .off)
                             .frame(maxWidth: .infinity, maxHeight: .infinity)
                             .background(Color.black)
                             .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
@@ -733,7 +733,11 @@ public struct CallStageView: View {
                 .fill(Color.white.opacity(0.06))
 
             if let track = participant.cameraVideoTrack {
-                SwiftUIVideoView(track, layoutMode: .fill)
+                SwiftUIVideoView(
+                    track,
+                    layoutMode: .fill,
+                    mirrorMode: Self.cameraMirrorMode(isLocal: participant.isLocal)
+                )
                     .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
             } else {
                 ZStack {
@@ -779,6 +783,20 @@ public struct CallStageView: View {
         .accessibilityLabel(
             participant.isMuted ? "\(displayName), muted" : displayName
         )
+    }
+
+    /// Returns the horizontal mirror mode for a participant's camera tile:
+    /// - Remote participants are never mirrored.
+    /// - On macOS, cameras report `AVCaptureDevice.Position.unspecified`, so `.auto` does not
+    ///   mirror; explicitly return `.mirror` for local self-view (matching FaceTime & client-web).
+    /// - On iOS/iPadOS, `.auto` mirrors the front camera and keeps the rear camera un-mirrored.
+    static func cameraMirrorMode(isLocal: Bool) -> VideoView.MirrorMode {
+        guard isLocal else { return .off }
+        #if os(macOS)
+        return .mirror
+        #else
+        return .auto
+        #endif
     }
 
     #if os(macOS)

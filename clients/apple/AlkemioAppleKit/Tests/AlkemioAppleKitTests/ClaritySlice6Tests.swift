@@ -519,4 +519,13 @@ final class ClaritySlice6Tests: XCTestCase {
             .denied
         )
     }
+
+    func testCameraMirrorModeMirrorsLocalMacSelfViewAndNeverMirrorsRemote() {
+        XCTAssertEqual(CallStageView.cameraMirrorMode(isLocal: false), .off)
+        #if os(macOS)
+        XCTAssertEqual(CallStageView.cameraMirrorMode(isLocal: true), .mirror)
+        #else
+        XCTAssertEqual(CallStageView.cameraMirrorMode(isLocal: true), .auto)
+        #endif
+    }
 }
