@@ -332,7 +332,7 @@ public final class MessengerStore {
     public var threadComposerText: String = ""
     public var roomMembers: [FfiRoomMember] = []
     private var roomMembersByActorId: [String: FfiRoomMember] = [:]
-    private var cachedMembersByRoom: [String: [FfiRoomMember]] = [:]
+    var cachedMembersByRoom: [String: [FfiRoomMember]] = [:]
     private var pendingMentionsByScope: [String: [SelectedMention]] = [:]
 
     public var hierarchyScope: FfiHierarchyScope?
@@ -5279,6 +5279,9 @@ public final class MessengerStore {
             let members = try await client.listMembers(roomUuid: roomId)
             guard self.sessionEpoch == capturedEpoch else { return }
             cachedMembersByRoom[roomId] = members
+            if activeCall?.roomId == roomId && !callParticipants.isEmpty {
+                callParticipants = enrichCallParticipants(callParticipants, roomId: roomId)
+            }
             guard self.roomSelectionEpoch == capturedSelection,
                   self.selectedRoomId == roomId
             else { return }
@@ -5370,9 +5373,100 @@ public final class MessengerStore {
         }
     }
 
+    /// Extracts the canonical lowercase actor UUID from a MatrixRTC / LiveKit participant identity
+    /// such as `@<actor_uuid>:alkem.io:<device>`, `@<actor_uuid>:alkem.io`, or `<actor_uuid>`.
+    public static func extractActorId(fromCallIdentity identity: String) -> String? {
+        let trimmed = identity.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let withoutAt = trimmed.hasPrefix("@") ? String(trimmed.dropFirst()) : trimmed
+        let localpart = withoutAt.split(separator: ":", maxSplits: 1, omittingEmptySubsequences: false).first
+            .map(String.init) ?? withoutAt
+        let normalized = localpart.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return normalized.isEmpty ? nil : normalized
+    }
+
+    func enrichCallParticipants(
+        _ participants: [CallParticipantState],
+        roomId: String? = nil
+    ) -> [CallParticipantState] {
+        let targetRoomId = roomId ?? activeCall?.roomId ?? selectedRoomId
+        let room: FfiRoomSummary? = targetRoomId.flatMap { id in
+            allJoinedRoomsById[id] ?? rooms.first(where: { $0.id == id }) ?? allNonArchivedRooms.first(where: { $0.id == id })
+        }
+        let cachedMembers: [FfiRoomMember] = targetRoomId.flatMap { cachedMembersByRoom[$0] } ?? []
+        let membersByActor: [String: FfiRoomMember] = Dictionary(
+            cachedMembers.map { ($0.actorId.lowercased(), $0) },
+            uniquingKeysWith: { _, latest in latest }
+        )
+
+        return participants.map { p in
+            if p.isLocal {
+                return CallParticipantState(
+                    id: p.id,
+                    name: p.name,
+                    isLocal: true,
+                    isSpeaking: p.isSpeaking,
+                    isMuted: p.isMuted,
+                    hasCamera: p.hasCamera,
+                    hasScreenShare: p.hasScreenShare,
+                    cameraVideoTrack: p.cameraVideoTrack,
+                    screenShareVideoTrack: p.screenShareVideoTrack,
+                    avatarMxc: p.avatarMxc ?? myProfile?.avatarMxcUri,
+                    avatarMonogram: p.avatarMonogram ?? myProfile?.avatarMonogram,
+                    avatarColorIndex: p.avatarColorIndex ?? myProfile?.avatarColorIndex
+                )
+            }
+
+            let actorId = Self.extractActorId(fromCallIdentity: p.id)
+            let member = actorId.flatMap { membersByActor[$0] ?? roomMembersByActorId[$0] }
+            let trimmedName = p.name.trimmingCharacters(in: .whitespacesAndNewlines)
+            let normalizedName = normalizeCallParticipantName(rawName: trimmedName, isLocal: false)
+            let needsResolution =
+                trimmedName.isEmpty
+                || trimmedName == p.id
+                || trimmedName.hasPrefix("@")
+                || trimmedName.lowercased() == actorId
+                || normalizedName == "Unknown person"
+
+            var resolvedName = trimmedName
+            var resolvedMxc = p.avatarMxc ?? member?.avatarMxc
+            if let memberName = member?.displayName?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !memberName.isEmpty,
+               needsResolution
+            {
+                resolvedName = memberName
+            } else if needsResolution, let room, room.kind == .direct {
+                let dmTitle = room.title.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !dmTitle.isEmpty {
+                    resolvedName = dmTitle
+                    if resolvedMxc == nil {
+                        resolvedMxc = room.avatarMxc
+                    }
+                }
+            }
+
+            let resolvedMonogram = p.avatarMonogram ?? UserFacingError.participantInitials(for: resolvedName)
+            let resolvedColorIndex = p.avatarColorIndex ?? ClarityAvatarPalette.colorIndex(for: actorId ?? p.id)
+            return CallParticipantState(
+                id: p.id,
+                name: resolvedName,
+                isLocal: false,
+                isSpeaking: p.isSpeaking,
+                isMuted: p.isMuted,
+                hasCamera: p.hasCamera,
+                hasScreenShare: p.hasScreenShare,
+                cameraVideoTrack: p.cameraVideoTrack,
+                screenShareVideoTrack: p.screenShareVideoTrack,
+                avatarMxc: resolvedMxc,
+                avatarMonogram: resolvedMonogram,
+                avatarColorIndex: resolvedColorIndex
+            )
+        }
+    }
+
     private func applyCallTransportSnapshot(_ snapshot: CallTransportSnapshot) {
         callConnectionState = snapshot.connectionState
-        callParticipants = snapshot.participants
+        callParticipants = enrichCallParticipants(snapshot.participants)
         // While joining/connecting an active call, preserve each source's independent pre-join
         // `isCallMicEnabled` / `isCallCameraEnabled` toggles instead of letting an idle/connecting
         // transport snapshot overwrite them.
@@ -5407,6 +5501,14 @@ public final class MessengerStore {
             ?? rooms.first(where: { $0.id == roomId })
             ?? allNonArchivedRooms.first(where: { $0.id == roomId })
         guard room?.isVirtualContributor != true else { return }
+
+        // Hydrate room members in the background if not already cached so remote LiveKit
+        // participant identities (`@<uuid>:server:<device>`) resolve to real display names & avatars.
+        if cachedMembersByRoom[roomId]?.isEmpty ?? true {
+            Task { @MainActor [weak self] in
+                await self?.loadMembers(for: roomId, silent: true)
+            }
+        }
 
         // Claim the next call-session epoch immediately so any in-flight older join knows it was
         // superseded and will NOT disconnect our transport or clobber our membership.

@@ -1,3 +1,4 @@
+import AVFoundation
 import AlkemioFFI
 import Foundation
 import XCTest
@@ -201,5 +202,209 @@ final class ClaritySlice6Tests: XCTestCase {
         )
         XCTAssertFalse(hits.isEmpty)
         XCTAssertEqual(hits.first?.insertLabel, "Marcus Chen")
+    }
+
+    func testLiveKitRemoteRawNameFallsBackWhenEmptyOrWhitespace() {
+        let identity = "@550e8400-e29b-41d4-a716-446655440000:alkem.io:dev1"
+        XCTAssertEqual(
+            LiveKitCallTransport.resolveRemoteRawName(name: "", fallbackIdentity: identity),
+            identity
+        )
+        XCTAssertEqual(
+            LiveKitCallTransport.resolveRemoteRawName(name: "   \n ", fallbackIdentity: identity),
+            identity
+        )
+        XCTAssertEqual(
+            LiveKitCallTransport.resolveRemoteRawName(name: nil, fallbackIdentity: identity),
+            identity
+        )
+        XCTAssertEqual(
+            LiveKitCallTransport.resolveRemoteRawName(name: "  Marcus Chen  ", fallbackIdentity: identity),
+            "Marcus Chen"
+        )
+    }
+
+    func testExtractActorIdFromCallIdentityFormats() {
+        XCTAssertEqual(
+            MessengerStore.extractActorId(
+                fromCallIdentity: "@550E8400-e29b-41d4-a716-446655440000:alkem.io:DEVICE123"
+            ),
+            "550e8400-e29b-41d4-a716-446655440000"
+        )
+        XCTAssertEqual(
+            MessengerStore.extractActorId(
+                fromCallIdentity: "@550e8400-e29b-41d4-a716-446655440000:alkem.io"
+            ),
+            "550e8400-e29b-41d4-a716-446655440000"
+        )
+        XCTAssertEqual(
+            MessengerStore.extractActorId(
+                fromCallIdentity: "550e8400-e29b-41d4-a716-446655440000"
+            ),
+            "550e8400-e29b-41d4-a716-446655440000"
+        )
+        XCTAssertNil(MessengerStore.extractActorId(fromCallIdentity: "   "))
+    }
+
+    func testEnrichCallParticipantsResolvesMemberDisplayNameAndDmTitleFallback() {
+        let store = makeStore()
+        let actorUuid = "550e8400-e29b-41d4-a716-446655440000"
+        let liveKitId = "@\(actorUuid):alkem.io:WEBDEV01"
+
+        // Case 1: Room member cached -> resolves `@<uuid>:alkem.io:<device>` & empty name to real member name + avatar.
+        store.cachedMembersByRoom["group-1"] = [
+            FfiRoomMember(
+                actorId: actorUuid,
+                matrixUserId: "@\(actorUuid):alkem.io",
+                displayName: "Elena Vance",
+                avatarMxc: "mxc://alkem.io/elena-avatar",
+                avatarMonogram: "EV",
+                avatarColorIndex: 3,
+                role: .member,
+                presence: .online
+            )
+        ]
+        let rawParticipants = [
+            CallParticipantState(
+                id: liveKitId,
+                name: "",
+                isLocal: false,
+                isSpeaking: false,
+                isMuted: false,
+                hasCamera: true,
+                hasScreenShare: false
+            ),
+            CallParticipantState(
+                id: liveKitId,
+                name: liveKitId,
+                isLocal: false,
+                isSpeaking: true,
+                isMuted: false,
+                hasCamera: false,
+                hasScreenShare: false
+            ),
+        ]
+        let enrichedFromMember = store.enrichCallParticipants(rawParticipants, roomId: "group-1")
+        XCTAssertEqual(enrichedFromMember.map(\.name), ["Elena Vance", "Elena Vance"])
+        XCTAssertEqual(enrichedFromMember.first?.avatarMxc, "mxc://alkem.io/elena-avatar")
+        XCTAssertEqual(
+            normalizeCallParticipantName(rawName: enrichedFromMember[0].name, isLocal: false),
+            "Elena Vance"
+        )
+
+        // Case 2: Members not yet loaded in a 1:1 DM -> falls back to DM room title & avatar instead of "Unknown person".
+        store.cachedMembersByRoom = [:]
+        store.rooms = [
+            FfiRoomSummary(
+                id: "dm-1",
+                matrixRoomId: "!dm1:alkem.io",
+                kind: .direct,
+                title: "Marcus Chen",
+                topic: nil,
+                avatarMxc: "mxc://alkem.io/marcus-dm",
+                avatarMonogram: "MC",
+                avatarColorIndex: 2,
+                unreadCount: 0,
+                highlightCount: 0,
+                lastMessageId: nil,
+                lastMessagePreview: nil,
+                lastMessageTsMs: nil,
+                typingActorIds: [],
+                typingNames: [],
+                isPinned: false,
+                isMuted: false,
+                isArchived: false,
+                isMarkedUnread: false,
+                draftText: nil,
+                peerPresence: .online,
+                fullyReadEventId: nil,
+                fullyReadUpToTsMs: nil,
+                peerReadEventId: nil,
+                peerReadUpToTsMs: nil,
+                directPeerId: actorUuid,
+                isVirtualContributor: false,
+                canEditInfo: false,
+                canInvite: false,
+                canKickBan: false,
+                canManageRoles: false,
+                canResetConversation: false,
+                activeCallId: nil,
+                activeCallParticipants: [],
+                activeCallMemberships: [],
+                folderIds: []
+            )
+        ]
+        let enrichedFromDm = store.enrichCallParticipants([rawParticipants[0]], roomId: "dm-1")
+        XCTAssertEqual(enrichedFromDm.first?.name, "Marcus Chen")
+        XCTAssertEqual(enrichedFromDm.first?.avatarMxc, "mxc://alkem.io/marcus-dm")
+    }
+
+    func testEnsureMediaPermissionPromptsAndThrowsOnDenied() async {
+        // Authorized passes immediately without prompting.
+        var prompted = false
+        do {
+            try await LiveKitCallTransport.ensureMediaPermission(
+                for: .video,
+                statusProvider: { _ in .authorized },
+                requestAccess: { _ in
+                    prompted = true
+                    return true
+                }
+            )
+            XCTAssertFalse(prompted)
+        } catch {
+            XCTFail("Expected .authorized to succeed, got \(error)")
+        }
+
+        // Denied throws CallMediaPermissionError.cameraDenied.
+        do {
+            try await LiveKitCallTransport.ensureMediaPermission(
+                for: .video,
+                statusProvider: { _ in .denied },
+                requestAccess: { _ in true }
+            )
+            XCTFail("Expected .denied to throw CallMediaPermissionError.cameraDenied")
+        } catch let err as CallMediaPermissionError {
+            XCTAssertEqual(err, .cameraDenied)
+            XCTAssertTrue(err.localizedDescription.contains("Camera"))
+        } catch {
+            XCTFail("Unexpected error: \(error)")
+        }
+
+        // Not determined prompts and throws .microphoneDenied when user declines.
+        prompted = false
+        do {
+            try await LiveKitCallTransport.ensureMediaPermission(
+                for: .audio,
+                statusProvider: { _ in .notDetermined },
+                requestAccess: { mediaType in
+                    prompted = (mediaType == .audio)
+                    return false
+                }
+            )
+            XCTFail("Expected declined .notDetermined to throw .microphoneDenied")
+        } catch let err as CallMediaPermissionError {
+            XCTAssertTrue(prompted)
+            XCTAssertEqual(err, .microphoneDenied)
+            XCTAssertTrue(err.localizedDescription.contains("Microphone"))
+        } catch {
+            XCTFail("Unexpected error: \(error)")
+        }
+
+        // Not determined prompts and succeeds when user grants access.
+        prompted = false
+        do {
+            try await LiveKitCallTransport.ensureMediaPermission(
+                for: .video,
+                statusProvider: { _ in .notDetermined },
+                requestAccess: { mediaType in
+                    prompted = (mediaType == .video)
+                    return true
+                }
+            )
+            XCTAssertTrue(prompted)
+        } catch {
+            XCTFail("Expected granted .notDetermined to succeed, got \(error)")
+        }
     }
 }

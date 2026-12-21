@@ -706,15 +706,15 @@ public struct CallStageView: View {
     private func avatarMonogramAndMxc(for participant: CallParticipantState) -> (monogram: String, mxc: String?, colorIndex: UInt8) {
         if participant.isLocal, let profile = store.myProfile {
             return (
-                monogram: profile.avatarMonogram,
-                mxc: profile.avatarMxcUri,
-                colorIndex: profile.avatarColorIndex
+                monogram: participant.avatarMonogram ?? profile.avatarMonogram,
+                mxc: participant.avatarMxc ?? profile.avatarMxcUri,
+                colorIndex: participant.avatarColorIndex ?? profile.avatarColorIndex
             )
         }
         return (
-            monogram: UserFacingError.participantInitials(for: participant.name),
-            mxc: nil,
-            colorIndex: ClarityAvatarPalette.colorIndex(for: participant.id)
+            monogram: participant.avatarMonogram ?? UserFacingError.participantInitials(for: participant.name),
+            mxc: participant.avatarMxc,
+            colorIndex: participant.avatarColorIndex ?? ClarityAvatarPalette.colorIndex(for: participant.id)
         )
     }
 

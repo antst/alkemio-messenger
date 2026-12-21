@@ -1,3 +1,4 @@
+import AVFoundation
 import Combine
 import Foundation
 import LiveKit
@@ -130,6 +131,30 @@ public struct CallAudioDevice: Identifiable, Equatable, Sendable {
     }
 }
 
+/// User-facing media capture permission error thrown when camera or microphone access is denied.
+public enum CallMediaPermissionError: LocalizedError, Equatable, Sendable {
+    case cameraDenied
+    case microphoneDenied
+
+    public var errorDescription: String? {
+        #if os(macOS)
+        switch self {
+        case .cameraDenied:
+            return "Camera access is turned off. Enable Camera for Alkemio Messenger in System Settings → Privacy & Security → Camera."
+        case .microphoneDenied:
+            return "Microphone access is turned off. Enable Microphone for Alkemio Messenger in System Settings → Privacy & Security → Microphone."
+        }
+        #else
+        switch self {
+        case .cameraDenied:
+            return "Camera access is turned off. Enable Camera for Alkemio Messenger in Settings → Privacy & Security → Camera."
+        case .microphoneDenied:
+            return "Microphone access is turned off. Enable Microphone for Alkemio Messenger in Settings → Privacy & Security → Microphone."
+        }
+        #endif
+    }
+}
+
 /// Renderable participant state for the Call Stage UI.
 public struct CallParticipantState: Identifiable, @unchecked Sendable {
     public let id: String
@@ -141,6 +166,9 @@ public struct CallParticipantState: Identifiable, @unchecked Sendable {
     public let hasScreenShare: Bool
     public let cameraVideoTrack: (any VideoTrack)?
     public let screenShareVideoTrack: (any VideoTrack)?
+    public let avatarMxc: String?
+    public let avatarMonogram: String?
+    public let avatarColorIndex: UInt8?
 
     public init(
         id: String,
@@ -151,7 +179,10 @@ public struct CallParticipantState: Identifiable, @unchecked Sendable {
         hasCamera: Bool,
         hasScreenShare: Bool,
         cameraVideoTrack: (any VideoTrack)? = nil,
-        screenShareVideoTrack: (any VideoTrack)? = nil
+        screenShareVideoTrack: (any VideoTrack)? = nil,
+        avatarMxc: String? = nil,
+        avatarMonogram: String? = nil,
+        avatarColorIndex: UInt8? = nil
     ) {
         self.id = id
         self.name = name
@@ -162,6 +193,9 @@ public struct CallParticipantState: Identifiable, @unchecked Sendable {
         self.hasScreenShare = hasScreenShare
         self.cameraVideoTrack = cameraVideoTrack
         self.screenShareVideoTrack = screenShareVideoTrack
+        self.avatarMxc = avatarMxc
+        self.avatarMonogram = avatarMonogram
+        self.avatarColorIndex = avatarColorIndex
     }
 }
 
@@ -1044,6 +1078,29 @@ public final class LiveKitCallTransport: NSObject, CallTransport {
     /// Creates & publishes (or unmutes) the local microphone track while retaining a direct
     /// handle in `pendingLocalTracks` + `pendingMicTrack` before `start()` / `publish(...)` so
     /// disable or retirement stops unpublished capture immediately even if publish signaling stalls.
+    /// Ensures macOS/iOS camera or microphone permission is granted before touching AVFoundation capture.
+    /// Explicitly prompts when `.notDetermined` and throws a clear `CallMediaPermissionError` on denial.
+    public static func ensureMediaPermission(
+        for mediaType: AVMediaType,
+        statusProvider: (AVMediaType) -> AVAuthorizationStatus = { AVCaptureDevice.authorizationStatus(for: $0) },
+        requestAccess: @escaping (AVMediaType) async -> Bool = { await AVCaptureDevice.requestAccess(for: $0) }
+    ) async throws {
+        let deniedError: CallMediaPermissionError = (mediaType == .video) ? .cameraDenied : .microphoneDenied
+        switch statusProvider(mediaType) {
+        case .authorized:
+            return
+        case .notDetermined:
+            let granted = await requestAccess(mediaType)
+            if !granted {
+                throw deniedError
+            }
+        case .denied, .restricted:
+            throw deniedError
+        @unknown default:
+            throw deniedError
+        }
+    }
+
     private func enableMicrophoneTrack(
         in room: Room,
         gen: UInt64,
@@ -1081,6 +1138,13 @@ public final class LiveKitCallTransport: NSObject, CallTransport {
             }
             return existing
         }
+        try await Self.ensureMediaPermission(for: .audio)
+        guard !Task.isCancelled,
+              self.transportGeneration == gen,
+              self.room === room,
+              self.micEpoch == myMicEpoch,
+              self.isMicDesired
+        else { return nil }
         let track = await LocalAudioTrack.createTrack()
         return try await publishTrackedAudio(track: track, in: room, gen: gen, myMicEpoch: myMicEpoch)
     }
@@ -1125,6 +1189,13 @@ public final class LiveKitCallTransport: NSObject, CallTransport {
             }
             return existing
         }
+        try await Self.ensureMediaPermission(for: .video)
+        guard !Task.isCancelled,
+              self.transportGeneration == gen,
+              self.room === room,
+              self.cameraEpoch == myCameraEpoch,
+              self.isCameraDesired
+        else { return nil }
         let track = await LocalVideoTrack.createCameraTrack()
         return try await publishTrackedVideo(track: track, in: room, gen: gen, myCameraEpoch: myCameraEpoch)
     }
@@ -1687,6 +1758,13 @@ public final class LiveKitCallTransport: NSObject, CallTransport {
         onSnapshotChanged?(snapshot)
     }
 
+    /// Resolves a LiveKit remote participant's raw display name, falling back to `fallbackIdentity`
+    /// when LiveKit supplies `nil` or an empty/whitespace string (common when JWTs omit `name`).
+    public static func resolveRemoteRawName(name: String?, fallbackIdentity: String) -> String {
+        let trimmed = name?.trimmingCharacters(in: .whitespacesAndNewlines)
+        return (trimmed?.isEmpty == false) ? trimmed! : fallbackIdentity
+    }
+
     private func buildParticipantStates() -> [CallParticipantState] {
         guard let room else { return [] }
         var result: [CallParticipantState] = []
@@ -1727,10 +1805,11 @@ public final class LiveKitCallTransport: NSObject, CallTransport {
                 .first(where: { $0.source == .microphone })?
                 .isMuted ?? true
             let remoteId = remote.identity?.stringValue ?? remote.sid?.stringValue ?? UUID().uuidString
+            let resolvedRawName = Self.resolveRemoteRawName(name: remote.name, fallbackIdentity: remoteId)
             result.append(
                 CallParticipantState(
                     id: remoteId,
-                    name: remote.name ?? remoteId,
+                    name: resolvedRawName,
                     isLocal: false,
                     isSpeaking: remote.isSpeaking,
                     isMuted: micMuted,
