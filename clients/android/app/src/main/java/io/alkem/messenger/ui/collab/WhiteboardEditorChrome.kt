@@ -158,7 +158,6 @@ internal fun BoardStatusBanner(
     onExportMyVersion: () -> Unit,
     onRetry: () -> Unit,
     onReloadSaved: () -> Unit,
-    onDiscardLocalEdits: () -> Unit,
     onOpenBrowser: () -> Unit,
     onClose: () -> Unit,
     onDismiss: () -> Unit,
@@ -214,18 +213,22 @@ internal fun BoardStatusBanner(
             CollabBanner.EDITS_NOT_SAVED,
             CollabBanner.SIZE_LIMIT,
             CollabBanner.CONTENT_REFUSED,
-            CollabBanner.ACCESS_CHANGED_WITH_LOCAL_EDITS,
             -> {
-                // WP-COLLAB-5a: ended unsaveable sessions require Export / Reload Saved / Discard
-                // rather than retry().
+                // WP-COLLAB-5a: reloadSaved() discards unsaveable local edits and reloads the live
+                // server snapshot (discardLocalEdits() alone ends the session -> used only on Discard and Close).
                 TextButton(onClick = onExportMyVersion) {
                     Text(ClarityStrings.docActionExportMine, style = type.caption.copy(fontWeight = FontWeight.SemiBold), color = colors.accent)
                 }
                 TextButton(onClick = onReloadSaved) {
                     Text(ClarityStrings.docActionReloadSaved, style = type.caption.copy(fontWeight = FontWeight.SemiBold), color = colors.accent)
                 }
-                TextButton(onClick = onDiscardLocalEdits) {
-                    Text(ClarityStrings.docActionDiscard, style = type.caption.copy(fontWeight = FontWeight.SemiBold), color = colors.danger)
+            }
+            CollabBanner.ACCESS_CHANGED_WITH_LOCAL_EDITS -> {
+                TextButton(onClick = onExportMyVersion) {
+                    Text(ClarityStrings.docActionExportMine, style = type.caption.copy(fontWeight = FontWeight.SemiBold), color = colors.accent)
+                }
+                TextButton(onClick = onReloadSaved) {
+                    Text(ClarityStrings.docActionDiscard, style = type.caption.copy(fontWeight = FontWeight.SemiBold), color = colors.accent)
                 }
             }
             CollabBanner.SINGLE_EDITOR -> {
@@ -515,6 +518,7 @@ internal fun FloatingBoardStyleInspector(
     fingerDrawEnabled: Boolean,
     selectedImageSize: Pair<Double, Double>? = null,
     onCommand: (BoardCommand) -> Unit,
+    onResetElbowPins: (elementId: String) -> Unit = {},
     onToggleFingerDraw: (Boolean) -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -732,17 +736,7 @@ internal fun FloatingBoardStyleInspector(
                 InspectorChip(
                     label = "Reset Pins",
                     isSelected = false,
-                    onClick = {
-                        for (segIdx in ui.selectedElbowPinnedSegments) {
-                            onCommand(
-                                BoardCommand.PinElbowSegment(
-                                    elementId = elbowId,
-                                    segmentIndex = segIdx,
-                                    pinned = false,
-                                ),
-                            )
-                        }
-                    },
+                    onClick = { onResetElbowPins(elbowId) },
                 )
             }
         }

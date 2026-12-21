@@ -636,7 +636,8 @@ class WhiteboardAkdlAndCameraTest {
         assertEquals(420.0, back.x, 1e-3)
         assertEquals(180.0, back.y, 1e-3)
 
-        // Drag-frozen projection ignores shifting live union bounds mid-drag -> zero runaway acceleration!
+        // Drag-frozen projection ignores shifting live union bounds mid-drag AND honors BoardCameraState's
+        // screenX = sceneX * zoom + offsetX sign convention at both zoom = 1.0 and zoom = 2.0!
         val drag = BoardMinimapDragController()
         drag.beginDrag(proj)
         val shiftedLiveProj = BoardMinimapProjection(
@@ -645,18 +646,30 @@ class WhiteboardAkdlAndCameraTest {
             heightPx = 112f,
             paddingPx = 8f,
         )
-        val baseCam = BoardCameraState(offsetX = 0.0, offsetY = 0.0, zoom = 1.0)
-        val panned = drag.cameraForDragPosition(
-            miniX = miniX,
-            miniY = miniY,
-            fallbackProjection = shiftedLiveProj,
-            currentCamera = baseCam,
-            viewportWidthPx = 400f,
-            viewportHeightPx = 200f,
-        )
-        // Center of viewport (offset + 200, offset + 100) lands at frozen scene point (420, 180), NOT shiftedLiveProj!
-        assertEquals(220.0, panned.offsetX, 1e-2)
-        assertEquals(80.0, panned.offsetY, 1e-2)
+        for (z in listOf(1.0, 2.0)) {
+            val baseCam = BoardCameraState(offsetX = 0.0, offsetY = 0.0, zoom = z)
+            val panned = drag.cameraForDragPosition(
+                miniX = miniX,
+                miniY = miniY,
+                fallbackProjection = shiftedLiveProj,
+                currentCamera = baseCam,
+                viewportWidthPx = 400f,
+                viewportHeightPx = 200f,
+            )
+            // Center of viewport (200, 100) MUST map back to the exact frozen scene point (420, 180)!
+            assertEquals(420.0, panned.screenToSceneX(200.0), 1e-2)
+            assertEquals(180.0, panned.screenToSceneY(100.0), 1e-2)
+            // Dragging right on the minimap shifts scene right under center (offsetX becomes more negative)
+            val pannedRight = drag.cameraForDragPosition(
+                miniX = miniX + 10f,
+                miniY = miniY,
+                fallbackProjection = shiftedLiveProj,
+                currentCamera = baseCam,
+                viewportWidthPx = 400f,
+                viewportHeightPx = 200f,
+            )
+            assertTrue(pannedRight.screenToSceneX(200.0) > panned.screenToSceneX(200.0))
+        }
         drag.endDrag()
         assertEquals(null, drag.frozenProjection)
 

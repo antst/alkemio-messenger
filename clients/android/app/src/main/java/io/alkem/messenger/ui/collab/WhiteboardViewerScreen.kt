@@ -1051,7 +1051,6 @@ fun WhiteboardViewerScreen(
             },
             onRetry = { store.boardRetry(board.documentId) },
             onReloadSaved = { store.boardReloadSaved(board.documentId) },
-            onDiscardLocalEdits = { store.boardDiscardLocalEdits(board.documentId) },
             onOpenBrowser = { safeBrowserUrl?.let { openSafeBrowserUrl(context, it) } },
             onClose = onClose,
             onDismiss = {
@@ -1151,6 +1150,7 @@ fun WhiteboardViewerScreen(
                         fingerDrawEnabled = board.fingerDrawEnabled,
                         selectedImageSize = selectedImageSize,
                         onCommand = { cmd -> store.boardCommand(board.documentId, cmd) },
+                        onResetElbowPins = { elbowId -> store.boardResetAllElbowPins(board.documentId, elbowId) },
                         onToggleFingerDraw = { enabled -> store.boardSetFingerDrawEnabled(board.documentId, enabled) },
                         modifier = Modifier
                             .align(Alignment.TopStart)

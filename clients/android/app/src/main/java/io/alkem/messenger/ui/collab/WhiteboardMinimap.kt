@@ -128,11 +128,11 @@ internal class BoardMinimapDragController {
     ): BoardCameraState {
         val proj = frozenProjection ?: fallbackProjection
         val targetScene = proj.miniToScene(miniX, miniY)
-        val halfVisibleW = viewportWidthPx.toDouble() / (2.0 * currentCamera.zoom.coerceAtLeast(1e-6))
-        val halfVisibleH = viewportHeightPx.toDouble() / (2.0 * currentCamera.zoom.coerceAtLeast(1e-6))
+        // BoardCameraState maps screenX = sceneX * zoom + offsetX, so centering targetScene at
+        // (viewportW / 2, viewportH / 2) sets offset = viewport / 2 - targetScene * zoom.
         return currentCamera.copy(
-            offsetX = targetScene.x - halfVisibleW,
-            offsetY = targetScene.y - halfVisibleH,
+            offsetX = viewportWidthPx.toDouble() * 0.5 - targetScene.x * currentCamera.zoom,
+            offsetY = viewportHeightPx.toDouble() * 0.5 - targetScene.y * currentCamera.zoom,
         )
     }
 

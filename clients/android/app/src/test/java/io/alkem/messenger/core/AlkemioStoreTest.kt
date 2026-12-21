@@ -2486,6 +2486,8 @@ class AlkemioStoreTest {
         val commands = mutableListOf<uniffi.alkemio_ffi.BoardCommand>()
         val recoveryLog = mutableListOf<String>()
         var nextUpserts = emptyList<uniffi.alkemio_ffi.BoardDrawItem>()
+        // Simulates Rust elbow re-indexing on unpin: [2, 4] -> [3] -> []
+        var pinnedElbowSegments: List<ULong> = listOf(2uL, 4uL)
 
         val advBoard = object : BoardSessionGateway {
             override fun sessionId(): String = "board-adv-1"
@@ -2515,6 +2517,26 @@ class AlkemioStoreTest {
                     cameraRequest = null,
                     effects = emptyList(),
                     assetRequests = emptyList(),
+                    ui = uniffi.alkemio_ffi.BoardUiState(
+                        tool = uniffi.alkemio_ffi.BoardTool.SELECT,
+                        toolLocked = false,
+                        selectionCount = 1uL,
+                        locked = false,
+                        grouped = false,
+                        style = uniffi.alkemio_ffi.BoardStyleSummary(
+                            io.alkem.messenger.ui.collab.emptyStylePatch(),
+                            emptyList(),
+                        ),
+                        canUndo = false,
+                        canRedo = false,
+                        gridEnabled = false,
+                        snapEnabled = false,
+                        cursorKind = uniffi.alkemio_ffi.BoardCursorKind.DEFAULT,
+                        selectedIds = listOf("el-elbow-1"),
+                        selectedElbowId = "el-elbow-1",
+                        selectedElbowInteriorSegments = listOf(2uL, 3uL, 4uL),
+                        selectedElbowPinnedSegments = pinnedElbowSegments,
+                    ),
                 )
             }
             override fun minimap(): uniffi.alkemio_ffi.BoardMinimap {
@@ -2546,6 +2568,14 @@ class AlkemioStoreTest {
             }
             override fun command(command: uniffi.alkemio_ffi.BoardCommand) {
                 commands.add(command)
+                if (command is uniffi.alkemio_ffi.BoardCommand.PinElbowSegment && !command.pinned) {
+                    // Simulate Rust rerouting and shifting remaining pin index [2, 4] -> [3] -> []
+                    pinnedElbowSegments = when {
+                        pinnedElbowSegments == listOf(2uL, 4uL) && command.segmentIndex == 2uL -> listOf(3uL)
+                        pinnedElbowSegments == listOf(3uL) && command.segmentIndex == 3uL -> emptyList()
+                        else -> pinnedElbowSegments.filterNot { it == command.segmentIndex }
+                    }
+                }
             }
             override fun discardLocalEdits() {
                 recoveryLog.add("DISCARD_LOCAL_EDITS")
@@ -2648,16 +2678,22 @@ class AlkemioStoreTest {
         store.boardSetFindVisible("doc-adv", false)
         assertTrue(store.uiState.value.openBoards["doc-adv"]?.findHits.orEmpty().isEmpty())
 
-        // 3. SetImageCrop + multi-pin PinElbowSegment
+        // 3. SetImageCrop + re-index-safe multi-pin boardResetAllElbowPins ([2, 4] -> [3] -> [])
         val crop = uniffi.alkemio_ffi.BoardImageCrop(10.0, 10.0, 80.0, 80.0, 100.0, 100.0)
         store.boardCommand("doc-adv", uniffi.alkemio_ffi.BoardCommand.SetImageCrop("el-img-1", crop))
         store.boardCommand("doc-adv", uniffi.alkemio_ffi.BoardCommand.SetImageCrop("el-img-1", null))
-        store.boardCommand("doc-adv", uniffi.alkemio_ffi.BoardCommand.PinElbowSegment("el-elbow-1", 2uL, true))
-        store.boardCommand("doc-adv", uniffi.alkemio_ffi.BoardCommand.PinElbowSegment("el-elbow-1", 3uL, true))
-        store.boardCommand("doc-adv", uniffi.alkemio_ffi.BoardCommand.PinElbowSegment("el-elbow-1", 2uL, false))
-        store.boardCommand("doc-adv", uniffi.alkemio_ffi.BoardCommand.PinElbowSegment("el-elbow-1", 3uL, false))
+        store.boardResetAllElbowPins("doc-adv", "el-elbow-1")
         advanceUntilIdle()
-        assertEquals(6, commands.size)
+        assertEquals(
+            listOf(
+                uniffi.alkemio_ffi.BoardCommand.SetImageCrop("el-img-1", crop),
+                uniffi.alkemio_ffi.BoardCommand.SetImageCrop("el-img-1", null),
+                uniffi.alkemio_ffi.BoardCommand.PinElbowSegment("el-elbow-1", 2uL, false),
+                uniffi.alkemio_ffi.BoardCommand.PinElbowSegment("el-elbow-1", 3uL, false),
+            ),
+            commands,
+        )
+        assertTrue(store.uiState.value.openBoards["doc-adv"]?.ui?.selectedElbowPinnedSegments.orEmpty().isEmpty())
 
         // 4. Real recovery: reloadSaved() + discardLocalEdits() flushed strictly before closeWindow()
         store.boardReloadSaved("doc-adv")

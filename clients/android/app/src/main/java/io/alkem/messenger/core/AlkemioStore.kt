@@ -3851,6 +3851,7 @@ class AlkemioStore(
         data class SendReaction(val emoji: String, val x: Double, val y: Double) : BoardMutation
         data class StartTimer(val durationSecs: UInt) : BoardMutation
         data object CancelTimer : BoardMutation
+        data class ResetAllElbowPins(val elementId: String) : BoardMutation
         data object DiscardLocalEdits : BoardMutation
         data object ReloadSaved : BoardMutation
     }
@@ -5161,6 +5162,47 @@ class AlkemioStore(
                                 executedAny = true
                             }
                         }
+                        is BoardMutation.ResetAllElbowPins -> {
+                            if (!isClosing) {
+                                val startPins = _uiState.value.openBoards[documentId]
+                                    ?.ui
+                                    ?.selectedElbowPinnedSegments
+                                    .orEmpty()
+                                val maxPasses = startPins.size.coerceAtLeast(1)
+                                var curPins = startPins
+                                var failed = false
+                                for (pass in 0 until maxPasses) {
+                                    val nextIdx = curPins.firstOrNull() ?: break
+                                    val res = withContext(ioDispatcher) {
+                                        runCatching {
+                                            session.command(
+                                                BoardCommand.PinElbowSegment(
+                                                    elementId = first.elementId,
+                                                    segmentIndex = nextIdx,
+                                                    pinned = false,
+                                                ),
+                                            )
+                                        }
+                                    }
+                                    if (res.isFailure) {
+                                        failed = true
+                                        break
+                                    }
+                                    // Pull fresh Rust frame after each unpin because Rust reroutes and
+                                    // re-indexes remaining pinned segments on every unpin.
+                                    pullBoardFrame(documentId)
+                                    val latestUi = _uiState.value.openBoards[documentId]?.ui
+                                    if (latestUi?.selectedElbowId != first.elementId) break
+                                    curPins = latestUi.selectedElbowPinnedSegments
+                                }
+                                if (failed) {
+                                    updateBoardState(documentId) {
+                                        it.copy(statusMessage = ClarityStrings.docBannerChangeRefused)
+                                    }
+                                }
+                                executedAny = true
+                            }
+                        }
                         BoardMutation.DiscardLocalEdits -> {
                             val res = withContext(ioDispatcher) {
                                 runCatching { session.discardLocalEdits() }
@@ -5557,6 +5599,19 @@ class AlkemioStore(
                 cameraRequestNonce = st.cameraRequestNonce + 1L,
             )
         }
+    }
+
+    fun boardResetAllElbowPins(documentId: String, elementId: String) {
+        if (_uiState.value.isDemoMode) {
+            updateBoardState(documentId) { st ->
+                val ui = st.ui ?: return@updateBoardState st
+                if (ui.selectedElbowId != elementId) return@updateBoardState st
+                st.copy(ui = ui.copy(selectedElbowPinnedSegments = emptyList()))
+            }
+            return
+        }
+        if (!openBoardSessions.containsKey(documentId)) return
+        enqueueBoardMutation(documentId, BoardMutation.ResetAllElbowPins(elementId))
     }
 
     fun boardDiscardLocalEdits(documentId: String) {
