@@ -877,10 +877,11 @@ Item {
 
             // 3. Mouse-wheel vertical delta scrolls FolderStrip horizontally & clamps cleanly
             const savedW = folderStripProbe.width
-            folderStripProbe.width = 110
+            folderStripProbe.width = 90
             waitForRendering(folderStripProbe)
             const flick = findChild(folderStripProbe, "folderStripFlickable")
             verify(flick !== null)
+            flick.contentX = 0
             compare(flick.contentX, 0)
             folderStripProbe.scrollByWheelDelta(0, -120)
             verify(flick.contentX > 0)

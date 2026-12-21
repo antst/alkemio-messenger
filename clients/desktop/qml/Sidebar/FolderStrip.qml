@@ -117,6 +117,7 @@ Item {
                 objectName: "folderStripFlickable"
                 anchors.fill: parent
                 contentWidth: folderRow.implicitWidth + ClarityTokens.space_s16
+                contentHeight: height
                 clip: true
                 flickableDirection: Flickable.HorizontalFlick
 
