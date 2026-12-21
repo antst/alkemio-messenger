@@ -389,18 +389,15 @@ fun TimelinePane(
         longPressedItem = null
     }
 
-    // Jump to searched/replied message (re-fires as paginated history loads the target into turns)
-    LaunchedEffect(uiState.jumpToMessageNonce, turns.size) {
-        val targetId = uiState.jumpToMessageId ?: return@LaunchedEffect
+    // Jump to searched/replied message: start highlight clear timeout ONLY after scrolling the
+    // loaded target into view (never clear jumpToMessageId while history is still paging!)
+    LaunchedEffect(uiState.jumpToMessageNonce, uiState.isJumpingToMessage, turns.size) {
+        if (uiState.isJumpingToMessage) return@LaunchedEffect
+        val targetId = uiState.jumpToMessageId ?: uiState.highlightedMessageId ?: return@LaunchedEffect
         val turnIdx = turns.indexOfFirst { turn -> turn.items.any { it.id == targetId } }
         if (turnIdx >= 0) {
             listState.animateScrollToItem(turnIdx)
         }
-    }
-
-    // Always clear highlight after timeout so it never sticks permanently if target isn't found
-    LaunchedEffect(uiState.highlightedMessageId, uiState.jumpToMessageNonce) {
-        if (uiState.highlightedMessageId == null) return@LaunchedEffect
         delay(2000L)
         onClearHighlightedMessage()
     }
@@ -1930,7 +1927,8 @@ private fun ComposerBar(
     val mentionQuery = remember(text) { extractTrailingMentionQuery(text) }
     val mentionMatches = remember(mentionQuery, roomMembers) {
         val q = mentionQuery?.second?.lowercase() ?: return@remember emptyList<MentionCandidate>()
-        val nameCounts = roomMembers
+        val uniqueMembers = roomMembers.distinctBy { it.actorId }
+        val nameCounts = uniqueMembers
             .mapNotNull { it.displayName?.trim()?.lowercase()?.takeIf { n -> n.isNotEmpty() } }
             .groupingBy { it }
             .eachCount()
@@ -1938,7 +1936,7 @@ private fun ComposerBar(
             if ("everyone".contains(q)) {
                 add(MentionCandidate(actorId = null, displayName = "everyone", disambiguator = null))
             }
-            roomMembers.forEach { m ->
+            uniqueMembers.forEach { m ->
                 val name = m.displayName?.trim()?.takeIf { it.isNotBlank() } ?: return@forEach
                 if (q.isEmpty() || name.lowercase().contains(q) || m.matrixUserId.lowercase().contains(q)) {
                     val isDuplicate = (nameCounts[name.lowercase()] ?: 0) > 1

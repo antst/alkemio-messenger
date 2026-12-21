@@ -41,8 +41,8 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -66,8 +66,7 @@ import io.alkem.messenger.design.ClarityStrings
 import io.alkem.messenger.design.ClarityTheme
 import io.alkem.messenger.platform.AudioPlaybackState
 import io.alkem.messenger.platform.MediaFileHelper
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.withContext
+import kotlinx.coroutines.launch
 import uniffi.alkemio_ffi.FfiReactionSender
 import uniffi.alkemio_ffi.FfiRoomSummary
 import uniffi.alkemio_ffi.FfiTimelineItem
@@ -75,9 +74,9 @@ import uniffi.alkemio_ffi.FfiUrlPreview
 import java.io.File
 
 /**
- * Controls local image decoding strategy. Production ALWAYS decodes off the main thread via
- * `Dispatchers.IO` / Coil; Robolectric visual-QA tests may opt into synchronous local decode so
- * single-frame headless Skia screenshots are deterministic.
+ * Controls local image decoding strategy. Production ALWAYS uses a single async loader (Coil
+ * [AsyncImage]) so thumbnails never decode twice or flicker; Robolectric visual-QA tests may opt
+ * into synchronous local decode so single-frame headless Skia screenshots are deterministic.
  */
 object LocalImageDecodePolicy {
     @Volatile
@@ -85,22 +84,14 @@ object LocalImageDecodePolicy {
 }
 
 @Composable
-fun rememberDecodedLocalImage(
+fun rememberTestOnlySyncDecodedImage(
     localPath: String?,
     maxDimPx: Int,
 ): ImageBitmap? {
-    if (localPath.isNullOrBlank()) return null
-    if (LocalImageDecodePolicy.allowSynchronousDecodeForTests) {
-        return remember(localPath, maxDimPx) {
-            decodeSampledBitmap(localPath, maxDimPx)?.asImageBitmap()
-        }
+    if (localPath.isNullOrBlank() || !LocalImageDecodePolicy.allowSynchronousDecodeForTests) return null
+    return remember(localPath, maxDimPx) {
+        decodeSampledBitmap(localPath, maxDimPx)?.asImageBitmap()
     }
-    val decoded by produceState<ImageBitmap?>(initialValue = null, key1 = localPath, key2 = maxDimPx) {
-        value = withContext(Dispatchers.IO) {
-            decodeSampledBitmap(localPath, maxDimPx)?.asImageBitmap()
-        }
-    }
-    return decoded
 }
 
 @Composable
@@ -134,10 +125,10 @@ fun InlineImageCard(
             .border(1.dp, colors.separator, shape)
             .clickable(onClick = onOpenLightbox),
     ) {
-        val decodedBitmap = rememberDecodedLocalImage(localPath = localPath, maxDimPx = 1024)
-        if (decodedBitmap != null) {
+        val testSyncBitmap = rememberTestOnlySyncDecodedImage(localPath = localPath, maxDimPx = 1024)
+        if (testSyncBitmap != null) {
             Image(
-                bitmap = decodedBitmap,
+                bitmap = testSyncBitmap,
                 contentDescription = item.mediaFilename ?: "Image attachment",
                 contentScale = ContentScale.Crop,
                 modifier = Modifier.fillMaxWidth().height(200.dp),
@@ -205,6 +196,7 @@ fun InlineFileCard(
     val colors = ClarityTheme.colors
     val type = ClarityTheme.typography
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     val shape = RoundedCornerShape(ClarityRadius.r10.dp)
     val cardBg = if (isInsideOwnPanel) colors.surfaceCanvas else colors.surfaceRaised
 
@@ -218,8 +210,11 @@ fun InlineFileCard(
             .background(cardBg)
             .border(1.dp, colors.separator, shape)
             .clickable {
-                if (!localPath.isNullOrBlank() && File(localPath).exists()) {
-                    MediaFileHelper.shareFile(context, File(localPath), item.mediaMimeType ?: "*/*")
+                if (!localPath.isNullOrBlank()) {
+                    scope.launch {
+                        val shared = MediaFileHelper.shareFile(context, File(localPath), item.mediaMimeType ?: "*/*")
+                        if (!shared) onRequestMedia()
+                    }
                 } else {
                     onRequestMedia()
                 }

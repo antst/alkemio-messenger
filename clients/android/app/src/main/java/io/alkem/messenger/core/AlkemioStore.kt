@@ -2,6 +2,7 @@ package io.alkem.messenger.core
 
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import io.alkem.messenger.design.ClarityStrings
 import io.alkem.messenger.platform.MediaFileHelper
 import io.alkem.messenger.platform.OAuthAuthorizer
 import io.alkem.messenger.platform.OAuthError
@@ -159,11 +160,13 @@ data class AlkemioUiState(
     val threadReplies: List<FfiTimelineItem> = emptyList(),
     val threadComposerText: String = "",
     val isLoadingThread: Boolean = false,
+    val isSendingThreadReply: Boolean = false,
     val roomSearchQuery: String = "",
     val roomSearchHits: List<FfiSearchHit> = emptyList(),
     val isSearchingRoom: Boolean = false,
     val highlightedMessageId: String? = null,
     val jumpToMessageId: String? = null,
+    val isJumpingToMessage: Boolean = false,
     val jumpToMessageNonce: Long = 0L,
     val quickSwitcherResults: List<FfiQuickSwitcherItem> = emptyList(),
     val directorySearchResults: List<FfiUserDirectoryEntry> = emptyList(),
@@ -365,6 +368,8 @@ class AlkemioStore(
     private var quickSwitcherJob: Job? = null
     private var directorySearchJob: Job? = null
     private var jumpLoadJob: Job? = null
+    @Volatile
+    private var activeTimelineLimit: UInt = DEFAULT_TIMELINE_LIMIT
     private val roomSearchSeq = AtomicLong(0L)
     private val quickSwitcherSeq = AtomicLong(0L)
     private val directorySearchSeq = AtomicLong(0L)
@@ -838,6 +843,7 @@ class AlkemioStore(
         if (previousRoomId != roomId) {
             roomSearchJob?.cancel()
             jumpLoadJob?.cancel()
+            activeTimelineLimit = DEFAULT_TIMELINE_LIMIT
             roomSearchSeq.incrementAndGet()
         }
 
@@ -863,11 +869,13 @@ class AlkemioStore(
                 threadReplies = emptyList(),
                 threadComposerText = "",
                 isLoadingThread = false,
+                isSendingThreadReply = false,
                 roomSearchQuery = "",
                 roomSearchHits = emptyList(),
                 isSearchingRoom = false,
                 highlightedMessageId = null,
                 jumpToMessageId = null,
+                isJumpingToMessage = false,
                 errorBanner = null,
             )
         }
@@ -920,6 +928,7 @@ class AlkemioStore(
         val discardedAttachments = if (!state.isDemoMode) state.stagedAttachments else emptyList()
         roomSearchJob?.cancel()
         jumpLoadJob?.cancel()
+        activeTimelineLimit = DEFAULT_TIMELINE_LIMIT
         roomSearchSeq.incrementAndGet()
         _uiState.update {
             it.copy(
@@ -933,11 +942,13 @@ class AlkemioStore(
                 threadReplies = emptyList(),
                 threadComposerText = "",
                 isLoadingThread = false,
+                isSendingThreadReply = false,
                 roomSearchQuery = "",
                 roomSearchHits = emptyList(),
                 isSearchingRoom = false,
                 highlightedMessageId = null,
                 jumpToMessageId = null,
+                isJumpingToMessage = false,
                 inspectorMode = InspectorMode.None,
             )
         }
@@ -1468,6 +1479,7 @@ class AlkemioStore(
                 threadComposerText = "",
                 inspectorMode = InspectorMode.Thread(rootItem.id),
                 isLoadingThread = !it.isDemoMode,
+                isSendingThreadReply = false,
             )
         }
         if (_uiState.value.isDemoMode) {
@@ -1527,6 +1539,7 @@ class AlkemioStore(
 
     fun sendThreadReply() {
         val state = _uiState.value
+        if (state.isSendingThreadReply) return
         val root = state.activeThreadRoot ?: return
         val sentText = state.threadComposerText
         val plain = sentText.trim()
@@ -1577,36 +1590,43 @@ class AlkemioStore(
         val epoch = sessionEpoch.get()
         val targetRoomId = root.roomId
         val targetRootId = root.id
+        _uiState.update { it.copy(isSendingThreadReply = true) }
         viewModelScope.launch {
-            val sendResult = runCatching {
-                withContext(ioDispatcher) {
-                    gw.sendTextMessage(roomUuid = targetRoomId, plain = plain, threadRootUuid = targetRootId)
-                }
-            }
-            if (sendResult.isFailure) {
-                if (sessionEpoch.get() == epoch) {
-                    _uiState.update {
-                        it.copy(errorBanner = UserFacingError.message(sendResult.exceptionOrNull()!!))
+            try {
+                val sendResult = runCatching {
+                    withContext(ioDispatcher) {
+                        gw.sendTextMessage(roomUuid = targetRoomId, plain = plain, threadRootUuid = targetRootId)
                     }
                 }
-                return@launch
-            }
-            withContext(ioDispatcher) { runCatching { gw.clearThreadDraft(targetRoomId, targetRootId) } }
-            val fresh = withContext(ioDispatcher) {
-                runCatching { gw.cachedThread(targetRoomId, targetRootId, 60u) }.getOrDefault(emptyList())
-            }
-            if (sessionEpoch.get() == epoch &&
-                _uiState.value.selectedRoomId == targetRoomId &&
-                _uiState.value.activeThreadRoot?.id == targetRootId
-            ) {
-                _uiState.update { cur ->
-                    cur.copy(
-                        threadComposerText = if (cur.threadComposerText == sentText) "" else cur.threadComposerText,
-                        threadReplies = fresh,
-                    )
+                if (sendResult.isFailure) {
+                    if (sessionEpoch.get() == epoch) {
+                        _uiState.update {
+                            it.copy(errorBanner = UserFacingError.message(sendResult.exceptionOrNull()!!))
+                        }
+                    }
+                    return@launch
+                }
+                withContext(ioDispatcher) { runCatching { gw.clearThreadDraft(targetRoomId, targetRootId) } }
+                val fresh = withContext(ioDispatcher) {
+                    runCatching { gw.cachedThread(targetRoomId, targetRootId, 60u) }.getOrDefault(emptyList())
+                }
+                if (sessionEpoch.get() == epoch &&
+                    _uiState.value.selectedRoomId == targetRoomId &&
+                    _uiState.value.activeThreadRoot?.id == targetRootId
+                ) {
+                    _uiState.update { cur ->
+                        cur.copy(
+                            threadComposerText = if (cur.threadComposerText == sentText) "" else cur.threadComposerText,
+                            threadReplies = fresh,
+                        )
+                    }
+                }
+                refreshTimelineFromCache(targetRoomId)
+            } finally {
+                if (sessionEpoch.get() == epoch) {
+                    _uiState.update { it.copy(isSendingThreadReply = false) }
                 }
             }
-            refreshTimelineFromCache(targetRoomId)
         }
     }
 
@@ -1654,49 +1674,102 @@ class AlkemioStore(
     fun jumpToMessage(messageId: String) {
         jumpLoadJob?.cancel()
         val state = _uiState.value
+        val roomId = state.selectedRoomId ?: return
+        val alreadyLoaded = state.timeline.any { it.id == messageId }
+        if (alreadyLoaded) {
+            _uiState.update {
+                it.copy(
+                    highlightedMessageId = messageId,
+                    jumpToMessageId = messageId,
+                    isJumpingToMessage = false,
+                    jumpToMessageNonce = it.jumpToMessageNonce + 1L,
+                )
+            }
+            return
+        }
+        if (state.isDemoMode) {
+            _uiState.update {
+                it.copy(
+                    highlightedMessageId = null,
+                    jumpToMessageId = null,
+                    isJumpingToMessage = false,
+                    errorBanner = ClarityStrings.errorNotFound,
+                )
+            }
+            return
+        }
+
+        val gw = currentClient() ?: return
+        val epoch = sessionEpoch.get()
         _uiState.update {
             it.copy(
                 highlightedMessageId = messageId,
                 jumpToMessageId = messageId,
+                isJumpingToMessage = true,
                 jumpToMessageNonce = it.jumpToMessageNonce + 1L,
             )
         }
-        val roomId = state.selectedRoomId ?: return
-        if (state.isDemoMode || state.timeline.any { it.id == messageId }) return
 
-        val gw = currentClient() ?: return
-        val epoch = sessionEpoch.get()
         jumpLoadJob = viewModelScope.launch {
             var nextToken: String? = null
-            var limit = 160u
-            for (step in 0 until 5) {
+            val seenTokens = mutableSetOf<String>()
+            var limit = maxOf(activeTimelineLimit, DEFAULT_TIMELINE_LIMIT) + TIMELINE_PAGE_STEP
+            var prevCount = state.timeline.size
+            var prevOldestTs = state.timeline.firstOrNull()?.timestampMs
+            while (true) {
                 if (sessionEpoch.get() != epoch || _uiState.value.selectedRoomId != roomId) return@launch
                 val page = withContext(ioDispatcher) {
-                    runCatching { gw.fetchRoomHistory(roomId, nextToken, 80u) }.getOrNull()
+                    runCatching { gw.fetchRoomHistory(roomId, nextToken, TIMELINE_PAGE_STEP) }.getOrNull()
                 }
                 val loaded = withContext(ioDispatcher) {
                     runCatching { gw.cachedTimeline(roomId, null, limit) }.getOrDefault(emptyList())
                 }
                 if (sessionEpoch.get() != epoch || _uiState.value.selectedRoomId != roomId) return@launch
+                if (loaded.size > activeTimelineLimit.toInt()) {
+                    activeTimelineLimit = limit
+                }
                 val found = loaded.any { it.id == messageId }
                 if (loaded.isNotEmpty()) {
                     _uiState.update { cur ->
                         cur.copy(
                             timeline = loaded,
+                            isJumpingToMessage = !found,
                             jumpToMessageNonce = if (found) cur.jumpToMessageNonce + 1L else cur.jumpToMessageNonce,
                         )
                     }
                 }
-                if (found) return@launch
-                nextToken = page?.nextBatch
-                if (nextToken.isNullOrBlank()) return@launch
-                limit += 80u
+                if (found) {
+                    activeTimelineLimit = maxOf(activeTimelineLimit, limit)
+                    return@launch
+                }
+                val nextBatch = page?.nextBatch
+                val oldestTs = loaded.firstOrNull()?.timestampMs
+                val advanced = loaded.size > prevCount || (oldestTs != null && oldestTs != prevOldestTs)
+                if (page == null ||
+                    nextBatch.isNullOrBlank() ||
+                    !seenTokens.add(nextBatch) ||
+                    (page.items.isEmpty() && !advanced)
+                ) {
+                    _uiState.update { cur ->
+                        cur.copy(
+                            highlightedMessageId = null,
+                            jumpToMessageId = null,
+                            isJumpingToMessage = false,
+                            errorBanner = ClarityStrings.errorNotFound,
+                        )
+                    }
+                    return@launch
+                }
+                nextToken = nextBatch
+                prevCount = loaded.size
+                prevOldestTs = oldestTs
+                limit += TIMELINE_PAGE_STEP
             }
         }
     }
 
     fun clearHighlightedMessage() {
-        _uiState.update { it.copy(highlightedMessageId = null, jumpToMessageId = null) }
+        _uiState.update { it.copy(highlightedMessageId = null, jumpToMessageId = null, isJumpingToMessage = false) }
     }
 
     fun searchQuickSwitcher(query: String) {
@@ -2433,7 +2506,7 @@ class AlkemioStore(
                     val gw = currentClient() ?: break
                     val epoch = sessionEpoch.get()
                     val items = withContext(ioDispatcher) {
-                        runCatching { gw.cachedTimeline(target, null, 80u) }.getOrDefault(emptyList())
+                        runCatching { gw.cachedTimeline(target, null, activeTimelineLimit) }.getOrDefault(emptyList())
                     }
                     if (sessionEpoch.get() == epoch && _uiState.value.selectedRoomId == target) {
                         _uiState.update { it.copy(timeline = items) }
@@ -2516,4 +2589,9 @@ class AlkemioStore(
         val files: List<FfiSharedContentItem>,
         val links: List<FfiSharedContentItem>,
     )
+
+    private companion object {
+        const val DEFAULT_TIMELINE_LIMIT: UInt = 80u
+        const val TIMELINE_PAGE_STEP: UInt = 80u
+    }
 }

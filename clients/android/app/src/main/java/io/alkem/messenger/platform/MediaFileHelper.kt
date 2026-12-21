@@ -139,21 +139,30 @@ object MediaFileHelper {
         }
     }
 
-    fun shareFile(context: Context, localFile: File, mimeType: String) {
-        if (!localFile.exists()) return
-        runCatching {
-            val shareable = ensureInShareableCacheDir(context, localFile)
-            val contentUri = FileProvider.getUriForFile(
-                context,
-                "${context.packageName}.fileprovider",
-                shareable,
-            )
-            val intent = Intent(Intent.ACTION_SEND).apply {
-                type = mimeType.ifBlank { "*/*" }
-                putExtra(Intent.EXTRA_STREAM, contentUri)
-                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-            }
-            context.startActivity(Intent.createChooser(intent, ClarityStrings.mediaShare))
+    /**
+     * Stages the file into `shared_exports/` on [Dispatchers.IO] when needed, then launches the
+     * Android share sheet on [Dispatchers.Main]. Returns `false` if the source file does not exist.
+     */
+    suspend fun shareFile(context: Context, localFile: File, mimeType: String): Boolean {
+        val shareable = withContext(Dispatchers.IO) {
+            if (!localFile.exists()) return@withContext null
+            runCatching { ensureInShareableCacheDir(context, localFile) }.getOrNull()
+        } ?: return false
+        return withContext(Dispatchers.Main) {
+            runCatching {
+                val contentUri = FileProvider.getUriForFile(
+                    context,
+                    "${context.packageName}.fileprovider",
+                    shareable,
+                )
+                val intent = Intent(Intent.ACTION_SEND).apply {
+                    type = mimeType.ifBlank { "*/*" }
+                    putExtra(Intent.EXTRA_STREAM, contentUri)
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                }
+                context.startActivity(Intent.createChooser(intent, ClarityStrings.mediaShare))
+                true
+            }.getOrDefault(false)
         }
     }
 

@@ -53,7 +53,7 @@ import io.alkem.messenger.design.ClarityIconView
 import io.alkem.messenger.design.ClarityStrings
 import io.alkem.messenger.design.ClarityTheme
 import io.alkem.messenger.platform.MediaFileHelper
-import io.alkem.messenger.ui.timeline.rememberDecodedLocalImage
+import io.alkem.messenger.ui.timeline.rememberTestOnlySyncDecodedImage
 import kotlinx.coroutines.launch
 import java.io.File
 import kotlin.math.abs
@@ -172,10 +172,10 @@ fun MediaLightboxOverlay(
                         },
                     ),
             ) {
-                val decodedBitmap = rememberDecodedLocalImage(localPath = localPath, maxDimPx = 2048)
-                if (decodedBitmap != null) {
+                val testSyncBitmap = rememberTestOnlySyncDecodedImage(localPath = localPath, maxDimPx = 2048)
+                if (testSyncBitmap != null) {
                     Image(
-                        bitmap = decodedBitmap,
+                        bitmap = testSyncBitmap,
                         contentDescription = item?.mediaFilename ?: "Media preview",
                         contentScale = ContentScale.Fit,
                         modifier = Modifier
@@ -303,11 +303,13 @@ fun MediaLightboxOverlay(
                             .size(44.dp)
                             .clip(CircleShape)
                             .clickable {
-                                MediaFileHelper.shareFile(
-                                    context = context,
-                                    localFile = File(activeLocalPath),
-                                    mimeType = currentMediaItem.mediaMimeType ?: "image/*",
-                                )
+                                scope.launch {
+                                    MediaFileHelper.shareFile(
+                                        context = context,
+                                        localFile = File(activeLocalPath),
+                                        mimeType = currentMediaItem.mediaMimeType ?: "image/*",
+                                    )
+                                }
                             },
                     ) {
                         ClarityIconView(

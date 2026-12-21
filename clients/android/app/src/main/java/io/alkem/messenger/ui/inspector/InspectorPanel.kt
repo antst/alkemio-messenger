@@ -587,7 +587,7 @@ private fun ThreadInspector(
                     modifier = Modifier.fillMaxWidth(),
                 )
             }
-            val canSend = uiState.threadComposerText.isNotBlank()
+            val canSend = uiState.threadComposerText.isNotBlank() && !uiState.isSendingThreadReply
             Box(
                 contentAlignment = Alignment.Center,
                 modifier = Modifier

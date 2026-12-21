@@ -1,11 +1,13 @@
 package io.alkem.messenger.core
 
+import io.alkem.messenger.design.ClarityStrings
 import io.alkem.messenger.platform.OAuthAuthorizer
 import io.alkem.messenger.platform.OAuthCallbackPayload
 import io.alkem.messenger.platform.OAuthError
 import io.alkem.messenger.platform.PickedLocalFile
 import java.io.File
 import kotlin.io.path.createTempDirectory
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.test.StandardTestDispatcher
@@ -103,8 +105,11 @@ class AlkemioStoreTest {
         val requestedFilters: MutableList<FfiChatFilter> = mutableListOf()
         val sentMentionActorIds: MutableList<List<String>> = mutableListOf()
         var failNextSendText: Boolean = false
+        var sendTextGate: CompletableDeferred<Unit>? = null
+        var sendTextCalls: Int = 0
         var clearThreadDraftCalls: Int = 0
         var fetchRoomHistoryCalls: Int = 0
+        var lastCachedTimelineLimit: UInt = 0u
         var cachedTimelineOverride: ((String, UInt) -> List<FfiTimelineItem>)? = null
         var fetchRoomHistoryOverride: ((String, String?) -> FfiTimelinePage)? = null
         var threadDrafts: MutableMap<String, String> = mutableMapOf()
@@ -161,8 +166,10 @@ class AlkemioStoreTest {
         }
         override suspend fun setChatFolderMembership(folderId: String, roomUuid: String, isMember: Boolean) {}
         override suspend fun markFolderRead(folderId: String): UInt = 0u
-        override fun cachedTimeline(roomUuid: String, beforeTsMs: Long?, limit: UInt): List<FfiTimelineItem> =
-            cachedTimelineOverride?.invoke(roomUuid, limit) ?: DemoFixtureFactory.timeline(roomUuid)
+        override fun cachedTimeline(roomUuid: String, beforeTsMs: Long?, limit: UInt): List<FfiTimelineItem> {
+            lastCachedTimelineLimit = limit
+            return cachedTimelineOverride?.invoke(roomUuid, limit) ?: DemoFixtureFactory.timeline(roomUuid)
+        }
         override fun cachedThread(roomUuid: String, threadRootUuid: String, limit: UInt): List<FfiTimelineItem> =
             DemoFixtureFactory.threadReplies(roomUuid, threadRootUuid)
         override suspend fun fetchRoomHistory(roomUuid: String, fromToken: String?, limit: UInt): FfiTimelinePage {
@@ -192,6 +199,8 @@ class AlkemioStoreTest {
             mentionSpans: List<FfiMentionSpan>,
             mentionRoom: Boolean,
         ): FfiOutboxReceipt {
+            sendTextCalls += 1
+            sendTextGate?.await()
             if (failNextSendText) {
                 failNextSendText = false
                 throw FfiException.Network("offline")
@@ -663,5 +672,107 @@ class AlkemioStoreTest {
         store.sendCurrentMessage()
         advanceUntilIdle()
         assertFalse("Temp upload file should be deleted after successful send", uploadFile.exists())
+    }
+
+    @Test
+    fun jumpToMessagePagesPastFivePagesPreservesExpandedLimitAndSurfacesNotFound() = runTest(testDispatcher) {
+        val gateway = FakeGateway(restoreResult = true)
+        val baseItems = DemoFixtureFactory.timeline("room-design")
+        val targetMsg = baseItems.first().copy(id = "deep-history-msg", matrixEventId = "\$deep", timestampMs = 1000L)
+        var pageNum = 0
+        var pagingEnabled = false
+        gateway.cachedTimelineOverride = { _, _ ->
+            if (pageNum >= 7) listOf(targetMsg) + baseItems else baseItems
+        }
+        gateway.fetchRoomHistoryOverride = { _, _ ->
+            if (!pagingEnabled) {
+                FfiTimelinePage(baseItems, "init", emptyList())
+            } else {
+                pageNum += 1
+                val filler = baseItems.first().copy(
+                    id = "page-$pageNum",
+                    matrixEventId = "\$p-$pageNum",
+                    timestampMs = 10_000L - pageNum * 100L,
+                )
+                if (pageNum < 7) {
+                    FfiTimelinePage(listOf(filler), "token-$pageNum", emptyList())
+                } else {
+                    FfiTimelinePage(listOf(targetMsg), null, emptyList())
+                }
+            }
+        }
+
+        val store = AlkemioStore(
+            dataDir = "/tmp/test-data",
+            secureStore = FakeSecureStore(),
+            oauthAuthorizer = FakeOAuthAuthorizer(),
+            localPrefs = InMemoryLocalPreferencesStore(),
+            clientFactory = { _, _ -> gateway },
+            ioDispatcher = testDispatcher,
+            appShutdownScope = this,
+        )
+        store.bootstrap()
+        advanceUntilIdle()
+        store.selectRoom("room-design")
+        advanceUntilIdle()
+
+        pagingEnabled = true
+        store.jumpToMessage("deep-history-msg")
+        advanceUntilIdle()
+
+        assertEquals(7, pageNum)
+        assertFalse(store.uiState.value.isJumpingToMessage)
+        assertTrue(store.uiState.value.timeline.any { it.id == "deep-history-msg" })
+        val expandedLimit = gateway.lastCachedTimelineLimit
+        assertTrue("Expanded limit should be > 80u, got $expandedLimit", expandedLimit > 80u)
+
+        // Subsequent TimelineUpdated refresh must keep the expanded limit rather than shrinking back to 80
+        gateway.listener?.onEvent(FfiCoreEvent.TimelineUpdated("room-design"))
+        advanceUntilIdle()
+        assertEquals(expandedLimit, gateway.lastCachedTimelineLimit)
+
+        // Jumping to a missing message after history ends clears highlight and surfaces ClarityStrings.errorNotFound
+        gateway.fetchRoomHistoryOverride = { _, _ -> FfiTimelinePage(emptyList(), null, emptyList()) }
+        store.jumpToMessage("non-existent-msg")
+        advanceUntilIdle()
+        assertNull(store.uiState.value.highlightedMessageId)
+        assertNull(store.uiState.value.jumpToMessageId)
+        assertFalse(store.uiState.value.isJumpingToMessage)
+        assertEquals(ClarityStrings.errorNotFound, store.uiState.value.errorBanner)
+    }
+
+    @Test
+    fun threadReplyDoubleTapGuardPreventsDuplicateInFlightSends() = runTest(testDispatcher) {
+        val gateway = FakeGateway(restoreResult = true)
+        val store = AlkemioStore(
+            dataDir = "/tmp/test-data",
+            secureStore = FakeSecureStore(),
+            oauthAuthorizer = FakeOAuthAuthorizer(),
+            localPrefs = InMemoryLocalPreferencesStore(),
+            clientFactory = { _, _ -> gateway },
+            ioDispatcher = testDispatcher,
+            appShutdownScope = this,
+        )
+        store.bootstrap()
+        advanceUntilIdle()
+        store.selectRoom("room-design")
+        advanceUntilIdle()
+
+        store.openThread(store.uiState.value.timeline.first())
+        advanceUntilIdle()
+        store.updateThreadComposerText("Single thread reply")
+
+        val gate = CompletableDeferred<Unit>()
+        gateway.sendTextGate = gate
+        store.sendThreadReply()
+        store.sendThreadReply() // Double-tap while first send is in-flight
+        assertTrue(store.uiState.value.isSendingThreadReply)
+
+        gate.complete(Unit)
+        advanceUntilIdle()
+
+        assertEquals(1, gateway.sendTextCalls)
+        assertFalse(store.uiState.value.isSendingThreadReply)
+        assertEquals("", store.uiState.value.threadComposerText)
     }
 }
