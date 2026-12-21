@@ -53,6 +53,14 @@ fn elbow_avoids_obstacles_and_keeps_a_pinned_segment_through_edits() {
     );
     assert!(ui.selected_elbow_pinned_segments.is_empty());
     assert!(ui.selected_image_id.is_none());
+    f.command(BoardCommand::ToggleLockSelection);
+    let locked = f.editor.ui(&f.board);
+    assert_eq!(locked.selected_ids, std::slice::from_ref(&id));
+    assert!(locked.locked);
+    assert!(locked.selected_elbow_id.is_none());
+    assert!(locked.selected_elbow_interior_segments.is_empty());
+    assert!(locked.selected_elbow_pinned_segments.is_empty());
+    f.command(BoardCommand::ToggleLockSelection);
     f.command(BoardCommand::PinElbowSegment {
         element_id: id.clone(),
         segment_index: index as u64,
@@ -451,11 +459,18 @@ fn crop_clamps_subpixel_overshoot_only_within_epsilon() {
         y: 0.,
     });
     let element_id = f.editor.selection().next().unwrap().to_owned();
+    f.command(BoardCommand::ToggleLockSelection);
+    let locked = f.editor.ui(&f.board);
+    assert_eq!(locked.selected_ids, std::slice::from_ref(&element_id));
+    assert!(locked.locked);
+    assert!(locked.selected_image_id.is_none());
+    assert!(locked.selected_image_crop.is_none());
+    f.command(BoardCommand::ToggleLockSelection);
     let crop = BoardImageCrop {
-        x: 30.,
-        y: 10.,
-        width: 70.000_000_5,
-        height: 50.000_000_5,
+        x: -0.000_000_8,
+        y: -0.000_000_8,
+        width: 100.000_001_6,
+        height: 60.000_001_6,
         natural_width: 100.,
         natural_height: 60.,
     };
@@ -464,8 +479,10 @@ fn crop_clamps_subpixel_overshoot_only_within_epsilon() {
         crop: Some(crop),
     });
     let fields = f.get(&element_id);
-    assert_eq!(fields.fields["crop"]["width"].as_f64(), Some(70.));
-    assert_eq!(fields.fields["crop"]["height"].as_f64(), Some(50.));
+    assert_eq!(fields.fields["crop"]["x"].as_f64(), Some(0.));
+    assert_eq!(fields.fields["crop"]["y"].as_f64(), Some(0.));
+    assert_eq!(fields.fields["crop"]["width"].as_f64(), Some(100.));
+    assert_eq!(fields.fields["crop"]["height"].as_f64(), Some(60.));
     let before = f.board.encode();
     assert!(
         f.editor
@@ -475,7 +492,7 @@ fn crop_clamps_subpixel_overshoot_only_within_epsilon() {
                 BoardCommand::SetImageCrop {
                     element_id: element_id.clone(),
                     crop: Some(BoardImageCrop {
-                        width: 70.000_002,
+                        width: 100.000_003,
                         ..crop
                     }),
                 },
@@ -483,6 +500,29 @@ fn crop_clamps_subpixel_overshoot_only_within_epsilon() {
             )
             .is_err()
     );
+    for beyond in [
+        BoardImageCrop {
+            x: -0.000_002,
+            ..crop
+        },
+        BoardImageCrop {
+            y: -0.000_002,
+            ..crop
+        },
+    ] {
+        assert!(matches!(
+            f.editor.command(
+                &mut f.board,
+                &mut f.scene,
+                BoardCommand::SetImageCrop {
+                    element_id: element_id.clone(),
+                    crop: Some(beyond),
+                },
+                1000
+            ),
+            Err(DomainError::Protocol(_)),
+        ));
+    }
     assert_eq!(before, f.board.encode());
     f.command(BoardCommand::Undo);
     assert!(f.get(&element_id).fields["crop"].is_null());

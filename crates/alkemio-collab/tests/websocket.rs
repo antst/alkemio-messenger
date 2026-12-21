@@ -590,13 +590,27 @@ async fn remote_burst_checkpoints_once_before_a_dependent_local_edit() {
     assert_eq!(session.markdown(), replay.markdown());
 }
 
+async fn board_awareness(ws: &mut Server, clock: u32, bounds: [u32; 4]) {
+    use yrs::ClientID;
+    use yrs::sync::{AwarenessUpdate, awareness::AwarenessUpdateEntry};
+    let update=AwarenessUpdate{clients:[(ClientID::new(42),AwarenessUpdateEntry{clock,json:json!({"user":{"username":"Web Viewer","color":"#123456"},"pointer":{"x":28,"y":35,"tool":"laser"},"button":"down","viewportBounds":bounds,"selectedElementIds":{"rect":true}}).to_string().into()})].into()};
+    ws.send(Message::Binary(
+        yrs::sync::Message::Awareness(update).encode_v1().into(),
+    ))
+    .await
+    .unwrap();
+}
+async fn board_ephemeral(ws: &mut Server, value: Value) {
+    use yrs::encoding::write::Write;
+    let mut bytes = vec![2];
+    bytes.write_string(&value.to_string());
+    ws.send(Message::Binary(bytes.into())).await.unwrap();
+}
+
 #[tokio::test]
 async fn whiteboard_stays_read_only_and_pulls_scene_presence_follow_and_ephemera() {
     use alkemio_collab::{BoardSession, BoardViewer, board::Board};
     use alkemio_domain::{BoardCameraRequest, BoardEffect, BoardFrame, BoardRect};
-    use yrs::ClientID;
-    use yrs::encoding::write::Write;
-    use yrs::sync::{AwarenessUpdate, awareness::AwarenessUpdateEntry};
 
     const RICH: &[u8] = include_bytes!("fixtures/board-viewer.v1");
     async fn pull(
@@ -618,19 +632,6 @@ async fn whiteboard_stays_read_only_and_pulls_scene_presence_follow_and_ephemera
         })
         .await
         .expect("expected board frame")
-    }
-    async fn awareness(ws: &mut Server, clock: u32, bounds: [u32; 4]) {
-        let update=AwarenessUpdate{clients:[(ClientID::new(42),AwarenessUpdateEntry{clock,json:json!({"user":{"username":"Web Viewer","color":"#123456"},"pointer":{"x":28,"y":35,"tool":"laser"},"button":"down","viewportBounds":bounds,"selectedElementIds":{"rect":true}}).to_string().into()})].into()};
-        ws.send(Message::Binary(
-            yrs::sync::Message::Awareness(update).encode_v1().into(),
-        ))
-        .await
-        .unwrap();
-    }
-    async fn ephemeral(ws: &mut Server, value: Value) {
-        let mut bytes = vec![2];
-        bytes.write_string(&value.to_string());
-        ws.send(Message::Binary(bytes.into())).await.unwrap();
     }
 
     let (listener, origin) = listen().await;
@@ -697,7 +698,7 @@ async fn whiteboard_stays_read_only_and_pulls_scene_presence_follow_and_ephemera
             .any(|item| item.id == "rect" && item.x == 39.0)
     );
 
-    awareness(&mut ws, 1, [10, 20, 110, 220]).await;
+    board_awareness(&mut ws, 1, [10, 20, 110, 220]).await;
     let presence = pull(&session, &view, &mut rev, |frame| {
         frame
             .overlay
@@ -726,7 +727,7 @@ async fn whiteboard_stays_read_only_and_pulls_scene_presence_follow_and_ephemera
             }
         })
     );
-    awareness(&mut ws, 2, [12, 20, 112, 220]).await;
+    board_awareness(&mut ws, 2, [12, 20, 112, 220]).await;
     let moved = pull(&session, &view, &mut rev, |frame| {
         frame.camera_request.is_some()
     })
@@ -740,11 +741,11 @@ async fn whiteboard_stays_read_only_and_pulls_scene_presence_follow_and_ephemera
             .is_none()
     );
 
-    ephemeral(&mut ws,json!({"type":"EMOJI_REACTION","payload":{"id":"fixture-reaction","emoji":"👏","x":10,"y":40}})).await;
+    board_ephemeral(&mut ws,json!({"type":"EMOJI_REACTION","payload":{"id":"fixture-reaction","emoji":"👏","x":10,"y":40}})).await;
     let reaction = pull(&session, &view, &mut rev, |frame| !frame.effects.is_empty()).await;
     assert!(matches!(&reaction.effects[..],[BoardEffect::Reaction{emoji,..}] if emoji=="👏"));
     assert!(view.take_frame(rev).unwrap().effects.is_empty());
-    ephemeral(&mut ws,json!({"type":"COUNTDOWN_TIMER","payload":{"remainingSeconds":20,"active":true,"startedBy":"Web Viewer"}})).await;
+    board_ephemeral(&mut ws,json!({"type":"COUNTDOWN_TIMER","payload":{"remainingSeconds":20,"active":true,"startedBy":"Web Viewer"}})).await;
     let timer = pull(&session, &view, &mut rev, |frame| {
         frame.effects.contains(&BoardEffect::TimerChanged)
     })
@@ -1105,6 +1106,175 @@ async fn whiteboard_explicit_persist_waits_for_the_covering_reply() {
     assert!(store.load(ID).unwrap().journal.is_empty());
     assert_eq!(view.status().unwrap().save, CollabSaveState::Saved);
     view.close().unwrap();
+}
+
+#[tokio::test]
+async fn whiteboard_retry_resets_read_admission_presence_and_old_save_waiters() {
+    let (listener, origin) = listen().await;
+    let cancel = watch::channel(false).0;
+    let session = edit_board(&origin, Arc::new(MemoryStore::default()), &cancel);
+    let view = Arc::new(session.attach().unwrap());
+    let mut ws = accept_for(&listener, "type=whiteboard").await;
+    handshake(&mut ws, "read", "multi-user-not-allowed", &[0, 0]).await;
+    board_awareness(&mut ws, 1, [10, 20, 110, 220]).await;
+    board_ephemeral(&mut ws, json!({"type":"COUNTDOWN_TIMER","payload":{"remainingSeconds":20,"active":true,"startedBy":"Web Viewer"}})).await;
+    control(&mut ws, json!({"kind":"room-user-change","users":2})).await;
+    board_status(&session, |s| s.users == 2).await;
+    assert_eq!(session.status().banner, Some(CollabBanner::SingleEditor));
+    assert!(session.status().view_only);
+    let overlay = view.take_frame(None).unwrap().overlay.unwrap();
+    assert_eq!(overlay.cursors.len(), 1);
+    assert!(overlay.timer.is_some());
+
+    view.retry().unwrap();
+    let mut ws = accept_for(&listener, "type=whiteboard").await;
+    let status = session.status();
+    assert_eq!(status.phase, CollabPhase::Connecting);
+    assert_eq!(status.banner, None);
+    assert_eq!(status.users, 0);
+    assert!(!status.view_only);
+    let overlay = view.take_frame(None).unwrap().overlay.unwrap_or_default();
+    assert!(overlay.cursors.is_empty());
+    assert!(overlay.timer.is_none());
+    handshake(&mut ws, "write", "", &[0, 0]).await;
+    let baseline = request(&mut ws).await;
+    control(&mut ws, json!({"kind":"persisted","requestId":baseline})).await;
+    board_status(&session, |s| s.save == CollabSaveState::Saved).await;
+    assert!(session.status().editable);
+    assert_eq!(session.status().banner, None);
+
+    board_rectangle(&view);
+    let caller = view.clone();
+    let waiting = tokio::spawn(async move { caller.persist().await });
+    while data(&mut ws).await[0] != 4 {}
+    view.retry().unwrap();
+    let _next = accept_for(&listener, "type=whiteboard").await;
+    let result = tokio::time::timeout(Duration::from_secs(5), waiting)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        result,
+        Err(alkemio_domain::DomainError::Network(_))
+    ));
+}
+
+#[tokio::test]
+async fn whiteboard_persist_preserves_terminal_errors_after_a_failed_barrier() {
+    use alkemio_domain::DomainError;
+    for (code, disposition, expected) in [
+        (
+            "forbidden",
+            "terminal",
+            DomainError::Forbidden(String::new()),
+        ),
+        (
+            "document-size-limit-exceeded",
+            "manual",
+            DomainError::InvalidConfig(String::new()),
+        ),
+        (
+            "content-refused",
+            "terminal",
+            DomainError::Protocol(String::new()),
+        ),
+        (
+            "document-deleted",
+            "terminal",
+            DomainError::NotFound(String::new()),
+        ),
+    ] {
+        let (listener, origin) = listen().await;
+        let store = Arc::new(MemoryStore::default());
+        let cancel = watch::channel(false).0;
+        let session = edit_board(&origin, store.clone(), &cancel);
+        let view = Arc::new(session.attach().unwrap());
+        let mut ws = accept_for(&listener, "type=whiteboard").await;
+        handshake(&mut ws, "write", "", &[0, 0]).await;
+        let baseline = request(&mut ws).await;
+        control(&mut ws, json!({"kind":"persisted","requestId":baseline})).await;
+        board_status(&session, |s| s.save == CollabSaveState::Saved).await;
+
+        board_rectangle(&view);
+        let caller = view.clone();
+        let waiting = tokio::spawn(async move { caller.persist().await });
+        let barrier = loop {
+            let frame = data(&mut ws).await;
+            if frame[0] == 4 {
+                break serde_json::from_slice::<Value>(&frame[1..]).unwrap();
+            }
+        };
+        let reason = if code == "document-deleted" {
+            "the room ended before the document could be persisted"
+        } else {
+            "the update this request covered was rejected"
+        };
+        control(
+            &mut ws,
+            json!({"kind":"persist-failed","requestId":barrier["requestId"],"error":reason}),
+        )
+        .await;
+        if code == "forbidden" {
+            // The close reason must also work if the peer only sees the close.
+            ws.close(Some(CloseFrame {
+                code: CloseCode::Policy,
+                reason: code.into(),
+            }))
+            .await
+            .unwrap();
+        } else {
+            control(
+                &mut ws,
+                json!({"kind":"session-end","code":code,"disposition":disposition}),
+            )
+            .await;
+        }
+        let result = tokio::time::timeout(Duration::from_secs(5), waiting)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            std::mem::discriminant(&result.unwrap_err()),
+            std::mem::discriminant(&expected),
+            "{code}"
+        );
+        board_status(&session, |s| s.phase == CollabPhase::Ended).await;
+        let error = view.persist().await.unwrap_err();
+        assert_eq!(
+            std::mem::discriminant(&error),
+            std::mem::discriminant(&expected),
+            "{code}"
+        );
+        assert_eq!(store.load(ID).unwrap().journal.len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn whiteboard_persist_surfaces_a_rejected_token_as_forbidden() {
+    use alkemio_domain::DomainError;
+    use tokio_tungstenite::tungstenite::http::{Response, StatusCode};
+    let (listener, origin) = listen().await;
+    let cancel = watch::channel(false).0;
+    let session = edit_board(&origin, Arc::new(MemoryStore::default()), &cancel);
+    let view = session.attach().unwrap();
+    let (socket, _) = tokio::time::timeout(Duration::from_secs(5), listener.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    let result = accept_hdr_async(socket, |request: &Request, _| {
+        assert_eq!(request.headers()["authorization"], "Bearer fixture-bearer");
+        Err(Response::builder()
+            .status(StatusCode::UNAUTHORIZED)
+            .body(None)
+            .unwrap())
+    })
+    .await;
+    assert!(result.is_err());
+    board_status(&session, |s| s.phase == CollabPhase::Ended).await;
+    assert!(matches!(
+        view.persist().await,
+        Err(DomainError::Forbidden(_))
+    ));
 }
 
 #[tokio::test]

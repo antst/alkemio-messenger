@@ -817,6 +817,8 @@ mod tests {
         for error in [
             DomainError::NotFound("fixture missing document".into()),
             DomainError::Forbidden("fixture denied document".into()),
+            DomainError::InvalidConfig("fixture document size limit".into()),
+            DomainError::Protocol("fixture document content refusal".into()),
         ] {
             let expected = error.to_string();
             let result = route_board_pdf(

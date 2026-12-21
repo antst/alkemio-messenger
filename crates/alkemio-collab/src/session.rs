@@ -17,7 +17,7 @@ use yrs::sync::SyncMessage;
 use yrs::{ReadTxn, Transact};
 
 use crate::memo::Memo;
-use crate::net::{Connection, ConnectionState, Incoming, Outgoing, Transport};
+use crate::net::{Connection, ConnectionState, Incoming, Outgoing, SessionEnd, Transport};
 use crate::presence::Presence;
 use crate::protocol;
 use crate::wire::{self, Frame};
@@ -720,7 +720,12 @@ impl Shared {
                         {
                             return Ok(Incoming::Reconnect);
                         }
-                        return Ok(Incoming::End(CollabBanner::AccessChangedWithLocalEdits));
+                        return Ok(Incoming::End(SessionEnd {
+                            banner: CollabBanner::AccessChangedWithLocalEdits,
+                            error: DomainError::Forbidden(
+                                "editing this document is no longer allowed".into(),
+                            ),
+                        }));
                     }
                     state.connection.phase = CollabPhase::Live;
                     state.due = (state.has_edits()
@@ -764,13 +769,7 @@ impl Shared {
                         return Ok(Incoming::Reconnect);
                     }
                     "session-end" => {
-                        return Ok(Incoming::End(match msg.code.as_str() {
-                            "document-deleted" => CollabBanner::DocumentDeleted,
-                            "edits-not-saved" => CollabBanner::EditsNotSaved,
-                            "document-size-limit-exceeded" => CollabBanner::SizeLimit,
-                            "content-refused" => CollabBanner::ContentRefused,
-                            _ => CollabBanner::Unavailable,
-                        }));
+                        return Ok(Incoming::End(SessionEnd::from_code(&msg.code)));
                     }
                     // A current server sends a typed session-end after this compatibility
                     // frame. Keep reading it so its more specific outcome wins.
@@ -951,8 +950,8 @@ impl Transport for Shared {
     fn handle(&self, state: &mut State, frame: Frame) -> DomainResult<Incoming> {
         Shared::handle(self, state, frame)
     }
-    fn ended(&self, state: &mut State, banner: CollabBanner) -> bool {
-        record_blocked(&*self.store, self.id, !state.pending.is_empty(), banner)
+    fn ended(&self, state: &mut State, end: &SessionEnd) -> bool {
+        record_blocked(&*self.store, self.id, !state.pending.is_empty(), end.banner)
     }
 
     fn outgoing(&self, state: &mut State, renew: bool) -> DomainResult<Outgoing> {

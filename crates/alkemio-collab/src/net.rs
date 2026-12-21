@@ -60,6 +60,7 @@ pub(crate) fn endpoint(
 pub(crate) struct Connection {
     pub phase: CollabPhase,
     pub banner: Option<CollabBanner>,
+    pub end_error: Option<DomainError>,
     pub closing: bool,
     pub background: bool,
     pub retry: u64,
@@ -70,6 +71,7 @@ impl Default for Connection {
         Self {
             phase: CollabPhase::Connecting,
             banner: None,
+            end_error: None,
             closing: false,
             background: false,
             retry: 0,
@@ -96,7 +98,57 @@ pub(crate) enum Incoming {
     Refused,
     Finish,
     Reconnect,
-    End(CollabBanner),
+    End(SessionEnd),
+}
+
+pub(crate) struct SessionEnd {
+    pub banner: CollabBanner,
+    pub error: DomainError,
+}
+
+impl SessionEnd {
+    pub fn from_code(code: &str) -> Self {
+        let (banner, error) = match code {
+            "document-deleted" => (
+                CollabBanner::DocumentDeleted,
+                DomainError::NotFound("the collaboration document was deleted".into()),
+            ),
+            "edits-not-saved" => (
+                CollabBanner::EditsNotSaved,
+                crate::protocol(
+                    "the collaboration service ended the session without saving its edits",
+                ),
+            ),
+            "document-size-limit-exceeded" => (
+                CollabBanner::SizeLimit,
+                DomainError::InvalidConfig(
+                    "the collaboration document exceeds the server's size limit".into(),
+                ),
+            ),
+            "content-refused" => (
+                CollabBanner::ContentRefused,
+                crate::protocol("the collaboration service refused the document content"),
+            ),
+            "forbidden" => (
+                CollabBanner::Unavailable,
+                DomainError::Forbidden(
+                    "the collaboration service denied access to the document".into(),
+                ),
+            ),
+            _ => (
+                CollabBanner::Unavailable,
+                crate::protocol("the collaboration service ended the session"),
+            ),
+        };
+        Self { banner, error }
+    }
+
+    fn admission(error: DomainError) -> Self {
+        Self {
+            banner: CollabBanner::Unavailable,
+            error,
+        }
+    }
 }
 
 pub(crate) trait Transport: Send + Sync + 'static {
@@ -112,7 +164,7 @@ pub(crate) trait Transport: Send + Sync + 'static {
     /// Return false if a terminal journal could not be marked for recovery.
     /// Keep a headless owner in that case so the coordinator cannot retry it
     /// in a loop as soon as the transport disappears.
-    fn ended(&self, _state: &mut Self::State, _banner: CollabBanner) -> bool {
+    fn ended(&self, _state: &mut Self::State, _end: &SessionEnd) -> bool {
         true
     }
 
@@ -154,16 +206,19 @@ enum Exit {
     Retry,
     Offline,
     RoomFull,
-    End(CollabBanner),
+    End(SessionEnd),
     Changed,
     Closed,
 }
 
 async fn connect(endpoint: &Url, tokens: &dyn TokenProvider) -> Result<Socket, Exit> {
     let map_auth = |error| match error {
-        DomainError::Unauthenticated(_)
-        | DomainError::Forbidden(_)
-        | DomainError::SecondFactorRequired => Exit::End(CollabBanner::Unavailable),
+        DomainError::Unauthenticated(_) | DomainError::SecondFactorRequired => {
+            Exit::End(SessionEnd::admission(DomainError::Forbidden(
+                "the collaboration service could not authenticate this session".into(),
+            )))
+        }
+        DomainError::Forbidden(_) => Exit::End(SessionEnd::admission(error)),
         _ => Exit::Offline,
     };
     let token = tokens.access_token().await.map_err(map_auth)?;
@@ -216,17 +271,19 @@ async fn dial(endpoint: &Url, token: &str) -> Result<Socket, Error> {
 }
 
 fn dial_error(error: Error) -> Exit {
-    match error {
-        Error::Http(response)
-            if matches!(
-                response.status(),
-                StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN | StatusCode::NOT_FOUND
-            ) =>
-        {
-            Exit::End(CollabBanner::Unavailable)
+    let Error::Http(response) = error else {
+        return Exit::Offline;
+    };
+    let error = match response.status() {
+        StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => {
+            DomainError::Forbidden("the collaboration service refused admission".into())
         }
-        _ => Exit::Offline,
-    }
+        StatusCode::NOT_FOUND => {
+            DomainError::NotFound("the collaboration document was not found".into())
+        }
+        _ => return Exit::Offline,
+    };
+    Exit::End(SessionEnd::admission(error))
 }
 
 pub async fn run<T: Transport>(
@@ -258,6 +315,7 @@ async fn reconnect(shared: &impl Transport, endpoint: Url, tokens: Arc<dyn Token
                 None
             } else {
                 state.connection().phase = CollabPhase::Connecting;
+                state.connection().end_error = None;
                 shared.state_changed(&mut state);
                 Some(state.connection().retry)
             }
@@ -289,17 +347,18 @@ async fn reconnect(shared: &impl Transport, endpoint: Url, tokens: Arc<dyn Token
                 shared.finish(&mut state);
                 return;
             }
-            if state.connection().retry != version {
-                continue;
-            }
             if !matches!(exit, Exit::End(_)) {
                 state.disconnected();
             }
+            if state.connection().retry != version {
+                continue;
+            }
             match exit {
-                Exit::End(banner) => {
+                Exit::End(ref end) => {
                     state.connection().phase = CollabPhase::Ended;
-                    state.connection().banner = Some(banner);
-                    if shared.ended(&mut state, banner) && state.connection().background {
+                    state.connection().banner = Some(end.banner);
+                    state.connection().end_error = Some(end.error.clone());
+                    if shared.ended(&mut state, end) && state.connection().background {
                         shared.finish(&mut state);
                         return;
                     }
@@ -452,16 +511,19 @@ async fn pump(
                     {
                         Exit::RoomFull
                     }
-                    Some(frame) if frame.code == CloseCode::Policy => Exit::End(if refused {
-                        CollabBanner::ContentRefused
-                    } else {
-                        CollabBanner::Unavailable
-                    }),
+                    Some(frame) if frame.code == CloseCode::Policy => {
+                        let code = if frame.reason.is_empty() && refused {
+                            "content-refused"
+                        } else {
+                            frame.reason.as_str()
+                        };
+                        Exit::End(SessionEnd::from_code(code))
+                    }
                     Some(frame) if frame.code == CloseCode::Size => {
-                        Exit::End(CollabBanner::ContentRefused)
+                        Exit::End(SessionEnd::from_code("document-size-limit-exceeded"))
                     }
                     Some(_) => Exit::Retry,
-                    None if refused => Exit::End(CollabBanner::ContentRefused),
+                    None if refused => Exit::End(SessionEnd::from_code("content-refused")),
                     None => Exit::Offline,
                 };
             }
@@ -471,9 +533,11 @@ async fn pump(
                 }
                 continue;
             }
-            Some(Ok(Message::Text(_))) => return Exit::End(CollabBanner::ContentRefused),
+            Some(Ok(Message::Text(_))) => {
+                return Exit::End(SessionEnd::from_code("content-refused"));
+            }
             Some(Ok(_)) => continue,
-            _ if refused => return Exit::End(CollabBanner::ContentRefused),
+            _ if refused => return Exit::End(SessionEnd::from_code("content-refused")),
             _ => return Exit::Offline,
         };
         let incoming = {
@@ -508,6 +572,7 @@ async fn pump(
                 let mut state = shared.lock();
                 state.connection().phase = CollabPhase::Ended;
                 state.connection().banner = Some(CollabBanner::ContentRefused);
+                state.connection().end_error = Some(SessionEnd::from_code("content-refused").error);
                 shared.signal();
             }
             Ok(Incoming::Finish) => {
@@ -529,7 +594,7 @@ async fn pump(
             Ok(Incoming::Reconnect) => return Exit::Retry,
             Ok(Incoming::End(banner)) => return Exit::End(banner),
             Err(DomainError::Storage(_)) => return Exit::Offline,
-            Err(_) => return Exit::End(CollabBanner::ContentRefused),
+            Err(_) => return Exit::End(SessionEnd::from_code("content-refused")),
         }
     }
 }
