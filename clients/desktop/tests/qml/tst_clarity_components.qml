@@ -824,6 +824,27 @@ Item {
             verify(devicesBtn !== null)
             verify(deviceFlyout !== null)
 
+            // Local camera self-view mirrors horizontally (`xScale === -1`); remote tiles & share stage stay un-mirrored
+            let localVideos = []
+            let remoteVideos = []
+            function collectTileVideos(item) {
+                if (!item) return
+                if (item.objectName === "callTileVideoOutput") {
+                    if (item.isLocalTile) localVideos.push(item)
+                    else remoteVideos.push(item)
+                }
+                const kids = item.children || []
+                for (let i = 0; i < kids.length; ++i) collectTileVideos(kids[i])
+            }
+            collectTileVideos(callStageProbe)
+            verify(localVideos.length >= 1)
+            verify(remoteVideos.length >= 1)
+            compare(localVideos[0].transform.length, 1)
+            compare(localVideos[0].transform[0].xScale, -1)
+            compare(remoteVideos[0].transform.length, 1)
+            compare(remoteVideos[0].transform[0].xScale, 1)
+            compare(shareVideo.transform.length, 0)
+
             mockApp.minimizeCallStage()
             compare(callStageProbe.visible, false)
             compare(minimizedCallProbe.visible, true)

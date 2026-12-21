@@ -109,9 +109,14 @@ Rectangle {
         VideoOutput {
             id: tileVideoOut
             objectName: "callTileVideoOutput"
+            readonly property bool isLocalTile: Boolean(tile.participant && tile.participant.isLocal)
             anchors.fill: parent
             visible: tile.hasLiveVideo
             fillMode: VideoOutput.PreserveAspectCrop
+            transform: Scale {
+                origin.x: tileVideoOut.width / 2
+                xScale: tileVideoOut.isLocalTile ? -1 : 1
+            }
         }
 
         // Center 72 px (or 44 px in filmstrip) circular avatar (shown whenever no live video frame is active)
