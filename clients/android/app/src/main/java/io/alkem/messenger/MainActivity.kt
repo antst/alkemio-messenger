@@ -85,6 +85,13 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onPause() {
+        if (::store.isInitialized) {
+            store.onAppPaused()
+        }
+        super.onPause()
+    }
+
     override fun onStop() {
         super.onStop()
         if (::store.isInitialized) {

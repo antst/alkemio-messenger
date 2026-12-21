@@ -782,6 +782,13 @@ class AlkemioStore(
     private val directorySearchSeq = AtomicLong(0L)
     private val inFlightMedia = mutableSetOf<String>()
     private val inFlightUrlPreviews = mutableSetOf<String>()
+    private var isAppForeground: Boolean = true
+    private var isTimelineAtBottom: Boolean = true
+    private var readMarkerJob: Job? = null
+    private var inFlightReadMarkerKey: Pair<String, String>? = null
+    private var lastSentReadMarkerKey: Pair<String, String>? = null
+    private var suppressedAutoReadKey: Pair<String, String>? = null
+
     private val callRoomMembersByRoomId = java.util.concurrent.ConcurrentHashMap<String, List<FfiRoomMember>>()
     private val callMemberFetchInFlight = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
     private val demoTimelines = mutableMapOf<String, MutableList<FfiTimelineItem>>()
@@ -921,6 +928,12 @@ class AlkemioStore(
         callAttemptSeq.incrementAndGet()
         callJoinJob?.cancel()
         callJoinJob = null
+        readMarkerJob?.cancel()
+        readMarkerJob = null
+        inFlightReadMarkerKey = null
+        lastSentReadMarkerKey = null
+        suppressedAutoReadKey = null
+        isTimelineAtBottom = true
         notificationDwellJob?.cancel()
         notificationDwellJob = null
         lastAutoFocusedSharerId = null
@@ -1024,6 +1037,12 @@ class AlkemioStore(
         ActiveAlkemioStoreHolder.clearIfSame(this)
         callAttemptSeq.incrementAndGet()
         callJoinJob?.cancel()
+        readMarkerJob?.cancel()
+        readMarkerJob = null
+        inFlightReadMarkerKey = null
+        lastSentReadMarkerKey = null
+        suppressedAutoReadKey = null
+        isTimelineAtBottom = true
         notificationDwellJob?.cancel()
         callServiceController.stopCallService()
         val (activeClient, activeSub) = synchronized(clientLock) {
@@ -1351,8 +1370,18 @@ class AlkemioStore(
         if (previousRoomId != roomId) {
             roomSearchJob?.cancel()
             jumpLoadJob?.cancel()
+            readMarkerJob?.cancel()
+            readMarkerJob = null
+            inFlightReadMarkerKey = null
+            lastSentReadMarkerKey = null
+            suppressedAutoReadKey = null
+            isTimelineAtBottom = true
             activeTimelineLimit = DEFAULT_TIMELINE_LIMIT
             roomSearchSeq.incrementAndGet()
+        } else {
+            // Re-selecting the same room clears any prior manual "Mark Unread" suppression
+            lastSentReadMarkerKey = null
+            suppressedAutoReadKey = null
         }
 
         val targetRoom = currentState.rooms.firstOrNull { it.id == roomId }
@@ -1412,12 +1441,19 @@ class AlkemioStore(
         loadRoomInspectorData(roomId)
         viewModelScope.launch {
             val gw = currentClient() ?: return@launch
+            val epoch = sessionEpoch.get()
             try {
                 _uiState.update { it.copy(isLoadingHistory = true) }
                 withContext(ioDispatcher) { gw.fetchRoomHistory(roomId, null, 50u) }
-                refreshTimelineFromCache(roomId)
-                withContext(ioDispatcher) { gw.markRoomAsRead(roomId) }
-                refreshRoomsFromCache()
+                if (sessionEpoch.get() == epoch && _uiState.value.selectedRoomId == roomId) {
+                    val items = withContext(ioDispatcher) {
+                        runCatching { gw.cachedTimeline(roomId, null, activeTimelineLimit) }.getOrDefault(emptyList())
+                    }
+                    if (sessionEpoch.get() == epoch && _uiState.value.selectedRoomId == roomId) {
+                        _uiState.update { it.copy(timeline = items) }
+                        maybeMarkSelectedRoomRead()
+                    }
+                }
             } catch (_: Exception) {
                 // Keep cached timeline visible cleanly
             } finally {
@@ -1435,6 +1471,12 @@ class AlkemioStore(
         val discardedAttachments = if (!state.isDemoMode) state.stagedAttachments else emptyList()
         roomSearchJob?.cancel()
         jumpLoadJob?.cancel()
+        readMarkerJob?.cancel()
+        readMarkerJob = null
+        inFlightReadMarkerKey = null
+        lastSentReadMarkerKey = null
+        suppressedAutoReadKey = null
+        isTimelineAtBottom = true
         activeTimelineLimit = DEFAULT_TIMELINE_LIMIT
         roomSearchSeq.incrementAndGet()
         _uiState.update {
@@ -1555,6 +1597,25 @@ class AlkemioStore(
                 else it.copy(isMarkedUnread = false, unreadCount = 0u, highlightCount = 0u)
             }
             return
+        }
+        if (markedUnread) {
+            val st = _uiState.value
+            val latestId = if (st.selectedRoomId == roomId) {
+                st.timeline.lastOrNull { it.sendState == FfiSendState.SENT }?.id
+                    ?: st.selectedRoom?.lastMessageId
+            } else {
+                st.allNonArchivedRooms.firstOrNull { it.id == roomId }?.lastMessageId
+            }
+            if (latestId != null) {
+                suppressedAutoReadKey = roomId to latestId
+            }
+            if (lastSentReadMarkerKey?.first == roomId) {
+                lastSentReadMarkerKey = null
+            }
+        } else {
+            if (suppressedAutoReadKey?.first == roomId) {
+                suppressedAutoReadKey = null
+            }
         }
         val gw = currentClient() ?: return
         viewModelScope.launch {
@@ -3604,12 +3665,82 @@ class AlkemioStore(
     }
 
     fun onAppResumed() {
+        isAppForeground = true
         val gw = currentClient() ?: return
         if (_uiState.value.sessionState != SessionState.SignedIn || _uiState.value.isDemoMode) return
+        maybeMarkSelectedRoomRead()
         viewModelScope.launch {
             withContext(ioDispatcher) {
                 pushTokenRegistrar.syncCurrentToken(gw)
                 pushTokenRegistrar.resetBadge(gw)
+            }
+        }
+    }
+
+    fun onAppPaused() {
+        isAppForeground = false
+        readMarkerJob?.cancel()
+        readMarkerJob = null
+        inFlightReadMarkerKey = null
+    }
+
+    fun setTimelineAtBottom(roomId: String, atBottom: Boolean) {
+        if (_uiState.value.selectedRoomId != roomId) return
+        val wasAtBottom = isTimelineAtBottom
+        isTimelineAtBottom = atBottom
+        if (atBottom) {
+            if (!wasAtBottom && suppressedAutoReadKey?.first == roomId) {
+                suppressedAutoReadKey = null
+            }
+            maybeMarkSelectedRoomRead()
+        }
+    }
+
+    /**
+     * Foreground- and bottom-gated live-tail read marker sender:
+     * - Marks the selected room read only when the app is in foreground AND the timeline is at bottom.
+     * - Deduplicates per `(roomId, latestSentId)` so redundant cache refreshes never spam read markers.
+     */
+    private fun maybeMarkSelectedRoomRead() {
+        val state = _uiState.value
+        if (state.isDemoMode || state.sessionState != SessionState.SignedIn) return
+        if (!isAppForeground || !isTimelineAtBottom) return
+        val roomId = state.selectedRoomId ?: return
+        val gw = currentClient() ?: return
+        val room = state.rooms.firstOrNull { it.id == roomId }
+            ?: state.allNonArchivedRooms.firstOrNull { it.id == roomId }
+        val latestSent = state.timeline.lastOrNull { it.sendState == FfiSendState.SENT }
+        val latestSentId = latestSent?.id ?: room?.lastMessageId ?: return
+        val key = roomId to latestSentId
+        if (suppressedAutoReadKey == key) return
+        val needsRead = when {
+            room == null -> true
+            room.unreadCount > 0u -> true
+            room.isMarkedUnread -> true
+            room.fullyReadEventId != latestSentId &&
+                (latestSent == null || room.fullyReadEventId != latestSent.matrixEventId) -> true
+            else -> false
+        }
+        if (!needsRead) return
+        if (inFlightReadMarkerKey == key || lastSentReadMarkerKey == key) return
+        val epoch = sessionEpoch.get()
+        readMarkerJob?.cancel()
+        inFlightReadMarkerKey = key
+        readMarkerJob = viewModelScope.launch {
+            try {
+                val marked = withContext(ioDispatcher) {
+                    runCatching { gw.markRoomAsRead(roomId) }.getOrDefault(false)
+                }
+                if (sessionEpoch.get() == epoch && _uiState.value.selectedRoomId == roomId) {
+                    if (marked) {
+                        lastSentReadMarkerKey = key
+                        refreshRoomsFromCache()
+                    }
+                }
+            } finally {
+                if (inFlightReadMarkerKey == key) {
+                    inFlightReadMarkerKey = null
+                }
             }
         }
     }
@@ -3899,6 +4030,7 @@ class AlkemioStore(
                                 effectiveBadgeCount = snapshot.effectiveBadgeCount,
                             )
                         }
+                        maybeMarkSelectedRoomRead()
                     }
                     val runAgain = synchronized(refreshLock) {
                         if (roomsRefreshDirty) {
@@ -3998,6 +4130,7 @@ class AlkemioStore(
                     }
                     if (sessionEpoch.get() == epoch && _uiState.value.selectedRoomId == target) {
                         _uiState.update { it.copy(timeline = items) }
+                        maybeMarkSelectedRoomRead()
                     }
                     nextRoomId = synchronized(refreshLock) {
                         val dirty = timelineRefreshDirtyRoomId

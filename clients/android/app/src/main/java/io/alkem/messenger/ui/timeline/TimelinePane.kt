@@ -62,6 +62,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableLongStateOf
@@ -70,10 +71,12 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.scale
+import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
@@ -260,6 +263,30 @@ fun isMessageReadByPeer(room: FfiRoomSummary?, item: FfiTimelineItem): Boolean {
     return peerReadUpTo >= item.timestampMs
 }
 
+/**
+ * Own sent text messages are editable (regardless of `localEchoId`); media messages are not.
+ */
+fun canEditTimelineMessage(item: FfiTimelineItem, isOwn: Boolean): Boolean =
+    isOwn && !item.isRedacted && item.sendState == FfiSendState.SENT && item.mediaMxcUri == null
+
+/**
+ * Own sent messages (both text and media, regardless of `localEchoId`) are deletable.
+ */
+fun canDeleteTimelineMessage(item: FfiTimelineItem, isOwn: Boolean): Boolean =
+    isOwn && !item.isRedacted && item.sendState == FfiSendState.SENT
+
+/**
+ * Pure scroll-pin decision ensuring initial gap-fill hydration (`turns.size` grows while
+ * `newestItemId` stays unchanged) keeps the viewport pinned at the bottom when the user was
+ * already at bottom, while preserving reading position whenever the user explicitly scrolled up.
+ */
+internal fun shouldAutoScrollTimelineToBottom(
+    roomChanged: Boolean,
+    ownMessageSent: Boolean,
+    wasPinnedToBottom: Boolean,
+    scrollToTopForPreview: Boolean,
+): Boolean = !scrollToTopForPreview && (roomChanged || ownMessageSent || wasPinnedToBottom)
+
 private fun firstHttpUrlInItem(item: FfiTimelineItem): String? {
     val blocks = item.displayRichBlocks.ifEmpty { item.richBlocks }
     for (block in blocks) {
@@ -315,6 +342,7 @@ fun TimelinePane(
     onLoadMessageReaders: suspend (roomId: String, messageId: String) -> List<FfiMessageReader>,
     onLoadMessageReactions: suspend (roomId: String, messageId: String) -> List<FfiReactionSender>,
     onClearHighlightedMessage: () -> Unit,
+    onTimelineAtBottomChanged: (roomId: String, atBottom: Boolean) -> Unit = { _, _ -> },
     onReportError: (String) -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
@@ -434,23 +462,60 @@ fun TimelinePane(
     val newestItemId = uiState.timeline.lastOrNull()?.id
     var lastScrolledRoomId by remember { mutableStateOf<String?>(null) }
     var lastHandledSendNonce by remember { mutableLongStateOf(uiState.ownSendNonce) }
+    var wasPinnedToBottom by remember(uiState.selectedRoomId) { mutableStateOf(true) }
 
-    LaunchedEffect(uiState.selectedRoomId, newestItemId, uiState.ownSendNonce, uiState.scrollToTopForPreview) {
+    val isAtBottom by remember {
+        derivedStateOf {
+            val info = listState.layoutInfo
+            val total = info.totalItemsCount
+            if (total <= 1) {
+                true
+            } else {
+                val lastVisible = info.visibleItemsInfo.lastOrNull()
+                lastVisible == null || lastVisible.index >= total - 2
+            }
+        }
+    }
+
+    // Track user-initiated scroll changes so explicit scroll-up unpins from bottom while
+    // gap-fill hydration (which grows turns.size before the anchor without user scroll) stays pinned.
+    LaunchedEffect(listState, uiState.selectedRoomId) {
+        snapshotFlow { listState.isScrollInProgress to isAtBottom }
+            .collect { (scrolling, atBottom) ->
+                if (scrolling || atBottom) {
+                    wasPinnedToBottom = atBottom
+                }
+            }
+    }
+
+    LaunchedEffect(uiState.selectedRoomId, isAtBottom) {
+        val rid = uiState.selectedRoomId ?: return@LaunchedEffect
+        onTimelineAtBottomChanged(rid, isAtBottom)
+    }
+
+    // Include `turns.size` in keys so gap-fill hydration (where `newestItemId` stays unchanged
+    // while missing middle messages M61..M79 hydrate) re-pins cleanly to the bottom!
+    LaunchedEffect(uiState.selectedRoomId, newestItemId, turns.size, uiState.ownSendNonce, uiState.scrollToTopForPreview) {
         if (turns.isEmpty()) return@LaunchedEffect
         if (uiState.scrollToTopForPreview) {
             listState.scrollToItem(0)
+            wasPinnedToBottom = false
             lastScrolledRoomId = uiState.selectedRoomId
             lastHandledSendNonce = uiState.ownSendNonce
             return@LaunchedEffect
         }
         val roomChanged = lastScrolledRoomId != uiState.selectedRoomId
         val ownMessageSent = lastHandledSendNonce != uiState.ownSendNonce
-        val layoutInfo = listState.layoutInfo
-        val lastVisibleIndex = layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
-        val isNearBottom = layoutInfo.totalItemsCount <= 1 || lastVisibleIndex >= layoutInfo.totalItemsCount - 2
 
-        if (roomChanged || ownMessageSent || isNearBottom) {
+        if (shouldAutoScrollTimelineToBottom(
+                roomChanged = roomChanged,
+                ownMessageSent = ownMessageSent,
+                wasPinnedToBottom = wasPinnedToBottom,
+                scrollToTopForPreview = false,
+            )
+        ) {
             listState.scrollToItem(turns.size)
+            wasPinnedToBottom = true
         }
         lastScrolledRoomId = uiState.selectedRoomId
         lastHandledSendNonce = uiState.ownSendNonce
@@ -557,55 +622,90 @@ fun TimelinePane(
                         )
                     }
                 } else {
-                    LazyColumn(
-                        state = listState,
-                        contentPadding = PaddingValues(vertical = ClaritySpace.s16.dp),
-                        verticalArrangement = Arrangement.spacedBy(breakpoint.timelineTurnGap),
+                    Box(
                         modifier = Modifier
                             .weight(1f)
-                            .fillMaxWidth()
-                            .semantics { contentDescription = ClarityStrings.a11yMessageTimeline },
+                            .fillMaxWidth(),
                     ) {
-                        items(items = turns, key = { it.id }) { turn ->
-                            TimelineTurnBlock(
-                                turn = turn,
-                                room = room,
-                                breakpoint = breakpoint,
-                                highlightedMessageId = uiState.highlightedMessageId,
-                                mediaPathCache = uiState.mediaPathCache,
-                                mediaTransfers = uiState.mediaTransfers,
-                                urlPreviews = uiState.urlPreviews,
-                                showLinkPreviews = uiState.appPreferences.showLinkPreviews,
-                                audioState = audioState,
-                                onSwipeReply = { item -> onSetReplyTarget(item, null) },
-                                onLongPress = { item -> longPressedItem = item },
-                                onReactionClick = { item, emoji -> onToggleReaction(item, emoji) },
-                                onOpenReactors = { item ->
-                                    scope.launch {
-                                        reactorsSheetList = onLoadMessageReactions(item.roomId, item.id)
-                                    }
-                                },
-                                onOpenThread = onOpenThread,
-                                onOpenMediaLightbox = onOpenMediaLightbox,
-                                onRequestMedia = onRequestMedia,
-                                onCancelMediaTransfer = onCancelMediaTransfer,
-                                onRequestUrlPreview = onRequestUrlPreview,
-                                onToggleAudioPlay = { item, path ->
-                                    audioPlayer.togglePlay(
-                                        itemId = item.id,
-                                        localPath = path.orEmpty(),
-                                        fallbackDurationMs = item.mediaDurationMs?.toLong() ?: 15_000L,
-                                        allowSyntheticDemoFallback = uiState.isDemoMode,
-                                        onError = onReportError,
-                                    )
-                                },
-                                onSeekAudio = { itemId, frac -> audioPlayer.seekTo(itemId, frac) },
-                                onCycleAudioSpeed = { audioPlayer.cycleSpeed() },
-                                onCopyMessage = { item -> clipboard.setText(AnnotatedString(item.bodyPlain)) },
-                            )
+                        LazyColumn(
+                            state = listState,
+                            contentPadding = PaddingValues(vertical = ClaritySpace.s16.dp),
+                            verticalArrangement = Arrangement.spacedBy(breakpoint.timelineTurnGap),
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .semantics { contentDescription = ClarityStrings.a11yMessageTimeline },
+                        ) {
+                            items(items = turns, key = { it.id }) { turn ->
+                                TimelineTurnBlock(
+                                    turn = turn,
+                                    room = room,
+                                    breakpoint = breakpoint,
+                                    highlightedMessageId = uiState.highlightedMessageId,
+                                    mediaPathCache = uiState.mediaPathCache,
+                                    mediaTransfers = uiState.mediaTransfers,
+                                    urlPreviews = uiState.urlPreviews,
+                                    showLinkPreviews = uiState.appPreferences.showLinkPreviews,
+                                    audioState = audioState,
+                                    onSwipeReply = { item -> onSetReplyTarget(item, null) },
+                                    onLongPress = { item -> longPressedItem = item },
+                                    onReactionClick = { item, emoji -> onToggleReaction(item, emoji) },
+                                    onOpenReactors = { item ->
+                                        scope.launch {
+                                            reactorsSheetList = onLoadMessageReactions(item.roomId, item.id)
+                                        }
+                                    },
+                                    onOpenThread = onOpenThread,
+                                    onOpenMediaLightbox = onOpenMediaLightbox,
+                                    onRequestMedia = onRequestMedia,
+                                    onCancelMediaTransfer = onCancelMediaTransfer,
+                                    onRequestUrlPreview = onRequestUrlPreview,
+                                    onToggleAudioPlay = { item, path ->
+                                        audioPlayer.togglePlay(
+                                            itemId = item.id,
+                                            localPath = path.orEmpty(),
+                                            fallbackDurationMs = item.mediaDurationMs?.toLong() ?: 15_000L,
+                                            allowSyntheticDemoFallback = uiState.isDemoMode,
+                                            onError = onReportError,
+                                        )
+                                    },
+                                    onSeekAudio = { itemId, frac -> audioPlayer.seekTo(itemId, frac) },
+                                    onCycleAudioSpeed = { audioPlayer.cycleSpeed() },
+                                    onCopyMessage = { item -> clipboard.setText(AnnotatedString(item.bodyPlain)) },
+                                )
+                            }
+                            item(key = "timeline-bottom-anchor") {
+                                Spacer(Modifier.height(0.dp))
+                            }
                         }
-                        item(key = "timeline-bottom-anchor") {
-                            Spacer(Modifier.height(0.dp))
+
+                        if (!isAtBottom && !uiState.scrollToTopForPreview) {
+                            Box(
+                                contentAlignment = Alignment.Center,
+                                modifier = Modifier
+                                    .align(Alignment.BottomEnd)
+                                    .padding(ClaritySpace.s16.dp)
+                                    .size(40.dp)
+                                    .shadow(4.dp, CircleShape)
+                                    .clip(CircleShape)
+                                    .background(colors.surfaceOverlay)
+                                    .border(1.dp, colors.separator, CircleShape)
+                                    .clickable {
+                                        wasPinnedToBottom = true
+                                        scope.launch {
+                                            listState.animateScrollToItem(turns.size)
+                                        }
+                                        uiState.selectedRoomId?.let { rid ->
+                                            onTimelineAtBottomChanged(rid, true)
+                                        }
+                                    }
+                                    .semantics { contentDescription = "Jump to latest messages" },
+                            ) {
+                                ClarityIconView(
+                                    icon = ClarityIcon.ActionChevronDown,
+                                    size = 20.dp,
+                                    tint = colors.textPrimary,
+                                )
+                            }
                         }
                     }
                 }
@@ -2039,9 +2139,11 @@ private fun TelegramLongPressOverlay(
                     HorizontalDivider(color = colors.separator)
                     OverlayActionRow(icon = ClarityIcon.ActionCheckDouble, label = "Seen by", onClick = onSeenBy)
                 }
-                if (isOwn && !item.isRedacted) {
+                if (canEditTimelineMessage(item, isOwn)) {
                     HorizontalDivider(color = colors.separator)
                     OverlayActionRow(icon = ClarityIcon.MessageEdit, label = ClarityStrings.timelineEditMessage, onClick = onEdit)
+                }
+                if (canDeleteTimelineMessage(item, isOwn)) {
                     HorizontalDivider(color = colors.separator)
                     OverlayActionRow(
                         icon = ClarityIcon.MessageDelete,
