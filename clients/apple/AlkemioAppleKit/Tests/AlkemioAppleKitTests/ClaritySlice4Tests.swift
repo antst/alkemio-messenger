@@ -138,7 +138,7 @@ final class ClaritySlice4Tests: XCTestCase {
         }
         store.alkemioNotificationsMarkReadOverride = { ids in
             markedIds.append(ids)
-            return UInt32(ids.count)
+            return 0
         }
 
         await store.loadAlkemioNotifications(reset: true)

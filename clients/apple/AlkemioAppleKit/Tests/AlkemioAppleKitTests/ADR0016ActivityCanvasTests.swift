@@ -140,6 +140,46 @@ final class ADR0016ActivityCanvasTests: XCTestCase {
         store.selectNavSection(.activity)
         XCTAssertTrue(store.isActivitySectionActive)
         XCTAssertEqual(store.selectedNotificationId, "notif-memo-1")
+
+        // Blocker #1: Interactively selecting a chat (e.g. Quick Switcher / push tap) while on
+        // Activity switches back to `.chats` — even when selecting the already-selected room!
+        store.selectRoom("!room-alpha:alkem.io")
+        XCTAssertFalse(store.isActivitySectionActive)
+        XCTAssertEqual(store.selectedNavSection, .chats)
+        XCTAssertEqual(store.selectedRoomId, "!room-alpha:alkem.io")
+    }
+
+    func testMarkReadAndUnreadRollbackOnErrorAndAdoptServerUnreadCount() async {
+        let store = makeStore()
+        // Server returns authoritative unread count 1 (e.g. another device read one too)
+        store.alkemioNotificationsMarkReadOverride = { _ in 1 }
+        await store.markAlkemioNotificationRead(id: "notif-memo-1")
+        XCTAssertTrue(store.alkemioNotifications[0].isRead)
+        XCTAssertEqual(store.alkemioNotificationsUnreadCount, 1)
+
+        // Failing mark-unread rolls back both isRead and unreadCount
+        store.alkemioNotificationsMarkUnreadOverride = { _ in
+            throw FfiError.Network(message: "offline")
+        }
+        await store.markAlkemioNotificationUnread(id: "notif-memo-1")
+        XCTAssertTrue(store.alkemioNotifications[0].isRead, "Failed mark-unread must roll back isRead")
+        XCTAssertEqual(store.alkemioNotificationsUnreadCount, 1, "Failed mark-unread must roll back unreadCount")
+        XCTAssertNotNil(store.errorBanner)
+
+        // Succeeding mark-unread adopts server unread count
+        store.errorBanner = nil
+        store.alkemioNotificationsMarkUnreadOverride = { _ in 4 }
+        await store.markAlkemioNotificationUnread(id: "notif-memo-1")
+        XCTAssertFalse(store.alkemioNotifications[0].isRead)
+        XCTAssertEqual(store.alkemioNotificationsUnreadCount, 4)
+
+        // Failing mark-read rolls back
+        store.alkemioNotificationsMarkReadOverride = { _ in
+            throw FfiError.Network(message: "offline")
+        }
+        await store.markAlkemioNotificationRead(id: "notif-memo-1")
+        XCTAssertFalse(store.alkemioNotifications[0].isRead, "Failed mark-read must roll back isRead")
+        XCTAssertEqual(store.alkemioNotificationsUnreadCount, 4, "Failed mark-read must roll back unreadCount")
     }
 
     func testFourFilterChipsFilterMentionsInvitationsUnreadAndAll() {
@@ -156,7 +196,7 @@ final class ADR0016ActivityCanvasTests: XCTestCase {
         var markedReadIds: [[String]] = []
         store.alkemioNotificationsMarkReadOverride = { ids in
             markedReadIds.append(ids)
-            return UInt32(ids.count)
+            return 2
         }
 
         store.selectNavSection(.activity)
@@ -189,11 +229,11 @@ final class ADR0016ActivityCanvasTests: XCTestCase {
         var unreadCalls: [[String]] = []
         store.alkemioNotificationsMarkReadOverride = { ids in
             readCalls.append(ids)
-            return UInt32(ids.count)
+            return 2
         }
         store.alkemioNotificationsMarkUnreadOverride = { ids in
             unreadCalls.append(ids)
-            return UInt32(ids.count)
+            return 3
         }
         var openedMemoIds: [String] = []
         store.onOpenDocumentWindow = { openedMemoIds.append($0) }
@@ -251,11 +291,56 @@ final class ADR0016ActivityCanvasTests: XCTestCase {
             try png.write(to: URL(fileURLWithPath: outDir).appendingPathComponent(filename))
         }
 
-        // 1. Desktop 3-column Activity Empty Canvas (no selection)
-        let emptyStore = makeStore()
-        emptyStore.sessionState = .signedIn
-        emptyStore.selectNavSection(.activity)
-        emptyStore.selectNotification(nil, startDwellTimer: false)
+        // Helper: populate and select a real chat room BEFORE switching to Activity so all desktop
+        // QA screenshots prove zero stale chat-timeline leakage in Column 3 (ui-qa Blocker #6).
+        func makeActivityStore(selectedNotification: String?) -> MessengerStore {
+            let store = makeStore()
+            store.sessionState = .signedIn
+            store.rooms = [
+                FfiRoomSummary(
+                    id: "!room-alpha:alkem.io",
+                    matrixRoomId: "!room-alpha:alkem.io",
+                    kind: .group,
+                    title: "Core Engineering",
+                    topic: "Release engineering & architecture",
+                    avatarMxc: nil,
+                    avatarMonogram: "CE",
+                    avatarColorIndex: 2,
+                    unreadCount: 0,
+                    highlightCount: 0,
+                    lastMessageId: "$evt-1",
+                    lastMessagePreview: "This chat timeline must NEVER leak into Activity Column 3.",
+                    lastMessageTsMs: 1_735_000_000_000,
+                    typingActorIds: [],
+                    isPinned: false,
+                    isMuted: false,
+                    isArchived: false,
+                    isMarkedUnread: false,
+                    draftText: nil,
+                    fullyReadEventId: nil,
+                    fullyReadUpToTsMs: nil,
+                    peerReadEventId: nil,
+                    peerReadUpToTsMs: nil,
+                    directPeerId: nil,
+                    isVirtualContributor: false,
+                    canEditInfo: true,
+                    canInvite: true,
+                    canKickBan: false,
+                    canManageRoles: false,
+                    canResetConversation: false,
+                    activeCallId: nil,
+                    activeCallParticipants: [],
+                    activeCallMemberships: []
+                ),
+            ]
+            store.selectRoom("!room-alpha:alkem.io")
+            store.selectNavSection(.activity)
+            store.selectNotification(selectedNotification, startDwellTimer: false)
+            return store
+        }
+
+        // 1. Desktop 3-column Activity Empty Canvas (no selection, after having selected a chat!)
+        let emptyStore = makeActivityStore(selectedNotification: nil)
 
         try renderPNG(
             MessengerShellView(store: emptyStore).preferredColorScheme(.light),
@@ -271,10 +356,7 @@ final class ADR0016ActivityCanvasTests: XCTestCase {
         )
 
         // 2. Desktop 3-column Activity Detail: Memo target
-        let memoStore = makeStore()
-        memoStore.sessionState = .signedIn
-        memoStore.selectNavSection(.activity)
-        memoStore.selectNotification("notif-memo-1", startDwellTimer: false)
+        let memoStore = makeActivityStore(selectedNotification: "notif-memo-1")
 
         try renderPNG(
             MessengerShellView(store: memoStore).preferredColorScheme(.light),
@@ -290,10 +372,7 @@ final class ADR0016ActivityCanvasTests: XCTestCase {
         )
 
         // 3. Desktop 3-column Activity Detail: Space update
-        let spaceStore = makeStore()
-        spaceStore.sessionState = .signedIn
-        spaceStore.selectNavSection(.activity)
-        spaceStore.selectNotification("notif-space-3", startDwellTimer: false)
+        let spaceStore = makeActivityStore(selectedNotification: "notif-space-3")
 
         try renderPNG(
             MessengerShellView(store: spaceStore).preferredColorScheme(.light),
@@ -308,15 +387,27 @@ final class ADR0016ActivityCanvasTests: XCTestCase {
             filename: "03-activity-detail-space-dark.png"
         )
 
-        // 4. Compact Phone Activity Detail Card (393x852)
+        // 4. Compact Phone Pushed Activity Detail Shell (393x852, single-row header with Back + icon actions)
         try renderPNG(
-            ActivityDetailCanvasView(store: spaceStore, notificationId: "notif-space-3").preferredColorScheme(.light),
+            ActivityDetailCanvasView(
+                store: spaceStore,
+                notificationId: "notif-space-3",
+                isCompactPhone: true,
+                onBack: {}
+            )
+            .preferredColorScheme(.light),
             size: CGSize(width: 393, height: 852),
             appearance: .aqua,
             filename: "04-activity-phone-detail-light.png"
         )
         try renderPNG(
-            ActivityDetailCanvasView(store: spaceStore, notificationId: "notif-space-3").preferredColorScheme(.dark),
+            ActivityDetailCanvasView(
+                store: spaceStore,
+                notificationId: "notif-space-3",
+                isCompactPhone: true,
+                onBack: {}
+            )
+            .preferredColorScheme(.dark),
             size: CGSize(width: 393, height: 852),
             appearance: .darkAqua,
             filename: "04-activity-phone-detail-dark.png"

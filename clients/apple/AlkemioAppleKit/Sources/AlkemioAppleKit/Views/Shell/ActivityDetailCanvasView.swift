@@ -20,13 +20,22 @@ import UIKit
 public struct ActivityDetailCanvasView: View {
     @Bindable var store: MessengerStore
     private let explicitNotificationId: String?
+    private let isCompactPhone: Bool
+    private let onBack: (() -> Void)?
 
     @Environment(\.openURL) private var openURL
     @State private var copiedLinkFeedback: Bool = false
 
-    public init(store: MessengerStore, notificationId: String? = nil) {
+    public init(
+        store: MessengerStore,
+        notificationId: String? = nil,
+        isCompactPhone: Bool = false,
+        onBack: (() -> Void)? = nil
+    ) {
         self.store = store
         self.explicitNotificationId = notificationId
+        self.isCompactPhone = isCompactPhone
+        self.onBack = onBack
     }
 
     private var activeId: String? {
@@ -52,6 +61,11 @@ public struct ActivityDetailCanvasView: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(ClarityTokens.Colors.surfaceCanvas)
+        .onDisappear {
+            if isCompactPhone {
+                store.cancelNotificationDwellTimer()
+            }
+        }
     }
 
     // MARK: - Empty Canvas (No Selection / All Caught Up)
@@ -135,46 +149,56 @@ public struct ActivityDetailCanvasView: View {
 
     private func detailHeader(for item: FfiAlkemioNotificationItem) -> some View {
         HStack(spacing: ClarityTokens.Space.s8) {
+            if isCompactPhone, let onBack {
+                Button(action: onBack) {
+                    ClarityIconView(.actionChevronLeft, size: 17, lineWidth: 2.0)
+                        .foregroundStyle(ClarityTokens.Colors.accent)
+                        .frame(width: 34, height: 34)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Back")
+            }
+
             kindBadge(for: item)
             readStatusPill(isRead: item.isRead)
 
-            Spacer(minLength: 8)
+            Spacer(minLength: 6)
 
-            Button {
-                Task { await store.toggleAlkemioNotificationRead(id: item.id) }
-            } label: {
-                HStack(spacing: 5) {
-                    ClarityIconView(item.isRead ? .navActivity : .actionCheck, size: 13.5, lineWidth: 1.75)
-                    Text(item.isRead ? ClarityStrings.feedMarkUnread : ClarityStrings.feedMarkRead)
-                        .font(ClarityTokens.Typography.caption.font.weight(.medium))
+            if isCompactPhone {
+                // Single-row compact phone action buttons (zero line wrapping at 393 pt)
+                ClarityIconButton(
+                    icon: item.isRead ? .navActivity : .actionCheck,
+                    size: 16,
+                    buttonSize: 34,
+                    helpText: item.isRead ? ClarityStrings.feedMarkUnread : ClarityStrings.feedMarkRead
+                ) {
+                    Task { await store.toggleAlkemioNotificationRead(id: item.id) }
                 }
-                .foregroundStyle(ClarityTokens.Colors.textSecondary)
-                .padding(.horizontal, 10)
-                .padding(.vertical, 5)
-                .background(
-                    ClarityTokens.Colors.surfaceRaised,
-                    in: RoundedRectangle(cornerRadius: ClarityTokens.Radius.r6, style: .continuous)
-                )
-                .overlay(
-                    RoundedRectangle(cornerRadius: ClarityTokens.Radius.r6, style: .continuous)
-                        .strokeBorder(ClarityTokens.Colors.separator, lineWidth: 1)
-                )
-            }
-            .buttonStyle(.plain)
-            .help(item.isRead ? ClarityStrings.feedMarkUnread : ClarityStrings.feedMarkRead)
+                .accessibilityLabel(item.isRead ? ClarityStrings.feedMarkUnread : ClarityStrings.feedMarkRead)
 
-            if let url = resolvedUrl(for: item) {
+                if let url = resolvedUrl(for: item) {
+                    ClarityIconButton(
+                        icon: copiedLinkFeedback ? .actionCheck : .messageLink,
+                        size: 16,
+                        buttonSize: 34,
+                        helpText: ClarityStrings.feedCopyLink
+                    ) {
+                        copyLink(url.absoluteString)
+                    }
+                    .accessibilityLabel(ClarityStrings.feedCopyLink)
+                }
+            } else {
                 Button {
-                    copyLink(url.absoluteString)
+                    Task { await store.toggleAlkemioNotificationRead(id: item.id) }
                 } label: {
                     HStack(spacing: 5) {
-                        ClarityIconView(copiedLinkFeedback ? .actionCheck : .messageLink, size: 13.5, lineWidth: 1.75)
-                        Text(copiedLinkFeedback ? "Copied" : ClarityStrings.feedCopyLink)
+                        ClarityIconView(item.isRead ? .navActivity : .actionCheck, size: 13.5, lineWidth: 1.75)
+                        Text(item.isRead ? ClarityStrings.feedMarkUnread : ClarityStrings.feedMarkRead)
                             .font(ClarityTokens.Typography.caption.font.weight(.medium))
+                            .lineLimit(1)
                     }
-                    .foregroundStyle(
-                        copiedLinkFeedback ? ClarityTokens.Colors.accent : ClarityTokens.Colors.textSecondary
-                    )
+                    .foregroundStyle(ClarityTokens.Colors.textSecondary)
                     .padding(.horizontal, 10)
                     .padding(.vertical, 5)
                     .background(
@@ -187,10 +211,38 @@ public struct ActivityDetailCanvasView: View {
                     )
                 }
                 .buttonStyle(.plain)
-                .help(ClarityStrings.feedCopyLink)
+                .help(item.isRead ? ClarityStrings.feedMarkUnread : ClarityStrings.feedMarkRead)
+
+                if let url = resolvedUrl(for: item) {
+                    Button {
+                        copyLink(url.absoluteString)
+                    } label: {
+                        HStack(spacing: 5) {
+                            ClarityIconView(copiedLinkFeedback ? .actionCheck : .messageLink, size: 13.5, lineWidth: 1.75)
+                            Text(copiedLinkFeedback ? "Copied" : ClarityStrings.feedCopyLink)
+                                .font(ClarityTokens.Typography.caption.font.weight(.medium))
+                                .lineLimit(1)
+                        }
+                        .foregroundStyle(
+                            copiedLinkFeedback ? ClarityTokens.Colors.accent : ClarityTokens.Colors.textSecondary
+                        )
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .background(
+                            ClarityTokens.Colors.surfaceRaised,
+                            in: RoundedRectangle(cornerRadius: ClarityTokens.Radius.r6, style: .continuous)
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: ClarityTokens.Radius.r6, style: .continuous)
+                                .strokeBorder(ClarityTokens.Colors.separator, lineWidth: 1)
+                        )
+                    }
+                    .buttonStyle(.plain)
+                    .help(ClarityStrings.feedCopyLink)
+                }
             }
         }
-        .padding(.horizontal, ClarityTokens.Space.s20)
+        .padding(.horizontal, isCompactPhone ? ClarityTokens.Space.s12 : ClarityTokens.Space.s20)
         .frame(height: ClarityTokens.Layout.headerHeight)
         .background(ClarityTokens.Colors.surfaceCanvas)
     }
@@ -367,7 +419,9 @@ public struct ActivityDetailCanvasView: View {
             ClarityIconView(icon, size: 13, lineWidth: 1.75)
             Text(label)
                 .font(ClarityTokens.Typography.badge.font.weight(.semibold))
+                .lineLimit(1)
         }
+        .fixedSize()
         .foregroundStyle(ClarityTokens.Colors.accent)
         .padding(.horizontal, 9)
         .padding(.vertical, 4)
@@ -381,7 +435,9 @@ public struct ActivityDetailCanvasView: View {
                 .frame(width: 6, height: 6)
             Text(isRead ? ClarityStrings.feedStatusRead : ClarityStrings.feedStatusUnread)
                 .font(ClarityTokens.Typography.badge.font.weight(.medium))
+                .lineLimit(1)
         }
+        .fixedSize()
         .foregroundStyle(isRead ? ClarityTokens.Colors.textSecondary : ClarityTokens.Colors.textPrimary)
         .padding(.horizontal, 9)
         .padding(.vertical, 4)

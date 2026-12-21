@@ -420,6 +420,7 @@ public final class MessengerStore {
     /// Configurable dwell duration before marking a previewed unread notification read (default 1000 ms).
     public var notificationDwellDelayNs: UInt64 = 1_000_000_000
     @ObservationIgnored private var notificationDwellTask: Task<Void, Never>?
+    @ObservationIgnored private var notificationMutationEpochById: [String: UInt64] = [:]
     /// Optional test override for `markAlkemioNotificationsUnread`.
     public var alkemioNotificationsMarkUnreadOverride: (([String]) async throws -> UInt32)?
 
@@ -2140,7 +2141,7 @@ public final class MessengerStore {
             return
         }
         pendingInitialRoomRestore = nil
-        selectRoom(pending.roomId)
+        selectRoom(pending.roomId, switchToChats: false)
     }
 
     private func refreshCachedRooms(reconcileActiveRoomReadState: Bool) {
@@ -2515,7 +2516,10 @@ public final class MessengerStore {
         }
     }
 
-    public func selectRoom(_ roomId: String) {
+    public func selectRoom(_ roomId: String, switchToChats: Bool = true) {
+        if switchToChats && isActivitySectionActive {
+            selectNavSection(.chats)
+        }
         guard selectedRoomId != roomId else { return }
         flushPendingDraftNow()
         if let prevRoomId = selectedRoomId, case .thread(let prevRoot) = inspectorMode {
@@ -6856,15 +6860,20 @@ public final class MessengerStore {
         }
     }
 
-    public func markAlkemioNotificationRead(id: String) async {
-        cancelNotificationDwellTimer()
+    public func markAlkemioNotificationRead(id: String, fromDwellTimer: Bool = false) async {
+        if !fromDwellTimer && selectedNotificationId == id {
+            cancelNotificationDwellTimer()
+        }
         guard let idx = alkemioNotifications.firstIndex(where: { $0.id == id }),
               !alkemioNotifications[idx].isRead
         else { return }
+        let previousUnread = alkemioNotificationsUnreadCount
         alkemioNotifications[idx].isRead = true
         if alkemioNotificationsUnreadCount > 0 {
             alkemioNotificationsUnreadCount -= 1
         }
+        let nextEpoch = (notificationMutationEpochById[id] ?? 0) &+ 1
+        notificationMutationEpochById[id] = nextEpoch
         let capturedSession = sessionEpoch
         let clientBox = ClientBox(client)
         let opId = beginProfileOperation()
@@ -6873,25 +6882,43 @@ public final class MessengerStore {
             endProfileOperation(opId)
         }
         do {
+            let serverUnread: UInt32?
             if let override = alkemioNotificationsMarkReadOverride {
-                _ = try await override([id])
+                serverUnread = try await override([id])
             } else {
-                _ = try await clientBox.client?.markAlkemioNotificationsRead(notificationUuids: [id])
+                serverUnread = try await clientBox.client?.markAlkemioNotificationsRead(notificationUuids: [id])
+            }
+            if sessionEpoch == capturedSession,
+               notificationMutationEpochById[id] == nextEpoch,
+               let serverUnread
+            {
+                alkemioNotificationsUnreadCount = serverUnread
             }
         } catch {
             if sessionEpoch == capturedSession {
+                if notificationMutationEpochById[id] == nextEpoch {
+                    if let rollbackIdx = alkemioNotifications.firstIndex(where: { $0.id == id }) {
+                        alkemioNotifications[rollbackIdx].isRead = false
+                    }
+                    alkemioNotificationsUnreadCount = previousUnread
+                }
                 errorBanner = describeError(error)
             }
         }
     }
 
     public func markAlkemioNotificationUnread(id: String) async {
-        cancelNotificationDwellTimer()
+        if selectedNotificationId == id {
+            cancelNotificationDwellTimer()
+        }
         guard let idx = alkemioNotifications.firstIndex(where: { $0.id == id }),
               alkemioNotifications[idx].isRead
         else { return }
+        let previousUnread = alkemioNotificationsUnreadCount
         alkemioNotifications[idx].isRead = false
         alkemioNotificationsUnreadCount += 1
+        let nextEpoch = (notificationMutationEpochById[id] ?? 0) &+ 1
+        notificationMutationEpochById[id] = nextEpoch
         let capturedSession = sessionEpoch
         let clientBox = ClientBox(client)
         let opId = beginProfileOperation()
@@ -6900,13 +6927,26 @@ public final class MessengerStore {
             endProfileOperation(opId)
         }
         do {
+            let serverUnread: UInt32?
             if let override = alkemioNotificationsMarkUnreadOverride {
-                _ = try await override([id])
+                serverUnread = try await override([id])
             } else {
-                _ = try await clientBox.client?.markAlkemioNotificationsUnread(notificationUuids: [id])
+                serverUnread = try await clientBox.client?.markAlkemioNotificationsUnread(notificationUuids: [id])
+            }
+            if sessionEpoch == capturedSession,
+               notificationMutationEpochById[id] == nextEpoch,
+               let serverUnread
+            {
+                alkemioNotificationsUnreadCount = serverUnread
             }
         } catch {
             if sessionEpoch == capturedSession {
+                if notificationMutationEpochById[id] == nextEpoch {
+                    if let rollbackIdx = alkemioNotifications.firstIndex(where: { $0.id == id }) {
+                        alkemioNotifications[rollbackIdx].isRead = true
+                    }
+                    alkemioNotificationsUnreadCount = previousUnread
+                }
                 errorBanner = describeError(error)
             }
         }
@@ -6931,8 +6971,14 @@ public final class MessengerStore {
         showAlkemioNotificationsFeed = (section == .activity)
         if section == .spaces {
             loadHierarchyScope(scopeId: nil)
-        } else if section == .activity && alkemioNotifications.isEmpty && !isLoadingAlkemioNotifications {
-            Task { await loadAlkemioNotifications(reset: true) }
+        } else if section == .activity {
+            if alkemioNotifications.isEmpty && !isLoadingAlkemioNotifications {
+                Task { await loadAlkemioNotifications(reset: true) }
+            }
+            // Restart dwell if returning to Activity with an unread notification already selected.
+            if let currentId = selectedNotificationId {
+                selectNotification(currentId, startDwellTimer: true)
+            }
         }
     }
 
@@ -6959,7 +7005,8 @@ public final class MessengerStore {
                   self.selectedNotificationId == id,
                   self.isActivitySectionActive
             else { return }
-            await self.markAlkemioNotificationRead(id: id)
+            self.notificationDwellTask = nil
+            await self.markAlkemioNotificationRead(id: id, fromDwellTimer: true)
         }
     }
 
@@ -7053,8 +7100,11 @@ public final class MessengerStore {
     }
 
     public func markAllAlkemioNotificationsRead() async {
+        cancelNotificationDwellTimer()
         let unreadIds = alkemioNotifications.filter { !$0.isRead }.map(\.id)
         guard !unreadIds.isEmpty else { return }
+        let previousUnread = alkemioNotificationsUnreadCount
+        let unreadIdSet = Set(unreadIds)
         for idx in alkemioNotifications.indices {
             alkemioNotifications[idx].isRead = true
         }
@@ -7067,13 +7117,21 @@ public final class MessengerStore {
             endProfileOperation(opId)
         }
         do {
+            let serverUnread: UInt32?
             if let override = alkemioNotificationsMarkReadOverride {
-                _ = try await override(unreadIds)
+                serverUnread = try await override(unreadIds)
             } else {
-                _ = try await clientBox.client?.markAlkemioNotificationsRead(notificationUuids: unreadIds)
+                serverUnread = try await clientBox.client?.markAlkemioNotificationsRead(notificationUuids: unreadIds)
+            }
+            if sessionEpoch == capturedSession, let serverUnread {
+                alkemioNotificationsUnreadCount = serverUnread
             }
         } catch {
             if sessionEpoch == capturedSession {
+                for idx in alkemioNotifications.indices where unreadIdSet.contains(alkemioNotifications[idx].id) {
+                    alkemioNotifications[idx].isRead = false
+                }
+                alkemioNotificationsUnreadCount = previousUnread
                 errorBanner = describeError(error)
             }
         }

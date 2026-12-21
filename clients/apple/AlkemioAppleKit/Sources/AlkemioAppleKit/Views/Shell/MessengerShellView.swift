@@ -230,84 +230,33 @@ public struct MessengerShellView: View {
             }
         }
         .background(ClarityTokens.Colors.surfaceCanvas)
-        .background {
-            if store.isActivitySectionActive {
-                activityKeyboardTriageTriggers
-            }
-        }
+        #if os(macOS)
+        .background(
+            ActivityKeyboardTriageMonitor(
+                isEnabled: {
+                    store.isActivitySectionActive
+                        && store.callSurfaceMode != .stage
+                        && !store.showQuickSwitcher
+                        && !store.showNewChatSheet
+                        && !store.showSettingsSheet
+                        && !store.showActorProfileSheet
+                        && store.lightboxMedia == nil
+                        && store.folderEditorTarget == nil
+                },
+                onNext: { store.selectNextNotification() },
+                onPrevious: { store.selectPreviousNotification() },
+                onOpen: { forceBrowser in
+                    store.openSelectedNotification(openInBrowser: { openURL($0) }, forceBrowser: forceBrowser)
+                },
+                onToggleRead: { store.toggleSelectedNotificationRead() },
+                onMarkAllRead: { Task { await store.markAllAlkemioNotificationsRead() } },
+                onClearSelection: { store.clearSelectedNotification() }
+            )
+        )
+        #endif
         .environment(\.openURL, OpenURLAction { url in
             store.handleInAppURL(url) ? .handled : .systemAction
         })
-    }
-
-    /// `scope: "activity"` keyboard triage shortcuts (`ADR-0016` / `AlkemioCommands.swift`).
-    /// Guarded on macOS so typing in any active text field is never intercepted.
-    private var activityKeyboardTriageTriggers: some View {
-        Group {
-            Button("") {
-                guard !isTextInputFocused else { return }
-                store.selectNextNotification()
-            }
-            .keyboardShortcut(.downArrow, modifiers: [])
-
-            Button("") {
-                guard !isTextInputFocused else { return }
-                store.selectNextNotification()
-            }
-            .keyboardShortcut("j", modifiers: [])
-
-            Button("") {
-                guard !isTextInputFocused else { return }
-                store.selectPreviousNotification()
-            }
-            .keyboardShortcut(.upArrow, modifiers: [])
-
-            Button("") {
-                guard !isTextInputFocused else { return }
-                store.selectPreviousNotification()
-            }
-            .keyboardShortcut("k", modifiers: [])
-
-            Button("") {
-                guard !isTextInputFocused else { return }
-                store.openSelectedNotification(openInBrowser: { openURL($0) }, forceBrowser: false)
-            }
-            .keyboardShortcut(.return, modifiers: [])
-
-            Button("") {
-                guard !isTextInputFocused else { return }
-                store.openSelectedNotification(openInBrowser: { openURL($0) }, forceBrowser: true)
-            }
-            .keyboardShortcut(.return, modifiers: .command)
-
-            Button("") {
-                guard !isTextInputFocused else { return }
-                store.toggleSelectedNotificationRead()
-            }
-            .keyboardShortcut("m", modifiers: [])
-
-            Button("") {
-                guard !isTextInputFocused else { return }
-                Task { await store.markAllAlkemioNotificationsRead() }
-            }
-            .keyboardShortcut("m", modifiers: .shift)
-
-            Button("") {
-                guard !isTextInputFocused else { return }
-                store.clearSelectedNotification()
-            }
-            .keyboardShortcut(.escape, modifiers: [])
-        }
-        .opacity(0)
-        .allowsHitTesting(false)
-    }
-
-    private var isTextInputFocused: Bool {
-        #if os(macOS)
-        return NSApp.keyWindow?.firstResponder is NSTextView
-        #else
-        return false
-        #endif
     }
 
     @ViewBuilder
@@ -406,3 +355,156 @@ private struct ClarityPaneResizeHandle: View {
             }
     }
 }
+
+#if os(macOS)
+/// Local `NSEvent` keyDown monitor for `scope: "activity"` triage shortcuts (`ADR-0016`).
+///
+/// Unlike hidden SwiftUI `.keyboardShortcut` buttons (which AppKit evaluates as key equivalents
+/// BEFORE focused text fields and therefore steal `j`, `k`, `m`, `↑`, `↓`, `Return`, `Esc` from
+/// `⌘K` Quick Switcher and modal search fields), this monitor returns `event` untouched whenever
+/// a text input (`NSTextView`) is focused or an overlay/sheet/call stage is active.
+private struct ActivityKeyboardTriageMonitor: NSViewRepresentable {
+    let isEnabled: () -> Bool
+    let onNext: () -> Void
+    let onPrevious: () -> Void
+    let onOpen: (Bool) -> Void
+    let onToggleRead: () -> Void
+    let onMarkAllRead: () -> Void
+    let onClearSelection: () -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(
+            isEnabled: isEnabled,
+            onNext: onNext,
+            onPrevious: onPrevious,
+            onOpen: onOpen,
+            onToggleRead: onToggleRead,
+            onMarkAllRead: onMarkAllRead,
+            onClearSelection: onClearSelection
+        )
+    }
+
+    func makeNSView(context: Context) -> NSView {
+        let view = NSView(frame: .zero)
+        context.coordinator.install(hostView: view)
+        return view
+    }
+
+    func updateNSView(_ nsView: NSView, context: Context) {
+        context.coordinator.isEnabled = isEnabled
+        context.coordinator.onNext = onNext
+        context.coordinator.onPrevious = onPrevious
+        context.coordinator.onOpen = onOpen
+        context.coordinator.onToggleRead = onToggleRead
+        context.coordinator.onMarkAllRead = onMarkAllRead
+        context.coordinator.onClearSelection = onClearSelection
+        context.coordinator.hostView = nsView
+    }
+
+    static func dismantleNSView(_ nsView: NSView, coordinator: Coordinator) {
+        coordinator.uninstall()
+    }
+
+    @MainActor
+    final class Coordinator {
+        var isEnabled: () -> Bool
+        var onNext: () -> Void
+        var onPrevious: () -> Void
+        var onOpen: (Bool) -> Void
+        var onToggleRead: () -> Void
+        var onMarkAllRead: () -> Void
+        var onClearSelection: () -> Void
+        weak var hostView: NSView?
+        private var monitor: Any?
+
+        init(
+            isEnabled: @escaping () -> Bool,
+            onNext: @escaping () -> Void,
+            onPrevious: @escaping () -> Void,
+            onOpen: @escaping (Bool) -> Void,
+            onToggleRead: @escaping () -> Void,
+            onMarkAllRead: @escaping () -> Void,
+            onClearSelection: @escaping () -> Void
+        ) {
+            self.isEnabled = isEnabled
+            self.onNext = onNext
+            self.onPrevious = onPrevious
+            self.onOpen = onOpen
+            self.onToggleRead = onToggleRead
+            self.onMarkAllRead = onMarkAllRead
+            self.onClearSelection = onClearSelection
+        }
+
+        func install(hostView: NSView) {
+            self.hostView = hostView
+            guard monitor == nil else { return }
+            monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+                guard let self else { return event }
+                return self.handleKeyDown(event)
+            }
+        }
+
+        func uninstall() {
+            if let monitor {
+                NSEvent.removeMonitor(monitor)
+                self.monitor = nil
+            }
+        }
+
+        private func handleKeyDown(_ event: NSEvent) -> NSEvent? {
+            guard isEnabled() else { return event }
+            // Only handle keys targeted at this window (never steal from pop-out Memo windows or sheets)
+            guard let hostWindow = hostView?.window, event.window === hostWindow else { return event }
+            if hostWindow.firstResponder is NSTextView {
+                return event
+            }
+            let flags = event.modifierFlags.intersection([.command, .option, .control, .shift])
+            let chars = event.charactersIgnoringModifiers?.lowercased() ?? ""
+
+            switch event.keyCode {
+            case 125: // Down Arrow
+                guard flags.isEmpty else { return event }
+                onNext()
+                return nil
+            case 126: // Up Arrow
+                guard flags.isEmpty else { return event }
+                onPrevious()
+                return nil
+            case 36, 76: // Return / Enter
+                if flags.isEmpty {
+                    onOpen(false)
+                    return nil
+                } else if flags == .command {
+                    onOpen(true)
+                    return nil
+                }
+                return event
+            case 53: // Escape
+                guard flags.isEmpty else { return event }
+                onClearSelection()
+                return nil
+            default:
+                break
+            }
+
+            if chars == "j" && flags.isEmpty {
+                onNext()
+                return nil
+            }
+            if chars == "k" && flags.isEmpty {
+                onPrevious()
+                return nil
+            }
+            if chars == "m" && flags.isEmpty {
+                onToggleRead()
+                return nil
+            }
+            if chars == "m" && flags == .shift {
+                onMarkAllRead()
+                return nil
+            }
+            return event
+        }
+    }
+}
+#endif

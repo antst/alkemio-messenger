@@ -283,10 +283,15 @@ public struct AdaptiveMessengerShellView: View {
                             .toolbar(.hidden, for: .navigationBar)
                             #endif
                             .navigationDestination(for: String.self) { notificationId in
-                                ActivityDetailCanvasView(store: store, notificationId: notificationId)
-                                    #if os(iOS)
-                                    .navigationBarTitleDisplayMode(.inline)
-                                    #endif
+                                ActivityDetailCanvasView(
+                                    store: store,
+                                    notificationId: notificationId,
+                                    isCompactPhone: true,
+                                    onBack: { compactActivityPath.removeAll() }
+                                )
+                                #if os(iOS)
+                                .toolbar(.hidden, for: .navigationBar)
+                                #endif
                             }
                         }
                     case .settings:

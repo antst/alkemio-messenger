@@ -183,6 +183,7 @@ public struct AlkemioNotificationsFeedView: View {
                         )
                     }
                     .buttonStyle(.plain)
+                    .accessibilityAddTraits(isSelected ? [.isButton, .isSelected] : [.isButton])
                 }
             }
             .padding(.horizontal, ClarityTokens.Space.s12)
@@ -371,7 +372,6 @@ public struct AlkemioNotificationsFeedView: View {
                         Text(ClarityStrings.feedOpenChat)
                             .font(ClarityTokens.Typography.badge.font.weight(.medium))
                     } else if item.browserUrl != nil {
-                        ClarityIconView(.messageExternalLink, size: 11, lineWidth: 1.75)
                         Text(ClarityStrings.feedOpenInBrowser)
                             .font(ClarityTokens.Typography.badge.font)
                     }
@@ -400,6 +400,8 @@ public struct AlkemioNotificationsFeedView: View {
         .onTapGesture(count: 1) {
             handlePrimaryTap(on: item)
         }
+        .accessibilityElement(children: .combine)
+        .accessibilityAddTraits(isSelected ? [.isButton, .isSelected] : [.isButton])
         .contextMenu {
             Button {
                 Task { await store.toggleAlkemioNotificationRead(id: item.id) }
