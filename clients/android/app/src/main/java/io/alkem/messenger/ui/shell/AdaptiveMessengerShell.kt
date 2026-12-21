@@ -3,9 +3,12 @@ package io.alkem.messenger.ui.shell
 import android.Manifest
 import android.app.Activity
 import android.content.Context
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.media.projection.MediaProjectionManager
+import android.net.Uri
 import android.os.Build
+import android.provider.Settings
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -28,7 +31,9 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -58,6 +63,7 @@ import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
@@ -79,6 +85,7 @@ import io.alkem.messenger.DocumentActivity
 import io.alkem.messenger.design.ClarityIcon
 import io.alkem.messenger.design.ClarityIconView
 import io.alkem.messenger.design.ClarityRadius
+import io.alkem.messenger.design.ClaritySpace
 import io.alkem.messenger.design.ClarityStrings
 import io.alkem.messenger.design.ClarityTheme
 import io.alkem.messenger.platform.NotificationCoordinator
@@ -227,6 +234,16 @@ private fun SignedInAdaptiveWorkspace(
         action?.invoke(micGranted, camGranted)
     }
 
+    fun openAppSettings() {
+        runCatching {
+            val intent = Intent(
+                Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                Uri.fromParts("package", context.packageName, null),
+            ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            context.startActivity(intent)
+        }
+    }
+
     fun requestCallPermissionsAndRun(
         requireMic: Boolean = true,
         withVideo: Boolean,
@@ -247,10 +264,22 @@ private fun SignedInAdaptiveWorkspace(
         } else {
             pendingCallAction = { micGranted, camGranted ->
                 if (requireMic && !micGranted) {
-                    store.setErrorBanner("Microphone permission is required to join a call.")
+                    store.setErrorBanner(
+                        message = "Microphone permission is required to join a call.",
+                        offerOpenSettings = true,
+                    )
                 } else if (!requireMic && withVideo && !camGranted) {
-                    store.setErrorBanner("Camera permission is required to turn on video.")
+                    store.setErrorBanner(
+                        message = "Camera permission is required to turn on video.",
+                        offerOpenSettings = true,
+                    )
                 } else {
+                    if (withVideo && !camGranted) {
+                        store.setErrorBanner(
+                            message = "Camera permission is required to turn on video.",
+                            offerOpenSettings = true,
+                        )
+                    }
                     // Fall back cleanly to audio-only when CAMERA was denied on a video call
                     action(withVideo && camGranted)
                 }
@@ -1110,6 +1139,67 @@ private fun SignedInAdaptiveWorkspace(
                 onDecline = { store.declineIncomingCall() },
                 modifier = Modifier.align(Alignment.TopCenter),
             )
+        }
+
+        // Floating Error / Permission Action Banner (visible above both chat & Call Stage, with 1-tap Open Settings)
+        val bannerMessage = uiState.errorBanner
+        if (!bannerMessage.isNullOrBlank()) {
+            val bannerShape = RoundedCornerShape(ClarityRadius.r10.dp)
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .statusBarsPadding()
+                    .padding(horizontal = ClaritySpace.s16.dp, vertical = 10.dp)
+                    .widthIn(max = 520.dp)
+                    .fillMaxWidth()
+                    .clip(bannerShape)
+                    .background(colors.surfaceOverlay)
+                    .border(1.dp, colors.danger.copy(alpha = 0.55f), bannerShape)
+                    .padding(horizontal = 12.dp, vertical = 10.dp),
+            ) {
+                ClarityIconView(
+                    icon = ClarityIcon.StatusAlert,
+                    size = 16.dp,
+                    tint = colors.danger,
+                )
+                Text(
+                    text = bannerMessage,
+                    style = ClarityTheme.typography.caption,
+                    color = colors.textPrimary,
+                    modifier = Modifier.weight(1f),
+                )
+                if (uiState.errorBannerOpenSettings) {
+                    Text(
+                        text = "Open Settings",
+                        style = ClarityTheme.typography.caption.copy(fontWeight = FontWeight.SemiBold),
+                        color = colors.textOnAccent,
+                        modifier = Modifier
+                            .clip(CircleShape)
+                            .background(colors.accent)
+                            .clickable {
+                                store.dismissErrorBanner()
+                                openAppSettings()
+                            }
+                            .padding(horizontal = 10.dp, vertical = 5.dp),
+                    )
+                }
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .size(28.dp)
+                        .clip(CircleShape)
+                        .clickable { store.dismissErrorBanner() }
+                        .semantics { contentDescription = ClarityStrings.inspectorClose },
+                ) {
+                    ClarityIconView(
+                        icon = ClarityIcon.ActionClose,
+                        size = 14.dp,
+                        tint = colors.textSecondary,
+                    )
+                }
+            }
         }
     }
 }

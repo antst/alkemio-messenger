@@ -3,10 +3,13 @@ package io.alkem.messenger.platform
 import android.content.Context
 import android.content.Intent
 import android.media.AudioAttributes
+import android.media.AudioDeviceCallback
 import android.media.AudioDeviceInfo
 import android.media.AudioFocusRequest
 import android.media.AudioManager
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import io.alkem.messenger.core.UserFacingError
 import io.livekit.android.LiveKit
 import io.livekit.android.events.RoomEvent
@@ -44,7 +47,9 @@ class LiveKitCallTransport(
     private var room: Room? = null
     private var eventCollectorJob: Job? = null
     private var audioFocusRequest: AudioFocusRequest? = null
+    private var audioDeviceCallback: AudioDeviceCallback? = null
     private var activeAudioRoute: CallAudioRoute = CallAudioRoute.Speaker
+    private var userPinnedAudioRoute: CallAudioRoute? = null
     private var isFrontCamera: Boolean = true
     private val initializedRenderers = java.util.Collections.newSetFromMap(
         java.util.IdentityHashMap<SurfaceViewRenderer, Boolean>(),
@@ -60,8 +65,10 @@ class LiveKitCallTransport(
     ) {
         disconnect()
         isFrontCamera = true
+        userPinnedAudioRoute = null
         requestCallAudioFocus()
         configureInitialAudioRoute(preferSpeaker = enableCamera)
+        registerAudioDeviceCallback()
 
         val lkRoom = withContext(Dispatchers.Main) {
             LiveKit.create(appContext)
@@ -167,6 +174,7 @@ class LiveKitCallTransport(
     override fun selectAudioRoute(route: CallAudioRoute) {
         val audioManager = appContext.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
         activeAudioRoute = route
+        userPinnedAudioRoute = route
         applyAudioRoute(audioManager, route)
         _events.tryEmit(
             CallTransportEvent.AudioRoutesChanged(
@@ -205,6 +213,8 @@ class LiveKitCallTransport(
         eventCollectorJob?.cancel()
         eventCollectorJob = null
         isFrontCamera = true
+        userPinnedAudioRoute = null
+        unregisterAudioDeviceCallback()
         val current = room
         room = null
         attachedTracks.forEach { (surfaceRenderer, track) ->
@@ -361,6 +371,48 @@ class LiveKitCallTransport(
             else -> CallAudioRoute.Earpiece
         }
         applyAudioRoute(audioManager, activeAudioRoute)
+        _events.tryEmit(CallTransportEvent.AudioRoutesChanged(available = available, active = activeAudioRoute))
+    }
+
+    private fun registerAudioDeviceCallback() {
+        unregisterAudioDeviceCallback()
+        val audioManager = appContext.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
+        val callback = object : AudioDeviceCallback() {
+            override fun onAudioDevicesAdded(addedDevices: Array<out AudioDeviceInfo>?) {
+                reconcileAndEmitAudioRoute(audioManager)
+            }
+
+            override fun onAudioDevicesRemoved(removedDevices: Array<out AudioDeviceInfo>?) {
+                reconcileAndEmitAudioRoute(audioManager)
+            }
+        }
+        audioDeviceCallback = callback
+        runCatching {
+            audioManager.registerAudioDeviceCallback(callback, Handler(Looper.getMainLooper()))
+        }
+    }
+
+    private fun unregisterAudioDeviceCallback() {
+        val cb = audioDeviceCallback ?: return
+        audioDeviceCallback = null
+        val audioManager = appContext.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
+        runCatching { audioManager.unregisterAudioDeviceCallback(cb) }
+    }
+
+    private fun reconcileAndEmitAudioRoute(audioManager: AudioManager) {
+        val available = discoverAvailableAudioRoutes(audioManager)
+        if (userPinnedAudioRoute != null && userPinnedAudioRoute !in available) {
+            userPinnedAudioRoute = null
+        }
+        val nextRoute = CallContractHelpers.reconcileAudioRoute(
+            previousRoute = activeAudioRoute,
+            availableRoutes = available,
+            userPinnedRoute = userPinnedAudioRoute,
+        )
+        if (nextRoute != activeAudioRoute) {
+            activeAudioRoute = nextRoute
+            applyAudioRoute(audioManager, nextRoute)
+        }
         _events.tryEmit(CallTransportEvent.AudioRoutesChanged(available = available, active = activeAudioRoute))
     }
 

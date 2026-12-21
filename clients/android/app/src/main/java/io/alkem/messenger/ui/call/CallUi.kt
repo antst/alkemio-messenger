@@ -55,6 +55,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -650,14 +651,15 @@ fun CallStageScreen(
                 )
                 Spacer(Modifier.height(12.dp))
                 call.availableAudioRoutes.forEachIndexed { idx, route ->
-                    val selected = route == call.activeAudioRoute
+                    val isRouteSelected = route == call.activeAudioRoute
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(12.dp),
                         modifier = Modifier
                             .fillMaxWidth()
                             .clip(RoundedCornerShape(ClarityRadius.r10.dp))
-                            .background(if (selected) colors.surfaceSelected else Color.Transparent)
+                            .background(if (isRouteSelected) colors.surfaceSelected else Color.Transparent)
+                            .semantics { selected = isRouteSelected }
                             .clickable {
                                 showAudioRouteSheet = false
                                 onSelectAudioRoute(route)
@@ -667,15 +669,17 @@ fun CallStageScreen(
                         ClarityIconView(
                             icon = ClarityIcon.CallSpeaker,
                             size = 18.dp,
-                            tint = if (selected) colors.accent else colors.textSecondary,
+                            tint = if (isRouteSelected) colors.accent else colors.textSecondary,
                         )
                         Text(
                             text = route.label,
-                            style = type.body,
-                            color = if (selected) colors.accent else colors.textPrimary,
+                            style = type.body.copy(
+                                fontWeight = if (isRouteSelected) FontWeight.SemiBold else FontWeight.Normal,
+                            ),
+                            color = if (isRouteSelected) colors.accent else colors.textPrimary,
                             modifier = Modifier.weight(1f),
                         )
-                        if (selected) {
+                        if (isRouteSelected) {
                             ClarityIconView(
                                 icon = ClarityIcon.ActionCheck,
                                 size = 18.dp,
