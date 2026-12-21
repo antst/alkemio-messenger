@@ -1,4 +1,5 @@
 #include "board/AkdlDecoder.h"
+#include "board/WhiteboardCanvasItem.h"
 #include "bridge/AlkemioController.h"
 #include "bridge/LiveAlkemioBackend.h"
 #include "bridge/MockAlkemioBackend.h"
@@ -3043,7 +3044,9 @@ private slots:
         QVERIFY(boardCtrl != nullptr);
         QCOMPARE(boardCtrl->title(), QStringLiteral("Circular Mobility System Map"));
         QCOMPARE(boardCtrl->contextLine(), QStringLiteral("Whiteboard · Circular Cities Hub"));
-        QCOMPARE(boardCtrl->viewOnly(), true);
+        QCOMPARE(boardCtrl->editable(), true);
+        QCOMPARE(boardCtrl->viewOnly(), false);
+        QCOMPARE(boardCtrl->saveState(), QStringLiteral("saved"));
         QVERIFY(boardCtrl->retainedItemCountForTest() >= 8);
         QCOMPARE(boardCtrl->framesVariant().size(), 2);
         QCOMPARE(boardCtrl->collaboratorsVariant().size(), 2);
@@ -3133,6 +3136,245 @@ private slots:
         controller.closeDocumentWindow(QStringLiteral("doc-board-mobility"));
         QCOMPARE(closeSpy.count(), 1);
         QVERIFY(!controller.openDocumentIds().contains(QStringLiteral("doc-board-mobility")));
+    }
+
+    void whiteboardEditingToolsStyleMixedTextEditTimerAndExports() {
+        auto mock = std::make_unique<MockAlkemioBackend>(true);
+        auto platform = createPlatformShim();
+        AlkemioController controller(std::move(mock), std::move(platform));
+        controller.setPersistLayoutEnabled(false);
+        controller.bootstrap();
+        controller.refreshNotificationsFeed(false);
+
+        controller.openNotificationItem(
+            QStringLiteral("notif-2"),
+            QStringLiteral("https://alkem.io/circular-cities/collaboration/mobility-map"),
+            true,
+            QStringLiteral("doc-board-mobility"),
+            QStringLiteral("whiteboard"),
+            QStringLiteral("Circular Mobility System Map"),
+            QStringLiteral("https://alkem.io/circular-cities/collaboration/mobility-map"),
+            false);
+
+        auto *boardCtrl = qobject_cast<WhiteboardDocumentController *>(
+            controller.documentController(QStringLiteral("doc-board-mobility")));
+        QVERIFY(boardCtrl != nullptr);
+        QCOMPARE(boardCtrl->editable(), true);
+        QCOMPARE(boardCtrl->viewOnly(), false);
+        QCOMPARE(boardCtrl->saveState(), QStringLiteral("saved"));
+        QCOMPARE(boardCtrl->closingBlocked(), false);
+        QCOMPARE(boardCtrl->activeTool(), QStringLiteral("select"));
+        QCOMPARE(boardCtrl->showStyleInspector(), false);
+
+        // 1. Tool switch + tool lock + cursor kind
+        boardCtrl->setTool(QStringLiteral("rectangle"));
+        QCOMPARE(boardCtrl->activeTool(), QStringLiteral("rectangle"));
+        QCOMPARE(boardCtrl->showStyleInspector(), true);
+        QCOMPARE(boardCtrl->cursorKind(), QStringLiteral("crosshair"));
+        QCOMPARE(boardCtrl->toolLocked(), false);
+        boardCtrl->toggleToolLocked();
+        QCOMPARE(boardCtrl->toolLocked(), true);
+
+        // 2. Pointer batch with rectangle tool creates element & unlocks if not locked
+        boardCtrl->toggleToolLocked(); // unlock
+        BoardCameraDto cam;
+        cam.origin = BoardPointDto{0.0, 0.0};
+        cam.zoom = 1.0;
+
+        QVector<BoardPointerSampleDto> samples;
+        BoardPointerSampleDto sDown;
+        sDown.position = BoardPointDto{140.0, 140.0};
+        sDown.phase = QStringLiteral("down");
+        sDown.device = QStringLiteral("mouse");
+        sDown.pressure = 0.5;
+        sDown.clickCount = 1;
+        samples.append(sDown);
+
+        BoardPointerSampleDto sUp;
+        sUp.position = BoardPointDto{280.0, 220.0};
+        sUp.phase = QStringLiteral("up");
+        sUp.device = QStringLiteral("mouse");
+        sUp.pressure = 0.0;
+        sUp.clickCount = 1;
+        samples.append(sUp);
+
+        const int countBeforeDraw = boardCtrl->retainedItemCountForTest();
+        boardCtrl->sendPointerBatch(samples, cam);
+        QVERIFY(boardCtrl->retainedItemCountForTest() > countBeforeDraw);
+        QCOMPARE(boardCtrl->canUndo(), true);
+
+        // 3. Inline TextEdit request -> survives remote cursor ticks without re-seeding -> commit & cancel
+        QSignalSpy textStartedSpy(boardCtrl, &WhiteboardDocumentController::textEditSessionStarted);
+        boardCtrl->setTool(QStringLiteral("text"));
+        QVector<BoardPointerSampleDto> textClick;
+        BoardPointerSampleDto tDown;
+        tDown.position = BoardPointDto{320.0, 240.0};
+        tDown.phase = QStringLiteral("down");
+        tDown.device = QStringLiteral("mouse");
+        tDown.pressure = 0.5;
+        tDown.clickCount = 1;
+        textClick.append(tDown);
+
+        boardCtrl->sendPointerBatch(textClick, cam);
+        QCOMPARE(boardCtrl->hasTextEdit(), true);
+        QCOMPARE(textStartedSpy.count(), 1);
+        // Peer cursor tick must NOT re-emit textEditSessionStarted (which would wipe user's typed text)
+        boardCtrl->sessionForTest()->simulateRemoteCursorTickForTest();
+        QCOMPARE(textStartedSpy.count(), 1);
+        const QString editId = boardCtrl->activeTextEditVariant().value(QStringLiteral("elementId")).toString();
+        QVERIFY(!editId.isEmpty());
+        boardCtrl->commitTextEdit(editId, QStringLiteral("Phase 2 Milestone"));
+        QCOMPARE(boardCtrl->hasTextEdit(), false);
+
+        // Cancel flow
+        boardCtrl->setTool(QStringLiteral("text"));
+        boardCtrl->sendPointerBatch(textClick, cam);
+        QCOMPARE(boardCtrl->hasTextEdit(), true);
+        boardCtrl->cancelTextEdit();
+        QCOMPARE(boardCtrl->hasTextEdit(), false);
+
+        // 4. SelectAll -> multi-selection chrome (8+1 handles + snap guides) + uniform Teal stroke + Mixed fill
+        boardCtrl->sendSimpleCommand(QStringLiteral("selectAll"));
+        QVERIFY(boardCtrl->selectionCount() >= 2);
+        QCOMPARE(boardCtrl->showStyleInspector(), true);
+        QCOMPARE(boardCtrl->overlay().selectionBox.has_value(), true);
+        QVERIFY(boardCtrl->overlay().selectionBox->handles.size() >= 8);
+        QVERIFY(!boardCtrl->styleMixedFields().contains(QStringLiteral("strokeColor")));
+        QCOMPARE(boardCtrl->styleValuesVariant().value(QStringLiteral("strokeColor")).toString(),
+                 QStringLiteral("#0B7285"));
+        QVERIFY(boardCtrl->styleMixedFields().contains(QStringLiteral("backgroundColor")));
+        QVERIFY(boardCtrl->styleMixedFields().contains(QStringLiteral("fillStyle")));
+        // Default opacity MUST be on Rust's 0..100 scale (100.0)
+        QCOMPARE(boardCtrl->styleValuesVariant().value(QStringLiteral("opacity")).toDouble(), 100.0);
+
+        // Apply style patch clears mixed state, supports 0..100 opacity (including 0), and supports undo/redo
+        boardCtrl->applyStylePatch(QVariantMap{
+            {QStringLiteral("strokeColor"), QStringLiteral("#2B6CB0")},
+            {QStringLiteral("backgroundColor"), QStringLiteral("#E6F7FA")},
+            {QStringLiteral("opacity"), 75.0}
+        });
+        QVERIFY(!boardCtrl->styleMixedFields().contains(QStringLiteral("backgroundColor")));
+        QCOMPARE(boardCtrl->styleValuesVariant().value(QStringLiteral("strokeColor")).toString(),
+                 QStringLiteral("#2B6CB0"));
+        QCOMPARE(boardCtrl->styleValuesVariant().value(QStringLiteral("opacity")).toDouble(), 75.0);
+        boardCtrl->applyStylePatch(QVariantMap{{QStringLiteral("opacity"), 0.0}});
+        QCOMPARE(boardCtrl->styleValuesVariant().value(QStringLiteral("opacity")).toDouble(), 0.0);
+        QCOMPARE(boardCtrl->canUndo(), true);
+        boardCtrl->sendSimpleCommand(QStringLiteral("undo"));
+        QCOMPARE(boardCtrl->canRedo(), true);
+        boardCtrl->sendSimpleCommand(QStringLiteral("redo"));
+
+        // 5. Group/ungroup, lock, grid, snap
+        boardCtrl->sendSimpleCommand(QStringLiteral("groupSelection"));
+        QCOMPARE(boardCtrl->selectionGrouped(), true);
+        boardCtrl->sendSimpleCommand(QStringLiteral("ungroupSelection"));
+        QCOMPARE(boardCtrl->selectionGrouped(), false);
+        boardCtrl->sendSimpleCommand(QStringLiteral("toggleLockSelection"));
+        QCOMPARE(boardCtrl->selectionLocked(), true);
+        const bool prevGrid = boardCtrl->gridEnabled();
+        boardCtrl->sendSimpleCommand(QStringLiteral("toggleGrid"));
+        QCOMPARE(boardCtrl->gridEnabled(), !prevGrid);
+        const bool prevSnap = boardCtrl->snapEnabled();
+        boardCtrl->sendSimpleCommand(QStringLiteral("toggleSnap"));
+        QCOMPARE(boardCtrl->snapEnabled(), !prevSnap);
+
+        // 6. Reactions + Timer start/cancel
+        const int reactionsBefore = boardCtrl->activeReactions().size();
+        boardCtrl->sendReaction(QStringLiteral("🔥"), 220.0, 180.0);
+        QVERIFY(boardCtrl->activeReactions().size() > reactionsBefore);
+
+        boardCtrl->startTimer(180);
+        QCOMPARE(boardCtrl->activeTimerVariant().value(QStringLiteral("active")).toBool(), true);
+        QCOMPARE(boardCtrl->activeTimerVariant().value(QStringLiteral("formattedText")).toString(),
+                 QStringLiteral("03:00"));
+        boardCtrl->cancelTimer();
+        QCOMPARE(boardCtrl->activeTimerVariant().value(QStringLiteral("active")).toBool(), false);
+
+        // 7. Image upload (valid PNG accepted, corrupt file rejected cleanly) + atomic .excalidraw JSON export
+        QTemporaryDir tempDir;
+        QVERIFY(tempDir.isValid());
+        const QString imgPath = tempDir.filePath(QStringLiteral("diagram.png"));
+        QImage img(4, 4, QImage::Format_ARGB32);
+        img.fill(QColor(QStringLiteral("#0B7285")));
+        QVERIFY(img.save(imgPath, "PNG"));
+
+        const int countBeforeImg = boardCtrl->retainedItemCountForTest();
+        boardCtrl->uploadBoardImageFromFile(imgPath, 360.0, 260.0);
+        QTRY_VERIFY_WITH_TIMEOUT(boardCtrl->retainedItemCountForTest() > countBeforeImg, 1500);
+
+        const QString badImgPath = tempDir.filePath(QStringLiteral("corrupt.png"));
+        {
+            QFile bad(badImgPath);
+            QVERIFY(bad.open(QIODevice::WriteOnly));
+            bad.write("not a valid image");
+        }
+        const int countBeforeBadImg = boardCtrl->retainedItemCountForTest();
+        boardCtrl->uploadBoardImageFromFile(badImgPath, 400.0, 300.0);
+        QTRY_COMPARE_WITH_TIMEOUT(boardCtrl->statusToast(), QStringLiteral("Couldn't load the image."), 1500);
+        QCOMPARE(boardCtrl->retainedItemCountForTest(), countBeforeBadImg);
+
+        const QString excalidrawPath = tempDir.filePath(QStringLiteral("board.excalidraw"));
+        boardCtrl->exportExcalidrawJsonToFile(excalidrawPath);
+        QFile exFile(excalidrawPath);
+        QVERIFY(exFile.open(QIODevice::ReadOnly));
+        const QByteArray exBytes = exFile.readAll();
+        QVERIFY(exBytes.contains("\"type\":\"excalidraw\"") || exBytes.contains("\"type\": \"excalidraw\""));
+
+        // 8. Non-default panned & zoomed camera pointer coordinates + mouseUngrabEvent single CANCEL
+        class TestBoardCanvas final : public alkemio::board::WhiteboardCanvasItem {
+        public:
+            void pressLeft(const QPointF &pos) {
+                QMouseEvent ev(QEvent::MouseButtonPress, pos, pos, Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
+                mousePressEvent(&ev);
+            }
+            void ungrab() { mouseUngrabEvent(); }
+        };
+        TestBoardCanvas canvas;
+        canvas.setSize(QSizeF(1000.0, 700.0));
+        canvas.setDocController(boardCtrl);
+        boardCtrl->setTool(QStringLiteral("rectangle"));
+        canvas.setZoom(2.0);
+        canvas.panBy(120.0, -60.0);
+        const QPointF viewClick(340.0, 210.0);
+        const double expectedWorldX = (viewClick.x() - canvas.offsetX()) / canvas.zoom();
+        const double expectedWorldY = (viewClick.y() - canvas.offsetY()) / canvas.zoom();
+        canvas.pressLeft(viewClick);
+        const BoardPointDto gotWorld = boardCtrl->sessionForTest()->lastPointerWorldPointForTest();
+        QVERIFY(qAbs(gotWorld.x - expectedWorldX) < 1e-6);
+        QVERIFY(qAbs(gotWorld.y - expectedWorldY) < 1e-6);
+
+        // Interrupted stroke emits exactly ONE "cancel" sample
+        QCOMPARE(boardCtrl->sessionForTest()->pointerCancelCountForTest(), 0);
+        canvas.ungrab();
+        QCOMPARE(boardCtrl->sessionForTest()->pointerCancelCountForTest(), 1);
+        canvas.ungrab(); // second ungrab is a no-op (no duplicate CANCEL)
+        QCOMPARE(boardCtrl->sessionForTest()->pointerCancelCountForTest(), 1);
+
+        // 9. Connecting/roomFull must NOT report viewOnly() == true; unsaveable banner blocks close until reloadSaved()
+        CollabStatusDto connectingStatus;
+        connectingStatus.phase = QStringLiteral("connecting");
+        connectingStatus.editable = false;
+        connectingStatus.viewOnly = false;
+        boardCtrl->sessionForTest()->setSimulatedStatusForTest(connectingStatus);
+        QCOMPARE(boardCtrl->phase(), QStringLiteral("connecting"));
+        QCOMPARE(boardCtrl->viewOnly(), false);
+        QCOMPARE(boardCtrl->editable(), false);
+
+        CollabStatusDto unsaveableStatus;
+        unsaveableStatus.phase = QStringLiteral("live");
+        unsaveableStatus.editable = true;
+        unsaveableStatus.viewOnly = false;
+        unsaveableStatus.hasUnsavedEdits = true;
+        unsaveableStatus.banner = QStringLiteral("editsNotSaved");
+        boardCtrl->sessionForTest()->setSimulatedStatusForTest(unsaveableStatus);
+        QCOMPARE(boardCtrl->closingBlocked(), true);
+        QCOMPARE(controller.hasUnsavedOpenDocuments(), true);
+
+        boardCtrl->reloadSaved();
+        QTRY_COMPARE_WITH_TIMEOUT(boardCtrl->closingBlocked(), false, 1500);
+        QCOMPARE(boardCtrl->banner(), QString());
+
+        controller.closeDocumentWindow(QStringLiteral("doc-board-mobility"));
     }
 };
 

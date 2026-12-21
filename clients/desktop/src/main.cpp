@@ -80,6 +80,7 @@ int main(int argc, char *argv[]) {
                             scene == QLatin1String("activity-detail-space") ||
                             scene == QLatin1String("memo-popout") ||
                             scene == QLatin1String("whiteboard-viewer") ||
+                            scene == QLatin1String("whiteboard-edit") ||
                             scene == QLatin1String("contact-info") ||
                             scene == QLatin1String("group-info") ||
                             scene == QLatin1String("wide-timeline"));
@@ -175,7 +176,8 @@ int main(int argc, char *argv[]) {
             scene == QLatin1String("settings-notifications") ||
             scene == QLatin1String("settings-privacy-account");
         const bool captureMemoWin = (scene == QLatin1String("memo-popout"));
-        const bool captureBoardWin = (scene == QLatin1String("whiteboard-viewer"));
+        const bool captureBoardWin =
+            (scene == QLatin1String("whiteboard-viewer") || scene == QLatin1String("whiteboard-edit"));
         QTimer::singleShot(360, &app, [rootWindow, captureSettingsWin, captureMemoWin, captureBoardWin, capturePath]() {
             QQuickWindow *targetWindow = rootWindow;
             if (captureSettingsWin) {

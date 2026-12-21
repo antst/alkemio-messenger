@@ -1272,7 +1272,7 @@ Item {
         }
 
         function test_whiteboard_window_chrome_hud_and_board_commands() {
-            // Verify generated scope:"board" viewer commands exist
+            // Verify generated scope:"board" viewer & editing commands exist
             compare(ClarityCommands.chord_boardZoomIn, "Ctrl++")
             compare(ClarityCommands.chord_boardZoomOut, "Ctrl+-")
             compare(ClarityCommands.chord_boardZoomReset, "Ctrl+0")
@@ -1280,6 +1280,11 @@ Item {
             compare(ClarityCommands.chord_boardNextFrame, "PageDown")
             compare(ClarityCommands.chord_boardPrevFrame, "PageUp")
             compare(ClarityCommands.chord_boardExportPdf, "Ctrl+Shift+E")
+            compare(ClarityCommands.chord_boardToolRectangle, "R|2")
+            compare(ClarityCommands.chord_boardUndo, "Ctrl+Z")
+            compare(ClarityCommands.chord_boardGroup, "Ctrl+G")
+            compare(ClarityCommands.chord_boardDuplicate, "Ctrl+D")
+            compare(ClarityCommands.chord_boardToggleSnap, "Alt+S")
 
             const mockBoardCtrl = Qt.createQmlObject(`
                 import QtQuick 6.8
@@ -1289,8 +1294,27 @@ Item {
                     property string contextLine: "Whiteboard · Circular Cities Hub"
                     property string browserUrl: "https://alkem.io/circular-cities/collaboration/mobility-map"
                     property string phase: "live"
+                    property string saveState: "saved"
                     property string banner: ""
+                    property bool editable: false
                     property bool viewOnly: true
+                    property bool hasUnsavedEdits: false
+                    property bool closingBlocked: false
+                    property string activeTool: "select"
+                    property bool toolLocked: false
+                    property int selectionCount: 0
+                    property bool selectionLocked: false
+                    property bool selectionGrouped: false
+                    property bool canUndo: false
+                    property bool canRedo: false
+                    property bool gridEnabled: false
+                    property bool snapEnabled: true
+                    property string cursorKind: "default"
+                    property var styleValues: ({ strokeColor: "#1A1D21", backgroundColor: "#E6F7FA", fillStyle: "solid", strokeWidth: 2, strokeStyle: "solid", roughness: 1, rounded: true, opacity: 100, arrowType: "curved", endArrowhead: "arrow", fontSize: 20, fontFamily: 2, textAlign: "left" })
+                    property var styleMixedFields: []
+                    property bool showStyleInspector: false
+                    property bool hasTextEdit: false
+                    property var activeTextEdit: ({})
                     property int activeFrameIndex: 0
                     property string followedClientId: ""
                     property string followedUserName: ""
@@ -1305,15 +1329,28 @@ Item {
                     ]
                     property int fitSceneCount: 0
                     property string lastFollowed: ""
+                    property string lastTool: ""
+                    property int toolLockToggleCount: 0
+                    property string lastCommand: ""
                     function refreshDocumentInfo() {}
                     function fitScene() { fitSceneCount += 1 }
                     function fitFrame(id) {}
                     function stepFrame(d) {}
                     function followCollaborator(id) { lastFollowed = id; followedClientId = id; followedUserName = "Maya Lin" }
                     function stopFollowing() { followedClientId = ""; followedUserName = "" }
+                    function setTool(t) { lastTool = t; activeTool = t }
+                    function toggleToolLocked() { toolLockToggleCount += 1; toolLocked = !toolLocked }
+                    function sendSimpleCommand(cmd) { lastCommand = cmd }
+                    function applyStylePatch(patch) {}
+                    function commitTextEdit(id, txt) { hasTextEdit = false }
+                    function cancelTextEdit() { hasTextEdit = false }
+                    function sendReaction(emoji, x, y) {}
+                    function startTimer(secs) {}
+                    function cancelTimer() {}
                     function openInBrowser() {}
                     function copyLinkToClipboard() {}
                     function retry() {}
+                    function reloadSaved() {}
                 }
             `, testRoot)
 
@@ -1328,17 +1365,86 @@ Item {
                 win.documentId = "doc-board-test"
 
                 const hdrTitle = findChild(win.contentItem, "whiteboardHeaderTitle")
-                const viewOnlyPill = findChild(win.contentItem, "whiteboardViewOnlyPill")
+                const statusPill = findChild(win.contentItem, "whiteboardStatusPill")
+                const statusText = findChild(win.contentItem, "whiteboardStatusText")
+                const reactionsBtn = findChild(win.contentItem, "whiteboardReactionsBtn")
+                const toolPalette = findChild(win.contentItem, "whiteboardToolPalette")
+                const styleInspector = findChild(win.contentItem, "whiteboardStyleInspector")
+                const mixedStroke = findChild(win.contentItem, "boardStyleMixedStroke")
+                const mixedFill = findChild(win.contentItem, "boardStyleMixedFill")
+                const opacityValue = findChild(win.contentItem, "boardStyleOpacityValue")
+                const bannerExportBtn = findChild(win.contentItem, "boardBannerExportBtn")
+                const bannerReloadBtn = findChild(win.contentItem, "boardBannerReloadBtn")
+                const bannerTryAgainBtn = findChild(win.contentItem, "boardBannerTryAgainBtn")
+                const textOverlay = findChild(win.contentItem, "whiteboardInlineTextOverlay")
                 const timerText = findChild(win.contentItem, "whiteboardTimerText")
                 const canvas = findChild(win.contentItem, "whiteboardCanvas")
                 const zoomInBtn = findChild(win.contentItem, "boardHudZoomInBtn")
                 const zoomResetBtn = findChild(win.contentItem, "boardHudZoomResetBtn")
                 const fitBtn = findChild(win.contentItem, "boardHudFitBtn")
                 const gridBtn = findChild(win.contentItem, "boardHudGridBtn")
+                const rectBtn = findChild(win.contentItem, "boardToolBtn_rectangle")
+                const lockBtn = findChild(win.contentItem, "boardToolLockBtn")
 
-                verify(hdrTitle !== null && viewOnlyPill !== null && canvas !== null)
+                verify(hdrTitle !== null && statusPill !== null && statusText !== null && canvas !== null)
                 compare(hdrTitle.text, "Circular Mobility System Map")
                 compare(timerText.text, "04:32")
+
+                // 1. Connecting state shows "Connecting…" (NEVER "View only")
+                mockBoardCtrl.phase = "connecting"
+                mockBoardCtrl.viewOnly = false
+                mockBoardCtrl.editable = false
+                compare(statusText.text, ClarityStrings.docStatusConnecting)
+
+                // 2. Read-only mode hides edit chrome + Reactions button and shows "View only"
+                mockBoardCtrl.phase = "live"
+                mockBoardCtrl.viewOnly = true
+                mockBoardCtrl.editable = false
+                compare(statusText.text, ClarityStrings.boardViewOnly)
+                compare(toolPalette.visible, false)
+                compare(styleInspector.visible, false)
+                compare(reactionsBtn.visible, false)
+
+                // 3. Writable mode shows calm "Saved" pill, Reactions, single floating Tool Palette, contextual Style Inspector
+                mockBoardCtrl.editable = true
+                mockBoardCtrl.viewOnly = false
+                compare(statusText.text, ClarityStrings.docStatusSaved)
+                compare(toolPalette.visible, true)
+                compare(reactionsBtn.visible, true)
+                compare(styleInspector.visible, false)
+
+                rectBtn.clicked()
+                compare(mockBoardCtrl.lastTool, "rectangle")
+                lockBtn.clicked()
+                compare(mockBoardCtrl.toolLockToggleCount, 1)
+
+                // 4. Multi-selection surfaces Style Inspector + "Mixed" badges + 0..100 opacity scale (including 0%)
+                mockBoardCtrl.selectionCount = 3
+                mockBoardCtrl.showStyleInspector = true
+                mockBoardCtrl.styleMixedFields = ["strokeColor", "backgroundColor"]
+                compare(styleInspector.visible, true)
+                compare(mixedStroke.visible, true)
+                compare(mixedFill.visible, true)
+                compare(opacityValue.text, "100%")
+                mockBoardCtrl.styleValues = { strokeColor: "#1A1D21", backgroundColor: "#E6F7FA", fillStyle: "solid", strokeWidth: 2, strokeStyle: "solid", roughness: 1, rounded: true, opacity: 0, arrowType: "curved", endArrowhead: "arrow", fontSize: 20, fontFamily: 2, textAlign: "left" }
+                compare(opacityValue.text, "0%")
+
+                // 5. Banner action matrix: editsNotSaved shows Export + Reload (no Try Again); journalRestored shows 0 buttons
+                mockBoardCtrl.banner = "editsNotSaved"
+                compare(bannerExportBtn.visible, true)
+                compare(bannerReloadBtn.visible, true)
+                compare(bannerTryAgainBtn.visible, false)
+                mockBoardCtrl.banner = "journalRestored"
+                compare(bannerExportBtn.visible, false)
+                compare(bannerReloadBtn.visible, false)
+                compare(bannerTryAgainBtn.visible, false)
+                mockBoardCtrl.banner = ""
+
+                // 6. Inline TextEdit overlay appears when editable && hasTextEdit
+                compare(textOverlay.visible, false)
+                mockBoardCtrl.activeTextEdit = { elementId: "el-t1", text: "Hello", x: 100, y: 120, width: 160, height: 40, fontSize: 18, angle: 0 }
+                mockBoardCtrl.hasTextEdit = true
+                compare(textOverlay.visible, true)
 
                 const initialZoom = canvas.zoom
                 zoomInBtn.clicked()
@@ -1346,9 +1452,8 @@ Item {
                 zoomResetBtn.clicked()
                 fuzzyCompare(canvas.zoom, 1.0, 0.01)
 
-                const prevGrid = canvas.showGrid
                 gridBtn.clicked()
-                compare(canvas.showGrid, !prevGrid)
+                compare(mockBoardCtrl.lastCommand, "toggleGrid")
 
                 fitBtn.clicked()
                 compare(mockBoardCtrl.fitSceneCount, 1)

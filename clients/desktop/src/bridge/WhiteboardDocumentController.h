@@ -46,8 +46,12 @@ class WhiteboardDocumentController final : public QObject {
     Q_PROPERTY(QString contextLine READ contextLine NOTIFY metadataChanged)
     Q_PROPERTY(QString browserUrl READ browserUrl NOTIFY metadataChanged)
     Q_PROPERTY(QString phase READ phase NOTIFY statusChanged)
+    Q_PROPERTY(QString saveState READ saveState NOTIFY statusChanged)
     Q_PROPERTY(QString banner READ banner NOTIFY statusChanged)
-    Q_PROPERTY(bool viewOnly READ viewOnly CONSTANT)
+    Q_PROPERTY(bool editable READ editable NOTIFY statusChanged)
+    Q_PROPERTY(bool viewOnly READ viewOnly NOTIFY statusChanged)
+    Q_PROPERTY(bool hasUnsavedEdits READ hasUnsavedEdits NOTIFY statusChanged)
+    Q_PROPERTY(bool closingBlocked READ closingBlocked NOTIFY statusChanged)
     Q_PROPERTY(int userCount READ userCount NOTIFY statusChanged)
     Q_PROPERTY(bool loading READ loading NOTIFY sessionChanged)
     Q_PROPERTY(qulonglong revision READ revision NOTIFY sceneChanged)
@@ -59,6 +63,23 @@ class WhiteboardDocumentController final : public QObject {
     Q_PROPERTY(QVariantMap activeTimer READ activeTimerVariant NOTIFY overlayChanged)
     Q_PROPERTY(int activeFrameIndex READ activeFrameIndex NOTIFY activeFrameChanged)
     Q_PROPERTY(QString statusToast READ statusToast NOTIFY statusToastChanged)
+
+    // WP-COLLAB-3b: Editable Whiteboard UI state & inline text edit
+    Q_PROPERTY(QString activeTool READ activeTool NOTIFY uiStateChanged)
+    Q_PROPERTY(bool toolLocked READ toolLocked NOTIFY uiStateChanged)
+    Q_PROPERTY(int selectionCount READ selectionCount NOTIFY uiStateChanged)
+    Q_PROPERTY(bool selectionLocked READ selectionLocked NOTIFY uiStateChanged)
+    Q_PROPERTY(bool selectionGrouped READ selectionGrouped NOTIFY uiStateChanged)
+    Q_PROPERTY(bool canUndo READ canUndo NOTIFY uiStateChanged)
+    Q_PROPERTY(bool canRedo READ canRedo NOTIFY uiStateChanged)
+    Q_PROPERTY(bool gridEnabled READ gridEnabled NOTIFY uiStateChanged)
+    Q_PROPERTY(bool snapEnabled READ snapEnabled NOTIFY uiStateChanged)
+    Q_PROPERTY(QString cursorKind READ cursorKind NOTIFY uiStateChanged)
+    Q_PROPERTY(QVariantMap styleValues READ styleValuesVariant NOTIFY uiStateChanged)
+    Q_PROPERTY(QStringList styleMixedFields READ styleMixedFields NOTIFY uiStateChanged)
+    Q_PROPERTY(bool showStyleInspector READ showStyleInspector NOTIFY uiStateChanged)
+    Q_PROPERTY(bool hasTextEdit READ hasTextEdit NOTIFY textEditChanged)
+    Q_PROPERTY(QVariantMap activeTextEdit READ activeTextEditVariant NOTIFY textEditChanged)
 
 public:
     WhiteboardDocumentController(AlkemioBackend *backend,
@@ -80,8 +101,12 @@ public:
     QString contextLine() const { return m_contextLine; }
     QString browserUrl() const { return m_browserUrl; }
     QString phase() const { return m_status.phase; }
+    QString saveState() const { return m_status.save; }
     QString banner() const { return m_status.banner; }
-    bool viewOnly() const { return true; }
+    bool editable() const { return m_status.editable && !m_status.viewOnly; }
+    bool viewOnly() const { return m_status.viewOnly; }
+    bool hasUnsavedEdits() const { return m_status.hasUnsavedEdits; }
+    bool closingBlocked() const;
     int userCount() const { return m_status.users; }
     bool loading() const { return m_loading; }
     qulonglong revision() const { return m_revision; }
@@ -94,6 +119,22 @@ public:
     int activeFrameIndex() const { return m_activeFrameIndex; }
     QString statusToast() const { return m_statusToast; }
 
+    QString activeTool() const { return m_uiState.tool; }
+    bool toolLocked() const { return m_uiState.toolLocked; }
+    int selectionCount() const { return static_cast<int>(m_uiState.selectionCount); }
+    bool selectionLocked() const { return m_uiState.locked; }
+    bool selectionGrouped() const { return m_uiState.grouped; }
+    bool canUndo() const { return m_uiState.canUndo; }
+    bool canRedo() const { return m_uiState.canRedo; }
+    bool gridEnabled() const { return m_uiState.gridEnabled; }
+    bool snapEnabled() const { return m_uiState.snapEnabled; }
+    QString cursorKind() const { return m_uiState.cursorKind; }
+    QVariantMap styleValuesVariant() const;
+    QStringList styleMixedFields() const { return m_uiState.style.mixedFields; }
+    bool showStyleInspector() const;
+    bool hasTextEdit() const { return m_activeTextEdit.has_value(); }
+    QVariantMap activeTextEditVariant() const;
+
     // Direct C++ scene accessors for `WhiteboardCanvasItem` (zero QVariant marshalling per paint frame!)
     const QHash<QString, DecodedBoardItem> &retainedItems() const { return m_items; }
     const QStringList &retainedOrder() const { return m_order; }
@@ -102,6 +143,20 @@ public:
     const std::optional<BoardRectDto> &sceneBounds() const { return m_sceneBounds; }
     const QVector<BoardFrameInfoDto> &frameList() const { return m_frames; }
     const QVector<ActiveBoardReaction> &activeReactions() const { return m_activeReactions; }
+
+    // WP-COLLAB-3b: Editing commands, pointer batches, reactions, timer, image upload, .excalidraw export
+    void sendPointerBatch(const QVector<BoardPointerSampleDto> &samples, const BoardCameraDto &camera);
+    Q_INVOKABLE void setTool(const QString &tool);
+    Q_INVOKABLE void toggleToolLocked();
+    Q_INVOKABLE void sendSimpleCommand(const QString &kind);
+    Q_INVOKABLE void applyStylePatch(const QVariantMap &patch);
+    Q_INVOKABLE void commitTextEdit(const QString &elementId, const QString &text);
+    Q_INVOKABLE void cancelTextEdit();
+    Q_INVOKABLE void sendReaction(const QString &emoji, double x, double y);
+    Q_INVOKABLE void startTimer(int durationSecs);
+    Q_INVOKABLE void cancelTimer();
+    Q_INVOKABLE void uploadBoardImageFromFile(const QString &filePath, double sceneX, double sceneY);
+    Q_INVOKABLE void exportExcalidrawJsonToFile(const QString &filePath);
 
     Q_INVOKABLE void followCollaborator(const QString &clientId);
     Q_INVOKABLE void stopFollowing();
@@ -115,6 +170,7 @@ public:
     Q_INVOKABLE void copyLinkToClipboard();
     Q_INVOKABLE void openInBrowser();
     Q_INVOKABLE void retry();
+    Q_INVOKABLE void reloadSaved();
     Q_INVOKABLE void refreshDocumentInfo();
     Q_INVOKABLE void drainAndClose();
     Q_INVOKABLE int sessionParkCountForTest() const;
@@ -128,6 +184,9 @@ signals:
     void statusChanged();
     void sceneChanged();
     void overlayChanged();
+    void uiStateChanged();
+    void textEditChanged();
+    void textEditSessionStarted(const QString &elementId, const QString &initialText);
     void activeFrameChanged();
     void statusToastChanged();
     void cameraFitRequested(double x, double y, double width, double height);
@@ -160,6 +219,8 @@ private:
     QHash<QString, QImage> m_images;
     QSet<QString> m_inflightAssets;
     BoardOverlayDto m_overlay;
+    BoardUiStateDto m_uiState;
+    std::optional<BoardTextEditRequestDto> m_activeTextEdit;
     QString m_followedClientId;
     QString m_followedUserName;
     int m_activeFrameIndex = -1;

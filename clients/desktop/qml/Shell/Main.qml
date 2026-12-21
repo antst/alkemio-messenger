@@ -420,13 +420,21 @@ ApplicationWindow {
                     "Climate Lab Policy Sprint",
                     "https://alkem.io/climate-lab/collaboration/policy-sprint")
             }
-        } else if (AlkemioInitialScene === "whiteboard-viewer") {
+        } else if (AlkemioInitialScene === "whiteboard-viewer" || AlkemioInitialScene === "whiteboard-edit") {
             if (AlkemioApp) {
                 AlkemioApp.openDocument(
                     "doc-board-mobility",
                     "whiteboard",
                     "Circular Mobility System Map",
                     "https://alkem.io/circular-cities/collaboration/mobility-map")
+                if (AlkemioInitialScene === "whiteboard-edit") {
+                    const boardCtrl = AlkemioApp.documentController("doc-board-mobility")
+                    if (boardCtrl) {
+                        // Select elements to showcase contextual Style Inspector ("Mixed"),
+                        // selection box + 8 resize handles + rotate knob, snap guides & calm Saved pill.
+                        boardCtrl.sendSimpleCommand("selectAll")
+                    }
+                }
             }
         } else if (AlkemioInitialScene === "contact-info") {
             shellView.showVisualQaContactInfo()
