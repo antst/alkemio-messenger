@@ -280,17 +280,15 @@ class LiveKitCallTransport(
                 ),
             )
             lkRoom.remoteParticipants.values.forEachIndexed { idx, remote ->
-                val name = remote.name?.takeIf { it.isNotBlank() }
-                    ?: remote.identity?.value?.removePrefix("@")?.substringBefore(":")
-                    ?: "Participant"
                 val id = remote.identity?.value ?: remote.sid.value
+                val name = remote.name?.trim().orEmpty()
                 val camPub = remote.getTrackPublication(Track.Source.CAMERA)
                 val screenPub = remote.getTrackPublication(Track.Source.SCREEN_SHARE)
                 add(
                     CallParticipantSnapshot(
                         id = id,
                         displayName = name,
-                        avatarMonogram = UserFacingError.participantInitials(name),
+                        avatarMonogram = UserFacingError.participantInitials(name.ifBlank { "Participant" }),
                         avatarColorIndex = ((idx + 1) % 8).toUByte(),
                         isLocal = false,
                         isSpeaking = remote.isSpeaking,

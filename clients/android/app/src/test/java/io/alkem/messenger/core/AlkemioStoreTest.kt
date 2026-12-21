@@ -2703,4 +2703,108 @@ class AlkemioStoreTest {
         advanceUntilIdle()
         assertEquals(listOf("RELOAD_SAVED", "DISCARD_LOCAL_EDITS", "CLOSE_WINDOW"), recoveryLog)
     }
+
+    @Test
+    fun callParticipantIdentityResolvesDisplayNameFromRoomMembersAndDirectRoomTitleFallback() = runTest(testDispatcher) {
+        val remoteUuid = "550e8400-e29b-41d4-a716-446655440000"
+        val livekitIdentity = "@${remoteUuid.uppercase()}:alkem.io:DEV1"
+        assertEquals(remoteUuid, extractActorIdFromCallIdentity(livekitIdentity))
+
+        val membersGate = CompletableDeferred<List<uniffi.alkemio_ffi.FfiRoomMember>>()
+
+        val transport = object : CallTransport {
+            private val _events = MutableSharedFlow<CallTransportEvent>(extraBufferCapacity = 16)
+            override val supportsLiveCalls: Boolean = true
+            override val events = _events.asSharedFlow()
+            fun emitParticipants(list: List<CallParticipantSnapshot>) {
+                _events.tryEmit(CallTransportEvent.ParticipantsChanged(list))
+            }
+            override suspend fun connect(livekitUrl: String, jwt: String, enableMic: Boolean, enableCamera: Boolean) {
+                _events.tryEmit(CallTransportEvent.Connected)
+            }
+            override suspend fun setMicEnabled(enabled: Boolean) {}
+            override suspend fun setCameraEnabled(enabled: Boolean) {}
+            override suspend fun flipCamera() {}
+            override suspend fun startScreenShare(mediaProjectionPermissionResultData: android.content.Intent) {}
+            override suspend fun stopScreenShare() {}
+            override fun selectAudioRoute(route: CallAudioRoute) {}
+            override fun attachVideoRenderer(participantId: String, isScreenShare: Boolean, renderer: Any) {}
+            override fun detachVideoRenderer(participantId: String, isScreenShare: Boolean, renderer: Any) {}
+            override fun detachAndReleaseVideoRenderer(participantId: String, isScreenShare: Boolean, renderer: Any) {}
+            override suspend fun disconnect() {}
+        }
+
+        val baseGateway = FakeGateway(restoreResult = true)
+        val liveGateway = object : AlkemioClientGateway by baseGateway {
+            override suspend fun listMembers(roomUuid: String): List<uniffi.alkemio_ffi.FfiRoomMember> =
+                if (roomUuid == "room-design") membersGate.await() else emptyList()
+        }
+
+        val store = AlkemioStore(
+            dataDir = java.nio.file.Files.createTempDirectory("alkemio-call-names").toFile().absolutePath,
+            secureStore = FakeSecureStore(),
+            oauthAuthorizer = FakeOAuthAuthorizer(),
+            localPrefs = InMemoryLocalPreferencesStore(),
+            clientFactory = { _, _ -> liveGateway },
+            callTransport = transport,
+            ioDispatcher = testDispatcher,
+            appShutdownScope = this,
+        )
+        store.bootstrap()
+        advanceUntilIdle()
+
+        // 1. Group call ("room-design"): blank remote.name with LiveKit @<uuid>:alkem.io:DEV1 resolves when listMembers returns
+        store.startOrJoinCall("room-design", withVideo = false)
+        runCurrent()
+        transport.emitParticipants(
+            listOf(
+                CallParticipantSnapshot(id = "local", displayName = "You", isLocal = true),
+                CallParticipantSnapshot(id = livekitIdentity, displayName = "", isLocal = false, hasScreenShare = true),
+            ),
+        )
+        runCurrent()
+        // Before members arrive, never shows raw UUID or "Unknown person"
+        assertEquals("Participant", store.uiState.value.activeCall?.participants?.last()?.displayName)
+
+        membersGate.complete(
+            listOf(
+                uniffi.alkemio_ffi.FfiRoomMember(
+                    actorId = remoteUuid,
+                    matrixUserId = "@$remoteUuid:alkem.io",
+                    displayName = "Marcus Chen",
+                    avatarMxc = "mxc://alkem.io/marcus",
+                    avatarMonogram = "MC",
+                    avatarColorIndex = 5u,
+                    role = uniffi.alkemio_ffi.FfiMemberRole.MEMBER,
+                    presence = uniffi.alkemio_ffi.FfiPresenceState.ONLINE,
+                ),
+            ),
+        )
+        advanceUntilIdle()
+        val resolvedGroupPeer = store.uiState.value.activeCall!!.participants.last()
+        assertEquals("Marcus Chen", resolvedGroupPeer.displayName)
+        assertEquals("MC", resolvedGroupPeer.avatarMonogram)
+        assertEquals("mxc://alkem.io/marcus", resolvedGroupPeer.avatarMxc)
+        assertEquals(5u.toUByte(), resolvedGroupPeer.avatarColorIndex)
+        assertEquals("Marcus Chen's screen", store.uiState.value.activeCall?.sharingSourceTitle)
+
+        store.leaveActiveCall()
+        advanceUntilIdle()
+
+        // 2. Direct call ("room-sofia") with empty member list: falls back cleanly to DM room title even on "Unknown person" or raw UUID
+        val dmRoom = store.uiState.value.allNonArchivedRooms.first { it.id == "room-sofia" }
+        store.startOrJoinCall(dmRoom.id, withVideo = false)
+        advanceUntilIdle()
+        transport.emitParticipants(
+            listOf(
+                CallParticipantSnapshot(id = "local", displayName = "You", isLocal = true),
+                CallParticipantSnapshot(id = livekitIdentity, displayName = "Unknown person", isLocal = false),
+            ),
+        )
+        advanceUntilIdle()
+        val resolvedDmPeer = store.uiState.value.activeCall!!.participants.last()
+        assertEquals(dmRoom.title, resolvedDmPeer.displayName)
+        assertEquals(dmRoom.avatarMonogram, resolvedDmPeer.avatarMonogram)
+        assertEquals(dmRoom.avatarColorIndex, resolvedDmPeer.avatarColorIndex)
+    }
 }
