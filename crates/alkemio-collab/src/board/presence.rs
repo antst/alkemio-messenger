@@ -70,6 +70,7 @@ pub(crate) struct Presence {
     viewport: Option<BoardRect>,
     pointer: Option<(BoardPoint, BoardPointerButton, BoardPointerTool)>,
     following: Option<u64>,
+    selection: BTreeMap<String, bool>,
     clock: u32,
     sent: Option<Instant>,
     dirty: bool,
@@ -85,6 +86,7 @@ impl Presence {
             viewport: None,
             pointer: None,
             following: None,
+            selection: BTreeMap::new(),
             clock: 0,
             sent: None,
             dirty: true,
@@ -103,6 +105,11 @@ impl Presence {
     ) {
         self.dirty |= self.pointer != p;
         self.pointer = p;
+    }
+    pub(crate) fn selection<'a>(&mut self, ids: impl Iterator<Item = &'a str>) {
+        let selection = ids.map(|id| (id.to_owned(), true)).collect();
+        self.dirty |= self.selection != selection;
+        self.selection = selection;
     }
     pub(crate) fn follow(&mut self, id: Option<u64>) {
         self.dirty |= self.following != id;
@@ -380,7 +387,7 @@ impl Presence {
             "up"
         };
         Some(self.encode(self.clock,serde_json::json!({"user":{"username":self.identity.name,"color":self.identity.color},"viewportBounds":self.viewport.map(|r|[r.x,r.y,r.x+r.width,r.y+r.height]),
-            "pointer":pointer,"button":button,"selectedElementIds":{},"following":self.following.map(|id|id.to_string())}).to_string()))
+            "pointer":pointer,"button":button,"selectedElementIds":self.selection,"following":self.following.map(|id|id.to_string())}).to_string()))
     }
 
     pub(crate) fn leave(&self) -> Option<Vec<u8>> {

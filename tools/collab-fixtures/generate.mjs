@@ -203,6 +203,68 @@ if (process.argv[2] === '--verify-rust') {
   }
   assert.equal(hydrated.find(element => element.id === 'native').updated, 1700000000000);
 
+  // Rust authored these updates through pointer gestures and typed commands.
+  // Read the same four-root document through the pinned web materializer.
+  const authored = receive('board-editor.v1');
+  const nativeScene = decodeSnapshot(Y.encodeStateAsUpdateV2(authored)).elements;
+  const rawScene = authored.getMap('elements');
+  assert.equal(nativeScene.length, rawScene.size);
+  assert.deepEqual(nativeScene.map(el => el.type).sort(),
+    ['arrow', 'arrow', 'arrow', 'diamond', 'ellipse', 'frame', 'freedraw', 'image', 'line', 'rectangle', 'text', 'text']);
+  const byId = new Map(nativeScene.map(el => [el.id, el]));
+  const sceneJson = JSON.parse(readFileSync(new URL('board-editor.json', `file://${process.argv[3]}/`)));
+  assert.equal(sceneJson.type, 'excalidraw');
+  assert.equal(sceneJson.version, 2);
+  assert.equal(sceneJson.elements.length, nativeScene.length);
+  assert.deepEqual(sceneJson.elements.map(el => el.id), nativeScene.map(el => el.id));
+  for (const element of nativeScene) {
+    const raw = rawScene.get(element.id);
+    assert.ok(raw instanceof Y.Map);
+    assert.ok(raw.get('boundElements') instanceof Y.Map);
+    assert.equal(element.isDeleted, false);
+    assert.equal(typeof element.version, 'number');
+    assert.equal(typeof element.versionNonce, 'number');
+    const exported = sceneJson.elements.find(el => el.id === element.id);
+    for (const k of ['type', 'index', 'groupIds', 'x', 'y', 'width', 'height', 'points', 'strokeStyle', 'fillStyle', 'strokeColor', 'backgroundColor', 'roundness', 'text', 'fileId', 'frameId']) {
+      assert.deepEqual(exported[k], element[k], `${element.type} ${k}`);
+    }
+    if (element.type === 'arrow') {
+      for (const binding of [element.startBinding, element.endBinding]) {
+        assert.ok(byId.get(binding.elementId).boundElements.some(b => b.id === element.id && b.type === 'arrow'));
+        assert.equal(binding.mode, 'orbit');
+        assert.equal(binding.fixedPoint.length, 2);
+        assert.ok(binding.fixedPoint.every(Number.isFinite));
+      }
+      if (element.elbowed) {
+        assert.ok(element.points.length > 2);
+        assert.equal(element.fixedSegments, null);
+        assert.ok(element.points.slice(1).every(([x,y],i) =>
+          x === element.points[i][0] || y === element.points[i][1]));
+      }
+    }
+    if (element.type === 'text' && element.containerId) {
+      const parent = byId.get(element.containerId);
+      assert.ok(element.index > parent.index);
+      assert.ok(parent.boundElements.some(b => b.id === element.id && b.type === 'text'));
+      assert.equal(element.verticalAlign, 'middle');
+    }
+    if (element.type === 'freedraw') {
+      assert.equal(element.simulatePressure, false);
+      assert.deepEqual(element.points, [[0,0],[20,10],[30,20]]);
+      assert.deepEqual(element.pressures, [0.4,0.4,0.4]);
+      assert.equal(byId.get(element.frameId).type, 'frame');
+    }
+  }
+  const nativeImage = nativeScene.find(el => el.type === 'image');
+  assert.equal(authored.getMap('files').get(nativeImage.fileId), '00000000-0000-0000-0000-000000000022');
+  for (const [action,deleted] of [['deleted',true],['undone',false],['redone',true]]) {
+    const board = receive(`board-editor-${action}.v1`);
+    const elements = decodeSnapshot(Y.encodeStateAsUpdateV2(board)).elements;
+    assert.equal(elements.length, nativeScene.length);
+    assert.equal(elements.find(el => el.id === nativeImage.id).isDeleted,deleted);
+    assert.equal(board.getMap('elementDeletions').has(nativeImage.id),deleted);
+  }
+
   const viewer = receive('board-viewer-rust.v1');
   const canonical = viewerBoard();
   for (const root of ['elements', 'elementDeletions', 'files', 'appState']) {

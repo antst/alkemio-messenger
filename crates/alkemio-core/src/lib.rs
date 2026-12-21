@@ -1,4 +1,5 @@
 mod board;
+mod board_image_id;
 pub use board::WhiteboardSession;
 mod collab;
 pub use collab::MemoSession;

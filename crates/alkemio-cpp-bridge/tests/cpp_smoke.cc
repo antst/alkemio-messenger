@@ -60,7 +60,16 @@ int main() {
     assert(invalidBoard.board->take_frame({}).error.kind == alkemio::cpp_bridge::CppErrorKind::Unavailable);
     assert(invalidBoard.board->close().error.kind == alkemio::cpp_bridge::CppErrorKind::Unavailable);
     auto editBoard = client->open_whiteboard("00000000-0000-0000-0000-000000000001", alkemio::cpp_bridge::CppDocumentIntent::Edit);
-    assert(editBoard.error.kind == alkemio::cpp_bridge::CppErrorKind::Forbidden);
+    assert(editBoard.error.kind == alkemio::cpp_bridge::CppErrorKind::Unauthenticated);
+    alkemio::cpp_bridge::CppBoardCommand selectAll{};
+    selectAll.kind = alkemio::cpp_bridge::CppBoardCommandKind::SelectAll;
+    assert(editBoard.board->command(std::move(selectAll)).error.kind == alkemio::cpp_bridge::CppErrorKind::Unavailable);
+    assert(editBoard.board->pointer_batch({}, {}).error.kind == alkemio::cpp_bridge::CppErrorKind::Unavailable);
+    assert(editBoard.board->send_reaction("👍", 0, 0).error.kind == alkemio::cpp_bridge::CppErrorKind::Unavailable);
+    assert(editBoard.board->start_timer(1).error.kind == alkemio::cpp_bridge::CppErrorKind::Unavailable);
+    assert(editBoard.board->cancel_timer().error.kind == alkemio::cpp_bridge::CppErrorKind::Unavailable);
+    assert(editBoard.board->upload_board_image({}).error.kind == alkemio::cpp_bridge::CppErrorKind::Unavailable);
+    assert(editBoard.board->export_excalidraw_json().error.kind == alkemio::cpp_bridge::CppErrorKind::Unavailable);
     auto unresolvedDocument = client->resolve_document_link("https://example.test/memos/sample");
     assert(!unresolvedDocument.error.has_error && !unresolvedDocument.value.found);
 

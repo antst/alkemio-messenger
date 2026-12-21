@@ -28,7 +28,12 @@ const AWARENESS_RENEW: Duration = Duration::from_secs(15);
 
 type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
-pub fn endpoint(origin: &Url, id: DocumentId, content_type: &str) -> DomainResult<Url> {
+pub(crate) fn endpoint(
+    origin: &Url,
+    id: DocumentId,
+    content_type: &str,
+    intent: alkemio_domain::DocumentIntent,
+) -> DomainResult<Url> {
     let mut url = origin
         .join(&format!("/collab/{}", id.0))
         .map_err(crate::protocol)?;
@@ -44,7 +49,7 @@ pub fn endpoint(origin: &Url, id: DocumentId, content_type: &str) -> DomainResul
     url.set_scheme(scheme)
         .map_err(|_| DomainError::InvalidConfig("invalid collaboration deployment".into()))?;
     url.query_pairs_mut().append_pair("type", content_type);
-    if content_type == "whiteboard" {
+    if content_type == "whiteboard" && intent == alkemio_domain::DocumentIntent::View {
         // Current servers may ignore the admission hint. The board session
         // enforces a read-only wire path independently of the admitted role.
         url.query_pairs_mut().append_pair("mode", "view");

@@ -8,9 +8,9 @@ use std::sync::{
 
 use alkemio_collab::{BoardSession, BoardViewer, board::PdfImage};
 use alkemio_domain::{
-    BoardFrame, BoardImageSize, BoardPoint, BoardPointerButton, BoardPointerTool, BoardRect,
-    CollabIdentity, CollabPhase, CollabStatus, DocumentId, DocumentIntent, DomainError,
-    DomainResult, MediaVariant,
+    BoardCamera, BoardCommand, BoardFrame, BoardImageSize, BoardImageUpload, BoardPoint,
+    BoardPointerButton, BoardPointerSample, BoardPointerTool, BoardRect, CollabIdentity,
+    CollabPhase, CollabStatus, DocumentId, DocumentIntent, DomainError, DomainResult, MediaVariant,
 };
 use tokio::sync::watch;
 use uuid::Uuid;
@@ -20,6 +20,7 @@ use crate::{ActiveRuntime, CoreEvent, CoreEventBus, MessengerEngine, collab::Sql
 pub(crate) struct BoardDocument {
     id: Uuid,
     document_id: DocumentId,
+    intent: DocumentIntent,
     session: BoardSession,
     pending: AtomicBool,
     events: CoreEventBus,
@@ -160,6 +161,126 @@ impl WhiteboardSession {
         self.active()?;
         Ok(pdf)
     }
+    pub fn pointer_batch(
+        &self,
+        samples: &[BoardPointerSample],
+        camera: BoardCamera,
+    ) -> DomainResult<()> {
+        self.active()?;
+        self.viewer.pointer_batch(samples, camera)
+    }
+    pub fn command(&self, command: BoardCommand) -> DomainResult<()> {
+        self.active()?;
+        self.viewer.command(command)
+    }
+    pub fn send_reaction(&self, emoji: String, x: f64, y: f64) -> DomainResult<()> {
+        self.active()?;
+        self.viewer.send_reaction(emoji, x, y)
+    }
+    pub fn start_timer(&self, duration_secs: u32) -> DomainResult<()> {
+        self.active()?;
+        self.viewer.start_timer(duration_secs)
+    }
+    pub fn cancel_timer(&self) -> DomainResult<()> {
+        self.active()?;
+        self.viewer.cancel_timer()
+    }
+    pub async fn upload_board_image(&self, input: BoardImageUpload) -> DomainResult<String> {
+        let status = self.status()?;
+        if !status.editable {
+            return Err(DomainError::Forbidden(
+                "this whiteboard session cannot be edited".into(),
+            ));
+        }
+        let BoardImageUpload {
+            filename,
+            mime_type,
+            bytes,
+            x,
+            y,
+            width,
+            height,
+        } = input;
+        if !(BoardRect {
+            x,
+            y,
+            width,
+            height,
+        })
+        .is_valid()
+            || width <= 0.
+            || height <= 0.
+            || bytes.is_empty()
+            || !mime_type.trim().starts_with("image/")
+        {
+            return Err(DomainError::InvalidConfig(
+                "invalid whiteboard image upload".into(),
+            ));
+        }
+        let runtime = self.runtime.upgrade().ok_or_else(account_changed)?;
+        let (file_id, bytes) =
+            tokio::task::spawn_blocking(move || (crate::board_image_id::file_id(&bytes), bytes))
+                .await
+                .map_err(|_| {
+                    DomainError::Unavailable("whiteboard image hashing was interrupted".into())
+                })?;
+        self.active()?;
+        let storage_id = if let Some(locator) = self.viewer.image_locator(&file_id)? {
+            locator
+        } else {
+            let mut cancel = self.cancel.clone();
+            tokio::select! {
+                biased;
+                _=cancel.wait_for(|&stop|stop)=>return Err(account_changed()),
+                storage=runtime.graphql.upload_board_image(self.document_id(),&mime_type,&filename,bytes)=>storage?.to_string(),
+            }
+        };
+        // Finish the upload before publishing the image and its locator together.
+        self.command(BoardCommand::InsertImage {
+            file_id: file_id.clone(),
+            storage_id,
+            width,
+            height,
+            x,
+            y,
+        })?;
+        Ok(file_id)
+    }
+    pub async fn export_excalidraw_json(&self) -> DomainResult<String> {
+        self.active()?;
+        let (json, scene) = self.viewer.export_excalidraw_scene()?;
+        let assets = scene.export_assets(None)?;
+        if assets.is_empty() {
+            return Ok(json);
+        }
+        let runtime = self.runtime.upgrade().ok_or_else(account_changed)?;
+        let mut scene: serde_json::Value =
+            serde_json::from_str(&json).map_err(|e| DomainError::Protocol(e.to_string()))?;
+        let mut cancel = self.cancel.clone();
+        let exported_at = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64;
+        for request in assets {
+            let id = Uuid::parse_str(&request.storage_id)
+                .map_err(|_| DomainError::InvalidId("invalid board image identifier".into()))?;
+            let (mime, bytes) = tokio::select! {
+                biased;
+                _=cancel.wait_for(|&stop|stop)=>return Err(account_changed()),
+                response=runtime.graphql.board_image_with_type(id,BoardImageSize::Original)=>response?,
+            };
+            let data = tokio::task::spawn_blocking(move || {
+                (crate::board_image_id::data_url(&mime, &bytes), mime)
+            })
+            .await
+            .map_err(|_| {
+                DomainError::Unavailable("whiteboard asset export was interrupted".into())
+            })?;
+            scene["files"][&request.file_id] = serde_json::json!({"id":request.file_id,"mimeType":data.1,"dataURL":data.0,"created":exported_at,"lastRetrieved":exported_at});
+        }
+        self.active()?;
+        Ok(scene.to_string())
+    }
     pub fn retry(&self) -> DomainResult<()> {
         self.active()?;
         self.viewer.retry()
@@ -202,18 +323,21 @@ impl MessengerEngine {
         intent: DocumentIntent,
         identity: Option<CollabIdentity>,
     ) -> DomainResult<Arc<WhiteboardSession>> {
-        if intent != DocumentIntent::View {
-            return Err(DomainError::Forbidden("whiteboards are view-only".into()));
-        }
         let runtime = self.require_runtime().await?;
         let mut sessions = runtime.boards.lock().unwrap_or_else(|e| e.into_inner());
         if *runtime.cancel_tx.borrow() {
             return Err(account_changed());
         }
-        if let Some(board) = sessions.get(&id).and_then(std::sync::Weak::upgrade)
-            && let Some(view) = board.window(&runtime)
-        {
-            return Ok(view);
+        if let Some(board) = sessions.get(&id).and_then(std::sync::Weak::upgrade) {
+            if board.intent == intent {
+                if let Some(view) = board.window(&runtime) {
+                    return Ok(view);
+                }
+            } else if board.session.status().phase != CollabPhase::Closed {
+                return Err(DomainError::Unavailable(
+                    "whiteboard already open with a different viewing intent".into(),
+                ));
+            }
         }
         let identity = match identity {
             Some(identity) => identity,
@@ -239,6 +363,7 @@ impl MessengerEngine {
         let board = Arc::new(BoardDocument {
             id: Uuid::new_v4(),
             document_id: id,
+            intent,
             session,
             pending: AtomicBool::new(false),
             events: self.events.clone(),
@@ -346,4 +471,87 @@ async fn resolve_image(
     file.into_os_string()
         .into_string()
         .map_err(|_| DomainError::Storage("board asset path is not UTF-8".into()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alkemio_auth::StaticTokenProvider;
+    use alkemio_store::LocalStore;
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn writable_whiteboard_survives_offline_close_and_sqlite_reopen() {
+        let directory = tempfile::tempdir().unwrap();
+        let id = DocumentId(Uuid::from_u128(27));
+        let origin = url::Url::parse("http://127.0.0.1:0/graphql").unwrap();
+        let store = Arc::new(LocalStore::open(directory.path(), 0).unwrap());
+        store.checkpoint_collab(id, &[0, 0], true, None).unwrap();
+        let cancel = watch::channel(false).0;
+        let open = |store: Arc<LocalStore>| {
+            BoardSession::open(
+                id,
+                DocumentIntent::Edit,
+                &origin,
+                Arc::new(StaticTokenProvider::new("fixture-token")),
+                Arc::new(SqliteJournal(store)),
+                CollabIdentity {
+                    name: "Fixture".into(),
+                    color: "#222222".into(),
+                },
+                cancel.subscribe(),
+            )
+            .unwrap()
+        };
+        let session = open(store.clone());
+        let window = session.attach().unwrap();
+        let other = session.attach().unwrap();
+        assert!(window.status().unwrap().editable);
+        window
+            .command(BoardCommand::InsertImage {
+                file_id: "b".repeat(40),
+                storage_id: Uuid::from_u128(28).to_string(),
+                width: 64.,
+                height: 48.,
+                x: 8.,
+                y: 12.,
+            })
+            .unwrap();
+        assert_eq!(store.load_collab(id).unwrap().journal.len(), 1);
+        assert_eq!(
+            window.take_frame(None).unwrap().ui.unwrap().selection_count,
+            1
+        );
+        assert_eq!(
+            other.take_frame(None).unwrap().ui.unwrap().selection_count,
+            0
+        );
+        window.close().unwrap();
+        assert_eq!(other.take_frame(None).unwrap().upserts.len(), 1);
+        drop(other);
+        drop(window);
+        let mut changes = session.subscribe();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while session.status().phase != CollabPhase::Closed {
+                changes.changed().await.unwrap();
+            }
+        })
+        .await
+        .unwrap();
+        drop(session);
+        drop(store);
+
+        let store = Arc::new(LocalStore::open(directory.path(), 0).unwrap());
+        let restored = open(store.clone());
+        let window = restored.attach().unwrap();
+        let frame = window.take_frame(None).unwrap();
+        assert_eq!(frame.upserts.len(), 1);
+        assert_eq!(
+            frame.asset_requests[0].storage_id,
+            Uuid::from_u128(28).to_string()
+        );
+        assert!(window.status().unwrap().has_unsaved_edits);
+        assert_eq!(store.load_collab(id).unwrap().journal.len(), 1);
+        window.close().unwrap();
+    }
 }

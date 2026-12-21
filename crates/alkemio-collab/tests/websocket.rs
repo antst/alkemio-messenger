@@ -628,18 +628,6 @@ async fn whiteboard_stays_read_only_and_pulls_scene_presence_follow_and_ephemera
         name: "Native Viewer".into(),
         color: "#112233".into(),
     };
-    assert!(matches!(
-        BoardSession::open(
-            ID,
-            DocumentIntent::Edit,
-            &origin,
-            Arc::new(StaticTokenProvider::new("fixture-bearer")),
-            store.clone(),
-            identity.clone(),
-            cancel.subscribe()
-        ),
-        Err(alkemio_domain::DomainError::Forbidden(_))
-    ));
     let session = BoardSession::open(
         ID,
         DocumentIntent::View,
@@ -651,6 +639,10 @@ async fn whiteboard_stays_read_only_and_pulls_scene_presence_follow_and_ephemera
     )
     .unwrap();
     let view = session.attach().unwrap();
+    assert!(matches!(
+        view.command(alkemio_domain::BoardCommand::SelectAll),
+        Err(alkemio_domain::DomainError::Forbidden(_))
+    ));
     let peer_window = session.attach().unwrap();
     let mut ws = accept_for(&listener, "type=whiteboard&mode=view").await;
     // Even a write admission from a server without a viewer slot must not
@@ -829,4 +821,208 @@ async fn whiteboard_read_admission_never_uploads_nonempty_cached_state() {
             other => panic!("unexpected whiteboard frame: {other:?}"),
         }
     }
+}
+
+fn edit_board(
+    origin: &Url,
+    store: Arc<MemoryStore>,
+    cancel: &watch::Sender<bool>,
+) -> alkemio_collab::BoardSession {
+    alkemio_collab::BoardSession::open(
+        ID,
+        DocumentIntent::Edit,
+        origin,
+        Arc::new(StaticTokenProvider::new("fixture-bearer")),
+        store,
+        CollabIdentity {
+            name: "Board Editor".into(),
+            color: "#112233".into(),
+        },
+        cancel.subscribe(),
+    )
+    .unwrap()
+}
+
+async fn board_status(session: &alkemio_collab::BoardSession, test: impl Fn(CollabStatus) -> bool) {
+    let mut changed = session.subscribe();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !test(session.status()) {
+            changed.changed().await.unwrap();
+        }
+    })
+    .await
+    .expect("expected whiteboard status");
+}
+
+fn board_rectangle(view: &alkemio_collab::BoardViewer) {
+    use alkemio_domain::*;
+    view.command(BoardCommand::SetTool {
+        tool: BoardTool::Rectangle,
+    })
+    .unwrap();
+    let sample = |phase, x, y| BoardPointerSample {
+        position: BoardPoint { x, y },
+        phase,
+        device: BoardPointerDevice::Mouse,
+        modifiers: BoardModifiers::default(),
+        pressure: 0.5,
+        predicted: false,
+        click_count: 1,
+    };
+    view.pointer_batch(
+        &[
+            sample(BoardPointerPhase::Down, 10., 20.),
+            sample(BoardPointerPhase::Up, 130., 90.),
+        ],
+        BoardCamera {
+            origin: BoardPoint { x: 0., y: 0. },
+            zoom: 1.,
+        },
+    )
+    .unwrap();
+}
+
+#[tokio::test]
+async fn whiteboard_journals_wire_updates_and_drains_only_on_correlated_persisted() {
+    use alkemio_collab::board::Board;
+    use yrs::encoding::read::Read;
+    use yrs::updates::decoder::DecoderV1;
+
+    let (listener, origin) = listen().await;
+    let store = Arc::new(MemoryStore::default());
+    let cancel = watch::channel(false).0;
+    let session = edit_board(&origin, store.clone(), &cancel);
+    let view = session.attach().unwrap();
+    let mut ws = accept_for(&listener, "type=whiteboard").await;
+    assert_eq!(
+        handshake(&mut ws, "write", "", &[0, 0]).await,
+        [0, 1, 2, 0, 0]
+    );
+    let baseline = request(&mut ws).await;
+    control(&mut ws, json!({"kind":"persisted","requestId":baseline})).await;
+    board_status(&session, |s| s.save == CollabSaveState::Saved && s.editable).await;
+    board_rectangle(&view);
+    let journal = store.load(ID).unwrap();
+    assert_eq!(journal.journal.len(), 1);
+    let doc = Board::default();
+    doc.apply(&journal.journal[0].1).unwrap();
+    assert_eq!(doc.elements().len(), 1);
+
+    loop {
+        let bytes = data(&mut ws).await;
+        if bytes[0] == 0 {
+            let yrs::sync::Message::Sync(SyncMessage::Update(update)) =
+                yrs::sync::Message::decode_v1(&bytes).unwrap()
+            else {
+                panic!("expected a local board update");
+            };
+            assert_eq!(update, journal.journal[0].1);
+            break;
+        }
+        assert_eq!(bytes[0], 1);
+    }
+
+    view.send_reaction("👍".into(), 17., 25.).unwrap();
+    view.start_timer(1).unwrap();
+    let mut events = Vec::new();
+    while events.len() < 3 {
+        let bytes = data(&mut ws).await;
+        if bytes[0] == 2 {
+            let mut reader = DecoderV1::from(&bytes[1..]);
+            events.push(serde_json::from_slice::<Value>(reader.read_buf().unwrap()).unwrap());
+        } else {
+            assert_eq!(bytes[0], 1);
+        }
+    }
+    assert_eq!(events[0]["payload"]["senderName"], "Board Editor");
+    assert_eq!(events[0]["payload"]["emoji"], "👍");
+    assert_eq!(events[1]["payload"]["remainingSeconds"], 1);
+    assert_eq!(events[2]["payload"]["remainingSeconds"], 0);
+    view.cancel_timer().unwrap();
+    loop {
+        let bytes = data(&mut ws).await;
+        if bytes[0] == 2 {
+            let mut reader = DecoderV1::from(&bytes[1..]);
+            let event: Value = serde_json::from_slice(reader.read_buf().unwrap()).unwrap();
+            assert_eq!(event["payload"]["active"], false);
+            break;
+        }
+        assert_eq!(bytes[0], 1);
+    }
+
+    view.close().unwrap();
+    let pending = request(&mut ws).await;
+    assert_ne!(baseline, pending);
+    control(&mut ws, json!({"kind":"persisted","requestId":baseline})).await;
+    control(&mut ws, json!({"kind":"saved"})).await;
+    assert_eq!(session.status().save, CollabSaveState::Saving);
+    assert_eq!(store.load(ID).unwrap().journal.len(), 1);
+    let reopened = session.attach().unwrap();
+    assert_eq!(reopened.take_frame(None).unwrap().upserts.len(), 1);
+    control(&mut ws, json!({"kind":"persisted","requestId":pending})).await;
+    board_status(&session, |s| s.save == CollabSaveState::Saved).await;
+    let stored = store.load(ID).unwrap();
+    assert!(stored.journal.is_empty());
+    assert!(stored.writable);
+    reopened.close().unwrap();
+}
+
+#[tokio::test]
+async fn whiteboard_offline_journal_reopens_and_read_admission_keeps_local_edits() {
+    use alkemio_collab::board::Board;
+    let (listener, origin) = listen().await;
+    let store = Arc::new(MemoryStore::default());
+    store.0.lock().unwrap().document.writable = true;
+    let cancel = watch::channel(false).0;
+    let session = edit_board(&origin, store.clone(), &cancel);
+    let view = session.attach().unwrap();
+    board_rectangle(&view);
+    view.close().unwrap();
+    drop(view);
+    board_status(&session, |s| s.phase == CollabPhase::Closed).await;
+    assert!(session.attach().is_none());
+    assert_eq!(store.load(ID).unwrap().journal.len(), 1);
+    // The closed session may have queued a TCP connection before close.
+    drop(listener);
+    let (listener, origin) = listen().await;
+    let session = edit_board(&origin, store.clone(), &cancel);
+    let view = session.attach().unwrap();
+    assert_eq!(view.take_frame(None).unwrap().upserts.len(), 1);
+    let mut ws = accept_for(&listener, "type=whiteboard").await;
+    let update = handshake(&mut ws, "write", "", &[0, 0]).await;
+    let yrs::sync::Message::Sync(SyncMessage::SyncStep2(update)) =
+        yrs::sync::Message::decode_v1(&update).unwrap()
+    else {
+        panic!("expected replay during handshake");
+    };
+    let peer = Board::default();
+    peer.apply(&update).unwrap();
+    assert_eq!(peer.elements().len(), 1);
+    let id = request(&mut ws).await;
+    control(&mut ws, json!({"kind":"persisted","requestId":id})).await;
+    board_status(&session, |s| {
+        s.banner == Some(CollabBanner::JournalRestored)
+    })
+    .await;
+    assert!(store.load(ID).unwrap().journal.is_empty());
+    board_rectangle(&view);
+    view.close().unwrap();
+    drop(ws);
+    board_status(&session, |s| s.phase == CollabPhase::Closed).await;
+    assert_eq!(store.load(ID).unwrap().journal.len(), 1);
+
+    let session = edit_board(&origin, store.clone(), &cancel);
+    let view = session.attach().unwrap();
+    let mut ws = accept_for(&listener, "type=whiteboard").await;
+    assert_eq!(
+        handshake(&mut ws, "read", "multi-user-not-allowed", &[0, 0]).await,
+        [0, 1, 2, 0, 0]
+    );
+    board_status(&session, |s| {
+        s.banner == Some(CollabBanner::AccessChangedWithLocalEdits)
+    })
+    .await;
+    assert!(!view.status().unwrap().editable);
+    assert_eq!(store.load(ID).unwrap().journal.len(), 1);
+    assert!(!store.load(ID).unwrap().writable);
 }

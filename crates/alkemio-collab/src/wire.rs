@@ -122,3 +122,9 @@ mod tests {
         assert!(decode(&[]).is_err());
     }
 }
+
+pub(crate) fn ephemeral(event: &serde_json::Value) -> Vec<u8> {
+    let mut frame = vec![2];
+    frame.write_string(&event.to_string());
+    frame
+}

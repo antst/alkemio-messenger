@@ -292,6 +292,14 @@ impl AlkemioGraphqlClient {
         id: uuid::Uuid,
         size: alkemio_domain::BoardImageSize,
     ) -> DomainResult<Vec<u8>> {
+        Ok(self.board_image_with_type(id, size).await?.1)
+    }
+
+    pub async fn board_image_with_type(
+        &self,
+        id: uuid::Uuid,
+        size: alkemio_domain::BoardImageSize,
+    ) -> DomainResult<(String, Vec<u8>)> {
         use alkemio_domain::BoardImageSize;
         let mut url = self
             .endpoint
@@ -326,12 +334,18 @@ impl AlkemioGraphqlClient {
                     .get(reqwest::header::CONTENT_TYPE)
                     .and_then(|v| v.to_str().ok())
                     .unwrap_or_default();
-                if !content_type.starts_with("image/") {
+                let mime = content_type
+                    .split(';')
+                    .next()
+                    .unwrap_or_default()
+                    .trim()
+                    .to_ascii_lowercase();
+                if !mime.starts_with("image/") {
                     return Err(DomainError::Protocol(
                         "whiteboard asset is not an image".into(),
                     ));
                 }
-                Ok(response.bytes().await.map_err(network)?.to_vec())
+                Ok((mime, response.bytes().await.map_err(network)?.to_vec()))
             }
             StatusCode::UNAUTHORIZED => Err(DomainError::Unauthenticated(
                 "whiteboard image authorization failed".into(),
