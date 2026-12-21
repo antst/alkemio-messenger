@@ -14,8 +14,7 @@ import UIKit
 public struct WhiteboardCanvasView: View {
     @Bindable public var session: WhiteboardDocumentSession
     @Environment(\.colorScheme) private var colorScheme
-    @State private var inlineTextDraft: String = ""
-    @State private var activeTextEditId: String?
+    @FocusState private var isInlineTextFocused: Bool
 
     public init(session: WhiteboardDocumentSession) {
         self.session = session
@@ -55,12 +54,11 @@ public struct WhiteboardCanvasView: View {
                 session.updateViewportSize(nextSize)
             }
             .onChange(of: session.textEdit?.elementId) { _, nextId in
-                if let req = session.textEdit, nextId != activeTextEditId {
-                    activeTextEditId = req.elementId
-                    inlineTextDraft = req.text
-                } else if nextId == nil {
-                    activeTextEditId = nil
-                    inlineTextDraft = ""
+                isInlineTextFocused = (nextId != nil)
+            }
+            .onChange(of: isInlineTextFocused) { wasFocused, nowFocused in
+                if wasFocused && !nowFocused && session.textEdit != nil {
+                    session.commitOrCancelActiveTextEditIfNeeded()
                 }
             }
         }
@@ -77,7 +75,8 @@ public struct WhiteboardCanvasView: View {
         let scaledFontSize = max(11, min(72, req.fontSize * cam.zoom))
 
         VStack(alignment: .leading, spacing: 4) {
-            TextEditor(text: $inlineTextDraft)
+            TextEditor(text: $session.activeTextDraft)
+                .focused($isInlineTextFocused)
                 .font(.system(size: scaledFontSize))
                 .scrollContentBackground(.hidden)
                 .padding(4)
@@ -89,10 +88,21 @@ public struct WhiteboardCanvasView: View {
                 )
                 .foregroundStyle(Color(red: 15.0 / 255.0, green: 23.0 / 255.0, blue: 42.0 / 255.0))
                 .rotationEffect(.radians(req.angle))
+                .onKeyPress(.escape) {
+                    session.cancelTextEdit()
+                    return .handled
+                }
+                .onKeyPress(keys: [.return]) { press in
+                    if press.modifiers.contains(.command) || press.modifiers.contains(.control) {
+                        session.commitTextEdit(elementId: req.elementId, text: session.activeTextDraft)
+                        return .handled
+                    }
+                    return .ignored
+                }
 
             HStack(spacing: 6) {
                 Button("Done") {
-                    session.commitTextEdit(elementId: req.elementId, text: inlineTextDraft)
+                    session.commitTextEdit(elementId: req.elementId, text: session.activeTextDraft)
                 }
                 .buttonStyle(.borderedProminent)
                 .controlSize(.mini)
@@ -106,8 +116,7 @@ public struct WhiteboardCanvasView: View {
         }
         .offset(x: origin.x, y: origin.y)
         .onAppear {
-            activeTextEditId = req.elementId
-            inlineTextDraft = req.text
+            isInlineTextFocused = true
         }
     }
 
@@ -496,13 +505,68 @@ private final class MacWhiteboardNSView: NSView {
     var cursorKind: BoardCursorKind = .default
     private var lastPanPoint: CGPoint?
     private var isPointerStrokeActive: Bool = false
+    private var lastStrokePoint: CGPoint = .zero
     private var isSpaceHeld: Bool = false
     private var trackingArea: NSTrackingArea?
+    private var notificationObservers: [NSObjectProtocol] = []
 
     init(session: WhiteboardDocumentSession, isDark: Bool) {
         self.session = session
         self.isDark = isDark
         super.init(frame: .zero)
+        let nc = NotificationCenter.default
+        notificationObservers.append(
+            nc.addObserver(forName: NSApplication.didResignActiveNotification, object: nil, queue: .main) { [weak self] _ in
+                self?.cancelActiveStrokeAndPanState()
+            }
+        )
+    }
+
+    deinit {
+        for obs in notificationObservers {
+            NotificationCenter.default.removeObserver(obs)
+        }
+    }
+
+    override func viewWillMove(toWindow newWindow: NSWindow?) {
+        super.viewWillMove(toWindow: newWindow)
+        if newWindow == nil {
+            cancelActiveStrokeAndPanState()
+        }
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        guard let win = window else { return }
+        let obs = NotificationCenter.default.addObserver(
+            forName: NSWindow.didResignKeyNotification,
+            object: win,
+            queue: .main
+        ) { [weak self] _ in
+            self?.cancelActiveStrokeAndPanState()
+        }
+        notificationObservers.append(obs)
+    }
+
+    private func cancelActiveStrokeAndPanState() {
+        isSpaceHeld = false
+        lastPanPoint = nil
+        if isPointerStrokeActive {
+            isPointerStrokeActive = false
+            let cancelSample = BoardPointerSample(
+                position: BoardPoint(x: lastStrokePoint.x, y: lastStrokePoint.y),
+                phase: .cancel,
+                device: .mouse,
+                modifiers: BoardModifiers(shift: false, alt: false, control: false),
+                pressure: 0,
+                predicted: false,
+                clickCount: 0
+            )
+            MainActor.assumeIsolated {
+                session.sendPointerBatch([cancelSample])
+            }
+        }
+        window?.invalidateCursorRects(for: self)
     }
 
     @available(*, unavailable)
@@ -574,6 +638,9 @@ private final class MacWhiteboardNSView: NSView {
             let factor = exp(Double(event.scrollingDeltaY) * 0.008)
             MainActor.assumeIsolated {
                 session.zoomBy(factor: factor, anchor: loc, viewportSize: bounds.size)
+                if event.phase == .ended || event.momentumPhase == .ended || event.phase.isEmpty {
+                    session.syncCameraHover(viewPoint: loc)
+                }
             }
         } else {
             let mult: Double = event.hasPreciseScrollingDeltas ? 1.0 : 12.0
@@ -592,6 +659,9 @@ private final class MacWhiteboardNSView: NSView {
         let factor = max(0.25, min(4.0, 1.0 + Double(event.magnification)))
         MainActor.assumeIsolated {
             session.zoomBy(factor: factor, anchor: loc, viewportSize: bounds.size)
+            if event.phase == .ended || event.phase == .cancelled {
+                session.syncCameraHover(viewPoint: loc)
+            }
         }
     }
 
@@ -639,10 +709,12 @@ private final class MacWhiteboardNSView: NSView {
         let loc = convert(event.locationInWindow, from: nil)
         MainActor.assumeIsolated {
             if !session.canEdit || session.activeTool == .hand || isSpaceHeld {
+                session.commitOrCancelActiveTextEditIfNeeded()
                 lastPanPoint = loc
                 isPointerStrokeActive = false
             } else {
                 isPointerStrokeActive = true
+                lastStrokePoint = loc
                 lastPanPoint = nil
                 session.sendPointerBatch([makeSample(event: event, phase: .down)])
             }
@@ -653,6 +725,7 @@ private final class MacWhiteboardNSView: NSView {
         let loc = convert(event.locationInWindow, from: nil)
         MainActor.assumeIsolated {
             if isPointerStrokeActive {
+                lastStrokePoint = loc
                 session.sendPointerBatch([makeSample(event: event, phase: .move)])
             } else if let prev = lastPanPoint {
                 lastPanPoint = loc
@@ -706,8 +779,6 @@ private struct IOSWhiteboardCanvasRepresentable: UIViewRepresentable {
 private final class IOSWhiteboardUIView: UIView {
     var session: WhiteboardDocumentSession
     var isDark: Bool
-    private var lastPanTranslation: CGPoint = .zero
-    private var lastPinchScale: CGFloat = 1.0
     private var activeStrokeTouch: UITouch?
     private var activeStrokeStartTime: TimeInterval = 0
     private var activeStrokeWasTouch: Bool = false
@@ -719,14 +790,18 @@ private final class IOSWhiteboardUIView: UIView {
         isOpaque = true
         isMultipleTouchEnabled = true
 
+        let directOnly: [NSNumber] = [NSNumber(value: UITouch.TouchType.direct.rawValue)]
         let pan = UIPanGestureRecognizer(target: self, action: #selector(handlePan(_:)))
         pan.minimumNumberOfTouches = 1
         pan.maximumNumberOfTouches = 2
+        pan.allowedTouchTypes = directOnly
         pan.cancelsTouchesInView = false
         let pinch = UIPinchGestureRecognizer(target: self, action: #selector(handlePinch(_:)))
+        pinch.allowedTouchTypes = directOnly
         pinch.cancelsTouchesInView = false
         let doubleTap = UITapGestureRecognizer(target: self, action: #selector(handleDoubleTap(_:)))
         doubleTap.numberOfTapsRequired = 2
+        doubleTap.allowedTouchTypes = directOnly
         doubleTap.cancelsTouchesInView = false
         addGestureRecognizer(pan)
         addGestureRecognizer(pinch)
@@ -767,10 +842,30 @@ private final class IOSWhiteboardUIView: UIView {
         MainActor.assumeIsolated {
             guard session.canEdit, session.activeTool != .hand else { return }
             let allTouches = event?.allTouches ?? touches
+
+            // Apple Pencil always wins: even if a resting palm (.direct) is touching the screen,
+            // Pencil DOWN cancels any active finger stroke and begins its own stroke immediately.
+            if let pencilTouch = touches.first(where: { $0.type == .pencil }) {
+                if let active = activeStrokeTouch, active !== pencilTouch {
+                    session.sendPointerBatch([makeTouchSample(active, phase: .cancel, predicted: false)])
+                }
+                activeStrokeTouch = pencilTouch
+                activeStrokeStartTime = Date().timeIntervalSinceReferenceDate
+                activeStrokeWasTouch = false
+                session.sendPointerBatch([makeTouchSample(pencilTouch, phase: .down, predicted: false)])
+                return
+            }
+
+            // Ignore palm/finger touches while an Apple Pencil stroke is active.
+            if activeStrokeTouch?.type == .pencil {
+                return
+            }
+
+            let directCount = allTouches.filter { $0.type == .direct }.count
             // 150 ms two-finger pinch override: if a 2nd finger lands within 150 ms of a touch stroke, cancel stroke!
             if let active = activeStrokeTouch,
                activeStrokeWasTouch,
-               allTouches.count >= 2,
+               directCount >= 2,
                (Date().timeIntervalSinceReferenceDate - activeStrokeStartTime) <= 0.15
             {
                 let cancelSample = makeTouchSample(active, phase: .cancel, predicted: false)
@@ -778,10 +873,10 @@ private final class IOSWhiteboardUIView: UIView {
                 session.sendPointerBatch([cancelSample])
                 return
             }
-            guard activeStrokeTouch == nil, allTouches.count == 1, let touch = touches.first else { return }
+            guard activeStrokeTouch == nil, directCount == 1, let touch = touches.first else { return }
             activeStrokeTouch = touch
             activeStrokeStartTime = Date().timeIntervalSinceReferenceDate
-            activeStrokeWasTouch = (touch.type != .pencil)
+            activeStrokeWasTouch = true
             session.sendPointerBatch([makeTouchSample(touch, phase: .down, predicted: false)])
         }
     }
@@ -824,44 +919,45 @@ private final class IOSWhiteboardUIView: UIView {
 
     @objc private func handlePan(_ gr: UIPanGestureRecognizer) {
         MainActor.assumeIsolated {
-            // When editable and non-hand tool is active, require 2 fingers to pan (1 finger/Pencil draws).
-            if session.canEdit && session.activeTool != .hand && gr.numberOfTouches < 2 {
-                lastPanTranslation = .zero
+            // Suppress camera pan completely while an Apple Pencil stroke is active.
+            if activeStrokeTouch?.type == .pencil {
+                gr.setTranslation(.zero, in: self)
                 return
             }
-            let t = gr.translation(in: self)
-            switch gr.state {
-            case .began:
-                lastPanTranslation = t
-            case .changed:
-                let dx = t.x - lastPanTranslation.x
-                let dy = t.y - lastPanTranslation.y
-                lastPanTranslation = t
-                session.panBy(deltaX: dx, deltaY: dy, viewportSize: bounds.size)
-            default:
-                lastPanTranslation = .zero
+            // When editable and non-hand tool is active, require 2 fingers to pan (1 finger/Pencil draws).
+            if session.canEdit && session.activeTool != .hand && gr.numberOfTouches < 2 {
+                gr.setTranslation(.zero, in: self)
+                return
+            }
+            let delta = gr.translation(in: self)
+            gr.setTranslation(.zero, in: self)
+            if gr.state == .changed {
+                session.panBy(deltaX: delta.x, deltaY: delta.y, viewportSize: bounds.size)
             }
         }
     }
 
     @objc private func handlePinch(_ gr: UIPinchGestureRecognizer) {
-        switch gr.state {
-        case .began:
-            lastPinchScale = gr.scale
-        case .changed:
-            let factor = Double(gr.scale / max(0.01, lastPinchScale))
-            lastPinchScale = gr.scale
-            let anchor = gr.location(in: self)
-            MainActor.assumeIsolated {
-                session.zoomBy(factor: factor, anchor: anchor, viewportSize: bounds.size)
+        MainActor.assumeIsolated {
+            if activeStrokeTouch?.type == .pencil {
+                gr.scale = 1.0
+                return
             }
-        default:
-            lastPinchScale = 1.0
+            let anchor = gr.location(in: self)
+            if gr.state == .changed {
+                let factor = Double(gr.scale)
+                gr.scale = 1.0
+                session.zoomBy(factor: factor, anchor: anchor, viewportSize: bounds.size)
+            } else if gr.state == .ended || gr.state == .cancelled {
+                gr.scale = 1.0
+                session.syncCameraHover(viewPoint: anchor)
+            }
         }
     }
 
     @objc private func handleDoubleTap(_ gr: UITapGestureRecognizer) {
         MainActor.assumeIsolated {
+            guard activeStrokeTouch?.type != .pencil else { return }
             guard !session.canEdit || session.activeTool == .hand else { return }
             session.fitToScene(viewportSize: bounds.size)
         }

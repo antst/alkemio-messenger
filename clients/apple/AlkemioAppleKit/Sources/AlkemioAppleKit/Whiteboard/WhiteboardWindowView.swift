@@ -28,6 +28,7 @@ public struct WhiteboardWindowView: View {
     @State private var showFramesPopover: Bool = false
     @State private var showOverflowMenu: Bool = false
     @State private var showImageFileImporter: Bool = false
+    @State private var showUnsavedCloseAlert: Bool = false
     @State private var isExporting: Bool = false
     @State private var viewportSize: CGSize = CGSize(width: 900, height: 640)
 
@@ -85,11 +86,11 @@ public struct WhiteboardWindowView: View {
                 ZStack {
                     WhiteboardCanvasView(session: session)
 
-                    // Single floating Tool Palette centered 8 pt below the 52 pt header (matches Memo palette!)
+                    // Single floating Tool Palette centered 10 pt below the 52 pt header (matches Memo palette!)
                     if session.canEdit {
                         VStack {
                             floatingToolPalette
-                                .padding(.top, 8)
+                                .padding(.top, 10)
                             Spacer()
                         }
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -212,6 +213,25 @@ public struct WhiteboardWindowView: View {
         .onAppear {
             session.ensureOpened()
         }
+        .onDisappear {
+            #if !os(macOS)
+            session.commitOrCancelActiveTextEditIfNeeded()
+            session.closeWindowNow()
+            onClose?()
+            #endif
+        }
+        .alert(ClarityStrings.docUnsavedTitle, isPresented: $showUnsavedCloseAlert) {
+            Button(ClarityStrings.signinCancel, role: .cancel) {}
+            Button(ClarityStrings.docActionExportMine) {
+                Task { await performExportExcalidrawJson() }
+            }
+            Button(ClarityStrings.docActionDiscardClose, role: .destructive) {
+                session.closeWindowNow()
+                onClose?()
+            }
+        } message: {
+            Text(ClarityStrings.docUnsavedBody)
+        }
         .fileImporter(
             isPresented: $showImageFileImporter,
             allowedContentTypes: [.image],
@@ -226,6 +246,7 @@ public struct WhiteboardWindowView: View {
             WhiteboardWindowHelper(
                 session: session,
                 onTriggerImagePicker: { triggerImagePicker() },
+                onRequestExportMine: { Task { await performExportExcalidrawJson() } },
                 onCloseApproved: {
                     session.closeWindowNow()
                     onClose?()
@@ -245,10 +266,10 @@ public struct WhiteboardWindowView: View {
 
     private var headerBar: some View {
         HStack(spacing: 10) {
-            if let onClose {
+            #if !os(macOS)
+            if onClose != nil {
                 Button {
-                    session.closeWindowNow()
-                    onClose()
+                    requestClose()
                 } label: {
                     ClarityIconView(.actionChevronLeft, size: 18, lineWidth: 2)
                         .foregroundStyle(ClarityTokens.Colors.textPrimary)
@@ -258,6 +279,7 @@ public struct WhiteboardWindowView: View {
                 .buttonStyle(.plain)
                 .accessibilityLabel("Back")
             }
+            #endif
 
             ClarityIconView(.docWhiteboard, size: 17, lineWidth: 1.75)
                 .foregroundStyle(ClarityTokens.Colors.accent)
@@ -327,8 +349,8 @@ public struct WhiteboardWindowView: View {
                 .background(ClarityTokens.Colors.surfaceRaised, in: Capsule(style: .circular))
             }
 
-            // Reactions popover button
-            if !isCompactPhone {
+            // Reactions & Timer popovers (only when editable)
+            if session.canEdit && !isCompactPhone {
                 Button {
                     showReactionsPopover.toggle()
                 } label: {
@@ -521,7 +543,7 @@ public struct WhiteboardWindowView: View {
             Capsule(style: .circular)
                 .strokeBorder(ClarityTokens.Colors.separator, lineWidth: 1)
         )
-        .shadow(color: ClarityTokens.Elevation.e2.color, radius: ClarityTokens.Elevation.e2.radius, x: 0, y: 3)
+        .shadow(color: ClarityTokens.Elevation.e1.color, radius: 5, x: 0, y: 4)
     }
 
     private var paletteDivider: some View {
@@ -805,7 +827,7 @@ public struct WhiteboardWindowView: View {
             Button {
                 session.zoomBy(factor: 1.0 / 1.25, viewportSize: viewportSize)
             } label: {
-                ClarityIconView(.boardZoomOut, size: 14, lineWidth: 1.8)
+                ClarityIconView(.mediaZoomOut, size: 14, lineWidth: 1.8)
                     .foregroundStyle(ClarityTokens.Colors.textPrimary)
                     .frame(width: 28, height: 28)
             }
@@ -828,7 +850,7 @@ public struct WhiteboardWindowView: View {
             Button {
                 session.zoomBy(factor: 1.25, viewportSize: viewportSize)
             } label: {
-                ClarityIconView(.actionPlus, size: 14, lineWidth: 1.8)
+                ClarityIconView(.mediaZoomIn, size: 14, lineWidth: 1.8)
                     .foregroundStyle(ClarityTokens.Colors.textPrimary)
                     .frame(width: 28, height: 28)
             }
@@ -859,23 +881,49 @@ public struct WhiteboardWindowView: View {
         .shadow(color: ClarityTokens.Elevation.e1.color, radius: ClarityTokens.Elevation.e1.radius, x: 0, y: 2)
     }
 
+    private func requestClose() {
+        session.commitOrCancelActiveTextEditIfNeeded()
+        if session.requiresCloseConfirmation {
+            showUnsavedCloseAlert = true
+            return
+        }
+        session.closeWindowNow()
+        onClose?()
+    }
+
     private func statusBanner(_ banner: MemoBannerPresentation) -> some View {
         HStack(spacing: 10) {
             Text(banner.message)
                 .font(ClarityTokens.Typography.caption.font)
                 .foregroundStyle(ClarityTokens.Colors.textPrimary)
             Spacer(minLength: 8)
-            if banner.primaryAction == .retryNow || banner.primaryAction == .tryAgain {
-                Button(ClarityStrings.docActionRetryNow) {
-                    session.retry()
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
+            if let secondary = banner.secondaryAction {
+                bannerActionButton(secondary)
+            }
+            if let primary = banner.primaryAction {
+                bannerActionButton(primary)
             }
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 8)
         .background(ClarityTokens.Colors.surfaceRaised)
+    }
+
+    @ViewBuilder
+    private func bannerActionButton(_ action: MemoBannerAction) -> some View {
+        Button(action.label) {
+            switch action {
+            case .exportMine:
+                Task { await performExportExcalidrawJson() }
+            case .reloadSaved, .retryNow, .tryAgain:
+                session.retry()
+            case .discard:
+                session.closeWindowNow()
+                onClose?()
+            }
+        }
+        .buttonStyle(.bordered)
+        .controlSize(.small)
     }
 
     private func pillForeground(_ tone: MemoBannerSeverity) -> Color {
@@ -904,32 +952,44 @@ public struct WhiteboardWindowView: View {
     }
 
     private func handleImportedImageURL(_ url: URL) {
-        let accessed = url.startAccessingSecurityScopedResource()
-        defer { if accessed { url.stopAccessingSecurityScopedResource() } }
-        guard let data = try? Data(contentsOf: url), !data.isEmpty else { return }
-        let ext = url.pathExtension.lowercased()
-        let mime: String
-        switch ext {
-        case "jpg", "jpeg": mime = "image/jpeg"
-        case "webp": mime = "image/webp"
-        case "gif": mime = "image/gif"
-        case "svg": mime = "image/svg+xml"
-        default: mime = "image/png"
-        }
-        var w = 320.0
-        var h = 240.0
-        if let src = CGImageSourceCreateWithData(data as CFData, nil),
-           let props = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any],
-           let pw = props[kCGImagePropertyPixelWidth] as? Double,
-           let ph = props[kCGImagePropertyPixelHeight] as? Double,
-           pw > 0, ph > 0
-        {
-            w = pw
-            h = ph
-        }
-        let filename = url.lastPathComponent.isEmpty ? "image.png" : url.lastPathComponent
+        let sessionRef = session
         Task {
-            _ = await session.uploadBoardImage(filename: filename, mimeType: mime, data: data, width: w, height: h)
+            let decoded: (filename: String, mime: String, data: Data, w: Double, h: Double)? = await Task.detached(priority: .userInitiated) {
+                let accessed = url.startAccessingSecurityScopedResource()
+                defer { if accessed { url.stopAccessingSecurityScopedResource() } }
+                guard let data = try? Data(contentsOf: url), !data.isEmpty else { return nil }
+                // Reject undecodable image files cleanly before uploading.
+                guard let src = CGImageSourceCreateWithData(data as CFData, nil),
+                      let props = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any],
+                      let pw = props[kCGImagePropertyPixelWidth] as? Double,
+                      let ph = props[kCGImagePropertyPixelHeight] as? Double,
+                      pw > 0, ph > 0
+                else {
+                    return nil
+                }
+                let ext = url.pathExtension.lowercased()
+                let mime: String
+                switch ext {
+                case "jpg", "jpeg": mime = "image/jpeg"
+                case "webp": mime = "image/webp"
+                case "gif": mime = "image/gif"
+                case "svg": mime = "image/svg+xml"
+                default: mime = "image/png"
+                }
+                let filename = url.lastPathComponent.isEmpty ? "image.png" : url.lastPathComponent
+                return (filename, mime, data, pw, ph)
+            }.value
+            guard let decoded else {
+                sessionRef.toastMessage = ClarityStrings.boardImageFailed
+                return
+            }
+            _ = await sessionRef.uploadBoardImage(
+                filename: decoded.filename,
+                mimeType: decoded.mime,
+                data: decoded.data,
+                width: decoded.w,
+                height: decoded.h
+            )
         }
     }
 
@@ -954,7 +1014,8 @@ public struct WhiteboardWindowView: View {
         defer { isExporting = false }
         guard let json = await session.exportExcalidrawJson(), let data = json.data(using: .utf8) else { return }
         let baseName = Self.sanitizedFilename(session.displayTitle)
-        presentSaveOrShare(data: data, filename: "\(baseName).excalidraw", contentType: .json)
+        let excalType = UTType(filenameExtension: "excalidraw") ?? .json
+        presentSaveOrShare(data: data, filename: "\(baseName).excalidraw", contentType: excalType)
     }
 
     private func presentSaveOrShare(data: Data, filename: String, contentType: UTType) {
@@ -963,19 +1024,28 @@ public struct WhiteboardWindowView: View {
         panel.nameFieldStringValue = filename
         panel.allowedContentTypes = [contentType]
         if panel.runModal() == .OK, let url = panel.url {
-            do {
-                try data.write(to: url, options: .atomic)
-            } catch {
-                session.toastMessage = ClarityStrings.docExportFailed
+            let sessionRef = session
+            Task {
+                let wrote = await Task.detached(priority: .userInitiated) {
+                    (try? data.write(to: url, options: .atomic)) != nil
+                }.value
+                if !wrote {
+                    sessionRef.toastMessage = ClarityStrings.docExportFailed
+                }
             }
         }
         #else
         let tmp = FileManager.default.temporaryDirectory.appendingPathComponent(filename)
-        do {
-            try data.write(to: tmp, options: .atomic)
-            shareFileURL = tmp
-        } catch {
-            session.toastMessage = ClarityStrings.docExportFailed
+        let sessionRef = session
+        Task {
+            let wrote = await Task.detached(priority: .userInitiated) {
+                (try? data.write(to: tmp, options: .atomic)) != nil
+            }.value
+            if wrote {
+                shareFileURL = tmp
+            } else {
+                sessionRef.toastMessage = ClarityStrings.docExportFailed
+            }
         }
         #endif
     }
@@ -1013,10 +1083,16 @@ public struct WhiteboardWindowView: View {
 private struct WhiteboardWindowHelper: NSViewRepresentable {
     let session: WhiteboardDocumentSession
     let onTriggerImagePicker: () -> Void
+    let onRequestExportMine: () -> Void
     let onCloseApproved: () -> Void
 
     func makeCoordinator() -> Coordinator {
-        Coordinator(session: session, onTriggerImagePicker: onTriggerImagePicker, onCloseApproved: onCloseApproved)
+        Coordinator(
+            session: session,
+            onTriggerImagePicker: onTriggerImagePicker,
+            onRequestExportMine: onRequestExportMine,
+            onCloseApproved: onCloseApproved
+        )
     }
 
     func makeNSView(context: Context) -> NSView {
@@ -1032,6 +1108,7 @@ private struct WhiteboardWindowHelper: NSViewRepresentable {
     func updateNSView(_ nsView: NSView, context: Context) {
         context.coordinator.session = session
         context.coordinator.onTriggerImagePicker = onTriggerImagePicker
+        context.coordinator.onRequestExportMine = onRequestExportMine
         context.coordinator.onCloseApproved = onCloseApproved
         if let window = nsView.window {
             context.coordinator.attach(to: window)
@@ -1041,6 +1118,7 @@ private struct WhiteboardWindowHelper: NSViewRepresentable {
     final class Coordinator: NSObject, NSWindowDelegate {
         var session: WhiteboardDocumentSession
         var onTriggerImagePicker: () -> Void
+        var onRequestExportMine: () -> Void
         var onCloseApproved: () -> Void
         private weak var attachedWindow: NSWindow?
         private weak var originalDelegate: (any NSWindowDelegate)?
@@ -1049,10 +1127,12 @@ private struct WhiteboardWindowHelper: NSViewRepresentable {
         init(
             session: WhiteboardDocumentSession,
             onTriggerImagePicker: @escaping () -> Void,
+            onRequestExportMine: @escaping () -> Void,
             onCloseApproved: @escaping () -> Void
         ) {
             self.session = session
             self.onTriggerImagePicker = onTriggerImagePicker
+            self.onRequestExportMine = onRequestExportMine
             self.onCloseApproved = onCloseApproved
         }
 
@@ -1090,15 +1170,21 @@ private struct WhiteboardWindowHelper: NSViewRepresentable {
         }
 
         func windowShouldClose(_ sender: NSWindow) -> Bool {
+            MainActor.assumeIsolated { session.commitOrCancelActiveTextEditIfNeeded() }
             let needsConfirm = MainActor.assumeIsolated { session.requiresCloseConfirmation }
             if needsConfirm {
                 let alert = NSAlert()
                 alert.messageText = ClarityStrings.docUnsavedTitle
                 alert.informativeText = ClarityStrings.docUnsavedBody
                 alert.addButton(withTitle: ClarityStrings.signinCancel)
+                alert.addButton(withTitle: ClarityStrings.docActionExportMine)
                 alert.addButton(withTitle: ClarityStrings.docActionDiscardClose)
                 let response = alert.runModal()
-                if response != .alertSecondButtonReturn {
+                if response == .alertSecondButtonReturn {
+                    MainActor.assumeIsolated { onRequestExportMine() }
+                    return false
+                }
+                if response != .alertThirdButtonReturn {
                     return false
                 }
             }
@@ -1146,7 +1232,10 @@ private struct WhiteboardWindowHelper: NSViewRepresentable {
                 return event
             }
 
-            let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+            // Strip `.capsLock`, `.function`, and `.numericPad` so plain-key shortcuts work with Caps Lock / numpad.
+            let flags = event.modifierFlags
+                .intersection(.deviceIndependentFlagsMask)
+                .subtracting([.capsLock, .function, .numericPad])
             let chars = event.charactersIgnoringModifiers?.lowercased() ?? ""
 
             // Viewer zoom & frame shortcuts (always active)

@@ -71,6 +71,7 @@ public final class WhiteboardDocumentSession {
     public var overlay: BoardOverlay?
     public var ui: BoardUiState?
     public var textEdit: BoardTextEditRequest?
+    public var activeTextDraft: String = ""
     public var floatingReactions: [WhiteboardFloatingReaction] = []
 
     /// Retained scene graph updated incrementally from `BoardFrame` deltas.
@@ -209,9 +210,12 @@ public final class WhiteboardDocumentSession {
         return MemoDocumentSession.bannerPresentation(for: banner)
     }
 
-    /// Calm header status pill matching `MemoDocumentSession` (`Live` -> `"Saved"`, never flickering on routine sync).
+    /// Calm header status pill mirroring `MemoDocumentSession.statusPill` verbatim:
+    /// - Only `status.viewOnly` (or phone device class) shows `"View only"`.
+    /// - Unsaveable error banners show `"Can't save"` even when Rust sets `phase = .ended, editable = false`.
+    /// - `Live + (.saved | .saving | .unconfirmed)` stays calmly on `"Saved"`.
     public var statusPill: MemoStatusPillPresentation {
-        if !canEdit {
+        if status.viewOnly || isPhoneViewOnly {
             return MemoStatusPillPresentation(
                 label: ClarityStrings.boardViewOnly,
                 icon: .docViewOnly,
@@ -253,21 +257,9 @@ public final class WhiteboardDocumentSession {
                 icon: .docOffline,
                 tone: .warning
             )
-        case .draining:
-            return MemoStatusPillPresentation(
-                label: ClarityStrings.docStatusSaving,
-                icon: .docSaving,
-                tone: .info
-            )
-        case .ended, .closed:
-            return MemoStatusPillPresentation(
-                label: ClarityStrings.docStatusProblem,
-                icon: .docSaveDelayed,
-                tone: .danger
-            )
         case .live:
             switch status.save {
-            case .saved, .saving:
+            case .saved, .saving, .unconfirmed:
                 return MemoStatusPillPresentation(
                     label: ClarityStrings.docStatusSaved,
                     icon: .docSaved,
@@ -279,19 +271,50 @@ public final class WhiteboardDocumentSession {
                     icon: .docSaveDelayed,
                     tone: .warning
                 )
-            case .unconfirmed:
+            }
+        case .draining:
+            switch status.save {
+            case .delayed:
                 return MemoStatusPillPresentation(
-                    label: ClarityStrings.docStatusProblem,
+                    label: ClarityStrings.docStatusSaveDelayed,
                     icon: .docSaveDelayed,
-                    tone: .danger
+                    tone: .warning
+                )
+            case .saving where status.hasUnsavedEdits, .unconfirmed where status.hasUnsavedEdits:
+                return MemoStatusPillPresentation(
+                    label: ClarityStrings.docStatusSaving,
+                    icon: .docSaving,
+                    tone: .info
+                )
+            default:
+                return MemoStatusPillPresentation(
+                    label: ClarityStrings.docStatusSaved,
+                    icon: .docSaved,
+                    tone: .info
+                )
+            }
+        case .ended, .closed:
+            switch status.save {
+            case .delayed:
+                return MemoStatusPillPresentation(
+                    label: ClarityStrings.docStatusSaveDelayed,
+                    icon: .docSaveDelayed,
+                    tone: .warning
+                )
+            case .saved, .saving, .unconfirmed:
+                return MemoStatusPillPresentation(
+                    label: ClarityStrings.docStatusSaved,
+                    icon: .docSaved,
+                    tone: .info
                 )
             }
         }
     }
 
     /// Instant close with background drain is the default; confirm ONLY on unsaveable error states.
+    /// Does NOT gate on `canEdit` because Rust transitions unsaveable sessions to `phase = .ended, editable = false`.
     public var requiresCloseConfirmation: Bool {
-        guard canEdit && status.hasUnsavedEdits else { return false }
+        guard !isPhoneViewOnly && status.hasUnsavedEdits else { return false }
         switch status.banner {
         case .editsNotSaved, .sizeLimit, .contentRefused, .accessChangedWithLocalEdits:
             return true
@@ -402,7 +425,16 @@ public final class WhiteboardDocumentSession {
         if let nextUi = frame.ui {
             ui = nextUi
         }
-        textEdit = frame.textEdit
+        let previousEditId = textEdit?.elementId
+        if let nextEdit = frame.textEdit {
+            if nextEdit.elementId != previousEditId {
+                activeTextDraft = nextEdit.text
+            }
+            textEdit = nextEdit
+        } else {
+            textEdit = nil
+            activeTextDraft = ""
+        }
 
         // Update cached followed peer name, or clear follow & show Follow Ended notice if peer left.
         if let fid = followedClientId {
@@ -463,12 +495,47 @@ public final class WhiteboardDocumentSession {
     // MARK: - Interactive Editing (Pointer Batch, Commands, Text, Images, Reactions & Timer)
 
     public func sendPointerBatch(_ samples: [BoardPointerSample]) {
-        guard canEdit, !samples.isEmpty, let ffiSession else { return }
-        if followedClientId != nil && samples.contains(where: { $0.phase == .down }) {
-            stopFollowing()
+        guard !samples.isEmpty, let ffiSession else { return }
+        let isTerminationBatch = samples.allSatisfy { $0.phase == .up || $0.phase == .cancel }
+        guard canEdit || isTerminationBatch else { return }
+        if samples.contains(where: { $0.phase == .down }) {
+            commitOrCancelActiveTextEditIfNeeded()
+            if followedClientId != nil {
+                stopFollowing()
+            }
         }
         try? ffiSession.pointerBatch(samples: samples, camera: boardCamera)
         refreshFromSession()
+    }
+
+    /// Commits in-progress inline text draft if modified, or cancels if unchanged, before starting
+    /// a new canvas interaction or closing/losing focus.
+    public func commitOrCancelActiveTextEditIfNeeded() {
+        guard let current = textEdit else { return }
+        let draft = activeTextDraft
+        textEdit = nil
+        activeTextDraft = ""
+        if draft != current.text {
+            commitTextEdit(elementId: current.elementId, text: draft)
+        } else {
+            cancelTextEdit()
+        }
+    }
+
+    /// Sends one hover sample after local camera zoom ends so Rust's screen-space handle hit-test stays synced.
+    public func syncCameraHover(viewPoint: CGPoint? = nil) {
+        guard canEdit, let ffiSession else { return }
+        let pt = viewPoint ?? CGPoint(x: lastViewportSize.width * 0.5, y: lastViewportSize.height * 0.5)
+        let sample = BoardPointerSample(
+            position: BoardPoint(x: pt.x, y: pt.y),
+            phase: .hover,
+            device: .mouse,
+            modifiers: BoardModifiers(shift: false, alt: false, control: false),
+            pressure: 0,
+            predicted: false,
+            clickCount: 0
+        )
+        try? ffiSession.pointerBatch(samples: [sample], camera: boardCamera)
     }
 
     public func sendCommand(_ command: BoardCommand) {

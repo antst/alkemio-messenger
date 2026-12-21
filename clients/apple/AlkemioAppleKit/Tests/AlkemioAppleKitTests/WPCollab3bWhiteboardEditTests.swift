@@ -109,15 +109,17 @@ final class WPCollab3bWhiteboardEditTests: XCTestCase {
     private static func makeEditableUiState(
         tool: BoardTool = .select,
         selectionCount: UInt64 = 1,
-        mixed: [BoardStyleField] = [.strokeColor, .strokeWidth]
+        mixed: [BoardStyleField] = [.strokeColor, .strokeWidth],
+        strokeColor: String? = nil
     ) -> BoardUiState {
         var values = emptyStylePatch()
+        values.strokeColor = strokeColor
         values.backgroundColor = "#e0f2fe"
         values.fillStyle = .hachure
         values.strokeStyle = .solid
         values.roughness = 1.0
         values.rounded = true
-        values.opacity = 1.0
+        values.opacity = 100.0
         return BoardUiState(
             tool: tool,
             toolLocked: false,
@@ -219,22 +221,49 @@ final class WPCollab3bWhiteboardEditTests: XCTestCase {
         XCTAssertEqual(editSession.ui?.style.mixed, [BoardStyleField.strokeColor, .strokeWidth])
         XCTAssertEqual(editSession.textEdit?.elementId, "txt-1")
 
-        // Calm "Saved" pill parity with Memos: Live + Saving stays calmly on "Saved", instant close without alert!
+        // Calm "Saved" pill parity with Memos: Live + (.saving | .unconfirmed) stays calmly on "Saved", instant close!
+        XCTAssertEqual(editSession.statusPill.label, ClarityStrings.docStatusSaved)
+        XCTAssertFalse(editSession.requiresCloseConfirmation)
+        editMock.currentStatus = Self.makeEditableStatus(phase: .live, save: .unconfirmed, hasUnsavedEdits: true)
+        editSession.refreshFromSession()
         XCTAssertEqual(editSession.statusPill.label, ClarityStrings.docStatusSaved)
         XCTAssertFalse(editSession.requiresCloseConfirmation)
 
-        // Unsaveable error banner triggers close confirmation + "Can't save" pill
+        // Real Rust unsaveable status: phase = .ended, editable = false, hasUnsavedEdits = true, banner = .editsNotSaved
+        // MUST show "Can't save" (NOT "View only") and MUST trigger close confirmation!
         editMock.currentStatus = Self.makeEditableStatus(
-            phase: .live,
+            phase: .ended,
             save: .unconfirmed,
             banner: .editsNotSaved,
+            editable: false,
+            viewOnly: false,
             hasUnsavedEdits: true
         )
         editSession.refreshFromSession()
+        XCTAssertFalse(editSession.canEdit)
         XCTAssertEqual(editSession.statusPill.label, ClarityStrings.docStatusProblem)
         XCTAssertTrue(editSession.requiresCloseConfirmation)
 
-        // Pointer batch
+        // Guaranteed .up / .cancel forwarding even when canEdit flipped to false mid-stroke!
+        let cancelSample = BoardPointerSample(
+            position: BoardPoint(x: 120, y: 90),
+            phase: .cancel,
+            device: .pen,
+            modifiers: BoardModifiers(shift: false, alt: false, control: false),
+            pressure: 0,
+            predicted: false,
+            clickCount: 0
+        )
+        editSession.sendPointerBatch([cancelSample])
+        XCTAssertEqual(editMock.pointerBatches.count, 1)
+        XCTAssertEqual(editMock.pointerBatches.first?.0.first?.phase, BoardPointerPhase.cancel)
+
+        // Restore live editable state for remaining pipeline checks
+        editMock.currentStatus = Self.makeEditableStatus(phase: .live, save: .saved)
+        editSession.refreshFromSession()
+
+        // Inline text edit draft safety: editing draft + canvas DOWN auto-commits changed draft
+        editSession.activeTextDraft = "Edited Inline"
         let sample = BoardPointerSample(
             position: BoardPoint(x: 120, y: 90),
             phase: .down,
@@ -245,12 +274,12 @@ final class WPCollab3bWhiteboardEditTests: XCTestCase {
             clickCount: 1
         )
         editSession.sendPointerBatch([sample])
-        XCTAssertEqual(editMock.pointerBatches.count, 1)
-        XCTAssertEqual(editMock.pointerBatches.first?.0.first?.device, BoardPointerDevice.pen)
+        XCTAssertEqual(editMock.pointerBatches.count, 2)
+        XCTAssertEqual(editMock.pointerBatches.last?.0.first?.device, BoardPointerDevice.pen)
+        XCTAssertEqual(editMock.commands.first, .commitTextEdit(elementId: "txt-1", text: "Edited Inline"))
 
-        // Commands + inline text edit commit/cancel
+        // Commands + explicit cancel
         editSession.sendCommand(.setTool(tool: .rectangle))
-        editSession.commitTextEdit(elementId: "txt-1", text: "Updated Notes")
         editSession.cancelTextEdit()
         XCTAssertEqual(editMock.commands.count, 3)
 
@@ -331,6 +360,8 @@ final class WPCollab3bWhiteboardEditTests: XCTestCase {
             d.append(4); appendF64(&d, 0); appendF64(&d, 0); appendF64(&d, 12); appendF64(&d, 0)
             d.append(6)
             d.append(7); d.append(contentsOf: [224, 242, 254, 255])
+            // Subtle teal hachure matching the selected `Hatch` chip in the Style Inspector
+            d.append(12); d.append(contentsOf: [11, 114, 133, 55]); appendF64(&d, 14.0); appendF64(&d, -Double.pi / 4.0); appendF64(&d, 1.25); appendF64(&d, 7.0); appendF64(&d, 7.0); d.append(0)
             d.append(8); d.append(contentsOf: [11, 114, 133, 255]); appendF64(&d, 2.0); d.append(1); d.append(1); appendU32(&d, 0); appendF64(&d, 0)
             d.append(9); appendU16(&d, 2); appendF64(&d, 17); d.append(contentsOf: [15, 23, 42, 255]); appendF64(&d, 12); appendF64(&d, 56); appendF64(&d, 196); d.append(1); appendString(&d, "Selected Component")
             d.append(9); appendU16(&d, 3); appendF64(&d, 12); d.append(contentsOf: [51, 65, 85, 255]); appendF64(&d, 12); appendF64(&d, 80); appendF64(&d, 196); d.append(1); appendString(&d, "Editable Selection")
@@ -400,7 +431,7 @@ final class WPCollab3bWhiteboardEditTests: XCTestCase {
             cameraRequest: nil,
             effects: [],
             assetRequests: [],
-            ui: Self.makeEditableUiState(tool: .select, selectionCount: 1, mixed: [.strokeWidth]),
+            ui: Self.makeEditableUiState(tool: .select, selectionCount: 1, mixed: [.strokeWidth], strokeColor: "#0b7285"),
             textEdit: nil
         )
     }

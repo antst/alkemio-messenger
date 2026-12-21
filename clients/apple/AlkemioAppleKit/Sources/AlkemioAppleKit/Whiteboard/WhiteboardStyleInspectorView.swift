@@ -8,6 +8,8 @@ import SwiftUI
 /// Displays `ClarityStrings.boardStyleMixed` (`"Mixed"`) whenever a field differs across selection.
 public struct WhiteboardStyleInspectorView: View {
     @Bindable public var session: WhiteboardDocumentSession
+    @Environment(\.colorScheme) private var colorScheme
+    @State private var draftOpacity: Double?
 
     public init(session: WhiteboardDocumentSession) {
         self.session = session
@@ -102,29 +104,36 @@ public struct WhiteboardStyleInspectorView: View {
                     }
                 }
 
-                // 6. Opacity
+                // 6. Opacity (Rust scale: 0...100, committed once on drag end)
+                let committedOpacity = min(100.0, max(10.0, values.opacity ?? 100.0))
+                let displayOpacity = draftOpacity ?? committedOpacity
                 HStack {
-                    sectionHeader(ClarityStrings.boardStyleOpacity, isMixed: mixed.contains(.opacity))
+                    sectionHeader(ClarityStrings.boardStyleOpacity, isMixed: mixed.contains(.opacity) && draftOpacity == nil)
                     Spacer()
-                    if !mixed.contains(.opacity) {
-                        Text("\(Int(((values.opacity ?? 1.0) * 100).rounded()))%")
+                    if !mixed.contains(.opacity) || draftOpacity != nil {
+                        Text("\(Int(displayOpacity.rounded()))%")
                             .font(.system(size: 11, weight: .medium, design: .monospaced))
                             .foregroundStyle(ClarityTokens.Colors.textSecondary)
                     }
                 }
                 Slider(
                     value: Binding(
-                        get: { values.opacity ?? 1.0 },
-                        set: { next in
+                        get: { displayOpacity },
+                        set: { draftOpacity = $0 }
+                    ),
+                    in: 10...100,
+                    step: 1,
+                    onEditingChanged: { editing in
+                        if !editing, let finalVal = draftOpacity {
+                            draftOpacity = nil
                             var patch = Self.emptyPatch()
-                            patch.opacity = next
+                            patch.opacity = finalVal.rounded()
                             session.sendCommand(.setStyle(patch: patch))
                         }
-                    ),
-                    in: 0.1...1.0
+                    }
                 )
                 .tint(ClarityTokens.Colors.accent)
-                .controlSize(.mini)
+                .controlSize(.small)
 
                 // 7. Arrow Type & Arrowheads (shown for arrow tool or when arrow style present)
                 if session.activeTool == .arrow || values.arrowType != nil || mixed.contains(.arrowType) {
@@ -221,13 +230,22 @@ public struct WhiteboardStyleInspectorView: View {
                 .foregroundStyle(ClarityTokens.Colors.textSecondary)
             if isMixed {
                 Text(ClarityStrings.boardStyleMixed)
-                    .font(.system(size: 10, weight: .medium))
-                    .foregroundStyle(ClarityTokens.Colors.accent)
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(
+                        colorScheme == .dark ? ClarityTokens.Colors.textPrimary : ClarityTokens.Colors.accent
+                    )
                     .padding(.horizontal, 5)
                     .padding(.vertical, 1)
                     .background(ClarityTokens.Colors.surfaceSelected, in: Capsule(style: .circular))
             }
         }
+    }
+
+    /// Unselected swatch outline meeting >= 3:1 contrast against the inspector panel in both Light & Dark.
+    private var unselectedSwatchBorder: Color {
+        colorScheme == .dark
+            ? Color(red: 154.0 / 255.0, green: 163.0 / 255.0, blue: 173.0 / 255.0)
+            : Color(red: 107.0 / 255.0, green: 114.0 / 255.0, blue: 128.0 / 255.0)
     }
 
     private func swatchRow(
@@ -243,26 +261,35 @@ public struct WhiteboardStyleInspectorView: View {
                 } label: {
                     ZStack {
                         if swatch.hex == "transparent" {
-                            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            RoundedRectangle(cornerRadius: 5, style: .continuous)
                                 .fill(ClarityTokens.Colors.surfaceRaised)
                                 .overlay(
                                     Path { p in
-                                        p.move(to: CGPoint(x: 4, y: 20))
-                                        p.addLine(to: CGPoint(x: 20, y: 4))
+                                        p.move(to: CGPoint(x: 4, y: 18))
+                                        p.addLine(to: CGPoint(x: 18, y: 4))
                                     }
                                     .stroke(ClarityTokens.Colors.danger, lineWidth: 1.5)
                                 )
                         } else {
-                            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            RoundedRectangle(cornerRadius: 5, style: .continuous)
                                 .fill(Color(cgColor: AKDLRenderer.cgColor(fromHex: swatch.hex, fallbackIsDark: false)))
                         }
                     }
-                    .frame(width: 24, height: 24)
+                    .frame(width: 22, height: 22)
                     .overlay(
-                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        RoundedRectangle(cornerRadius: 5, style: .continuous)
+                            .strokeBorder(unselectedSwatchBorder, lineWidth: 1)
+                    )
+                    .padding(2)
+                    .background(
+                        RoundedRectangle(cornerRadius: 7, style: .continuous)
+                            .fill(isSelected ? ClarityTokens.Colors.surfaceOverlay : Color.clear)
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 7, style: .continuous)
                             .strokeBorder(
-                                isSelected ? ClarityTokens.Colors.accent : ClarityTokens.Colors.separator,
-                                lineWidth: isSelected ? 2 : 1
+                                isSelected ? ClarityTokens.Colors.textPrimary : Color.clear,
+                                lineWidth: 2
                             )
                     )
                 }
@@ -274,10 +301,11 @@ public struct WhiteboardStyleInspectorView: View {
     }
 
     private func chipButton(_ title: String, active: Bool, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
+        let activeText: Color = colorScheme == .dark ? ClarityTokens.Colors.textPrimary : ClarityTokens.Colors.accent
+        return Button(action: action) {
             Text(title)
                 .font(.system(size: 11, weight: active ? .semibold : .medium))
-                .foregroundStyle(active ? ClarityTokens.Colors.accent : ClarityTokens.Colors.textPrimary)
+                .foregroundStyle(active ? activeText : ClarityTokens.Colors.textPrimary)
                 .frame(maxWidth: .infinity)
                 .padding(.vertical, 4)
                 .background(
