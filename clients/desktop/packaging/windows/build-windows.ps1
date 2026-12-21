@@ -93,8 +93,13 @@ try {
     Copy-Item -Force $CallsDllPath (Join-Path $BuildDir "alkemio_calls_dll.dll")
 
     if (-not $SkipTests) {
-        ctest --preset windows-msvc-release --output-on-failure
-        if ($LASTEXITCODE -ne 0) { throw "ctest failed" }
+        $env:QT_PLUGIN_PATH = Join-Path $QtRoot "plugins"
+        $env:QML_IMPORT_PATH = Join-Path $QtRoot "qml"
+        $env:QML2_IMPORT_PATH = Join-Path $QtRoot "qml"
+        $env:QT_QUICK_BACKEND = "software"
+        $env:QT_FORCE_STDERR_LOGGING = "1"
+        ctest --preset windows-msvc-release --output-on-failure --verbose
+        if ($LASTEXITCODE -ne 0) { throw "ctest failed (exit $LASTEXITCODE)" }
     }
 } finally {
     Pop-Location
