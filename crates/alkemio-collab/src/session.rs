@@ -21,8 +21,9 @@ use crate::presence::Presence;
 use crate::protocol;
 use crate::wire::{self, Frame};
 
-const SAVE_DEBOUNCE: Duration = Duration::from_millis(400);
-const REMOTE_CHECKPOINT_DEBOUNCE: Duration = Duration::from_secs(2);
+// Match client-web's SAVE_DEBOUNCE_MS (2s). Background durability runs quietly
+// without holding the connected header pill on "Saving…".
+const SAVE_DEBOUNCE: Duration = Duration::from_secs(2);
 // Match client-web's DURABILITY_TIMEOUT_MS. Silence never confirms storage.
 const DURABILITY_REPLY: Duration = Duration::from_secs(60);
 
@@ -456,7 +457,7 @@ impl Shared {
             // keeps the first deadline so the offline cache still makes progress.
             state
                 .checkpoint_due
-                .get_or_insert_with(|| Instant::now() + REMOTE_CHECKPOINT_DEBOUNCE);
+                .get_or_insert_with(|| Instant::now() + SAVE_DEBOUNCE);
         }
         Ok(())
     }
