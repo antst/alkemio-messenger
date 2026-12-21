@@ -275,9 +275,17 @@ impl AlkemioGraphqlClient {
                 Ok(bytes.to_vec())
             }
             StatusCode::UNPROCESSABLE_ENTITY => Err(DomainError::MemoPdfTooLarge),
-            StatusCode::TOO_MANY_REQUESTS | StatusCode::SERVICE_UNAVAILABLE => Err(
-                DomainError::Unavailable("document PDF service is busy".into()),
-            ),
+            status
+                if status.is_server_error()
+                    || matches!(
+                        status,
+                        StatusCode::REQUEST_TIMEOUT | StatusCode::TOO_MANY_REQUESTS
+                    ) =>
+            {
+                Err(DomainError::Unavailable(format!(
+                    "document PDF service returned HTTP {status}"
+                )))
+            }
             StatusCode::UNAUTHORIZED => Err(DomainError::Unauthenticated(
                 "document PDF authorization failed".into(),
             )),
@@ -287,9 +295,9 @@ impl AlkemioGraphqlClient {
             StatusCode::NOT_FOUND => {
                 Err(DomainError::NotFound("document PDF is unavailable".into()))
             }
-            _ => Err(DomainError::Network(
-                "document PDF service returned an error".into(),
-            )),
+            status => Err(DomainError::Protocol(format!(
+                "unexpected document PDF HTTP status {status}"
+            ))),
         }
     }
 }

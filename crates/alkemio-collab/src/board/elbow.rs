@@ -3,6 +3,7 @@
 use std::{
     cmp::Ordering,
     collections::{BinaryHeap, HashMap},
+    ops::Range,
 };
 
 use alkemio_domain::{BoardPoint, BoardRect, DomainResult};
@@ -16,7 +17,8 @@ use super::{
     binding::{box_of, linear_points, set_points},
     edit::Edit,
     geometry,
-    hit::{center, inflate, point, translate},
+    hit::{center, inflate, point, rect, translate},
+    scene::{Scene, intersection, union},
 };
 
 // Excalidraw uses a 40-unit lead at a binding. The shorter obstacle
@@ -24,6 +26,110 @@ use super::{
 // nearby elements. Both distances are in scene units, independent of zoom.
 const BINDING_LEAD: f64 = 40.;
 const ROUTE_CLEARANCE: f64 = 8.;
+
+#[derive(Clone, Copy, PartialEq)]
+pub(super) struct Obstacle {
+    body: BoardRect,
+    pub padded: BoardRect,
+}
+
+impl Obstacle {
+    pub(super) fn read(element: &BoardElement) -> Option<Self> {
+        if !matches!(
+            element.string("type"),
+            Some("rectangle" | "ellipse" | "diamond" | "text" | "image" | "embeddable" | "iframe")
+        ) || element.string("containerId").is_some()
+            || element.value("isDeleted").and_then(Value::as_bool) == Some(true)
+        {
+            return None;
+        }
+        let body = geometry::bounds(box_of(element), element.number("angle", 0.), &[]);
+        let padded = inflate(
+            body,
+            ROUTE_CLEARANCE + element.number("strokeWidth", 1.).max(0.) / 2.,
+        );
+        (body.is_valid() && padded.is_valid()).then_some(Self { body, padded })
+    }
+}
+
+/// Overlay just the shapes transformed in this edit on the retained tree.
+/// Preview routing can query their new positions before Scene refresh or a
+/// Yjs commit. The same overlay is used by all attached arrows in a drag.
+pub(super) struct Obstacles<'a> {
+    scene: &'a Scene,
+    moved: HashMap<String, Option<Obstacle>>,
+    #[cfg(test)]
+    queries: std::cell::Cell<(usize, usize)>,
+}
+
+impl<'a> Obstacles<'a> {
+    pub(super) fn new(scene: &'a Scene, edit: &Edit) -> Self {
+        let moved = edit
+            .patch
+            .keys()
+            .filter_map(|id| {
+                let old = scene.obstacle(id)?;
+                let projected = edit.project(scene.obstacle_element(id)?)?;
+                let next = Obstacle::read(&projected);
+                (next != Some(old)).then(|| (id.clone(), next))
+            })
+            .collect();
+        Self {
+            scene,
+            moved,
+            #[cfg(test)]
+            queries: std::cell::Cell::default(),
+        }
+    }
+
+    fn get(&self, id: &str) -> Option<Obstacle> {
+        self.moved
+            .get(id)
+            .copied()
+            .unwrap_or_else(|| self.scene.obstacle(id))
+    }
+
+    fn query(&self, area: BoardRect) -> Vec<(String, Obstacle)> {
+        let base = self
+            .scene
+            .query_obstacles(area)
+            .into_iter()
+            .filter_map(|id| {
+                if self.moved.contains_key(&id) {
+                    return None;
+                }
+                let obstacle = self.scene.obstacle(&id)?;
+                Some((id, obstacle))
+            });
+        let selected: Vec<_> = base
+            .chain(self.moved.iter().filter_map(|(id, obstacle)| {
+                let obstacle = (*obstacle)?;
+                intersection(obstacle.padded, area).map(|_| (id.clone(), obstacle))
+            }))
+            .collect();
+        #[cfg(test)]
+        {
+            let (queries, most) = self.queries.get();
+            self.queries.set((queries + 1, most.max(selected.len())));
+        }
+        selected
+    }
+
+    fn bounds(&self, route: BoardRect) -> BoardRect {
+        // Old positions may increase the last search window. They cannot
+        // change its collision tests and don't enter the initial search.
+        self.scene
+            .obstacle_bounds()
+            .into_iter()
+            .chain(
+                self.moved
+                    .values()
+                    .flatten()
+                    .map(|obstacle| obstacle.padded),
+            )
+            .fold(route, union)
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 enum Heading {
@@ -56,7 +162,7 @@ impl Heading {
     }
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
 struct Boundary {
     heading: Option<Heading>,
     pin: bool,
@@ -74,6 +180,17 @@ impl Boundary {
             heading: Some(heading),
             pin: true,
         }
+    }
+
+    fn reverse(self) -> Self {
+        Self {
+            heading: self.heading.map(Heading::reverse),
+            ..self
+        }
+    }
+
+    fn relax_lead(self) -> Self {
+        if self.pin { self } else { Self::default() }
     }
 
     fn permits(self, heading: Heading) -> bool {
@@ -105,7 +222,12 @@ struct Pin {
 
 fn pins(arrow: &BoardElement, delta: BoardPoint) -> Vec<(usize, Pin)> {
     let origin = position(arrow);
-    let resolve = |[x, y]: [f64; 2]| translate(origin, x + delta.x, y + delta.y);
+    let angle = arrow.number("angle", 0.);
+    let pivot = center(box_of(arrow));
+    let resolve = |[x, y]: [f64; 2]| {
+        let world = super::hit::rotate(translate(origin, x, y), pivot, angle);
+        translate(world, delta.x, delta.y)
+    };
     let mut pins: Vec<_> = arrow
         .value("fixedSegments")
         .and_then(Value::as_array)
@@ -138,7 +260,7 @@ fn position(element: &BoardElement) -> BoardPoint {
 pub(super) fn set_pin(
     edit: &mut Edit,
     arrow: &BoardElement,
-    elements: &[BoardElement],
+    obstacles: &Obstacles<'_>,
     index: usize,
     pinned: bool,
 ) -> DomainResult<()> {
@@ -167,10 +289,16 @@ pub(super) fn set_pin(
         ));
         next.sort_by_key(|(i, _)| *i);
         // Pin the segment the user sees, without moving any geometry.
-        let origin = points[0];
+        let origin = position(arrow);
+        let pivot = center(box_of(arrow));
+        let angle = arrow.number("angle", 0.);
         let fixed: Vec<_> = next
             .into_iter()
-            .map(|(index, pin)| relative(pin, index, origin))
+            .map(|(index, mut pin)| {
+                pin.start = super::hit::rotate(pin.start, pivot, -angle);
+                pin.end = super::hit::rotate(pin.end, pivot, -angle);
+                relative(pin, index, origin)
+            })
             .collect();
         edit.set(&arrow.id, "fixedSegments", json!(fixed));
     } else {
@@ -178,7 +306,7 @@ pub(super) fn set_pin(
             edit,
             &arrow.id,
             Some(arrow),
-            elements,
+            obstacles,
             [points[0], *points.last().unwrap()],
             next.into_iter().map(|(_, pin)| pin).collect(),
         );
@@ -190,7 +318,7 @@ pub(super) fn reroute(
     edit: &mut Edit,
     id: &str,
     arrow: Option<&BoardElement>,
-    elements: &[BoardElement],
+    obstacles: &Obstacles<'_>,
     ends: [BoardPoint; 2],
     pin_translation: BoardPoint,
 ) {
@@ -200,7 +328,7 @@ pub(super) fn reroute(
             .map(|(_, p)| p)
             .collect()
     });
-    write_route(edit, id, arrow, elements, ends, pins);
+    write_route(edit, id, arrow, obstacles, ends, pins);
 }
 
 fn relative(pin: Pin, index: usize, origin: BoardPoint) -> Segment {
@@ -216,7 +344,7 @@ fn write_route(
     edit: &mut Edit,
     id: &str,
     arrow: Option<&BoardElement>,
-    elements: &[BoardElement],
+    obstacles: &Obstacles<'_>,
     [start, end]: [BoardPoint; 2],
     pins: Vec<Pin>,
 ) {
@@ -229,40 +357,11 @@ fn write_route(
             .and_then(Value::as_str)
     };
     let targets = [target("startBinding"), target("endBinding")];
-    let obstacles: Vec<_> = elements
-        .iter()
-        .filter(|e| {
-            matches!(
-                e.string("type"),
-                Some(
-                    "rectangle"
-                        | "ellipse"
-                        | "diamond"
-                        | "text"
-                        | "image"
-                        | "embeddable"
-                        | "iframe"
-                )
-            ) && e.string("containerId").is_none()
-                && e.value("isDeleted").and_then(Value::as_bool) != Some(true)
-        })
-        .filter_map(|e| {
-            let projected = edit.project(e);
-            let element = projected.as_ref().unwrap_or(e);
-            let rect = geometry::bounds(box_of(element), element.number("angle", 0.), &[]);
-            let padded = inflate(
-                rect,
-                ROUTE_CLEARANCE + element.number("strokeWidth", 1.).max(0.) / 2.,
-            );
-            padded.is_valid().then_some((e.id.as_str(), rect, padded))
-        })
-        .collect();
     let port = |which: usize, p: BoardPoint| {
-        let Some((id, body, padded)) = obstacles
-            .iter()
-            .copied()
-            .find(|(id, _, _)| Some(*id) == targets[which])
-        else {
+        let Some(id) = targets[which] else {
+            return (p, None);
+        };
+        let Some(Obstacle { body, padded }) = obstacles.get(id) else {
             return (p, None);
         };
         let c = center(body);
@@ -289,7 +388,11 @@ fn write_route(
         // padded boxes may already contain the anchor, in which case the
         // route starts in their shared clearance area.
         let mut stop = exit;
-        for (_, _, other) in obstacles.iter().filter(|(other_id, _, _)| *other_id != id) {
+        for (other_id, obstacle) in obstacles.query(rect(p, exit)) {
+            if other_id == id {
+                continue;
+            }
+            let other = obstacle.padded;
             match heading {
                 Heading::Right
                     if other.y < p.y && p.y < other.y + other.height && other.x >= p.x =>
@@ -341,11 +444,6 @@ fn write_route(
         }
         _ => {}
     }
-    let obstacles: Vec<_> = obstacles
-        .into_iter()
-        .map(|(_, body, padded)| (body, padded))
-        .collect();
-
     let mut knots = Vec::new();
     push(&mut knots, start, false);
     push(&mut knots, a, false);
@@ -358,7 +456,7 @@ fn write_route(
             pin.start,
             heading,
             Boundary::pin(pin.heading),
-            &obstacles,
+            obstacles,
         ) {
             push(&mut knots, p, false);
         }
@@ -367,7 +465,7 @@ fn write_route(
         current = pin.end;
         heading = Boundary::pin(pin.heading);
     }
-    for p in route(current, b, heading, final_heading, &obstacles) {
+    for p in route(current, b, heading, final_heading, obstacles) {
         push(&mut knots, p, false);
     }
     push(&mut knots, end, false);
@@ -427,32 +525,72 @@ fn route(
     b: BoardPoint,
     heading: Boundary,
     after: Boundary,
-    obstacles: &[(BoardRect, BoardRect)],
+    obstacles: &Obstacles<'_>,
 ) -> Vec<BoardPoint> {
     if a == b {
         return vec![b];
     }
-    search(
-        a,
-        b,
-        heading,
-        after,
-        obstacles.iter().map(|&(_, padded)| padded),
-    )
-    // Touching clearance boxes can close a corridor with visible room.
-    // Retry with the shape's actual outline bounds before giving way.
-    .or_else(|| {
-        search(
+    let try_route =
+        |heading, after, clearance| search_windows(a, b, heading, after, clearance, obstacles);
+    try_route(heading, after, |o| o.padded)
+        // Try the same pin and lead headings against the actual outline
+        // before relaxing them when a narrow corridor has no clearance.
+        .or_else(|| try_route(heading, after, |o| o.body))
+        .or_else(|| {
+            let start = heading.relax_lead();
+            let end = after.relax_lead();
+            (start != heading || end != after)
+                .then(|| try_route(start, end, |o| o.body))
+                .flatten()
+        })
+        // A pin or binding may be enclosed by overlapping shapes. Keep
+        // that constraint editable even when there is no clear corridor.
+        .unwrap_or_else(|| vec![point(a.x, b.y), b])
+}
+
+fn search_windows(
+    a: BoardPoint,
+    b: BoardPoint,
+    heading: Boundary,
+    after: Boundary,
+    clearance: fn(&Obstacle) -> BoardRect,
+    obstacles: &Obstacles<'_>,
+) -> Option<Vec<BoardPoint>> {
+    let endpoints = rect(a, b);
+    let extent = inflate(obstacles.bounds(endpoints), BINDING_LEAD);
+    let mut halo = BINDING_LEAD;
+    loop {
+        // Every edge stays within the queried window, including detours at
+        // its boundary. Shapes beyond the window cannot block those edges.
+        let area = inflate(endpoints, halo);
+        let area = match (area.is_valid(), extent.is_valid()) {
+            (true, true) => intersection(area, extent).unwrap_or(area),
+            (true, false) => area,
+            (false, true) => extent,
+            (false, false) => return None,
+        };
+        let nearby = obstacles.query(area);
+        match search(
             a,
             b,
             heading,
             after,
-            obstacles.iter().map(|&(body, _)| body),
-        )
-    })
-    // A pin or binding may be enclosed by overlapping shapes. Keep
-    // that constraint editable even when there is no clear corridor.
-    .unwrap_or_else(|| vec![point(a.x, b.y), b])
+            area,
+            nearby.iter().map(|(_, obstacle)| clearance(obstacle)),
+        ) {
+            Search::Found(path) => return Some(path),
+            Search::Exterior if area != extent && halo.is_finite() => halo *= 2.,
+            // A route that must leave the window needs access to its exterior
+            // from both ends. An enclosed component won't be opened by widening.
+            _ => return None,
+        }
+    }
+}
+
+enum Search {
+    Found(Vec<BoardPoint>),
+    Exterior,
+    Enclosed,
 }
 
 fn search(
@@ -460,8 +598,9 @@ fn search(
     b: BoardPoint,
     heading: Boundary,
     after: Boundary,
+    area: BoardRect,
     obstacles: impl Iterator<Item = BoardRect>,
-) -> Option<Vec<BoardPoint>> {
+) -> Search {
     // An anchor or user pin can deliberately start inside another shape.
     // Avoid the remaining shapes on the unpinned interval.
     let inside = |r: BoardRect, p: BoardPoint| {
@@ -470,28 +609,181 @@ fn search(
     let obstacles: Vec<_> = obstacles
         .filter(|r| !inside(*r, a) && !inside(*r, b))
         .collect();
-    let mut xs = vec![a.x, b.x];
-    let mut ys = vec![a.y, b.y];
-    for r in &obstacles {
-        xs.extend([r.x, r.x + r.width]);
-        ys.extend([r.y, r.y + r.height]);
+    if let Some(path) = direct_path(a, b, heading, after, &obstacles) {
+        return Search::Found(path);
     }
-    for axis in [&mut xs, &mut ys] {
-        let low = axis.iter().copied().fold(f64::INFINITY, f64::min);
-        let high = axis.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-        axis.extend([low - BINDING_LEAD, high + BINDING_LEAD]);
-        axis.sort_by(f64::total_cmp);
-        axis.dedup_by(|a, b| *a == *b);
+
+    let xs = coordinates(
+        a.x,
+        b.x,
+        area.x,
+        area.x + area.width,
+        obstacles.iter().map(|r| (r.x, r.x + r.width)),
+    );
+    let ys = coordinates(
+        a.y,
+        b.y,
+        area.y,
+        area.y + area.height,
+        obstacles.iter().map(|r| (r.y, r.y + r.height)),
+    );
+    let mut horizontal = EdgeBlocks::new(ys.len());
+    let mut vertical = EdgeBlocks::new(xs.len());
+    for r in obstacles {
+        let span_x = r.x..r.x + r.width;
+        let span_y = r.y..r.y + r.height;
+        horizontal.insert(interior(&ys, &span_y), edges(&xs, &span_x));
+        vertical.insert(interior(&xs, &span_x), edges(&ys, &span_y));
     }
-    let grid = Grid { xs, ys, obstacles };
-    grid.search(a, b, heading, after)
-        .or_else(|| grid.search(a, b, Boundary::default(), Boundary::default()))
+    horizontal.merge();
+    vertical.merge();
+    let grid = Grid {
+        xs,
+        ys,
+        horizontal,
+        vertical,
+    };
+    match grid.search(a, b, heading, after, false) {
+        Search::Exterior => grid.search(b, a, after.reverse(), heading.reverse(), true),
+        result => result,
+    }
+}
+
+fn direct_path(
+    a: BoardPoint,
+    b: BoardPoint,
+    heading: Boundary,
+    after: Boundary,
+    obstacles: &[BoardRect],
+) -> Option<Vec<BoardPoint>> {
+    // A clear straight run or single corner is already a minimum-length route.
+    for corner in [point(a.x, b.y), point(b.x, a.y)] {
+        let middle = (corner != a && corner != b).then_some(corner);
+        let start = Heading::between(a, middle.unwrap_or(b))?;
+        let end = Heading::between(middle.unwrap_or(a), b)?;
+        if !heading.permits(start) || !after.permits(end) {
+            continue;
+        }
+        if obstacles
+            .iter()
+            .all(|r| !crosses_body(a, corner, *r) && !crosses_body(corner, b, *r))
+        {
+            return Some(middle.into_iter().chain([b]).collect());
+        }
+    }
+    None
+}
+
+fn crosses_body(a: BoardPoint, b: BoardPoint, r: BoardRect) -> bool {
+    if a.y == b.y {
+        a.y > r.y && a.y < r.y + r.height && a.x.max(b.x) > r.x && a.x.min(b.x) < r.x + r.width
+    } else {
+        a.x > r.x && a.x < r.x + r.width && a.y.max(b.y) > r.y && a.y.min(b.y) < r.y + r.height
+    }
+}
+
+fn coordinates(
+    a: f64,
+    b: f64,
+    low: f64,
+    high: f64,
+    extents: impl Iterator<Item = (f64, f64)>,
+) -> Vec<f64> {
+    let mut axis = vec![a, b, low, high];
+    for (begin, end) in extents {
+        axis.extend([begin.clamp(low, high), end.clamp(low, high)]);
+    }
+    axis.sort_by(f64::total_cmp);
+    axis.dedup_by(|a, b| *a == *b);
+    axis
+}
+
+fn interior(axis: &[f64], span: &Range<f64>) -> Range<usize> {
+    axis.partition_point(|value| *value <= span.start)
+        ..axis.partition_point(|value| *value < span.end)
+}
+
+fn edges(axis: &[f64], span: &Range<f64>) -> Range<usize> {
+    if span.start >= span.end {
+        return 0..0;
+    }
+    axis.partition_point(|value| *value <= span.start)
+        .saturating_sub(1)
+        ..axis
+            .partition_point(|value| *value < span.end)
+            .min(axis.len() - 1)
+}
+
+/// Canonical intervals in a sparse segment tree of scanlines. A rectangle
+/// blocks an interval of edges on every scanline through its interior.
+/// Store that interval on O(log rows) nodes rather than populating a
+/// Cartesian table. Neighbor checks search merged ranges along one branch.
+struct EdgeBlocks {
+    rows: usize,
+    intervals: HashMap<usize, Vec<Range<usize>>>,
+}
+
+impl EdgeBlocks {
+    fn new(rows: usize) -> Self {
+        Self {
+            rows: rows.next_power_of_two(),
+            intervals: HashMap::new(),
+        }
+    }
+    fn insert(&mut self, rows: Range<usize>, edges: Range<usize>) {
+        if edges.is_empty() || rows.is_empty() {
+            return;
+        }
+        let (mut low, mut high) = (rows.start + self.rows, rows.end + self.rows);
+        while low < high {
+            if low & 1 != 0 {
+                self.intervals.entry(low).or_default().push(edges.clone());
+                low += 1;
+            }
+            if high & 1 != 0 {
+                high -= 1;
+                self.intervals.entry(high).or_default().push(edges.clone());
+            }
+            low /= 2;
+            high /= 2;
+        }
+    }
+    fn merge(&mut self) {
+        for ranges in self.intervals.values_mut() {
+            ranges.sort_unstable_by_key(|range| range.start);
+            let mut used = 0;
+            for index in 0..ranges.len() {
+                let range = ranges[index].clone();
+                if used != 0 && range.start <= ranges[used - 1].end {
+                    ranges[used - 1].end = ranges[used - 1].end.max(range.end);
+                } else {
+                    ranges[used] = range;
+                    used += 1;
+                }
+            }
+            ranges.truncate(used);
+        }
+    }
+    fn blocked(&self, row: usize, edge: usize) -> bool {
+        let mut node = self.rows + row;
+        while node != 0 {
+            if let Some(ranges) = self.intervals.get(&node) {
+                let index = ranges.partition_point(|range| range.end <= edge);
+                if ranges.get(index).is_some_and(|range| range.contains(&edge)) {
+                    return true;
+                }
+            }
+            node /= 2;
+        }
+        false
+    }
 }
 
 struct Grid {
     xs: Vec<f64>,
     ys: Vec<f64>,
-    obstacles: Vec<BoardRect>,
+    horizontal: EdgeBlocks,
+    vertical: EdgeBlocks,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -528,20 +820,15 @@ impl Grid {
         point(self.xs[node.x], self.ys[node.y])
     }
 
-    fn clear(&self, a: BoardPoint, b: BoardPoint) -> bool {
-        self.obstacles.iter().all(|r| {
-            if a.y == b.y {
-                a.y <= r.y
-                    || a.y >= r.y + r.height
-                    || a.x.max(b.x) <= r.x
-                    || a.x.min(b.x) >= r.x + r.width
-            } else {
-                a.x <= r.x
-                    || a.x >= r.x + r.width
-                    || a.y.max(b.y) <= r.y
-                    || a.y.min(b.y) >= r.y + r.height
-            }
-        })
+    fn blocked(&self, from: Node, to: Node) -> bool {
+        if from.y == to.y {
+            self.horizontal.blocked(from.y, from.x.min(to.x))
+        } else {
+            self.vertical.blocked(from.x, from.y.min(to.y))
+        }
+    }
+    fn perimeter(&self, node: Node) -> bool {
+        node.x == 0 || node.y == 0 || node.x + 1 == self.xs.len() || node.y + 1 == self.ys.len()
     }
 
     fn search(
@@ -550,7 +837,8 @@ impl Grid {
         b: BoardPoint,
         heading: Boundary,
         after: Boundary,
-    ) -> Option<Vec<BoardPoint>> {
+        escape_only: bool,
+    ) -> Search {
         let index = |axis: &[f64], value: f64| {
             axis.binary_search_by(|v| {
                 if *v == value {
@@ -559,14 +847,14 @@ impl Grid {
                     v.total_cmp(&value)
                 }
             })
-            .ok()
+            .expect("routing endpoints are grid coordinates")
         };
         let start = Node {
-            x: index(&self.xs, a.x)?,
-            y: index(&self.ys, a.y)?,
+            x: index(&self.xs, a.x),
+            y: index(&self.ys, a.y),
             heading: heading.heading,
         };
-        let goal = (index(&self.xs, b.x)?, index(&self.ys, b.y)?);
+        let goal = (index(&self.xs, b.x), index(&self.ys, b.y));
         let distance = |p: BoardPoint, q: BoardPoint| (p.x - q.x).abs() + (p.y - q.y).abs();
         let mut queue = BinaryHeap::from([Queue {
             estimate: distance(a, b),
@@ -574,11 +862,21 @@ impl Grid {
             node: start,
         }]);
         let mut visited = HashMap::from([(start, (0., None::<Node>))]);
+        let mut reached_exterior = false;
         while let Some(Queue { cost, node, .. }) = queue.pop() {
             if cost > visited[&node].0 {
                 continue;
             }
-            if (node.x, node.y) == goal && node.heading.is_none_or(|h| after.permits(h)) {
+            if self.perimeter(node) {
+                if escape_only {
+                    return Search::Exterior;
+                }
+                reached_exterior = true;
+            }
+            if !escape_only
+                && (node.x, node.y) == goal
+                && node.heading.is_none_or(|h| after.permits(h))
+            {
                 let mut path = Vec::new();
                 let mut current = node;
                 while let Some(previous) = visited[&current].1 {
@@ -586,7 +884,7 @@ impl Grid {
                     current = previous;
                 }
                 path.reverse();
-                return Some(path);
+                return Search::Found(path);
             }
             let at = self.point(node);
             for (x, y, direction) in [
@@ -617,7 +915,7 @@ impl Grid {
                     heading: Some(direction),
                 };
                 let to = self.point(next);
-                if !self.clear(at, to) {
+                if self.blocked(node, next) {
                     continue;
                 }
                 // Price a bend like an extra clearance-width run, to avoid
@@ -648,6 +946,175 @@ impl Grid {
                 });
             }
         }
-        None
+        if reached_exterior {
+            Search::Exterior
+        } else {
+            Search::Enclosed
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::board::Board;
+
+    fn shape(board: &mut Board, id: &str, x: f64, y: f64, width: f64, height: f64) {
+        board
+            .create(
+                id,
+                [
+                    ("type".into(), json!("rectangle")),
+                    ("x".into(), json!(x)),
+                    ("y".into(), json!(y)),
+                    ("width".into(), json!(width)),
+                    ("height".into(), json!(height)),
+                ]
+                .into(),
+                1,
+            )
+            .unwrap();
+    }
+
+    fn between(a: BoardPoint, b: BoardPoint, obstacles: &Obstacles<'_>) -> Vec<BoardPoint> {
+        route(a, b, Boundary::default(), Boundary::default(), obstacles)
+    }
+
+    #[test]
+    fn large_boards_only_route_against_relevant_shapes_and_preview_positions() {
+        let mut board = Board::default();
+        shape(&mut board, "wall", 40., -200., 20., 400.);
+        let mut scene = Scene::default();
+        scene.refresh(&board);
+        let a = point(0., 0.);
+        let b = point(100., 0.);
+        let expected = between(a, b, &Obstacles::new(&scene, &Edit::default()));
+        assert!(expected.iter().any(|p| p.y.abs() >= 200.));
+        for n in 0..2000 {
+            shape(
+                &mut board,
+                &format!("distant{n}"),
+                n as f64 * 20. - 10_000.,
+                2000. + n as f64 * 30.,
+                12.,
+                16.,
+            );
+        }
+        scene.refresh(&board);
+        let empty = Edit::default();
+        let obstacles = Obstacles::new(&scene, &empty);
+        assert_eq!(between(a, b, &obstacles), expected);
+        let (queries, most) = obstacles.queries.get();
+        assert!(queries > 1, "the wall requires widening the route window");
+        assert_eq!(most, 1, "distant shapes must not enter any routing grid");
+
+        // A shape moved in a preview must be found in its new position before
+        // the scene is re-indexed. Its old bounds must not obstruct the path.
+        let mut edit = Edit::default();
+        edit.set("wall", "y", json!(1400.));
+        edit.set("distant0", "x", json!(45.));
+        edit.set("distant0", "y", json!(-8.));
+        let moving = Obstacles::new(&scene, &edit);
+        let path = between(a, b, &moving);
+        assert!(path.iter().any(|p| p.y != 0.));
+        assert_eq!(moving.queries.get(), (1, 1));
+        assert!(path.iter().all(|p| p.y.abs() < 40.));
+        edit.set("distant0", "y", json!(800.));
+        let clear = Obstacles::new(&scene, &edit);
+        assert_eq!(between(a, b, &clear), [b]);
+        assert_eq!(clear.queries.get(), (1, 0));
+    }
+
+    #[test]
+    fn enclosed_port_does_not_expand_to_the_whole_board() {
+        let mut board = Board::default();
+        shape(&mut board, "left", -30., -30., 10., 60.);
+        shape(&mut board, "right", 20., -30., 10., 60.);
+        shape(&mut board, "top", -30., -30., 60., 10.);
+        shape(&mut board, "bottom", -30., 20., 60., 10.);
+        for n in 0..300 {
+            shape(
+                &mut board,
+                &format!("distant{n}"),
+                1250. + n as f64 * 20.,
+                800. + n as f64 * 22.,
+                18.,
+                15.,
+            );
+        }
+        let mut scene = Scene::default();
+        scene.refresh(&board);
+        let obstacles = Obstacles::new(&scene, &Edit::default());
+        let target = point(100., 0.);
+        assert_eq!(
+            between(point(0., 0.), target, &obstacles).last(),
+            Some(&target)
+        );
+        assert_eq!(obstacles.queries.get(), (2, 4));
+        // Also check the reverse case. Only the goal is enclosed.
+        let obstacles = Obstacles::new(&scene, &Edit::default());
+        assert_eq!(
+            between(target, point(0., 0.), &obstacles).last(),
+            Some(&point(0., 0.))
+        );
+        assert_eq!(obstacles.queries.get(), (2, 4));
+    }
+
+    #[test]
+    fn compressed_edge_intervals_agree_with_rectangle_intersections() {
+        let axis = [0., 2., 4., 5., 8., 12., 20., 36.];
+        let obstacles = [
+            BoardRect {
+                x: 2.,
+                y: 4.,
+                width: 10.,
+                height: 16.,
+            },
+            BoardRect {
+                x: 5.,
+                y: 2.,
+                width: 15.,
+                height: 10.,
+            },
+            BoardRect {
+                x: -2.,
+                y: -2.,
+                width: 8.,
+                height: 6.,
+            },
+            BoardRect {
+                x: 12.,
+                y: 8.,
+                width: 12.,
+                height: 18.,
+            },
+        ];
+        let mut horizontal = EdgeBlocks::new(axis.len());
+        let mut vertical = EdgeBlocks::new(axis.len());
+        for r in obstacles {
+            let x = r.x..r.x + r.width;
+            let y = r.y..r.y + r.height;
+            horizontal.insert(interior(&axis, &y), edges(&axis, &x));
+            vertical.insert(interior(&axis, &x), edges(&axis, &y));
+        }
+        horizontal.merge();
+        vertical.merge();
+        for (row, &p) in axis.iter().enumerate() {
+            for (edge, endpoints) in axis.windows(2).enumerate() {
+                let [a, b] = [endpoints[0], endpoints[1]];
+                assert_eq!(
+                    horizontal.blocked(row, edge),
+                    obstacles
+                        .iter()
+                        .any(|&r| crosses_body(point(a, p), point(b, p), r))
+                );
+                assert_eq!(
+                    vertical.blocked(row, edge),
+                    obstacles
+                        .iter()
+                        .any(|&r| crosses_body(point(p, a), point(p, b), r))
+                );
+            }
+        }
     }
 }

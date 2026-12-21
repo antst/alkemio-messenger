@@ -42,7 +42,7 @@ fn elbow_avoids_obstacles_and_keeps_a_pinned_segment_through_edits() {
                 && p[0][0].max(p[1][0]) > 230.
         })
         .map(|(i, _)| i + 1)
-        .expect("interior detour");
+        .unwrap_or_else(|| panic!("missing interior detour in {routed:?}"));
     let expected = [routed[index - 1], routed[index]];
     f.command(BoardCommand::PinElbowSegment {
         element_id: id.clone(),
@@ -358,4 +358,50 @@ fn opposing_elbow_leads_fit_between_close_shapes() {
             .windows(2)
             .all(|p| p[0][0] == p[1][0] || p[0][1] == p[1][1])
     );
+}
+
+#[test]
+fn minimap_caches_canonical_colors_and_search_skips_fully_clipped_labels() {
+    let mut board = Board::default();
+    for (id, kind, fields) in [
+        (
+            "frame",
+            "frame",
+            json!({"x":0,"y":0,"width":200,"height":200,"name":"Édition","strokeColor":"black"}),
+        ),
+        (
+            "shape",
+            "rectangle",
+            json!({"x":30,"y":30,"width":100,"height":40,"backgroundColor":"#aBcD","strokeColor":"unsupported"}),
+        ),
+        (
+            "label",
+            "text",
+            json!({"x":40,"y":90,"width":80,"height":30,"text":"Éditable label","strokeColor":"#123"}),
+        ),
+        (
+            "hidden",
+            "text",
+            json!({"x":300,"y":90,"width":120,"height":40,"text":"Invisible label","frameId":"frame"}),
+        ),
+    ] {
+        let mut fields: BTreeMap<String, Value> = serde_json::from_value(fields).unwrap();
+        fields.insert("type".into(), json!(kind));
+        board.create(id, fields, 1).unwrap();
+    }
+    let mut scene = Scene::default();
+    scene.refresh(&board);
+    let map = scene.minimap(None, ["shape"]);
+    let shape = map.items.iter().find(|item| item.id == "shape").unwrap();
+    let frame = map.items.iter().find(|item| item.id == "frame").unwrap();
+    let label = map.items.iter().find(|item| item.id == "label").unwrap();
+    assert!(shape.is_selected);
+    assert_eq!(shape.fill_color.as_deref(), Some("#AABBCCDD"));
+    assert_eq!(shape.stroke_color, "#1E1E1E");
+    assert_eq!(frame.stroke_color, "#000000");
+    assert_eq!(label.stroke_color, "#112233");
+    assert!(scene.find_text("ÉDIT").iter().any(|hit| hit.is_frame));
+    assert_eq!(scene.find_text("ÉDITABLE")[0].element_id, "label");
+    assert!(scene.find_text("invisible").is_empty());
+    assert!(scene.element_bounds("hidden").is_none());
 }

@@ -165,6 +165,7 @@ impl WhiteboardSession {
     }
 
     async fn export_local_pdf(&self, id: Option<&str>) -> DomainResult<Vec<u8>> {
+        self.active()?;
         let scene = self.viewer.export_scene()?;
         let requests = scene.export_assets(id)?;
         let runtime = self.runtime.upgrade().ok_or_else(account_changed)?;
@@ -500,10 +501,12 @@ async fn route_board_pdf(
         if !status.view_only && status.has_unsaved_edits {
             persist().await?;
         }
-        canonical().await
-    } else {
-        local().await
+        match canonical().await {
+            Err(DomainError::Unavailable(_) | DomainError::Network(_)) => {}
+            result => return result,
+        }
     }
+    local().await
 }
 
 fn export_image_url(mime: &str, bytes: &[u8]) -> Option<(String, String)> {
@@ -718,6 +721,42 @@ mod tests {
         )
         .await;
         assert!(matches!(result, Err(DomainError::Storage(_))));
+    }
+
+    #[tokio::test]
+    async fn whole_board_pdf_falls_back_only_for_transient_canonical_failures() {
+        let saved = AtomicBool::new(false);
+        for error in [
+            DomainError::Unavailable("fixture HTTP 503".into()),
+            DomainError::Network("fixture connection lost".into()),
+        ] {
+            saved.store(false, Ordering::Relaxed);
+            let output = route_board_pdf(
+                pdf_status(CollabPhase::Live),
+                None,
+                async || {
+                    saved.store(true, Ordering::Relaxed);
+                    Ok(())
+                },
+                async || {
+                    assert!(saved.load(Ordering::Relaxed));
+                    Err(error)
+                },
+                async || Ok(b"%PDF-1.4".to_vec()),
+            )
+            .await
+            .unwrap();
+            assert_eq!(output, b"%PDF-1.4");
+        }
+        let denied = route_board_pdf(
+            pdf_status(CollabPhase::Live),
+            None,
+            async || Ok(()),
+            async || Err(DomainError::NotFound("fixture hidden document".into())),
+            async || panic!("the canonical endpoint can conceal a denied read with 404"),
+        )
+        .await;
+        assert!(matches!(denied, Err(DomainError::NotFound(_))));
     }
 
     #[test]

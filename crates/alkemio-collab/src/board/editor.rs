@@ -606,7 +606,8 @@ impl Editor {
             }
             binding::reconcile(edit, &g.id, None, |id| elements.iter().find(|e| e.id == id));
             if elbow {
-                elbow::reroute(edit, &g.id, None, elements, [start, end], point(0., 0.));
+                let obstacles = elbow::Obstacles::new(scene, edit);
+                elbow::reroute(edit, &g.id, None, &obstacles, [start, end], point(0., 0.));
             } else {
                 let coords = if tool == Tool::Arrow && self.arrow_type == BoardArrowType::Curved {
                     curve(start, end)
@@ -694,7 +695,10 @@ impl Editor {
             if let Some(e) = moved.first() {
                 self.drag_endpoint(edit, e, g, elements, scene);
             }
-            frame::track(elements, edit, scene, Some(g.at), &ids);
+            let adopted = frame::track(elements, edit, scene, Some(g.at), &ids);
+            if !preview && !adopted.is_empty() {
+                reindex_adopted(elements, &adopted, edit)?;
+            }
             return Ok(());
         }
         let source = selection.bounds;
@@ -841,11 +845,12 @@ impl Editor {
         };
         let elbow = flag(e, "elbowed");
         if elbow {
+            let obstacles = elbow::Obstacles::new(scene, edit);
             elbow::reroute(
                 edit,
                 &e.id,
                 Some(e),
-                elements,
+                &obstacles,
                 [points[0], points[last]],
                 point(0., 0.),
             );
@@ -1213,11 +1218,12 @@ impl Editor {
                         if let (Some(a), Some(b)) = (points.first(), points.last()) {
                             match kind {
                                 BoardArrowType::Elbow if !flag(e, "elbowed") => {
+                                    let obstacles = elbow::Obstacles::new(scene, &edit);
                                     elbow::reroute(
                                         &mut edit,
                                         &e.id,
                                         Some(e),
-                                        &elements,
+                                        &obstacles,
                                         [*a, *b],
                                         point(0., 0.),
                                     );
@@ -1313,7 +1319,8 @@ impl Editor {
                     return Err(protocol("only elbow arrows have pinned segments"));
                 }
                 let index = usize::try_from(segment_index).map_err(protocol)?;
-                elbow::set_pin(&mut edit, arrow, &elements, index, pinned)?;
+                let obstacles = elbow::Obstacles::new(scene, &edit);
+                elbow::set_pin(&mut edit, arrow, &obstacles, index, pinned)?;
             }
             InsertImage {
                 file_id,

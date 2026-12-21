@@ -247,6 +247,7 @@ pub(super) fn track(
     if updated.is_empty() {
         return Ok(());
     }
+    let obstacles = super::elbow::Obstacles::new(scene, edit);
     let by_id: HashMap<_, _> = elements.iter().map(|e| (e.id.as_str(), e)).collect();
     for arrow in elements.iter().filter(|e| {
         e.string("type") == Some("arrow")
@@ -341,7 +342,7 @@ pub(super) fn track(
                 edit,
                 &arrow.id,
                 Some(arrow),
-                elements,
+                &obstacles,
                 [points[0], points[last]],
                 pin_translation,
             );

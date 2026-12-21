@@ -1003,20 +1003,14 @@ impl AlkemioGraphqlClient {
         let display_name = sanitize_upload_filename(filename, mime);
         let data:UploadGrantData=self.execute(MUTATION,json!({"owner":owner.0.to_string(),"mime":mime,"size":bytes.len(),"displayName":display_name})).await?;
         let grant: UploadGrant = data.into();
-        let allowed = if grant.allowed_mime.is_empty() {
-            matches!(
-                mime,
-                "image/png" | "image/jpeg" | "image/webp" | "image/gif" | "image/svg+xml"
-            )
-        } else {
-            grant.allowed_mime.iter().any(|allowed| {
+        let allowed = grant.allowed_mime.is_empty()
+            || grant.allowed_mime.iter().any(|allowed| {
                 allowed.trim().eq_ignore_ascii_case(mime)
                     || matches!(
                         allowed.trim().to_ascii_lowercase().as_str(),
                         "image/*" | "*/*"
                     )
-            })
-        };
+            });
         if !allowed {
             return Err(DomainError::InvalidConfig(
                 "whiteboard image format is not allowed by the upload grant".into(),
