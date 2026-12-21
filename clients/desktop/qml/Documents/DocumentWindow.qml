@@ -142,14 +142,14 @@ Window {
     }
 
     readonly property color statusColor: {
-        if (!docController) return ClarityTokens.textTertiary
+        if (!docController) return ClarityTokens.textSecondary
         if (docController.closingBlocked || docController.banner === "documentDeleted" || docController.banner === "unavailable") {
             return ClarityTokens.danger
         }
         if (docController.phase === "offline" || docController.saveState === "delayed") {
             return ClarityTokens.warning
         }
-        return ClarityTokens.textTertiary
+        return ClarityTokens.textSecondary
     }
 
     // Helper: inline banner message (all 11 rows of spec §1.6)

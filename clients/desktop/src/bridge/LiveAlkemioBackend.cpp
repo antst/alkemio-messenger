@@ -3488,6 +3488,12 @@ public:
                                    : BackendResult<Unit>::ok(Unit{});
     }
 
+    void park() override {
+        if (m_memo) {
+            (void)(*m_memo)->park();
+        }
+    }
+
     BackendResult<QString> exportMarkdown() const override {
         const auto res = (*m_memo)->export_markdown();
         return res.error.has_error ? BackendResult<QString>::err(mapError(res.error))

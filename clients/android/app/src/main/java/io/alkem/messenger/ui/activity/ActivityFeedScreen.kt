@@ -405,7 +405,7 @@ private fun NotificationCard(
                         fontWeight = if (item.isRead) FontWeight.Medium else FontWeight.SemiBold,
                     ),
                     color = colors.textPrimary,
-                    maxLines = 1,
+                    maxLines = 2,
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f),
                 )

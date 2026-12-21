@@ -38,6 +38,7 @@ class MemoDocumentController final : public QObject {
     Q_PROPERTY(bool loading READ loading NOTIFY sessionChanged)
     Q_PROPERTY(qulonglong revision READ revision NOTIFY snapshotChanged)
     Q_PROPERTY(QVariantList segments READ segments NOTIFY snapshotChanged)
+    Q_PROPERTY(QVariantList segmentLayout READ segmentLayout NOTIFY segmentLayoutChanged)
     Q_PROPERTY(QVariantList collaborators READ collaborators NOTIFY snapshotChanged)
     Q_PROPERTY(bool canUndo READ canUndo NOTIFY snapshotChanged)
     Q_PROPERTY(bool canRedo READ canRedo NOTIFY snapshotChanged)
@@ -78,6 +79,7 @@ public:
     bool loading() const { return m_loading; }
     qulonglong revision() const { return m_revision; }
     QVariantList segments() const { return m_segments; }
+    QVariantList segmentLayout() const { return m_segmentLayout; }
     QVariantList collaborators() const { return m_collaborators; }
     bool canUndo() const { return m_canUndo; }
     bool canRedo() const { return m_canRedo; }
@@ -92,8 +94,28 @@ public:
                                              int segmentIndex,
                                              bool darkMode) const;
 
-    /// Returns the plain UTF-16 flow text for `segmentIndex` (or cell `cellIndex` inside a table).
+    /// Reads the raw flow text from `quickDoc` (`toRawText()`, mapping `U+2029` -> `\n`)
+    /// so `U+2028` hard breaks and `U+00A0` non-breaking spaces stay 1:1 with Rust.
+    Q_INVOKABLE QString readRawFlowText(QQuickTextDocument *quickDoc) const;
+
+    /// Returns `{kind: "blockquote"|"codeBlock", start, end}` entries for painting crisp block visuals.
+    Q_INVOKABLE QVariantList decoratedBlocksForSegment(int segmentIndex) const;
+
+    /// Returns the display UTF-16 flow text for `segmentIndex` (or cell `cellIndex` inside a table),
+    /// with Rust's single trailing `\n` (`flow.rs:243`) stripped.
     Q_INVOKABLE QString flowTextForSegment(int segmentIndex, int cellIndex = -1) const;
+    Q_INVOKABLE bool tableCellHeader(int segmentIndex, int cellIndex) const;
+
+    /// Full structural Flow Mirror edit router: single-paragraph Replace (with stale-rev retry),
+    /// Enter / multi-line paste (`Split`), and cross-paragraph merge (`Splice`).
+    Q_INVOKABLE bool applyTextEdit(int segment,
+                                   int cell,
+                                   int anchorOffset,
+                                   int headOffset,
+                                   const QString &text);
+
+    /// Inserts a soft line break (`Shift+Enter`): `\n` in code blocks or `HardBreak` via `Splice`.
+    Q_INVOKABLE bool insertHardBreak(int segment, int cell, int offset);
 
     /// Reports a local typing/deletion inside a flow segment or table cell.
     Q_INVOKABLE bool replaceRange(int segment,
@@ -137,6 +159,10 @@ public:
     Q_INVOKABLE int findPrev();
     Q_INVOKABLE void dismissStatusToast();
     Q_INVOKABLE void setSimulatedBannerForTest(const QString &banner);
+    void simulateRemotePrependForTest(const QString &prefix) {
+        if (m_session) m_session->simulateRemotePrependForTest(prefix);
+    }
+    int sessionParkCountForTest() const { return m_session ? m_session->parkCountForTest() : 0; }
 
     /// Drains pending edits and closes the window handle cleanly.
     void drainAndClose();
@@ -146,6 +172,7 @@ signals:
     void metadataChanged();
     void statusChanged();
     void snapshotChanged();
+    void segmentLayoutChanged();
     void findChanged();
     void statusToastChanged();
     void openInBrowserRequested(const QString &url);
@@ -153,9 +180,18 @@ signals:
 
 private:
     void refreshFromSession();
+    void rebuildSegmentLayoutIfNeeded();
     void recomputeFindMatches();
     void showStatusToast(const QString &msg);
     bool selectionHasMark(int segment, int cell, int anchorOffset, int headOffset, const QString &markKind) const;
+    QVariantList paragraphsFor(int segment, int cell) const;
+    quint32 rootInsertIndexAfter(int segment, int offset) const;
+    bool replaceSingleParagraphWithRetry(int segment, int cell, int lo, int hi, const QString &text);
+    bool mergeCrossParagraphRange(int segment,
+                                  int cell,
+                                  int lo,
+                                  int hi,
+                                  const QString &firstLineText);
 
     QPointer<AlkemioBackend> m_backend;
     QString m_documentId;
@@ -167,10 +203,12 @@ private:
     bool m_loading = true;
     bool m_composing = false;
     bool m_pendingRemoteRefresh = false;
+    bool m_pendingEventBeforeAttach = false;
 
     std::shared_ptr<MemoSessionBridge> m_session;
     qulonglong m_revision = 0;
     QVariantList m_segments;
+    QVariantList m_segmentLayout;
     QVariantList m_collaborators;
     bool m_canUndo = false;
     bool m_canRedo = false;

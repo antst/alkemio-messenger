@@ -31,6 +31,8 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import uniffi.alkemio_ffi.CollabBanner
 import uniffi.alkemio_ffi.CollabIdentity
@@ -72,7 +74,9 @@ import uniffi.alkemio_ffi.MemoMark
 import uniffi.alkemio_ffi.MemoMarkKind
 import uniffi.alkemio_ffi.MemoNode
 import uniffi.alkemio_ffi.MemoNodeKind
+import uniffi.alkemio_ffi.MemoParagraph
 import uniffi.alkemio_ffi.MemoPoint
+import uniffi.alkemio_ffi.MemoRun
 import uniffi.alkemio_ffi.MemoSegment
 import uniffi.alkemio_ffi.MemoSelection
 import uniffi.alkemio_ffi.MemoSnapshot
@@ -224,6 +228,7 @@ data class ActiveMemoState(
     val findMatchOffsets: List<Int> = emptyList(),
     val findCurrentIndex: Int = -1,
     val statusMessage: String? = null,
+    val resyncNonce: Long = 0L,
 ) {
     val closingBlocked: Boolean
         get() = when (status.banner) {
@@ -243,6 +248,12 @@ data class ActiveMemoState(
 object ActiveAlkemioStoreHolder {
     @Volatile
     var current: AlkemioStore? = null
+
+    fun clearIfSame(store: AlkemioStore) {
+        if (current === store) {
+            current = null
+        }
+    }
 }
 
 data class AlkemioUiState(
@@ -680,12 +691,22 @@ class AlkemioStore(
                 subscription = null
                 pair
             }
+            val activeDocSub = documentEventsSub
+            documentEventsSub = null
+            val activeMemos = openMemoSessions.values.toList()
+            openMemoSessions.clear()
+            memoCommandMutexes.clear()
             withContext(ioDispatcher) {
                 if (activeCallSnapshot?.joinToken != null) {
                     runCatching {
                         activeClient?.leaveCallAttempt(activeCallSnapshot.roomId, activeCallSnapshot.joinToken)
                     }
                 }
+                activeMemos.forEach { memo ->
+                    runCatching { memo.persist() }
+                    runCatching { memo.closeWindow() }
+                }
+                runCatching { activeDocSub?.cancel() }
                 runCatching { activeSub?.cancel() }
                 runCatching { activeClient?.logout() }
                 runCatching { activeClient?.shutdown(5000UL) }
@@ -723,6 +744,8 @@ class AlkemioStore(
 
     override fun onCleared() {
         super.onCleared()
+        storeCleared.set(true)
+        ActiveAlkemioStoreHolder.clearIfSame(this)
         callAttemptSeq.incrementAndGet()
         callJoinJob?.cancel()
         callServiceController.stopCallService()
@@ -733,8 +756,18 @@ class AlkemioStore(
             subscription = null
             pair
         }
+        val activeDocSub = documentEventsSub
+        documentEventsSub = null
+        val activeMemos = openMemoSessions.values.toList()
+        openMemoSessions.clear()
+        memoCommandMutexes.clear()
         appShutdownScope.launch(ioDispatcher) {
             runCatching { callTransport.disconnect() }
+            activeMemos.forEach { memo ->
+                runCatching { memo.persist() }
+                runCatching { memo.closeWindow() }
+            }
+            runCatching { activeDocSub?.cancel() }
             if (activeClient != null) {
                 runCatching { activeSub?.cancel() }
                 runCatching { activeClient.shutdown(5000UL) }
@@ -3368,9 +3401,18 @@ class AlkemioStore(
         }
     }
 
+    private val storeCleared = java.util.concurrent.atomic.AtomicBoolean(false)
+    val isStoreActive: Boolean
+        get() = !storeCleared.get()
+
     private val openMemoSessions = java.util.concurrent.ConcurrentHashMap<String, MemoSessionGateway>()
+    private val memoCommandMutexes = java.util.concurrent.ConcurrentHashMap<String, Mutex>()
+    private val pendingDocRefreshBeforeAttach = java.util.concurrent.atomic.AtomicBoolean(false)
     @Volatile
     private var documentEventsSub: EventSubscriptionHandle? = null
+
+    private fun memoMutexFor(documentId: String): Mutex =
+        memoCommandMutexes.computeIfAbsent(documentId) { Mutex() }
 
     fun openMemoDocument(
         documentId: String,
@@ -3453,6 +3495,7 @@ class AlkemioStore(
                     return@onSuccess
                 }
                 openMemoSessions[cleanId] = session
+                pendingDocRefreshBeforeAttach.set(false)
                 refreshMemoFromSession(cleanId)
             }.onFailure { err ->
                 updateMemoState(cleanId) {
@@ -3479,11 +3522,20 @@ class AlkemioStore(
                         override fun onDocumentChanged(sessionId: String?) {
                             viewModelScope.launch {
                                 if (sessionId == null) {
-                                    openMemoSessions.keys.forEach { refreshMemoFromSession(it) }
+                                    if (openMemoSessions.isEmpty()) {
+                                        pendingDocRefreshBeforeAttach.set(true)
+                                    } else {
+                                        openMemoSessions.keys.forEach { refreshMemoFromSession(it) }
+                                    }
                                 } else {
-                                    openMemoSessions.entries
+                                    val match = openMemoSessions.entries
                                         .firstOrNull { (_, s) -> runCatching { s.sessionId() }.getOrNull() == sessionId }
-                                        ?.let { (docId, _) -> refreshMemoFromSession(docId) }
+                                    if (match != null) {
+                                        refreshMemoFromSession(match.key)
+                                    } else {
+                                        // A1 open race: event arrived before openMemo returned & registered.
+                                        pendingDocRefreshBeforeAttach.set(true)
+                                    }
                                 }
                             }
                         }
@@ -3496,11 +3548,17 @@ class AlkemioStore(
         }
     }
 
-    private suspend fun refreshMemoFromSession(documentId: String) {
+    private suspend fun refreshMemoFromSession(documentId: String, bumpResync: Boolean = false) {
         val session = openMemoSessions[documentId] ?: return
         val fetched = withContext(ioDispatcher) {
             runCatching {
-                Triple(session.sessionId(), session.status(), session.snapshot())
+                val sid = session.sessionId()
+                val status = session.status()
+                val snapshot = session.snapshot()
+                // A1: Re-arm the edge-triggered `signal_pending` latch in `alkemio-core` after every pull
+                // (`status()` + `snapshot()`), so live sessions never stay stuck on `Connecting…`.
+                runCatching { session.park() }
+                Triple(sid, status, snapshot)
             }
         }.getOrNull() ?: return
         val (sid, status, snapshot) = fetched
@@ -3510,12 +3568,208 @@ class AlkemioStore(
                 status = status,
                 snapshot = snapshot,
                 isLoading = false,
+                resyncNonce = if (bumpResync) st.resyncNonce + 1L else st.resyncNonce,
             )
             recomputeMemoFindMatches(updated)
         }
     }
 
-    fun memoReplace(
+    private fun stripTrailingNewline(text: String): String =
+        if (text.endsWith('\n')) text.dropLast(1) else text
+
+    private fun displayTextFor(snapshot: MemoSnapshot, segment: Int, cell: Int?): String {
+        val seg = snapshot.segments.getOrNull(segment) ?: return ""
+        return when {
+            seg is MemoSegment.Flow && cell == null -> stripTrailingNewline(seg.flow.text)
+            seg is MemoSegment.Table && cell != null ->
+                stripTrailingNewline(seg.cells.getOrNull(cell)?.flow?.text.orEmpty())
+            else -> ""
+        }
+    }
+
+    private fun paragraphsFor(snapshot: MemoSnapshot, segment: Int, cell: Int?): List<MemoParagraph> {
+        val seg = snapshot.segments.getOrNull(segment) ?: return emptyList()
+        return when {
+            seg is MemoSegment.Flow && cell == null -> seg.flow.paragraphs
+            seg is MemoSegment.Table && cell != null -> seg.cells.getOrNull(cell)?.flow?.paragraphs.orEmpty()
+            else -> emptyList()
+        }
+    }
+
+    private fun emptyMemoAttrs(): MemoAttributes =
+        MemoAttributes(null, null, null, null, null, null, null, null, null, null, null, emptyList())
+
+    private fun sliceMemoRuns(
+        runs: List<MemoRun>,
+        relStart: Int,
+        relEnd: Int,
+        stripMarks: Boolean,
+    ): List<MemoRun> {
+        if (relEnd <= relStart) return emptyList()
+        val out = mutableListOf<MemoRun>()
+        var pos = 0
+        for (run in runs) {
+            val len = run.text.length
+            val s = maxOf(relStart, pos)
+            val e = minOf(relEnd, pos + len)
+            if (e > s) {
+                out.add(
+                    run.copy(
+                        text = run.text.substring(s - pos, e - pos),
+                        marks = if (stripMarks) emptyList() else run.marks,
+                    ),
+                )
+            }
+            pos += len
+        }
+        return out
+    }
+
+    /**
+     * Builds schema-valid inline child nodes (`TEXT`, `HARD_BREAK`, `IMAGE`) at [childDepth]
+     * per `crates/alkemio-collab/src/memo/schema.rs`: ONLY `TEXT` nodes carry non-empty `runs`,
+     * and adjacent `TEXT` nodes are coalesced.
+     */
+    private fun appendInlineChildNodes(
+        out: MutableList<MemoNode>,
+        childDepth: UInt,
+        runs: List<MemoRun>,
+        isCodeBlock: Boolean,
+    ) {
+        val pending = mutableListOf<MemoRun>()
+        fun flush() {
+            if (pending.isEmpty()) return
+            out.add(MemoNode(childDepth, MemoNodeKind.TEXT, emptyMemoAttrs(), pending.toList()))
+            pending.clear()
+        }
+        for (r in runs) {
+            if (r.attachment != null) {
+                if (isCodeBlock) continue
+                if (r.attachment == MemoNodeKind.HARD_BREAK || r.attachment == MemoNodeKind.IMAGE) {
+                    flush()
+                    out.add(MemoNode(childDepth, r.attachment!!, r.attributes, emptyList()))
+                }
+                continue
+            }
+            if (r.text.isEmpty()) continue
+            if (isCodeBlock) {
+                val cleaned = r.text.replace('\u2028', '\n').replace("\uFFFC", "")
+                if (cleaned.isNotEmpty()) {
+                    pending.add(MemoRun(cleaned, emptyList(), null, emptyMemoAttrs()))
+                }
+                continue
+            }
+            val cleaned = r.text.replace("\r", "").replace("\uFFFC", "")
+            val parts = cleaned.split('\u2028')
+            parts.forEachIndexed { idx, part ->
+                if (idx > 0) {
+                    flush()
+                    out.add(MemoNode(childDepth, MemoNodeKind.HARD_BREAK, emptyMemoAttrs(), emptyList()))
+                }
+                val noNl = part.replace("\n", "")
+                if (noNl.isNotEmpty()) {
+                    pending.add(MemoRun(noNl, r.marks, null, emptyMemoAttrs()))
+                }
+            }
+        }
+        flush()
+    }
+
+    private fun remapUtf16Offset(oldText: String, newText: String, oldPos: Int): Int {
+        var prefix = 0
+        val minLen = minOf(oldText.length, newText.length)
+        while (prefix < minLen && oldText[prefix] == newText[prefix]) prefix++
+        var oldEnd = oldText.length
+        var newEnd = newText.length
+        while (oldEnd > prefix && newEnd > prefix && oldText[oldEnd - 1] == newText[newEnd - 1]) {
+            oldEnd--
+            newEnd--
+        }
+        return when {
+            oldPos <= prefix -> oldPos
+            oldPos >= oldEnd -> (oldPos + (newEnd - oldEnd)).coerceIn(0, newText.length)
+            else -> newEnd.coerceIn(0, newText.length)
+        }
+    }
+
+    private fun isLikelyStaleRevisionError(err: Throwable): Boolean {
+        val msg = err.message.orEmpty()
+        return msg.contains("revision", ignoreCase = true) ||
+            msg.contains("stale", ignoreCase = true) ||
+            msg.contains("unavailable", ignoreCase = true)
+    }
+
+    private suspend fun executeSingleReplaceWithRetry(
+        documentId: String,
+        session: MemoSessionGateway,
+        segment: Int,
+        cell: Int?,
+        lo: Int,
+        hi: Int,
+        text: String,
+    ): Result<Unit> {
+        val snapBefore = _uiState.value.openMemos[documentId]?.snapshot ?: session.snapshot()
+        val oldRev = snapBefore.revision
+        val oldText = displayTextFor(snapBefore, segment, cell)
+        val sel = MemoSelection(
+            anchor = MemoPoint(segment.toUInt(), cell?.toUInt(), lo.coerceAtLeast(0).toUInt()),
+            head = MemoPoint(segment.toUInt(), cell?.toUInt(), hi.coerceAtLeast(lo).toUInt()),
+        )
+        var res = runCatching { session.command(oldRev, MemoCommand.Replace(sel, text)) }
+        if (res.isFailure && isLikelyStaleRevisionError(res.exceptionOrNull()!!)) {
+            refreshMemoFromSession(documentId)
+            val freshSnap = _uiState.value.openMemos[documentId]?.snapshot ?: session.snapshot()
+            if (freshSnap.revision != oldRev) {
+                val newText = displayTextFor(freshSnap, segment, cell)
+                val mappedLo = remapUtf16Offset(oldText, newText, lo)
+                val mappedHi = maxOf(mappedLo, remapUtf16Offset(oldText, newText, hi))
+                val remappedSel = MemoSelection(
+                    anchor = MemoPoint(segment.toUInt(), cell?.toUInt(), mappedLo.toUInt()),
+                    head = MemoPoint(segment.toUInt(), cell?.toUInt(), mappedHi.toUInt()),
+                )
+                res = runCatching { session.command(freshSnap.revision, MemoCommand.Replace(remappedSel, text)) }
+            }
+        }
+        return res
+    }
+
+    private suspend fun executeSplitWithRetry(
+        documentId: String,
+        session: MemoSessionGateway,
+        segment: Int,
+        cell: Int?,
+        offset: Int,
+    ): Result<Unit> {
+        val snapBefore = _uiState.value.openMemos[documentId]?.snapshot ?: session.snapshot()
+        val oldRev = snapBefore.revision
+        val oldText = displayTextFor(snapBefore, segment, cell)
+        val pt = MemoPoint(segment.toUInt(), cell?.toUInt(), offset.coerceAtLeast(0).toUInt())
+        var res = runCatching { session.command(oldRev, MemoCommand.Split(pt)) }
+        if (res.isFailure && isLikelyStaleRevisionError(res.exceptionOrNull()!!)) {
+            refreshMemoFromSession(documentId)
+            val freshSnap = _uiState.value.openMemos[documentId]?.snapshot ?: session.snapshot()
+            if (freshSnap.revision != oldRev) {
+                val newText = displayTextFor(freshSnap, segment, cell)
+                val mapped = remapUtf16Offset(oldText, newText, offset)
+                res = runCatching {
+                    session.command(
+                        freshSnap.revision,
+                        MemoCommand.Split(MemoPoint(segment.toUInt(), cell?.toUInt(), mapped.toUInt())),
+                    )
+                }
+            }
+        }
+        return res
+    }
+
+    /**
+     * Full serialized Flow Mirror edit router (A4, A5, A6, A7, A10, A11):
+     * - Serializes commands per document via [Mutex] so rapid typing never races on `Dispatchers.IO`.
+     * - Translates Enter / Enter-with-selection / multi-line paste into `Replace` + `Split`.
+     * - Translates cross-paragraph Backspace / Delete / multi-paragraph selection into schema-valid `Splice`.
+     * - Retries once with remapped UTF-16 offsets on stale revision, and bumps `resyncNonce` on refusal so UI rolls back.
+     */
+    fun memoApplyTextEdit(
         documentId: String,
         segment: Int,
         cell: Int?,
@@ -3523,17 +3777,34 @@ class AlkemioStore(
         headOffset: Int,
         text: String,
     ) {
-        val st = _uiState.value.openMemos[documentId] ?: return
-        if (!st.status.editable) return
+        val initial = _uiState.value.openMemos[documentId] ?: return
+        if (!initial.status.editable) return
+        val lo = minOf(anchorOffset, headOffset).coerceAtLeast(0)
+        val hi = maxOf(anchorOffset, headOffset).coerceAtLeast(lo)
+        val normalized = text.replace("\r\n", "\n").replace("\r", "\n").replace("\uFFFC", "")
+
         val session = openMemoSessions[documentId]
         if (session == null) {
-            // Demo mode local flow edit
-            val flowSeg = st.snapshot.segments.getOrNull(segment) as? MemoSegment.Flow ?: return
-            val lo = minOf(anchorOffset, headOffset).coerceIn(0, flowSeg.flow.text.length)
-            val hi = maxOf(anchorOffset, headOffset).coerceIn(lo, flowSeg.flow.text.length)
-            val nextText = flowSeg.flow.text.replaceRange(lo, hi, text)
-            val nextSegs = st.snapshot.segments.toMutableList()
-            nextSegs[segment] = MemoSegment.Flow(flowSeg.flow.copy(text = nextText))
+            // Demo mode local flow/table edit
+            val nextSegs = initial.snapshot.segments.toMutableList()
+            val seg = nextSegs.getOrNull(segment)
+            if (seg is MemoSegment.Flow && cell == null) {
+                val base = stripTrailingNewline(seg.flow.text)
+                val cLo = lo.coerceIn(0, base.length)
+                val cHi = hi.coerceIn(cLo, base.length)
+                val nextBody = base.replaceRange(cLo, cHi, normalized)
+                nextSegs[segment] = MemoSegment.Flow(seg.flow.copy(text = "$nextBody\n"))
+            } else if (seg is MemoSegment.Table && cell != null && cell in seg.cells.indices) {
+                val cells = seg.cells.toMutableList()
+                val base = stripTrailingNewline(cells[cell].flow.text)
+                val cLo = lo.coerceIn(0, base.length)
+                val cHi = hi.coerceIn(cLo, base.length)
+                val nextBody = base.replaceRange(cLo, cHi, normalized.replace("\n", " "))
+                cells[cell] = cells[cell].copy(flow = cells[cell].flow.copy(text = "$nextBody\n"))
+                nextSegs[segment] = seg.copy(cells = cells)
+            } else {
+                return
+            }
             updateMemoState(documentId) {
                 recomputeMemoFindMatches(
                     it.copy(
@@ -3547,18 +3818,237 @@ class AlkemioStore(
             }
             return
         }
-        val sel = MemoSelection(
-            anchor = MemoPoint(segment.toUInt(), cell?.toUInt(), anchorOffset.coerceAtLeast(0).toUInt()),
-            head = MemoPoint(segment.toUInt(), cell?.toUInt(), headOffset.coerceAtLeast(0).toUInt()),
-        )
+
         viewModelScope.launch {
-            withContext(ioDispatcher) {
-                runCatching { session.command(st.snapshot.revision, MemoCommand.Replace(sel, text)) }
-            }.onFailure { err ->
-                updateMemoState(documentId) { it.copy(statusMessage = err.message) }
+            memoMutexFor(documentId).withLock {
+                val currentState = _uiState.value.openMemos[documentId] ?: return@withLock
+                if (!currentState.status.editable) return@withLock
+                val snap = currentState.snapshot
+
+                val result = withContext(ioDispatcher) {
+                    // A10: Brand-new empty Memo (no segments yet) -> Replace(0..0, lines[0]) + Split/Replace
+                    if (snap.segments.isEmpty()) {
+                        val lines = normalized.split('\n')
+                        if (lines.first().isNotEmpty()) {
+                            val r0 = executeSingleReplaceWithRetry(documentId, session, 0, null, 0, 0, lines.first())
+                            if (r0.isFailure) return@withContext r0
+                            refreshMemoFromSession(documentId)
+                        }
+                        var cursor = lines.first().length
+                        for (i in 1 until lines.size) {
+                            val rs = executeSplitWithRetry(documentId, session, 0, null, cursor)
+                            if (rs.isFailure) return@withContext rs
+                            refreshMemoFromSession(documentId)
+                            cursor += 1
+                            if (lines[i].isNotEmpty()) {
+                                val rl = executeSingleReplaceWithRetry(documentId, session, 0, null, cursor, cursor, lines[i])
+                                if (rl.isFailure) return@withContext rl
+                                refreshMemoFromSession(documentId)
+                                cursor += lines[i].length
+                            }
+                        }
+                        return@withContext Result.success(Unit)
+                    }
+
+                    val paras = paragraphsFor(snap, segment, cell)
+                    val startParaIdx = paras.indexOfFirst { lo.toUInt() in it.start..it.end }
+                    val endParaIdx = paras.indexOfFirst { hi.toUInt() in it.start..it.end }
+                    val spansMultiple = (startParaIdx >= 0 && endParaIdx >= 0 && startParaIdx != endParaIdx) ||
+                        (startParaIdx < 0 || endParaIdx < 0)
+
+                    if (spansMultiple && paras.size >= 2) {
+                        val lines = normalized.split('\n')
+                        val sIdx = if (startParaIdx >= 0) startParaIdx else 0
+                        val eIdx = if (endParaIdx >= 0) endParaIdx else paras.lastIndex
+                        val firstP = paras[minOf(sIdx, eIdx)]
+                        val lastP = paras[maxOf(sIdx, eIdx)]
+                        if (firstP.path.isNotEmpty() && lastP.path.isNotEmpty()) {
+                            var common = 0
+                            val minDepth = minOf(firstP.path.size, lastP.path.size) - 1
+                            while (common < minDepth && firstP.path[common] == lastP.path[common]) common++
+                            val parentPath = firstP.path.take(common)
+                            val spliceIdx = firstP.path[common]
+                            val lastSib = lastP.path[common]
+                            val deleteCount = if (lastSib >= spliceIdx) (lastSib - spliceIdx + 1u) else 1u
+                            val isCode = firstP.kind == MemoNodeKind.CODE_BLOCK
+                            val mergedRuns = mutableListOf<MemoRun>()
+                            mergedRuns.addAll(
+                                sliceMemoRuns(firstP.runs, 0, (lo - firstP.start.toInt()).coerceAtLeast(0), isCode),
+                            )
+                            if (lines.first().isNotEmpty()) {
+                                mergedRuns.add(MemoRun(lines.first(), emptyList(), null, emptyMemoAttrs()))
+                            }
+                            mergedRuns.addAll(
+                                sliceMemoRuns(
+                                    lastP.runs,
+                                    (hi - lastP.start.toInt()).coerceAtLeast(0),
+                                    (lastP.end - lastP.start).toInt(),
+                                    isCode,
+                                ),
+                            )
+                            val nodeKind = when (firstP.kind) {
+                                MemoNodeKind.HEADING, MemoNodeKind.CODE_BLOCK -> firstP.kind
+                                else -> MemoNodeKind.PARAGRAPH
+                            }
+                            val nodeAttrs = if (nodeKind == MemoNodeKind.HEADING) {
+                                emptyMemoAttrs().copy(level = firstP.attributes.level ?: 1u)
+                            } else if (nodeKind == MemoNodeKind.CODE_BLOCK) {
+                                emptyMemoAttrs().copy(language = firstP.attributes.language)
+                            } else {
+                                emptyMemoAttrs()
+                            }
+                            val nodes = mutableListOf(MemoNode(0u, nodeKind, nodeAttrs, emptyList()))
+                            appendInlineChildNodes(nodes, 1u, mergedRuns, isCode)
+                            val mergeRes = runCatching {
+                                session.command(snap.revision, MemoCommand.Splice(parentPath, spliceIdx, deleteCount, nodes))
+                            }
+                            if (mergeRes.isFailure) return@withContext mergeRes
+                            refreshMemoFromSession(documentId)
+                            var cursor = lo + lines.first().length
+                            for (i in 1 until lines.size) {
+                                val rs = executeSplitWithRetry(documentId, session, segment, cell, cursor)
+                                if (rs.isFailure) return@withContext rs
+                                refreshMemoFromSession(documentId)
+                                cursor += 1
+                                if (lines[i].isNotEmpty()) {
+                                    val rl = executeSingleReplaceWithRetry(documentId, session, segment, cell, cursor, cursor, lines[i])
+                                    if (rl.isFailure) return@withContext rl
+                                    refreshMemoFromSession(documentId)
+                                    cursor += lines[i].length
+                                }
+                            }
+                            return@withContext Result.success(Unit)
+                        }
+                    }
+
+                    val targetKind = paras.getOrNull(startParaIdx)?.kind ?: MemoNodeKind.PARAGRAPH
+                    if (targetKind == MemoNodeKind.CODE_BLOCK) {
+                        return@withContext executeSingleReplaceWithRetry(
+                            documentId,
+                            session,
+                            segment,
+                            cell,
+                            lo,
+                            hi,
+                            normalized.replace('\u2028', '\n'),
+                        )
+                    }
+
+                    if (!normalized.contains('\n') && !normalized.contains('\u2028')) {
+                        return@withContext executeSingleReplaceWithRetry(documentId, session, segment, cell, lo, hi, normalized)
+                    }
+
+                    val lines = normalized.split('\n')
+                    val firstClean = lines.first().replace("\u2028", "")
+                    if (hi > lo || firstClean.isNotEmpty()) {
+                        val r0 = executeSingleReplaceWithRetry(documentId, session, segment, cell, lo, hi, firstClean)
+                        if (r0.isFailure) return@withContext r0
+                        refreshMemoFromSession(documentId)
+                    }
+                    var cursor = lo + firstClean.length
+                    for (i in 1 until lines.size) {
+                        val rs = executeSplitWithRetry(documentId, session, segment, cell, cursor)
+                        if (rs.isFailure) return@withContext rs
+                        refreshMemoFromSession(documentId)
+                        cursor += 1
+                        val nextClean = lines[i].replace("\u2028", "")
+                        if (nextClean.isNotEmpty()) {
+                            val rl = executeSingleReplaceWithRetry(documentId, session, segment, cell, cursor, cursor, nextClean)
+                            if (rl.isFailure) return@withContext rl
+                            refreshMemoFromSession(documentId)
+                            cursor += nextClean.length
+                        }
+                    }
+                    Result.success(Unit)
+                }
+
+                if (result.isFailure) {
+                    val err = result.exceptionOrNull()
+                    updateMemoState(documentId) {
+                        it.copy(statusMessage = err?.message ?: ClarityStrings.docBannerChangeRefused)
+                    }
+                    // A6: Resync authoritative Rust snapshot + bump resyncNonce so EditText rolls back cleanly.
+                    refreshMemoFromSession(documentId, bumpResync = true)
+                } else {
+                    refreshMemoFromSession(documentId)
+                }
             }
-            refreshMemoFromSession(documentId)
         }
+    }
+
+    fun memoReplace(
+        documentId: String,
+        segment: Int,
+        cell: Int?,
+        anchorOffset: Int,
+        headOffset: Int,
+        text: String,
+    ) = memoApplyTextEdit(documentId, segment, cell, anchorOffset, headOffset, text)
+
+    fun memoInsertHardBreak(documentId: String, segment: Int, cell: Int?, offset: Int) {
+        val st = _uiState.value.openMemos[documentId] ?: return
+        if (!st.status.editable) return
+        val session = openMemoSessions[documentId] ?: return
+        viewModelScope.launch {
+            memoMutexFor(documentId).withLock {
+                val cur = _uiState.value.openMemos[documentId] ?: return@withLock
+                val target = paragraphsFor(cur.snapshot, segment, cell)
+                    .firstOrNull { offset.toUInt() in it.start..it.end } ?: return@withLock
+                val res = withContext(ioDispatcher) {
+                    if (target.kind == MemoNodeKind.CODE_BLOCK) {
+                        executeSingleReplaceWithRetry(documentId, session, segment, cell, offset, offset, "\n")
+                    } else if (target.path.isNotEmpty()) {
+                        val rel = (offset - target.start.toInt()).coerceIn(0, (target.end - target.start).toInt())
+                        val before = sliceMemoRuns(target.runs, 0, rel, false)
+                        val after = sliceMemoRuns(target.runs, rel, (target.end - target.start).toInt(), false)
+                        val nodeKind = if (target.kind == MemoNodeKind.HEADING) MemoNodeKind.HEADING else MemoNodeKind.PARAGRAPH
+                        val attrs = if (nodeKind == MemoNodeKind.HEADING) {
+                            emptyMemoAttrs().copy(level = target.attributes.level ?: 1u)
+                        } else {
+                            emptyMemoAttrs()
+                        }
+                        val nodes = mutableListOf(MemoNode(0u, nodeKind, attrs, emptyList()))
+                        appendInlineChildNodes(nodes, 1u, before, false)
+                        nodes.add(MemoNode(1u, MemoNodeKind.HARD_BREAK, emptyMemoAttrs(), emptyList()))
+                        appendInlineChildNodes(nodes, 1u, after, false)
+                        runCatching {
+                            session.command(
+                                cur.snapshot.revision,
+                                MemoCommand.Splice(target.path.dropLast(1), target.path.last(), 1u, nodes),
+                            )
+                        }
+                    } else {
+                        Result.success(Unit)
+                    }
+                }
+                if (res.isFailure) {
+                    updateMemoState(documentId) { it.copy(statusMessage = res.exceptionOrNull()?.message) }
+                    refreshMemoFromSession(documentId, bumpResync = true)
+                } else {
+                    refreshMemoFromSession(documentId)
+                }
+            }
+        }
+    }
+
+    private fun selectionHasMark(
+        snapshot: MemoSnapshot,
+        segment: Int,
+        cell: Int?,
+        offset: Int,
+        markKind: MemoMarkKind,
+    ): Boolean {
+        for (p in paragraphsFor(snapshot, segment, cell)) {
+            var pos = p.start.toInt()
+            for (r in p.runs) {
+                val len = r.text.length
+                if (offset in pos until (pos + len)) {
+                    return r.marks.any { it.kind == markKind }
+                }
+                pos += len
+            }
+        }
+        return false
     }
 
     fun memoToggleMark(
@@ -3576,19 +4066,26 @@ class AlkemioStore(
         val lo = minOf(anchorOffset, headOffset).coerceAtLeast(0)
         val hi = maxOf(anchorOffset, headOffset).coerceAtLeast(lo)
         if (hi <= lo) return
-        val sel = MemoSelection(
-            anchor = MemoPoint(segment.toUInt(), cell?.toUInt(), lo.toUInt()),
-            head = MemoPoint(segment.toUInt(), cell?.toUInt(), hi.toUInt()),
-        )
         val mark = MemoMark(kind = markKind, href = href?.takeIf { it.isNotBlank() })
-        val enabled = if (markKind == MemoMarkKind.LINK) !href.isNullOrBlank() else true
         viewModelScope.launch {
-            withContext(ioDispatcher) {
-                runCatching { session.command(st.snapshot.revision, MemoCommand.Format(sel, mark, enabled)) }
-            }.onFailure { err ->
-                updateMemoState(documentId) { it.copy(statusMessage = err.message) }
+            memoMutexFor(documentId).withLock {
+                val cur = _uiState.value.openMemos[documentId] ?: return@withLock
+                val alreadyHas = selectionHasMark(cur.snapshot, segment, cell, lo, markKind)
+                val enabled = if (markKind == MemoMarkKind.LINK) !href.isNullOrBlank() else !alreadyHas
+                val sel = MemoSelection(
+                    anchor = MemoPoint(segment.toUInt(), cell?.toUInt(), lo.toUInt()),
+                    head = MemoPoint(segment.toUInt(), cell?.toUInt(), hi.toUInt()),
+                )
+                val res = withContext(ioDispatcher) {
+                    runCatching { session.command(cur.snapshot.revision, MemoCommand.Format(sel, mark, enabled)) }
+                }
+                if (res.isFailure) {
+                    updateMemoState(documentId) { it.copy(statusMessage = res.exceptionOrNull()?.message) }
+                    refreshMemoFromSession(documentId, bumpResync = true)
+                } else {
+                    refreshMemoFromSession(documentId)
+                }
             }
-            refreshMemoFromSession(documentId)
         }
     }
 
@@ -3602,90 +4099,109 @@ class AlkemioStore(
         val st = _uiState.value.openMemos[documentId] ?: return
         if (!st.status.editable) return
         val session = openMemoSessions[documentId] ?: return
-        val flowSeg = st.snapshot.segments.getOrNull(segment) as? MemoSegment.Flow ?: return
-        val target = flowSeg.flow.paragraphs.firstOrNull { offset.toUInt() in it.start..it.end }
-            ?: flowSeg.flow.paragraphs.firstOrNull()
-            ?: return
-        val path = target.path
-        if (path.isEmpty()) return
-        val parent = path.dropLast(1)
-        val idx = path.last()
-        val attrs = MemoAttributes(
-            level = headingLevel,
-            start = if (kind == MemoNodeKind.ORDERED_LIST) 1 else null,
-            checked = null,
-            language = null,
-            src = null,
-            alt = null,
-            title = null,
-            width = null,
-            height = null,
-            colspan = null,
-            rowspan = null,
-            colwidth = emptyList(),
-        )
-        val emptyAttrs = MemoAttributes(null, null, null, null, null, null, null, null, null, null, null, emptyList())
-        val nodes = when (kind) {
-            MemoNodeKind.BULLET_LIST, MemoNodeKind.ORDERED_LIST -> listOf(
-                MemoNode(0u, kind, attrs, emptyList()),
-                MemoNode(1u, MemoNodeKind.LIST_ITEM, emptyAttrs, emptyList()),
-                MemoNode(2u, MemoNodeKind.PARAGRAPH, emptyAttrs, target.runs),
-            )
-            MemoNodeKind.BLOCKQUOTE -> listOf(
-                MemoNode(0u, MemoNodeKind.BLOCKQUOTE, emptyAttrs, emptyList()),
-                MemoNode(1u, MemoNodeKind.PARAGRAPH, emptyAttrs, target.runs),
-            )
-            else -> listOf(MemoNode(0u, kind, attrs, target.runs))
-        }
         viewModelScope.launch {
-            withContext(ioDispatcher) {
-                runCatching { session.command(st.snapshot.revision, MemoCommand.Splice(parent, idx, 1u, nodes)) }
-            }.onFailure { err ->
-                updateMemoState(documentId) { it.copy(statusMessage = err.message) }
-            }
-            refreshMemoFromSession(documentId)
-        }
-    }
-
-    fun memoInsertTable(documentId: String, rows: Int = 3, cols: Int = 3) {
-        val st = _uiState.value.openMemos[documentId] ?: return
-        if (!st.status.editable) return
-        val session = openMemoSessions[documentId] ?: return
-        val emptyAttrs = MemoAttributes(null, null, null, null, null, null, null, null, null, null, null, emptyList())
-        val cellAttrs = emptyAttrs.copy(colspan = 1u, rowspan = 1u)
-        val nodes = buildList {
-            add(MemoNode(0u, MemoNodeKind.TABLE, emptyAttrs, emptyList()))
-            repeat(rows.coerceIn(1, 8)) { r ->
-                add(MemoNode(1u, MemoNodeKind.TABLE_ROW, emptyAttrs, emptyList()))
-                repeat(cols.coerceIn(1, 8)) {
-                    add(MemoNode(2u, if (r == 0) MemoNodeKind.TABLE_HEADER else MemoNodeKind.TABLE_CELL, cellAttrs, emptyList()))
-                    add(MemoNode(3u, MemoNodeKind.PARAGRAPH, emptyAttrs, emptyList()))
+            memoMutexFor(documentId).withLock {
+                val cur = _uiState.value.openMemos[documentId] ?: return@withLock
+                val paras = paragraphsFor(cur.snapshot, segment, null)
+                val target = paras.firstOrNull { offset.toUInt() in it.start..it.end }
+                    ?: paras.firstOrNull()
+                    ?: return@withLock
+                val path = target.path
+                if (path.isEmpty()) return@withLock
+                val parent = path.dropLast(1)
+                val idx = path.last()
+                val attrs = emptyMemoAttrs().copy(
+                    level = headingLevel,
+                    start = if (kind == MemoNodeKind.ORDERED_LIST) 1 else null,
+                )
+                val nodes = mutableListOf<MemoNode>()
+                when (kind) {
+                    MemoNodeKind.BULLET_LIST, MemoNodeKind.ORDERED_LIST -> {
+                        nodes.add(MemoNode(0u, kind, attrs, emptyList()))
+                        nodes.add(MemoNode(1u, MemoNodeKind.LIST_ITEM, emptyMemoAttrs(), emptyList()))
+                        nodes.add(MemoNode(2u, MemoNodeKind.PARAGRAPH, emptyMemoAttrs(), emptyList()))
+                        appendInlineChildNodes(nodes, 3u, target.runs, false)
+                    }
+                    MemoNodeKind.BLOCKQUOTE -> {
+                        nodes.add(MemoNode(0u, MemoNodeKind.BLOCKQUOTE, emptyMemoAttrs(), emptyList()))
+                        nodes.add(MemoNode(1u, MemoNodeKind.PARAGRAPH, emptyMemoAttrs(), emptyList()))
+                        appendInlineChildNodes(nodes, 2u, target.runs, false)
+                    }
+                    else -> {
+                        nodes.add(MemoNode(0u, kind, attrs, emptyList()))
+                        appendInlineChildNodes(nodes, 1u, target.runs, kind == MemoNodeKind.CODE_BLOCK)
+                    }
+                }
+                val res = withContext(ioDispatcher) {
+                    runCatching { session.command(cur.snapshot.revision, MemoCommand.Splice(parent, idx, 1u, nodes)) }
+                }
+                if (res.isFailure) {
+                    updateMemoState(documentId) { it.copy(statusMessage = res.exceptionOrNull()?.message) }
+                    refreshMemoFromSession(documentId, bumpResync = true)
+                } else {
+                    refreshMemoFromSession(documentId)
                 }
             }
         }
+    }
+
+    fun memoInsertTable(documentId: String, rows: Int = 3, cols: Int = 3, afterOffset: Int = 0) {
+        val st = _uiState.value.openMemos[documentId] ?: return
+        if (!st.status.editable) return
+        val session = openMemoSessions[documentId] ?: return
         viewModelScope.launch {
-            withContext(ioDispatcher) {
-                runCatching { session.command(st.snapshot.revision, MemoCommand.Splice(emptyList(), 0u, 0u, nodes)) }
+            memoMutexFor(documentId).withLock {
+                val cur = _uiState.value.openMemos[documentId] ?: return@withLock
+                val paras = paragraphsFor(cur.snapshot, 0, null)
+                val insertIdx = paras.firstOrNull { afterOffset.toUInt() in it.start..it.end }
+                    ?.path?.firstOrNull()?.plus(1u)
+                    ?: paras.lastOrNull()?.path?.firstOrNull()?.plus(1u)
+                    ?: 0u
+                val cellAttrs = emptyMemoAttrs().copy(colspan = 1u, rowspan = 1u)
+                val nodes = buildList {
+                    add(MemoNode(0u, MemoNodeKind.TABLE, emptyMemoAttrs(), emptyList()))
+                    repeat(rows.coerceIn(1, 8)) { r ->
+                        add(MemoNode(1u, MemoNodeKind.TABLE_ROW, emptyMemoAttrs(), emptyList()))
+                        repeat(cols.coerceIn(1, 8)) {
+                            add(
+                                MemoNode(
+                                    2u,
+                                    if (r == 0) MemoNodeKind.TABLE_HEADER else MemoNodeKind.TABLE_CELL,
+                                    cellAttrs,
+                                    emptyList(),
+                                ),
+                            )
+                            add(MemoNode(3u, MemoNodeKind.PARAGRAPH, emptyMemoAttrs(), emptyList()))
+                        }
+                    }
+                }
+                withContext(ioDispatcher) {
+                    runCatching { session.command(cur.snapshot.revision, MemoCommand.Splice(emptyList(), insertIdx, 0u, nodes)) }
+                }
+                refreshMemoFromSession(documentId)
             }
-            refreshMemoFromSession(documentId)
         }
     }
 
     fun memoUndo(documentId: String) {
-        val st = _uiState.value.openMemos[documentId] ?: return
         val session = openMemoSessions[documentId] ?: return
         viewModelScope.launch {
-            withContext(ioDispatcher) { runCatching { session.command(st.snapshot.revision, MemoCommand.Undo) } }
-            refreshMemoFromSession(documentId)
+            memoMutexFor(documentId).withLock {
+                val cur = _uiState.value.openMemos[documentId] ?: return@withLock
+                withContext(ioDispatcher) { runCatching { session.command(cur.snapshot.revision, MemoCommand.Undo) } }
+                refreshMemoFromSession(documentId, bumpResync = true)
+            }
         }
     }
 
     fun memoRedo(documentId: String) {
-        val st = _uiState.value.openMemos[documentId] ?: return
         val session = openMemoSessions[documentId] ?: return
         viewModelScope.launch {
-            withContext(ioDispatcher) { runCatching { session.command(st.snapshot.revision, MemoCommand.Redo) } }
-            refreshMemoFromSession(documentId)
+            memoMutexFor(documentId).withLock {
+                val cur = _uiState.value.openMemos[documentId] ?: return@withLock
+                withContext(ioDispatcher) { runCatching { session.command(cur.snapshot.revision, MemoCommand.Redo) } }
+                refreshMemoFromSession(documentId, bumpResync = true)
+            }
         }
     }
 
@@ -3724,7 +4240,7 @@ class AlkemioStore(
         val session = openMemoSessions[documentId] ?: return
         viewModelScope.launch {
             withContext(ioDispatcher) { runCatching { session.reloadSaved() } }
-            refreshMemoFromSession(documentId)
+            refreshMemoFromSession(documentId, bumpResync = true)
         }
     }
 
@@ -3735,8 +4251,15 @@ class AlkemioStore(
         }
         val st = _uiState.value.openMemos[documentId] ?: return ""
         val body = st.snapshot.segments.filterIsInstance<MemoSegment.Flow>()
-            .joinToString("\n\n") { it.flow.text }
+            .joinToString("\n\n") { stripTrailingNewline(it.flow.text) }
         return "# ${st.title}\n\n$body\n"
+    }
+
+    fun memoExportMarkdownAsync(documentId: String, onResult: (String) -> Unit) {
+        viewModelScope.launch {
+            val md = withContext(ioDispatcher) { memoExportMarkdown(documentId) }
+            onResult(md)
+        }
     }
 
     fun memoExportPdf(documentId: String, onResult: (Result<ByteArray>) -> Unit) {

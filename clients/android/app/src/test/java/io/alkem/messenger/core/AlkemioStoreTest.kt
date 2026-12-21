@@ -1181,4 +1181,283 @@ class AlkemioStoreTest {
         assertNull(store.uiState.value.activePhoneMemoId)
         assertTrue(store.uiState.value.openMemos.isEmpty())
     }
+
+    @Test
+    fun liveMemoSessionParksAfterEveryPullToRearmDocumentChangedLatch() = runTest(testDispatcher) {
+        var docEventListener: uniffi.alkemio_ffi.FfiDocumentEventListener? = null
+        var parkCalls = 0
+        var phase = uniffi.alkemio_ffi.CollabPhase.CONNECTING
+        val fakeMemo = object : MemoSessionGateway {
+            override fun sessionId(): String = "sess-live-1"
+            override fun documentId(): String = "doc-live-1"
+            override fun status(): uniffi.alkemio_ffi.CollabStatus = uniffi.alkemio_ffi.CollabStatus(
+                phase = phase,
+                save = uniffi.alkemio_ffi.CollabSaveState.SAVED,
+                banner = null,
+                users = 1u,
+                editable = phase == uniffi.alkemio_ffi.CollabPhase.LIVE,
+                viewOnly = false,
+                hasUnsavedEdits = false,
+            )
+            override fun snapshot(): uniffi.alkemio_ffi.MemoSnapshot = DemoFixtureFactory.sampleMemoSnapshot()
+            override fun takeChanges(): uniffi.alkemio_ffi.MemoChanges =
+                uniffi.alkemio_ffi.MemoChanges(0u, emptyList(), false, false)
+            override fun park() { parkCalls += 1 }
+            override fun command(revision: ULong, command: uniffi.alkemio_ffi.MemoCommand) {}
+            override fun setSelection(revision: ULong, selection: uniffi.alkemio_ffi.MemoSelection?) {}
+            override fun retry() {}
+            override fun reloadSaved() {}
+            override fun closeWindow() {}
+            override fun exportMarkdown(): String = "# Live"
+            override suspend fun persist() {}
+            override suspend fun exportPdf(): ByteArray = byteArrayOf(1, 2, 3)
+        }
+        val liveGateway = object : AlkemioClientGateway by FakeGateway(restoreResult = true) {
+            override suspend fun subscribeDocumentEvents(
+                listener: uniffi.alkemio_ffi.FfiDocumentEventListener,
+            ): EventSubscriptionHandle {
+                docEventListener = listener
+                return object : EventSubscriptionHandle {
+                    override fun cancel() {}
+                }
+            }
+            override suspend fun openMemo(
+                id: String,
+                intent: uniffi.alkemio_ffi.DocumentIntent,
+                identity: uniffi.alkemio_ffi.CollabIdentity,
+            ): MemoSessionGateway = fakeMemo
+        }
+
+        val store = AlkemioStore(
+            dataDir = "/tmp/alkemio-live-memo-park",
+            secureStore = FakeSecureStore(),
+            oauthAuthorizer = FakeOAuthAuthorizer(),
+            localPrefs = InMemoryLocalPreferencesStore(),
+            clientFactory = { _, _ -> liveGateway },
+            ioDispatcher = testDispatcher,
+            appShutdownScope = this,
+        )
+        store.bootstrap()
+        advanceUntilIdle()
+
+        store.openMemoDocument("doc-live-1", title = "Live Brief", openInlineInPhoneShell = true)
+        advanceUntilIdle()
+        assertEquals(1, parkCalls)
+        assertEquals(uniffi.alkemio_ffi.CollabPhase.CONNECTING, store.uiState.value.openMemos["doc-live-1"]?.status?.phase)
+
+        // Simulate core transitioning CONNECTING -> LIVE and signaling DocumentChanged
+        phase = uniffi.alkemio_ffi.CollabPhase.LIVE
+        docEventListener?.onDocumentChanged("sess-live-1")
+        advanceUntilIdle()
+        assertEquals(2, parkCalls)
+        assertEquals(uniffi.alkemio_ffi.CollabPhase.LIVE, store.uiState.value.openMemos["doc-live-1"]?.status?.phase)
+    }
+
+    @Test
+    fun liveMemoStructuralEditsStaleRevisionRetryRefusalRollbackAndSignOutCleanup() = runTest(testDispatcher) {
+        var revision = 1uL
+        var flowText = "Hello world\nSecond line\n"
+        var cellText = "Ready\n"
+        var failNextWithProtocol = false
+        val receivedCommands = mutableListOf<String>()
+        var closedSessions = 0
+
+        fun buildSnap(): uniffi.alkemio_ffi.MemoSnapshot {
+            val emptyAttrs = uniffi.alkemio_ffi.MemoAttributes(null, null, null, null, null, null, null, null, null, null, null, emptyList())
+            val lines = flowText.removeSuffix("\n").split('\n')
+            var pos = 0u
+            val paras = lines.mapIndexed { idx, line ->
+                val start = pos
+                val end = pos + line.length.toUInt()
+                pos = end + 1u
+                uniffi.alkemio_ffi.MemoParagraph(
+                    path = listOf(idx.toUInt()),
+                    kind = uniffi.alkemio_ffi.MemoNodeKind.PARAGRAPH,
+                    attributes = emptyAttrs,
+                    start = start,
+                    end = end,
+                    list = emptyList(),
+                    showMarker = false,
+                    quoteDepth = 0u,
+                    runs = listOf(uniffi.alkemio_ffi.MemoRun(line, emptyList(), null, emptyAttrs)),
+                )
+            }
+            val cellBody = cellText.removeSuffix("\n")
+            val cell = uniffi.alkemio_ffi.MemoCell(
+                path = listOf(2u, 0u, 0u),
+                row = 0u,
+                column = 0u,
+                header = false,
+                attributes = emptyAttrs.copy(colspan = 1u, rowspan = 1u),
+                flow = uniffi.alkemio_ffi.MemoFlow(
+                    text = cellText,
+                    paragraphs = listOf(
+                        uniffi.alkemio_ffi.MemoParagraph(
+                            path = listOf(0u),
+                            kind = uniffi.alkemio_ffi.MemoNodeKind.PARAGRAPH,
+                            attributes = emptyAttrs,
+                            start = 0u,
+                            end = cellBody.length.toUInt(),
+                            list = emptyList(),
+                            showMarker = false,
+                            quoteDepth = 0u,
+                            runs = listOf(uniffi.alkemio_ffi.MemoRun(cellBody, emptyList(), null, emptyAttrs)),
+                        ),
+                    ),
+                ),
+            )
+            return uniffi.alkemio_ffi.MemoSnapshot(
+                revision = revision,
+                segments = listOf(
+                    uniffi.alkemio_ffi.MemoSegment.Flow(uniffi.alkemio_ffi.MemoFlow(flowText, paras)),
+                    uniffi.alkemio_ffi.MemoSegment.Table(listOf(2u), listOf(cell)),
+                ),
+                collaborators = emptyList(),
+                canUndo = true,
+                canRedo = false,
+            )
+        }
+
+        val strictMemo = object : MemoSessionGateway {
+            override fun sessionId(): String = "sess-strict"
+            override fun documentId(): String = "doc-strict"
+            override fun status(): uniffi.alkemio_ffi.CollabStatus = uniffi.alkemio_ffi.CollabStatus(
+                phase = uniffi.alkemio_ffi.CollabPhase.LIVE,
+                save = uniffi.alkemio_ffi.CollabSaveState.SAVED,
+                banner = null,
+                users = 1u,
+                editable = true,
+                viewOnly = false,
+                hasUnsavedEdits = false,
+            )
+            override fun snapshot(): uniffi.alkemio_ffi.MemoSnapshot = buildSnap()
+            override fun takeChanges(): uniffi.alkemio_ffi.MemoChanges =
+                uniffi.alkemio_ffi.MemoChanges(revision, emptyList(), true, false)
+            override fun park() {}
+            override fun command(rev: ULong, command: uniffi.alkemio_ffi.MemoCommand) {
+                if (rev != revision) error("stale revision: expected $revision got $rev")
+                if (failNextWithProtocol) {
+                    failNextWithProtocol = false
+                    error("protocol refusal")
+                }
+                when (command) {
+                    is uniffi.alkemio_ffi.MemoCommand.Replace -> {
+                        if (command.text.contains('\n') || command.text.contains('\u2028')) {
+                            error("memo line breaks require a structural edit")
+                        }
+                        val lo = minOf(command.range.anchor.offset, command.range.head.offset).toInt()
+                        val hi = maxOf(command.range.anchor.offset, command.range.head.offset).toInt()
+                        if (command.range.anchor.segment == 0u && command.range.anchor.cell == null) {
+                            val body = flowText.removeSuffix("\n")
+                            flowText = body.replaceRange(lo, hi, command.text) + "\n"
+                        } else if (command.range.anchor.segment == 1u && command.range.anchor.cell == 0u) {
+                            val body = cellText.removeSuffix("\n")
+                            if (hi > body.length) error("cell offset out of range")
+                            cellText = body.replaceRange(lo, hi, command.text) + "\n"
+                        }
+                        receivedCommands.add("Replace:${command.text}")
+                    }
+                    is uniffi.alkemio_ffi.MemoCommand.Split -> {
+                        val body = flowText.removeSuffix("\n")
+                        val off = command.point.offset.toInt()
+                        flowText = body.substring(0, off) + "\n" + body.substring(off) + "\n"
+                        receivedCommands.add("Split:$off")
+                    }
+                    is uniffi.alkemio_ffi.MemoCommand.Splice -> {
+                        // Enforce schema.rs:330 — only TEXT nodes carry runs
+                        for (n in command.nodes) {
+                            if (n.kind != uniffi.alkemio_ffi.MemoNodeKind.TEXT && n.runs.isNotEmpty()) {
+                                error("only text nodes carry text runs")
+                            }
+                        }
+                        val lines = flowText.removeSuffix("\n").split('\n').toMutableList()
+                        val idx = command.index.toInt().coerceIn(0, lines.size)
+                        val del = command.delete.toInt().coerceIn(0, lines.size - idx)
+                        repeat(del) { lines.removeAt(idx) }
+                        val merged = command.nodes.filter { it.kind == uniffi.alkemio_ffi.MemoNodeKind.TEXT }
+                            .flatMap { it.runs }.joinToString("") { it.text }
+                        lines.add(idx, merged)
+                        flowText = lines.joinToString("\n") + "\n"
+                        receivedCommands.add("Splice:$idx:$del")
+                    }
+                    else -> receivedCommands.add("Other")
+                }
+                revision += 1uL
+            }
+            override fun setSelection(revision: ULong, selection: uniffi.alkemio_ffi.MemoSelection?) {}
+            override fun retry() {}
+            override fun reloadSaved() {}
+            override fun closeWindow() { closedSessions += 1 }
+            override fun exportMarkdown(): String = "# Strict"
+            override suspend fun persist() {}
+            override suspend fun exportPdf(): ByteArray = byteArrayOf(1, 2, 3)
+        }
+
+        val liveGateway = object : AlkemioClientGateway by FakeGateway(restoreResult = true) {
+            override suspend fun subscribeDocumentEvents(
+                listener: uniffi.alkemio_ffi.FfiDocumentEventListener,
+            ): EventSubscriptionHandle = object : EventSubscriptionHandle {
+                override fun cancel() {}
+            }
+            override suspend fun openMemo(
+                id: String,
+                intent: uniffi.alkemio_ffi.DocumentIntent,
+                identity: uniffi.alkemio_ffi.CollabIdentity,
+            ): MemoSessionGateway = strictMemo
+        }
+
+        val store = AlkemioStore(
+            dataDir = "/tmp/alkemio-strict-memo",
+            secureStore = FakeSecureStore(),
+            oauthAuthorizer = FakeOAuthAuthorizer(),
+            localPrefs = InMemoryLocalPreferencesStore(),
+            clientFactory = { _, _ -> liveGateway },
+            ioDispatcher = testDispatcher,
+            appShutdownScope = this,
+        )
+        ActiveAlkemioStoreHolder.current = store
+        store.bootstrap()
+        advanceUntilIdle()
+        store.openMemoDocument("doc-strict", title = "Strict", openInlineInPhoneShell = true)
+        advanceUntilIdle()
+
+        // A5: Enter translates to Split (never Replace with "\n")
+        store.memoApplyTextEdit("doc-strict", 0, null, 5, 5, "\n")
+        advanceUntilIdle()
+        assertTrue(receivedCommands.any { it.startsWith("Split:") })
+        assertEquals("Hello\n world\nSecond line\n", flowText)
+
+        // A5: Cross-paragraph delete merges via schema-valid Splice
+        store.memoApplyTextEdit("doc-strict", 0, null, 4, 7, "o ")
+        advanceUntilIdle()
+        assertTrue(receivedCommands.any { it.startsWith("Splice:") })
+        assertEquals("Hello world\nSecond line\n", flowText)
+
+        // A4: Stale-revision edit refreshes, remaps offsets, and retries once without dropping typing
+        flowText = "[Remote] " + flowText
+        revision += 1uL
+        store.memoApplyTextEdit("doc-strict", 0, null, 5, 5, "!")
+        advanceUntilIdle()
+        assertTrue(flowText.startsWith("[Remote] Hello! world"))
+
+        // A11: Table-cell edit excludes trailing `\n` and succeeds
+        store.memoApplyTextEdit("doc-strict", 1, 0, 0, 5, "Verified")
+        advanceUntilIdle()
+        assertEquals("Verified\n", cellText)
+
+        // A6: Refused edit surfaces statusMessage AND increments resyncNonce so EditText rolls back
+        val nonceBefore = store.uiState.value.openMemos["doc-strict"]!!.resyncNonce
+        failNextWithProtocol = true
+        store.memoApplyTextEdit("doc-strict", 0, null, 0, 0, "X")
+        advanceUntilIdle()
+        val afterRefusal = store.uiState.value.openMemos["doc-strict"]!!
+        assertTrue(afterRefusal.resyncNonce > nonceBefore)
+        assertTrue(!afterRefusal.statusMessage.isNullOrBlank())
+
+        // A12: signOut closes memo sessions cleanly
+        store.signOut()
+        advanceUntilIdle()
+        assertEquals(1, closedSessions)
+        assertTrue(store.uiState.value.openMemos.isEmpty())
+    }
 }

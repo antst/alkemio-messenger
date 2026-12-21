@@ -63,10 +63,13 @@ public:
     virtual BackendResult<Unit> retry() = 0;
     virtual BackendResult<Unit> reloadSaved() = 0;
     virtual BackendResult<Unit> closeWindow() = 0;
+    virtual void park() = 0;
     virtual BackendResult<QString> exportMarkdown() const = 0;
     virtual void persist(std::function<void(BackendResult<Unit>)> cb) = 0;
     virtual void exportPdf(std::function<void(BackendResult<QByteArray>)> cb) = 0;
     virtual void setSimulatedBannerForTest(const QString & /*banner*/) {}
+    virtual void simulateRemotePrependForTest(const QString & /*prefix*/) {}
+    virtual int parkCountForTest() const { return 0; }
 };
 
 /// Abstract backend interface mirrored directly from `alkemio-ffi`'s `AlkemioClient`.

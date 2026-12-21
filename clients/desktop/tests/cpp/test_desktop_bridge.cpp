@@ -2513,10 +2513,14 @@ private slots:
         QCOMPARE(docCtrl->editable(), true);
         QVERIFY(docCtrl->segments().size() >= 2);
         QCOMPARE(docCtrl->collaborators().size(), 1);
+        // Opening + initial pull MUST call park() to re-arm alkemio-core's signal_pending latch
+        const int parkAfterOpen = docCtrl->sessionParkCountForTest();
+        QVERIFY(parkAfterOpen >= 1);
 
         // Flow edit + Undo / Redo + Find
         const QString beforeText = docCtrl->flowTextForSegment(0);
         QVERIFY(docCtrl->replaceRange(0, -1, 0, 0, QStringLiteral("[Draft] ")));
+        QVERIFY(docCtrl->sessionParkCountForTest() > parkAfterOpen);
         QVERIFY(docCtrl->flowTextForSegment(0).startsWith(QStringLiteral("[Draft] ")));
         QVERIFY(docCtrl->canUndo());
         QVERIFY(docCtrl->undo());
@@ -2557,6 +2561,67 @@ private slots:
         controller.closeDocumentWindow(QStringLiteral("doc-memo-policy"));
         QCOMPARE(closeSpy.count(), 1);
         QVERIFY(controller.openDocumentIds().isEmpty());
+    }
+
+    void memoFlowMirrorStructuralEditsStaleRetryEmptyDocAndTableCells() {
+        auto mock = std::make_unique<MockAlkemioBackend>(true);
+        auto platform = createPlatformShim();
+        AlkemioController controller(std::move(mock), std::move(platform));
+        controller.setPersistLayoutEnabled(false);
+        controller.bootstrap();
+
+        // Q6: Brand-new empty Memo still renders editable flow segment 0 and accepts typing + Enter
+        controller.openDocument(QStringLiteral("doc-memo-empty"), QStringLiteral("memo"));
+        auto *emptyCtrl = qobject_cast<MemoDocumentController *>(
+            controller.documentController(QStringLiteral("doc-memo-empty")));
+        QVERIFY(emptyCtrl != nullptr);
+        QCOMPARE(emptyCtrl->segmentLayout().size(), 1);
+        QCOMPARE(emptyCtrl->segmentLayout().first().toMap().value(QStringLiteral("kind")).toString(),
+                 QStringLiteral("flow"));
+        QVERIFY(emptyCtrl->applyTextEdit(0, -1, 0, 0, QStringLiteral("First line\nSecond line")));
+        QCOMPARE(emptyCtrl->flowTextForSegment(0), QStringLiteral("First line\nSecond line"));
+        controller.closeDocumentWindow(QStringLiteral("doc-memo-empty"));
+
+        // Open rich policy Memo
+        controller.openDocument(QStringLiteral("doc-memo-policy"), QStringLiteral("memo"));
+        auto *docCtrl = qobject_cast<MemoDocumentController *>(
+            controller.documentController(QStringLiteral("doc-memo-policy")));
+        QVERIFY(docCtrl != nullptr);
+
+        // Q5: Trailing `\n` from Rust flow.rs:243 is stripped from display text
+        const QString displayText = docCtrl->flowTextForSegment(0);
+        QVERIFY(!displayText.endsWith(QLatin1Char('\n')));
+
+        // Q2: Normal typing MUST NOT emit segmentLayoutChanged (TextEdit delegate stays focused)
+        QSignalSpy layoutSpy(docCtrl, &MemoDocumentController::segmentLayoutChanged);
+        QVERIFY(docCtrl->applyTextEdit(0, -1, 0, 0, QStringLiteral("Hello ")));
+        QCOMPARE(layoutSpy.count(), 0);
+        QVERIFY(docCtrl->flowTextForSegment(0).startsWith(QStringLiteral("Hello ")));
+
+        // Q3: Stale revision refreshes, remaps offsets, and retries once without dropping keystrokes
+        docCtrl->simulateRemotePrependForTest(QStringLiteral("[Sync] "));
+        QVERIFY(docCtrl->applyTextEdit(0, -1, 6, 6, QStringLiteral("World ")));
+        QVERIFY(docCtrl->flowTextForSegment(0).contains(QStringLiteral("[Sync] Hello World ")));
+
+        // Q4: Enter -> Split, Shift+Enter -> HardBreak, Cross-paragraph delete -> Splice
+        const int newlineBefore = docCtrl->flowTextForSegment(0).count(QLatin1Char('\n'));
+        QVERIFY(docCtrl->applyTextEdit(0, -1, 5, 5, QStringLiteral("\n")));
+        QCOMPARE(docCtrl->flowTextForSegment(0).count(QLatin1Char('\n')), newlineBefore + 1);
+
+        // Cross-paragraph merge deletes across the newly inserted `\n` at offset 5
+        QVERIFY(docCtrl->applyTextEdit(0, -1, 4, 7, QStringLiteral("-")));
+        QCOMPARE(docCtrl->flowTextForSegment(0).count(QLatin1Char('\n')), newlineBefore);
+
+        // Shift+Enter inserts U+2028 HardBreak via schema-valid Splice
+        QVERIFY(docCtrl->insertHardBreak(0, -1, 3));
+        QVERIFY(docCtrl->flowTextForSegment(0).contains(QChar(0x2028)));
+
+        // Q7: Table cell text has trailing `\n` stripped and edits succeed without refusal
+        QCOMPARE(docCtrl->flowTextForSegment(1, 5), QStringLiteral("Ready"));
+        QVERIFY(docCtrl->applyTextEdit(1, 5, 0, 5, QStringLiteral("Verified")));
+        QCOMPARE(docCtrl->flowTextForSegment(1, 5), QStringLiteral("Verified"));
+
+        controller.closeDocumentWindow(QStringLiteral("doc-memo-policy"));
     }
 };
 

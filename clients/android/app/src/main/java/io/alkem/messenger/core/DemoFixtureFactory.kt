@@ -996,9 +996,15 @@ object DemoFixtureFactory {
         val p2 = "Key deliverables"
         val p3 = "Verify contrast ratios across Light, Dark, and High Contrast tokens"
         val p4 = "Confirm live Memo collaboration with zero WebView overhead"
-        val p5 = "Shared decisions stay grounded in real community workflows."
-        val p6 = "./gradlew testDebugUnitTest --warning-mode all"
-        val flowText = listOf(p0, p1, p2, p3, p4, p5, p6).joinToString("\n")
+        val p5 = "Rollout sequence"
+        val p6 = "Validate adaptive reading measure on phone and tablet"
+        val p7 = "Verify hardware Ctrl chords and IME composition sync"
+        val p8 = "Confirm Light and Dark Visual QA screenshots"
+        val p9 = "Notes & commands"
+        val p10 = "Shared decisions stay grounded in real community workflows."
+        val p11 = "./gradlew testDebugUnitTest --warning-mode all"
+        // Include trailing `\n` matching Rust `alkemio-collab::memo::flow::append` (`flow.rs:243`).
+        val flowText = listOf(p0, p1, p2, p3, p4, p5, p6, p7, p8, p9, p10, p11).joinToString("\n") + "\n"
         var pos = 0u
         fun para(
             idx: UInt,
@@ -1059,14 +1065,37 @@ object DemoFixtureFactory {
                 listOf(run(p4)),
                 list = listOf(MemoListLevel(MemoNodeKind.BULLET_LIST, 1u, 1, null)),
             ),
+            para(5u, MemoNodeKind.HEADING, p5, listOf(run(p5)), emptyAttrs(level = 3u)),
             para(
-                5u,
+                6u,
                 MemoNodeKind.PARAGRAPH,
-                p5,
-                listOf(run(p5, listOf(MemoMark(MemoMarkKind.ITALIC, null)))),
+                p6,
+                listOf(run(p6)),
+                list = listOf(MemoListLevel(MemoNodeKind.ORDERED_LIST, 0u, 1, null)),
+            ),
+            para(
+                7u,
+                MemoNodeKind.PARAGRAPH,
+                p7,
+                listOf(run(p7)),
+                list = listOf(MemoListLevel(MemoNodeKind.ORDERED_LIST, 1u, 1, null)),
+            ),
+            para(
+                8u,
+                MemoNodeKind.PARAGRAPH,
+                p8,
+                listOf(run(p8)),
+                list = listOf(MemoListLevel(MemoNodeKind.ORDERED_LIST, 2u, 1, null)),
+            ),
+            para(9u, MemoNodeKind.HEADING, p9, listOf(run(p9)), emptyAttrs(level = 4u)),
+            para(
+                10u,
+                MemoNodeKind.PARAGRAPH,
+                p10,
+                listOf(run(p10, listOf(MemoMark(MemoMarkKind.ITALIC, null)))),
                 quoteDepth = 1u,
             ),
-            para(6u, MemoNodeKind.CODE_BLOCK, p6, listOf(run(p6)), emptyAttrs(language = "bash")),
+            para(11u, MemoNodeKind.CODE_BLOCK, p11, listOf(run(p11)), emptyAttrs(language = "bash")),
         )
         val tableValues = listOf(
             listOf("Milestone", "Owner", "Status"),
@@ -1078,13 +1107,13 @@ object DemoFixtureFactory {
                 rowVals.forEachIndexed { c, txt ->
                     add(
                         MemoCell(
-                            path = listOf(7u, r.toUInt(), c.toUInt()),
+                            path = listOf(12u, r.toUInt(), c.toUInt()),
                             row = r.toUInt(),
                             column = c.toUInt(),
                             header = r == 0,
                             attributes = emptyAttrs(colspan = 1u, rowspan = 1u),
                             flow = MemoFlow(
-                                text = txt,
+                                text = "$txt\n",
                                 paragraphs = listOf(
                                     MemoParagraph(
                                         path = listOf(0u),
@@ -1104,18 +1133,19 @@ object DemoFixtureFactory {
                 }
             }
         }
-        val caretPt = MemoPoint(segment = 0u, cell = null, offset = 46u)
+        val nativeOffset = flowText.indexOf("native").coerceAtLeast(0).toUInt()
+        val caretPt = MemoPoint(segment = 0u, cell = null, offset = nativeOffset)
         return MemoSnapshot(
             revision = 1u,
             segments = listOf(
                 MemoSegment.Flow(MemoFlow(text = flowText, paragraphs = paragraphs)),
-                MemoSegment.Table(path = listOf(7u), cells = tableCells),
+                MemoSegment.Table(path = listOf(12u), cells = tableCells),
             ),
             collaborators = listOf(
                 Collaborator(
                     clientId = 4201u,
                     name = "Marcus Chen",
-                    color = "#2B6CB0",
+                    color = "#1D70B8",
                     selection = MemoSelection(anchor = caretPt, head = caretPt),
                 ),
             ),

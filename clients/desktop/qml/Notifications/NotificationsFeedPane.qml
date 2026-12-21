@@ -142,6 +142,19 @@ Rectangle {
 
                         HoverHandler { id: notifHover }
 
+                        Rectangle {
+                            visible: !notifDelegate.isRead
+                            anchors.top: parent.top
+                            anchors.right: parent.right
+                            anchors.topMargin: ClarityTokens.space_s10
+                            anchors.rightMargin: ClarityTokens.space_s12
+                            width: 8
+                            height: 8
+                            radius: 4
+                            color: ClarityTokens.accent
+                            z: 2
+                        }
+
                         MouseArea {
                             anchors.fill: parent
                             acceptedButtons: Qt.LeftButton | Qt.RightButton
@@ -247,19 +260,11 @@ Rectangle {
 
                                     Text {
                                         text: notifDelegate.timestampText
-                                        color: ClarityTokens.textTertiary
+                                        color: ClarityTokens.textSecondary
                                         font.pixelSize: ClarityTokens.fontSize_caption
                                     }
 
                                     Item { Layout.fillWidth: true }
-
-                                    Rectangle {
-                                        visible: !notifDelegate.isRead
-                                        width: 8
-                                        height: 8
-                                        radius: 4
-                                        color: ClarityTokens.accent
-                                    }
                                 }
 
                                 Text {
@@ -314,9 +319,7 @@ Rectangle {
                                                  ? ClarityStrings.feedOpenWhiteboard
                                                  : ClarityStrings.feedOpenMemo)
                                               : ClarityStrings.feedOpenInBrowser
-                                        color: (notifDelegate.hasDocumentTarget || notifHover.hovered)
-                                               ? ClarityTokens.accent
-                                               : ClarityTokens.textTertiary
+                                        color: ClarityTokens.accent
                                         font.pixelSize: ClarityTokens.fontSize_caption
                                         font.weight: Font.Medium
                                     }

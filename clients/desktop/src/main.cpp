@@ -109,6 +109,13 @@ int main(int argc, char *argv[]) {
                          &alkemio::bridge::LiveAlkemioBackend::shutdownSync);
     }
     controller.setThemePreference(cli.theme, cli.themeExplicit);
+    auto syncQuitOnLastWindow = [&app, &controller]() {
+        // Keep app alive when main window hides to system tray while pop-out document windows close.
+        app.setQuitOnLastWindowClosed(!(controller.closeToTray() && controller.trayAvailable()));
+    };
+    syncQuitOnLastWindow();
+    QObject::connect(&controller, &alkemio::bridge::AlkemioController::preferencesChanged,
+                     &app, syncQuitOnLastWindow);
     controller.bootstrap();
     if (scene == QLatin1String("media") ||
         scene == QLatin1String("group-info") ||

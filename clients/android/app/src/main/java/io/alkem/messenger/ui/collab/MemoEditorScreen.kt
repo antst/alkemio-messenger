@@ -4,10 +4,13 @@ import android.content.Context
 import android.content.Intent
 import android.graphics.Canvas
 import android.graphics.Paint
+import android.graphics.Rect
+import android.graphics.RectF
 import android.graphics.Typeface
 import android.net.Uri
 import android.text.Editable
 import android.text.Layout
+import android.text.SpanWatcher
 import android.text.Spannable
 import android.text.SpannableStringBuilder
 import android.text.TextWatcher
@@ -15,13 +18,18 @@ import android.text.style.AbsoluteSizeSpan
 import android.text.style.BackgroundColorSpan
 import android.text.style.ForegroundColorSpan
 import android.text.style.LeadingMarginSpan
+import android.text.style.LineBackgroundSpan
+import android.text.style.LineHeightSpan
 import android.text.style.StrikethroughSpan
 import android.text.style.StyleSpan
 import android.text.style.TypefaceSpan
 import android.text.style.UnderlineSpan
 import android.util.TypedValue
 import android.view.Gravity
+import android.view.inputmethod.BaseInputConnection
 import android.view.inputmethod.EditorInfo
+import android.view.inputmethod.InputConnection
+import android.view.inputmethod.InputConnectionWrapper
 import android.widget.EditText
 import androidx.activity.compose.BackHandler
 import androidx.browser.customtabs.CustomTabsIntent
@@ -80,8 +88,10 @@ import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -99,17 +109,21 @@ import io.alkem.messenger.design.ClarityTheme
 import uniffi.alkemio_ffi.CollabBanner
 import uniffi.alkemio_ffi.CollabPhase
 import uniffi.alkemio_ffi.CollabSaveState
+import uniffi.alkemio_ffi.Collaborator
 import uniffi.alkemio_ffi.MemoFlow
 import uniffi.alkemio_ffi.MemoMarkKind
 import uniffi.alkemio_ffi.MemoNodeKind
+import uniffi.alkemio_ffi.MemoPoint
 import uniffi.alkemio_ffi.MemoSegment
+import uniffi.alkemio_ffi.MemoSelection
 import java.io.File
 
 /**
  * Native Android Collaborative Memo Editor (`WP-COLLAB-1b`):
- * - Tablet (`isTablet = true`): 52 dp Clarity header + floating formatting palette + `memo`-scoped Ctrl chords.
+ * - Tablet (`isTablet = true`): 52 dp Clarity header + floating formatting palette + centered 680 dp measure + `memo`-scoped Ctrl chords.
  * - Phone (`isTablet = false`): Compact header (3 avatars, icon-only status) + 44 dp keyboard accessory bar + `Aa` format sheet.
- * - Native `EditText` (`SpannableStringBuilder`) Flow Mirror per flow segment + Compose table segments + all 11 banners.
+ * - Native `EditText` (`SpannableStringBuilder`) Flow Mirror per flow segment with inline remote carets,
+ *   IME composition lifecycle sync, full-width code blocks, 3 dp quote bars, Compose table segments, and all 11 banners.
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -133,6 +147,7 @@ fun MemoEditorScreen(
     var showUnsavedDialog by remember { mutableStateOf(false) }
     var renamingTitle by remember { mutableStateOf(false) }
     var renameInput by remember(memo.title) { mutableStateOf(memo.title) }
+    var activeSegment by remember { mutableIntStateOf(0) }
     var selStart by remember { mutableIntStateOf(0) }
     var selEnd by remember { mutableIntStateOf(0) }
 
@@ -166,9 +181,10 @@ fun MemoEditorScreen(
     }
 
     fun exportMarkdown() {
-        val md = store.memoExportMarkdown(memo.documentId)
-        val safeName = memo.title.replace(Regex("[^a-zA-Z0-9._-]+"), "-") + ".md"
-        shareFile(safeName, "text/markdown", md.toByteArray(Charsets.UTF_8))
+        store.memoExportMarkdownAsync(memo.documentId) { md ->
+            val safeName = memo.title.replace(Regex("[^a-zA-Z0-9._-]+"), "-") + ".md"
+            shareFile(safeName, "text/markdown", md.toByteArray(Charsets.UTF_8))
+        }
     }
 
     fun exportPdf() {
@@ -190,29 +206,36 @@ fun MemoEditorScreen(
         }
     }
 
-    // `memo`-scoped hardware keyboard shortcuts (`Ctrl+K`, `Ctrl+E`, `Ctrl+F`, `Ctrl+B/I/U`, `Ctrl+Z/Y`)
+    // `memo`-scoped hardware keyboard shortcuts (`Ctrl+K`, `Ctrl+E`, `Ctrl+F`, `Ctrl+B/I/U`, `Ctrl+Z/Y`, `Shift+Enter`)
     // scoped strictly inside the Memo editor so they never clash with `app`-scoped Quick Switcher (`Ctrl+K`).
     val keyModifier = Modifier.onPreviewKeyEvent { ev ->
-        if (ev.type != KeyEventType.KeyDown || !ev.isCtrlPressed) return@onPreviewKeyEvent false
+        if (ev.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
+        if (ev.key == Key.Enter && ev.isShiftPressed && !ev.isCtrlPressed) {
+            if (memo.status.editable) {
+                store.memoInsertHardBreak(memo.documentId, activeSegment, null, selEnd)
+            }
+            return@onPreviewKeyEvent true
+        }
+        if (!ev.isCtrlPressed) return@onPreviewKeyEvent false
         when {
             ev.key == Key.B && ev.isShiftPressed -> {
-                store.memoApplyBlockStyle(memo.documentId, 0, selEnd, MemoNodeKind.BLOCKQUOTE)
+                store.memoApplyBlockStyle(memo.documentId, activeSegment, selEnd, MemoNodeKind.BLOCKQUOTE)
                 true
             }
             ev.key == Key.B -> {
-                store.memoToggleMark(memo.documentId, 0, null, selStart, selEnd, MemoMarkKind.BOLD)
+                store.memoToggleMark(memo.documentId, activeSegment, null, selStart, selEnd, MemoMarkKind.BOLD)
                 true
             }
             ev.key == Key.I -> {
-                store.memoToggleMark(memo.documentId, 0, null, selStart, selEnd, MemoMarkKind.ITALIC)
+                store.memoToggleMark(memo.documentId, activeSegment, null, selStart, selEnd, MemoMarkKind.ITALIC)
                 true
             }
             ev.key == Key.U -> {
-                store.memoToggleMark(memo.documentId, 0, null, selStart, selEnd, MemoMarkKind.UNDERLINE)
+                store.memoToggleMark(memo.documentId, activeSegment, null, selStart, selEnd, MemoMarkKind.UNDERLINE)
                 true
             }
             ev.key == Key.S && ev.isShiftPressed -> {
-                store.memoToggleMark(memo.documentId, 0, null, selStart, selEnd, MemoMarkKind.STRIKE)
+                store.memoToggleMark(memo.documentId, activeSegment, null, selStart, selEnd, MemoMarkKind.STRIKE)
                 true
             }
             ev.key == Key.E && ev.isShiftPressed -> {
@@ -220,11 +243,11 @@ fun MemoEditorScreen(
                 true
             }
             ev.key == Key.E -> {
-                store.memoToggleMark(memo.documentId, 0, null, selStart, selEnd, MemoMarkKind.CODE)
+                store.memoToggleMark(memo.documentId, activeSegment, null, selStart, selEnd, MemoMarkKind.CODE)
                 true
             }
             ev.key == Key.H && ev.isShiftPressed -> {
-                store.memoToggleMark(memo.documentId, 0, null, selStart, selEnd, MemoMarkKind.HIGHLIGHT)
+                store.memoToggleMark(memo.documentId, activeSegment, null, selStart, selEnd, MemoMarkKind.HIGHLIGHT)
                 true
             }
             ev.key == Key.K -> {
@@ -384,7 +407,7 @@ fun MemoEditorScreen(
                 }
             }
 
-            // Status Pill (icon + label on tablet, icon-only on phone)
+            // Status Pill (icon + label on tablet, icon-only on phone; textSecondary >= 4.5:1)
             MemoStatusPill(memo = memo, showLabel = isTablet)
 
             Box {
@@ -470,6 +493,37 @@ fun MemoEditorScreen(
                 onOpenBrowser = { openBrowserUrl(memo.browserUrl) },
                 onClose = onClose,
             )
+            HorizontalDivider(color = colors.separator)
+        }
+
+        // ---- Refusal / Operation Status Toast Banner (A4) ----
+        val statusMsg = memo.statusMessage
+        if (!statusMsg.isNullOrBlank() && banner == null) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(colors.surfaceRaised)
+                    .padding(horizontal = ClaritySpace.s16.dp, vertical = 6.dp),
+            ) {
+                ClarityIconView(ClarityIcon.StatusAlert, size = 15.dp, tint = colors.warning)
+                Text(
+                    text = statusMsg,
+                    style = type.bodySmall,
+                    color = colors.textPrimary,
+                    modifier = Modifier.weight(1f),
+                )
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .size(28.dp)
+                        .clip(CircleShape)
+                        .clickable { store.memoClearStatusMessage(memo.documentId) },
+                ) {
+                    ClarityIconView(ClarityIcon.ActionClose, size = 14.dp, tint = colors.textSecondary)
+                }
+            }
             HorizontalDivider(color = colors.separator)
         }
 
@@ -563,54 +617,42 @@ fun MemoEditorScreen(
                         .widthIn(max = ClarityLayout.textMeasure.dp)
                         .fillMaxWidth(),
                 ) {
-                    // Remote Collaborator Live Caret Chips
-                    val activePeers = memo.snapshot.collaborators.filter { it.selection != null }
-                    if (activePeers.isNotEmpty()) {
-                        Row(
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            modifier = Modifier.horizontalScroll(rememberScrollState()),
-                        ) {
-                            activePeers.forEach { peer ->
-                                val col = parseHexColorOrDefault(peer.color, colors.accent)
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(5.dp),
-                                    modifier = Modifier
-                                        .clip(RoundedCornerShape(ClarityRadius.r4.dp))
-                                        .background(col.copy(alpha = 0.14f))
-                                        .border(1.dp, col.copy(alpha = 0.45f), RoundedCornerShape(ClarityRadius.r4.dp))
-                                        .padding(horizontal = 8.dp, vertical = 3.dp),
-                                ) {
-                                    Box(
-                                        modifier = Modifier
-                                            .size(width = 2.dp, height = 12.dp)
-                                            .background(col),
-                                    )
-                                    Text(
-                                        text = peer.name,
-                                        style = type.caption.copy(fontWeight = FontWeight.SemiBold),
-                                        color = col,
-                                    )
-                                }
-                            }
-                        }
+                    // A10: Empty Memo ALWAYS renders an editable flow editor (segment 0).
+                    val effectiveSegments: List<MemoSegment> = if (memo.snapshot.segments.isEmpty()) {
+                        listOf(MemoSegment.Flow(MemoFlow(text = "", paragraphs = emptyList())))
+                    } else {
+                        memo.snapshot.segments
                     }
 
-                    // Render each Flow or Table segment
-                    memo.snapshot.segments.forEachIndexed { segIdx, seg ->
+                    effectiveSegments.forEachIndexed { segIdx, seg ->
                         when (seg) {
                             is MemoSegment.Flow -> {
+                                val segmentCollaborators = memo.snapshot.collaborators.filter { peer ->
+                                    val head = peer.selection?.head
+                                    head != null && head.segment.toInt() == segIdx && head.cell == null
+                                }
                                 NativeFlowMirrorEditText(
                                     flow = seg.flow,
                                     revision = memo.snapshot.revision,
+                                    resyncNonce = memo.resyncNonce,
                                     editable = memo.status.editable,
+                                    isTablet = isTablet,
                                     palette = colors,
+                                    collaborators = segmentCollaborators,
                                     onSelectionChanged = { s, e ->
+                                        activeSegment = segIdx
                                         selStart = s
                                         selEnd = e
+                                        store.memoSetSelection(
+                                            memo.documentId,
+                                            MemoSelection(
+                                                anchor = MemoPoint(segIdx.toUInt(), null, s.toUInt()),
+                                                head = MemoPoint(segIdx.toUInt(), null, e.toUInt()),
+                                            ),
+                                        )
                                     },
-                                    onReplace = { start, end, inserted ->
-                                        store.memoReplace(memo.documentId, segIdx, null, start, end, inserted)
+                                    onTextEdit = { start, end, inserted ->
+                                        store.memoApplyTextEdit(memo.documentId, segIdx, null, start, end, inserted)
                                     },
                                 )
                             }
@@ -618,8 +660,9 @@ fun MemoEditorScreen(
                                 MemoTableSegmentView(
                                     table = seg,
                                     editable = memo.status.editable,
+                                    resyncNonce = memo.resyncNonce,
                                     onCellChanged = { cellIdx, origLen, next ->
-                                        store.memoReplace(memo.documentId, segIdx, cellIdx, 0, origLen, next)
+                                        store.memoApplyTextEdit(memo.documentId, segIdx, cellIdx, 0, origLen, next)
                                     },
                                 )
                             }
@@ -648,38 +691,38 @@ fun MemoEditorScreen(
                     ) {
                         PaletteActionButton(ClarityIcon.MemoHeading, ClarityStrings.memoHeading) { showFormatSheet = true }
                         PaletteActionButton(ClarityIcon.MemoBold, ClarityStrings.memoBold) {
-                            store.memoToggleMark(memo.documentId, 0, null, selStart, selEnd, MemoMarkKind.BOLD)
+                            store.memoToggleMark(memo.documentId, activeSegment, null, selStart, selEnd, MemoMarkKind.BOLD)
                         }
                         PaletteActionButton(ClarityIcon.MemoItalic, ClarityStrings.memoItalic) {
-                            store.memoToggleMark(memo.documentId, 0, null, selStart, selEnd, MemoMarkKind.ITALIC)
+                            store.memoToggleMark(memo.documentId, activeSegment, null, selStart, selEnd, MemoMarkKind.ITALIC)
                         }
                         PaletteActionButton(ClarityIcon.MemoUnderline, ClarityStrings.memoUnderline) {
-                            store.memoToggleMark(memo.documentId, 0, null, selStart, selEnd, MemoMarkKind.UNDERLINE)
+                            store.memoToggleMark(memo.documentId, activeSegment, null, selStart, selEnd, MemoMarkKind.UNDERLINE)
                         }
                         PaletteActionButton(ClarityIcon.MemoStrikethrough, ClarityStrings.memoStrikethrough) {
-                            store.memoToggleMark(memo.documentId, 0, null, selStart, selEnd, MemoMarkKind.STRIKE)
+                            store.memoToggleMark(memo.documentId, activeSegment, null, selStart, selEnd, MemoMarkKind.STRIKE)
                         }
                         PaletteActionButton(ClarityIcon.MemoCode, ClarityStrings.memoInlineCode) {
-                            store.memoToggleMark(memo.documentId, 0, null, selStart, selEnd, MemoMarkKind.CODE)
+                            store.memoToggleMark(memo.documentId, activeSegment, null, selStart, selEnd, MemoMarkKind.CODE)
                         }
                         PaletteActionButton(ClarityIcon.MemoHighlight, ClarityStrings.memoHighlight) {
-                            store.memoToggleMark(memo.documentId, 0, null, selStart, selEnd, MemoMarkKind.HIGHLIGHT)
+                            store.memoToggleMark(memo.documentId, activeSegment, null, selStart, selEnd, MemoMarkKind.HIGHLIGHT)
                         }
                         PaletteActionButton(ClarityIcon.MemoBulletList, ClarityStrings.memoBulletList) {
-                            store.memoApplyBlockStyle(memo.documentId, 0, selEnd, MemoNodeKind.BULLET_LIST)
+                            store.memoApplyBlockStyle(memo.documentId, activeSegment, selEnd, MemoNodeKind.BULLET_LIST)
                         }
                         PaletteActionButton(ClarityIcon.MemoNumberedList, ClarityStrings.memoNumberedList) {
-                            store.memoApplyBlockStyle(memo.documentId, 0, selEnd, MemoNodeKind.ORDERED_LIST)
+                            store.memoApplyBlockStyle(memo.documentId, activeSegment, selEnd, MemoNodeKind.ORDERED_LIST)
                         }
                         PaletteActionButton(ClarityIcon.MemoQuote, ClarityStrings.memoQuote) {
-                            store.memoApplyBlockStyle(memo.documentId, 0, selEnd, MemoNodeKind.BLOCKQUOTE)
+                            store.memoApplyBlockStyle(memo.documentId, activeSegment, selEnd, MemoNodeKind.BLOCKQUOTE)
                         }
                         PaletteActionButton(ClarityIcon.MemoCodeBlock, ClarityStrings.memoCodeBlock) {
-                            store.memoApplyBlockStyle(memo.documentId, 0, selEnd, MemoNodeKind.CODE_BLOCK)
+                            store.memoApplyBlockStyle(memo.documentId, activeSegment, selEnd, MemoNodeKind.CODE_BLOCK)
                         }
                         PaletteActionButton(ClarityIcon.MessageLink, ClarityStrings.memoLink) { showLinkDialog = true }
                         PaletteActionButton(ClarityIcon.MemoTable, ClarityStrings.memoTable) {
-                            store.memoInsertTable(memo.documentId, 3, 3)
+                            store.memoInsertTable(memo.documentId, 3, 3, selEnd)
                         }
                         PaletteActionButton(
                             ClarityIcon.MemoUndo,
@@ -719,20 +762,20 @@ fun MemoEditorScreen(
                     Text("Aa", style = type.rowTitle, color = colors.accent)
                 }
                 PhoneAccessoryButton(ClarityIcon.MemoBold, ClarityStrings.memoBold) {
-                    store.memoToggleMark(memo.documentId, 0, null, selStart, selEnd, MemoMarkKind.BOLD)
+                    store.memoToggleMark(memo.documentId, activeSegment, null, selStart, selEnd, MemoMarkKind.BOLD)
                 }
                 PhoneAccessoryButton(ClarityIcon.MemoItalic, ClarityStrings.memoItalic) {
-                    store.memoToggleMark(memo.documentId, 0, null, selStart, selEnd, MemoMarkKind.ITALIC)
+                    store.memoToggleMark(memo.documentId, activeSegment, null, selStart, selEnd, MemoMarkKind.ITALIC)
                 }
                 PhoneAccessoryButton(ClarityIcon.MemoBulletList, ClarityStrings.memoBulletList) {
-                    store.memoApplyBlockStyle(memo.documentId, 0, selEnd, MemoNodeKind.BULLET_LIST)
+                    store.memoApplyBlockStyle(memo.documentId, activeSegment, selEnd, MemoNodeKind.BULLET_LIST)
                 }
                 PhoneAccessoryButton(ClarityIcon.MemoNumberedList, ClarityStrings.memoNumberedList) {
-                    store.memoApplyBlockStyle(memo.documentId, 0, selEnd, MemoNodeKind.ORDERED_LIST)
+                    store.memoApplyBlockStyle(memo.documentId, activeSegment, selEnd, MemoNodeKind.ORDERED_LIST)
                 }
                 PhoneAccessoryButton(ClarityIcon.MessageLink, ClarityStrings.memoLink) { showLinkDialog = true }
                 PhoneAccessoryButton(ClarityIcon.MemoTable, ClarityStrings.memoTable) {
-                    store.memoInsertTable(memo.documentId, 3, 3)
+                    store.memoInsertTable(memo.documentId, 3, 3, selEnd)
                 }
                 PhoneAccessoryButton(ClarityIcon.MemoUndo, ClarityStrings.docUndo, enabled = memo.snapshot.canUndo) {
                     store.memoUndo(memo.documentId)
@@ -762,21 +805,21 @@ fun MemoEditorScreen(
                     modifier = Modifier.horizontalScroll(rememberScrollState()),
                 ) {
                     FormatChip(ClarityStrings.memoStyleText) {
-                        store.memoApplyBlockStyle(memo.documentId, 0, selEnd, MemoNodeKind.PARAGRAPH)
+                        store.memoApplyBlockStyle(memo.documentId, activeSegment, selEnd, MemoNodeKind.PARAGRAPH)
                         showFormatSheet = false
                     }
-                    (1..3).forEach { lvl ->
+                    (1..4).forEach { lvl ->
                         FormatChip("H$lvl") {
-                            store.memoApplyBlockStyle(memo.documentId, 0, selEnd, MemoNodeKind.HEADING, lvl.toUInt())
+                            store.memoApplyBlockStyle(memo.documentId, activeSegment, selEnd, MemoNodeKind.HEADING, lvl.toUInt())
                             showFormatSheet = false
                         }
                     }
                     FormatChip(ClarityStrings.memoQuote) {
-                        store.memoApplyBlockStyle(memo.documentId, 0, selEnd, MemoNodeKind.BLOCKQUOTE)
+                        store.memoApplyBlockStyle(memo.documentId, activeSegment, selEnd, MemoNodeKind.BLOCKQUOTE)
                         showFormatSheet = false
                     }
-                    FormatChip(ClarityStrings.memoCodeBlock) {
-                        store.memoApplyBlockStyle(memo.documentId, 0, selEnd, MemoNodeKind.CODE_BLOCK)
+                    FormatChip(ClarityIcon.MemoCodeBlock.let { ClarityStrings.memoCodeBlock }) {
+                        store.memoApplyBlockStyle(memo.documentId, activeSegment, selEnd, MemoNodeKind.CODE_BLOCK)
                         showFormatSheet = false
                     }
                 }
@@ -801,7 +844,7 @@ fun MemoEditorScreen(
             confirmButton = {
                 TextButton(
                     onClick = {
-                        store.memoToggleMark(memo.documentId, 0, null, selStart, selEnd, MemoMarkKind.LINK, linkInput)
+                        store.memoToggleMark(memo.documentId, activeSegment, null, selStart, selEnd, MemoMarkKind.LINK, linkInput)
                         linkInput = ""
                         showLinkDialog = false
                     },
@@ -842,107 +885,389 @@ fun MemoEditorScreen(
     }
 }
 
+internal fun stripTrailingNewlineForDisplay(text: String): String =
+    if (text.endsWith('\n')) text.dropLast(1) else text
+
+private fun remapCaretOffset(oldText: String, newText: String, oldPos: Int): Int {
+    var prefix = 0
+    val minLen = minOf(oldText.length, newText.length)
+    while (prefix < minLen && oldText[prefix] == newText[prefix]) prefix++
+    var oldEnd = oldText.length
+    var newEnd = newText.length
+    while (oldEnd > prefix && newEnd > prefix && oldText[oldEnd - 1] == newText[newEnd - 1]) {
+        oldEnd--
+        newEnd--
+    }
+    return when {
+        oldPos <= prefix -> oldPos
+        oldPos >= oldEnd -> (oldPos + (newEnd - oldEnd)).coerceIn(0, newText.length)
+        else -> newEnd.coerceIn(0, newText.length)
+    }
+}
+
+private class FlowEditBridgeState(
+    var editable: Boolean,
+    var palette: ClarityPalette,
+    var collaborators: List<Collaborator>,
+    var onSelectionChanged: (Int, Int) -> Unit,
+    var onTextEdit: (Int, Int, String) -> Unit,
+) {
+    var syncing: Boolean = false
+    var appliedRevision: ULong = ULong.MAX_VALUE
+    var appliedResyncNonce: Long = -1L
+    var appliedPalette: ClarityPalette? = null
+    var lastSubmittedText: String = ""
+    var composingActive: Boolean = false
+    var compositionBaseText: String = ""
+    var pendingStyledSnapshot: SpannableStringBuilder? = null
+    var pendingDisplayText: String? = null
+    var pendingRevision: ULong = 0u
+    var pendingResyncNonce: Long = 0L
+}
+
+private class FlowMirrorEditText(
+    context: Context,
+) : EditText(context) {
+
+    var bridge: FlowEditBridgeState? = null
+
+    private val density = context.resources.displayMetrics.density
+    private val caretPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+    private val pillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+    private val pillTextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = android.graphics.Color.WHITE
+        textSize = 11f * density
+        typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+    }
+
+    private val spanWatcher = object : SpanWatcher {
+        override fun onSpanAdded(text: Spannable?, what: Any?, start: Int, end: Int) {
+            val b = bridge ?: return
+            if (isComposingObject(what) && !b.composingActive) {
+                b.composingActive = true
+                b.compositionBaseText = b.lastSubmittedText
+            }
+        }
+
+        override fun onSpanRemoved(text: Spannable?, what: Any?, start: Int, end: Int) {
+            val b = bridge ?: return
+            if (isComposingObject(what) && b.composingActive) {
+                commitFinishedCompositionIfNeeded()
+            }
+        }
+
+        override fun onSpanChanged(text: Spannable?, what: Any?, ostart: Int, oend: Int, nstart: Int, nend: Int) {}
+
+        private fun isComposingObject(what: Any?): Boolean =
+            what != null && text?.let {
+                (it.getSpanFlags(what) and Spannable.SPAN_COMPOSING) != 0
+            } == true
+    }
+
+    init {
+        background = null
+        gravity = Gravity.TOP or Gravity.START
+        setPadding(0, 0, 0, 0)
+        setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
+        setLineSpacing(0f, 1.15f)
+        inputType = EditorInfo.TYPE_CLASS_TEXT or
+            EditorInfo.TYPE_TEXT_FLAG_MULTI_LINE or
+            EditorInfo.TYPE_TEXT_FLAG_CAP_SENTENCES
+
+        addTextChangedListener(
+            object : TextWatcher {
+                override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+                override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
+                override fun afterTextChanged(s: Editable?) {
+                    val b = bridge ?: return
+                    if (b.syncing || !b.editable || s == null) return
+                    val hasComposing = BaseInputConnection.getComposingSpanStart(s) >= 0
+                    if (hasComposing) {
+                        if (!b.composingActive) {
+                            b.composingActive = true
+                            b.compositionBaseText = b.lastSubmittedText
+                        }
+                        return
+                    }
+                    if (b.composingActive) {
+                        commitFinishedCompositionIfNeeded()
+                        return
+                    }
+                    submitDiffFrom(b.lastSubmittedText, s.toString())
+                }
+            },
+        )
+    }
+
+    fun installSpanWatcher() {
+        val editable = text ?: return
+        editable.removeSpan(spanWatcher)
+        editable.setSpan(spanWatcher, 0, editable.length, Spannable.SPAN_INCLUSIVE_INCLUSIVE)
+    }
+
+    override fun onCreateInputConnection(outAttrs: EditorInfo): InputConnection? {
+        val base = super.onCreateInputConnection(outAttrs) ?: return null
+        return object : InputConnectionWrapper(base, true) {
+            override fun finishComposingText(): Boolean {
+                val res = super.finishComposingText()
+                commitFinishedCompositionIfNeeded()
+                return res
+            }
+
+            override fun commitText(text: CharSequence?, newCursorPosition: Int): Boolean {
+                val res = super.commitText(text, newCursorPosition)
+                val curr = getText()
+                if (curr != null && BaseInputConnection.getComposingSpanStart(curr) < 0 && bridge?.composingActive == true) {
+                    commitFinishedCompositionIfNeeded()
+                }
+                return res
+            }
+        }
+    }
+
+    override fun onSelectionChanged(selStart: Int, selEnd: Int) {
+        super.onSelectionChanged(selStart, selEnd)
+        val b = bridge ?: return
+        val curr = text
+        if (b.composingActive && curr != null && BaseInputConnection.getComposingSpanStart(curr) < 0) {
+            commitFinishedCompositionIfNeeded()
+        }
+        if (!b.syncing) {
+            b.onSelectionChanged(selStart.coerceAtLeast(0), selEnd.coerceAtLeast(0))
+        }
+    }
+
+    override fun onFocusChanged(focused: Boolean, direction: Int, previouslyFocusedRect: Rect?) {
+        super.onFocusChanged(focused, direction, previouslyFocusedRect)
+        if (!focused && bridge?.composingActive == true) {
+            commitFinishedCompositionIfNeeded()
+        }
+    }
+
+    private fun commitFinishedCompositionIfNeeded() {
+        val b = bridge ?: return
+        if (!b.composingActive) return
+        b.composingActive = false
+        val curr = text?.toString().orEmpty()
+        val base = b.compositionBaseText
+        if (b.editable && curr != base) {
+            submitDiffFrom(base, curr)
+        }
+        // Apply any remote snapshot that arrived while IME composition was active (A9).
+        val pendingStyled = b.pendingStyledSnapshot
+        val pendingText = b.pendingDisplayText
+        if (pendingStyled != null && pendingText != null) {
+            b.pendingStyledSnapshot = null
+            b.pendingDisplayText = null
+            applyAuthoritativeSnapshot(pendingStyled, pendingText, b.pendingRevision, b.pendingResyncNonce)
+        }
+    }
+
+    private fun submitDiffFrom(prev: String, curr: String) {
+        val b = bridge ?: return
+        if (curr == prev) return
+        var prefix = 0
+        val minLen = minOf(prev.length, curr.length)
+        while (prefix < minLen && prev[prefix] == curr[prefix]) prefix++
+        var prevEnd = prev.length
+        var currEnd = curr.length
+        while (prevEnd > prefix && currEnd > prefix && prev[prevEnd - 1] == curr[currEnd - 1]) {
+            prevEnd--
+            currEnd--
+        }
+        b.lastSubmittedText = curr
+        b.onTextEdit(prefix, prevEnd, curr.substring(prefix, currEnd))
+    }
+
+    fun applyAuthoritativeSnapshot(
+        styled: SpannableStringBuilder,
+        displayText: String,
+        revision: ULong,
+        resyncNonce: Long,
+    ) {
+        val b = bridge ?: return
+        val currentEditable = text
+        val currentStr = currentEditable?.toString().orEmpty()
+        val savedStart = selectionStart.coerceAtLeast(0)
+        val savedEnd = selectionEnd.coerceAtLeast(0)
+        b.syncing = true
+        if (currentEditable != null && currentStr == displayText) {
+            // Preserve exact caret & IME session on formatting-only or confirmed local edits (A3)!
+            val oldSpans = currentEditable.getSpans(0, currentEditable.length, Any::class.java)
+            for (sp in oldSpans) {
+                val flags = currentEditable.getSpanFlags(sp)
+                val isSystemOrComposing = (flags and Spannable.SPAN_COMPOSING) != 0 || sp === spanWatcher
+                if (!isSystemOrComposing && (sp is android.text.style.CharacterStyle ||
+                        sp is android.text.style.ParagraphStyle)
+                ) {
+                    currentEditable.removeSpan(sp)
+                }
+            }
+            for (sp in styled.getSpans(0, styled.length, Any::class.java)) {
+                val st = styled.getSpanStart(sp)
+                val en = styled.getSpanEnd(sp)
+                val fl = styled.getSpanFlags(sp)
+                if (st in 0..currentEditable.length && en in st..currentEditable.length) {
+                    currentEditable.setSpan(sp, st, en, fl)
+                }
+            }
+        } else {
+            val mappedStart = remapCaretOffset(currentStr, displayText, savedStart)
+            val mappedEnd = remapCaretOffset(currentStr, displayText, savedEnd)
+            setText(styled)
+            val maxLen = text?.length ?: 0
+            setSelection(mappedStart.coerceIn(0, maxLen), mappedEnd.coerceIn(0, maxLen))
+        }
+        installSpanWatcher()
+        b.lastSubmittedText = displayText
+        b.appliedRevision = revision
+        b.appliedResyncNonce = resyncNonce
+        b.syncing = false
+        invalidate()
+    }
+
+    override fun dispatchDraw(canvas: Canvas) {
+        super.dispatchDraw(canvas)
+        val b = bridge ?: return
+        val textLayout = layout ?: return
+        val totalLen = text?.length ?: 0
+        if (totalLen <= 0) return
+
+        // Android Visual QA #1: Draw pixel-exact inline remote collaborator caret + high-contrast name pill!
+        for (peer in b.collaborators) {
+            val head = peer.selection?.head ?: continue
+            val offset = head.offset.toInt().coerceIn(0, totalLen)
+            val line = textLayout.getLineForOffset(offset)
+            val x = (paddingLeft + textLayout.getPrimaryHorizontal(offset))
+                .coerceIn(paddingLeft.toFloat(), (width - paddingRight - 2 * density).coerceAtLeast(paddingLeft.toFloat()))
+            val lineTop = (paddingTop + textLayout.getLineTop(line)).toFloat()
+            val lineBottom = (paddingTop + textLayout.getLineBottom(line)).toFloat()
+            val caretHeight = (lineBottom - lineTop).coerceAtLeast(18f * density)
+            val peerColor = parseHexColorOrDefault(peer.color, b.palette.accent).toArgb()
+
+            caretPaint.color = peerColor
+            val barWidth = 2f * density
+            canvas.drawRect(x, lineTop, x + barWidth, lineTop + caretHeight, caretPaint)
+
+            val label = peer.name.trim()
+            if (label.isNotEmpty()) {
+                val padH = 5f * density
+                val pillHeight = 17f * density
+                val textW = pillTextPaint.measureText(label)
+                val pillW = textW + padH * 2f
+                val maxPillLeft = (width - paddingRight - pillW).coerceAtLeast(0f)
+                val pillLeft = x.coerceIn(0f, maxPillLeft)
+                val pillTop = if (lineTop >= pillHeight + 2f * density) {
+                    lineTop - pillHeight - 1f * density
+                } else {
+                    lineBottom + 2f * density
+                }
+                pillPaint.color = peerColor
+                val rect = RectF(pillLeft, pillTop, pillLeft + pillW, pillTop + pillHeight)
+                canvas.drawRoundRect(rect, 3f * density, 3f * density, pillPaint)
+                val fm = pillTextPaint.fontMetrics
+                val baseline = pillTop + (pillHeight - (fm.descent - fm.ascent)) / 2f - fm.ascent
+                canvas.drawText(label, pillLeft + padH, baseline, pillTextPaint)
+            }
+        }
+    }
+}
+
 @Composable
 private fun NativeFlowMirrorEditText(
     flow: MemoFlow,
     revision: ULong,
+    resyncNonce: Long,
     editable: Boolean,
+    isTablet: Boolean,
     palette: ClarityPalette,
+    collaborators: List<Collaborator>,
     onSelectionChanged: (Int, Int) -> Unit,
-    onReplace: (Int, Int, String) -> Unit,
+    onTextEdit: (Int, Int, String) -> Unit,
 ) {
-    val styled = remember(flow, revision, palette) {
-        buildSpannableFromFlow(flow, palette)
+    val density = LocalDensity.current.density
+    val displayText = remember(flow.text) { stripTrailingNewlineForDisplay(flow.text) }
+    val styled = remember(flow, revision, palette, isTablet, density) {
+        buildSpannableFromFlow(flow, palette, density = density, isTablet = isTablet)
     }
-    var syncing by remember { mutableStateOf(false) }
-    var lastSyncedText by remember { mutableStateOf(flow.text) }
+    val bridge = remember {
+        FlowEditBridgeState(
+            editable = editable,
+            palette = palette,
+            collaborators = collaborators,
+            onSelectionChanged = onSelectionChanged,
+            onTextEdit = onTextEdit,
+        )
+    }
 
     AndroidView(
         factory = { ctx ->
-            object : EditText(ctx) {
-                override fun onSelectionChanged(selStart: Int, selEnd: Int) {
-                    super.onSelectionChanged(selStart, selEnd)
-                    if (!syncing) {
-                        onSelectionChanged(selStart.coerceAtLeast(0), selEnd.coerceAtLeast(0))
-                    }
-                }
-            }.apply {
-                background = null
-                gravity = Gravity.TOP or Gravity.START
-                setPadding(0, 0, 0, 0)
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
-                setLineSpacing(0f, 1.45f)
+            FlowMirrorEditText(ctx).apply {
+                this.bridge = bridge
                 setTextColor(palette.textPrimary.toArgb())
-                inputType = EditorInfo.TYPE_CLASS_TEXT or
-                    EditorInfo.TYPE_TEXT_FLAG_MULTI_LINE or
-                    EditorInfo.TYPE_TEXT_FLAG_CAP_SENTENCES
                 isFocusable = editable
                 isFocusableInTouchMode = editable
                 isCursorVisible = editable
-                syncing = true
-                setText(styled)
-                lastSyncedText = flow.text
-                syncing = false
-
-                addTextChangedListener(
-                    object : TextWatcher {
-                        override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
-                        override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
-                        override fun afterTextChanged(s: Editable?) {
-                            if (syncing || !editable || s == null) return
-                            // Defer remote/local diff submission while IME composition span is active.
-                            val hasComposing = android.view.inputmethod.BaseInputConnection.getComposingSpanStart(s) >= 0
-                            if (hasComposing) return
-                            val curr = s.toString()
-                            val prev = lastSyncedText
-                            if (curr == prev) return
-                            var prefix = 0
-                            val minLen = minOf(prev.length, curr.length)
-                            while (prefix < minLen && prev[prefix] == curr[prefix]) prefix++
-                            var prevEnd = prev.length
-                            var currEnd = curr.length
-                            while (prevEnd > prefix && currEnd > prefix && prev[prevEnd - 1] == curr[currEnd - 1]) {
-                                prevEnd--
-                                currEnd--
-                            }
-                            lastSyncedText = curr
-                            onReplace(prefix, prevEnd, curr.substring(prefix, currEnd))
-                        }
-                    },
-                )
+                applyAuthoritativeSnapshot(styled, displayText, revision, resyncNonce)
+                bridge.appliedPalette = palette
             }
         },
         update = { editText ->
+            // A2: Always refresh mutable bridge fields so Loading -> Live transitions become editable immediately!
+            bridge.editable = editable
+            bridge.palette = palette
+            bridge.collaborators = collaborators
+            bridge.onSelectionChanged = onSelectionChanged
+            bridge.onTextEdit = onTextEdit
+
             editText.isFocusable = editable
             editText.isFocusableInTouchMode = editable
             editText.isCursorVisible = editable
             editText.setTextColor(palette.textPrimary.toArgb())
-            val composing = editText.text?.let {
-                android.view.inputmethod.BaseInputConnection.getComposingSpanStart(it) >= 0
-            } ?: false
-            if (!composing && (editText.text?.toString() != flow.text || lastSyncedText != flow.text)) {
-                val savedStart = editText.selectionStart.coerceAtLeast(0)
-                val savedEnd = editText.selectionEnd.coerceAtLeast(0)
-                syncing = true
-                editText.setText(styled)
-                val maxLen = editText.text?.length ?: 0
-                editText.setSelection(savedStart.coerceAtMost(maxLen), savedEnd.coerceAtMost(maxLen))
-                lastSyncedText = flow.text
-                syncing = false
+
+            val composing = editText.text?.let { BaseInputConnection.getComposingSpanStart(it) >= 0 } ?: false
+            val needsSync = revision != bridge.appliedRevision ||
+                resyncNonce != bridge.appliedResyncNonce ||
+                palette != bridge.appliedPalette
+
+            if (needsSync) {
+                if (composing) {
+                    // A9: Defer remote snapshot until IME composition finishes so composed text isn't clobbered.
+                    bridge.pendingStyledSnapshot = styled
+                    bridge.pendingDisplayText = displayText
+                    bridge.pendingRevision = revision
+                    bridge.pendingResyncNonce = resyncNonce
+                } else {
+                    editText.applyAuthoritativeSnapshot(styled, displayText, revision, resyncNonce)
+                    bridge.appliedPalette = palette
+                }
+            } else {
+                editText.invalidate()
             }
         },
         modifier = Modifier.fillMaxWidth(),
     )
 }
 
-internal fun buildSpannableFromFlow(flow: MemoFlow, palette: ClarityPalette): SpannableStringBuilder {
-    val sb = SpannableStringBuilder(flow.text)
+internal fun buildSpannableFromFlow(
+    flow: MemoFlow,
+    palette: ClarityPalette,
+    density: Float = 2.75f,
+    isTablet: Boolean = false,
+): SpannableStringBuilder {
+    // A7: Strip Rust's single synthetic trailing `\n` (`flow.rs:243`) for UI display.
+    val displayText = stripTrailingNewlineForDisplay(flow.text)
+    val sb = SpannableStringBuilder(displayText)
     val len = sb.length
     val primaryArgb = palette.textPrimary.toArgb()
     val secondaryArgb = palette.textSecondary.toArgb()
+    val tertiaryArgb = palette.textTertiary.toArgb()
     val accentArgb = palette.accent.toArgb()
     val raisedArgb = palette.surfaceRaised.toArgb()
+    val sepArgb = palette.separator.toArgb()
     val highlightArgb = palette.warning.copy(alpha = 0.28f).toArgb()
+
+    fun dpPx(dp: Float): Int = (dp * density + 0.5f).toInt()
 
     for (p in flow.paragraphs) {
         val pStart = p.start.toInt().coerceIn(0, len)
@@ -950,21 +1275,71 @@ internal fun buildSpannableFromFlow(flow: MemoFlow, palette: ClarityPalette): Sp
         if (pEnd > pStart) {
             when (p.kind) {
                 MemoNodeKind.HEADING -> {
-                    val spSize = when (p.attributes.level?.toInt() ?: 1) {
-                        1 -> 24
-                        2 -> 20
-                        3 -> 18
-                        else -> 16
+                    val lvl = p.attributes.level?.toInt() ?: 1
+                    val spSize = when (lvl) {
+                        1 -> if (isTablet) 24 else 26
+                        2 -> if (isTablet) 19 else 20
+                        3 -> if (isTablet) 16 else 18
+                        else -> if (isTablet) 15 else 16
                     }
                     sb.setSpan(AbsoluteSizeSpan(spSize, true), pStart, pEnd, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
                     sb.setSpan(StyleSpan(Typeface.BOLD), pStart, pEnd, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
+                    val (topSpace, bottomSpace, minLinePx) = when (lvl) {
+                        // Generous clearance below H1 so inline remote caret pill on paragraph 1 never overlaps H1.
+                        1 -> Triple(dpPx(2f), dpPx(18f), dpPx(if (isTablet) 30f else 34f))
+                        2 -> Triple(dpPx(16f), dpPx(4f), dpPx(24f))
+                        3 -> Triple(dpPx(12f), dpPx(4f), dpPx(22f))
+                        else -> Triple(dpPx(10f), dpPx(3f), dpPx(20f))
+                    }
+                    sb.setSpan(
+                        BlockVerticalSpacingSpan(pStart, pEnd, topSpace, bottomSpace, minLinePx),
+                        pStart,
+                        pEnd,
+                        Spannable.SPAN_EXCLUSIVE_EXCLUSIVE,
+                    )
                 }
                 MemoNodeKind.CODE_BLOCK -> {
                     sb.setSpan(TypefaceSpan("monospace"), pStart, pEnd, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
-                    sb.setSpan(AbsoluteSizeSpan(14, true), pStart, pEnd, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
-                    sb.setSpan(BackgroundColorSpan(raisedArgb), pStart, pEnd, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
+                    sb.setSpan(AbsoluteSizeSpan(13, true), pStart, pEnd, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
+                    sb.setSpan(LeadingMarginSpan.Standard(dpPx(12f)), pStart, pEnd, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
+                    sb.setSpan(
+                        CodeBlockBoxSpan(
+                            spanStart = pStart,
+                            spanEnd = pEnd,
+                            fillColor = raisedArgb,
+                            borderColor = sepArgb,
+                            radiusPx = dpPx(6f).toFloat(),
+                            padVPx = dpPx(6f),
+                        ),
+                        pStart,
+                        pEnd,
+                        Spannable.SPAN_EXCLUSIVE_EXCLUSIVE,
+                    )
+                    sb.setSpan(
+                        BlockVerticalSpacingSpan(pStart, pEnd, dpPx(10f), dpPx(10f), dpPx(20f)),
+                        pStart,
+                        pEnd,
+                        Spannable.SPAN_EXCLUSIVE_EXCLUSIVE,
+                    )
                 }
-                else -> {}
+                else -> {
+                    val topSp = when {
+                        p.quoteDepth > 0u -> dpPx(8f)
+                        p.list.isNotEmpty() -> dpPx(2f)
+                        else -> dpPx(2f)
+                    }
+                    val botSp = when {
+                        p.quoteDepth > 0u -> dpPx(8f)
+                        p.list.isNotEmpty() -> dpPx(3f)
+                        else -> dpPx(4f)
+                    }
+                    sb.setSpan(
+                        BlockVerticalSpacingSpan(pStart, pEnd, topSp, botSp, dpPx(22f)),
+                        pStart,
+                        pEnd,
+                        Spannable.SPAN_EXCLUSIVE_EXCLUSIVE,
+                    )
+                }
             }
             if (p.list.isNotEmpty()) {
                 val deepest = p.list.last()
@@ -975,17 +1350,24 @@ internal fun buildSpannableFromFlow(flow: MemoFlow, palette: ClarityPalette): Sp
                 } else {
                     "\u2022"
                 }
-                val indentPx = 40 * p.list.size
+                val indentPx = dpPx(20f) * p.list.size
                 sb.setSpan(
-                    ListMarkerSpan(indentPx = indentPx, marker = marker, color = secondaryArgb),
+                    ListMarkerSpan(indentPx = indentPx, marker = marker, color = secondaryArgb, density = density),
                     pStart,
                     pEnd,
                     Spannable.SPAN_EXCLUSIVE_EXCLUSIVE,
                 )
             }
             if (p.quoteDepth > 0u) {
+                // Clarity timeline quote bar: 3 dp wide in textTertiary, continuous across wrapped lines
                 sb.setSpan(
-                    QuoteBarSpan(stripeWidthPx = 6, gapWidthPx = 18, color = accentArgb),
+                    QuoteBarSpan(
+                        spanStart = pStart,
+                        spanEnd = pEnd,
+                        stripeWidthPx = dpPx(3f),
+                        gapWidthPx = dpPx(12f),
+                        color = tertiaryArgb,
+                    ),
                     pStart,
                     pEnd,
                     Spannable.SPAN_EXCLUSIVE_EXCLUSIVE,
@@ -1028,6 +1410,7 @@ internal fun buildSpannableFromFlow(flow: MemoFlow, palette: ClarityPalette): Sp
 private fun MemoTableSegmentView(
     table: MemoSegment.Table,
     editable: Boolean,
+    resyncNonce: Long,
     onCellChanged: (Int, Int, String) -> Unit,
 ) {
     val colors = ClarityTheme.colors
@@ -1060,7 +1443,14 @@ private fun MemoTableSegmentView(
                         )
                     }
                     val cellFlatIndex = table.cells.indexOf(cell)
-                    var cellText by remember(cell.flow.text) { mutableStateOf(cell.flow.text) }
+                    // A11: Strip trailing `\n` from cell text and guard IME composition with TextFieldValue.
+                    val displayCellText = remember(cell.flow.text) { stripTrailingNewlineForDisplay(cell.flow.text) }
+                    var cellValue by remember(displayCellText, resyncNonce) {
+                        mutableStateOf(TextFieldValue(displayCellText))
+                    }
+                    var lastSubmitted by remember(displayCellText, resyncNonce) {
+                        mutableStateOf(displayCellText)
+                    }
                     val cellMod = if (useEqualWeights) {
                         Modifier.weight(1f).fillMaxHeight()
                     } else {
@@ -1073,12 +1463,16 @@ private fun MemoTableSegmentView(
                     ) {
                         if (editable) {
                             BasicTextField(
-                                value = cellText,
+                                value = cellValue,
                                 onValueChange = { next ->
-                                    val prevLen = cellText.length
-                                    cellText = next
-                                    if (cellFlatIndex >= 0) {
-                                        onCellChanged(cellFlatIndex, prevLen, next)
+                                    cellValue = next
+                                    if (next.composition == null) {
+                                        val clean = next.text.replace("\r\n", " ").replace('\n', ' ').replace('\r', ' ')
+                                        if (clean != lastSubmitted && cellFlatIndex >= 0) {
+                                            val origLen = lastSubmitted.length
+                                            lastSubmitted = clean
+                                            onCellChanged(cellFlatIndex, origLen, clean)
+                                        }
                                     }
                                 },
                                 textStyle = type.docBody.copy(
@@ -1090,7 +1484,7 @@ private fun MemoTableSegmentView(
                             )
                         } else {
                             Text(
-                                text = cellText,
+                                text = displayCellText,
                                 style = type.docBody.copy(
                                     fontWeight = if (cell.header) FontWeight.SemiBold else FontWeight.Normal,
                                 ),
@@ -1104,10 +1498,103 @@ private fun MemoTableSegmentView(
     }
 }
 
+private class BlockVerticalSpacingSpan(
+    private val spanStart: Int,
+    private val spanEnd: Int,
+    private val topPx: Int,
+    private val bottomPx: Int,
+    private val minLineHeightPx: Int,
+) : LineHeightSpan {
+    override fun chooseHeight(
+        text: CharSequence,
+        start: Int,
+        end: Int,
+        spanstartv: Int,
+        lineHeight: Int,
+        fm: Paint.FontMetricsInt,
+    ) {
+        val currentHeight = fm.descent - fm.ascent
+        if (currentHeight < minLineHeightPx) {
+            val extra = minLineHeightPx - currentHeight
+            val half = extra / 2
+            fm.ascent -= half
+            fm.top -= half
+            fm.descent += (extra - half)
+            fm.bottom += (extra - half)
+        }
+        if (start <= spanStart && topPx > 0) {
+            fm.ascent -= topPx
+            fm.top -= topPx
+        }
+        if (end >= spanEnd && bottomPx > 0) {
+            fm.descent += bottomPx
+            fm.bottom += bottomPx
+        }
+    }
+}
+
+private class CodeBlockBoxSpan(
+    private val spanStart: Int,
+    private val spanEnd: Int,
+    private val fillColor: Int,
+    private val borderColor: Int,
+    private val radiusPx: Float,
+    private val padVPx: Int,
+) : LineBackgroundSpan {
+    override fun drawBackground(
+        canvas: Canvas,
+        paint: Paint,
+        left: Int,
+        right: Int,
+        top: Int,
+        baseline: Int,
+        bottom: Int,
+        text: CharSequence,
+        start: Int,
+        end: Int,
+        lineNumber: Int,
+    ) {
+        val prevColor = paint.color
+        val prevStyle = paint.style
+        val prevStroke = paint.strokeWidth
+        val isFirst = start <= spanStart
+        val isLast = end >= spanEnd
+        val boxTop = if (isFirst) (top + padVPx / 2).toFloat() else top.toFloat()
+        val boxBottom = if (isLast) (bottom - padVPx / 2).toFloat() else bottom.toFloat()
+        val l = left.toFloat()
+        val r = right.toFloat()
+
+        paint.style = Paint.Style.FILL
+        paint.color = fillColor
+        if (isFirst && isLast) {
+            val rect = RectF(l, boxTop, r, boxBottom)
+            canvas.drawRoundRect(rect, radiusPx, radiusPx, paint)
+            paint.style = Paint.Style.STROKE
+            paint.strokeWidth = 1.5f
+            paint.color = borderColor
+            canvas.drawRoundRect(rect, radiusPx, radiusPx, paint)
+        } else {
+            // Seamless multi-line code block fill with outer border only (no internal line divider)
+            canvas.drawRect(l, boxTop, r, boxBottom, paint)
+            paint.style = Paint.Style.STROKE
+            paint.strokeWidth = 1.5f
+            paint.color = borderColor
+            canvas.drawLine(l, boxTop, l, boxBottom, paint)
+            canvas.drawLine(r, boxTop, r, boxBottom, paint)
+            if (isFirst) canvas.drawLine(l, boxTop, r, boxTop, paint)
+            if (isLast) canvas.drawLine(l, boxBottom, r, boxBottom, paint)
+        }
+        paint.color = prevColor
+        paint.style = prevStyle
+        paint.strokeWidth = prevStroke
+    }
+}
+
 private class ListMarkerSpan(
     private val indentPx: Int,
     private val marker: String,
     private val color: Int,
+    private val density: Float,
 ) : LeadingMarginSpan {
     override fun getLeadingMargin(first: Boolean): Int = indentPx
 
@@ -1125,12 +1612,12 @@ private class ListMarkerSpan(
         first: Boolean,
         layout: Layout?,
     ) {
-        if (!first) return
+        if (!first || marker.isEmpty()) return
         val prevColor = p.color
         val prevStyle = p.style
         p.color = color
         p.style = Paint.Style.FILL
-        val drawX = x + dir * (indentPx - 28).coerceAtLeast(8)
+        val drawX = x + dir * (indentPx - (16f * density).toInt()).coerceAtLeast((4f * density).toInt())
         c.drawText(marker, drawX.toFloat(), baseline.toFloat(), p)
         p.color = prevColor
         p.style = prevStyle
@@ -1138,6 +1625,8 @@ private class ListMarkerSpan(
 }
 
 private class QuoteBarSpan(
+    private val spanStart: Int,
+    private val spanEnd: Int,
     private val stripeWidthPx: Int,
     private val gapWidthPx: Int,
     private val color: Int,
@@ -1162,11 +1651,13 @@ private class QuoteBarSpan(
         val prevStyle = p.style
         p.color = color
         p.style = Paint.Style.FILL
+        val barTop = if (start <= spanStart) (baseline + p.fontMetricsInt.ascent).toFloat() else top.toFloat()
+        val barBottom = if (end >= spanEnd) (baseline + p.fontMetricsInt.descent).toFloat() else bottom.toFloat()
         c.drawRect(
             x.toFloat(),
-            top.toFloat(),
+            barTop,
             (x + dir * stripeWidthPx).toFloat(),
-            bottom.toFloat(),
+            barBottom.coerceAtLeast(barTop + 12f),
             p,
         )
         p.color = prevColor
@@ -1185,21 +1676,21 @@ private fun MemoStatusPill(
         memo.closingBlocked || memo.status.banner == CollabBanner.DOCUMENT_DELETED || memo.status.banner == CollabBanner.UNAVAILABLE ->
             Triple(ClarityIcon.StatusAlert, ClarityStrings.docStatusProblem, colors.danger)
         memo.status.viewOnly || memo.status.banner == CollabBanner.SINGLE_EDITOR || memo.status.banner == CollabBanner.NO_EDIT_PERMISSION ->
-            Triple(ClarityIcon.DocViewOnly, ClarityStrings.docStatusViewOnly, colors.textTertiary)
+            Triple(ClarityIcon.DocViewOnly, ClarityStrings.docStatusViewOnly, colors.textSecondary)
         memo.status.phase == CollabPhase.OFFLINE ->
             Triple(ClarityIcon.DocOffline, ClarityStrings.docStatusOffline, colors.warning)
         memo.status.save == CollabSaveState.DELAYED ->
             Triple(ClarityIcon.DocSaveDelayed, ClarityStrings.docStatusSaveDelayed, colors.warning)
         memo.status.save == CollabSaveState.SAVING ->
-            Triple(ClarityIcon.DocSaving, ClarityStrings.docStatusSaving, colors.textTertiary)
+            Triple(ClarityIcon.DocSaving, ClarityStrings.docStatusSaving, colors.textSecondary)
         memo.status.phase == CollabPhase.CONNECTING ->
-            Triple(ClarityIcon.StatusRefresh, ClarityStrings.docStatusConnecting, colors.textTertiary)
+            Triple(ClarityIcon.StatusRefresh, ClarityStrings.docStatusConnecting, colors.textSecondary)
         memo.status.phase == CollabPhase.LOADING ->
-            Triple(ClarityIcon.StatusRefresh, ClarityStrings.docStatusLoading, colors.textTertiary)
+            Triple(ClarityIcon.StatusRefresh, ClarityStrings.docStatusLoading, colors.textSecondary)
         memo.status.phase == CollabPhase.RECONNECTING ->
-            Triple(ClarityIcon.StatusRefresh, ClarityStrings.docStatusReconnecting, colors.textTertiary)
+            Triple(ClarityIcon.StatusRefresh, ClarityStrings.docStatusReconnecting, colors.textSecondary)
         else ->
-            Triple(ClarityIcon.DocSaved, ClarityStrings.docStatusSaved, colors.textTertiary)
+            Triple(ClarityIcon.DocSaved, ClarityStrings.docStatusSaved, colors.textSecondary)
     }
 
     Row(

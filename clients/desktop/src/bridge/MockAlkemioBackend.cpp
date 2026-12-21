@@ -1867,7 +1867,12 @@ public:
         m_status.editable = !viewOnly;
         m_status.viewOnly = viewOnly;
         m_status.users = 2;
-        seedInitialBlocks();
+        if (m_docId == QLatin1String("doc-memo-empty")) {
+            m_empty = true;
+            m_hasTable = false;
+        } else {
+            seedInitialBlocks();
+        }
     }
 
     QString sessionId() const override { return m_sessionId; }
@@ -1884,7 +1889,7 @@ public:
         return BackendResult<QVariantMap>::ok(snap);
     }
 
-    BackendResult<Unit> replace(quint64 /*revision*/,
+    BackendResult<Unit> replace(quint64 revision,
                                 int segment,
                                 int cell,
                                 int anchorOffset,
@@ -1893,23 +1898,78 @@ public:
         if (!m_status.editable) {
             return BackendResult<Unit>::err(BackendError{ErrorKind::Forbidden, QStringLiteral("read-only"), 0});
         }
-        pushUndo();
-        if (segment == 0 && cell < 0) {
-            const int lo = qBound(0, qMin(anchorOffset, headOffset), m_flowText.size());
-            const int hi = qBound(lo, qMax(anchorOffset, headOffset), m_flowText.size());
-            m_flowText.replace(lo, hi - lo, text);
-            rebuildParagraphsFromText();
-        } else if (segment == 1 && cell >= 0 && cell < m_tableCells.size()) {
-            QString &cellText = m_tableCells[cell];
-            const int lo = qBound(0, qMin(anchorOffset, headOffset), cellText.size());
-            const int hi = qBound(lo, qMax(anchorOffset, headOffset), cellText.size());
-            cellText.replace(lo, hi - lo, text);
+        if (revision != m_revision) {
+            return BackendResult<Unit>::err(BackendError{ErrorKind::Unavailable, QStringLiteral("stale memo revision"), 0});
         }
-        bumpRevision();
-        return BackendResult<Unit>::ok(Unit{});
+        if (text.contains(QLatin1Char('\r')) || text.contains(QChar(0xFFFC))) {
+            return BackendResult<Unit>::err(BackendError{ErrorKind::InvalidArgument, QStringLiteral("memo line breaks require a structural edit"), 0});
+        }
+        const int lo = qMin(anchorOffset, headOffset);
+        const int hi = qMax(anchorOffset, headOffset);
+
+        if (m_empty) {
+            if (segment != 0 || cell >= 0 || lo != 0 || hi != 0) {
+                return BackendResult<Unit>::err(BackendError{ErrorKind::InvalidArgument, QStringLiteral("memo edit range must be within one editable paragraph"), 0});
+            }
+            if (text.contains(QLatin1Char('\n')) || text.contains(QChar(0x2028))) {
+                return BackendResult<Unit>::err(BackendError{ErrorKind::InvalidArgument, QStringLiteral("memo line breaks require a structural edit"), 0});
+            }
+            pushUndo();
+            m_empty = false;
+            m_flowText = text;
+            rebuildParagraphsFromText();
+            bumpRevision();
+            return BackendResult<Unit>::ok(Unit{});
+        }
+
+        if (segment == 0 && cell < 0) {
+            // Match Rust memo.rs: range must lie within ONE paragraph [p.start, p.end] and
+            // line breaks are forbidden outside codeBlock.
+            int targetIdx = -1;
+            for (int i = 0; i < m_paragraphs.size(); ++i) {
+                const QVariantMap p = m_paragraphs.at(i).toMap();
+                const int pStart = p.value(QStringLiteral("start")).toInt();
+                const int pEnd = p.value(QStringLiteral("end")).toInt();
+                if (lo >= pStart && hi <= pEnd) {
+                    targetIdx = i;
+                    break;
+                }
+            }
+            if (targetIdx < 0) {
+                return BackendResult<Unit>::err(BackendError{ErrorKind::InvalidArgument, QStringLiteral("memo edit range must be within one editable paragraph"), 0});
+            }
+            const QString kind = m_paragraphs.at(targetIdx).toMap().value(QStringLiteral("kind")).toString();
+            if (kind != QLatin1String("codeBlock") &&
+                (text.contains(QLatin1Char('\n')) || text.contains(QChar(0x2028)))) {
+                return BackendResult<Unit>::err(BackendError{ErrorKind::InvalidArgument, QStringLiteral("memo line breaks require a structural edit"), 0});
+            }
+            pushUndo();
+            QString normalized = text;
+            if (kind == QLatin1String("codeBlock")) {
+                normalized.replace(QLatin1Char('\n'), QChar(0x2028));
+            }
+            m_flowText.replace(lo, hi - lo, normalized);
+            rebuildParagraphsFromText();
+            bumpRevision();
+            return BackendResult<Unit>::ok(Unit{});
+        }
+        if (segment == 1 && cell >= 0 && cell < m_tableCells.size()) {
+            QString &cellText = m_tableCells[cell];
+            if (lo < 0 || hi > cellText.size()) {
+                return BackendResult<Unit>::err(BackendError{ErrorKind::InvalidArgument, QStringLiteral("memo edit range must be within one editable paragraph"), 0});
+            }
+            if (text.contains(QLatin1Char('\n')) || text.contains(QChar(0x2028))) {
+                return BackendResult<Unit>::err(BackendError{ErrorKind::InvalidArgument, QStringLiteral("memo line breaks require a structural edit"), 0});
+            }
+            pushUndo();
+            cellText.replace(lo, hi - lo, text);
+            bumpRevision();
+            return BackendResult<Unit>::ok(Unit{});
+        }
+        return BackendResult<Unit>::err(BackendError{ErrorKind::InvalidArgument, QStringLiteral("invalid memo target"), 0});
     }
 
-    BackendResult<Unit> format(quint64 /*revision*/,
+    BackendResult<Unit> format(quint64 revision,
                                int /*segment*/,
                                int /*cell*/,
                                int /*anchorOffset*/,
@@ -1920,51 +1980,125 @@ public:
         if (!m_status.editable) {
             return BackendResult<Unit>::err(BackendError{ErrorKind::Forbidden, QStringLiteral("read-only"), 0});
         }
+        if (revision != m_revision) {
+            return BackendResult<Unit>::err(BackendError{ErrorKind::Unavailable, QStringLiteral("stale memo revision"), 0});
+        }
         pushUndo();
         bumpRevision();
         return BackendResult<Unit>::ok(Unit{});
     }
 
     BackendResult<Unit> split(quint64 revision, int segment, int cell, int offset) override {
-        return replace(revision, segment, cell, offset, offset, QStringLiteral("\n"));
+        if (!m_status.editable) {
+            return BackendResult<Unit>::err(BackendError{ErrorKind::Forbidden, QStringLiteral("read-only"), 0});
+        }
+        if (revision != m_revision) {
+            return BackendResult<Unit>::err(BackendError{ErrorKind::Unavailable, QStringLiteral("stale memo revision"), 0});
+        }
+        if (m_empty) {
+            pushUndo();
+            m_empty = false;
+            m_flowText = QStringLiteral("\n");
+            rebuildParagraphsFromText();
+            bumpRevision();
+            return BackendResult<Unit>::ok(Unit{});
+        }
+        if (segment == 0 && cell < 0) {
+            if (offset < 0 || offset > m_flowText.size()) {
+                return BackendResult<Unit>::err(BackendError{ErrorKind::InvalidArgument, QStringLiteral("split offset out of range"), 0});
+            }
+            pushUndo();
+            m_flowText.insert(offset, QLatin1Char('\n'));
+            rebuildParagraphsFromText();
+            bumpRevision();
+            return BackendResult<Unit>::ok(Unit{});
+        }
+        return BackendResult<Unit>::err(BackendError{ErrorKind::InvalidArgument, QStringLiteral("invalid split target"), 0});
     }
 
-    BackendResult<Unit> splice(quint64 /*revision*/,
+    BackendResult<Unit> splice(quint64 revision,
                                const QVector<quint32> & /*parent*/,
-                               quint32 /*index*/,
-                               quint32 /*deleteCount*/,
+                               quint32 index,
+                               quint32 deleteCount,
                                const QVariantList &nodes) override {
         if (!m_status.editable) {
             return BackendResult<Unit>::err(BackendError{ErrorKind::Forbidden, QStringLiteral("read-only"), 0});
         }
+        if (revision != m_revision) {
+            return BackendResult<Unit>::err(BackendError{ErrorKind::Unavailable, QStringLiteral("stale memo revision"), 0});
+        }
+        // Enforce schema.rs:330 — ONLY `text` nodes may carry non-empty `runs`.
+        for (const auto &v : nodes) {
+            const QVariantMap nm = v.toMap();
+            const QString kind = nm.value(QStringLiteral("kind")).toString();
+            const QVariantList runs = nm.value(QStringLiteral("runs")).toList();
+            if (kind != QLatin1String("text") && !runs.isEmpty()) {
+                return BackendResult<Unit>::err(BackendError{ErrorKind::InvalidArgument, QStringLiteral("only text nodes carry text runs"), 0});
+            }
+        }
+
         pushUndo();
+        m_empty = false;
+        QStringList lines = m_flowText.split(QLatin1Char('\n'), Qt::KeepEmptyParts);
+        const int startIdx = qBound(0, static_cast<int>(index), lines.size());
+        const int delCnt = qBound(0, static_cast<int>(deleteCount), lines.size() - startIdx);
+
+        QStringList insertedLines;
+        bool sawTable = false;
+        bool sawDivider = false;
+        QString currentPara;
+        bool inPara = false;
+        auto flushPara = [&]() {
+            if (inPara) {
+                insertedLines.append(currentPara);
+                currentPara.clear();
+                inPara = false;
+            }
+        };
         for (const auto &v : nodes) {
             const QVariantMap nm = v.toMap();
             const QString kind = nm.value(QStringLiteral("kind")).toString();
             if (kind == QLatin1String("table")) {
-                m_hasTable = true;
+                sawTable = true;
             } else if (kind == QLatin1String("divider")) {
-                m_flowText.append(QStringLiteral("\n\uFFFC"));
-                rebuildParagraphsFromText();
-            } else {
-                QString line;
+                sawDivider = true;
+            } else if (kind == QLatin1String("paragraph") || kind == QLatin1String("heading") || kind == QLatin1String("codeBlock")) {
+                flushPara();
+                inPara = true;
+            } else if (kind == QLatin1String("hardBreak")) {
+                if (inPara) currentPara.append(QChar(0x2028));
+            } else if (kind == QLatin1String("text")) {
                 for (const auto &rv : nm.value(QStringLiteral("runs")).toList()) {
-                    line.append(rv.toMap().value(QStringLiteral("text")).toString());
-                }
-                if (!line.isEmpty()) {
-                    if (!m_flowText.isEmpty()) {
-                        m_flowText.append(QLatin1Char('\n'));
-                    }
-                    m_flowText.append(line);
-                    rebuildParagraphsFromText();
+                    currentPara.append(rv.toMap().value(QStringLiteral("text")).toString());
                 }
             }
+        }
+        flushPara();
+
+        if (sawTable) {
+            m_hasTable = true;
+        } else if (sawDivider) {
+            lines.insert(startIdx, QString(QChar(0xFFFC)));
+            m_flowText = lines.join(QLatin1Char('\n'));
+            rebuildParagraphsFromText();
+        } else if (delCnt > 0 || !insertedLines.isEmpty()) {
+            for (int i = 0; i < delCnt; ++i) {
+                lines.removeAt(startIdx);
+            }
+            for (int i = 0; i < insertedLines.size(); ++i) {
+                lines.insert(startIdx + i, insertedLines.at(i));
+            }
+            m_flowText = lines.join(QLatin1Char('\n'));
+            rebuildParagraphsFromText();
         }
         bumpRevision();
         return BackendResult<Unit>::ok(Unit{});
     }
 
-    BackendResult<Unit> undo(quint64 /*revision*/) override {
+    BackendResult<Unit> undo(quint64 revision) override {
+        if (revision != m_revision) {
+            return BackendResult<Unit>::err(BackendError{ErrorKind::Unavailable, QStringLiteral("stale memo revision"), 0});
+        }
         if (m_undoStack.isEmpty()) {
             return BackendResult<Unit>::ok(Unit{});
         }
@@ -1975,7 +2109,10 @@ public:
         return BackendResult<Unit>::ok(Unit{});
     }
 
-    BackendResult<Unit> redo(quint64 /*revision*/) override {
+    BackendResult<Unit> redo(quint64 revision) override {
+        if (revision != m_revision) {
+            return BackendResult<Unit>::err(BackendError{ErrorKind::Unavailable, QStringLiteral("stale memo revision"), 0});
+        }
         if (m_redoStack.isEmpty()) {
             return BackendResult<Unit>::ok(Unit{});
         }
@@ -2019,6 +2156,19 @@ public:
         m_status.phase = QStringLiteral("closed");
         m_status.hasUnsavedEdits = false;
         return BackendResult<Unit>::ok(Unit{});
+    }
+
+    void park() override { ++m_parkCount; }
+    int parkCountForTest() const override { return m_parkCount; }
+    void simulateRemotePrependForTest(const QString &prefix) override {
+        if (m_empty) {
+            m_empty = false;
+            m_flowText = prefix;
+        } else {
+            m_flowText.prepend(prefix);
+        }
+        rebuildParagraphsFromText();
+        ++m_revision;
     }
 
     BackendResult<QString> exportMarkdown() const override {
@@ -2071,9 +2221,14 @@ private:
         const QString p2 = QStringLiteral("Key deliverables");
         const QString p3 = QStringLiteral("Verify contrast ratios across Light, Dark, and High Contrast tokens");
         const QString p4 = QStringLiteral("Confirm live Memo collaboration with zero WebView overhead");
-        const QString p5 = QStringLiteral("Shared decisions stay grounded in real community workflows.");
-        const QString p6 = QStringLiteral("make ci && ctest --preset linux-offscreen-test");
-        m_flowText = QStringList{p0, p1, p2, p3, p4, p5, p6}.join(QLatin1Char('\n'));
+        const QString p5 = QStringLiteral("Rollout sequence");
+        const QString p6 = QStringLiteral("Validate desktop pop-out windows and keyboard scopes");
+        const QString p7 = QStringLiteral("Verify mobile and tablet adaptive reading columns");
+        const QString p8 = QStringLiteral("Capture post-commit Visual QA baselines in Light and Dark");
+        const QString p9 = QStringLiteral("Notes & verification");
+        const QString p10 = QStringLiteral("Shared decisions stay grounded in real community workflows.");
+        const QString p11 = QStringLiteral("make ci && ctest --preset linux-offscreen-test");
+        m_flowText = QStringList{p0, p1, p2, p3, p4, p5, p6, p7, p8, p9, p10, p11}.join(QLatin1Char('\n'));
 
         int pos = 0;
         m_paragraphs.clear();
@@ -2096,8 +2251,16 @@ private:
              {QVariantMap{{QStringLiteral("kind"), QStringLiteral("bulletList")}, {QStringLiteral("index"), 0}, {QStringLiteral("start"), 1}}});
         addP(4, QStringLiteral("paragraph"), p4, {makeMockRun(p4)}, {},
              {QVariantMap{{QStringLiteral("kind"), QStringLiteral("bulletList")}, {QStringLiteral("index"), 1}, {QStringLiteral("start"), 1}}});
-        addP(5, QStringLiteral("paragraph"), p5, {makeMockRun(p5, {makeMockMark(QStringLiteral("italic"))})}, {}, {}, 1);
-        addP(6, QStringLiteral("codeBlock"), p6, {makeMockRun(p6)}, {{QStringLiteral("language"), QStringLiteral("bash")}});
+        addP(5, QStringLiteral("heading"), p5, {makeMockRun(p5)}, {{QStringLiteral("level"), 3}});
+        addP(6, QStringLiteral("paragraph"), p6, {makeMockRun(p6)}, {},
+             {QVariantMap{{QStringLiteral("kind"), QStringLiteral("orderedList")}, {QStringLiteral("index"), 0}, {QStringLiteral("start"), 1}}});
+        addP(7, QStringLiteral("paragraph"), p7, {makeMockRun(p7)}, {},
+             {QVariantMap{{QStringLiteral("kind"), QStringLiteral("orderedList")}, {QStringLiteral("index"), 1}, {QStringLiteral("start"), 1}}});
+        addP(8, QStringLiteral("paragraph"), p8, {makeMockRun(p8)}, {},
+             {QVariantMap{{QStringLiteral("kind"), QStringLiteral("orderedList")}, {QStringLiteral("index"), 2}, {QStringLiteral("start"), 1}}});
+        addP(9, QStringLiteral("heading"), p9, {makeMockRun(p9)}, {{QStringLiteral("level"), 4}});
+        addP(10, QStringLiteral("paragraph"), p10, {makeMockRun(p10, {makeMockMark(QStringLiteral("italic"))})}, {}, {}, 1);
+        addP(11, QStringLiteral("codeBlock"), p11, {makeMockRun(p11)}, {{QStringLiteral("language"), QStringLiteral("bash")}});
 
         m_hasTable = true;
         m_tableCells = {
@@ -2122,8 +2285,12 @@ private:
     }
 
     QVariantList buildSegments() const {
+        if (m_empty) {
+            return {};
+        }
+        // Emit trailing `\n` matching Rust `alkemio-collab::memo::flow::append` (`flow.rs:243`).
         QVariantMap flow;
-        flow.insert(QStringLiteral("text"), m_flowText);
+        flow.insert(QStringLiteral("text"), m_flowText + QLatin1Char('\n'));
         flow.insert(QStringLiteral("paragraphs"), m_paragraphs);
         QVariantMap seg0;
         seg0.insert(QStringLiteral("kind"), QStringLiteral("flow"));
@@ -2137,12 +2304,12 @@ private:
                     const int idx = r * 3 + c;
                     const QString txt = (idx < m_tableCells.size()) ? m_tableCells.at(idx) : QString();
                     QVariantMap cellFlow;
-                    cellFlow.insert(QStringLiteral("text"), txt);
+                    cellFlow.insert(QStringLiteral("text"), txt + QLatin1Char('\n'));
                     cellFlow.insert(QStringLiteral("paragraphs"), QVariantList{
                         makeMockParagraph(0, QStringLiteral("paragraph"), {makeMockRun(txt)}, 0, txt.size())
                     });
                     QVariantMap cm;
-                    cm.insert(QStringLiteral("path"), QVariantList{7, r, c});
+                    cm.insert(QStringLiteral("path"), QVariantList{12, r, c});
                     cm.insert(QStringLiteral("row"), r);
                     cm.insert(QStringLiteral("column"), c);
                     cm.insert(QStringLiteral("header"), r == 0);
@@ -2153,7 +2320,7 @@ private:
             }
             QVariantMap seg1;
             seg1.insert(QStringLiteral("kind"), QStringLiteral("table"));
-            seg1.insert(QStringLiteral("path"), QVariantList{7});
+            seg1.insert(QStringLiteral("path"), QVariantList{12});
             seg1.insert(QStringLiteral("cells"), cells);
             segs.append(seg1);
         }
@@ -2161,15 +2328,16 @@ private:
     }
 
     QVariantList buildCollaborators() const {
+        const int caretOffset = m_flowText.indexOf(QStringLiteral("native"));
         QVariantMap anchor;
         anchor.insert(QStringLiteral("segment"), 0);
         anchor.insert(QStringLiteral("cell"), -1);
-        anchor.insert(QStringLiteral("offset"), qMin(48, m_flowText.size()));
+        anchor.insert(QStringLiteral("offset"), caretOffset >= 0 ? caretOffset : qMin(48, m_flowText.size()));
         QVariantMap col;
         col.insert(QStringLiteral("clientId"), QStringLiteral("4201"));
         col.insert(QStringLiteral("name"), QStringLiteral("Maya Lin"));
-        col.insert(QStringLiteral("color"), QStringLiteral("#2B6CB0"));
-        col.insert(QStringLiteral("hasSelection"), true);
+        col.insert(QStringLiteral("color"), QStringLiteral("#1D70B8"));
+        col.insert(QStringLiteral("hasSelection"), !m_empty);
         col.insert(QStringLiteral("anchor"), anchor);
         col.insert(QStringLiteral("head"), anchor);
         return {col};
@@ -2201,10 +2369,12 @@ private:
     quint64 m_revision = 1;
     QString m_flowText;
     QVariantList m_paragraphs;
+    bool m_empty = false;
     bool m_hasTable = true;
     QStringList m_tableCells;
     QStringList m_undoStack;
     QStringList m_redoStack;
+    int m_parkCount = 0;
 };
 
 } // namespace

@@ -36,7 +36,7 @@ class DocumentActivity : ComponentActivity() {
         val initialTitle = intent?.getStringExtra(EXTRA_DOCUMENT_TITLE)
         val initialUrl = intent?.getStringExtra(EXTRA_DOCUMENT_URL)
         val store = ActiveAlkemioStoreHolder.current
-        if (documentId.isBlank() || store == null) {
+        if (documentId.isBlank() || store == null || !store.isStoreActive) {
             finish()
             return
         }
@@ -106,7 +106,9 @@ class DocumentActivity : ComponentActivity() {
             putExtra(EXTRA_DOCUMENT_ID, documentId)
             putExtra(EXTRA_DOCUMENT_TITLE, title)
             putExtra(EXTRA_DOCUMENT_URL, url)
-            addFlags(Intent.FLAG_ACTIVITY_NEW_DOCUMENT or Intent.FLAG_ACTIVITY_MULTIPLE_TASK)
+            // Omit FLAG_ACTIVITY_MULTIPLE_TASK so android:documentLaunchMode="intoExisting"
+            // reuses the existing Recents task for this exact document URI.
+            addFlags(Intent.FLAG_ACTIVITY_NEW_DOCUMENT)
         }
     }
 }
