@@ -5,8 +5,10 @@
 #include <QColor>
 #include <QDateTime>
 #include <QFile>
+#include <QFileInfo>
 #include <QGuiApplication>
 #include <QImageReader>
+#include <QMimeDatabase>
 #include <QSaveFile>
 #include <QUrl>
 
@@ -148,9 +150,8 @@ void WhiteboardDocumentController::pullFrame(bool forceFull) {
     const auto statusRes = m_session->status();
     if (statusRes.isOk()) {
         m_status = *statusRes.value;
-        m_status.viewOnly = true;
-        m_status.editable = false;
         emit statusChanged();
+        emit uiStateChanged();
     }
 
     const std::optional<quint64> since =
@@ -206,7 +207,8 @@ void WhiteboardDocumentController::applyFrame(const BoardFrameDto &frame) {
         sceneDirty = true;
     }
 
-    if (frame.sceneBounds.has_value() || frame.full) {
+    if (frame.full || frame.sceneBounds.has_value() ||
+        !frame.upserts.isEmpty() || !frame.removes.isEmpty()) {
         m_sceneBounds = frame.sceneBounds;
         sceneDirty = true;
     }
@@ -224,6 +226,21 @@ void WhiteboardDocumentController::applyFrame(const BoardFrameDto &frame) {
     if (frame.rev > m_revision || frame.full) {
         m_revision = frame.rev;
         sceneDirty = true;
+    }
+
+    bool uiDirty = false;
+    if (frame.ui.has_value()) {
+        m_uiState = *frame.ui;
+        uiDirty = true;
+    }
+
+    bool textEditDirty = false;
+    if (frame.textEdit.has_value()) {
+        m_activeTextEdit = frame.textEdit;
+        textEditDirty = true;
+    } else if (m_activeTextEdit.has_value() && (frame.full || frame.ui.has_value())) {
+        m_activeTextEdit.reset();
+        textEditDirty = true;
     }
 
     bool overlayDirty = false;
@@ -275,6 +292,12 @@ void WhiteboardDocumentController::applyFrame(const BoardFrameDto &frame) {
     }
     if (overlayDirty) {
         emit overlayChanged();
+    }
+    if (uiDirty) {
+        emit uiStateChanged();
+    }
+    if (textEditDirty) {
+        emit textEditChanged();
     }
     if (frame.cameraFitRect.has_value() && frame.cameraFitRect->isValid()) {
         emit cameraFitRequested(frame.cameraFitRect->x, frame.cameraFitRect->y,
@@ -385,6 +408,288 @@ QVariantMap WhiteboardDocumentController::activeTimerVariant() const {
         {QStringLiteral("remainingSeconds"), static_cast<int>(secs)},
         {QStringLiteral("formattedText"), fmt},
     };
+}
+
+bool WhiteboardDocumentController::closingBlocked() const {
+    const QString &b = m_status.banner;
+    return b == QLatin1String("editsNotSaved") ||
+           b == QLatin1String("sizeLimit") ||
+           b == QLatin1String("contentRefused") ||
+           b == QLatin1String("accessChangedWithLocalEdits");
+}
+
+bool WhiteboardDocumentController::showStyleInspector() const {
+    if (!editable()) {
+        return false;
+    }
+    if (m_uiState.selectionCount > 0) {
+        return true;
+    }
+    const QString &t = m_uiState.tool;
+    return t == QLatin1String("rectangle") || t == QLatin1String("diamond") ||
+           t == QLatin1String("ellipse") || t == QLatin1String("arrow") ||
+           t == QLatin1String("line") || t == QLatin1String("draw") ||
+           t == QLatin1String("text");
+}
+
+QVariantMap WhiteboardDocumentController::styleValuesVariant() const {
+    const auto &v = m_uiState.style.values;
+    return {
+        {QStringLiteral("strokeColor"), v.strokeColor.value_or(QStringLiteral("#1A1D21"))},
+        {QStringLiteral("backgroundColor"), v.backgroundColor.value_or(QStringLiteral("transparent"))},
+        {QStringLiteral("strokeWidth"), v.strokeWidth.value_or(2.0)},
+        {QStringLiteral("strokeStyle"), v.strokeStyle.value_or(QStringLiteral("solid"))},
+        {QStringLiteral("fillStyle"), v.fillStyle.value_or(QStringLiteral("solid"))},
+        {QStringLiteral("roughness"), v.roughness.value_or(1.0)},
+        {QStringLiteral("rounded"), v.rounded.value_or(true)},
+        {QStringLiteral("opacity"), v.opacity.value_or(1.0)},
+        {QStringLiteral("fontFamily"), static_cast<int>(v.fontFamily.value_or(2))},
+        {QStringLiteral("fontSize"), v.fontSize.value_or(16.0)},
+        {QStringLiteral("textAlign"), v.textAlign.value_or(QStringLiteral("left"))},
+        {QStringLiteral("startArrowhead"), v.startArrowhead.value_or(QStringLiteral("none"))},
+        {QStringLiteral("endArrowhead"), v.endArrowhead.value_or(QStringLiteral("arrow"))},
+        {QStringLiteral("arrowType"), v.arrowType.value_or(QStringLiteral("straight"))},
+    };
+}
+
+QVariantMap WhiteboardDocumentController::activeTextEditVariant() const {
+    if (!m_activeTextEdit.has_value()) {
+        return {};
+    }
+    const auto &te = *m_activeTextEdit;
+    return {
+        {QStringLiteral("elementId"), te.elementId},
+        {QStringLiteral("containerId"), te.containerId},
+        {QStringLiteral("text"), te.text},
+        {QStringLiteral("x"), te.bounds.x},
+        {QStringLiteral("y"), te.bounds.y},
+        {QStringLiteral("width"), te.bounds.width},
+        {QStringLiteral("height"), te.bounds.height},
+        {QStringLiteral("angle"), te.angle},
+        {QStringLiteral("fontFamily"), static_cast<int>(te.fontFamily)},
+        {QStringLiteral("fontSize"), te.fontSize},
+    };
+}
+
+void WhiteboardDocumentController::sendPointerBatch(const QVector<BoardPointerSampleDto> &samples,
+                                                    const BoardCameraDto &camera) {
+    if (!m_session || samples.isEmpty()) {
+        return;
+    }
+    const auto res = m_session->pointerBatch(samples, camera);
+    if (!res.isOk()) {
+        showToast(UserFacingError::message(*res.error));
+        return;
+    }
+    pullFrame(/*forceFull=*/false);
+}
+
+void WhiteboardDocumentController::setTool(const QString &tool) {
+    if (!m_session || tool.trimmed().isEmpty()) {
+        return;
+    }
+    BoardCommandDto cmd;
+    cmd.kind = QStringLiteral("setTool");
+    cmd.tool = tool.trimmed();
+    const auto res = m_session->command(cmd);
+    if (!res.isOk()) {
+        showToast(UserFacingError::message(*res.error));
+        return;
+    }
+    pullFrame(/*forceFull=*/false);
+}
+
+void WhiteboardDocumentController::toggleToolLocked() {
+    if (!m_session) {
+        return;
+    }
+    BoardCommandDto cmd;
+    cmd.kind = QStringLiteral("setToolLocked");
+    cmd.locked = !m_uiState.toolLocked;
+    const auto res = m_session->command(cmd);
+    if (!res.isOk()) {
+        showToast(UserFacingError::message(*res.error));
+        return;
+    }
+    pullFrame(/*forceFull=*/false);
+}
+
+void WhiteboardDocumentController::sendSimpleCommand(const QString &kind) {
+    if (!m_session || kind.trimmed().isEmpty()) {
+        return;
+    }
+    BoardCommandDto cmd;
+    cmd.kind = kind.trimmed();
+    const auto res = m_session->command(cmd);
+    if (!res.isOk()) {
+        showToast(UserFacingError::message(*res.error));
+        return;
+    }
+    pullFrame(/*forceFull=*/false);
+}
+
+void WhiteboardDocumentController::applyStylePatch(const QVariantMap &patch) {
+    if (!m_session || patch.isEmpty()) {
+        return;
+    }
+    BoardCommandDto cmd;
+    cmd.kind = QStringLiteral("setStyle");
+    auto &p = cmd.patch;
+    if (patch.contains(QStringLiteral("strokeColor"))) p.strokeColor = patch.value(QStringLiteral("strokeColor")).toString();
+    if (patch.contains(QStringLiteral("backgroundColor"))) p.backgroundColor = patch.value(QStringLiteral("backgroundColor")).toString();
+    if (patch.contains(QStringLiteral("strokeWidth"))) p.strokeWidth = patch.value(QStringLiteral("strokeWidth")).toDouble();
+    if (patch.contains(QStringLiteral("strokeStyle"))) p.strokeStyle = patch.value(QStringLiteral("strokeStyle")).toString();
+    if (patch.contains(QStringLiteral("fillStyle"))) p.fillStyle = patch.value(QStringLiteral("fillStyle")).toString();
+    if (patch.contains(QStringLiteral("roughness"))) p.roughness = patch.value(QStringLiteral("roughness")).toDouble();
+    if (patch.contains(QStringLiteral("rounded"))) p.rounded = patch.value(QStringLiteral("rounded")).toBool();
+    if (patch.contains(QStringLiteral("opacity"))) p.opacity = patch.value(QStringLiteral("opacity")).toDouble();
+    if (patch.contains(QStringLiteral("fontFamily"))) p.fontFamily = static_cast<quint16>(patch.value(QStringLiteral("fontFamily")).toInt());
+    if (patch.contains(QStringLiteral("fontSize"))) p.fontSize = patch.value(QStringLiteral("fontSize")).toDouble();
+    if (patch.contains(QStringLiteral("textAlign"))) p.textAlign = patch.value(QStringLiteral("textAlign")).toString();
+    if (patch.contains(QStringLiteral("startArrowhead"))) p.startArrowhead = patch.value(QStringLiteral("startArrowhead")).toString();
+    if (patch.contains(QStringLiteral("endArrowhead"))) p.endArrowhead = patch.value(QStringLiteral("endArrowhead")).toString();
+    if (patch.contains(QStringLiteral("arrowType"))) p.arrowType = patch.value(QStringLiteral("arrowType")).toString();
+
+    const auto res = m_session->command(cmd);
+    if (!res.isOk()) {
+        showToast(UserFacingError::message(*res.error));
+        return;
+    }
+    pullFrame(/*forceFull=*/false);
+}
+
+void WhiteboardDocumentController::commitTextEdit(const QString &elementId, const QString &text) {
+    if (!m_session || elementId.trimmed().isEmpty()) {
+        return;
+    }
+    BoardCommandDto cmd;
+    cmd.kind = QStringLiteral("commitTextEdit");
+    cmd.elementId = elementId.trimmed();
+    cmd.text = text;
+    const auto res = m_session->command(cmd);
+    if (!res.isOk()) {
+        showToast(UserFacingError::message(*res.error));
+        return;
+    }
+    pullFrame(/*forceFull=*/false);
+}
+
+void WhiteboardDocumentController::cancelTextEdit() {
+    sendSimpleCommand(QStringLiteral("cancelTextEdit"));
+}
+
+void WhiteboardDocumentController::sendReaction(const QString &emoji, double x, double y) {
+    if (!m_session || emoji.trimmed().isEmpty()) {
+        return;
+    }
+    const auto res = m_session->sendReaction(emoji.trimmed(), x, y);
+    if (!res.isOk()) {
+        showToast(UserFacingError::message(*res.error));
+        return;
+    }
+    pullFrame(/*forceFull=*/false);
+}
+
+void WhiteboardDocumentController::startTimer(int durationSecs) {
+    if (!m_session || durationSecs <= 0) {
+        return;
+    }
+    const auto res = m_session->startTimer(static_cast<quint32>(durationSecs));
+    if (!res.isOk()) {
+        showToast(UserFacingError::message(*res.error));
+        return;
+    }
+    pullFrame(/*forceFull=*/false);
+}
+
+void WhiteboardDocumentController::cancelTimer() {
+    if (!m_session) {
+        return;
+    }
+    const auto res = m_session->cancelTimer();
+    if (!res.isOk()) {
+        showToast(UserFacingError::message(*res.error));
+        return;
+    }
+    pullFrame(/*forceFull=*/false);
+}
+
+void WhiteboardDocumentController::uploadBoardImageFromFile(const QString &filePath,
+                                                            double sceneX,
+                                                            double sceneY) {
+    if (!m_session || !editable() || filePath.trimmed().isEmpty()) {
+        return;
+    }
+    const QString path = filePath.startsWith(QLatin1String("file://"))
+                             ? QUrl(filePath).toLocalFile()
+                             : filePath.trimmed();
+    if (path.isEmpty()) {
+        return;
+    }
+    QPointer<WhiteboardDocumentController> self(this);
+    m_assetPool.start([self, path, sceneX, sceneY]() {
+        QFile f(path);
+        if (!f.open(QIODevice::ReadOnly)) {
+            QMetaObject::invokeMethod(self, [self]() {
+                if (self) self->showToast(QStringLiteral("Couldn't upload the image."));
+            }, Qt::QueuedConnection);
+            return;
+        }
+        const QByteArray bytes = f.readAll();
+        QImageReader reader(path);
+        const QSize sz = reader.size();
+        const double w = sz.isValid() ? static_cast<double>(qMin(sz.width(), 480)) : 280.0;
+        const double h = sz.isValid() && sz.width() > 0
+                             ? (w * static_cast<double>(sz.height()) / static_cast<double>(sz.width()))
+                             : 200.0;
+        const QMimeDatabase mimeDb;
+        const QString mime = mimeDb.mimeTypeForFile(path).name();
+        const QString filename = QFileInfo(path).fileName();
+
+        QMetaObject::invokeMethod(
+            self,
+            [self, bytes, mime, filename, sceneX, sceneY, w, h]() {
+                if (!self || !self->m_session) return;
+                BoardImageUploadDto input{filename, mime, bytes, sceneX - w * 0.5, sceneY - h * 0.5, w, h};
+                self->m_session->uploadBoardImage(input, [self](BackendResult<QString> res) {
+                    if (!self) return;
+                    if (!res.isOk()) {
+                        self->showToast(UserFacingError::message(*res.error));
+                        return;
+                    }
+                    self->pullFrame(/*forceFull=*/false);
+                    self->showToast(QStringLiteral("Image added"));
+                });
+            },
+            Qt::QueuedConnection);
+    });
+}
+
+void WhiteboardDocumentController::exportExcalidrawJsonToFile(const QString &filePath) {
+    if (!m_session || filePath.trimmed().isEmpty()) {
+        return;
+    }
+    QPointer<WhiteboardDocumentController> self(this);
+    m_session->exportExcalidrawJson([self, filePath](BackendResult<QString> res) {
+        if (!self) {
+            return;
+        }
+        if (!res.isOk()) {
+            self->showToast(UserFacingError::message(*res.error));
+            return;
+        }
+        QSaveFile f(filePath);
+        if (!f.open(QIODevice::WriteOnly)) {
+            self->showToast(QStringLiteral("Exporting failed. Try again."));
+            return;
+        }
+        const QByteArray bytes = res.value->toUtf8();
+        if (f.write(bytes) != bytes.size() || !f.commit()) {
+            self->showToast(QStringLiteral("Exporting failed. Try again."));
+            return;
+        }
+        self->showToast(QStringLiteral("Whiteboard exported"));
+    });
 }
 
 void WhiteboardDocumentController::followCollaborator(const QString &clientId) {
@@ -640,15 +945,6 @@ void WhiteboardDocumentController::showToast(const QString &msg) {
     m_statusToast = msg.trimmed();
     emit statusToastChanged();
     m_toastTimer.start();
-}
-
-QString contrastTextHexForColor(const QString &hexColor) {
-    const QColor c(hexColor);
-    if (!c.isValid()) {
-        return QStringLiteral("#FFFFFF");
-    }
-    const double luma = 0.2126 * c.redF() + 0.7152 * c.greenF() + 0.0722 * c.blueF();
-    return luma > 0.56 ? QStringLiteral("#111316") : QStringLiteral("#FFFFFF");
 }
 
 } // namespace alkemio::bridge

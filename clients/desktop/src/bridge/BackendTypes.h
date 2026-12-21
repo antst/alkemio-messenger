@@ -409,12 +409,122 @@ struct BoardTimerDto {
     quint32 remainingSeconds = 0;
 };
 
+struct BoardHandleDto {
+    QString kind; // "nw"|"n"|"ne"|"e"|"se"|"s"|"sw"|"w"|"rotate"|"start"|"end"
+    BoardPointDto position;
+};
+
+struct BoardSelectionBoxDto {
+    BoardRectDto bounds;
+    double angle = 0.0;
+    QVector<BoardHandleDto> handles;
+};
+
+struct BoardSnapGuideDto {
+    BoardPointDto start;
+    BoardPointDto end;
+};
+
+struct BoardStylePatchDto {
+    std::optional<QString> strokeColor;
+    std::optional<QString> backgroundColor;
+    std::optional<double> strokeWidth;
+    std::optional<QString> strokeStyle; // "solid"|"dashed"|"dotted"
+    std::optional<QString> fillStyle;   // "solid"|"hachure"|"crossHatch"|"zigzag"
+    std::optional<double> roughness;
+    std::optional<bool> rounded;
+    std::optional<double> opacity;
+    std::optional<quint16> fontFamily;
+    std::optional<double> fontSize;
+    std::optional<QString> textAlign;   // "left"|"center"|"right"
+    std::optional<QString> startArrowhead;
+    std::optional<QString> endArrowhead;
+    std::optional<QString> arrowType;   // "straight"|"curved"|"elbow"
+};
+
+struct BoardStyleSummaryDto {
+    BoardStylePatchDto values;
+    QStringList mixedFields;
+};
+
+struct BoardUiStateDto {
+    QString tool = QStringLiteral("select");
+    bool toolLocked = false;
+    quint64 selectionCount = 0;
+    bool locked = false;
+    bool grouped = false;
+    BoardStyleSummaryDto style;
+    bool canUndo = false;
+    bool canRedo = false;
+    bool gridEnabled = true;
+    bool snapEnabled = true;
+    QString cursorKind = QStringLiteral("default");
+};
+
+struct BoardTextEditRequestDto {
+    QString elementId;
+    QString containerId;
+    QString text;
+    BoardRectDto bounds;
+    double angle = 0.0;
+    quint16 fontFamily = 2;
+    double fontSize = 16.0;
+};
+
+struct BoardCameraDto {
+    BoardPointDto origin;
+    double zoom = 1.0;
+};
+
+struct BoardPointerSampleDto {
+    BoardPointDto position;
+    QString phase;  // "down"|"move"|"up"|"cancel"|"hover"
+    QString device; // "mouse"|"touch"|"pen"
+    bool shift = false;
+    bool alt = false;
+    bool control = false;
+    double pressure = 0.5;
+    bool predicted = false;
+    quint8 clickCount = 1;
+};
+
+struct BoardCommandDto {
+    QString kind; // setTool|setToolLocked|selectAll|clearSelection|deleteSelection|duplicateSelection|groupSelection|ungroupSelection|bringForward|sendBackward|bringToFront|sendToBack|toggleLockSelection|toggleGrid|toggleSnap|setStyle|undo|redo|commitTextEdit|cancelTextEdit|insertImage
+    QString tool;
+    bool locked = false;
+    BoardStylePatchDto patch;
+    QString elementId;
+    QString text;
+    QString imageFileId;
+    QString imageStorageId;
+    double imageX = 0.0;
+    double imageY = 0.0;
+    double imageWidth = 0.0;
+    double imageHeight = 0.0;
+};
+
+struct BoardImageUploadDto {
+    QString filename;
+    QString mimeType;
+    QByteArray bytes;
+    double x = 0.0;
+    double y = 0.0;
+    double width = 0.0;
+    double height = 0.0;
+};
+
 struct BoardOverlayDto {
     QVector<BoardCursorDto> cursors;
     QVector<BoardLaserTrailDto> laserTrails;
     std::optional<BoardTimerDto> timer;
     QVector<BoardFrameInfoDto> frameLabels;
     std::optional<quint64> presenter;
+    std::optional<BoardSelectionBoxDto> selectionBox;
+    std::optional<BoardRectDto> marquee;
+    QVector<BoardSnapGuideDto> snapGuides;
+    std::optional<BoardRectDto> bindingHalo;
+    QVector<BoardPointDto> eraserTrail;
+    std::optional<double> gridSpacing;
 };
 
 struct BoardAssetRequestDto {
@@ -446,6 +556,8 @@ struct BoardFrameDto {
     std::optional<BoardRectDto> cameraFitRect;
     QVector<BoardEffectDto> effects;
     QVector<BoardAssetRequestDto> assetRequests;
+    std::optional<BoardUiStateDto> ui;
+    std::optional<BoardTextEditRequestDto> textEdit;
 };
 
 struct AlkemioNotificationsPageDto {

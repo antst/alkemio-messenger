@@ -2481,15 +2481,15 @@ QByteArray makeRoundedRectPathOps(double w, double h, double r, const QVector<Ak
 
 class MockBoardSessionBridge final : public BoardSessionBridge {
 public:
-    MockBoardSessionBridge(QString docId, QString title, MockAlkemioBackend *owner)
+    MockBoardSessionBridge(QString docId, QString title, bool viewOnly, MockAlkemioBackend *owner)
         : m_sessionId(QStringLiteral("mock-board-sess-%1").arg(docId)),
           m_docId(std::move(docId)),
           m_title(std::move(title)),
           m_owner(owner) {
         m_status.phase = QStringLiteral("live");
         m_status.save = QStringLiteral("saved");
-        m_status.editable = false;
-        m_status.viewOnly = true;
+        m_status.editable = !viewOnly;
+        m_status.viewOnly = viewOnly;
         m_status.users = 3;
         seedDemoBoard();
     }
@@ -2530,7 +2530,256 @@ public:
         m_pendingCameraFit.reset();
         delta.effects = m_pendingEffects;
         m_pendingEffects.clear();
+        delta.ui = m_ui;
+        delta.textEdit = m_activeTextEdit;
         return BackendResult<BoardFrameDto>::ok(std::move(delta));
+    }
+
+    BackendResult<Unit> pointerBatch(const QVector<BoardPointerSampleDto> &samples,
+                                     const BoardCameraDto & /*camera*/) override {
+        m_pointerBatchCount += samples.size();
+        for (const auto &s : samples) {
+            if (s.phase == QLatin1String("down") && m_status.editable) {
+                if (m_ui.tool == QLatin1String("text")) {
+                    m_activeTextEdit = BoardTextEditRequestDto{
+                        .elementId = QStringLiteral("el-text-inline-1"),
+                        .containerId = QString(),
+                        .text = QStringLiteral("New label"),
+                        .bounds = BoardRectDto{s.position.x, s.position.y, 180.0, 44.0},
+                        .angle = 0.0,
+                        .fontFamily = 2,
+                        .fontSize = 16.0,
+                    };
+                    emitChanged();
+                } else if (m_ui.tool == QLatin1String("select")) {
+                    selectSingleDemoElement();
+                    emitChanged();
+                } else if (m_ui.tool == QLatin1String("rectangle") ||
+                           m_ui.tool == QLatin1String("diamond") ||
+                           m_ui.tool == QLatin1String("ellipse")) {
+                    const QString newId = QStringLiteral("el-drawn-%1").arg(++m_drawnSeq);
+                    BoardDrawItemDto shape;
+                    shape.id = newId;
+                    shape.epoch = m_rev + 1;
+                    shape.x = s.position.x;
+                    shape.y = s.position.y;
+                    shape.width = 140.0;
+                    shape.height = 80.0;
+                    shape.bounds = BoardRectDto{shape.x, shape.y, shape.width, shape.height};
+                    shape.ops = makeRoundedRectPathOps(
+                        shape.width, shape.height, 10.0,
+                        {AkdlFillOp{AkdlColor{230, 247, 250, 255}},
+                         AkdlStrokeOp{AkdlColor{11, 114, 133, 255}, 2.0, 1, 1, {}, 0.0}});
+                    m_items.insert(newId, std::move(shape));
+                    m_order.append(newId);
+                    m_ui.canUndo = true;
+                    m_ui.canRedo = false;
+                    ++m_rev;
+                    selectSingleDemoElement();
+                    emitChanged();
+                }
+            }
+        }
+        return BackendResult<Unit>::ok(Unit{});
+    }
+
+    BackendResult<Unit> command(const BoardCommandDto &cmd) override {
+        if (cmd.kind == QLatin1String("setTool")) {
+            m_ui.tool = cmd.tool.isEmpty() ? QStringLiteral("select") : cmd.tool;
+            if (m_ui.tool == QLatin1String("hand")) m_ui.cursorKind = QStringLiteral("grab");
+            else if (m_ui.tool == QLatin1String("text")) m_ui.cursorKind = QStringLiteral("text");
+            else if (m_ui.tool == QLatin1String("eraser")) m_ui.cursorKind = QStringLiteral("eraser");
+            else if (m_ui.tool == QLatin1String("select")) m_ui.cursorKind = QStringLiteral("default");
+            else m_ui.cursorKind = QStringLiteral("crosshair");
+            emitChanged();
+            return BackendResult<Unit>::ok(Unit{});
+        }
+        if (cmd.kind == QLatin1String("setToolLocked")) {
+            m_ui.toolLocked = cmd.locked;
+            emitChanged();
+            return BackendResult<Unit>::ok(Unit{});
+        }
+        if (cmd.kind == QLatin1String("selectAll")) {
+            m_ui.selectionCount = 2;
+            m_ui.locked = false;
+            m_ui.grouped = false;
+            m_ui.style.mixedFields = {QStringLiteral("strokeColor"),
+                                      QStringLiteral("backgroundColor"),
+                                      QStringLiteral("fillStyle")};
+            const BoardRectDto r{74.0, 84.0, 430.0, 288.0};
+            m_overlay.selectionBox = makeSelectionBox(r);
+            m_overlay.snapGuides = {
+                BoardSnapGuideDto{BoardPointDto{74.0, 44.0}, BoardPointDto{74.0, 556.0}},
+                BoardSnapGuideDto{BoardPointDto{40.0, 84.0}, BoardPointDto{540.0, 84.0}},
+            };
+            emitChanged();
+            return BackendResult<Unit>::ok(Unit{});
+        }
+        if (cmd.kind == QLatin1String("clearSelection")) {
+            m_ui.selectionCount = 0;
+            m_ui.locked = false;
+            m_ui.grouped = false;
+            m_ui.style.mixedFields.clear();
+            m_overlay.selectionBox.reset();
+            m_overlay.snapGuides.clear();
+            emitChanged();
+            return BackendResult<Unit>::ok(Unit{});
+        }
+        if (cmd.kind == QLatin1String("groupSelection")) {
+            m_ui.grouped = true;
+            m_ui.canUndo = true;
+            emitChanged();
+            return BackendResult<Unit>::ok(Unit{});
+        }
+        if (cmd.kind == QLatin1String("ungroupSelection")) {
+            m_ui.grouped = false;
+            m_ui.canUndo = true;
+            emitChanged();
+            return BackendResult<Unit>::ok(Unit{});
+        }
+        if (cmd.kind == QLatin1String("toggleLockSelection")) {
+            m_ui.locked = !m_ui.locked;
+            m_ui.canUndo = true;
+            emitChanged();
+            return BackendResult<Unit>::ok(Unit{});
+        }
+        if (cmd.kind == QLatin1String("toggleGrid")) {
+            m_ui.gridEnabled = !m_ui.gridEnabled;
+            m_overlay.gridSpacing = m_ui.gridEnabled ? std::optional<double>(24.0) : std::nullopt;
+            emitChanged();
+            return BackendResult<Unit>::ok(Unit{});
+        }
+        if (cmd.kind == QLatin1String("toggleSnap")) {
+            m_ui.snapEnabled = !m_ui.snapEnabled;
+            emitChanged();
+            return BackendResult<Unit>::ok(Unit{});
+        }
+        if (cmd.kind == QLatin1String("setStyle")) {
+            auto apply = [&](auto &dst, const auto &src, const QString &field) {
+                if (src.has_value()) {
+                    dst = src;
+                    m_ui.style.mixedFields.removeAll(field);
+                }
+            };
+            apply(m_ui.style.values.strokeColor, cmd.patch.strokeColor, QStringLiteral("strokeColor"));
+            apply(m_ui.style.values.backgroundColor, cmd.patch.backgroundColor, QStringLiteral("backgroundColor"));
+            apply(m_ui.style.values.strokeWidth, cmd.patch.strokeWidth, QStringLiteral("strokeWidth"));
+            apply(m_ui.style.values.strokeStyle, cmd.patch.strokeStyle, QStringLiteral("strokeStyle"));
+            apply(m_ui.style.values.fillStyle, cmd.patch.fillStyle, QStringLiteral("fillStyle"));
+            apply(m_ui.style.values.roughness, cmd.patch.roughness, QStringLiteral("roughness"));
+            apply(m_ui.style.values.rounded, cmd.patch.rounded, QStringLiteral("rounded"));
+            apply(m_ui.style.values.opacity, cmd.patch.opacity, QStringLiteral("opacity"));
+            apply(m_ui.style.values.fontFamily, cmd.patch.fontFamily, QStringLiteral("fontFamily"));
+            apply(m_ui.style.values.fontSize, cmd.patch.fontSize, QStringLiteral("fontSize"));
+            apply(m_ui.style.values.textAlign, cmd.patch.textAlign, QStringLiteral("textAlign"));
+            apply(m_ui.style.values.startArrowhead, cmd.patch.startArrowhead, QStringLiteral("startArrowhead"));
+            apply(m_ui.style.values.endArrowhead, cmd.patch.endArrowhead, QStringLiteral("endArrowhead"));
+            apply(m_ui.style.values.arrowType, cmd.patch.arrowType, QStringLiteral("arrowType"));
+            m_ui.canUndo = true;
+            m_ui.canRedo = false;
+            emitChanged();
+            return BackendResult<Unit>::ok(Unit{});
+        }
+        if (cmd.kind == QLatin1String("undo")) {
+            if (m_ui.canUndo) {
+                m_ui.canUndo = false;
+                m_ui.canRedo = true;
+                emitChanged();
+            }
+            return BackendResult<Unit>::ok(Unit{});
+        }
+        if (cmd.kind == QLatin1String("redo")) {
+            if (m_ui.canRedo) {
+                m_ui.canRedo = false;
+                m_ui.canUndo = true;
+                emitChanged();
+            }
+            return BackendResult<Unit>::ok(Unit{});
+        }
+        if (cmd.kind == QLatin1String("commitTextEdit")) {
+            m_activeTextEdit.reset();
+            m_ui.canUndo = true;
+            emitChanged();
+            return BackendResult<Unit>::ok(Unit{});
+        }
+        if (cmd.kind == QLatin1String("cancelTextEdit")) {
+            m_activeTextEdit.reset();
+            emitChanged();
+            return BackendResult<Unit>::ok(Unit{});
+        }
+        if (cmd.kind == QLatin1String("deleteSelection") ||
+            cmd.kind == QLatin1String("duplicateSelection") ||
+            cmd.kind == QLatin1String("bringForward") ||
+            cmd.kind == QLatin1String("sendBackward") ||
+            cmd.kind == QLatin1String("bringToFront") ||
+            cmd.kind == QLatin1String("sendToBack") ||
+            cmd.kind == QLatin1String("insertImage")) {
+            m_ui.canUndo = true;
+            m_ui.canRedo = false;
+            if (cmd.kind == QLatin1String("deleteSelection")) {
+                m_ui.selectionCount = 0;
+                m_overlay.selectionBox.reset();
+                m_overlay.snapGuides.clear();
+            }
+            emitChanged();
+            return BackendResult<Unit>::ok(Unit{});
+        }
+        return BackendResult<Unit>::ok(Unit{});
+    }
+
+    BackendResult<Unit> sendReaction(const QString &emoji, double x, double y) override {
+        m_pendingEffects.append(BoardEffectDto{
+            QStringLiteral("reaction"), emoji, x, y, QStringLiteral("You"), QStringLiteral("#0B7285")});
+        emitChanged();
+        return BackendResult<Unit>::ok(Unit{});
+    }
+
+    BackendResult<Unit> startTimer(quint32 durationSecs) override {
+        m_overlay.timer = BoardTimerDto{QStringLiteral("You"), durationSecs};
+        emitChanged();
+        return BackendResult<Unit>::ok(Unit{});
+    }
+
+    BackendResult<Unit> cancelTimer() override {
+        m_overlay.timer.reset();
+        emitChanged();
+        return BackendResult<Unit>::ok(Unit{});
+    }
+
+    void uploadBoardImage(const BoardImageUploadDto &input,
+                          std::function<void(BackendResult<QString>)> cb) override {
+        if (input.bytes.isEmpty()) {
+            cb(BackendResult<QString>::err(
+                BackendError{ErrorKind::InvalidArgument, QStringLiteral("empty image"), 0}));
+            return;
+        }
+        const QString newId = QStringLiteral("el-uploaded-img-%1").arg(++m_drawnSeq);
+        const double w = input.width > 0.0 ? input.width : 160.0;
+        const double h = input.height > 0.0 ? input.height : 120.0;
+        BoardDrawItemDto imgItem;
+        imgItem.id = newId;
+        imgItem.epoch = m_rev + 1;
+        imgItem.x = input.x;
+        imgItem.y = input.y;
+        imgItem.width = w;
+        imgItem.height = h;
+        imgItem.bounds = BoardRectDto{input.x, input.y, w, h};
+        imgItem.ops = makeRoundedRectPathOps(
+            w, h, 8.0,
+            {AkdlFillOp{AkdlColor{241, 245, 249, 255}},
+             AkdlStrokeOp{AkdlColor{11, 114, 133, 255}, 1.5, 1, 1, {}, 0.0}});
+        m_items.insert(newId, std::move(imgItem));
+        m_order.append(newId);
+        ++m_rev;
+        m_ui.canUndo = true;
+        emitChanged();
+        cb(BackendResult<QString>::ok(newId));
+    }
+
+    void exportExcalidrawJson(std::function<void(BackendResult<QString>)> cb) override {
+        const QString json = QStringLiteral(
+            "{\"type\":\"excalidraw\",\"version\":2,\"source\":\"alkemio\",\"elements\":[{\"id\":\"el-rect-hub\",\"type\":\"rectangle\"}]}");
+        cb(BackendResult<QString>::ok(json));
     }
 
     BackendResult<Unit> setViewport(const BoardRectDto &rect) override {
@@ -2956,9 +3205,64 @@ private:
             },
         };
         m_overlay.timer = BoardTimerDto{QStringLiteral("Maya Lin"), 272};
+        m_overlay.gridSpacing = 24.0;
         m_pendingEffects = {
             BoardEffectDto{QStringLiteral("reaction"), QStringLiteral("\U0001F389"),
                            310.0, 132.0, QStringLiteral("Maya Lin"), QStringLiteral("#2B6CB0")},
+        };
+
+        m_ui.tool = QStringLiteral("select");
+        m_ui.gridEnabled = true;
+        m_ui.snapEnabled = true;
+        m_ui.cursorKind = QStringLiteral("default");
+        m_ui.style.values.strokeColor = QStringLiteral("#0B7285");
+        m_ui.style.values.backgroundColor = QStringLiteral("#E6F7FA");
+        m_ui.style.values.strokeWidth = 2.0;
+        m_ui.style.values.strokeStyle = QStringLiteral("solid");
+        m_ui.style.values.fillStyle = QStringLiteral("hachure");
+        m_ui.style.values.roughness = 1.0;
+        m_ui.style.values.rounded = true;
+        m_ui.style.values.opacity = 1.0;
+        m_ui.style.values.fontFamily = 2;
+        m_ui.style.values.fontSize = 16.0;
+        m_ui.style.values.textAlign = QStringLiteral("center");
+        m_ui.style.values.startArrowhead = QStringLiteral("none");
+        m_ui.style.values.endArrowhead = QStringLiteral("arrow");
+        m_ui.style.values.arrowType = QStringLiteral("curved");
+    }
+
+    static BoardSelectionBoxDto makeSelectionBox(const BoardRectDto &r) {
+        BoardSelectionBoxDto box;
+        box.bounds = r;
+        box.angle = 0.0;
+        const double mx = r.x + r.width * 0.5;
+        const double my = r.y + r.height * 0.5;
+        const double rx = r.x + r.width;
+        const double by = r.y + r.height;
+        box.handles = {
+            BoardHandleDto{QStringLiteral("nw"), BoardPointDto{r.x, r.y}},
+            BoardHandleDto{QStringLiteral("n"), BoardPointDto{mx, r.y}},
+            BoardHandleDto{QStringLiteral("ne"), BoardPointDto{rx, r.y}},
+            BoardHandleDto{QStringLiteral("e"), BoardPointDto{rx, my}},
+            BoardHandleDto{QStringLiteral("se"), BoardPointDto{rx, by}},
+            BoardHandleDto{QStringLiteral("s"), BoardPointDto{mx, by}},
+            BoardHandleDto{QStringLiteral("sw"), BoardPointDto{r.x, by}},
+            BoardHandleDto{QStringLiteral("w"), BoardPointDto{r.x, my}},
+            BoardHandleDto{QStringLiteral("rotate"), BoardPointDto{mx, r.y - 24.0}},
+        };
+        return box;
+    }
+
+    void selectSingleDemoElement() {
+        m_ui.selectionCount = 1;
+        m_ui.locked = false;
+        m_ui.grouped = false;
+        m_ui.style.mixedFields.clear();
+        const BoardRectDto r{74.0, 84.0, 210.0, 112.0};
+        m_overlay.selectionBox = makeSelectionBox(r);
+        m_overlay.snapGuides = {
+            BoardSnapGuideDto{BoardPointDto{74.0, 44.0}, BoardPointDto{74.0, 556.0}},
+            BoardSnapGuideDto{BoardPointDto{40.0, 140.0}, BoardPointDto{540.0, 140.0}},
         };
     }
 
@@ -2981,6 +3285,8 @@ private:
         frame.cameraFitRect = m_pendingCameraFit;
         frame.effects = m_pendingEffects;
         frame.assetRequests = m_assetRequests;
+        frame.ui = m_ui;
+        frame.textEdit = m_activeTextEdit;
         return frame;
     }
 
@@ -3003,19 +3309,23 @@ private:
     QHash<QString, BoardDrawItemDto> m_items;
     QVector<BoardAssetRequestDto> m_assetRequests;
     BoardOverlayDto m_overlay;
+    BoardUiStateDto m_ui;
+    std::optional<BoardTextEditRequestDto> m_activeTextEdit;
     std::optional<quint64> m_followedClient;
     std::optional<BoardRectDto> m_pendingCameraFit;
     QVector<BoardEffectDto> m_pendingEffects;
     std::optional<BoardFrameDto> m_pendingDelta;
     BoardRectDto m_lastViewport;
     int m_parkCount = 0;
+    int m_pointerBatchCount = 0;
+    int m_drawnSeq = 0;
 };
 
 } // namespace
 
 void MockAlkemioBackend::openWhiteboard(
     const QString &id,
-    const QString & /*intent*/,
+    const QString &intent,
     const QString & /*userName*/,
     const QString & /*userColor*/,
     std::function<void(BackendResult<std::shared_ptr<BoardSessionBridge>>)> cb) {
@@ -3028,7 +3338,7 @@ void MockAlkemioBackend::openWhiteboard(
     auto existing = m_mockBoards.value(id);
     if (!existing) {
         const QString title = m_documents.contains(id) ? m_documents.value(id).title : QStringLiteral("Untitled Whiteboard");
-        existing = std::make_shared<MockBoardSessionBridge>(id, title, this);
+        existing = std::make_shared<MockBoardSessionBridge>(id, title, intent == QLatin1String("view"), this);
         m_mockBoards.insert(id, existing);
     }
     cb(BackendResult<std::shared_ptr<BoardSessionBridge>>::ok(existing));

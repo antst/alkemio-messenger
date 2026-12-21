@@ -3752,6 +3752,273 @@ BoardFrameInfoDto mapBoardFrameInfo(const cb::CppBoardFrameInfo &f) {
     return BoardFrameInfoDto{toQString(f.id), toQString(f.name), f.x, f.y, f.width, f.height};
 }
 
+QString mapBoardTool(cb::CppBoardTool t) {
+    switch (t) {
+    case cb::CppBoardTool::Select: return QStringLiteral("select");
+    case cb::CppBoardTool::Hand: return QStringLiteral("hand");
+    case cb::CppBoardTool::Rectangle: return QStringLiteral("rectangle");
+    case cb::CppBoardTool::Diamond: return QStringLiteral("diamond");
+    case cb::CppBoardTool::Ellipse: return QStringLiteral("ellipse");
+    case cb::CppBoardTool::Arrow: return QStringLiteral("arrow");
+    case cb::CppBoardTool::Line: return QStringLiteral("line");
+    case cb::CppBoardTool::Draw: return QStringLiteral("draw");
+    case cb::CppBoardTool::Text: return QStringLiteral("text");
+    case cb::CppBoardTool::Frame: return QStringLiteral("frame");
+    case cb::CppBoardTool::Eraser: return QStringLiteral("eraser");
+    case cb::CppBoardTool::Laser: return QStringLiteral("laser");
+    }
+    return QStringLiteral("select");
+}
+
+cb::CppBoardTool toCppBoardTool(const QString &t) {
+    if (t == QLatin1String("hand")) return cb::CppBoardTool::Hand;
+    if (t == QLatin1String("rectangle")) return cb::CppBoardTool::Rectangle;
+    if (t == QLatin1String("diamond")) return cb::CppBoardTool::Diamond;
+    if (t == QLatin1String("ellipse")) return cb::CppBoardTool::Ellipse;
+    if (t == QLatin1String("arrow")) return cb::CppBoardTool::Arrow;
+    if (t == QLatin1String("line")) return cb::CppBoardTool::Line;
+    if (t == QLatin1String("draw")) return cb::CppBoardTool::Draw;
+    if (t == QLatin1String("text")) return cb::CppBoardTool::Text;
+    if (t == QLatin1String("frame")) return cb::CppBoardTool::Frame;
+    if (t == QLatin1String("eraser")) return cb::CppBoardTool::Eraser;
+    if (t == QLatin1String("laser")) return cb::CppBoardTool::Laser;
+    return cb::CppBoardTool::Select;
+}
+
+QString mapBoardHandleKind(cb::CppBoardHandleKind k) {
+    switch (k) {
+    case cb::CppBoardHandleKind::NorthWest: return QStringLiteral("nw");
+    case cb::CppBoardHandleKind::North: return QStringLiteral("n");
+    case cb::CppBoardHandleKind::NorthEast: return QStringLiteral("ne");
+    case cb::CppBoardHandleKind::East: return QStringLiteral("e");
+    case cb::CppBoardHandleKind::SouthEast: return QStringLiteral("se");
+    case cb::CppBoardHandleKind::South: return QStringLiteral("s");
+    case cb::CppBoardHandleKind::SouthWest: return QStringLiteral("sw");
+    case cb::CppBoardHandleKind::West: return QStringLiteral("w");
+    case cb::CppBoardHandleKind::Rotate: return QStringLiteral("rotate");
+    case cb::CppBoardHandleKind::Start: return QStringLiteral("start");
+    case cb::CppBoardHandleKind::End: return QStringLiteral("end");
+    }
+    return QStringLiteral("nw");
+}
+
+QString mapBoardCursorKind(cb::CppBoardCursorKind k) {
+    switch (k) {
+    case cb::CppBoardCursorKind::Default: return QStringLiteral("default");
+    case cb::CppBoardCursorKind::Crosshair: return QStringLiteral("crosshair");
+    case cb::CppBoardCursorKind::Grab: return QStringLiteral("grab");
+    case cb::CppBoardCursorKind::Grabbing: return QStringLiteral("grabbing");
+    case cb::CppBoardCursorKind::Text: return QStringLiteral("text");
+    case cb::CppBoardCursorKind::Eraser: return QStringLiteral("eraser");
+    case cb::CppBoardCursorKind::Resize: return QStringLiteral("resize");
+    case cb::CppBoardCursorKind::Rotate: return QStringLiteral("rotate");
+    }
+    return QStringLiteral("default");
+}
+
+QString mapStrokeStyle(cb::CppBoardStrokeStyle s) {
+    switch (s) {
+    case cb::CppBoardStrokeStyle::Solid: return QStringLiteral("solid");
+    case cb::CppBoardStrokeStyle::Dashed: return QStringLiteral("dashed");
+    case cb::CppBoardStrokeStyle::Dotted: return QStringLiteral("dotted");
+    }
+    return QStringLiteral("solid");
+}
+
+cb::CppBoardStrokeStyle toCppStrokeStyle(const QString &s) {
+    if (s == QLatin1String("dashed")) return cb::CppBoardStrokeStyle::Dashed;
+    if (s == QLatin1String("dotted")) return cb::CppBoardStrokeStyle::Dotted;
+    return cb::CppBoardStrokeStyle::Solid;
+}
+
+QString mapFillStyle(cb::CppBoardFillStyle s) {
+    switch (s) {
+    case cb::CppBoardFillStyle::Solid: return QStringLiteral("solid");
+    case cb::CppBoardFillStyle::Hachure: return QStringLiteral("hachure");
+    case cb::CppBoardFillStyle::CrossHatch: return QStringLiteral("crossHatch");
+    case cb::CppBoardFillStyle::Zigzag: return QStringLiteral("zigzag");
+    }
+    return QStringLiteral("solid");
+}
+
+cb::CppBoardFillStyle toCppFillStyle(const QString &s) {
+    if (s == QLatin1String("hachure")) return cb::CppBoardFillStyle::Hachure;
+    if (s == QLatin1String("crossHatch")) return cb::CppBoardFillStyle::CrossHatch;
+    if (s == QLatin1String("zigzag")) return cb::CppBoardFillStyle::Zigzag;
+    return cb::CppBoardFillStyle::Solid;
+}
+
+QString mapTextAlign(cb::CppBoardTextAlign a) {
+    switch (a) {
+    case cb::CppBoardTextAlign::Left: return QStringLiteral("left");
+    case cb::CppBoardTextAlign::Center: return QStringLiteral("center");
+    case cb::CppBoardTextAlign::Right: return QStringLiteral("right");
+    }
+    return QStringLiteral("left");
+}
+
+cb::CppBoardTextAlign toCppTextAlign(const QString &a) {
+    if (a == QLatin1String("center")) return cb::CppBoardTextAlign::Center;
+    if (a == QLatin1String("right")) return cb::CppBoardTextAlign::Right;
+    return cb::CppBoardTextAlign::Left;
+}
+
+QString mapArrowType(cb::CppBoardArrowType t) {
+    switch (t) {
+    case cb::CppBoardArrowType::Straight: return QStringLiteral("straight");
+    case cb::CppBoardArrowType::Curved: return QStringLiteral("curved");
+    case cb::CppBoardArrowType::Elbow: return QStringLiteral("elbow");
+    }
+    return QStringLiteral("straight");
+}
+
+cb::CppBoardArrowType toCppArrowType(const QString &t) {
+    if (t == QLatin1String("curved")) return cb::CppBoardArrowType::Curved;
+    if (t == QLatin1String("elbow")) return cb::CppBoardArrowType::Elbow;
+    return cb::CppBoardArrowType::Straight;
+}
+
+QString mapArrowhead(cb::CppBoardArrowhead a) {
+    switch (a) {
+    case cb::CppBoardArrowhead::None: return QStringLiteral("none");
+    case cb::CppBoardArrowhead::Arrow: return QStringLiteral("arrow");
+    case cb::CppBoardArrowhead::Bar: return QStringLiteral("bar");
+    case cb::CppBoardArrowhead::Dot: return QStringLiteral("dot");
+    case cb::CppBoardArrowhead::Circle: return QStringLiteral("circle");
+    case cb::CppBoardArrowhead::CircleOutline: return QStringLiteral("circleOutline");
+    case cb::CppBoardArrowhead::Triangle: return QStringLiteral("triangle");
+    case cb::CppBoardArrowhead::TriangleOutline: return QStringLiteral("triangleOutline");
+    case cb::CppBoardArrowhead::Diamond: return QStringLiteral("diamond");
+    case cb::CppBoardArrowhead::DiamondOutline: return QStringLiteral("diamondOutline");
+    case cb::CppBoardArrowhead::CardinalityOne: return QStringLiteral("cardinalityOne");
+    case cb::CppBoardArrowhead::CardinalityMany: return QStringLiteral("cardinalityMany");
+    case cb::CppBoardArrowhead::CardinalityOneOrMany: return QStringLiteral("cardinalityOneOrMany");
+    case cb::CppBoardArrowhead::CardinalityExactlyOne: return QStringLiteral("cardinalityExactlyOne");
+    case cb::CppBoardArrowhead::CardinalityZeroOrOne: return QStringLiteral("cardinalityZeroOrOne");
+    case cb::CppBoardArrowhead::CardinalityZeroOrMany: return QStringLiteral("cardinalityZeroOrMany");
+    }
+    return QStringLiteral("none");
+}
+
+cb::CppBoardArrowhead toCppArrowhead(const QString &a) {
+    if (a == QLatin1String("arrow")) return cb::CppBoardArrowhead::Arrow;
+    if (a == QLatin1String("bar")) return cb::CppBoardArrowhead::Bar;
+    if (a == QLatin1String("dot")) return cb::CppBoardArrowhead::Dot;
+    if (a == QLatin1String("circle")) return cb::CppBoardArrowhead::Circle;
+    if (a == QLatin1String("circleOutline")) return cb::CppBoardArrowhead::CircleOutline;
+    if (a == QLatin1String("triangle")) return cb::CppBoardArrowhead::Triangle;
+    if (a == QLatin1String("triangleOutline")) return cb::CppBoardArrowhead::TriangleOutline;
+    if (a == QLatin1String("diamond")) return cb::CppBoardArrowhead::Diamond;
+    if (a == QLatin1String("diamondOutline")) return cb::CppBoardArrowhead::DiamondOutline;
+    if (a == QLatin1String("cardinalityOne")) return cb::CppBoardArrowhead::CardinalityOne;
+    if (a == QLatin1String("cardinalityMany")) return cb::CppBoardArrowhead::CardinalityMany;
+    if (a == QLatin1String("cardinalityOneOrMany")) return cb::CppBoardArrowhead::CardinalityOneOrMany;
+    if (a == QLatin1String("cardinalityExactlyOne")) return cb::CppBoardArrowhead::CardinalityExactlyOne;
+    if (a == QLatin1String("cardinalityZeroOrOne")) return cb::CppBoardArrowhead::CardinalityZeroOrOne;
+    if (a == QLatin1String("cardinalityZeroOrMany")) return cb::CppBoardArrowhead::CardinalityZeroOrMany;
+    return cb::CppBoardArrowhead::None;
+}
+
+QString mapStyleField(cb::CppBoardStyleField f) {
+    switch (f) {
+    case cb::CppBoardStyleField::StrokeColor: return QStringLiteral("strokeColor");
+    case cb::CppBoardStyleField::BackgroundColor: return QStringLiteral("backgroundColor");
+    case cb::CppBoardStyleField::StrokeWidth: return QStringLiteral("strokeWidth");
+    case cb::CppBoardStyleField::StrokeStyle: return QStringLiteral("strokeStyle");
+    case cb::CppBoardStyleField::FillStyle: return QStringLiteral("fillStyle");
+    case cb::CppBoardStyleField::Roughness: return QStringLiteral("roughness");
+    case cb::CppBoardStyleField::Rounded: return QStringLiteral("rounded");
+    case cb::CppBoardStyleField::Opacity: return QStringLiteral("opacity");
+    case cb::CppBoardStyleField::FontFamily: return QStringLiteral("fontFamily");
+    case cb::CppBoardStyleField::FontSize: return QStringLiteral("fontSize");
+    case cb::CppBoardStyleField::TextAlign: return QStringLiteral("textAlign");
+    case cb::CppBoardStyleField::StartArrowhead: return QStringLiteral("startArrowhead");
+    case cb::CppBoardStyleField::EndArrowhead: return QStringLiteral("endArrowhead");
+    case cb::CppBoardStyleField::ArrowType: return QStringLiteral("arrowType");
+    }
+    return {};
+}
+
+BoardStylePatchDto mapStylePatch(const cb::CppBoardStylePatch &p) {
+    BoardStylePatchDto out;
+    if (p.stroke_color.has_value) out.strokeColor = toQString(p.stroke_color.value);
+    if (p.background_color.has_value) out.backgroundColor = toQString(p.background_color.value);
+    if (p.stroke_width.has_value) out.strokeWidth = p.stroke_width.value;
+    if (p.stroke_style.has_value) out.strokeStyle = mapStrokeStyle(p.stroke_style.value);
+    if (p.fill_style.has_value) out.fillStyle = mapFillStyle(p.fill_style.value);
+    if (p.roughness.has_value) out.roughness = p.roughness.value;
+    if (p.rounded.has_value) out.rounded = p.rounded.value;
+    if (p.opacity.has_value) out.opacity = p.opacity.value;
+    if (p.font_family.has_value) out.fontFamily = p.font_family.value;
+    if (p.font_size.has_value) out.fontSize = p.font_size.value;
+    if (p.text_align.has_value) out.textAlign = mapTextAlign(p.text_align.value);
+    if (p.start_arrowhead.has_value) out.startArrowhead = mapArrowhead(p.start_arrowhead.value);
+    if (p.end_arrowhead.has_value) out.endArrowhead = mapArrowhead(p.end_arrowhead.value);
+    if (p.arrow_type.has_value) out.arrowType = mapArrowType(p.arrow_type.value);
+    return out;
+}
+
+cb::CppBoardStylePatch toCppStylePatch(const BoardStylePatchDto &p) {
+    cb::CppBoardStylePatch out{};
+    if (p.strokeColor) {
+        out.stroke_color.has_value = true;
+        out.stroke_color.value = p.strokeColor->toStdString();
+    }
+    if (p.backgroundColor) {
+        out.background_color.has_value = true;
+        out.background_color.value = p.backgroundColor->toStdString();
+    }
+    if (p.strokeWidth) {
+        out.stroke_width.has_value = true;
+        out.stroke_width.value = *p.strokeWidth;
+    }
+    if (p.strokeStyle) {
+        out.stroke_style.has_value = true;
+        out.stroke_style.value = toCppStrokeStyle(*p.strokeStyle);
+    }
+    if (p.fillStyle) {
+        out.fill_style.has_value = true;
+        out.fill_style.value = toCppFillStyle(*p.fillStyle);
+    }
+    if (p.roughness) {
+        out.roughness.has_value = true;
+        out.roughness.value = *p.roughness;
+    }
+    if (p.rounded) {
+        out.rounded.has_value = true;
+        out.rounded.value = *p.rounded;
+    }
+    if (p.opacity) {
+        out.opacity.has_value = true;
+        out.opacity.value = *p.opacity;
+    }
+    if (p.fontFamily) {
+        out.font_family.has_value = true;
+        out.font_family.value = *p.fontFamily;
+    }
+    if (p.fontSize) {
+        out.font_size.has_value = true;
+        out.font_size.value = *p.fontSize;
+    }
+    if (p.textAlign) {
+        out.text_align.has_value = true;
+        out.text_align.value = toCppTextAlign(*p.textAlign);
+    }
+    if (p.startArrowhead) {
+        out.start_arrowhead.has_value = true;
+        out.start_arrowhead.value = toCppArrowhead(*p.startArrowhead);
+    }
+    if (p.endArrowhead) {
+        out.end_arrowhead.has_value = true;
+        out.end_arrowhead.value = toCppArrowhead(*p.endArrowhead);
+    }
+    if (p.arrowType) {
+        out.arrow_type.has_value = true;
+        out.arrow_type.value = toCppArrowType(*p.arrowType);
+    }
+    return out;
+}
+
 BoardFrameDto mapBoardFrame(const cb::CppBoardFrame &f) {
     BoardFrameDto out;
     out.rev = f.rev;
@@ -3832,6 +4099,28 @@ BoardFrameDto mapBoardFrame(const cb::CppBoardFrame &f) {
         if (f.overlay.presenter.has_value) {
             ov.presenter = f.overlay.presenter.value;
         }
+        if (f.overlay.has_selection_box) {
+            BoardSelectionBoxDto sb;
+            sb.bounds = mapBoardRect(f.overlay.selection_box.bounds);
+            sb.angle = f.overlay.selection_box.angle;
+            for (const auto &h : f.overlay.selection_box.handles) {
+                sb.handles.append(BoardHandleDto{mapBoardHandleKind(h.kind),
+                                                 BoardPointDto{h.position.x, h.position.y}});
+            }
+            ov.selectionBox = std::move(sb);
+        }
+        ov.marquee = mapOptionalBoardRect(f.overlay.marquee);
+        for (const auto &sg : f.overlay.snap_guides) {
+            ov.snapGuides.append(BoardSnapGuideDto{
+                BoardPointDto{sg.start.x, sg.start.y}, BoardPointDto{sg.end.x, sg.end.y}});
+        }
+        ov.bindingHalo = mapOptionalBoardRect(f.overlay.binding_halo);
+        for (const auto &pt : f.overlay.eraser_trail) {
+            ov.eraserTrail.append(BoardPointDto{pt.x, pt.y});
+        }
+        if (f.overlay.grid_spacing.has_value) {
+            ov.gridSpacing = f.overlay.grid_spacing.value;
+        }
         out.overlay = std::move(ov);
     }
     if (f.camera_request.has_value) {
@@ -3861,6 +4150,40 @@ BoardFrameDto mapBoardFrame(const cb::CppBoardFrame &f) {
         default: dto.size = QStringLiteral("screen"); break;
         }
         out.assetRequests.append(std::move(dto));
+    }
+    if (f.has_ui) {
+        BoardUiStateDto ui;
+        ui.tool = mapBoardTool(f.ui.tool);
+        ui.toolLocked = f.ui.tool_locked;
+        ui.selectionCount = f.ui.selection_count;
+        ui.locked = f.ui.locked;
+        ui.grouped = f.ui.grouped;
+        ui.style.values = mapStylePatch(f.ui.style.values);
+        for (const auto &mf : f.ui.style.mixed) {
+            const QString key = mapStyleField(mf);
+            if (!key.isEmpty()) {
+                ui.style.mixedFields.append(key);
+            }
+        }
+        ui.canUndo = f.ui.can_undo;
+        ui.canRedo = f.ui.can_redo;
+        ui.gridEnabled = f.ui.grid_enabled;
+        ui.snapEnabled = f.ui.snap_enabled;
+        ui.cursorKind = mapBoardCursorKind(f.ui.cursor_kind);
+        out.ui = std::move(ui);
+    }
+    if (f.has_text_edit) {
+        BoardTextEditRequestDto te;
+        te.elementId = toQString(f.text_edit.element_id);
+        if (f.text_edit.container_id.has_value) {
+            te.containerId = toQString(f.text_edit.container_id.value);
+        }
+        te.text = toQString(f.text_edit.text);
+        te.bounds = mapBoardRect(f.text_edit.bounds);
+        te.angle = f.text_edit.angle;
+        te.fontFamily = f.text_edit.font_family;
+        te.fontSize = f.text_edit.font_size;
+        out.textEdit = std::move(te);
     }
     return out;
 }
@@ -3902,6 +4225,155 @@ public:
         const auto res = (*m_board)->take_frame(opt);
         return res.error.has_error ? BackendResult<BoardFrameDto>::err(mapError(res.error))
                                    : BackendResult<BoardFrameDto>::ok(mapBoardFrame(res.value));
+    }
+
+    BackendResult<Unit> pointerBatch(const QVector<BoardPointerSampleDto> &samples,
+                                     const BoardCameraDto &camera) override {
+        std::vector<cb::CppBoardPointerSample> cppSamples;
+        cppSamples.reserve(static_cast<std::size_t>(samples.size()));
+        for (const auto &s : samples) {
+            cb::CppBoardPointerSample cs{};
+            cs.position = cb::CppBoardPoint{s.position.x, s.position.y};
+            if (s.phase == QLatin1String("down")) cs.phase = cb::CppBoardPointerPhase::Down;
+            else if (s.phase == QLatin1String("move")) cs.phase = cb::CppBoardPointerPhase::Move;
+            else if (s.phase == QLatin1String("up")) cs.phase = cb::CppBoardPointerPhase::Up;
+            else if (s.phase == QLatin1String("cancel")) cs.phase = cb::CppBoardPointerPhase::Cancel;
+            else cs.phase = cb::CppBoardPointerPhase::Hover;
+            if (s.device == QLatin1String("pen")) cs.device = cb::CppBoardPointerDevice::Pen;
+            else if (s.device == QLatin1String("touch")) cs.device = cb::CppBoardPointerDevice::Touch;
+            else cs.device = cb::CppBoardPointerDevice::Mouse;
+            cs.modifiers = cb::CppBoardModifiers{s.shift, s.alt, s.control};
+            cs.pressure = s.pressure;
+            cs.predicted = s.predicted;
+            cs.click_count = s.clickCount;
+            cppSamples.push_back(cs);
+        }
+        const cb::CppBoardCamera cam{cb::CppBoardPoint{camera.origin.x, camera.origin.y}, camera.zoom};
+        const rust::Slice<const cb::CppBoardPointerSample> slice(cppSamples.data(), cppSamples.size());
+        const auto res = (*m_board)->pointer_batch(slice, cam);
+        return res.error.has_error ? BackendResult<Unit>::err(mapError(res.error))
+                                   : BackendResult<Unit>::ok(Unit{});
+    }
+
+    BackendResult<Unit> command(const BoardCommandDto &cmd) override {
+        cb::CppBoardCommand c{};
+        if (cmd.kind == QLatin1String("setTool")) c.kind = cb::CppBoardCommandKind::SetTool;
+        else if (cmd.kind == QLatin1String("setToolLocked")) c.kind = cb::CppBoardCommandKind::SetToolLocked;
+        else if (cmd.kind == QLatin1String("selectAll")) c.kind = cb::CppBoardCommandKind::SelectAll;
+        else if (cmd.kind == QLatin1String("clearSelection")) c.kind = cb::CppBoardCommandKind::ClearSelection;
+        else if (cmd.kind == QLatin1String("deleteSelection")) c.kind = cb::CppBoardCommandKind::DeleteSelection;
+        else if (cmd.kind == QLatin1String("duplicateSelection")) c.kind = cb::CppBoardCommandKind::DuplicateSelection;
+        else if (cmd.kind == QLatin1String("groupSelection")) c.kind = cb::CppBoardCommandKind::GroupSelection;
+        else if (cmd.kind == QLatin1String("ungroupSelection")) c.kind = cb::CppBoardCommandKind::UngroupSelection;
+        else if (cmd.kind == QLatin1String("bringForward")) c.kind = cb::CppBoardCommandKind::BringForward;
+        else if (cmd.kind == QLatin1String("sendBackward")) c.kind = cb::CppBoardCommandKind::SendBackward;
+        else if (cmd.kind == QLatin1String("bringToFront")) c.kind = cb::CppBoardCommandKind::BringToFront;
+        else if (cmd.kind == QLatin1String("sendToBack")) c.kind = cb::CppBoardCommandKind::SendToBack;
+        else if (cmd.kind == QLatin1String("toggleLockSelection")) c.kind = cb::CppBoardCommandKind::ToggleLockSelection;
+        else if (cmd.kind == QLatin1String("toggleGrid")) c.kind = cb::CppBoardCommandKind::ToggleGrid;
+        else if (cmd.kind == QLatin1String("toggleSnap")) c.kind = cb::CppBoardCommandKind::ToggleSnap;
+        else if (cmd.kind == QLatin1String("setStyle")) c.kind = cb::CppBoardCommandKind::SetStyle;
+        else if (cmd.kind == QLatin1String("undo")) c.kind = cb::CppBoardCommandKind::Undo;
+        else if (cmd.kind == QLatin1String("redo")) c.kind = cb::CppBoardCommandKind::Redo;
+        else if (cmd.kind == QLatin1String("commitTextEdit")) c.kind = cb::CppBoardCommandKind::CommitTextEdit;
+        else if (cmd.kind == QLatin1String("cancelTextEdit")) c.kind = cb::CppBoardCommandKind::CancelTextEdit;
+        else if (cmd.kind == QLatin1String("insertImage")) c.kind = cb::CppBoardCommandKind::InsertImage;
+        else {
+            return BackendResult<Unit>::err(
+                BackendError{ErrorKind::InvalidArgument, QStringLiteral("unknown board command"), 0});
+        }
+        c.tool = toCppBoardTool(cmd.tool);
+        c.locked = cmd.locked;
+        c.patch = toCppStylePatch(cmd.patch);
+        c.element_id = cmd.elementId.toStdString();
+        c.text = cmd.text.toStdString();
+        c.image = cb::CppBoardImagePlacement{
+            cmd.imageFileId.toStdString(),
+            cmd.imageStorageId.toStdString(),
+            cmd.imageX,
+            cmd.imageY,
+            cmd.imageWidth,
+            cmd.imageHeight,
+        };
+        const auto res = (*m_board)->command(std::move(c));
+        return res.error.has_error ? BackendResult<Unit>::err(mapError(res.error))
+                                   : BackendResult<Unit>::ok(Unit{});
+    }
+
+    BackendResult<Unit> sendReaction(const QString &emoji, double x, double y) override {
+        const auto res = (*m_board)->send_reaction(emoji.toStdString(), x, y);
+        return res.error.has_error ? BackendResult<Unit>::err(mapError(res.error))
+                                   : BackendResult<Unit>::ok(Unit{});
+    }
+
+    BackendResult<Unit> startTimer(quint32 durationSecs) override {
+        const auto res = (*m_board)->start_timer(durationSecs);
+        return res.error.has_error ? BackendResult<Unit>::err(mapError(res.error))
+                                   : BackendResult<Unit>::ok(Unit{});
+    }
+
+    BackendResult<Unit> cancelTimer() override {
+        const auto res = (*m_board)->cancel_timer();
+        return res.error.has_error ? BackendResult<Unit>::err(mapError(res.error))
+                                   : BackendResult<Unit>::ok(Unit{});
+    }
+
+    void uploadBoardImage(const BoardImageUploadDto &input,
+                          std::function<void(BackendResult<QString>)> cbFn) override {
+        if (!m_workerPool || !m_board) {
+            cbFn(BackendResult<QString>::err(
+                BackendError{ErrorKind::Unavailable, QStringLiteral("image upload unavailable"), 0}));
+            return;
+        }
+        auto board = m_board;
+        QPointer<QObject> target = m_callbackTarget;
+        m_workerPool->start([board, target, input, cbFn = std::move(cbFn)]() mutable {
+            cb::CppBoardImageUpload cppIn{};
+            cppIn.filename = input.filename.toStdString();
+            cppIn.mime_type = input.mimeType.toStdString();
+            cppIn.bytes.reserve(static_cast<std::size_t>(input.bytes.size()));
+            for (const char ch : input.bytes) {
+                cppIn.bytes.push_back(static_cast<std::uint8_t>(ch));
+            }
+            cppIn.x = input.x;
+            cppIn.y = input.y;
+            cppIn.width = input.width;
+            cppIn.height = input.height;
+            const auto res = (*board)->upload_board_image(std::move(cppIn));
+            auto mapped = res.error.has_error
+                ? BackendResult<QString>::err(mapError(res.error))
+                : BackendResult<QString>::ok(toQString(res.value));
+            if (target) {
+                QMetaObject::invokeMethod(
+                    target, [cbFn = std::move(cbFn), mapped = std::move(mapped)]() mutable {
+                        cbFn(std::move(mapped));
+                    },
+                    Qt::QueuedConnection);
+            }
+        });
+    }
+
+    void exportExcalidrawJson(std::function<void(BackendResult<QString>)> cbFn) override {
+        if (!m_workerPool || !m_board) {
+            cbFn(BackendResult<QString>::err(
+                BackendError{ErrorKind::Unavailable, QStringLiteral("export unavailable"), 0}));
+            return;
+        }
+        auto board = m_board;
+        QPointer<QObject> target = m_callbackTarget;
+        m_workerPool->start([board, target, cbFn = std::move(cbFn)]() mutable {
+            const auto res = (*board)->export_excalidraw_json();
+            auto mapped = res.error.has_error
+                ? BackendResult<QString>::err(mapError(res.error))
+                : BackendResult<QString>::ok(toQString(res.value));
+            if (target) {
+                QMetaObject::invokeMethod(
+                    target, [cbFn = std::move(cbFn), mapped = std::move(mapped)]() mutable {
+                        cbFn(std::move(mapped));
+                    },
+                    Qt::QueuedConnection);
+            }
+        });
     }
 
     BackendResult<Unit> setViewport(const BoardRectDto &rect) override {

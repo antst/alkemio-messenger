@@ -82,6 +82,15 @@ public:
     virtual QString documentId() const = 0;
     virtual BackendResult<CollabStatusDto> status() const = 0;
     virtual BackendResult<BoardFrameDto> takeFrame(std::optional<quint64> sinceRev) = 0;
+    virtual BackendResult<Unit> pointerBatch(const QVector<BoardPointerSampleDto> &samples,
+                                             const BoardCameraDto &camera) = 0;
+    virtual BackendResult<Unit> command(const BoardCommandDto &cmd) = 0;
+    virtual BackendResult<Unit> sendReaction(const QString &emoji, double x, double y) = 0;
+    virtual BackendResult<Unit> startTimer(quint32 durationSecs) = 0;
+    virtual BackendResult<Unit> cancelTimer() = 0;
+    virtual void uploadBoardImage(const BoardImageUploadDto &input,
+                                  std::function<void(BackendResult<QString>)> cb) = 0;
+    virtual void exportExcalidrawJson(std::function<void(BackendResult<QString>)> cb) = 0;
     virtual BackendResult<Unit> setViewport(const BoardRectDto &rect) = 0;
     virtual BackendResult<Unit> setPointer(std::optional<BoardPointDto> point,
                                            bool buttonDown,

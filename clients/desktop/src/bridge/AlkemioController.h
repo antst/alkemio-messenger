@@ -436,6 +436,7 @@ public:
     Q_INVOKABLE void closeAllDocumentWindows();
     Q_INVOKABLE QString promptSaveDocumentFile(const QString &defaultFilename,
                                                const QString &filter);
+    Q_INVOKABLE QString promptOpenImageFile();
     Q_INVOKABLE void openExternalUrl(const QString &url);
     Q_INVOKABLE void handlePushUrl(const QString &rawUrl);
     Q_INVOKABLE NotificationDecisionDto evaluateAndDispatchIncomingAlert(const QString &roomId,

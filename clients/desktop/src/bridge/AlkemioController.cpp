@@ -1752,7 +1752,7 @@ void AlkemioController::openDocument(const QString &documentId,
                 }
             });
             m_backend->openWhiteboard(
-                docId, QStringLiteral("view"), userName, userColor,
+                docId, QStringLiteral("edit"), userName, userColor,
                 [self, docId, ctrlPtr](BackendResult<std::shared_ptr<BoardSessionBridge>> res) {
                     if (!self || !ctrlPtr || self->m_whiteboardControllers.value(docId) != ctrlPtr) {
                         if (res.isOk() && res.value && *res.value) {
@@ -1850,6 +1850,11 @@ bool AlkemioController::hasUnsavedOpenDocuments() const {
             return true;
         }
     }
+    for (auto *board : std::as_const(m_whiteboardControllers)) {
+        if (board && (board->hasUnsavedEdits() || board->closingBlocked())) {
+            return true;
+        }
+    }
     return false;
 }
 
@@ -1881,6 +1886,16 @@ QString AlkemioController::promptSaveDocumentFile(const QString &defaultFilename
     const QString docsDir = QStandardPaths::writableLocation(QStandardPaths::DocumentsLocation);
     const QString suggested = QDir(docsDir.isEmpty() ? QDir::homePath() : docsDir).filePath(defaultFilename);
     return QFileDialog::getSaveFileName(nullptr, QStringLiteral("Export Document"), suggested, filter);
+}
+
+QString AlkemioController::promptOpenImageFile() {
+    const QString picsDir = QStandardPaths::writableLocation(QStandardPaths::PicturesLocation);
+    const QString startDir = picsDir.isEmpty() ? QDir::homePath() : picsDir;
+    return QFileDialog::getOpenFileName(
+        nullptr,
+        QStringLiteral("Insert Image"),
+        startDir,
+        QStringLiteral("Images (*.png *.jpg *.jpeg *.webp *.gif *.svg)"));
 }
 
 void AlkemioController::markAllNotificationsRead() {

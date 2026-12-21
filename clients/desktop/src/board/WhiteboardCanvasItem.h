@@ -20,6 +20,8 @@ class WhiteboardCanvasItem : public QQuickPaintedItem {
     Q_PROPERTY(double offsetX READ offsetX NOTIFY cameraChanged)
     Q_PROPERTY(double offsetY READ offsetY NOTIFY cameraChanged)
     Q_PROPERTY(bool contentOffscreen READ contentOffscreen NOTIFY cameraChanged)
+    Q_PROPERTY(double leftInset READ leftInset WRITE setLeftInset NOTIFY insetsChanged)
+    Q_PROPERTY(double topInset READ topInset WRITE setTopInset NOTIFY insetsChanged)
 
 public:
     explicit WhiteboardCanvasItem(QQuickItem *parent = nullptr);
@@ -38,6 +40,10 @@ public:
     double offsetX() const { return m_offsetX; }
     double offsetY() const { return m_offsetY; }
     bool contentOffscreen() const;
+    double leftInset() const { return m_leftInset; }
+    void setLeftInset(double inset);
+    double topInset() const { return m_topInset; }
+    void setTopInset(double inset);
 
     Q_INVOKABLE void zoomIn();
     Q_INVOKABLE void zoomOut();
@@ -46,6 +52,9 @@ public:
     Q_INVOKABLE void panBy(double dx, double dy);
     Q_INVOKABLE void fitRect(double x, double y, double width, double height, double paddingPx = 48.0);
     Q_INVOKABLE void fitToScene();
+    Q_INVOKABLE QPointF sceneToView(double sx, double sy) const;
+    Q_INVOKABLE QPointF viewCenterInScene() const;
+    Q_INVOKABLE void setSpacePanActive(bool active);
 
     void paint(QPainter *painter) override;
 
@@ -54,22 +63,34 @@ signals:
     void appearanceChanged();
     void viewOptionsChanged();
     void cameraChanged();
+    void insetsChanged();
 
 protected:
     void geometryChange(const QRectF &newGeometry, const QRectF &oldGeometry) override;
     void wheelEvent(QWheelEvent *event) override;
     void mousePressEvent(QMouseEvent *event) override;
+    void mouseDoubleClickEvent(QMouseEvent *event) override;
     void mouseMoveEvent(QMouseEvent *event) override;
     void mouseReleaseEvent(QMouseEvent *event) override;
     void hoverMoveEvent(QHoverEvent *event) override;
     void hoverLeaveEvent(QHoverEvent *event) override;
 
 private:
+    bool shouldUseLocalPan(Qt::MouseButton button) const;
+    alkemio::bridge::BoardCameraDto currentCamera() const;
+    void dispatchPointerSample(const QPointF &viewPos,
+                               const QString &phase,
+                               Qt::KeyboardModifiers mods,
+                               quint8 clickCount = 1,
+                               const QString &device = QStringLiteral("mouse"),
+                               double pressure = 0.5);
+    void syncCursorFromUi();
     void notifyViewportToController();
     void ensureInitialAutoFit();
     void paintBackgroundAndGrid(QPainter &painter, const QRectF &visScene) const;
     void paintSceneItems(QPainter &painter, const QRectF &visScene, bool lifted) const;
     void paintLaserTrails(QPainter &painter) const;
+    void paintEditingChrome(QPainter &painter) const;
     void paintFrameLabels(QPainter &painter) const;
     void paintCollaboratorCursors(QPainter &painter) const;
     void paintReactions(QPainter &painter) const;
@@ -80,9 +101,13 @@ private:
     double m_zoom = 1.0;
     double m_offsetX = 0.0;
     double m_offsetY = 0.0;
+    double m_leftInset = 0.0;
+    double m_topInset = 0.0;
     bool m_hasAutoFitted = false;
     bool m_userAdjustedCamera = false;
     bool m_dragging = false;
+    bool m_spacePan = false;
+    bool m_editingPointerDown = false;
     QPointF m_lastDragPos;
 };
 

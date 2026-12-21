@@ -5,12 +5,13 @@ import QtQuick.Window
 import Alkemio.Clarity
 import Alkemio.Board
 
-// Pop-out Native Read-Only Whiteboard Viewer Window (`WP-COLLAB-2b`):
+// Pop-out Native Editable Whiteboard Window (`WP-COLLAB-2b` & `WP-COLLAB-3b`, ADR-0014):
 // - Independent top-level OS Window (survives main window close-to-tray; never embedded in Column 3)
-// - 52 px Clarity Header (Whiteboard icon, title, View only pill, Timer badge, Presence + Follow popover,
-//   Frames jumper popover, Export PDF / Frame PDF / SVG / Open in Browser / Copy link menu)
-// - Native QPainter AKDL v1/v2 canvas with local 60fps pan/zoom & floating Zoom HUD
-// - Window-scoped `board` viewer shortcuts (`Qt.WindowShortcut`, zero clash with `app` or `memo` scopes)
+// - 52 px Clarity Header (Whiteboard icon, title, calm Saved/View-only pill, Reactions, Timer,
+//   Presence + Follow popover, Frames popover, Export PDF / Frame PDF / SVG / .excalidraw / Browser)
+// - Single floating Tool Palette centered 8 px below header (hidden automatically when read-only)
+// - Contextual floating Style Inspector on left (visible ONLY when selection > 0 or drawing tool active)
+// - Inline TextEdit overlay synced to scene coordinates + full window-scoped `board` shortcuts
 Window {
     id: root
 
@@ -18,25 +19,106 @@ Window {
     property var appController: null
     property var docController: null
     property string documentId: ""
+    property bool forceCloseApproved: false
 
     visible: true
     flags: Qt.Window
     modality: Qt.NonModal
-    width: 1120
-    height: 760
-    minimumWidth: 520
-    minimumHeight: 400
+    width: 1220
+    height: 800
+    minimumWidth: 640
+    minimumHeight: 460
     color: ClarityTokens.surfaceCanvas
     title: docController ? (docController.title + " — " + ClarityStrings.appName) : ClarityStrings.docKindWhiteboard
 
+    readonly property bool isEditable: Boolean(docController && docController.editable)
     readonly property bool hasFrames: Boolean(docController && docController.frames && docController.frames.length > 0)
     readonly property bool isFollowing: Boolean(docController && docController.followedClientId && docController.followedClientId.length > 0)
     readonly property var activeTimer: (docController && docController.activeTimer) ? docController.activeTimer : ({ active: false })
+    readonly property var styleValues: (docController && docController.styleValues) ? docController.styleValues : ({})
+    readonly property var styleMixed: (docController && docController.styleMixedFields) ? docController.styleMixedFields : []
+    readonly property string activeTool: docController ? docController.activeTool : "select"
+    readonly property int selectionCount: docController ? docController.selectionCount : 0
+    readonly property bool boardShortcutsEnabled: !inlineTextEdit.activeFocus && !(docController && docController.hasTextEdit)
+    readonly property bool editShortcutsEnabled: isEditable && boardShortcutsEnabled
+
     readonly property string activeFrameId: {
         if (!hasFrames) return ""
         const idx = (docController.activeFrameIndex >= 0 && docController.activeFrameIndex < docController.frames.length)
                     ? docController.activeFrameIndex : 0
         return docController.frames[idx].frameId || ""
+    }
+
+    function isStyleMixed(field) {
+        return styleMixed && styleMixed.indexOf(field) >= 0
+    }
+
+    function isDrainingUnsaved() {
+        return Boolean(docController && docController.phase === "draining" && docController.hasUnsavedEdits &&
+                       (docController.saveState === "saving" || docController.saveState === "unconfirmed"))
+    }
+
+    readonly property string statusLabel: {
+        if (!docController) return ClarityStrings.docStatusConnecting
+        if (docController.closingBlocked || docController.banner === "documentDeleted" || docController.banner === "unavailable") {
+            return ClarityStrings.docStatusProblem
+        }
+        if (!isEditable || docController.banner === "singleEditor" || docController.banner === "noEditPermission") {
+            return ClarityStrings.boardViewOnly
+        }
+        if (docController.phase === "connecting") return ClarityStrings.docStatusConnecting
+        if (docController.phase === "loading") return ClarityStrings.docStatusLoading
+        if (docController.phase === "reconnecting") return ClarityStrings.docStatusReconnecting
+        if (docController.phase === "offline") return ClarityStrings.docStatusOffline
+        if (docController.saveState === "delayed") return ClarityStrings.docStatusSaveDelayed
+        if (isDrainingUnsaved()) return ClarityStrings.docStatusSaving
+        return ClarityStrings.docStatusSaved
+    }
+
+    readonly property string statusIcon: {
+        if (!docController) return ClarityIcons.statusRefresh
+        if (docController.closingBlocked || docController.banner === "documentDeleted" || docController.banner === "unavailable") {
+            return ClarityIcons.statusAlert
+        }
+        if (!isEditable || docController.banner === "singleEditor" || docController.banner === "noEditPermission") {
+            return ClarityIcons.docViewOnly
+        }
+        if (docController.phase === "connecting" || docController.phase === "loading" || docController.phase === "reconnecting") {
+            return ClarityIcons.statusRefresh
+        }
+        if (docController.phase === "offline") return ClarityIcons.docOffline
+        if (docController.saveState === "delayed") return ClarityIcons.docSaveDelayed
+        if (isDrainingUnsaved()) return ClarityIcons.docSaving
+        return ClarityIcons.docSaved
+    }
+
+    readonly property color statusColor: {
+        if (!docController) return ClarityTokens.textSecondary
+        if (docController.closingBlocked || docController.banner === "documentDeleted" || docController.banner === "unavailable") {
+            return ClarityTokens.danger
+        }
+        if (docController.phase === "offline" || docController.saveState === "delayed") {
+            return ClarityTokens.warning
+        }
+        return ClarityTokens.textSecondary
+    }
+
+    readonly property string bannerText: {
+        if (!docController) return ""
+        switch (docController.banner) {
+        case "documentDeleted": return ClarityStrings.docBannerDeleted
+        case "unavailable": return ClarityStrings.docBannerUnavailable
+        case "editsNotSaved": return ClarityStrings.docBannerNotSaved
+        case "sizeLimit": return ClarityStrings.docBannerSizeLimit
+        case "contentRefused": return ClarityStrings.docBannerChangeRefused
+        case "accessChangedWithLocalEdits": return ClarityStrings.docBannerAccessChanged
+        case "singleEditor": return ClarityStrings.docBannerSingleEditor
+        case "noEditPermission": return ClarityStrings.docBannerNoEditAccess
+        case "offline": return isEditable ? ClarityStrings.docBannerOffline : ClarityStrings.errorOffline
+        case "roomFull": return ClarityStrings.docBannerFull
+        case "journalRestored": return ClarityStrings.docBannerRestored
+        default: return ""
+        }
     }
 
     onActiveChanged: {
@@ -45,7 +127,12 @@ Window {
         }
     }
 
-    onClosing: {
+    onClosing: (close) => {
+        if (!forceCloseApproved && docController && docController.closingBlocked) {
+            close.accepted = false
+            unsavedBoardDialog.open()
+            return
+        }
         if (appController && documentId.length > 0) {
             appController.closeDocumentWindow(documentId)
         }
@@ -67,23 +154,84 @@ Window {
         }
     }
 
-    // ---- Window-scoped `board` viewer commands (`Qt.WindowShortcut`, zero clash with `app`/`memo`) ----
+    Connections {
+        target: root.docController
+        ignoreUnknownSignals: true
+        function onTextEditChanged() {
+            if (root.docController && root.docController.hasTextEdit) {
+                const te = root.docController.activeTextEdit
+                inlineTextEdit.text = te.text || ""
+                inlineTextEdit.forceActiveFocus()
+                inlineTextEdit.selectAll()
+            }
+        }
+    }
+
+    // ---- Window-scoped `board` viewer commands (`Qt.WindowShortcut`) ----
     Shortcut { sequences: [ClarityCommands.chord_boardZoomIn, "Ctrl+="]; context: Qt.WindowShortcut; onActivated: boardCanvas.zoomIn() }
     Shortcut { sequence: ClarityCommands.chord_boardZoomOut; context: Qt.WindowShortcut; onActivated: boardCanvas.zoomOut() }
     Shortcut { sequence: ClarityCommands.chord_boardZoomReset; context: Qt.WindowShortcut; onActivated: boardCanvas.resetZoom() }
     Shortcut {
         sequence: ClarityCommands.chord_boardZoomFit
         context: Qt.WindowShortcut
+        enabled: root.boardShortcutsEnabled
         onActivated: {
             if (root.docController) root.docController.fitScene()
             boardCanvas.fitToScene()
         }
     }
-    Shortcut { sequence: ClarityCommands.chord_boardNextFrame; context: Qt.WindowShortcut; onActivated: if (root.docController) root.docController.stepFrame(1) }
-    Shortcut { sequence: ClarityCommands.chord_boardPrevFrame; context: Qt.WindowShortcut; onActivated: if (root.docController) root.docController.stepFrame(-1) }
-    Shortcut { sequence: ClarityCommands.chord_boardToggleGrid; context: Qt.WindowShortcut; onActivated: boardCanvas.showGrid = !boardCanvas.showGrid }
+    Shortcut { sequence: ClarityCommands.chord_boardNextFrame; context: Qt.WindowShortcut; enabled: root.boardShortcutsEnabled; onActivated: if (root.docController) root.docController.stepFrame(1) }
+    Shortcut { sequence: ClarityCommands.chord_boardPrevFrame; context: Qt.WindowShortcut; enabled: root.boardShortcutsEnabled; onActivated: if (root.docController) root.docController.stepFrame(-1) }
+    Shortcut {
+        sequence: ClarityCommands.chord_boardToggleGrid
+        context: Qt.WindowShortcut
+        enabled: root.boardShortcutsEnabled
+        onActivated: {
+            if (root.isEditable && root.docController) root.docController.sendSimpleCommand("toggleGrid")
+            else boardCanvas.showGrid = !boardCanvas.showGrid
+        }
+    }
     Shortcut { sequence: ClarityCommands.chord_boardExportPdf; context: Qt.WindowShortcut; onActivated: root.exportPdfInteractive("") }
     Shortcut { sequence: ClarityCommands.chord_closeWindow; context: Qt.WindowShortcut; onActivated: root.close() }
+
+    // ---- Window-scoped `board` editing commands (disabled when inline TextEdit is focused or view-only) ----
+    Shortcut { sequences: ClarityCommands.chord_boardToolSelect.split("|"); context: Qt.WindowShortcut; enabled: root.editShortcutsEnabled; onActivated: root.docController.setTool("select") }
+    Shortcut { sequence: ClarityCommands.chord_boardToolHand; context: Qt.WindowShortcut; enabled: root.editShortcutsEnabled; onActivated: root.docController.setTool("hand") }
+    Shortcut { sequences: ClarityCommands.chord_boardToolRectangle.split("|"); context: Qt.WindowShortcut; enabled: root.editShortcutsEnabled; onActivated: root.docController.setTool("rectangle") }
+    Shortcut { sequences: ClarityCommands.chord_boardToolDiamond.split("|"); context: Qt.WindowShortcut; enabled: root.editShortcutsEnabled; onActivated: root.docController.setTool("diamond") }
+    Shortcut { sequences: ClarityCommands.chord_boardToolEllipse.split("|"); context: Qt.WindowShortcut; enabled: root.editShortcutsEnabled; onActivated: root.docController.setTool("ellipse") }
+    Shortcut { sequences: ClarityCommands.chord_boardToolArrow.split("|"); context: Qt.WindowShortcut; enabled: root.editShortcutsEnabled; onActivated: root.docController.setTool("arrow") }
+    Shortcut { sequences: ClarityCommands.chord_boardToolLine.split("|"); context: Qt.WindowShortcut; enabled: root.editShortcutsEnabled; onActivated: root.docController.setTool("line") }
+    Shortcut { sequences: ClarityCommands.chord_boardToolDraw.split("|"); context: Qt.WindowShortcut; enabled: root.editShortcutsEnabled; onActivated: root.docController.setTool("draw") }
+    Shortcut { sequences: ClarityCommands.chord_boardToolText.split("|"); context: Qt.WindowShortcut; enabled: root.editShortcutsEnabled; onActivated: root.docController.setTool("text") }
+    Shortcut { sequence: ClarityCommands.chord_boardToolImage; context: Qt.WindowShortcut; enabled: root.editShortcutsEnabled; onActivated: root.insertImageInteractive() }
+    Shortcut { sequence: ClarityCommands.chord_boardToolFrame; context: Qt.WindowShortcut; enabled: root.editShortcutsEnabled; onActivated: root.docController.setTool("frame") }
+    Shortcut { sequences: ClarityCommands.chord_boardToolEraser.split("|"); context: Qt.WindowShortcut; enabled: root.editShortcutsEnabled; onActivated: root.docController.setTool("eraser") }
+    Shortcut { sequence: ClarityCommands.chord_boardToolLaser; context: Qt.WindowShortcut; enabled: root.editShortcutsEnabled; onActivated: root.docController.setTool("laser") }
+    Shortcut { sequence: ClarityCommands.chord_boardToolLock; context: Qt.WindowShortcut; enabled: root.editShortcutsEnabled; onActivated: root.docController.toggleToolLocked() }
+
+    Shortcut { sequence: ClarityCommands.chord_boardUndo; context: Qt.WindowShortcut; enabled: root.editShortcutsEnabled; onActivated: root.docController.sendSimpleCommand("undo") }
+    Shortcut { sequences: ClarityCommands.chord_boardRedo.split("|"); context: Qt.WindowShortcut; enabled: root.editShortcutsEnabled; onActivated: root.docController.sendSimpleCommand("redo") }
+    Shortcut { sequence: ClarityCommands.chord_boardGroup; context: Qt.WindowShortcut; enabled: root.editShortcutsEnabled; onActivated: root.docController.sendSimpleCommand("groupSelection") }
+    Shortcut { sequence: ClarityCommands.chord_boardUngroup; context: Qt.WindowShortcut; enabled: root.editShortcutsEnabled; onActivated: root.docController.sendSimpleCommand("ungroupSelection") }
+    Shortcut { sequence: ClarityCommands.chord_boardForward; context: Qt.WindowShortcut; enabled: root.editShortcutsEnabled; onActivated: root.docController.sendSimpleCommand("bringForward") }
+    Shortcut { sequence: ClarityCommands.chord_boardBackward; context: Qt.WindowShortcut; enabled: root.editShortcutsEnabled; onActivated: root.docController.sendSimpleCommand("sendBackward") }
+    Shortcut { sequence: ClarityCommands.chord_boardToFront; context: Qt.WindowShortcut; enabled: root.editShortcutsEnabled; onActivated: root.docController.sendSimpleCommand("bringToFront") }
+    Shortcut { sequence: ClarityCommands.chord_boardToBack; context: Qt.WindowShortcut; enabled: root.editShortcutsEnabled; onActivated: root.docController.sendSimpleCommand("sendToBack") }
+    Shortcut { sequence: ClarityCommands.chord_boardDuplicate; context: Qt.WindowShortcut; enabled: root.editShortcutsEnabled; onActivated: root.docController.sendSimpleCommand("duplicateSelection") }
+    Shortcut { sequence: ClarityCommands.chord_boardSelectAll; context: Qt.WindowShortcut; enabled: root.editShortcutsEnabled; onActivated: root.docController.sendSimpleCommand("selectAll") }
+    Shortcut { sequences: ClarityCommands.chord_boardDelete.split("|"); context: Qt.WindowShortcut; enabled: root.editShortcutsEnabled && root.selectionCount > 0; onActivated: root.docController.sendSimpleCommand("deleteSelection") }
+    Shortcut { sequence: ClarityCommands.chord_boardToggleSnap; context: Qt.WindowShortcut; enabled: root.editShortcutsEnabled; onActivated: root.docController.sendSimpleCommand("toggleSnap") }
+    Shortcut { sequence: "Escape"; context: Qt.WindowShortcut; enabled: root.editShortcutsEnabled && root.selectionCount > 0; onActivated: root.docController.sendSimpleCommand("clearSelection") }
+
+    function insertImageInteractive() {
+        if (!appController || !docController || !isEditable) return
+        const path = appController.promptOpenImageFile()
+        if (path && path.length > 0) {
+            const center = boardCanvas.viewCenterInScene()
+            docController.uploadBoardImageFromFile(path, center.x, center.y)
+        }
+    }
 
     function exportPdfInteractive(frameId) {
         if (!appController || !docController) return
@@ -107,14 +255,12 @@ Window {
         }
     }
 
-    readonly property string bannerText: {
-        if (!docController) return ""
-        switch (docController.banner) {
-        case "documentDeleted": return ClarityStrings.docBannerDeleted
-        case "unavailable": return ClarityStrings.docBannerUnavailable
-        case "offline": return ClarityStrings.errorOffline
-        case "roomFull": return ClarityStrings.docBannerFull
-        default: return ""
+    function exportExcalidrawInteractive() {
+        if (!appController || !docController) return
+        const baseName = (docController.title || "whiteboard").replace(/[^a-zA-Z0-9._-]+/g, "-")
+        const dest = appController.promptSaveDocumentFile(baseName + ".excalidraw", "Excalidraw (*.excalidraw *.json)")
+        if (dest && dest.length > 0) {
+            docController.exportExcalidrawJsonToFile(dest)
         }
     }
 
@@ -131,7 +277,7 @@ Window {
                 anchors.fill: parent
                 anchors.leftMargin: ClarityTokens.space_s16
                 anchors.rightMargin: ClarityTokens.space_s12
-                spacing: ClarityTokens.space_s12
+                spacing: ClarityTokens.space_s8
 
                 Rectangle {
                     Layout.preferredWidth: 28
@@ -170,48 +316,95 @@ Window {
                     }
                 }
 
-                // View-only status pill
+                // Calm Status Pill ("Saved" when live writable, "View only" when read-only)
                 Rectangle {
-                    objectName: "whiteboardViewOnlyPill"
+                    objectName: "whiteboardStatusPill"
                     radius: ClarityTokens.radius_capsule
                     color: ClarityTokens.surfaceRaised
                     border.width: Clarity.hairline(Screen.devicePixelRatio)
                     border.color: ClarityTokens.separator
                     implicitHeight: 26
-                    implicitWidth: viewOnlyRow.implicitWidth + ClarityTokens.space_s16
+                    implicitWidth: statusPillRow.implicitWidth + ClarityTokens.space_s16
 
                     Row {
-                        id: viewOnlyRow
+                        id: statusPillRow
                         anchors.centerIn: parent
                         spacing: 5
 
                         ClarityIcon {
                             anchors.verticalCenter: parent.verticalCenter
-                            iconUrl: ClarityIcons.docViewOnly
+                            iconUrl: root.statusIcon
                             size: 13
-                            color: ClarityTokens.textSecondary
+                            color: root.statusColor
                         }
 
                         Text {
+                            objectName: "whiteboardStatusText"
                             anchors.verticalCenter: parent.verticalCenter
-                            text: ClarityStrings.boardViewOnly
-                            color: ClarityTokens.textSecondary
+                            text: root.statusLabel
+                            color: root.statusColor
                             font.pixelSize: ClarityTokens.fontSize_caption
                             font.weight: Font.Medium
                         }
                     }
                 }
 
-                // Active Countdown Timer Pill (when a collaborator runs a whiteboard timer)
+                // Reactions Popover Button
+                ClarityButton {
+                    objectName: "whiteboardReactionsBtn"
+                    variant: "icon"
+                    iconSource: ClarityIcons.boardReaction
+                    accessibleLabel: ClarityStrings.boardReactions
+                    ToolTip.visible: hovered
+                    ToolTip.text: ClarityStrings.boardReactions
+                    onClicked: reactionsPopover.open()
+
+                    Popup {
+                        id: reactionsPopover
+                        x: Math.max(-140, parent.width - width)
+                        y: parent.height + 6
+                        padding: ClarityTokens.space_s8
+
+                        background: Rectangle {
+                            radius: ClarityTokens.radius_r10
+                            color: ClarityTokens.surfaceOverlay
+                            border.width: Clarity.hairline(Screen.devicePixelRatio)
+                            border.color: ClarityTokens.separator
+                        }
+
+                        contentItem: Row {
+                            spacing: ClarityTokens.space_s4
+                            Repeater {
+                                model: ["👍", "❤️", "🎉", "🔥", "👀", "🙌"]
+                                delegate: ClarityButton {
+                                    required property string modelData
+                                    variant: "ghost"
+                                    isEmoji: true
+                                    implicitWidth: 34
+                                    implicitHeight: 34
+                                    text: modelData
+                                    onClicked: {
+                                        if (root.docController) {
+                                            const c = boardCanvas.viewCenterInScene()
+                                            root.docController.sendReaction(modelData, c.x, c.y)
+                                        }
+                                        reactionsPopover.close()
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Countdown Timer Pill / Popover
                 Rectangle {
                     objectName: "whiteboardTimerPill"
-                    visible: Boolean(root.activeTimer && root.activeTimer.active)
                     radius: ClarityTokens.radius_capsule
-                    color: ClarityTokens.surfaceSelected
-                    border.width: Clarity.hairline(Screen.devicePixelRatio)
+                    color: (root.activeTimer && root.activeTimer.active) ? ClarityTokens.surfaceSelected : (timerArea.containsMouse ? ClarityTokens.surfaceHover : "transparent")
+                    border.width: (root.activeTimer && root.activeTimer.active) ? Clarity.hairline(Screen.devicePixelRatio) : 0
                     border.color: ClarityTokens.accent
-                    implicitHeight: 26
-                    implicitWidth: timerRow.implicitWidth + ClarityTokens.space_s16
+                    implicitHeight: 28
+                    implicitWidth: (root.activeTimer && root.activeTimer.active) ? (timerRow.implicitWidth + ClarityTokens.space_s16) : 32
 
                     Row {
                         id: timerRow
@@ -221,17 +414,101 @@ Window {
                         ClarityIcon {
                             anchors.verticalCenter: parent.verticalCenter
                             iconUrl: ClarityIcons.boardTimer
-                            size: 13
-                            color: ClarityTokens.accent
+                            size: 14
+                            color: (root.activeTimer && root.activeTimer.active) ? ClarityTokens.accent : ClarityTokens.textPrimary
                         }
 
                         Text {
                             objectName: "whiteboardTimerText"
+                            visible: Boolean(root.activeTimer && root.activeTimer.active)
                             anchors.verticalCenter: parent.verticalCenter
                             text: root.activeTimer.formattedText ? root.activeTimer.formattedText : ""
                             color: ClarityTokens.accent
                             font.pixelSize: ClarityTokens.fontSize_caption
                             font.weight: Font.DemiBold
+                        }
+                    }
+
+                    MouseArea {
+                        id: timerArea
+                        anchors.fill: parent
+                        hoverEnabled: true
+                        cursorShape: Qt.PointingHandCursor
+                        Accessible.role: Accessible.Button
+                        Accessible.name: ClarityStrings.boardTimer
+                        onClicked: timerPopover.open()
+                    }
+
+                    Popup {
+                        id: timerPopover
+                        x: Math.max(-180, parent.width - width)
+                        y: parent.height + 6
+                        width: 224
+                        padding: ClarityTokens.space_s12
+
+                        background: Rectangle {
+                            radius: ClarityTokens.radius_r10
+                            color: ClarityTokens.surfaceOverlay
+                            border.width: Clarity.hairline(Screen.devicePixelRatio)
+                            border.color: ClarityTokens.separator
+                        }
+
+                        contentItem: ColumnLayout {
+                            spacing: ClarityTokens.space_s8
+
+                            Text {
+                                text: ClarityStrings.boardTimer
+                                color: ClarityTokens.textPrimary
+                                font.pixelSize: ClarityTokens.fontSize_rowTitle
+                                font.weight: ClarityTokens.fontWeight_rowTitle
+                            }
+
+                            RowLayout {
+                                Layout.fillWidth: true
+                                spacing: ClarityTokens.space_s4
+
+                                Repeater {
+                                    model: [
+                                        { label: "1m", secs: 60 },
+                                        { label: "3m", secs: 180 },
+                                        { label: "5m", secs: 300 },
+                                        { label: "10m", secs: 600 }
+                                    ]
+                                    delegate: ClarityButton {
+                                        required property var modelData
+                                        Layout.fillWidth: true
+                                        variant: "secondary"
+                                        implicitWidth: 44
+                                        implicitHeight: 28
+                                        text: modelData.label
+                                        onClicked: {
+                                            if (root.docController) root.docController.startTimer(modelData.secs)
+                                            timerPopover.close()
+                                        }
+                                    }
+                                }
+                            }
+
+                            ClarityButton {
+                                visible: Boolean(root.activeTimer && root.activeTimer.active)
+                                Layout.fillWidth: true
+                                variant: "ghost"
+                                destructive: true
+                                implicitHeight: 28
+                                text: ClarityStrings.boardTimerCancel
+                                onClicked: {
+                                    if (root.docController) root.docController.cancelTimer()
+                                    timerPopover.close()
+                                }
+                            }
+
+                            Text {
+                                Layout.fillWidth: true
+                                text: ClarityStrings.boardTimerHint
+                                color: ClarityTokens.textSecondary
+                                font.pixelSize: ClarityTokens.fontSize_caption
+                                wrapMode: Text.Wrap
+                            }
                         }
                     }
                 }
@@ -512,7 +789,7 @@ Window {
                     }
                 }
 
-                // Overflow `⋯` Menu (Export PDF / Frame PDF / SVG / Grid / Open in Browser / Copy link)
+                // Overflow `⋯` Menu
                 ClarityButton {
                     id: moreMenuBtn
                     objectName: "whiteboardMoreBtn"
@@ -523,6 +800,24 @@ Window {
 
                     Menu {
                         id: moreMenu
+
+                        MenuItem {
+                            visible: root.isEditable
+                            height: visible ? implicitHeight : 0
+                            enabled: Boolean(root.docController && root.docController.canUndo)
+                            text: ClarityStrings.docUndo
+                            onTriggered: if (root.docController) root.docController.sendSimpleCommand("undo")
+                        }
+
+                        MenuItem {
+                            visible: root.isEditable
+                            height: visible ? implicitHeight : 0
+                            enabled: Boolean(root.docController && root.docController.canRedo)
+                            text: ClarityStrings.docRedo
+                            onTriggered: if (root.docController) root.docController.sendSimpleCommand("redo")
+                        }
+
+                        MenuSeparator { visible: root.isEditable; height: visible ? implicitHeight : 0 }
 
                         MenuItem {
                             objectName: "boardMenuExportPdf"
@@ -544,13 +839,31 @@ Window {
                             onTriggered: root.exportSvgInteractive("")
                         }
 
+                        MenuItem {
+                            objectName: "boardMenuExportExcalidraw"
+                            text: "Export .excalidraw…"
+                            onTriggered: root.exportExcalidrawInteractive()
+                        }
+
                         MenuSeparator {}
 
                         MenuItem {
                             text: ClarityStrings.boardViewGrid
                             checkable: true
                             checked: boardCanvas.showGrid
-                            onTriggered: boardCanvas.showGrid = checked
+                            onTriggered: {
+                                if (root.isEditable && root.docController) root.docController.sendSimpleCommand("toggleGrid")
+                                else boardCanvas.showGrid = checked
+                            }
+                        }
+
+                        MenuItem {
+                            visible: root.isEditable
+                            height: visible ? implicitHeight : 0
+                            text: ClarityStrings.boardViewSnap
+                            checkable: true
+                            checked: Boolean(root.docController && root.docController.snapEnabled)
+                            onTriggered: if (root.docController) root.docController.sendSimpleCommand("toggleSnap")
                         }
 
                         MenuSeparator {}
@@ -583,7 +896,7 @@ Window {
             }
         }
 
-        // Inline Status / Recovery Banner (when offline/unavailable/deleted)
+        // Inline Status / Recovery Banner
         Rectangle {
             visible: root.bannerText.length > 0
             Layout.fillWidth: true
@@ -627,10 +940,25 @@ Window {
             }
         }
 
-        // ---- Main Interactive AKDL v1/v2 Whiteboard Canvas + Floating HUD ----
+        // ---- Main Interactive AKDL v1/v2 Whiteboard Canvas + Floating Palettes ----
         Item {
+            id: canvasStage
             Layout.fillWidth: true
             Layout.fillHeight: true
+            focus: root.boardShortcutsEnabled
+
+            Keys.onPressed: (ev) => {
+                if (ev.key === Qt.Key_Space && !ev.isAutoRepeat && root.boardShortcutsEnabled) {
+                    ev.accepted = true
+                    boardCanvas.setSpacePanActive(true)
+                }
+            }
+            Keys.onReleased: (ev) => {
+                if (ev.key === Qt.Key_Space && !ev.isAutoRepeat) {
+                    ev.accepted = true
+                    boardCanvas.setSpacePanActive(false)
+                }
+            }
 
             WhiteboardCanvasItem {
                 id: boardCanvas
@@ -638,6 +966,741 @@ Window {
                 anchors.fill: parent
                 docController: root.docController
                 darkMode: ClarityTokens.dark
+                leftInset: styleInspectorCard.visible ? (styleInspectorCard.width + 20) : 0
+                topInset: toolPalette.visible ? 44 : 0
+            }
+
+            // 1. Single Floating Tool Palette (centered 8 px below 52 px header; hidden when view-only)
+            Rectangle {
+                id: toolPalette
+                objectName: "whiteboardToolPalette"
+                visible: root.isEditable
+                anchors.horizontalCenter: parent.horizontalCenter
+                anchors.top: parent.top
+                anchors.topMargin: ClarityTokens.space_s8
+                radius: ClarityTokens.radius_r10
+                color: ClarityTokens.surfaceOverlay
+                border.width: Clarity.hairline(Screen.devicePixelRatio)
+                border.color: ClarityTokens.separator
+                implicitHeight: 40
+                implicitWidth: toolRow.implicitWidth + ClarityTokens.space_s12
+                z: 20
+
+                Row {
+                    id: toolRow
+                    anchors.centerIn: parent
+                    spacing: 2
+
+                    Repeater {
+                        model: [
+                            { id: "select", icon: ClarityIcons.boardSelect, label: ClarityStrings.boardToolSelect },
+                            { id: "hand", icon: ClarityIcons.boardHand, label: ClarityStrings.boardToolHand },
+                            { id: "rectangle", icon: ClarityIcons.boardRectangle, label: ClarityStrings.boardToolRectangle },
+                            { id: "diamond", icon: ClarityIcons.boardDiamond, label: ClarityStrings.boardToolDiamond },
+                            { id: "ellipse", icon: ClarityIcons.boardEllipse, label: ClarityStrings.boardToolEllipse },
+                            { id: "arrow", icon: ClarityIcons.boardArrow, label: ClarityStrings.boardToolArrow },
+                            { id: "line", icon: ClarityIcons.boardLine, label: ClarityStrings.boardToolLine },
+                            { id: "draw", icon: ClarityIcons.boardDraw, label: ClarityStrings.boardToolDraw },
+                            { id: "text", icon: ClarityIcons.boardText, label: ClarityStrings.boardToolText },
+                            { id: "image", icon: ClarityIcons.boardImage, label: ClarityStrings.boardToolImage },
+                            { id: "frame", icon: ClarityIcons.boardFrame, label: ClarityStrings.boardToolFrame },
+                            { id: "eraser", icon: ClarityIcons.boardEraser, label: ClarityStrings.boardToolEraser },
+                            { id: "laser", icon: ClarityIcons.boardLaser, label: ClarityStrings.boardToolLaser }
+                        ]
+                        delegate: ClarityButton {
+                            required property var modelData
+                            objectName: "boardToolBtn_" + modelData.id
+                            variant: "icon"
+                            implicitWidth: 30
+                            implicitHeight: 30
+                            active: modelData.id !== "image" && root.activeTool === modelData.id
+                            iconSource: modelData.icon
+                            accessibleLabel: modelData.label
+                            ToolTip.visible: hovered
+                            ToolTip.text: modelData.label
+                            onClicked: {
+                                if (!root.docController) return
+                                if (modelData.id === "image") {
+                                    root.insertImageInteractive()
+                                } else {
+                                    root.docController.setTool(modelData.id)
+                                }
+                            }
+                        }
+                    }
+
+                    Rectangle {
+                        anchors.verticalCenter: parent.verticalCenter
+                        width: Clarity.hairline(Screen.devicePixelRatio)
+                        height: 20
+                        color: ClarityTokens.separator
+                    }
+
+                    ClarityButton {
+                        objectName: "boardToolLockBtn"
+                        variant: "icon"
+                        implicitWidth: 30
+                        implicitHeight: 30
+                        active: Boolean(root.docController && root.docController.toolLocked)
+                        iconSource: ClarityIcons.boardLock
+                        accessibleLabel: ClarityStrings.boardToolLock
+                        ToolTip.visible: hovered
+                        ToolTip.text: ClarityStrings.boardToolLock
+                        onClicked: if (root.docController) root.docController.toggleToolLocked()
+                    }
+
+                    Rectangle {
+                        anchors.verticalCenter: parent.verticalCenter
+                        width: Clarity.hairline(Screen.devicePixelRatio)
+                        height: 20
+                        color: ClarityTokens.separator
+                    }
+
+                    ClarityButton {
+                        objectName: "boardUndoBtn"
+                        variant: "icon"
+                        implicitWidth: 30
+                        implicitHeight: 30
+                        enabled: Boolean(root.docController && root.docController.canUndo)
+                        iconSource: ClarityIcons.memoUndo
+                        accessibleLabel: ClarityStrings.docUndo
+                        ToolTip.visible: hovered
+                        ToolTip.text: ClarityStrings.docUndo
+                        onClicked: if (root.docController) root.docController.sendSimpleCommand("undo")
+                    }
+
+                    ClarityButton {
+                        objectName: "boardRedoBtn"
+                        variant: "icon"
+                        implicitWidth: 30
+                        implicitHeight: 30
+                        enabled: Boolean(root.docController && root.docController.canRedo)
+                        iconSource: ClarityIcons.memoRedo
+                        accessibleLabel: ClarityStrings.docRedo
+                        ToolTip.visible: hovered
+                        ToolTip.text: ClarityStrings.docRedo
+                        onClicked: if (root.docController) root.docController.sendSimpleCommand("redo")
+                    }
+                }
+            }
+
+            // 2. Contextual Floating Style Inspector (left card, visible ONLY when selection > 0 or drawing tool active)
+            Rectangle {
+                id: styleInspectorCard
+                objectName: "whiteboardStyleInspector"
+                visible: Boolean(root.docController && root.docController.showStyleInspector)
+                anchors.left: parent.left
+                anchors.leftMargin: ClarityTokens.space_s16
+                anchors.top: parent.top
+                anchors.topMargin: 58
+                width: 224
+                height: Math.min(styleScrollCol.implicitHeight + ClarityTokens.space_s24, parent.height - 128)
+                radius: ClarityTokens.radius_r10
+                color: ClarityTokens.surfaceOverlay
+                border.width: Clarity.hairline(Screen.devicePixelRatio)
+                border.color: ClarityTokens.separator
+                z: 18
+
+                Flickable {
+                    anchors.fill: parent
+                    anchors.margins: ClarityTokens.space_s12
+                    clip: true
+                    contentWidth: width
+                    contentHeight: styleScrollCol.implicitHeight
+                    boundsBehavior: Flickable.StopAtBounds
+
+                    ColumnLayout {
+                        id: styleScrollCol
+                        width: parent.width
+                        spacing: ClarityTokens.space_s8
+
+                        // Stroke Color
+                        ColumnLayout {
+                            Layout.fillWidth: true
+                            spacing: ClarityTokens.space_s4
+
+                            RowLayout {
+                                Layout.fillWidth: true
+                                Text {
+                                    text: ClarityStrings.boardStyleStroke
+                                    color: ClarityTokens.textSecondary
+                                    font.pixelSize: ClarityTokens.fontSize_caption
+                                    font.weight: Font.DemiBold
+                                }
+                                Item { Layout.fillWidth: true }
+                                Text {
+                                    objectName: "boardStyleMixedStroke"
+                                    visible: root.isStyleMixed("strokeColor")
+                                    text: ClarityStrings.boardStyleMixed
+                                    color: ClarityTokens.accent
+                                    font.pixelSize: ClarityTokens.fontSize_caption
+                                    font.weight: Font.Medium
+                                }
+                            }
+
+                            Row {
+                                spacing: 5
+                                Repeater {
+                                    model: ["#1A1D21", "#0B7285", "#2B6CB0", "#1F9D55", "#C77700", "#D92D20", "#7A4DD8"]
+                                    delegate: Rectangle {
+                                        required property string modelData
+                                        width: 22; height: 22; radius: 6
+                                        color: modelData
+                                        border.width: (!root.isStyleMixed("strokeColor") && root.styleValues.strokeColor === modelData) ? 2 : 1
+                                        border.color: (!root.isStyleMixed("strokeColor") && root.styleValues.strokeColor === modelData) ? ClarityTokens.accent : ClarityTokens.separator
+                                        MouseArea {
+                                            anchors.fill: parent
+                                            cursorShape: Qt.PointingHandCursor
+                                            onClicked: if (root.docController) root.docController.applyStylePatch({ strokeColor: modelData })
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        // Fill Color
+                        ColumnLayout {
+                            Layout.fillWidth: true
+                            spacing: ClarityTokens.space_s4
+
+                            RowLayout {
+                                Layout.fillWidth: true
+                                Text {
+                                    text: ClarityStrings.boardStyleFill
+                                    color: ClarityTokens.textSecondary
+                                    font.pixelSize: ClarityTokens.fontSize_caption
+                                    font.weight: Font.DemiBold
+                                }
+                                Item { Layout.fillWidth: true }
+                                Text {
+                                    objectName: "boardStyleMixedFill"
+                                    visible: root.isStyleMixed("backgroundColor")
+                                    text: ClarityStrings.boardStyleMixed
+                                    color: ClarityTokens.accent
+                                    font.pixelSize: ClarityTokens.fontSize_caption
+                                    font.weight: Font.Medium
+                                }
+                            }
+
+                            Row {
+                                spacing: 5
+                                Repeater {
+                                    model: ["transparent", "#E6F7FA", "#E8F7EE", "#FFF8E8", "#FDF2F2", "#F3EEFF", "#F1F3F6"]
+                                    delegate: Rectangle {
+                                        required property string modelData
+                                        width: 22; height: 22; radius: 6
+                                        color: modelData === "transparent" ? ClarityTokens.surfaceCanvas : modelData
+                                        border.width: (!root.isStyleMixed("backgroundColor") && root.styleValues.backgroundColor === modelData) ? 2 : 1
+                                        border.color: (!root.isStyleMixed("backgroundColor") && root.styleValues.backgroundColor === modelData) ? ClarityTokens.accent : ClarityTokens.separator
+
+                                        Rectangle {
+                                            visible: modelData === "transparent"
+                                            anchors.centerIn: parent
+                                            width: 16; height: 1.5
+                                            rotation: -45
+                                            color: ClarityTokens.danger
+                                        }
+
+                                        MouseArea {
+                                            anchors.fill: parent
+                                            cursorShape: Qt.PointingHandCursor
+                                            onClicked: if (root.docController) root.docController.applyStylePatch({ backgroundColor: modelData })
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        // Fill Pattern (Solid | Hachure | Cross-hatch | Zigzag)
+                        ColumnLayout {
+                            Layout.fillWidth: true
+                            spacing: ClarityTokens.space_s4
+
+                            RowLayout {
+                                Layout.fillWidth: true
+                                Text {
+                                    text: ClarityStrings.boardStyleFill + " style"
+                                    color: ClarityTokens.textSecondary
+                                    font.pixelSize: ClarityTokens.fontSize_caption
+                                    font.weight: Font.DemiBold
+                                }
+                                Item { Layout.fillWidth: true }
+                                Text {
+                                    visible: root.isStyleMixed("fillStyle")
+                                    text: ClarityStrings.boardStyleMixed
+                                    color: ClarityTokens.accent
+                                    font.pixelSize: ClarityTokens.fontSize_caption
+                                }
+                            }
+
+                            RowLayout {
+                                Layout.fillWidth: true
+                                spacing: 4
+                                Repeater {
+                                    model: [
+                                        { id: "solid", label: "Solid" },
+                                        { id: "hachure", label: "Hatch" },
+                                        { id: "crossHatch", label: "Cross" },
+                                        { id: "zigzag", label: "Zig" }
+                                    ]
+                                    delegate: ClarityButton {
+                                        required property var modelData
+                                        Layout.fillWidth: true
+                                        variant: (!root.isStyleMixed("fillStyle") && root.styleValues.fillStyle === modelData.id) ? "secondary" : "ghost"
+                                        active: !root.isStyleMixed("fillStyle") && root.styleValues.fillStyle === modelData.id
+                                        implicitWidth: 42
+                                        implicitHeight: 26
+                                        text: modelData.label
+                                        onClicked: if (root.docController) root.docController.applyStylePatch({ fillStyle: modelData.id })
+                                    }
+                                }
+                            }
+                        }
+
+                        // Stroke Width & Stroke Style
+                        RowLayout {
+                            Layout.fillWidth: true
+                            spacing: ClarityTokens.space_s8
+
+                            ColumnLayout {
+                                Layout.fillWidth: true
+                                spacing: ClarityTokens.space_s4
+                                Text {
+                                    text: ClarityStrings.boardStyleWidth
+                                    color: ClarityTokens.textSecondary
+                                    font.pixelSize: ClarityTokens.fontSize_caption
+                                    font.weight: Font.DemiBold
+                                }
+                                Row {
+                                    spacing: 4
+                                    Repeater {
+                                        model: [1, 2, 4]
+                                        delegate: ClarityButton {
+                                            required property int modelData
+                                            variant: (!root.isStyleMixed("strokeWidth") && Math.round(root.styleValues.strokeWidth || 2) === modelData) ? "secondary" : "ghost"
+                                            active: !root.isStyleMixed("strokeWidth") && Math.round(root.styleValues.strokeWidth || 2) === modelData
+                                            implicitWidth: 28
+                                            implicitHeight: 26
+                                            text: String(modelData)
+                                            onClicked: if (root.docController) root.docController.applyStylePatch({ strokeWidth: modelData })
+                                        }
+                                    }
+                                }
+                            }
+
+                            ColumnLayout {
+                                Layout.fillWidth: true
+                                spacing: ClarityTokens.space_s4
+                                Text {
+                                    text: ClarityStrings.boardStyleDash
+                                    color: ClarityTokens.textSecondary
+                                    font.pixelSize: ClarityTokens.fontSize_caption
+                                    font.weight: Font.DemiBold
+                                }
+                                Row {
+                                    spacing: 4
+                                    Repeater {
+                                        model: [
+                                            { id: "solid", label: "—" },
+                                            { id: "dashed", label: "- -" },
+                                            { id: "dotted", label: "···" }
+                                        ]
+                                        delegate: ClarityButton {
+                                            required property var modelData
+                                            variant: (!root.isStyleMixed("strokeStyle") && root.styleValues.strokeStyle === modelData.id) ? "secondary" : "ghost"
+                                            active: !root.isStyleMixed("strokeStyle") && root.styleValues.strokeStyle === modelData.id
+                                            implicitWidth: 30
+                                            implicitHeight: 26
+                                            text: modelData.label
+                                            onClicked: if (root.docController) root.docController.applyStylePatch({ strokeStyle: modelData.id })
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        // Sloppiness (Roughness) & Corners (Roundness)
+                        RowLayout {
+                            Layout.fillWidth: true
+                            spacing: ClarityTokens.space_s8
+
+                            ColumnLayout {
+                                Layout.fillWidth: true
+                                spacing: ClarityTokens.space_s4
+                                Text {
+                                    text: ClarityStrings.boardStyleSloppiness
+                                    color: ClarityTokens.textSecondary
+                                    font.pixelSize: ClarityTokens.fontSize_caption
+                                    font.weight: Font.DemiBold
+                                }
+                                Row {
+                                    spacing: 4
+                                    Repeater {
+                                        model: [0, 1, 2]
+                                        delegate: ClarityButton {
+                                            required property int modelData
+                                            variant: (!root.isStyleMixed("roughness") && Math.round(root.styleValues.roughness || 0) === modelData) ? "secondary" : "ghost"
+                                            active: !root.isStyleMixed("roughness") && Math.round(root.styleValues.roughness || 0) === modelData
+                                            implicitWidth: 28
+                                            implicitHeight: 26
+                                            text: String(modelData)
+                                            onClicked: if (root.docController) root.docController.applyStylePatch({ roughness: modelData })
+                                        }
+                                    }
+                                }
+                            }
+
+                            ColumnLayout {
+                                Layout.fillWidth: true
+                                spacing: ClarityTokens.space_s4
+                                Text {
+                                    text: ClarityStrings.boardStyleCorners
+                                    color: ClarityTokens.textSecondary
+                                    font.pixelSize: ClarityTokens.fontSize_caption
+                                    font.weight: Font.DemiBold
+                                }
+                                Row {
+                                    spacing: 4
+                                    Repeater {
+                                        model: [
+                                            { val: false, label: "□" },
+                                            { val: true, label: "▢" }
+                                        ]
+                                        delegate: ClarityButton {
+                                            required property var modelData
+                                            variant: (!root.isStyleMixed("rounded") && Boolean(root.styleValues.rounded) === modelData.val) ? "secondary" : "ghost"
+                                            active: !root.isStyleMixed("rounded") && Boolean(root.styleValues.rounded) === modelData.val
+                                            implicitWidth: 34
+                                            implicitHeight: 26
+                                            text: modelData.label
+                                            onClicked: if (root.docController) root.docController.applyStylePatch({ rounded: modelData.val })
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        // Opacity
+                        ColumnLayout {
+                            Layout.fillWidth: true
+                            spacing: ClarityTokens.space_s4
+
+                            RowLayout {
+                                Layout.fillWidth: true
+                                Text {
+                                    text: ClarityStrings.boardStyleOpacity
+                                    color: ClarityTokens.textSecondary
+                                    font.pixelSize: ClarityTokens.fontSize_caption
+                                    font.weight: Font.DemiBold
+                                }
+                                Item { Layout.fillWidth: true }
+                                Text {
+                                    text: root.isStyleMixed("opacity")
+                                          ? ClarityStrings.boardStyleMixed
+                                          : (Math.round((root.styleValues.opacity !== undefined ? root.styleValues.opacity : 1.0) * 100) + "%")
+                                    color: ClarityTokens.textSecondary
+                                    font.pixelSize: ClarityTokens.fontSize_caption
+                                }
+                            }
+
+                            RowLayout {
+                                Layout.fillWidth: true
+                                spacing: 4
+                                Repeater {
+                                    model: [0.25, 0.5, 0.75, 1.0]
+                                    delegate: ClarityButton {
+                                        required property real modelData
+                                        Layout.fillWidth: true
+                                        variant: (!root.isStyleMixed("opacity") && Math.abs((root.styleValues.opacity || 1.0) - modelData) < 0.08) ? "secondary" : "ghost"
+                                        active: !root.isStyleMixed("opacity") && Math.abs((root.styleValues.opacity || 1.0) - modelData) < 0.08
+                                        implicitWidth: 40
+                                        implicitHeight: 26
+                                        text: Math.round(modelData * 100) + "%"
+                                        onClicked: if (root.docController) root.docController.applyStylePatch({ opacity: modelData })
+                                    }
+                                }
+                            }
+                        }
+
+                        // Arrow Type & Arrowheads (shown when arrow tool active or selection present)
+                        ColumnLayout {
+                            visible: root.activeTool === "arrow" || root.selectionCount > 0
+                            Layout.fillWidth: true
+                            spacing: ClarityTokens.space_s4
+
+                            Text {
+                                text: ClarityStrings.boardStyleArrowType
+                                color: ClarityTokens.textSecondary
+                                font.pixelSize: ClarityTokens.fontSize_caption
+                                font.weight: Font.DemiBold
+                            }
+
+                            RowLayout {
+                                Layout.fillWidth: true
+                                spacing: 4
+                                Repeater {
+                                    model: [
+                                        { id: "straight", icon: ClarityIcons.boardArrowStraight, label: "Straight" },
+                                        { id: "curved", icon: ClarityIcons.boardArrowCurved, label: "Curved" },
+                                        { id: "elbow", icon: ClarityIcons.boardArrowElbow, label: "Elbow" }
+                                    ]
+                                    delegate: ClarityButton {
+                                        required property var modelData
+                                        Layout.fillWidth: true
+                                        variant: (!root.isStyleMixed("arrowType") && root.styleValues.arrowType === modelData.id) ? "secondary" : "ghost"
+                                        active: !root.isStyleMixed("arrowType") && root.styleValues.arrowType === modelData.id
+                                        implicitWidth: 40
+                                        implicitHeight: 28
+                                        iconSource: modelData.icon
+                                        accessibleLabel: modelData.label
+                                        onClicked: if (root.docController) root.docController.applyStylePatch({ arrowType: modelData.id })
+                                    }
+                                }
+                            }
+
+                            Text {
+                                text: ClarityStrings.boardStyleArrowheads
+                                color: ClarityTokens.textSecondary
+                                font.pixelSize: ClarityTokens.fontSize_caption
+                                font.weight: Font.DemiBold
+                            }
+
+                            RowLayout {
+                                Layout.fillWidth: true
+                                spacing: 4
+                                Repeater {
+                                    model: [
+                                        { id: "none", label: "—" },
+                                        { id: "arrow", label: "→" },
+                                        { id: "triangle", label: "▸" },
+                                        { id: "dot", label: "•" }
+                                    ]
+                                    delegate: ClarityButton {
+                                        required property var modelData
+                                        Layout.fillWidth: true
+                                        variant: (!root.isStyleMixed("endArrowhead") && root.styleValues.endArrowhead === modelData.id) ? "secondary" : "ghost"
+                                        active: !root.isStyleMixed("endArrowhead") && root.styleValues.endArrowhead === modelData.id
+                                        implicitWidth: 38
+                                        implicitHeight: 26
+                                        text: modelData.label
+                                        onClicked: if (root.docController) root.docController.applyStylePatch({ endArrowhead: modelData.id })
+                                    }
+                                }
+                            }
+                        }
+
+                        // Text Size, Font & Align (shown when text tool active or selection present)
+                        ColumnLayout {
+                            visible: root.activeTool === "text" || root.selectionCount > 0
+                            Layout.fillWidth: true
+                            spacing: ClarityTokens.space_s4
+
+                            RowLayout {
+                                Layout.fillWidth: true
+                                Text {
+                                    text: ClarityStrings.boardStyleTextSize
+                                    color: ClarityTokens.textSecondary
+                                    font.pixelSize: ClarityTokens.fontSize_caption
+                                    font.weight: Font.DemiBold
+                                }
+                                Item { Layout.fillWidth: true }
+                                Text {
+                                    visible: root.isStyleMixed("fontSize") || root.isStyleMixed("fontFamily") || root.isStyleMixed("textAlign")
+                                    text: ClarityStrings.boardStyleMixed
+                                    color: ClarityTokens.accent
+                                    font.pixelSize: ClarityTokens.fontSize_caption
+                                }
+                            }
+
+                            RowLayout {
+                                Layout.fillWidth: true
+                                spacing: 4
+                                Repeater {
+                                    model: [
+                                        { val: 16, label: "S" },
+                                        { val: 20, label: "M" },
+                                        { val: 28, label: "L" },
+                                        { val: 36, label: "XL" }
+                                    ]
+                                    delegate: ClarityButton {
+                                        required property var modelData
+                                        Layout.fillWidth: true
+                                        variant: (!root.isStyleMixed("fontSize") && Math.round(root.styleValues.fontSize || 20) === modelData.val) ? "secondary" : "ghost"
+                                        active: !root.isStyleMixed("fontSize") && Math.round(root.styleValues.fontSize || 20) === modelData.val
+                                        implicitWidth: 38
+                                        implicitHeight: 26
+                                        text: modelData.label
+                                        onClicked: if (root.docController) root.docController.applyStylePatch({ fontSize: modelData.val })
+                                    }
+                                }
+                            }
+
+                            RowLayout {
+                                Layout.fillWidth: true
+                                spacing: 4
+                                Repeater {
+                                    model: [
+                                        { id: "left", label: "Left" },
+                                        { id: "center", label: "Center" },
+                                        { id: "right", label: "Right" }
+                                    ]
+                                    delegate: ClarityButton {
+                                        required property var modelData
+                                        Layout.fillWidth: true
+                                        variant: (!root.isStyleMixed("textAlign") && root.styleValues.textAlign === modelData.id) ? "secondary" : "ghost"
+                                        active: !root.isStyleMixed("textAlign") && root.styleValues.textAlign === modelData.id
+                                        implicitWidth: 52
+                                        implicitHeight: 24
+                                        text: modelData.label
+                                        onClicked: if (root.docController) root.docController.applyStylePatch({ textAlign: modelData.id })
+                                    }
+                                }
+                            }
+
+                            RowLayout {
+                                Layout.fillWidth: true
+                                spacing: 4
+                                Repeater {
+                                    model: [
+                                        { id: 1, label: "Hand" },
+                                        { id: 2, label: "Sans" },
+                                        { id: 3, label: "Mono" }
+                                    ]
+                                    delegate: ClarityButton {
+                                        required property var modelData
+                                        Layout.fillWidth: true
+                                        variant: (!root.isStyleMixed("fontFamily") && Math.round(root.styleValues.fontFamily || 2) === modelData.id) ? "secondary" : "ghost"
+                                        active: !root.isStyleMixed("fontFamily") && Math.round(root.styleValues.fontFamily || 2) === modelData.id
+                                        implicitWidth: 52
+                                        implicitHeight: 24
+                                        text: modelData.label
+                                        onClicked: if (root.docController) root.docController.applyStylePatch({ fontFamily: modelData.id })
+                                    }
+                                }
+                            }
+                        }
+
+                        // Selection Actions (Arrange / Group / Lock / Duplicate / Delete)
+                        ColumnLayout {
+                            visible: root.selectionCount > 0
+                            Layout.fillWidth: true
+                            spacing: ClarityTokens.space_s8
+
+                            Rectangle {
+                                Layout.fillWidth: true
+                                Layout.preferredHeight: Clarity.hairline(Screen.devicePixelRatio)
+                                color: ClarityTokens.separator
+                            }
+
+                            RowLayout {
+                                Layout.fillWidth: true
+                                spacing: 2
+
+                                ClarityButton {
+                                    Layout.fillWidth: true
+                                    variant: "ghost"
+                                    implicitWidth: 28; implicitHeight: 28
+                                    iconSource: ClarityIcons.boardFront
+                                    accessibleLabel: ClarityStrings.boardArrangeFront
+                                    ToolTip.visible: hovered; ToolTip.text: ClarityStrings.boardArrangeFront
+                                    onClicked: if (root.docController) root.docController.sendSimpleCommand("bringToFront")
+                                }
+                                ClarityButton {
+                                    Layout.fillWidth: true
+                                    variant: "ghost"
+                                    implicitWidth: 28; implicitHeight: 28
+                                    iconSource: ClarityIcons.boardBack
+                                    accessibleLabel: ClarityStrings.boardArrangeBack
+                                    ToolTip.visible: hovered; ToolTip.text: ClarityStrings.boardArrangeBack
+                                    onClicked: if (root.docController) root.docController.sendSimpleCommand("sendToBack")
+                                }
+                                ClarityButton {
+                                    Layout.fillWidth: true
+                                    variant: "ghost"
+                                    implicitWidth: 28; implicitHeight: 28
+                                    iconSource: (root.docController && root.docController.selectionGrouped) ? ClarityIcons.boardUngroup : ClarityIcons.boardGroup
+                                    accessibleLabel: (root.docController && root.docController.selectionGrouped) ? ClarityStrings.boardUngroup : ClarityStrings.boardGroup
+                                    ToolTip.visible: hovered
+                                    ToolTip.text: accessibleLabel
+                                    onClicked: if (root.docController) root.docController.sendSimpleCommand(
+                                        root.docController.selectionGrouped ? "ungroupSelection" : "groupSelection")
+                                }
+                                ClarityButton {
+                                    objectName: "boardActionLockBtn"
+                                    Layout.fillWidth: true
+                                    variant: "ghost"
+                                    active: Boolean(root.docController && root.docController.selectionLocked)
+                                    implicitWidth: 28; implicitHeight: 28
+                                    iconSource: ClarityIcons.boardLock
+                                    accessibleLabel: ClarityStrings.boardLock
+                                    ToolTip.visible: hovered; ToolTip.text: ClarityStrings.boardLock
+                                    onClicked: if (root.docController) root.docController.sendSimpleCommand("toggleLockSelection")
+                                }
+                                ClarityButton {
+                                    Layout.fillWidth: true
+                                    variant: "ghost"
+                                    implicitWidth: 28; implicitHeight: 28
+                                    iconSource: ClarityIcons.boardDuplicate
+                                    accessibleLabel: ClarityStrings.boardDuplicate
+                                    ToolTip.visible: hovered; ToolTip.text: ClarityStrings.boardDuplicate
+                                    onClicked: if (root.docController) root.docController.sendSimpleCommand("duplicateSelection")
+                                }
+                                ClarityButton {
+                                    Layout.fillWidth: true
+                                    variant: "ghost"
+                                    destructive: true
+                                    implicitWidth: 28; implicitHeight: 28
+                                    iconSource: ClarityIcons.boardDelete
+                                    accessibleLabel: ClarityStrings.boardDelete
+                                    ToolTip.visible: hovered; ToolTip.text: ClarityStrings.boardDelete
+                                    onClicked: if (root.docController) root.docController.sendSimpleCommand("deleteSelection")
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 3. Inline TextEdit Overlay positioned over active textEdit scene bounds
+            Rectangle {
+                id: inlineTextOverlay
+                objectName: "whiteboardInlineTextOverlay"
+                visible: Boolean(root.docController && root.docController.hasTextEdit)
+                readonly property var te: (root.docController && root.docController.activeTextEdit) ? root.docController.activeTextEdit : ({})
+                readonly property point topLeft: boardCanvas.sceneToView(te.x || 0, te.y || 0)
+                x: topLeft.x
+                y: topLeft.y
+                width: Math.max(120, (te.width || 160) * boardCanvas.zoom)
+                height: Math.max(36, (te.height || 40) * boardCanvas.zoom)
+                radius: ClarityTokens.radius_r4
+                color: Qt.rgba(1, 1, 1, 0.94)
+                border.width: 2
+                border.color: ClarityTokens.accent
+                z: 25
+
+                TextEdit {
+                    id: inlineTextEdit
+                    objectName: "whiteboardInlineTextEdit"
+                    anchors.fill: parent
+                    anchors.margins: 6
+                    color: "#1A1D21"
+                    font.pixelSize: Math.max(12, Math.round((inlineTextOverlay.te.fontSize || 16) * boardCanvas.zoom))
+                    wrapMode: TextEdit.Wrap
+                    selectByMouse: true
+
+                    Keys.onPressed: (ev) => {
+                        if (ev.key === Qt.Key_Escape) {
+                            ev.accepted = true
+                            if (root.docController) root.docController.cancelTextEdit()
+                        } else if ((ev.key === Qt.Key_Return || ev.key === Qt.Key_Enter) &&
+                                   (ev.modifiers & Qt.ControlModifier)) {
+                            ev.accepted = true
+                            if (root.docController && inlineTextOverlay.te.elementId) {
+                                root.docController.commitTextEdit(inlineTextOverlay.te.elementId, inlineTextEdit.text)
+                            }
+                        }
+                    }
+                }
             }
 
             // Floating "Scroll back to content" pill when panned away from scene bounds
@@ -670,6 +1733,7 @@ Window {
                 border.color: ClarityTokens.separator
                 implicitHeight: 36
                 implicitWidth: hudRow.implicitWidth + ClarityTokens.space_s8
+                z: 20
 
                 Row {
                     id: hudRow
@@ -744,7 +1808,24 @@ Window {
                         accessibleLabel: ClarityStrings.boardViewGrid
                         ToolTip.visible: hovered
                         ToolTip.text: ClarityStrings.boardViewGrid
-                        onClicked: boardCanvas.showGrid = !boardCanvas.showGrid
+                        onClicked: {
+                            if (root.isEditable && root.docController) root.docController.sendSimpleCommand("toggleGrid")
+                            else boardCanvas.showGrid = !boardCanvas.showGrid
+                        }
+                    }
+
+                    ClarityButton {
+                        objectName: "boardHudSnapBtn"
+                        visible: root.isEditable
+                        variant: "icon"
+                        active: Boolean(root.docController && root.docController.snapEnabled)
+                        implicitWidth: 30
+                        implicitHeight: 30
+                        iconSource: ClarityIcons.boardSnap
+                        accessibleLabel: ClarityStrings.boardViewSnap
+                        ToolTip.visible: hovered
+                        ToolTip.text: ClarityStrings.boardViewSnap
+                        onClicked: if (root.docController) root.docController.sendSimpleCommand("toggleSnap")
                     }
                 }
             }
@@ -761,6 +1842,7 @@ Window {
                 border.color: ClarityTokens.separator
                 implicitHeight: 34
                 implicitWidth: toastTxt.implicitWidth + ClarityTokens.space_s24
+                z: 30
 
                 Text {
                     id: toastTxt
@@ -768,6 +1850,47 @@ Window {
                     text: root.docController ? root.docController.statusToast : ""
                     color: ClarityTokens.textPrimary
                     font.pixelSize: ClarityTokens.fontSize_bodySmall
+                }
+            }
+        }
+    }
+
+    // Unsaved-close confirmation ONLY on unsaveable error banners (matches DocumentWindow.qml)
+    ClarityDialog {
+        id: unsavedBoardDialog
+        width: 400
+        title: ClarityStrings.docUnsavedTitle
+
+        Column {
+            width: parent.width
+            spacing: ClarityTokens.space_s16
+
+            Text {
+                width: parent.width
+                text: ClarityStrings.docUnsavedBody
+                color: ClarityTokens.textSecondary
+                font.pixelSize: ClarityTokens.fontSize_bodySmall
+                wrapMode: Text.Wrap
+            }
+
+            Row {
+                anchors.right: parent.right
+                spacing: ClarityTokens.space_s8
+
+                ClarityButton {
+                    variant: "secondary"
+                    text: ClarityStrings.docActionKeepOpen
+                    onClicked: unsavedBoardDialog.close()
+                }
+
+                ClarityButton {
+                    variant: "danger"
+                    text: ClarityStrings.docActionDiscardClose
+                    onClicked: {
+                        unsavedBoardDialog.close()
+                        root.forceCloseApproved = true
+                        root.close()
+                    }
                 }
             }
         }
