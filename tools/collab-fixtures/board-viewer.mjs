@@ -66,13 +66,21 @@ export const akdlVector = () => Buffer.concat([
   ...[1, 2, 3, 4].map(scalar), utf8('Embed'),
 ]);
 
+export const akdlPatternVector = () => Buffer.concat([
+  Buffer.from([65, 75, 68, 76, 2, 0, 1, 0, 2]), scalar(1), scalar(2),
+  Buffer.from([3]), scalar(21), scalar(2), Buffer.from([3]), scalar(1), scalar(22),
+  Buffer.from([6, 12, 12, 34, 56, 128]), ...[8, Math.PI / 4, 1, 4, 5].map(scalar), Buffer.from([1]),
+]);
+
 export function verifyDisplayList(frame) {
   assert.equal(frame.full, true);
   assert.equal(frame.frames.length, 2);
   assert.equal(frame.upserts.length, 15);
   for (const item of frame.upserts) {
     const buffer = Buffer.from(item.ops);
-    assert.deepEqual([...buffer.subarray(0, 6)], [65, 75, 68, 76, 1, 0]);
+    assert.deepEqual([...buffer.subarray(0, 4)], [65, 75, 68, 76]);
+    const version = buffer.readUInt16LE(4);
+    assert.ok(version === 1 || version === 2);
     let pos = 6;
     const numbers = count => {
       for (let i = 0; i < count; i++, pos += 8) assert.ok(Number.isFinite(buffer.readDoubleLE(pos)));
@@ -98,10 +106,16 @@ export function verifyDisplayList(frame) {
         case 9: pos += 2; numbers(1); pos += 4; numbers(3); pos += 1; sizedText(); break;
         case 10: sizedText(); numbers(8); pos += 1; break;
         case 11: pos += 1; numbers(4); sizedText(); break;
+        case 12:
+          assert.equal(version, 2);
+          pos += 4; numbers(5); assert.ok(buffer[pos++] <= 1); break;
         default: assert.fail(`unknown AKDL op ${op}`);
       }
       assert.ok(pos <= buffer.length);
     }
+    assert.equal(version, tags.includes(12) ? 2 : 1);
+    if (item.id === 'rect') assert.equal(tags.filter(tag => tag === 12).length, 1);
+    if (item.id === 'diamond') assert.equal(tags.filter(tag => tag === 12).length, 2);
     if (item.id === 'image') assert.deepEqual(tags, [10]);
     if (item.id === 'arrow-curve') assert.ok(tags.includes(5));
     if (item.id === 'arrow-elbow') assert.ok(tags.includes(4));

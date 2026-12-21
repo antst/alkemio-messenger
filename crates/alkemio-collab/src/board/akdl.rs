@@ -1,16 +1,33 @@
 // SPDX-License-Identifier: EUPL-1.2
 
-//! AKDL v1 starts with `AKDL` and the LE u16 version (1). Each op has a u8
+//! AKDL starts with `AKDL` and the LE u16 version. Each op has a u8
 //! tag. Coordinates, widths, dash lengths and phase are LE f64. Colors are
 //! four bytes in RGBA order. Array counts and UTF-8 byte lengths are LE u32.
 //! Font IDs are LE u16. Rules, cap, join, alignment, kind and flags are u8.
 //! Rectangles are x, y, width, height. There is no padding or terminator.
+//! Version 2 adds a vector tile fill. Streams without tiles retain version 1.
 
 use crate::protocol;
 use alkemio_domain::{BoardRect, DomainResult};
 
 pub type Color = [u8; 4];
-const HEADER: &[u8] = b"AKDL\x01\x00";
+const MAGIC: &[u8] = b"AKDL";
+const VERSION_1: u16 = 1;
+const VERSION_2: u16 = 2;
+
+/// One repeating square cell, painted inside the current path's fill rule.
+/// The tile starts at local origin, rotates around that origin, and repeats
+/// by `size` along both axes. Both stroke endpoints have the same height.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TilingFill {
+    pub color: Color,
+    pub size: f64,
+    pub angle: f64,
+    pub width: f64,
+    pub edge_y: f64,
+    pub middle_y: f64,
+    pub zigzag: bool,
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Op {
@@ -21,6 +38,7 @@ pub enum Op {
     Cubic([f64; 6]),
     Close,
     Fill(Color),
+    TileFill(TilingFill),
     Stroke {
         color: Color,
         width: f64,
@@ -53,7 +71,13 @@ pub enum Op {
 }
 
 pub fn encode(ops: &[Op]) -> Vec<u8> {
-    let mut out = Encoder(HEADER.to_vec());
+    let version = if ops.iter().any(|op| matches!(op, Op::TileFill(_))) {
+        VERSION_2
+    } else {
+        VERSION_1
+    };
+    let mut out = Encoder(MAGIC.to_vec());
+    out.0.extend(version.to_le_bytes());
     for op in ops {
         match op {
             Op::PathBegin(rule) => out.0.extend([1, *rule]),
@@ -77,6 +101,18 @@ pub fn encode(ops: &[Op]) -> Vec<u8> {
             Op::Fill(c) => {
                 out.0.push(7);
                 out.0.extend(c);
+            }
+            Op::TileFill(tile) => {
+                out.0.push(12);
+                out.0.extend(tile.color);
+                out.numbers(&[
+                    tile.size,
+                    tile.angle,
+                    tile.width,
+                    tile.edge_y,
+                    tile.middle_y,
+                ]);
+                out.0.push(u8::from(tile.zigzag));
             }
             Op::Stroke {
                 color,
@@ -144,7 +180,7 @@ impl Encoder {
     fn len(&mut self, n: usize) {
         self.0.extend(
             u32::try_from(n)
-                .expect("AKDL v1 uses u32 lengths")
+                .expect("AKDL uses u32 lengths")
                 .to_le_bytes(),
         );
     }
@@ -159,9 +195,13 @@ impl Encoder {
 
 pub fn decode(data: &[u8]) -> DomainResult<Vec<Op>> {
     let mut input = Decoder(
-        data.strip_prefix(HEADER)
-            .ok_or_else(|| protocol("unknown AKDL header or version"))?,
+        data.strip_prefix(MAGIC)
+            .ok_or_else(|| protocol("unknown AKDL header"))?,
     );
+    let version = u16::from_le_bytes(input.fixed()?);
+    if !matches!(version, VERSION_1 | VERSION_2) {
+        return Err(protocol("unknown AKDL version"));
+    }
     let mut ops = Vec::new();
     let mut path = false;
     let mut has_point = false;
@@ -223,6 +263,32 @@ pub fn decode(data: &[u8]) -> DomainResult<Vec<Op>> {
                 rect: input.rect()?,
                 label: input.text()?,
             },
+            12 if version == VERSION_2 && has_point => {
+                let color = input.fixed()?;
+                let size = input.number()?;
+                let angle = input.number()?;
+                let width = input.number()?;
+                let edge_y = input.number()?;
+                let middle_y = input.number()?;
+                let zigzag = input.variant(1)? != 0;
+                if size <= 0.0
+                    || width <= 0.0
+                    || width > size
+                    || !(0.0..=size).contains(&edge_y)
+                    || !(0.0..=size).contains(&middle_y)
+                {
+                    return Err(protocol("invalid AKDL tile geometry"));
+                }
+                Op::TileFill(TilingFill {
+                    color,
+                    size,
+                    angle,
+                    width,
+                    edge_y,
+                    middle_y,
+                    zigzag,
+                })
+            }
             _ => return Err(protocol("unexpected AKDL operation")),
         };
         if matches!(

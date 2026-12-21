@@ -22,7 +22,7 @@ import { initProseMirrorDoc, prosemirrorJSONToYXmlFragment } from '@tiptap/y-tip
 import { decodeSnapshot, elementToYMap, writeAssetLocators, writeAppState, writeChangedKeys, yMapToElement } from '@excalidraw-yjs/element/headless';
 import { generateKeyBetween } from 'fractional-indexing';
 
-import { akdlVector, viewerBoard, verifyDisplayList } from './board-viewer.mjs';
+import { akdlPatternVector, akdlVector, viewerBoard, verifyDisplayList } from './board-viewer.mjs';
 
 const extensions = [
   StarterKit.configure({ link: false, undoRedo: false }), Image.configure({ inline: true }),
@@ -212,6 +212,7 @@ if (process.argv[2] === '--verify-rust') {
   const file = (name) => readFileSync(new URL(name, `file://${process.argv[3]}/`));
   verifyDisplayList(JSON.parse(file('board-viewer-frame.json')));
   assert.deepEqual(file('akdl-rust.v1'), akdlVector());
+  assert.deepEqual(file('akdl-pattern-rust.v2'), akdlPatternVector());
   assert.match(file('board-viewer-rust.svg').toString(), /<clipPath/);
   assert.match(file('board-viewer-rust.pdf').toString(), /^%PDF-1\.4/);
 
@@ -234,6 +235,7 @@ if (process.argv[2] === '--verify-rust') {
   save('board.v1', Y.encodeStateAsUpdate(board));
   save('board-viewer.v1', Y.encodeStateAsUpdate(viewerBoard()));
   save('akdl.v1', akdlVector());
+  save('akdl-pattern.v2', akdlPatternVector());
   save('memo-peer.v1', Y.encodeStateAsUpdate(memoPeer, Y.encodeStateVector(memo)));
   save('board-peer.v1', Y.encodeStateAsUpdate(boardPeer, Y.encodeStateVector(board)));
   save('cursor.json', JSON.stringify(relative) + '\n');

@@ -4,7 +4,7 @@ use alkemio_domain::BoardRect;
 use serde_json::Value;
 use std::f64::consts::PI;
 
-use super::akdl::{Color, Op};
+use super::akdl::{Color, Op, TilingFill};
 use super::model::{Element, Kind};
 
 type Point = [f64; 2];
@@ -194,78 +194,6 @@ fn rough_path(ops: &[Op], rng: &mut Random, r: f64) -> Vec<Op> {
         .collect()
 }
 
-fn contour(path: &[Op]) -> Vec<Point> {
-    let mut points = Vec::new();
-    let mut at = [0.0, 0.0];
-    for op in path {
-        match *op {
-            Op::Move(p) | Op::Line(p) => {
-                points.push(p);
-                at = p;
-            }
-            Op::Quad([x, y, u, v]) => {
-                for i in 1..=12 {
-                    let t = f64::from(i) / 12.0;
-                    points.push(mix(mix(at, [x, y], t), mix([x, y], [u, v], t), t));
-                }
-                at = [u, v];
-            }
-            Op::Cubic([x, y, u, v, w, z]) => {
-                for i in 1..=16 {
-                    let t = f64::from(i) / 16.0;
-                    let a = mix(at, [x, y], t);
-                    let b = mix([x, y], [u, v], t);
-                    let c = mix([u, v], [w, z], t);
-                    points.push(mix(mix(a, b, t), mix(b, c, t), t));
-                }
-                at = [w, z];
-            }
-            _ => {}
-        }
-    }
-    points
-}
-
-fn hatch(path: &[Op], rotation: f64, gap: f64, zigzag: bool) -> Vec<Op> {
-    let (sin, cos) = rotation.sin_cos();
-    let rotate = |[x, y]: Point| [x * cos - y * sin, x * sin + y * cos];
-    let invert = |[x, y]: Point| [x * cos + y * sin, -x * sin + y * cos];
-    let points: Vec<_> = contour(path).into_iter().map(rotate).collect();
-    let (min, max) = points
-        .iter()
-        .fold((f64::INFINITY, f64::NEG_INFINITY), |(min, max), p| {
-            (min.min(p[1]), max.max(p[1]))
-        });
-    let mut y = (min / gap).ceil() * gap;
-    let mut ops = vec![Op::PathBegin(0)];
-    while y < max {
-        let mut xs: Vec<_> = points
-            .iter()
-            .zip(points.iter().cycle().skip(1))
-            .filter(|&(&a, &b)| (a[1] <= y && b[1] > y) || (b[1] <= y && a[1] > y))
-            .map(|(&a, &b)| mix(a, b, (y - a[1]) / (b[1] - a[1]))[0])
-            .collect();
-        xs.sort_by(f64::total_cmp);
-        for pair in xs.chunks_exact(2) {
-            let [a, b] = [pair[0], pair[1]];
-            ops.push(Op::Move(invert([a, y])));
-            if zigzag {
-                ops.push(Op::Line(invert([(a + b) / 2.0, y + gap * 0.25])));
-            }
-            ops.push(Op::Line(invert([b, y])));
-        }
-        let next = y + gap;
-        if next <= y {
-            break;
-        }
-        y = next;
-    }
-    if ops.len() == 1 {
-        ops.clear();
-    }
-    ops
-}
-
 fn paint(el: &Element, path: Vec<Op>, closed: bool, c: Color, width: f64) -> Vec<Op> {
     if path.is_empty() {
         return path;
@@ -282,22 +210,33 @@ fn paint(el: &Element, path: Vec<Op>, closed: bool, c: Color, width: f64) -> Vec
     if closed && fill[3] != 0 {
         let pattern = el.raw.string("fillStyle").unwrap_or("solid");
         if matches!(pattern, "hachure" | "cross-hatch" | "zigzag") {
-            let gap = (width * 4.0).max(4.0);
+            let size = (width * 4.0).clamp(4.0, f64::MAX);
+            let zigzag = pattern == "zigzag";
+            let edge_y = size / 2.0;
             let angles = if pattern == "cross-hatch" {
-                &[-PI / 4.0, PI / 4.0][..]
+                &[PI / 4.0, -PI / 4.0][..]
             } else {
-                &[-PI / 4.0][..]
+                &[PI / 4.0][..]
             };
-            for angle in angles {
-                let lines = hatch(&path, *angle, gap, pattern == "zigzag");
-                if !lines.is_empty() {
-                    ops.extend(if rough == 0.0 {
-                        lines
-                    } else {
-                        rough_path(&lines, &mut rng, rough * 0.35)
-                    });
-                    ops.push(stroke(fill, (width / 2.0).max(0.5), "solid"));
-                }
+            // Store the exact outline and a tile per direction. The retained
+            // list never enumerates repetitions across the element extent.
+            ops.extend(path.iter().map(|op| match op {
+                // The scanline fill used crossing parity for closed outlines.
+                Op::PathBegin(_) => Op::PathBegin(1),
+                other => other.clone(),
+            }));
+            for &angle in angles {
+                ops.push(Op::TileFill(TilingFill {
+                    color: fill,
+                    size,
+                    angle,
+                    width: (width / 2.0).max(0.5),
+                    edge_y,
+                    middle_y: edge_y
+                        + if zigzag { size * 0.25 } else { 0.0 }
+                        + rng.offset(rough * 0.35),
+                    zigzag,
+                }));
             }
         } else {
             ops.extend(path.clone());
@@ -456,10 +395,13 @@ pub(super) fn paint_ops(el: &Element, target: BoardRect, asset: Option<&str>) ->
         ),
         Kind::Arrow | Kind::Line => {
             let points = raw.points();
-            let path = connector(el, &points);
+            let mut path = connector(el, &points);
             let closed = el.kind == Kind::Line
                 && points.len() > 2
                 && length(sub(points[0], points[points.len() - 1])) <= f64::EPSILON;
+            if closed {
+                path.push(Op::Close);
+            }
             let mut ops = paint(el, path, closed, c, width);
             if el.kind == Kind::Arrow && points.len() >= 2 {
                 for (key, i, step) in [

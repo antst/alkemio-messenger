@@ -5,7 +5,7 @@ use std::{collections::BTreeMap, fmt::Write, io::Write as IoWrite};
 use alkemio_domain::{BoardRect, DomainError, DomainResult};
 
 use super::{
-    akdl::{self, Color, Op},
+    akdl::{self, Color, Op, TilingFill},
     geometry::color,
     scene::{Scene, intersection, union},
 };
@@ -33,6 +33,11 @@ fn extent(scene: &Scene, frame: Option<&str>) -> DomainResult<BoardRect> {
                 union(bounds, label)
             })
     };
+    if !r.is_valid() {
+        return Err(crate::protocol(
+            "whiteboard export extent cannot be represented",
+        ));
+    }
     Ok(BoardRect {
         width: r.width.max(1.0),
         height: r.height.max(1.0),
@@ -104,7 +109,7 @@ pub(super) fn svg(scene: &Scene, frame_id: Option<&str>) -> DomainResult<String>
         writeln!(out,"<g data-element=\"{}\" opacity=\"{}\" transform=\"translate({} {}) rotate({} {} {})\">",xml(&item.id),item.opacity,item.x,item.y,item.angle.to_degrees(),item.width/2.0,item.height/2.0).unwrap();
         let mut path = String::new();
         let mut rule = 0;
-        for op in akdl::decode(&item.ops)? {
+        for (op_index, op) in akdl::decode(&item.ops)?.into_iter().enumerate() {
             match op {
                 Op::PathBegin(r) => {
                     path.clear();
@@ -123,6 +128,16 @@ pub(super) fn svg(scene: &Scene, frame_id: Option<&str>) -> DomainResult<String>
                     if rule == 0 { "nonzero" } else { "evenodd" }
                 )
                 .unwrap(),
+                Op::TileFill(tile) => {
+                    let id = format!("tile{i}-{op_index}");
+                    svg_tile(&mut out, &id, tile);
+                    writeln!(
+                        out,
+                        "<path d=\"{path}\" fill=\"url(#{id})\" fill-rule=\"{}\"/>",
+                        if rule == 0 { "nonzero" } else { "evenodd" }
+                    )
+                    .unwrap();
+                }
                 Op::Stroke {
                     color: c,
                     width,
@@ -202,6 +217,25 @@ pub(super) fn svg(scene: &Scene, frame_id: Option<&str>) -> DomainResult<String>
     }
     out.push_str("</svg>\n");
     Ok(out)
+}
+
+fn svg_tile(out: &mut String, id: &str, tile: TilingFill) {
+    let TilingFill {
+        color,
+        size,
+        angle,
+        width,
+        edge_y,
+        middle_y,
+        zigzag,
+    } = tile;
+    let mid = size / 2.0;
+    let line = if zigzag {
+        format!("L{mid} {middle_y} L{size} {edge_y}")
+    } else {
+        format!("Q{mid} {middle_y} {size} {edge_y}")
+    };
+    writeln!(out, "<pattern id=\"{id}\" patternUnits=\"userSpaceOnUse\" width=\"{size}\" height=\"{size}\" patternTransform=\"rotate({})\"><path d=\"M0 {edge_y} {line}\" fill=\"none\" stroke=\"{}\" stroke-opacity=\"{}\" stroke-width=\"{width}\" stroke-linejoin=\"round\"/></pattern>", angle.to_degrees(), rgb(color), f64::from(color[3])/255.0).unwrap();
 }
 
 fn svg_text(
@@ -298,7 +332,10 @@ pub(super) fn pdf(
     }
     let mut page_ids = Vec::new();
     for (rect, overview) in sheets {
-        let mut canvas = PdfCanvas::new(rect);
+        // Preserve the full scene in PDF 1.4's physical page range. Only the
+        // output scale changes. These dimensions never affect the scene.
+        let scale = (14_400.0 / rect.width.max(rect.height)).min(1.0);
+        let mut canvas = PdfCanvas::new(rect, scale);
         let bg = color(scene.background()).unwrap_or([255; 4]);
         canvas.color(bg, 1.0, false);
         canvas.rect(rect);
@@ -316,18 +353,14 @@ pub(super) fn pdf(
             let (x, y) = (item.width / 2.0, item.height / 2.0);
             let tx = item.x + x - c * x + s * y;
             let ty = item.y + y - s * x - c * y;
-            writeln!(
-                canvas.contents,
-                "{} {} {} {} {} {} cm",
-                n(c),
-                n(s),
-                n(-s),
-                n(c),
-                n(tx),
-                n(ty)
-            )
-            .unwrap();
-            canvas.ops(akdl::decode(&item.ops)?, item.opacity, &image_names);
+            let transform = [c, s, -s, c, tx, ty];
+            writeln!(canvas.contents, "{} cm", matrix(transform)).unwrap();
+            canvas.ops(
+                akdl::decode(&item.ops)?,
+                item.opacity,
+                &image_names,
+                transform,
+            );
             canvas.contents.push_str("Q\n");
         }
         if overview {
@@ -353,12 +386,17 @@ pub(super) fn pdf(
             ));
             write!(states, "/{name} {object} 0 R ").unwrap();
         }
+        let mut pattern_resources = String::new();
+        for (index, (tile, transform)) in canvas.patterns.into_iter().enumerate() {
+            let object = builder.tile(tile, transform);
+            write!(pattern_resources, "/P{index} {object} 0 R ").unwrap();
+        }
         let len = canvas.contents.len();
         let stream = builder.add(format!(
             "<< /Length {len} >>\nstream\n{}endstream",
             canvas.contents
         ));
-        page_ids.push(builder.add(format!("<< /Type /Page /Parent {pages} 0 R /MediaBox [0 0 {} {}] /Resources << /Font << /F1 {helvetica} 0 R /F2 {courier} 0 R >> /ExtGState << {states} >> /XObject << {resources} >> >> /Contents {stream} 0 R >>",n(rect.width),n(rect.height))));
+        page_ids.push(builder.add(format!("<< /Type /Page /Parent {pages} 0 R /MediaBox [0 0 {} {}] /Resources << /Font << /F1 {helvetica} 0 R /F2 {courier} 0 R >> /ExtGState << {states} >> /XObject << {resources} >> /Pattern << {pattern_resources} >> >> /Contents {stream} 0 R >>",n((rect.width*scale).max(3.0)),n((rect.height*scale).max(3.0)))));
     }
     let kids = page_ids
         .iter()
@@ -375,11 +413,24 @@ pub(super) fn pdf(
 }
 
 fn n(f: f64) -> String {
-    if f.abs() < 0.000_005 {
-        return "0".into();
-    }
-    let value = format!("{f:.5}");
-    value.trim_end_matches('0').trim_end_matches('.').into()
+    // Rust's Display writes a decimal without an exponent. Small nonzero
+    // transforms must survive when a wide board is scaled down for a page.
+    if f == 0.0 { "0".into() } else { f.to_string() }
+}
+
+fn matrix(m: [f64; 6]) -> String {
+    m.map(n).join(" ")
+}
+
+fn concatenate([a, b, c, d, x, y]: [f64; 6], [e, f, g, h, u, v]: [f64; 6]) -> [f64; 6] {
+    [
+        a * e + c * f,
+        b * e + d * f,
+        a * g + c * h,
+        b * g + d * h,
+        a * u + c * v + x,
+        b * u + d * v + y,
+    ]
 }
 
 #[derive(Default)]
@@ -391,6 +442,46 @@ impl Pdf {
         self.objects.push(object.into_bytes());
         self.objects.len()
     }
+    fn tile(&mut self, tile: TilingFill, transform: [f64; 6]) -> usize {
+        let TilingFill {
+            color: [r, g, b, _],
+            size,
+            angle,
+            width,
+            edge_y,
+            middle_y,
+            zigzag,
+        } = tile;
+        let size_pdf = n(size);
+        let (sin, cos) = angle.sin_cos();
+        let matrix = matrix(concatenate(transform, [cos, sin, -sin, cos, 0.0, 0.0]));
+        let mid = size / 2.0;
+        let line = if zigzag {
+            format!("{} {} l {} {} l", n(mid), n(middle_y), size_pdf, n(edge_y))
+        } else {
+            let lift = edge_y + (middle_y - edge_y) * 2.0 / 3.0;
+            format!(
+                "{} {} {} {} {} {} c",
+                n(size / 3.0),
+                n(lift),
+                n(size / 3.0 * 2.0),
+                n(lift),
+                size_pdf,
+                n(edge_y)
+            )
+        };
+        let contents = format!(
+            "{} {} {} RG {} w 1 j 0 {} m {line} S\n",
+            n(f64::from(r) / 255.0),
+            n(f64::from(g) / 255.0),
+            n(f64::from(b) / 255.0),
+            n(width),
+            n(edge_y)
+        );
+        let len = contents.len();
+        self.add(format!("<< /Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 {size_pdf} {size_pdf}] /XStep {size_pdf} /YStep {size_pdf} /Matrix [{matrix}] /Resources << >> /Length {len} >>\nstream\n{contents}endstream"))
+    }
+
     fn image(&mut self, pixels: &PdfImage) -> usize {
         let width = pixels.width;
         let height = pixels.height;
@@ -451,12 +542,24 @@ impl Pdf {
 struct PdfCanvas {
     contents: String,
     alpha: BTreeMap<u8, String>,
+    page: [f64; 6],
+    patterns: Vec<(TilingFill, [f64; 6])>,
 }
 impl PdfCanvas {
-    fn new(r: BoardRect) -> Self {
+    fn new(r: BoardRect, scale: f64) -> Self {
+        let page = [
+            scale,
+            0.0,
+            0.0,
+            -scale,
+            -r.x * scale,
+            (r.y + r.height) * scale,
+        ];
         let mut c = Self {
-            contents: format!("q\n1 0 0 -1 {} {} cm\n", n(-r.x), n(r.y + r.height)),
+            contents: format!("q\n{} cm\n", matrix(page)),
             alpha: BTreeMap::new(),
+            page,
+            patterns: Vec::new(),
         };
         c.rect(r);
         c.contents.push_str("W n\n");
@@ -563,7 +666,13 @@ impl PdfCanvas {
         .unwrap();
     }
 
-    fn ops(&mut self, ops: Vec<Op>, opacity: f64, images: &BTreeMap<&str, String>) {
+    fn ops(
+        &mut self,
+        ops: Vec<Op>,
+        opacity: f64,
+        images: &BTreeMap<&str, String>,
+        transform: [f64; 6],
+    ) {
         let mut path = String::new();
         let mut rule = 0;
         let mut pos = [0.0; 2];
@@ -624,6 +733,18 @@ impl PdfCanvas {
                     self.contents.push_str(&path);
                     self.contents
                         .push_str(if rule == 0 { "f\n" } else { "f*\n" });
+                }
+                Op::TileFill(tile) => {
+                    let index = self.patterns.len();
+                    // PDF patterns map to the page's default user space.
+                    self.patterns
+                        .push((tile, concatenate(self.page, transform)));
+                    self.contents.push_str("q\n");
+                    self.color(tile.color, opacity, false);
+                    writeln!(self.contents, "/Pattern cs /P{index} scn").unwrap();
+                    self.contents.push_str(&path);
+                    self.contents
+                        .push_str(if rule == 0 { "f\nQ\n" } else { "f*\nQ\n" });
                 }
                 Op::Stroke {
                     color: c,

@@ -39,7 +39,7 @@ pub struct BoardDrawItem {
     pub opacity: f64,
     pub clip: Option<BoardRect>,
     pub layer: BoardLayer,
-    /// AKDL v1. Coordinates are relative to the draw item's element box.
+    /// Versioned AKDL. Coordinates are relative to the draw item's element box.
     pub ops: Vec<u8>,
 }
 

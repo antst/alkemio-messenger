@@ -7,7 +7,7 @@ use std::{
 
 use alkemio_collab::board::{
     Board,
-    akdl::{self, Op},
+    akdl::{self, Op, TilingFill},
     model::{Element, Kind},
     scene::Scene,
 };
@@ -83,7 +83,7 @@ fn akdl_v1_matches_an_independent_golden_and_rejects_bad_streams() {
     assert_eq!(akdl::encode(&ops), AKDL);
     let last = AKDL.len() - 1;
     assert!(akdl::decode(&AKDL[..last]).is_err());
-    assert!(akdl::decode(b"AKDL\x02\x00").is_err());
+    assert!(akdl::decode(b"AKDL\x03\x00").is_err());
     assert!(akdl::decode(b"AKDL\x01\x00\x06").is_err());
     let invalid = akdl::encode(&[Op::PathBegin(0), Op::Move([f64::NAN, 0.])]);
     assert!(akdl::decode(&invalid).is_err());
@@ -101,6 +101,112 @@ fn akdl_v1_matches_an_independent_golden_and_rejects_bad_streams() {
     ]);
     assert!(akdl::decode(&invalid).is_err());
     artifact("akdl-rust.v1", akdl::encode(&ops));
+}
+
+#[test]
+fn akdl_v2_tiles_match_an_independent_golden() {
+    let tile = TilingFill {
+        color: [12, 34, 56, 128],
+        size: 8.0,
+        angle: std::f64::consts::FRAC_PI_4,
+        width: 1.0,
+        edge_y: 4.0,
+        middle_y: 5.0,
+        zigzag: true,
+    };
+    let mut ops = vec![
+        Op::PathBegin(0),
+        Op::Move([1.0, 2.0]),
+        Op::Line([21.0, 2.0]),
+        Op::Line([1.0, 22.0]),
+        Op::Close,
+        Op::TileFill(tile),
+    ];
+    let bytes = akdl::encode(&ops);
+    assert_eq!(bytes, include_bytes!("../fixtures/akdl-pattern.v2"));
+    assert_eq!(akdl::decode(&bytes).unwrap(), ops);
+    let mut wrong_version = bytes.clone();
+    wrong_version[4] = 1;
+    assert!(akdl::decode(&wrong_version).is_err());
+    ops[5] = Op::TileFill(TilingFill { size: 0.0, ..tile });
+    assert!(akdl::decode(&akdl::encode(&ops)).is_err());
+    assert!(akdl::decode(&akdl::encode(&[Op::TileFill(tile)])).is_err());
+    artifact("akdl-pattern-rust.v2", bytes);
+}
+
+#[test]
+fn retained_hatches_scale_with_outline_complexity() {
+    // Map-style boards and closed regions retain the same vector tile count
+    // when their world coordinates are magnified. No tile is materialized
+    // as a scanline in the CRDT projection or the vector export.
+    let inspect = |size: f64| {
+        let mut board = Board::default();
+        let large_shapes = [
+            ("rect", "rectangle", "hachure", json!([])),
+            (
+                "region",
+                "line",
+                "cross-hatch",
+                json!([[0.0, 0.0], [size, 0.0], [size, size], [0.0, 0.0]]),
+            ),
+            ("zig", "diamond", "zigzag", json!([])),
+        ];
+        for (id, kind, fill, points) in large_shapes {
+            board
+                .create(
+                    id,
+                    [
+                        ("type".into(), json!(kind)),
+                        ("fillStyle".into(), json!(fill)),
+                        ("width".into(), json!(size)),
+                        ("height".into(), json!(size)),
+                        ("points".into(), points),
+                        ("backgroundColor".into(), json!("#ffc9c9")),
+                        ("seed".into(), json!(71)),
+                        ("roughness".into(), json!(2)),
+                    ]
+                    .into(),
+                    1,
+                )
+                .unwrap();
+        }
+        let mut scene = Scene::default();
+        assert!(scene.refresh(&board));
+        let frame = scene.take_frame(None);
+        let (ops, tiles): (Vec<_>, Vec<_>) = frame
+            .upserts
+            .iter()
+            .map(|item| {
+                let ops = akdl::decode(&item.ops).unwrap();
+                (
+                    item.ops.len(),
+                    ops.iter()
+                        .filter(|op| matches!(op, Op::TileFill(_)))
+                        .count(),
+                )
+            })
+            .unzip();
+        assert_eq!(tiles, [1, 2, 1]);
+        let svg = scene.export_svg(None).unwrap();
+        assert_eq!(svg.matches("<pattern ").count(), 4);
+        let pdf = String::from_utf8(scene.export_pdf(None).unwrap()).unwrap();
+        assert_eq!(pdf.matches("/PatternType 1").count(), 4);
+        let media = pdf
+            .split_once("/MediaBox [0 0 ")
+            .unwrap()
+            .1
+            .split_once(']')
+            .unwrap()
+            .0;
+        assert!(
+            media
+                .split_whitespace()
+                .map(|n| n.parse::<f64>().unwrap())
+                .all(|n| (3.0..=14_400.0).contains(&n))
+        );
+        ops
+    };
+    assert_eq!(inspect(200.0), inspect(200_000_000.0));
 }
 
 #[test]

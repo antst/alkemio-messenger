@@ -20,6 +20,8 @@ use crate::wire;
 const PEER_TTL: Duration = Duration::from_secs(30);
 // Ephemeral chrome ages out independently of the scene and never hits SQLite.
 const TRAIL_TTL: Duration = Duration::from_millis(1800);
+// Excalidraw 0.5.3 broadcasts once per second, including after zero, and
+// evicts a remote timer after 10 seconds of silence. Match that receive window.
 const TIMER_TTL: Duration = Duration::from_secs(10);
 // Leading/trailing coalescing mirrors the web viewport cadence.
 const PUBLISH_INTERVAL: Duration = Duration::from_millis(100);
