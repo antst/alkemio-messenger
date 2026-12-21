@@ -1594,11 +1594,10 @@ void AlkemioController::openNotificationItem(const QString &notificationId,
     }
     const QString effectiveUrl = !documentUrl.trimmed().isEmpty() ? documentUrl.trimmed() : browserUrl.trimmed();
     if (!forceBrowser && hasDocumentTarget && !documentId.trimmed().isEmpty()) {
-        if (documentKind == QLatin1String("memo")) {
+        if (documentKind == QLatin1String("memo") || documentKind == QLatin1String("whiteboard")) {
             openDocument(documentId.trimmed(), documentKind, documentTitle, effectiveUrl);
             return;
         }
-        // Whiteboards open in the system browser until WP-COLLAB-2 lands native viewer.
     }
     if (!effectiveUrl.isEmpty()) {
         if (forceBrowser) {
@@ -1724,6 +1723,49 @@ void AlkemioController::openDocument(const QString &documentId,
     if (docId.isEmpty()) {
         return;
     }
+    if (documentKind == QLatin1String("whiteboard")) {
+        if (m_whiteboardControllers.contains(docId)) {
+            emit documentWindowRequested(docId);
+            return;
+        }
+        auto *ctrl = new WhiteboardDocumentController(m_backend.get(), docId, title, browserUrl, this);
+        connect(ctrl, &WhiteboardDocumentController::openInBrowserRequested,
+                this, &AlkemioController::openExternalUrl);
+        m_whiteboardControllers.insert(docId, ctrl);
+        emit openDocumentIdsChanged();
+        emit documentWindowRequested(docId);
+
+        if (!m_backend) {
+            return;
+        }
+
+        QString userName = m_myProfile.value(QStringLiteral("displayName")).toString().trimmed();
+        if (userName.isEmpty()) {
+            userName = QStringLiteral("You");
+        }
+        const QString userColor = QStringLiteral("#0B7285");
+
+        QPointer<AlkemioController> self(this);
+        QPointer<WhiteboardDocumentController> ctrlPtr(ctrl);
+        m_backend->documentInfo(docId, [ctrlPtr](BackendResult<DocumentInfoDto> res) {
+            if (ctrlPtr && res.isOk()) {
+                ctrlPtr->applyDocumentInfo(*res.value);
+            }
+        });
+        m_backend->openWhiteboard(
+            docId, QStringLiteral("view"), userName, userColor,
+            [self, ctrlPtr](BackendResult<std::shared_ptr<BoardSessionBridge>> res) {
+                if (!self || !ctrlPtr) {
+                    return;
+                }
+                if (!res.isOk()) {
+                    ctrlPtr->setOpenFailed(*res.error);
+                    return;
+                }
+                ctrlPtr->attachSession(*res.value);
+            });
+        return;
+    }
     if (documentKind != QLatin1String("memo")) {
         if (!browserUrl.trimmed().isEmpty()) {
             openExternalUrl(browserUrl);
@@ -1775,11 +1817,26 @@ void AlkemioController::openDocument(const QString &documentId,
 }
 
 QObject *AlkemioController::documentController(const QString &documentId) const {
-    return m_documentControllers.value(documentId, nullptr);
+    if (auto *memo = m_documentControllers.value(documentId, nullptr)) {
+        return memo;
+    }
+    return m_whiteboardControllers.value(documentId, nullptr);
+}
+
+QString AlkemioController::documentKind(const QString &documentId) const {
+    if (m_whiteboardControllers.contains(documentId)) {
+        return QStringLiteral("whiteboard");
+    }
+    if (m_documentControllers.contains(documentId)) {
+        return QStringLiteral("memo");
+    }
+    return {};
 }
 
 QStringList AlkemioController::openDocumentIds() const {
-    return m_documentControllers.keys();
+    QStringList ids = m_documentControllers.keys();
+    ids.append(m_whiteboardControllers.keys());
+    return ids;
 }
 
 bool AlkemioController::hasUnsavedOpenDocuments() const {
@@ -1792,18 +1849,23 @@ bool AlkemioController::hasUnsavedOpenDocuments() const {
 }
 
 void AlkemioController::closeDocumentWindow(const QString &documentId) {
-    auto *ctrl = m_documentControllers.take(documentId);
-    if (!ctrl) {
+    if (auto *ctrl = m_documentControllers.take(documentId)) {
+        ctrl->drainAndClose();
+        emit documentWindowClosed(documentId);
+        emit openDocumentIdsChanged();
+        ctrl->deleteLater();
         return;
     }
-    ctrl->drainAndClose();
-    emit documentWindowClosed(documentId);
-    emit openDocumentIdsChanged();
-    ctrl->deleteLater();
+    if (auto *board = m_whiteboardControllers.take(documentId)) {
+        board->drainAndClose();
+        emit documentWindowClosed(documentId);
+        emit openDocumentIdsChanged();
+        board->deleteLater();
+    }
 }
 
 void AlkemioController::closeAllDocumentWindows() {
-    const QStringList ids = m_documentControllers.keys();
+    const QStringList ids = openDocumentIds();
     for (const QString &id : ids) {
         closeDocumentWindow(id);
     }

@@ -1,3 +1,4 @@
+#include "board/WhiteboardCanvasItem.h"
 #include "bridge/LucideIconProvider.h"
 
 #include <QGuiApplication>
@@ -34,6 +35,7 @@ public slots:
     }
 
     void qmlEngineAvailable(QQmlEngine *engine) {
+        alkemio::board::registerBoardQmlTypes();
         engine->addImageProvider(QStringLiteral("alkemio-icon"),
                                  new alkemio::bridge::LucideIconProvider());
         engine->addImageProvider(QStringLiteral("alkemio-media"),

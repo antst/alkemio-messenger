@@ -238,6 +238,11 @@ public:
                   const QString &userName,
                   const QString &userColor,
                   std::function<void(BackendResult<std::shared_ptr<MemoSessionBridge>>)> cb) override;
+    void openWhiteboard(const QString &id,
+                        const QString &intent,
+                        const QString &userName,
+                        const QString &userColor,
+                        std::function<void(BackendResult<std::shared_ptr<BoardSessionBridge>>)> cb) override;
 
     /// Cleanly drains worker tasks, signals Rust shutdown, and joins the event pump thread.
     void shutdownSync();

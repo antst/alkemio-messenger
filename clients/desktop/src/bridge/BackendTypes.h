@@ -347,6 +347,107 @@ struct CollabStatusDto {
     int users = 1;
 };
 
+struct BoardRectDto {
+    double x = 0.0;
+    double y = 0.0;
+    double width = 0.0;
+    double height = 0.0;
+
+    bool isValid() const { return width > 0.0 && height > 0.0; }
+};
+
+struct BoardPointDto {
+    double x = 0.0;
+    double y = 0.0;
+};
+
+struct BoardDrawItemDto {
+    QString id;
+    quint64 epoch = 0;
+    double x = 0.0;
+    double y = 0.0;
+    double width = 0.0;
+    double height = 0.0;
+    double angle = 0.0;
+    BoardRectDto bounds;
+    double opacity = 1.0;
+    std::optional<BoardRectDto> clip;
+    bool lifted = false;
+    QByteArray ops;
+};
+
+struct BoardFrameInfoDto {
+    QString id;
+    QString name;
+    double x = 0.0;
+    double y = 0.0;
+    double width = 0.0;
+    double height = 0.0;
+};
+
+struct BoardCursorDto {
+    quint64 clientId = 0;
+    QString displayName;
+    QString color;
+    double x = 0.0;
+    double y = 0.0;
+    bool buttonDown = false;
+    bool isLaser = false;
+    std::optional<BoardRectDto> viewportBounds;
+    bool isFollowed = false;
+    QStringList selectedElementIds;
+};
+
+struct BoardLaserTrailDto {
+    quint64 clientId = 0;
+    QString color;
+    QVector<BoardPointDto> points;
+};
+
+struct BoardTimerDto {
+    QString startedBy;
+    quint32 remainingSeconds = 0;
+};
+
+struct BoardOverlayDto {
+    QVector<BoardCursorDto> cursors;
+    QVector<BoardLaserTrailDto> laserTrails;
+    std::optional<BoardTimerDto> timer;
+    QVector<BoardFrameInfoDto> frameLabels;
+    std::optional<quint64> presenter;
+};
+
+struct BoardAssetRequestDto {
+    QString fileId;
+    QString storageId;
+    QString size; // "card" | "screen" | "original"
+};
+
+struct BoardEffectDto {
+    QString kind; // "reaction" | "timerChanged"
+    QString emoji;
+    double x = 0.0;
+    double y = 0.0;
+    QString senderName;
+    QString color;
+};
+
+struct BoardFrameDto {
+    quint64 rev = 0;
+    bool full = false;
+    QVector<BoardDrawItemDto> upserts;
+    QStringList removes;
+    bool hasOrder = false;
+    QStringList order;
+    QString backgroundColor;
+    std::optional<BoardRectDto> sceneBounds;
+    QVector<BoardFrameInfoDto> frames;
+    std::optional<BoardOverlayDto> overlay;
+    std::optional<BoardRectDto> cameraFitRect;
+    QVector<BoardEffectDto> effects;
+    QVector<BoardAssetRequestDto> assetRequests;
+};
+
 struct AlkemioNotificationsPageDto {
     QVector<AlkemioNotificationItemDto> items;
     int unreadCount = 0;

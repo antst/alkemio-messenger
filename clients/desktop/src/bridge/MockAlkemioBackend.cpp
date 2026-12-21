@@ -1,4 +1,5 @@
 #include "bridge/MockAlkemioBackend.h"
+#include "board/AkdlDecoder.h"
 
 #include <QCoreApplication>
 #include <QDateTime>
@@ -2453,6 +2454,581 @@ void MockAlkemioBackend::openMemo(
         m_mockMemos.insert(id, existing);
     }
     cb(BackendResult<std::shared_ptr<MemoSessionBridge>>::ok(existing));
+}
+
+namespace {
+
+using namespace alkemio::board;
+
+QByteArray makeRoundedRectPathOps(double w, double h, double r, const QVector<AkdlOp> &paintOps) {
+    QVector<AkdlOp> ops;
+    ops.append(AkdlPathBeginOp{0});
+    ops.append(AkdlMoveOp{r, 0.0});
+    ops.append(AkdlLineOp{w - r, 0.0});
+    ops.append(AkdlQuadOp{w, 0.0, w, r});
+    ops.append(AkdlLineOp{w, h - r});
+    ops.append(AkdlQuadOp{w, h, w - r, h});
+    ops.append(AkdlLineOp{r, h});
+    ops.append(AkdlQuadOp{0.0, h, 0.0, h - r});
+    ops.append(AkdlLineOp{0.0, r});
+    ops.append(AkdlQuadOp{0.0, 0.0, r, 0.0});
+    ops.append(AkdlCloseOp{});
+    for (const auto &p : paintOps) {
+        ops.append(p);
+    }
+    return encodeAkdl(ops);
+}
+
+class MockBoardSessionBridge final : public BoardSessionBridge {
+public:
+    MockBoardSessionBridge(QString docId, QString title, MockAlkemioBackend *owner)
+        : m_sessionId(QStringLiteral("mock-board-sess-%1").arg(docId)),
+          m_docId(std::move(docId)),
+          m_title(std::move(title)),
+          m_owner(owner) {
+        m_status.phase = QStringLiteral("live");
+        m_status.save = QStringLiteral("saved");
+        m_status.editable = false;
+        m_status.viewOnly = true;
+        m_status.users = 3;
+        seedDemoBoard();
+    }
+
+    QString sessionId() const override { return m_sessionId; }
+    QString documentId() const override { return m_docId; }
+
+    BackendResult<CollabStatusDto> status() const override {
+        return BackendResult<CollabStatusDto>::ok(m_status);
+    }
+
+    BackendResult<BoardFrameDto> takeFrame(std::optional<quint64> sinceRev) override {
+        if (!sinceRev.has_value() || *sinceRev == 0 || *sinceRev != m_rev) {
+            BoardFrameDto full = buildFullFrame();
+            m_pendingCameraFit.reset();
+            m_pendingEffects.clear();
+            return BackendResult<BoardFrameDto>::ok(std::move(full));
+        }
+
+        if (m_pendingDelta) {
+            BoardFrameDto delta = *m_pendingDelta;
+            m_pendingDelta.reset();
+            if (m_pendingCameraFit && !delta.cameraFitRect) {
+                delta.cameraFitRect = m_pendingCameraFit;
+                m_pendingCameraFit.reset();
+            }
+            return BackendResult<BoardFrameDto>::ok(std::move(delta));
+        }
+
+        BoardFrameDto delta;
+        delta.rev = m_rev;
+        delta.full = false;
+        delta.backgroundColor = m_backgroundColor;
+        delta.sceneBounds = m_sceneBounds;
+        delta.frames = m_frames;
+        delta.overlay = m_overlay;
+        delta.cameraFitRect = m_pendingCameraFit;
+        m_pendingCameraFit.reset();
+        delta.effects = m_pendingEffects;
+        m_pendingEffects.clear();
+        return BackendResult<BoardFrameDto>::ok(std::move(delta));
+    }
+
+    BackendResult<Unit> setViewport(const BoardRectDto &rect) override {
+        m_lastViewport = rect;
+        return BackendResult<Unit>::ok(Unit{});
+    }
+
+    BackendResult<Unit> setPointer(std::optional<BoardPointDto> /*point*/,
+                                   bool /*buttonDown*/,
+                                   bool /*isLaser*/) override {
+        return BackendResult<Unit>::ok(Unit{});
+    }
+
+    BackendResult<Unit> follow(std::optional<quint64> clientId) override {
+        m_followedClient = clientId;
+        for (auto &c : m_overlay.cursors) {
+            c.isFollowed = (clientId.has_value() && c.clientId == *clientId);
+            if (c.isFollowed && c.viewportBounds) {
+                m_pendingCameraFit = c.viewportBounds;
+            }
+        }
+        emitChanged();
+        return BackendResult<Unit>::ok(Unit{});
+    }
+
+    BackendResult<Unit> fitScene() override {
+        m_pendingCameraFit = m_sceneBounds;
+        emitChanged();
+        return BackendResult<Unit>::ok(Unit{});
+    }
+
+    BackendResult<Unit> fitFrame(const QString &frameId) override {
+        for (const auto &fr : m_frames) {
+            if (fr.id == frameId) {
+                m_pendingCameraFit = BoardRectDto{fr.x, fr.y, fr.width, fr.height};
+                emitChanged();
+                return BackendResult<Unit>::ok(Unit{});
+            }
+        }
+        return BackendResult<Unit>::err(
+            BackendError{ErrorKind::NotFound, QStringLiteral("frame not found"), 0});
+    }
+
+    BackendResult<QString> exportSvg(std::optional<QString> frameId) const override {
+        const QString tag = (frameId && !frameId->isEmpty()) ? *frameId : QStringLiteral("full");
+        return BackendResult<QString>::ok(
+            QStringLiteral("<svg xmlns=\"http://www.w3.org/2000/svg\" data-scope=\"%1\" viewBox=\"0 0 1120 600\">"
+                           "<rect width=\"1120\" height=\"600\" fill=\"#ffffff\"/></svg>\n")
+                .arg(tag));
+    }
+
+    void exportPdf(std::optional<QString> frameId,
+                   std::function<void(BackendResult<QByteArray>)> cb) override {
+        const QByteArray scope = (frameId && !frameId->isEmpty())
+                                     ? (QByteArray("Frame:") + frameId->toUtf8())
+                                     : QByteArray("FullBoard");
+        const QByteArray pdf = QByteArray("%PDF-1.4\n% Alkemio Whiteboard ") + scope +
+                               QByteArray("\n1 0 obj<<>>endobj\ntrailer<<>>\n%%EOF\n");
+        cb(BackendResult<QByteArray>::ok(pdf));
+    }
+
+    void resolveAsset(const QString &storageId,
+                      const QString & /*size*/,
+                      std::function<void(BackendResult<QString>)> cb) override {
+        if (storageId == QLatin1String("storage-brand-mark")) {
+            const QString qrcPath =
+                QStringLiteral(":/qt/qml/Alkemio/Clarity/resources/branding/alkemio-icon-512.png");
+            if (QFile::exists(qrcPath)) {
+                cb(BackendResult<QString>::ok(qrcPath));
+                return;
+            }
+            const QString tempPng = QDir::temp().filePath(QStringLiteral("alkemio-mock-board-asset.png"));
+            if (!QFile::exists(tempPng)) {
+                QImage img(64, 64, QImage::Format_ARGB32);
+                img.fill(QColor(0x0B, 0x72, 0x85));
+                (void)img.save(tempPng, "PNG");
+            }
+            cb(BackendResult<QString>::ok(tempPng));
+            return;
+        }
+        cb(BackendResult<QString>::err(
+            BackendError{ErrorKind::NotFound, QStringLiteral("asset not found"), 0}));
+    }
+
+    void park() override { ++m_parkCount; }
+
+    BackendResult<Unit> retry() override {
+        m_status.phase = QStringLiteral("live");
+        m_status.banner.clear();
+        emitChanged();
+        return BackendResult<Unit>::ok(Unit{});
+    }
+
+    BackendResult<Unit> closeWindow() override {
+        m_status.phase = QStringLiteral("closed");
+        return BackendResult<Unit>::ok(Unit{});
+    }
+
+    int parkCountForTest() const override { return m_parkCount; }
+
+    void pushDeltaForTest(const BoardFrameDto &delta) override {
+        BoardFrameDto copy = delta;
+        if (copy.rev <= m_rev) {
+            copy.rev = m_rev + 1;
+        }
+        // Apply delta into retained mock state so subsequent full pulls stay consistent too.
+        for (const auto &rem : copy.removes) {
+            m_items.remove(rem);
+            m_order.removeAll(rem);
+        }
+        for (const auto &up : copy.upserts) {
+            m_items.insert(up.id, up);
+            if (!m_order.contains(up.id)) {
+                m_order.append(up.id);
+            }
+        }
+        if (copy.hasOrder) {
+            m_order = copy.order;
+        }
+        m_pendingDelta = copy;
+        m_rev = copy.rev;
+        emitChanged();
+    }
+
+private:
+    void seedDemoBoard() {
+        m_backgroundColor = QStringLiteral("#F8FAFC");
+        m_sceneBounds = BoardRectDto{20.0, 12.0, 1080.0, 568.0};
+
+        // 2 Frames
+        m_frames = {
+            BoardFrameInfoDto{QStringLiteral("frame-core"), QStringLiteral("1 · Urban Mobility Core"),
+                              40.0, 44.0, 500.0, 512.0},
+            BoardFrameInfoDto{QStringLiteral("frame-pilots"), QStringLiteral("2 · Regional Pilots & Data"),
+                              584.0, 44.0, 496.0, 512.0},
+        };
+
+        auto addItem = [&](BoardDrawItemDto it) {
+            m_order.append(it.id);
+            m_items.insert(it.id, std::move(it));
+        };
+
+        // Frame 1 backdrop outline
+        {
+            BoardDrawItemDto f1;
+            f1.id = QStringLiteral("el-frame-core");
+            f1.epoch = 1;
+            f1.x = 40.0; f1.y = 44.0; f1.width = 500.0; f1.height = 512.0;
+            f1.bounds = BoardRectDto{40.0, 44.0, 500.0, 512.0};
+            f1.ops = makeRoundedRectPathOps(
+                500.0, 512.0, 12.0,
+                {AkdlFillOp{AkdlColor{255, 255, 255, 245}},
+                 AkdlStrokeOp{AkdlColor{198, 208, 218, 255}, 1.5, 1, 1, {}, 0.0}});
+            addItem(std::move(f1));
+        }
+
+        // Frame 2 backdrop outline
+        {
+            BoardDrawItemDto f2;
+            f2.id = QStringLiteral("el-frame-pilots");
+            f2.epoch = 1;
+            f2.x = 584.0; f2.y = 44.0; f2.width = 496.0; f2.height = 512.0;
+            f2.bounds = BoardRectDto{584.0, 44.0, 496.0, 512.0};
+            f2.ops = makeRoundedRectPathOps(
+                496.0, 512.0, 12.0,
+                {AkdlFillOp{AkdlColor{255, 255, 255, 245}},
+                 AkdlStrokeOp{AkdlColor{198, 208, 218, 255}, 1.5, 1, 1, {}, 0.0}});
+            addItem(std::move(f2));
+        }
+
+        // 1. AKDL v2 TILE_FILL hatched Rectangle ("Transit Hubs")
+        {
+            BoardDrawItemDto rect;
+            rect.id = QStringLiteral("el-rect-hub");
+            rect.epoch = 1;
+            rect.x = 74.0; rect.y = 84.0; rect.width = 210.0; rect.height = 112.0;
+            rect.bounds = BoardRectDto{74.0, 84.0, 210.0, 112.0};
+            rect.ops = makeRoundedRectPathOps(
+                210.0, 112.0, 14.0,
+                {AkdlFillOp{AkdlColor{230, 247, 250, 255}},
+                 AkdlTileFillOp{AkdlColor{11, 114, 133, 85}, 14.0, 0.785398, 1.4, 7.0, 5.0, false},
+                 AkdlStrokeOp{AkdlColor{11, 114, 133, 255}, 2.2, 1, 1, {}, 0.0},
+                 AkdlTextLineOp{2, 16.0, AkdlColor{18, 42, 48, 255}, 105.0, 50.0, 180.0, 1,
+                                QStringLiteral("Transit Hubs")},
+                 AkdlTextLineOp{2, 12.0, AkdlColor{66, 92, 99, 255}, 105.0, 72.0, 180.0, 1,
+                                QStringLiteral("14 multimodal nodes")}});
+            addItem(std::move(rect));
+        }
+
+        // 2. AKDL v2 TILE_FILL zigzag Diamond ("Policy Gate")
+        {
+            BoardDrawItemDto dia;
+            dia.id = QStringLiteral("el-diamond-gate");
+            dia.epoch = 1;
+            dia.x = 294.0; dia.y = 224.0; dia.width = 210.0; dia.height = 148.0;
+            dia.bounds = BoardRectDto{294.0, 224.0, 210.0, 148.0};
+            QVector<AkdlOp> ops;
+            ops.append(AkdlPathBeginOp{0});
+            ops.append(AkdlMoveOp{105.0, 0.0});
+            ops.append(AkdlLineOp{210.0, 74.0});
+            ops.append(AkdlLineOp{105.0, 148.0});
+            ops.append(AkdlLineOp{0.0, 74.0});
+            ops.append(AkdlCloseOp{});
+            ops.append(AkdlFillOp{AkdlColor{255, 248, 232, 255}});
+            ops.append(AkdlTileFillOp{AkdlColor{199, 119, 0, 95}, 14.0, -0.523599, 1.3, 7.0, 3.5, true});
+            ops.append(AkdlStrokeOp{AkdlColor{199, 119, 0, 255}, 2.2, 1, 1, {}, 0.0});
+            ops.append(AkdlTextLineOp{2, 15.0, AkdlColor{84, 52, 8, 255}, 105.0, 78.0, 150.0, 1,
+                                      QStringLiteral("Policy Gate")});
+            dia.ops = encodeAkdl(ops);
+            addItem(std::move(dia));
+        }
+
+        // 3. Soft filled Ellipse ("EV Micro-Grid")
+        {
+            BoardDrawItemDto ell;
+            ell.id = QStringLiteral("el-ellipse-grid");
+            ell.epoch = 1;
+            ell.x = 80.0; ell.y = 398.0; ell.width = 210.0; ell.height = 112.0;
+            ell.bounds = BoardRectDto{80.0, 398.0, 210.0, 112.0};
+            const double rx = 105.0, ry = 56.0, k = 0.55228475;
+            QVector<AkdlOp> ops;
+            ops.append(AkdlPathBeginOp{0});
+            ops.append(AkdlMoveOp{rx, 0.0});
+            ops.append(AkdlCubicOp{rx + rx * k, 0.0, 2 * rx, ry - ry * k, 2 * rx, ry});
+            ops.append(AkdlCubicOp{2 * rx, ry + ry * k, rx + rx * k, 2 * ry, rx, 2 * ry});
+            ops.append(AkdlCubicOp{rx - rx * k, 2 * ry, 0.0, ry + ry * k, 0.0, ry});
+            ops.append(AkdlCubicOp{0.0, ry - ry * k, rx - rx * k, 0.0, rx, 0.0});
+            ops.append(AkdlCloseOp{});
+            ops.append(AkdlFillOp{AkdlColor{232, 247, 238, 255}});
+            ops.append(AkdlStrokeOp{AkdlColor{31, 157, 85, 255}, 2.2, 1, 1, {}, 0.0});
+            ops.append(AkdlTextLineOp{2, 15.0, AkdlColor{18, 72, 42, 255}, rx, 61.0, 170.0, 1,
+                                      QStringLiteral("EV Micro-Grid")});
+            ell.ops = encodeAkdl(ops);
+            addItem(std::move(ell));
+        }
+
+        // 4. Curved Quadratic Arrow (Transit Hubs -> Policy Gate)
+        {
+            BoardDrawItemDto arr;
+            arr.id = QStringLiteral("el-arrow-1");
+            arr.epoch = 1;
+            arr.x = 284.0; arr.y = 140.0; arr.width = 120.0; arr.height = 90.0;
+            arr.bounds = BoardRectDto{280.0, 136.0, 130.0, 98.0};
+            QVector<AkdlOp> ops;
+            ops.append(AkdlPathBeginOp{0});
+            ops.append(AkdlMoveOp{0.0, 0.0});
+            ops.append(AkdlQuadOp{96.0, 4.0, 114.0, 82.0});
+            ops.append(AkdlStrokeOp{AkdlColor{43, 108, 176, 255}, 2.4, 1, 1, {}, 0.0});
+            ops.append(AkdlPathBeginOp{0});
+            ops.append(AkdlMoveOp{104.0, 72.0});
+            ops.append(AkdlLineOp{114.0, 82.0});
+            ops.append(AkdlLineOp{121.0, 69.0});
+            ops.append(AkdlStrokeOp{AkdlColor{43, 108, 176, 255}, 2.4, 1, 1, {}, 0.0});
+            arr.ops = encodeAkdl(ops);
+            addItem(std::move(arr));
+        }
+
+        // 5. Arrow (Policy Gate -> EV Micro-Grid)
+        {
+            BoardDrawItemDto arr;
+            arr.id = QStringLiteral("el-arrow-2");
+            arr.epoch = 1;
+            arr.x = 290.0; arr.y = 372.0; arr.width = 115.0; arr.height = 88.0;
+            arr.bounds = BoardRectDto{284.0, 368.0, 126.0, 96.0};
+            QVector<AkdlOp> ops;
+            ops.append(AkdlPathBeginOp{0});
+            ops.append(AkdlMoveOp{108.0, 0.0});
+            ops.append(AkdlQuadOp{96.0, 72.0, 6.0, 80.0});
+            ops.append(AkdlStrokeOp{AkdlColor{31, 157, 85, 255}, 2.4, 1, 1, {}, 0.0});
+            ops.append(AkdlPathBeginOp{0});
+            ops.append(AkdlMoveOp{18.0, 72.0});
+            ops.append(AkdlLineOp{6.0, 80.0});
+            ops.append(AkdlLineOp{18.0, 88.0});
+            ops.append(AkdlStrokeOp{AkdlColor{31, 157, 85, 255}, 2.4, 1, 1, {}, 0.0});
+            arr.ops = encodeAkdl(ops);
+            addItem(std::move(arr));
+        }
+
+        // 6. Freehand organic highlight curve
+        {
+            BoardDrawItemDto fh;
+            fh.id = QStringLiteral("el-freehand-1");
+            fh.epoch = 1;
+            fh.x = 76.0; fh.y = 252.0; fh.width = 186.0; fh.height = 92.0;
+            fh.bounds = BoardRectDto{72.0, 248.0, 194.0, 100.0};
+            QVector<AkdlOp> ops;
+            ops.append(AkdlPathBeginOp{0});
+            ops.append(AkdlMoveOp{8.0, 70.0});
+            ops.append(AkdlCubicOp{42.0, 12.0, 98.0, 92.0, 134.0, 34.0});
+            ops.append(AkdlCubicOp{152.0, 10.0, 168.0, 22.0, 180.0, 16.0});
+            ops.append(AkdlStrokeOp{AkdlColor{217, 45, 32, 195}, 3.6, 1, 1, {}, 0.0});
+            fh.ops = encodeAkdl(ops);
+            addItem(std::move(fh));
+        }
+
+        // 7. Dashed connector line bridging Frame 1 -> Frame 2
+        {
+            BoardDrawItemDto ln;
+            ln.id = QStringLiteral("el-dash-bridge");
+            ln.epoch = 1;
+            ln.x = 504.0; ln.y = 298.0; ln.width = 114.0; ln.height = 8.0;
+            ln.bounds = BoardRectDto{500.0, 290.0, 122.0, 24.0};
+            QVector<AkdlOp> ops;
+            ops.append(AkdlPathBeginOp{0});
+            ops.append(AkdlMoveOp{0.0, 0.0});
+            ops.append(AkdlLineOp{114.0, 0.0});
+            ops.append(AkdlStrokeOp{AkdlColor{107, 70, 193, 255}, 2.2, 1, 1, {8.0, 5.0}, 0.0});
+            ln.ops = encodeAkdl(ops);
+            addItem(std::move(ln));
+        }
+
+        // 8. Frame 2 Text Callout Card (sans + monospace metrics)
+        {
+            BoardDrawItemDto card;
+            card.id = QStringLiteral("el-text-metrics");
+            card.epoch = 1;
+            card.x = 618.0; card.y = 84.0; card.width = 428.0; card.height = 148.0;
+            card.bounds = BoardRectDto{618.0, 84.0, 428.0, 148.0};
+            card.ops = makeRoundedRectPathOps(
+                428.0, 148.0, 10.0,
+                {AkdlFillOp{AkdlColor{245, 247, 250, 255}},
+                 AkdlStrokeOp{AkdlColor{208, 215, 222, 255}, 1.5, 1, 1, {}, 0.0},
+                 AkdlTextLineOp{2, 16.0, AkdlColor{26, 29, 33, 255}, 18.0, 34.0, 390.0, 0,
+                                QStringLiteral("Regional Pilot Benchmarks (Q4)")},
+                 AkdlTextLineOp{2, 13.0, AkdlColor{92, 102, 112, 255}, 18.0, 62.0, 390.0, 0,
+                                QStringLiteral("• Utrecht corridor: −34% peak commuter emissions")},
+                 AkdlTextLineOp{2, 13.0, AkdlColor{92, 102, 112, 255}, 18.0, 86.0, 390.0, 0,
+                                QStringLiteral("• Rotterdam docks: +22% shared e-cargo uptake")},
+                 AkdlTextLineOp{3, 12.0, AkdlColor{11, 114, 133, 255}, 18.0, 118.0, 390.0, 0,
+                                QStringLiteral("pipeline: akdl-v2 · tiles=native · pdf=vector")}});
+            addItem(std::move(card));
+        }
+
+        // 9. Frame 2 Embedded Image (resolved via resolveAsset)
+        {
+            BoardDrawItemDto img;
+            img.id = QStringLiteral("el-image-brand");
+            img.epoch = 1;
+            img.x = 618.0; img.y = 262.0; img.width = 136.0; img.height = 136.0;
+            img.bounds = BoardRectDto{618.0, 262.0, 136.0, 136.0};
+            QVector<AkdlOp> ops;
+            ops.append(AkdlPathBeginOp{0});
+            ops.append(AkdlMoveOp{10.0, 0.0});
+            ops.append(AkdlLineOp{126.0, 0.0});
+            ops.append(AkdlQuadOp{136.0, 0.0, 136.0, 10.0});
+            ops.append(AkdlLineOp{136.0, 126.0});
+            ops.append(AkdlQuadOp{136.0, 136.0, 126.0, 136.0});
+            ops.append(AkdlLineOp{10.0, 136.0});
+            ops.append(AkdlQuadOp{0.0, 136.0, 0.0, 126.0});
+            ops.append(AkdlLineOp{0.0, 10.0});
+            ops.append(AkdlQuadOp{0.0, 0.0, 10.0, 0.0});
+            ops.append(AkdlCloseOp{});
+            ops.append(AkdlFillOp{AkdlColor{255, 255, 255, 255}});
+            ops.append(AkdlStrokeOp{AkdlColor{208, 215, 222, 255}, 1.5, 1, 1, {}, 0.0});
+            ops.append(AkdlImageOp{QStringLiteral("file-brand-mark"),
+                                   BoardRectDto{18.0, 18.0, 100.0, 100.0},
+                                   BoardRectDto{0.0, 0.0, 1.0, 1.0}, 0});
+            img.ops = encodeAkdl(ops);
+            addItem(std::move(img));
+        }
+
+        // 10. Frame 2 Embed Placeholder (AKDL Tag 11)
+        {
+            BoardDrawItemDto emb;
+            emb.id = QStringLiteral("el-embed-dash");
+            emb.epoch = 1;
+            emb.x = 776.0; emb.y = 262.0; emb.width = 270.0; emb.height = 136.0;
+            emb.bounds = BoardRectDto{776.0, 262.0, 270.0, 136.0};
+            QVector<AkdlOp> ops;
+            ops.append(AkdlPlaceholderOp{2, BoardRectDto{0.0, 0.0, 270.0, 136.0},
+                                         QStringLiteral("Embedded content · Circular Cities Telemetry")});
+            emb.ops = encodeAkdl(ops);
+            addItem(std::move(emb));
+        }
+
+        // Asset request for el-image-brand
+        m_assetRequests = {
+            BoardAssetRequestDto{QStringLiteral("file-brand-mark"),
+                                 QStringLiteral("storage-brand-mark"),
+                                 QStringLiteral("screen")},
+        };
+
+        // Overlay: 2 live remote cursors + laser trail + active countdown timer + frame labels
+        m_overlay.frameLabels = m_frames;
+        m_overlay.cursors = {
+            BoardCursorDto{
+                .clientId = 5101,
+                .displayName = QStringLiteral("Maya Lin"),
+                .color = QStringLiteral("#2B6CB0"),
+                .x = 446.0,
+                .y = 212.0,
+                .buttonDown = false,
+                .isLaser = false,
+                .viewportBounds = BoardRectDto{40.0, 44.0, 500.0, 512.0},
+                .isFollowed = false,
+            },
+            BoardCursorDto{
+                .clientId = 5102,
+                .displayName = QStringLiteral("Liam Patel"),
+                .color = QStringLiteral("#2F855A"),
+                .x = 918.0,
+                .y = 456.0,
+                .buttonDown = true,
+                .isLaser = true,
+                .viewportBounds = BoardRectDto{584.0, 44.0, 496.0, 512.0},
+                .isFollowed = false,
+            },
+        };
+        m_overlay.laserTrails = {
+            BoardLaserTrailDto{
+                .clientId = 5102,
+                .color = QStringLiteral("#E03131"),
+                .points = {
+                    BoardPointDto{642.0, 446.0},
+                    BoardPointDto{708.0, 474.0},
+                    BoardPointDto{796.0, 434.0},
+                    BoardPointDto{874.0, 468.0},
+                    BoardPointDto{918.0, 456.0},
+                },
+            },
+        };
+        m_overlay.timer = BoardTimerDto{QStringLiteral("Maya Lin"), 272};
+        m_pendingEffects = {
+            BoardEffectDto{QStringLiteral("reaction"), QStringLiteral("\U0001F389"),
+                           310.0, 132.0, QStringLiteral("Maya Lin"), QStringLiteral("#2B6CB0")},
+        };
+    }
+
+    BoardFrameDto buildFullFrame() const {
+        BoardFrameDto frame;
+        frame.rev = m_rev;
+        frame.full = true;
+        frame.hasOrder = true;
+        frame.order = m_order;
+        frame.upserts.reserve(m_order.size());
+        for (const auto &id : m_order) {
+            if (m_items.contains(id)) {
+                frame.upserts.append(m_items.value(id));
+            }
+        }
+        frame.backgroundColor = m_backgroundColor;
+        frame.sceneBounds = m_sceneBounds;
+        frame.frames = m_frames;
+        frame.overlay = m_overlay;
+        frame.cameraFitRect = m_pendingCameraFit;
+        frame.effects = m_pendingEffects;
+        frame.assetRequests = m_assetRequests;
+        return frame;
+    }
+
+    void emitChanged() {
+        if (m_owner) {
+            emit m_owner->documentChanged(m_sessionId, false);
+        }
+    }
+
+    QString m_sessionId;
+    QString m_docId;
+    QString m_title;
+    QPointer<MockAlkemioBackend> m_owner;
+    CollabStatusDto m_status;
+    quint64 m_rev = 1;
+    QString m_backgroundColor;
+    std::optional<BoardRectDto> m_sceneBounds;
+    QVector<BoardFrameInfoDto> m_frames;
+    QStringList m_order;
+    QHash<QString, BoardDrawItemDto> m_items;
+    QVector<BoardAssetRequestDto> m_assetRequests;
+    BoardOverlayDto m_overlay;
+    std::optional<quint64> m_followedClient;
+    std::optional<BoardRectDto> m_pendingCameraFit;
+    QVector<BoardEffectDto> m_pendingEffects;
+    std::optional<BoardFrameDto> m_pendingDelta;
+    BoardRectDto m_lastViewport;
+    int m_parkCount = 0;
+};
+
+} // namespace
+
+void MockAlkemioBackend::openWhiteboard(
+    const QString &id,
+    const QString & /*intent*/,
+    const QString & /*userName*/,
+    const QString & /*userColor*/,
+    std::function<void(BackendResult<std::shared_ptr<BoardSessionBridge>>)> cb) {
+    if (m_nextError) {
+        auto err = *m_nextError;
+        m_nextError.reset();
+        cb(BackendResult<std::shared_ptr<BoardSessionBridge>>::err(err));
+        return;
+    }
+    auto existing = m_mockBoards.value(id);
+    if (!existing) {
+        const QString title = m_documents.contains(id) ? m_documents.value(id).title : QStringLiteral("Untitled Whiteboard");
+        existing = std::make_shared<MockBoardSessionBridge>(id, title, this);
+        m_mockBoards.insert(id, existing);
+    }
+    cb(BackendResult<std::shared_ptr<BoardSessionBridge>>::ok(existing));
 }
 
 } // namespace alkemio::bridge

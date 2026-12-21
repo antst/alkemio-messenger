@@ -2004,7 +2004,8 @@ void LiveAlkemioBackend::markAlkemioNotificationsRead(const QStringList &ids,
         inst = m_client;
     }
     if (!inst) {
-        cbFn(BackendResult<int>::ok(0));
+        cbFn(BackendResult<int>::err(
+            BackendError{ErrorKind::Unauthenticated, QStringLiteral("not signed in"), 0}));
         return;
     }
     QPointer<LiveAlkemioBackend> self(this);
@@ -2038,7 +2039,8 @@ void LiveAlkemioBackend::markAlkemioNotificationsUnread(const QStringList &ids,
         inst = m_client;
     }
     if (!inst) {
-        cbFn(BackendResult<int>::ok(0));
+        cbFn(BackendResult<int>::err(
+            BackendError{ErrorKind::Unauthenticated, QStringLiteral("not signed in"), 0}));
         return;
     }
     QPointer<LiveAlkemioBackend> self(this);
@@ -3728,6 +3730,362 @@ void LiveAlkemioBackend::openMemo(
         QMetaObject::invokeMethod(
             self, [cbFn = std::move(cbFn), handle = std::move(handle)]() mutable {
                 cbFn(BackendResult<std::shared_ptr<MemoSessionBridge>>::ok(std::move(handle)));
+            },
+            Qt::QueuedConnection);
+    });
+}
+
+namespace {
+
+BoardRectDto mapBoardRect(const cb::CppBoardRect &r) {
+    return BoardRectDto{r.x, r.y, r.width, r.height};
+}
+
+std::optional<BoardRectDto> mapOptionalBoardRect(const cb::CppOptionalBoardRect &r) {
+    if (!r.has_value) {
+        return std::nullopt;
+    }
+    return mapBoardRect(r.value);
+}
+
+BoardFrameInfoDto mapBoardFrameInfo(const cb::CppBoardFrameInfo &f) {
+    return BoardFrameInfoDto{toQString(f.id), toQString(f.name), f.x, f.y, f.width, f.height};
+}
+
+BoardFrameDto mapBoardFrame(const cb::CppBoardFrame &f) {
+    BoardFrameDto out;
+    out.rev = f.rev;
+    out.full = f.full;
+    out.upserts.reserve(static_cast<qsizetype>(f.upserts.size()));
+    for (const auto &it : f.upserts) {
+        BoardDrawItemDto dto;
+        dto.id = toQString(it.id);
+        dto.epoch = it.epoch;
+        dto.x = it.x;
+        dto.y = it.y;
+        dto.width = it.width;
+        dto.height = it.height;
+        dto.angle = it.angle;
+        dto.bounds = mapBoardRect(it.bounds);
+        dto.opacity = it.opacity;
+        dto.clip = mapOptionalBoardRect(it.clip);
+        dto.lifted = (it.layer == cb::CppBoardLayer::Lifted);
+        dto.ops = QByteArray(reinterpret_cast<const char *>(it.ops.data()),
+                             static_cast<qsizetype>(it.ops.size()));
+        out.upserts.append(std::move(dto));
+    }
+    out.removes.reserve(static_cast<qsizetype>(f.removes.size()));
+    for (const auto &rem : f.removes) {
+        out.removes.append(toQString(rem));
+    }
+    out.hasOrder = f.has_order;
+    if (f.has_order) {
+        out.order.reserve(static_cast<qsizetype>(f.order.size()));
+        for (const auto &id : f.order) {
+            out.order.append(toQString(id));
+        }
+    }
+    out.backgroundColor = toQString(f.background_color);
+    out.sceneBounds = mapOptionalBoardRect(f.scene_bounds);
+    out.frames.reserve(static_cast<qsizetype>(f.frames.size()));
+    for (const auto &fr : f.frames) {
+        out.frames.append(mapBoardFrameInfo(fr));
+    }
+    if (f.has_overlay) {
+        BoardOverlayDto ov;
+        ov.cursors.reserve(static_cast<qsizetype>(f.overlay.cursors.size()));
+        for (const auto &c : f.overlay.cursors) {
+            BoardCursorDto cd;
+            cd.clientId = c.client_id;
+            cd.displayName = toQString(c.display_name);
+            cd.color = toQString(c.color);
+            cd.x = c.x;
+            cd.y = c.y;
+            cd.buttonDown = (c.button == cb::CppBoardPointerButton::Down);
+            cd.isLaser = (c.tool == cb::CppBoardPointerTool::Laser);
+            cd.viewportBounds = mapOptionalBoardRect(c.viewport_bounds);
+            cd.isFollowed = c.is_followed;
+            for (const auto &sel : c.selected_element_ids) {
+                cd.selectedElementIds.append(toQString(sel));
+            }
+            ov.cursors.append(std::move(cd));
+        }
+        ov.laserTrails.reserve(static_cast<qsizetype>(f.overlay.laser_trails.size()));
+        for (const auto &lt : f.overlay.laser_trails) {
+            BoardLaserTrailDto ltd;
+            ltd.clientId = lt.client_id;
+            ltd.color = toQString(lt.color);
+            ltd.points.reserve(static_cast<qsizetype>(lt.points.size()));
+            for (const auto &pt : lt.points) {
+                ltd.points.append(BoardPointDto{pt.x, pt.y});
+            }
+            ov.laserTrails.append(std::move(ltd));
+        }
+        if (f.overlay.has_timer) {
+            ov.timer = BoardTimerDto{toQString(f.overlay.timer.started_by),
+                                     f.overlay.timer.remaining_seconds};
+        }
+        ov.frameLabels.reserve(static_cast<qsizetype>(f.overlay.frame_labels.size()));
+        for (const auto &fl : f.overlay.frame_labels) {
+            ov.frameLabels.append(mapBoardFrameInfo(fl));
+        }
+        if (f.overlay.presenter.has_value) {
+            ov.presenter = f.overlay.presenter.value;
+        }
+        out.overlay = std::move(ov);
+    }
+    if (f.camera_request.has_value) {
+        out.cameraFitRect = mapBoardRect(f.camera_request.fit_rect);
+    }
+    out.effects.reserve(static_cast<qsizetype>(f.effects.size()));
+    for (const auto &ef : f.effects) {
+        BoardEffectDto dto;
+        dto.kind = (ef.kind == cb::CppBoardEffectKind::Reaction)
+                       ? QStringLiteral("reaction")
+                       : QStringLiteral("timerChanged");
+        dto.emoji = toQString(ef.emoji);
+        dto.x = ef.x;
+        dto.y = ef.y;
+        dto.senderName = toQString(ef.sender_name);
+        dto.color = toQString(ef.color);
+        out.effects.append(std::move(dto));
+    }
+    out.assetRequests.reserve(static_cast<qsizetype>(f.asset_requests.size()));
+    for (const auto &ar : f.asset_requests) {
+        BoardAssetRequestDto dto;
+        dto.fileId = toQString(ar.file_id);
+        dto.storageId = toQString(ar.storage_id);
+        switch (ar.size) {
+        case cb::CppBoardImageSize::Card: dto.size = QStringLiteral("card"); break;
+        case cb::CppBoardImageSize::Original: dto.size = QStringLiteral("original"); break;
+        default: dto.size = QStringLiteral("screen"); break;
+        }
+        out.assetRequests.append(std::move(dto));
+    }
+    return out;
+}
+
+class LiveBoardSessionBridge final : public BoardSessionBridge {
+public:
+    LiveBoardSessionBridge(std::shared_ptr<void> clientKeepAlive,
+                           rust::Box<cb::CppBoardSession> board,
+                           QObject *callbackTarget,
+                           QThreadPool *workerPool)
+        : m_clientKeepAlive(std::move(clientKeepAlive)),
+          m_board(std::make_shared<rust::Box<cb::CppBoardSession>>(std::move(board))),
+          m_callbackTarget(callbackTarget),
+          m_workerPool(workerPool) {}
+
+    QString sessionId() const override { return toQString((*m_board)->session_id()); }
+    QString documentId() const override { return toQString((*m_board)->document_id()); }
+
+    BackendResult<CollabStatusDto> status() const override {
+        const auto res = (*m_board)->status();
+        if (res.error.has_error) {
+            return BackendResult<CollabStatusDto>::err(mapError(res.error));
+        }
+        return BackendResult<CollabStatusDto>::ok(CollabStatusDto{
+            .phase = mapCollabPhase(res.value.phase),
+            .save = mapCollabSaveState(res.value.save),
+            .banner = mapCollabBanner(res.value.banner),
+            .editable = res.value.editable,
+            .viewOnly = res.value.view_only,
+            .hasUnsavedEdits = res.value.has_unsaved_edits,
+            .users = static_cast<int>(res.value.users),
+        });
+    }
+
+    BackendResult<BoardFrameDto> takeFrame(std::optional<quint64> sinceRev) override {
+        cb::CppOptionalU64 opt{};
+        opt.has_value = sinceRev.has_value();
+        opt.value = sinceRev.value_or(0);
+        const auto res = (*m_board)->take_frame(opt);
+        return res.error.has_error ? BackendResult<BoardFrameDto>::err(mapError(res.error))
+                                   : BackendResult<BoardFrameDto>::ok(mapBoardFrame(res.value));
+    }
+
+    BackendResult<Unit> setViewport(const BoardRectDto &rect) override {
+        const cb::CppBoardRect r{rect.x, rect.y, rect.width, rect.height};
+        const auto res = (*m_board)->set_viewport(r);
+        return res.error.has_error ? BackendResult<Unit>::err(mapError(res.error))
+                                   : BackendResult<Unit>::ok(Unit{});
+    }
+
+    BackendResult<Unit> setPointer(std::optional<BoardPointDto> point,
+                                   bool buttonDown,
+                                   bool isLaser) override {
+        cb::CppOptionalBoardPoint pt{};
+        pt.has_value = point.has_value();
+        if (point) {
+            pt.value = cb::CppBoardPoint{point->x, point->y};
+        }
+        const auto btn = buttonDown ? cb::CppBoardPointerButton::Down : cb::CppBoardPointerButton::Up;
+        const auto tool = isLaser ? cb::CppBoardPointerTool::Laser : cb::CppBoardPointerTool::Pointer;
+        const auto res = (*m_board)->set_pointer(pt, btn, tool);
+        return res.error.has_error ? BackendResult<Unit>::err(mapError(res.error))
+                                   : BackendResult<Unit>::ok(Unit{});
+    }
+
+    BackendResult<Unit> follow(std::optional<quint64> clientId) override {
+        cb::CppOptionalU64 opt{};
+        opt.has_value = clientId.has_value();
+        opt.value = clientId.value_or(0);
+        const auto res = (*m_board)->follow(opt);
+        return res.error.has_error ? BackendResult<Unit>::err(mapError(res.error))
+                                   : BackendResult<Unit>::ok(Unit{});
+    }
+
+    BackendResult<Unit> fitScene() override {
+        const auto res = (*m_board)->fit_scene();
+        return res.error.has_error ? BackendResult<Unit>::err(mapError(res.error))
+                                   : BackendResult<Unit>::ok(Unit{});
+    }
+
+    BackendResult<Unit> fitFrame(const QString &frameId) override {
+        const auto res = (*m_board)->fit_frame(frameId.toStdString());
+        return res.error.has_error ? BackendResult<Unit>::err(mapError(res.error))
+                                   : BackendResult<Unit>::ok(Unit{});
+    }
+
+    BackendResult<QString> exportSvg(std::optional<QString> frameId) const override {
+        cb::CppOptionalString opt{};
+        opt.has_value = frameId.has_value() && !frameId->isEmpty();
+        if (opt.has_value) {
+            opt.value = frameId->toStdString();
+        }
+        const auto res = (*m_board)->export_svg(opt);
+        return res.error.has_error ? BackendResult<QString>::err(mapError(res.error))
+                                   : BackendResult<QString>::ok(toQString(res.value));
+    }
+
+    void exportPdf(std::optional<QString> frameId,
+                   std::function<void(BackendResult<QByteArray>)> cbFn) override {
+        if (!m_workerPool || !m_board) {
+            cbFn(BackendResult<QByteArray>::err(
+                BackendError{ErrorKind::Unavailable, QStringLiteral("export unavailable"), 0}));
+            return;
+        }
+        auto board = m_board;
+        QPointer<QObject> target = m_callbackTarget;
+        m_workerPool->start([board, target, frameId, cbFn = std::move(cbFn)]() mutable {
+            cb::CppOptionalString opt{};
+            opt.has_value = frameId.has_value() && !frameId->isEmpty();
+            if (opt.has_value) {
+                opt.value = frameId->toStdString();
+            }
+            const auto res = (*board)->export_pdf(opt);
+            BackendResult<QByteArray> mapped = res.error.has_error
+                ? BackendResult<QByteArray>::err(mapError(res.error))
+                : BackendResult<QByteArray>::ok(QByteArray(
+                      reinterpret_cast<const char *>(res.value.data()),
+                      static_cast<qsizetype>(res.value.size())));
+            if (target) {
+                QMetaObject::invokeMethod(
+                    target, [cbFn = std::move(cbFn), mapped = std::move(mapped)]() mutable {
+                        cbFn(std::move(mapped));
+                    },
+                    Qt::QueuedConnection);
+            }
+        });
+    }
+
+    void resolveAsset(const QString &storageId,
+                      const QString &size,
+                      std::function<void(BackendResult<QString>)> cbFn) override {
+        if (!m_workerPool || !m_board) {
+            cbFn(BackendResult<QString>::err(
+                BackendError{ErrorKind::Unavailable, QStringLiteral("asset unavailable"), 0}));
+            return;
+        }
+        auto board = m_board;
+        QPointer<QObject> target = m_callbackTarget;
+        m_workerPool->start([board, target, storageId, size, cbFn = std::move(cbFn)]() mutable {
+            cb::CppBoardImageSize cppSize = cb::CppBoardImageSize::Screen;
+            if (size == QLatin1String("card")) {
+                cppSize = cb::CppBoardImageSize::Card;
+            } else if (size == QLatin1String("original")) {
+                cppSize = cb::CppBoardImageSize::Original;
+            }
+            const auto res = (*board)->resolve_asset(storageId.toStdString(), cppSize);
+            auto mapped = res.error.has_error
+                ? BackendResult<QString>::err(mapError(res.error))
+                : BackendResult<QString>::ok(toQString(res.value));
+            if (target) {
+                QMetaObject::invokeMethod(
+                    target, [cbFn = std::move(cbFn), mapped = std::move(mapped)]() mutable {
+                        cbFn(std::move(mapped));
+                    },
+                    Qt::QueuedConnection);
+            }
+        });
+    }
+
+    void park() override {
+        if (m_board) {
+            (void)(*m_board)->park();
+        }
+    }
+
+    BackendResult<Unit> retry() override {
+        const auto res = (*m_board)->retry();
+        return res.error.has_error ? BackendResult<Unit>::err(mapError(res.error))
+                                   : BackendResult<Unit>::ok(Unit{});
+    }
+
+    BackendResult<Unit> closeWindow() override {
+        const auto res = (*m_board)->close();
+        return res.error.has_error ? BackendResult<Unit>::err(mapError(res.error))
+                                   : BackendResult<Unit>::ok(Unit{});
+    }
+
+private:
+    std::shared_ptr<void> m_clientKeepAlive;
+    std::shared_ptr<rust::Box<cb::CppBoardSession>> m_board;
+    QPointer<QObject> m_callbackTarget;
+    QThreadPool *m_workerPool = nullptr;
+};
+
+} // namespace
+
+void LiveAlkemioBackend::openWhiteboard(
+    const QString &id,
+    const QString &intent,
+    const QString &userName,
+    const QString &userColor,
+    std::function<void(BackendResult<std::shared_ptr<BoardSessionBridge>>)> cbFn) {
+    std::shared_ptr<ClientInstance> inst;
+    {
+        QMutexLocker locker(&m_clientMutex);
+        inst = m_client;
+    }
+    if (!inst) {
+        cbFn(BackendResult<std::shared_ptr<BoardSessionBridge>>::err(
+            BackendError{ErrorKind::Unauthenticated, QStringLiteral("not signed in"), 0}));
+        return;
+    }
+    const cb::CppDocumentIntent cppIntent =
+        (intent == QLatin1String("edit")) ? cb::CppDocumentIntent::Edit : cb::CppDocumentIntent::View;
+    QPointer<LiveAlkemioBackend> self(this);
+    m_workerPool.start([this, inst, self, id, cppIntent, userName, userColor, cbFn = std::move(cbFn)]() mutable {
+        cb::CppCollabIdentity identity{};
+        identity.name = userName.toStdString();
+        identity.color = userColor.toStdString();
+        auto res = inst->client->open_whiteboard_with_identity(
+            id.toStdString(), cppIntent, std::move(identity));
+        if (res.error.has_error) {
+            const auto err = mapError(res.error);
+            QMetaObject::invokeMethod(
+                self, [cbFn = std::move(cbFn), err]() {
+                    cbFn(BackendResult<std::shared_ptr<BoardSessionBridge>>::err(err));
+                },
+                Qt::QueuedConnection);
+            return;
+        }
+        auto handle = std::make_shared<LiveBoardSessionBridge>(
+            inst, std::move(res.board), self.data(), &m_workerPool);
+        QMetaObject::invokeMethod(
+            self, [cbFn = std::move(cbFn), handle = std::move(handle)]() mutable {
+                cbFn(BackendResult<std::shared_ptr<BoardSessionBridge>>::ok(std::move(handle)));
             },
             Qt::QueuedConnection);
     });

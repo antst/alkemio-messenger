@@ -10,6 +10,7 @@
 #include "bridge/SharedContentModel.h"
 #include "bridge/SoundPlayer.h"
 #include "bridge/TimelineModel.h"
+#include "bridge/WhiteboardDocumentController.h"
 #include "calls/CallVideoSurface.h"
 #include "calls/LocalCameraCapture.h"
 #include "platform/MediaDeviceManager.h"
@@ -428,6 +429,7 @@ public:
                                   const QString &title = QString(),
                                   const QString &browserUrl = QString());
     Q_INVOKABLE QObject *documentController(const QString &documentId) const;
+    Q_INVOKABLE QString documentKind(const QString &documentId) const;
     Q_INVOKABLE QStringList openDocumentIds() const;
     Q_INVOKABLE bool hasUnsavedOpenDocuments() const;
     Q_INVOKABLE void closeDocumentWindow(const QString &documentId);
@@ -603,6 +605,7 @@ private:
     QTimer m_toastTimer;
     QThreadPool m_ioPool;
     QHash<QString, MemoDocumentController *> m_documentControllers;
+    QHash<QString, WhiteboardDocumentController *> m_whiteboardControllers;
 };
 
 } // namespace alkemio::bridge

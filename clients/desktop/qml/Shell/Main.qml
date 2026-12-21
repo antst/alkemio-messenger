@@ -36,6 +36,11 @@ ApplicationWindow {
         DocumentWindow {}
     }
 
+    Component {
+        id: whiteboardWindowComponent
+        WhiteboardWindow {}
+    }
+
     function openOrFocusDocumentWindow(docId) {
         if (!docId || !AlkemioApp) return
         if (openDocumentWindows[docId]) {
@@ -47,7 +52,9 @@ ApplicationWindow {
         }
         const ctrl = AlkemioApp.documentController(docId)
         if (!ctrl) return
-        const win = documentWindowComponent.createObject(null, {
+        const kind = (typeof AlkemioApp.documentKind === "function") ? AlkemioApp.documentKind(docId) : "memo"
+        const comp = (kind === "whiteboard") ? whiteboardWindowComponent : documentWindowComponent
+        const win = comp.createObject(null, {
             appController: AlkemioApp,
             docController: ctrl,
             documentId: docId
@@ -412,6 +419,14 @@ ApplicationWindow {
                     "memo",
                     "Climate Lab Policy Sprint",
                     "https://alkem.io/climate-lab/collaboration/policy-sprint")
+            }
+        } else if (AlkemioInitialScene === "whiteboard-viewer") {
+            if (AlkemioApp) {
+                AlkemioApp.openDocument(
+                    "doc-board-mobility",
+                    "whiteboard",
+                    "Circular Mobility System Map",
+                    "https://alkem.io/circular-cities/collaboration/mobility-map")
             }
         } else if (AlkemioInitialScene === "contact-info") {
             shellView.showVisualQaContactInfo()

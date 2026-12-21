@@ -161,6 +161,11 @@ public:
                   const QString &userName,
                   const QString &userColor,
                   std::function<void(BackendResult<std::shared_ptr<MemoSessionBridge>>)> cb) override;
+    void openWhiteboard(const QString &id,
+                        const QString &intent,
+                        const QString &userName,
+                        const QString &userColor,
+                        std::function<void(BackendResult<std::shared_ptr<BoardSessionBridge>>)> cb) override;
 
     void setNextError(std::optional<BackendError> error) { m_nextError = std::move(error); }
     void registerMediaFixture(const QString &mxcUri, const QString &localPath) {
@@ -191,6 +196,7 @@ private:
     QHash<QString, int> m_reactionUsageCounts;
     QHash<QString, DocumentInfoDto> m_documents;
     QHash<QString, std::shared_ptr<MemoSessionBridge>> m_mockMemos;
+    QHash<QString, std::shared_ptr<BoardSessionBridge>> m_mockBoards;
     int m_avatarUploadSeq = 0;
 };
 

@@ -1,9 +1,11 @@
+#include "board/AkdlDecoder.h"
 #include "bridge/AlkemioController.h"
 #include "bridge/LiveAlkemioBackend.h"
 #include "bridge/MockAlkemioBackend.h"
 #include "bridge/RoomListModel.h"
 #include "bridge/TimelineModel.h"
 #include "bridge/UserFacingError.h"
+#include "bridge/WhiteboardDocumentController.h"
 #include "calls/CallVideoSurface.h"
 #include "platform/DesktopCliOptions.h"
 #include "platform/MediaDeviceManager.h"
@@ -2792,6 +2794,210 @@ private slots:
         QTest::qWait(90);
         QCOMPARE(feed->notificationById(QStringLiteral("notif-2"))->isRead, false);
         controller.leaveCall();
+    }
+
+    void akdlV1AndV2GoldenFixturesDecodeAndPaintCleanly() {
+        using namespace alkemio::board;
+
+        const QDir fixturesDir(QStringLiteral(QT_TESTCASE_SOURCEDIR) +
+                               QStringLiteral("/../../crates/alkemio-collab/tests/fixtures"));
+
+        // 1. Golden AKDL v1 fixture (exercises every v1 op + non-ASCII text)
+        QFile v1File(fixturesDir.filePath(QStringLiteral("akdl.v1")));
+        QVERIFY2(v1File.open(QIODevice::ReadOnly), "Missing golden fixture crates/alkemio-collab/tests/fixtures/akdl.v1");
+        const QByteArray v1Bytes = v1File.readAll();
+        const AkdlDecodeResult v1Dec = decodeAkdl(v1Bytes);
+        QVERIFY2(v1Dec.ok, qPrintable(v1Dec.error));
+        QCOMPARE(v1Dec.stream.version, static_cast<std::uint16_t>(1));
+
+        bool hasPathBegin = false, hasMove = false, hasLine = false, hasQuad = false;
+        bool hasCubic = false, hasClose = false, hasFill = false, hasStroke = false;
+        bool hasText = false, hasNonAsciiText = false, hasImage = false, hasPlaceholder = false;
+        for (const auto &op : v1Dec.stream.ops) {
+            if (std::holds_alternative<AkdlPathBeginOp>(op)) hasPathBegin = true;
+            else if (std::holds_alternative<AkdlMoveOp>(op)) hasMove = true;
+            else if (std::holds_alternative<AkdlLineOp>(op)) hasLine = true;
+            else if (std::holds_alternative<AkdlQuadOp>(op)) hasQuad = true;
+            else if (std::holds_alternative<AkdlCubicOp>(op)) hasCubic = true;
+            else if (std::holds_alternative<AkdlCloseOp>(op)) hasClose = true;
+            else if (std::holds_alternative<AkdlFillOp>(op)) hasFill = true;
+            else if (std::holds_alternative<AkdlStrokeOp>(op)) hasStroke = true;
+            else if (const auto *t = std::get_if<AkdlTextLineOp>(&op)) {
+                hasText = true;
+                for (const QChar ch : t->text) {
+                    if (ch.unicode() > 127) hasNonAsciiText = true;
+                }
+            } else if (std::holds_alternative<AkdlImageOp>(op)) hasImage = true;
+            else if (std::holds_alternative<AkdlPlaceholderOp>(op)) hasPlaceholder = true;
+        }
+        QVERIFY(hasPathBegin && hasMove && hasLine && hasQuad && hasCubic && hasClose);
+        QVERIFY(hasFill && hasStroke && hasText && hasNonAsciiText && hasImage && hasPlaceholder);
+        // Exact byte-for-byte round-trip
+        QCOMPARE(encodeAkdl(v1Dec.stream.ops), v1Bytes);
+
+        // 2. Golden AKDL v2 pattern fixture (exercises tag 12 TILE_FILL)
+        QFile v2File(fixturesDir.filePath(QStringLiteral("akdl-pattern.v2")));
+        QVERIFY2(v2File.open(QIODevice::ReadOnly), "Missing golden fixture crates/alkemio-collab/tests/fixtures/akdl-pattern.v2");
+        const QByteArray v2Bytes = v2File.readAll();
+        const AkdlDecodeResult v2Dec = decodeAkdl(v2Bytes);
+        QVERIFY2(v2Dec.ok, qPrintable(v2Dec.error));
+        QCOMPARE(v2Dec.stream.version, static_cast<std::uint16_t>(2));
+        bool hasTileFill = false;
+        for (const auto &op : v2Dec.stream.ops) {
+            if (std::holds_alternative<AkdlTileFillOp>(op)) {
+                hasTileFill = true;
+            }
+        }
+        QVERIFY(hasTileFill);
+        QCOMPARE(encodeAkdl(v2Dec.stream.ops), v2Bytes);
+
+        // 3. Paint both golden streams via native QPainter (verifies clipped QBrush pattern tile rendering)
+        QImage canvas(256, 256, QImage::Format_ARGB32_Premultiplied);
+        canvas.fill(Qt::white);
+        QPainter p(&canvas);
+        AkdlPaintContext ctx;
+        ctx.pixelScale = 2.0;
+        paintAkdlStream(p, v2Dec.stream, ctx);
+        paintAkdlStream(p, v1Dec.stream, ctx);
+        p.end();
+
+        int paintedNonWhitePixels = 0;
+        for (int y = 0; y < canvas.height(); ++y) {
+            for (int x = 0; x < canvas.width(); ++x) {
+                if (canvas.pixelColor(x, y) != QColor(Qt::white)) {
+                    ++paintedNonWhitePixels;
+                }
+            }
+        }
+        QVERIFY(paintedNonWhitePixels > 50);
+
+        // 4. Reject corrupt / truncated / unsupported AKDL headers
+        QVERIFY(!decodeAkdl(QByteArray("NOPE\x01\x00", 6)).ok);
+        QVERIFY(!decodeAkdl(QByteArray("AKDL\x03\x00", 6)).ok);
+        QVERIFY(!decodeAkdl(v2Bytes.left(v2Bytes.size() - 3)).ok);
+    }
+
+    void whiteboardLifecycleIncrementalDeltaParkFollowAndExports() {
+        auto mock = std::make_unique<MockAlkemioBackend>(true);
+        auto platform = createPlatformShim();
+        AlkemioController controller(std::move(mock), std::move(platform));
+        controller.setPersistLayoutEnabled(false);
+        controller.bootstrap();
+        controller.refreshNotificationsFeed(false);
+
+        QSignalSpy openSpy(&controller, &AlkemioController::documentWindowRequested);
+        QSignalSpy closeSpy(&controller, &AlkemioController::documentWindowClosed);
+
+        // 1. Open Whiteboard natively from Notification (notif-2 -> doc-board-mobility)
+        controller.openNotificationItem(
+            QStringLiteral("notif-2"),
+            QStringLiteral("https://alkem.io/circular-cities/collaboration/mobility-map"),
+            true,
+            QStringLiteral("doc-board-mobility"),
+            QStringLiteral("whiteboard"),
+            QStringLiteral("Circular Mobility System Map"),
+            QStringLiteral("https://alkem.io/circular-cities/collaboration/mobility-map"),
+            false);
+
+        QCOMPARE(openSpy.count(), 1);
+        QCOMPARE(controller.documentKind(QStringLiteral("doc-board-mobility")), QStringLiteral("whiteboard"));
+        QVERIFY(controller.openDocumentIds().contains(QStringLiteral("doc-board-mobility")));
+
+        auto *boardCtrl = qobject_cast<WhiteboardDocumentController *>(
+            controller.documentController(QStringLiteral("doc-board-mobility")));
+        QVERIFY(boardCtrl != nullptr);
+        QCOMPARE(boardCtrl->title(), QStringLiteral("Circular Mobility System Map"));
+        QCOMPARE(boardCtrl->contextLine(), QStringLiteral("Whiteboard · Circular Cities Hub"));
+        QCOMPARE(boardCtrl->viewOnly(), true);
+        QVERIFY(boardCtrl->retainedItemCountForTest() >= 8);
+        QCOMPARE(boardCtrl->framesVariant().size(), 2);
+        QCOMPARE(boardCtrl->collaboratorsVariant().size(), 2);
+        QCOMPARE(boardCtrl->activeTimerVariant().value(QStringLiteral("active")).toBool(), true);
+        QCOMPARE(boardCtrl->activeTimerVariant().value(QStringLiteral("formattedText")).toString(),
+                 QStringLiteral("04:32"));
+
+        // Initial pull MUST call park() to re-arm alkemio-core's DocumentChanged signal
+        const int parksAfterOpen = boardCtrl->sessionParkCountForTest();
+        QVERIFY(parksAfterOpen >= 1);
+
+        // Asynchronous image asset resolves into decoded QImage cache off-main-thread
+        QTRY_VERIFY_WITH_TIMEOUT(
+            boardCtrl->resolvedImages().contains(QStringLiteral("file-brand-mark")), 1500);
+        QVERIFY(!boardCtrl->resolvedImages().value(QStringLiteral("file-brand-mark")).isNull());
+
+        // 2. Incremental frame delta: upsert new item, remove old item, replace order, re-arm park()
+        BoardFrameDto delta;
+        delta.rev = 2;
+        delta.full = false;
+        delta.removes = {QStringLiteral("el-freehand-1")};
+        BoardDrawItemDto added;
+        added.id = QStringLiteral("el-delta-note");
+        added.epoch = 2;
+        added.x = 120.0; added.y = 120.0; added.width = 100.0; added.height = 40.0;
+        added.bounds = BoardRectDto{120.0, 120.0, 100.0, 40.0};
+        added.ops = alkemio::board::encodeAkdl({alkemio::board::AkdlTextLineOp{
+            2, 14.0, alkemio::board::AkdlColor{10, 20, 30, 255}, 0.0, 20.0, 100.0, 0, QStringLiteral("Delta")}});
+        delta.upserts = {added};
+        delta.hasOrder = true;
+        delta.order = boardCtrl->retainedOrder();
+        delta.order.removeAll(QStringLiteral("el-freehand-1"));
+        delta.order.append(QStringLiteral("el-delta-note"));
+        boardCtrl->sessionForTest()->pushDeltaForTest(delta);
+
+        QVERIFY(!boardCtrl->retainedItems().contains(QStringLiteral("el-freehand-1")));
+        QVERIFY(boardCtrl->retainedItems().contains(QStringLiteral("el-delta-note")));
+        QCOMPARE(boardCtrl->retainedOrder().last(), QStringLiteral("el-delta-note"));
+        QVERIFY(boardCtrl->sessionParkCountForTest() > parksAfterOpen);
+
+        // 3. Follow collaborator camera request + Stop Following + Frame jumper
+        QSignalSpy cameraSpy(boardCtrl, &WhiteboardDocumentController::cameraFitRequested);
+        boardCtrl->followCollaborator(QStringLiteral("5101"));
+        QCOMPARE(boardCtrl->followedClientId(), QStringLiteral("5101"));
+        QCOMPARE(boardCtrl->followedUserName(), QStringLiteral("Maya Lin"));
+        QVERIFY(cameraSpy.count() >= 1);
+        boardCtrl->stopFollowing();
+        QCOMPARE(boardCtrl->followedClientId(), QString());
+
+        const int camBeforeFrame = cameraSpy.count();
+        boardCtrl->fitFrame(QStringLiteral("frame-pilots"));
+        QCOMPARE(boardCtrl->activeFrameIndex(), 1);
+        QVERIFY(cameraSpy.count() > camBeforeFrame);
+        boardCtrl->stepFrame(1);
+        QCOMPARE(boardCtrl->activeFrameIndex(), 0);
+
+        // 4. Exports route cleanly through CppBoardSession: full PDF (nullopt), frame PDF (frameId), SVG
+        QTemporaryDir tempDir;
+        QVERIFY(tempDir.isValid());
+
+        const QString fullPdfPath = tempDir.filePath(QStringLiteral("full.pdf"));
+        boardCtrl->exportPdfToFile(fullPdfPath, QString());
+        QFile fullPdf(fullPdfPath);
+        QVERIFY(fullPdf.open(QIODevice::ReadOnly));
+        const QByteArray fullPdfBytes = fullPdf.readAll();
+        QVERIFY(fullPdfBytes.startsWith("%PDF-1.4"));
+        QVERIFY(fullPdfBytes.contains("FullBoard"));
+
+        const QString framePdfPath = tempDir.filePath(QStringLiteral("frame-core.pdf"));
+        boardCtrl->exportPdfToFile(framePdfPath, QStringLiteral("frame-core"));
+        QFile framePdf(framePdfPath);
+        QVERIFY(framePdf.open(QIODevice::ReadOnly));
+        const QByteArray framePdfBytes = framePdf.readAll();
+        QVERIFY(framePdfBytes.startsWith("%PDF-1.4"));
+        QVERIFY(framePdfBytes.contains("Frame:frame-core"));
+
+        const QString svgPath = tempDir.filePath(QStringLiteral("frame-pilots.svg"));
+        QVERIFY(boardCtrl->exportSvgToFile(svgPath, QStringLiteral("frame-pilots")));
+        QFile svgFile(svgPath);
+        QVERIFY(svgFile.open(QIODevice::ReadOnly));
+        const QByteArray svgBytes = svgFile.readAll();
+        QVERIFY(svgBytes.contains("<svg"));
+        QVERIFY(svgBytes.contains("data-scope=\"frame-pilots\""));
+
+        // 5. Close Whiteboard window cleanly (instant close, no unsaved-edits block)
+        QCOMPARE(controller.hasUnsavedOpenDocuments(), false);
+        controller.closeDocumentWindow(QStringLiteral("doc-board-mobility"));
+        QCOMPARE(closeSpy.count(), 1);
+        QVERIFY(!controller.openDocumentIds().contains(QStringLiteral("doc-board-mobility")));
     }
 };
 

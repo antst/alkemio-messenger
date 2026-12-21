@@ -1,3 +1,4 @@
+#include "board/WhiteboardCanvasItem.h"
 #include "bridge/AlkemioController.h"
 #include "bridge/LiveAlkemioBackend.h"
 #include "bridge/LucideIconProvider.h"
@@ -78,6 +79,7 @@ int main(int argc, char *argv[]) {
                             scene == QLatin1String("activity-detail-memo") ||
                             scene == QLatin1String("activity-detail-space") ||
                             scene == QLatin1String("memo-popout") ||
+                            scene == QLatin1String("whiteboard-viewer") ||
                             scene == QLatin1String("contact-info") ||
                             scene == QLatin1String("group-info") ||
                             scene == QLatin1String("wide-timeline"));
@@ -140,6 +142,7 @@ int main(int argc, char *argv[]) {
 
     const bool startMinimized = cli.minimized && controller.trayAvailable();
 
+    alkemio::board::registerBoardQmlTypes();
     QQmlApplicationEngine engine;
     engine.addImageProvider(QStringLiteral("alkemio-media"),
                             new alkemio::bridge::MediaImageProvider(controller.backend()));
@@ -172,16 +175,19 @@ int main(int argc, char *argv[]) {
             scene == QLatin1String("settings-notifications") ||
             scene == QLatin1String("settings-privacy-account");
         const bool captureMemoWin = (scene == QLatin1String("memo-popout"));
-        QTimer::singleShot(320, &app, [rootWindow, captureSettingsWin, captureMemoWin, capturePath]() {
+        const bool captureBoardWin = (scene == QLatin1String("whiteboard-viewer"));
+        QTimer::singleShot(360, &app, [rootWindow, captureSettingsWin, captureMemoWin, captureBoardWin, capturePath]() {
             QQuickWindow *targetWindow = rootWindow;
             if (captureSettingsWin) {
                 if (auto *sw = rootWindow->findChild<QQuickWindow *>(QStringLiteral("settingsWindow"))) {
                     targetWindow = sw;
                 }
-            } else if (captureMemoWin) {
+            } else if (captureMemoWin || captureBoardWin) {
+                const QString wantName = captureBoardWin ? QStringLiteral("whiteboardWindow")
+                                                         : QStringLiteral("documentWindow");
                 for (QWindow *w : QGuiApplication::topLevelWindows()) {
                     if (auto *qw = qobject_cast<QQuickWindow *>(w);
-                        qw && qw->objectName() == QLatin1String("documentWindow")) {
+                        qw && qw->objectName() == wantName) {
                         targetWindow = qw;
                         break;
                     }
