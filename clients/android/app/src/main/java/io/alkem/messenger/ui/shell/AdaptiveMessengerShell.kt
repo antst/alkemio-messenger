@@ -473,6 +473,7 @@ private fun SignedInAdaptiveWorkspace(
                                         onLoadMessageReaders = { roomId, msgId -> store.loadMessageReaders(roomId, msgId) },
                                         onLoadMessageReactions = { roomId, msgId -> store.loadMessageReactions(roomId, msgId) },
                                         onClearHighlightedMessage = { store.clearHighlightedMessage() },
+                                        onTimelineAtBottomChanged = { rid, atBottom -> store.setTimelineAtBottom(rid, atBottom) },
                                         onReportError = { store.setErrorBanner(it) },
                                     )
                                 } else {
@@ -840,6 +841,7 @@ private fun SignedInAdaptiveWorkspace(
                                 onLoadMessageReaders = { roomId, msgId -> store.loadMessageReaders(roomId, msgId) },
                                 onLoadMessageReactions = { roomId, msgId -> store.loadMessageReactions(roomId, msgId) },
                                 onClearHighlightedMessage = { store.clearHighlightedMessage() },
+                                onTimelineAtBottomChanged = { rid, atBottom -> store.setTimelineAtBottom(rid, atBottom) },
                                 onReportError = { store.setErrorBanner(it) },
                                 modifier = Modifier.weight(1f),
                             )

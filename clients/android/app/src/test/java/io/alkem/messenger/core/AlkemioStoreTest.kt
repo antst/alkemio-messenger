@@ -2884,4 +2884,155 @@ class AlkemioStoreTest {
             assertNull(store.uiState.value.errorBanner)
             assertFalse(store.uiState.value.errorBannerOpenSettings)
         }
+
+    @Test
+    fun liveTailReadMarkingRespectsForegroundAndBottomStateAndDeduplicates() = runTest(testDispatcher) {
+        val templateItem = DemoFixtureFactory.timeline("room-design").first()
+        fun makeItem(id: String, roomId: String, body: String) = templateItem.copy(
+            id = id,
+            matrixEventId = "\$$id",
+            roomId = roomId,
+            bodyPlain = body,
+            sendState = uniffi.alkemio_ffi.FfiSendState.SENT,
+            mediaMxcUri = null,
+            isRedacted = false,
+        )
+
+        var eventListener: FfiEventListener? = null
+        val markReadCalls = mutableListOf<String>()
+        var unreadCount = 2u
+        var fullyReadId: String? = "m-1"
+        val currentTimeline = mutableListOf(
+            makeItem("m-1", "room-design", "Hello"),
+            makeItem("m-2", "room-design", "Second"),
+        )
+
+        val baseGateway = FakeGateway(restoreResult = true)
+        val liveGateway = object : AlkemioClientGateway by baseGateway {
+            override suspend fun subscribeEvents(listener: FfiEventListener): EventSubscriptionHandle {
+                eventListener = listener
+                return object : EventSubscriptionHandle {
+                    override fun cancel() {}
+                }
+            }
+            override fun cachedConversations(filter: FfiChatFilter, includeArchived: Boolean): List<FfiRoomSummary> =
+                baseGateway.cachedConversations(filter, includeArchived).map { r ->
+                    if (r.id == "room-design") {
+                        r.copy(
+                            unreadCount = unreadCount,
+                            fullyReadEventId = fullyReadId,
+                            lastMessageId = currentTimeline.lastOrNull()?.id,
+                        )
+                    } else {
+                        r
+                    }
+                }
+            override fun cachedTimeline(roomUuid: String, beforeTsMs: Long?, limit: UInt): List<FfiTimelineItem> =
+                if (roomUuid == "room-design") currentTimeline.toList() else emptyList()
+            override suspend fun markRoomAsRead(roomUuid: String): Boolean {
+                markReadCalls.add("$roomUuid:${currentTimeline.lastOrNull()?.id}")
+                unreadCount = 0u
+                fullyReadId = currentTimeline.lastOrNull()?.id
+                return true
+            }
+        }
+
+        val store = AlkemioStore(
+            dataDir = java.nio.file.Files.createTempDirectory("alkemio-live-read").toFile().absolutePath,
+            secureStore = FakeSecureStore(),
+            oauthAuthorizer = FakeOAuthAuthorizer(),
+            localPrefs = InMemoryLocalPreferencesStore(),
+            clientFactory = { _, _ -> liveGateway },
+            ioDispatcher = testDispatcher,
+            appShutdownScope = this,
+        )
+        store.bootstrap()
+        advanceUntilIdle()
+
+        // 1. Opening room while foreground + at-bottom marks read ONCE
+        store.selectRoom("room-design")
+        advanceUntilIdle()
+        assertEquals(listOf("room-design:m-2"), markReadCalls)
+
+        // 2. New message arrives while foreground + at-bottom -> automatically marks read!
+        currentTimeline.add(makeItem("m-3", "room-design", "Incoming live"))
+        unreadCount = 1u
+        eventListener!!.onEvent(FfiCoreEvent.TimelineUpdated("room-design"))
+        advanceUntilIdle()
+        assertEquals(listOf("room-design:m-2", "room-design:m-3"), markReadCalls)
+
+        // 3. Backgrounded -> new message does NOT send read receipt until onAppResumed()!
+        store.onAppPaused()
+        currentTimeline.add(makeItem("m-4", "room-design", "While backgrounded"))
+        unreadCount = 1u
+        eventListener!!.onEvent(FfiCoreEvent.TimelineUpdated("room-design"))
+        advanceUntilIdle()
+        assertEquals(listOf("room-design:m-2", "room-design:m-3"), markReadCalls)
+
+        store.onAppResumed()
+        advanceUntilIdle()
+        assertEquals(listOf("room-design:m-2", "room-design:m-3", "room-design:m-4"), markReadCalls)
+
+        // 4. Scrolled up -> new message does NOT send read receipt until reaching bottom!
+        store.setTimelineAtBottom("room-design", false)
+        currentTimeline.add(makeItem("m-5", "room-design", "While scrolled up"))
+        unreadCount = 1u
+        eventListener!!.onEvent(FfiCoreEvent.TimelineUpdated("room-design"))
+        advanceUntilIdle()
+        assertEquals(listOf("room-design:m-2", "room-design:m-3", "room-design:m-4"), markReadCalls)
+
+        store.setTimelineAtBottom("room-design", true)
+        advanceUntilIdle()
+        assertEquals(
+            listOf("room-design:m-2", "room-design:m-3", "room-design:m-4", "room-design:m-5"),
+            markReadCalls,
+        )
+    }
+
+    @Test
+    fun timelineEditDeleteGatingAndGapFillAutoScrollRulesWork() {
+        val ownSentTextWithLocalEcho = DemoFixtureFactory.timeline("room-design").first().copy(
+            id = "m-10",
+            roomId = "room-design",
+            bodyPlain = "Just sent",
+            sendState = uniffi.alkemio_ffi.FfiSendState.SENT,
+            localEchoId = "local-echo-10",
+            mediaMxcUri = null,
+            isRedacted = false,
+        )
+        assertTrue(io.alkem.messenger.ui.timeline.canEditTimelineMessage(ownSentTextWithLocalEcho, isOwn = true))
+        assertTrue(io.alkem.messenger.ui.timeline.canDeleteTimelineMessage(ownSentTextWithLocalEcho, isOwn = true))
+
+        val ownSentMediaWithLocalEcho = ownSentTextWithLocalEcho.copy(
+            id = "m-11",
+            mediaMxcUri = "mxc://alkem.io/photo-1",
+        )
+        assertFalse(io.alkem.messenger.ui.timeline.canEditTimelineMessage(ownSentMediaWithLocalEcho, isOwn = true))
+        assertTrue(io.alkem.messenger.ui.timeline.canDeleteTimelineMessage(ownSentMediaWithLocalEcho, isOwn = true))
+
+        val ownSending = ownSentTextWithLocalEcho.copy(id = "m-12", sendState = uniffi.alkemio_ffi.FfiSendState.LOCAL_ECHO)
+        assertFalse(io.alkem.messenger.ui.timeline.canEditTimelineMessage(ownSending, isOwn = true))
+        assertFalse(io.alkem.messenger.ui.timeline.canDeleteTimelineMessage(ownSending, isOwn = true))
+
+        assertFalse(io.alkem.messenger.ui.timeline.canEditTimelineMessage(ownSentTextWithLocalEcho, isOwn = false))
+        assertFalse(io.alkem.messenger.ui.timeline.canDeleteTimelineMessage(ownSentTextWithLocalEcho, isOwn = false))
+
+        // Gap-fill hydration keeps viewport pinned when user was at bottom, preserves reading spot when scrolled up
+        assertTrue(
+            io.alkem.messenger.ui.timeline.shouldAutoScrollTimelineToBottom(
+                roomChanged = false,
+                ownMessageSent = false,
+                wasPinnedToBottom = true,
+                scrollToTopForPreview = false,
+            ),
+        )
+        assertFalse(
+            io.alkem.messenger.ui.timeline.shouldAutoScrollTimelineToBottom(
+                roomChanged = false,
+                ownMessageSent = false,
+                wasPinnedToBottom = false,
+                scrollToTopForPreview = false,
+            ),
+        )
+    }
 }
