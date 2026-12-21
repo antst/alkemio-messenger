@@ -19,6 +19,7 @@ private final class InMemoryMemoSessionMock: FfiMemoSessionProtocol, @unchecked 
     var markdownOutput: String = "# Q3 Launch Plan\n\nShip **Alkemio Messenger**."
     var pdfResult: Result<Data, Error> = .success(Data("%PDF-1.4".utf8))
     var closeCount: Int = 0
+    var parkCount: Int = 0
     var retryCount: Int = 0
     var reloadCount: Int = 0
 
@@ -61,7 +62,7 @@ private final class InMemoryMemoSessionMock: FfiMemoSessionProtocol, @unchecked 
         receivedSelections.append((revision, value))
     }
 
-    func park() {}
+    func park() { parkCount += 1 }
     func retry() throws { retryCount += 1 }
     func reloadSaved() throws { reloadCount += 1 }
     func closeWindow() throws { closeCount += 1 }
@@ -416,6 +417,7 @@ final class WPCollab1bTests: XCTestCase {
         session.undo()
         session.redo()
         XCTAssertEqual(mock.receivedCommands.count, 4)
+        XCTAssertGreaterThanOrEqual(mock.parkCount, 4)
 
         // Markdown & PDF export error mapping
         XCTAssertEqual(session.exportMarkdown(), mock.markdownOutput)

@@ -402,9 +402,11 @@ public final class MemoDocumentSession: Identifiable {
         }
     }
 
-    /// Pulls latest status and incremental patches (or a full snapshot when lagged/initial).
+    /// Pulls latest status and incremental patches (or a full snapshot when lagged/initial),
+    /// then calls `ffiSession.park()` to re-arm Rust's edge-triggered `DocumentChanged` watch.
     public func refreshFromSession(fullSnapshot: Bool = false) {
         guard let ffiSession else { return }
+        defer { ffiSession.park() }
         do {
             status = try ffiSession.status()
             if fullSnapshot || snapshot.revision == 0 {
