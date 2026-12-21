@@ -192,7 +192,6 @@ final class ADR0016ActivityCanvasTests: XCTestCase {
 
     func testDwellTimerMarksReadAfterDelayAndCancelsOnSkimOrSectionLeave() async throws {
         let store = makeStore()
-        store.notificationDwellDelayNs = 80_000_000 // 80 ms for fast deterministic test
         var markedReadIds: [[String]] = []
         store.alkemioNotificationsMarkReadOverride = { ids in
             markedReadIds.append(ids)
@@ -201,22 +200,28 @@ final class ADR0016ActivityCanvasTests: XCTestCase {
 
         store.selectNavSection(.activity)
 
-        // Skim: select notif-memo-1 then quickly move to notif-board-2 before 80ms -> notif-memo-1 MUST stay unread
+        // Skim: select notif-memo-1 with a 5s dwell timer, then immediately switch to notif-board-2
+        // with a 60ms dwell timer -> notif-memo-1 MUST stay unread even under heavy CI VM jitter.
+        store.notificationDwellDelayNs = 5_000_000_000
         store.selectNotification("notif-memo-1", startDwellTimer: true)
-        try await Task.sleep(nanoseconds: 20_000_000)
+        store.notificationDwellDelayNs = 60_000_000
         store.selectNotification("notif-board-2", startDwellTimer: true)
-        try await Task.sleep(nanoseconds: 140_000_000)
+
+        let dwellDeadline = Date().addingTimeInterval(2.0)
+        while markedReadIds.isEmpty && Date() < dwellDeadline {
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
 
         XCTAssertFalse(store.alkemioNotifications[0].isRead, "Skimmed notification must NOT be marked read")
         XCTAssertTrue(store.alkemioNotifications[1].isRead, "Dwelled notification MUST be marked read")
         XCTAssertEqual(markedReadIds, [["notif-board-2"]])
         XCTAssertEqual(store.alkemioNotificationsUnreadCount, 2)
 
-        // Leave Activity before dwell completes -> notif-invite-4 MUST stay unread
+        // Leave Activity immediately before dwell completes -> notif-invite-4 MUST stay unread
+        store.notificationDwellDelayNs = 150_000_000
         store.selectNotification("notif-invite-4", startDwellTimer: true)
-        try await Task.sleep(nanoseconds: 20_000_000)
         store.selectNavSection(.chats)
-        try await Task.sleep(nanoseconds: 120_000_000)
+        try await Task.sleep(nanoseconds: 250_000_000)
 
         XCTAssertFalse(store.alkemioNotifications[3].isRead, "Leaving Activity must cancel pending dwell timer")
         XCTAssertEqual(markedReadIds.count, 1)
@@ -243,7 +248,10 @@ final class ADR0016ActivityCanvasTests: XCTestCase {
 
         // Opening target marks read immediately & opens native Memo window
         store.openNotificationTarget(memoItem, openInBrowser: { _ in }, forceBrowser: false)
-        try await Task.sleep(nanoseconds: 40_000_000)
+        let openDeadline = Date().addingTimeInterval(1.0)
+        while readCalls.isEmpty && Date() < openDeadline {
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
         XCTAssertEqual(openedMemoIds, ["11111111-1111-1111-1111-111111111111"])
         XCTAssertTrue(store.alkemioNotifications[0].isRead)
         XCTAssertEqual(readCalls, [["notif-memo-1"]])

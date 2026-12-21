@@ -315,7 +315,10 @@ final class WPCollab3bWhiteboardEditTests: XCTestCase {
         editSession.updatePointer(scenePoint: BoardPoint(x: 10, y: 10))
         editSession.updatePointer(scenePoint: BoardPoint(x: 42, y: 84))
         XCTAssertEqual(editMock.pointerUpdates.count, 1)
-        try await Task.sleep(nanoseconds: 80_000_000)
+        let pointerDeadline = Date().addingTimeInterval(1.5)
+        while editMock.pointerUpdates.count < 2 && Date() < pointerDeadline {
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
         XCTAssertEqual(editMock.pointerUpdates.count, 2)
         XCTAssertEqual(editMock.pointerUpdates.last??.x, 42)
     }
