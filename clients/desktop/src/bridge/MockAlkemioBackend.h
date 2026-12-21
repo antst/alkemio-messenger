@@ -107,6 +107,8 @@ public:
                                   std::function<void(BackendResult<AlkemioNotificationsPageDto>)> cb) override;
     void markAlkemioNotificationsRead(const QStringList &ids,
                                       std::function<void(BackendResult<int>)> cb) override;
+    void markAlkemioNotificationsUnread(const QStringList &ids,
+                                        std::function<void(BackendResult<int>)> cb) override;
 
     void getActorProfile(const QString &actorId,
                          std::function<void(BackendResult<ActorProfileDto>)> cb) override;

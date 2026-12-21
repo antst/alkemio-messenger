@@ -4,10 +4,11 @@
 
 #include <QAbstractListModel>
 #include <QVector>
+#include <optional>
 
 namespace alkemio::bridge {
 
-/// Alkemio In-App Notifications Feed model (Slice 4 / WP-UI4).
+/// Alkemio In-App Notifications Feed model (Slice 4 / WP-UI4 & ADR-0016 Activity master-detail).
 class NotificationFeedModel final : public QAbstractListModel {
     Q_OBJECT
     Q_PROPERTY(QString filter READ filter WRITE setFilter NOTIFY filterChanged)
@@ -30,6 +31,7 @@ public:
         ActorAvatarColorIndexRole,
         IsReadRole,
         TimestampTextRole,
+        FullTimestampTextRole,
         BrowserUrlRole,
         HasDocumentTargetRole,
         DocumentIdRole,
@@ -56,8 +58,16 @@ public:
     void setLoading(bool loading, bool failed = false);
     void setPage(const AlkemioNotificationsPageDto &page, bool append);
     void markIdsReadLocally(const QStringList &ids);
+    void markIdsUnreadLocally(const QStringList &ids);
     void clear();
     QStringList allUnreadIds() const;
+
+    std::optional<AlkemioNotificationItemDto> notificationById(const QString &id) const;
+    int visibleIndexOf(const QString &id) const;
+    QString visibleNotificationIdAt(int row) const;
+
+    static QString formatRelativeTimestamp(std::int64_t tsMs);
+    static QString formatFullTimestamp(std::int64_t tsMs);
 
 signals:
     void filterChanged();
@@ -67,8 +77,8 @@ signals:
     void loadingChanged();
 
 private:
+    static bool matchesFilter(const AlkemioNotificationItemDto &item, const QString &filter);
     void rebuildVisible();
-    static QString formatRelativeTimestamp(std::int64_t tsMs);
 
     QString m_filter = QStringLiteral("all");
     QVector<AlkemioNotificationItemDto> m_allItems;

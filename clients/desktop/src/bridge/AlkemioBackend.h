@@ -227,6 +227,10 @@ public:
                                               std::function<void(BackendResult<int>)> cb) {
         cb(BackendResult<int>::ok(0));
     }
+    virtual void markAlkemioNotificationsUnread(const QStringList & /*ids*/,
+                                                std::function<void(BackendResult<int>)> cb) {
+        cb(BackendResult<int>::ok(0));
+    }
 
     virtual void getActorProfile(const QString & /*actorId*/,
                                  std::function<void(BackendResult<ActorProfileDto>)> cb) {

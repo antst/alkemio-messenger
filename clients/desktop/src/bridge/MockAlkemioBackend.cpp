@@ -466,10 +466,10 @@ void MockAlkemioBackend::seedDemoData() {
         },
         AlkemioNotificationItemDto{
             .id = QStringLiteral("notif-4"),
-            .category = QStringLiteral("Update"),
-            .kind = QStringLiteral("MILESTONE_COMPLETED"),
+            .category = QStringLiteral("Space"),
+            .kind = QStringLiteral("SPACE_POST"),
             .title = QStringLiteral("Alkemio Clarity Design System milestone reached"),
-            .body = QStringLiteral("Cross-platform design tokens and desktop accessibility checks passed."),
+            .body = QStringLiteral("Cross-platform design tokens, Activity master-detail guidelines, and desktop accessibility checks passed. Review the discussion notes in the Space hub."),
             .actorName = QStringLiteral("Noah Kim"),
             .actorAvatarMonogram = QStringLiteral("NK"),
             .actorAvatarColorIndex = 3,
@@ -1569,6 +1569,18 @@ void MockAlkemioBackend::markAlkemioNotificationsRead(const QStringList &ids,
     for (auto &it : m_alkemioNotifications) {
         if (!it.isRead && ids.contains(it.id)) {
             it.isRead = true;
+            ++updated;
+        }
+    }
+    cb(BackendResult<int>::ok(updated));
+}
+
+void MockAlkemioBackend::markAlkemioNotificationsUnread(const QStringList &ids,
+                                                        std::function<void(BackendResult<int>)> cb) {
+    int updated = 0;
+    for (auto &it : m_alkemioNotifications) {
+        if (it.isRead && ids.contains(it.id)) {
+            it.isRead = false;
             ++updated;
         }
     }
