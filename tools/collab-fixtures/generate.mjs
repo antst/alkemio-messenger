@@ -1,0 +1,184 @@
+// SPDX-License-Identifier: EUPL-1.2
+import assert from 'node:assert/strict';
+import { readFileSync, writeFileSync } from 'node:fs';
+import * as Y from 'yjs';
+import * as encoding from 'lib0/encoding';
+import * as sync from 'y-protocols/sync';
+import * as awareness from 'y-protocols/awareness';
+import { splitBlock } from '@tiptap/pm/commands';
+import { EditorState, TextSelection } from '@tiptap/pm/state';
+import { getSchema } from '@tiptap/core';
+import StarterKit from '@tiptap/starter-kit';
+import Image from '@tiptap/extension-image';
+import Link from '@tiptap/extension-link';
+import Highlight from '@tiptap/extension-highlight';
+import { Table } from '@tiptap/extension-table';
+import { TableRow } from '@tiptap/extension-table-row';
+import { TableCell } from '@tiptap/extension-table-cell';
+import { TableHeader } from '@tiptap/extension-table-header';
+import TaskList from '@tiptap/extension-task-list';
+import TaskItem from '@tiptap/extension-task-item';
+import { initProseMirrorDoc, prosemirrorJSONToYXmlFragment } from '@tiptap/y-tiptap';
+import { decodeSnapshot, elementToYMap, writeAssetLocators, writeAppState, writeChangedKeys, yMapToElement } from '@excalidraw-yjs/element/headless';
+import { generateKeyBetween } from 'fractional-indexing';
+
+const extensions = [
+  StarterKit.configure({ link: false, undoRedo: false }), Image.configure({ inline: true }),
+  Link.configure({ openOnClick: false }), Highlight, Table, TableRow, TableCell, TableHeader,
+];
+const schema = getSchema(extensions);
+const para = (...content) => ({ type: 'paragraph', content });
+const text = (value, marks) => ({ type: 'text', text: value, marks });
+const cell = (type, value) => ({ type, content: [para(text(value))] });
+const memo = new Y.Doc();
+memo.clientID = 1101;
+const fragment = memo.getXmlFragment("default");
+prosemirrorJSONToYXmlFragment(schema, {
+  type: 'doc',
+  content: [
+    { type: 'heading', attrs: { level: 2 }, content: [text('Collaboration')] },
+    para(text('A😀B', [{ type: 'bold' }]), { type: 'hardBreak' },
+      { type: 'image', attrs: { src: '/api/files/00000000-0000-4000-8000-000000000001', alt: 'Sample' } },
+      text('Alkemio', [{ type: 'link', attrs: { href: 'https://example.test/' } }])),
+    { type: 'orderedList', attrs: { start: 4 }, content: [{ type: 'listItem', content: [para(text('Four'))] }] },
+    { type: 'blockquote', content: [para(text('Quoted'))] },
+    { type: 'codeBlock', attrs: { language: 'rust' }, content: [text('one\ntwo')] },
+    { type: 'table', content: [{ type: 'tableRow', content: [cell('tableHeader', 'Key'), cell('tableCell', 'Value')] }] },
+    para(),
+  ],
+}, fragment);
+const relative = Y.createRelativePositionFromTypeIndex(fragment.get(1).get(0), 3);
+const board = new Y.Doc();
+board.clientID = 1102;
+const boardSnapshot = {
+  elements: [
+    { id: 'rect', index: 'a0', type: 'rectangle', x: 1, y: 2, isDeleted: false,
+      boundElements: [{ id: 'caption', type: 'text' }], customData: { future: [1, null, true] }, futureFlag: 'retain' },
+    { id: 'caption', index: 'a1', type: 'text', text: 'Sample', containerId: 'rect', isDeleted: false },
+    { id: 'old', index: 'a2', type: 'rectangle', updated: 1700000000000, isDeleted: true },
+  ],
+  assets: { '0123456789abcdef0123456789abcdef01234567': '00000000-0000-4000-8000-000000000002' },
+  appState: { viewBackgroundColor: '#ffffff', name: 'Sample board' },
+};
+board.transact(() => {
+  for (const element of boardSnapshot.elements) {
+    board.getMap('elements').set(element.id, elementToYMap(element));
+    if (element.isDeleted) board.getMap('elementDeletions').set(element.id, element.updated);
+  }
+  writeAssetLocators(board.getMap('files'), boardSnapshot.assets);
+  writeAppState(board.getMap('appState'), boardSnapshot.appState);
+  board.getMap('appState').set('futureState', { unknown: [1, false] });
+});
+function fork(doc, id) {
+  const result = new Y.Doc();
+  Y.applyUpdate(result, Y.encodeStateAsUpdate(doc));
+  result.clientID = id;
+  return result;
+}
+const memoPeer = fork(memo, 1103);
+memoPeer.getXmlFragment('default').get(0).get(0).insert(13, ' web');
+const boardPeer = fork(board, 1104);
+boardPeer.transact(() => {
+  writeChangedKeys(boardPeer.getMap('elements').get('rect'), { y: 29 }, new Set(['y']));
+});
+
+const out = new URL('../../crates/alkemio-collab/tests/fixtures/', import.meta.url);
+const save = (name, data) => writeFileSync(new URL(name, out), data);
+if (process.argv[2] === '--verify-rust') {
+  const receive = (name) => {
+    const doc = new Y.Doc();
+    Y.applyUpdate(doc, readFileSync(new URL(name, `file://${process.argv[3]}/`)));
+    return doc;
+  };
+  const doc = receive('memo-rust.v1');
+  const root = doc.getXmlFragment('default');
+  const before = Y.encodeStateAsUpdate(doc);
+  const pm = initProseMirrorDoc(root, schema).doc;
+  pm.check();
+  assert.deepEqual(Y.encodeStateAsUpdate(doc), before, 'TipTap modified the Yjs tree');
+  assert.match(pm.textContent, /Collaboration web/);
+  assert.match(pm.textContent, /Rust/);
+  const source = initProseMirrorDoc(memo.getXmlFragment('default'), schema).doc;
+  for (const [position, file] of [[1, 'heading-start.v1'], [7, 'heading-middle.v1'], [14, 'heading-end.v1']]) {
+    const state = EditorState.create({ doc: source, selection: TextSelection.create(source, position) });
+    let expected;
+    assert.equal(splitBlock(state, tr => { expected = tr.doc; }), true);
+    const actual = initProseMirrorDoc(receive(file).getXmlFragment('default'), schema).doc;
+    actual.check();
+    assert.deepEqual(actual.toJSON(), expected.toJSON());
+  }
+  const edited = receive('memo-edits.v1').getXmlFragment('default');
+  const level = edited.get(0).getAttribute('level');
+  const start = edited.get(2).getAttribute('start');
+  const cellAttrs = edited.get(5).get(0).get(1).getAttributes();
+  assert.equal(level, 4);
+  assert.equal(start, -2);
+  assert.equal(cellAttrs.colspan, 1);
+  assert.equal(cellAttrs.rowspan, 1);
+  assert.deepEqual(cellAttrs.colwidth, [120]);
+  const editedPM = initProseMirrorDoc(edited, schema).doc;
+  editedPM.check();
+  assert.equal(editedPM.child(4).textContent, 'alpha\nbeta\ngamma');
+  assert.match(editedPM.child(5).textContent, /Cell updated/);
+  const marks = initProseMirrorDoc(receive('memo-marks.v1').getXmlFragment('default'), schema).doc;
+  marks.check();
+  assert.deepEqual(marks.firstChild.lastChild.marks.map(mark => mark.type.name), ['code']);
+  const boardDoc = receive('board-rust.v1');
+  const rect = yMapToElement(boardDoc.getMap('elements').get('rect'));
+  assert.equal(rect.futureFlag, 'retain');
+  assert.equal(rect.x, 42);
+  assert.equal(rect.y, 29);
+  assert.deepEqual(rect.boundElements, [{ id: 'caption', type: 'text' }]);
+  assert.equal(boardDoc.getMap('elements').get('native').get('isDeleted'), true);
+  assert.deepEqual(boardDoc.getMap('appState').toJSON(), board.getMap('appState').toJSON());
+
+  const hydrated = decodeSnapshot(Y.encodeStateAsUpdateV2(boardDoc)).elements;
+  for (const id of ['rect', 'native']) {
+    const liveElement = hydrated.find(element => element.id === id);
+    assert.equal(boardDoc.getMap('elements').get(id).has('version'), false);
+    assert.equal(boardDoc.getMap('elements').get(id).has('versionNonce'), false);
+    assert.equal(typeof liveElement.version, 'number');
+    assert.equal(typeof liveElement.versionNonce, 'number');
+  }
+  assert.equal(hydrated.find(element => element.id === 'native').updated, 1700000000000);
+
+  // Confirm why the native write guard is needed against this exact web stack.
+  const malformed = new Y.Doc().getXmlFragment('default');
+  malformed.push([new Y.XmlElement('fixtureUnknownNode')]);
+  initProseMirrorDoc(malformed, schema);
+  assert.equal(malformed.length, 0, 'TipTap should remove the unsupported Yjs node');
+} else {
+  const taskDocument = new Y.Doc();
+  taskDocument.clientID = 1105;
+  prosemirrorJSONToYXmlFragment(getSchema([...extensions, TaskList, TaskItem]), {
+    type: 'doc',
+    content: [{ type: 'taskList', content: [
+      { type: 'taskItem', attrs: { checked: true }, content: [para(text('Done'))] },
+    ] }, para()],
+  }, taskDocument.getXmlFragment('default'));
+  save('memo-task.v1', Y.encodeStateAsUpdate(taskDocument));
+  save('memo.v1', Y.encodeStateAsUpdate(memo));
+  save('board.v1', Y.encodeStateAsUpdate(board));
+  save('memo-peer.v1', Y.encodeStateAsUpdate(memoPeer, Y.encodeStateVector(memo)));
+  save('board-peer.v1', Y.encodeStateAsUpdate(boardPeer, Y.encodeStateVector(board)));
+  save('cursor.json', JSON.stringify(relative) + '\n');
+  const encoder = (type, fn) => {
+    const e = encoding.createEncoder();
+    encoding.writeVarUint(e, type);
+    fn(e);
+    return Array.from(encoding.toUint8Array(e));
+  };
+  const peer = new awareness.Awareness(memo);
+  peer.setLocalState({ user: { name: 'Web peer', color: '#112233' }, cursor: { anchor: relative, head: relative } });
+  save('wire.json', JSON.stringify({
+    step1: encoder(0, e => sync.writeSyncStep1(e, memo)),
+    step2: encoder(0, e => sync.writeSyncStep2(e, memo)),
+    emptyStep2: encoder(0, e => sync.writeSyncStep2(e, new Y.Doc())),
+    update: encoder(0, e => sync.writeUpdate(e, Y.encodeStateAsUpdate(memo))),
+    awareness: encoder(1, e => encoding.writeVarUint8Array(e, awareness.encodeAwarenessUpdate(peer, [memo.clientID]))),
+    heartbeat: encoder(5, e => encoding.writeVarString(e, '123-1')),
+  }) + '\n');
+  peer.destroy();
+  const pairs = [[null, null], [null, 'a0'], ['a0', 'a1'], ['a0', 'a0V'], ['Zz', 'a0'], ['az', null], ['b00', 'b01'], ['Z0', 'Z1']];
+  save('indices.json', JSON.stringify(pairs.map(([a, b]) => [a, b, generateKeyBetween(a, b)])) + '\n');
+}

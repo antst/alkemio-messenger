@@ -1,3 +1,6 @@
+mod collab;
+pub use collab::CollabRows;
+
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::Write;
@@ -518,6 +521,7 @@ fn default_folder_revision() -> u64 {
 /// Enables instant (<16ms) paint of chat lists, timelines, threads, drafts,
 /// multi-level Space/Forum scopes, and crash-safe optimistic send queues.
 pub struct LocalStore {
+    collab: Mutex<Option<Connection>>,
     // Declare `read_conn` BEFORE `conn` so Rust's declaration drop order closes the
     // read-only WAL connection first, letting the primary read-write connection cleanly
     // checkpoint and remove `-wal`/`-shm` sidecar files on drop.
@@ -873,6 +877,7 @@ impl LocalStore {
         let interrupt_handle = conn.get_interrupt_handle();
         let read_interrupt_handle = read_conn.get_interrupt_handle();
         Ok(Self {
+            collab: Mutex::new(None),
             conn: Mutex::new(conn),
             read_conn: Mutex::new(read_conn),
             retired,

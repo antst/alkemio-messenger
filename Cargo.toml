@@ -7,6 +7,7 @@ members = [
     "crates/alkemio-matrix",
     "crates/alkemio-graphql",
     "crates/alkemio-core",
+    "crates/alkemio-collab",
     "crates/alkemio-calls",
     "crates/alkemio-calls-dll",
     "crates/alkemio-ffi",
@@ -26,6 +27,7 @@ alkemio-store = { path = "crates/alkemio-store" }
 alkemio-auth = { path = "crates/alkemio-auth" }
 alkemio-matrix = { path = "crates/alkemio-matrix" }
 alkemio-graphql = { path = "crates/alkemio-graphql" }
+alkemio-collab = { path = "crates/alkemio-collab" }
 alkemio-core = { path = "crates/alkemio-core" }
 alkemio-calls = { path = "crates/alkemio-calls" }
 

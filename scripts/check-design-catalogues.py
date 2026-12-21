@@ -8,6 +8,9 @@ import re
 import sys
 from pathlib import Path
 
+sys.dont_write_bytecode = True
+from design_commands import validate_commands
+
 ROOT = Path(__file__).resolve().parent.parent
 STRINGS_PATH = ROOT / "design" / "strings.json"
 COMMANDS_PATH = ROOT / "design" / "commands.json"
@@ -23,14 +26,6 @@ BANNED_JARGON_PATTERNS = [
     re.compile(r"sliding\s+sync", re.IGNORECASE),
     re.compile(r"FfiError"),
 ]
-
-FORBIDDEN_CHORDS = {
-    "Cmd+Shift+3",
-    "Cmd+Shift+4",
-    "Cmd+Shift+5",
-    "Alt+F4",
-    "F10",
-}
 
 
 def main() -> int:
@@ -56,32 +51,7 @@ def main() -> int:
         errors.append("design/commands.json must define a non-empty 'commands' array")
         commands = []
 
-    seen_ids: set[str] = set()
-    seen_macos: set[str] = set()
-    seen_desktop: set[str] = set()
-    for entry in commands:
-        cid = entry.get("id")
-        if not isinstance(cid, str) or not cid:
-            errors.append(f"command entry missing id: {entry!r}")
-            continue
-        if cid in seen_ids:
-            errors.append(f"duplicate command id: {cid!r}")
-        seen_ids.add(cid)
-
-        label_key = entry.get("label_key")
-        if label_key not in strings:
-            errors.append(f"command {cid!r} references missing label_key {label_key!r}")
-
-        for field, seen_set in (("macos", seen_macos), ("desktop", seen_desktop)):
-            chord = entry.get(field)
-            if not isinstance(chord, str) or not chord:
-                errors.append(f"command {cid!r} missing {field} chord")
-                continue
-            if chord in seen_set:
-                errors.append(f"duplicate {field} chord {chord!r} on command {cid!r}")
-            seen_set.add(chord)
-            if chord in FORBIDDEN_CHORDS or "Ctrl+Alt+" in chord:
-                errors.append(f"forbidden {field} chord {chord!r} on command {cid!r}")
+    errors.extend(validate_commands(commands, strings))
 
     if errors:
         for err in errors:

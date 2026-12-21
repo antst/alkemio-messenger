@@ -34,6 +34,9 @@ pub enum DomainError {
     #[error("rate limited (retry after {retry_after_ms} ms)")]
     RateLimited { retry_after_ms: u64 },
 
+    #[error("memo is too large to export as PDF")]
+    MemoPdfTooLarge,
+
     #[error("service temporarily unavailable: {0}")]
     Unavailable(String),
 }
