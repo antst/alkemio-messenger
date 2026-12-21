@@ -56,8 +56,12 @@
 
 ## 7. Client-Controlled Content Room Sync & Conversations-Only Lists (Needed for Post-MVP Spaces/Content Opt-In)
 
-- **Tracking Issue:** https://github.com/alkem-io/server-go/issues/283
-- **Priority:** Not urgent for MVP (Spaces UI is post-MVP / WP-M6).
+- **Tracking Issue:** https://github.com/alkem-io/server-go/issues/283 (**Built** for 2026-12-21 release via `seed/sync-scope-283@yolo5`)
+- **Priority:** Not urgent for MVP (Spaces UI is post-MVP / future Space browsing).
+- **Finalized Contract (`seed/sync-scope-283@yolo5`):**
+  - Unified rule for every Matrix session (Bearer & web alike): sync room set = **DMs + Group chats** PLUS explicitly named rooms (`io.alkemio.rooms`). Absent/empty = chats only; server-side `matrix_excluded_content_room_categories` is removed.
+  - Classic `/sync`: repeat query param `io.alkemio.rooms=<room id>` (malformed -> `400 M_INVALID_PARAM`).
+  - MSC4186 Sliding Sync: top-level JSON field `"io.alkemio.rooms": ["!id:server", ...]` for persistent opt-in across subscribe/unsubscribe (`room_subscriptions` also adds rooms per-request for Space browsing; per `server-go#349` follow-up, dropping a subscription is NOT a leave — the room simply stops updating until re-subscribed, and a leave is sent only if read access is lost). Changing `io.alkemio.rooms` drops `pos` and restarts initial sync. `/v3/joined_rooms` returns chats only; room-by-id reads (`/messages`, `/context`, `/state`, `/hierarchy`, `/search`) remain unchanged.
 - **Why:** Verified against `internal/adapter/postgres/native_projection_repo.go:31-34` and `internal/adapter/matrixclient/sync_sliding.go`:
   1. `server-go` currently applies deployment-wide `matrix_excluded_content_room_categories` (intended for stock Element clients) to **every** Bearer Matrix session, which includes `alkemio-messenger`.
   2. Native Alkemio Messenger follows the same local-control model as `client-web`: default to **Conversations only (DMs & Groups)**, and let users locally opt into additional content rooms (Space Updates, Forums, Callouts, Posts, Calendar Events) — discovered via GraphQL — globally or per Space.
