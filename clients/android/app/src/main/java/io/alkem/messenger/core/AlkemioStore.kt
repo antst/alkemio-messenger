@@ -1095,7 +1095,9 @@ class AlkemioStore(
             notificationDwellJob = null
         }
         _uiState.update { it.copy(activeCompactTab = tab) }
-        if (tab == MobileRootTab.Activity &&
+        if (tab == MobileRootTab.Chats) {
+            maybeMarkSelectedRoomRead()
+        } else if (tab == MobileRootTab.Activity &&
             _uiState.value.alkemioNotifications.isEmpty() &&
             !_uiState.value.isLoadingAlkemioNotifications
         ) {
@@ -1113,7 +1115,9 @@ class AlkemioStore(
             notificationDwellJob = null
         }
         _uiState.update { it.copy(showTabletActivityFeed = visible) }
-        if (visible &&
+        if (!visible) {
+            maybeMarkSelectedRoomRead()
+        } else if (
             _uiState.value.alkemioNotifications.isEmpty() &&
             !_uiState.value.isLoadingAlkemioNotifications
         ) {
@@ -3237,6 +3241,7 @@ class AlkemioStore(
         lastAutoFocusedSharerId = null
         callServiceController.stopCallService()
         _uiState.update { it.copy(activeCall = null) }
+        maybeMarkSelectedRoomRead()
 
         if (_uiState.value.isDemoMode) return
         val gw = currentClient()
@@ -3253,6 +3258,9 @@ class AlkemioStore(
     fun setCallStageExpanded(expanded: Boolean) {
         _uiState.update { state ->
             state.copy(activeCall = state.activeCall?.copy(stageExpanded = expanded))
+        }
+        if (!expanded) {
+            maybeMarkSelectedRoomRead()
         }
     }
 
@@ -3436,6 +3444,7 @@ class AlkemioStore(
                 lastAutoFocusedSharerId = null
                 callServiceController.stopCallService()
                 _uiState.update { it.copy(activeCall = null) }
+                maybeMarkSelectedRoomRead()
                 val gw = currentClient()
                 if (gw != null && active.joinToken != null) {
                     viewModelScope.launch {
@@ -3705,6 +3714,14 @@ class AlkemioStore(
         val state = _uiState.value
         if (state.isDemoMode || state.sessionState != SessionState.SignedIn) return
         if (!isAppForeground || !isTimelineAtBottom) return
+        if (state.showTabletActivityFeed ||
+            state.activeCompactTab != MobileRootTab.Chats ||
+            state.callSurfaceMode == FfiCallSurfaceMode.STAGE ||
+            state.activePhoneMemoId != null ||
+            state.activePhoneBoardId != null
+        ) {
+            return
+        }
         val roomId = state.selectedRoomId ?: return
         val gw = currentClient() ?: return
         val room = state.rooms.firstOrNull { it.id == roomId }
@@ -4991,6 +5008,7 @@ class AlkemioStore(
                 activePhoneMemoId = if (st.activePhoneMemoId == documentId) null else st.activePhoneMemoId,
             )
         }
+        maybeMarkSelectedRoomRead()
         if (session != null) {
             appShutdownScope.launch {
                 runCatching { session.persist() }
@@ -5999,6 +6017,7 @@ class AlkemioStore(
                 activePhoneBoardId = if (st.activePhoneBoardId == documentId) null else st.activePhoneBoardId,
             )
         }
+        maybeMarkSelectedRoomRead()
         if (session != null) {
             appShutdownScope.launch(ioDispatcher) {
                 if (worker != null) {

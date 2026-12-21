@@ -2987,6 +2987,43 @@ class AlkemioStoreTest {
             listOf("room-design:m-2", "room-design:m-3", "room-design:m-4", "room-design:m-5"),
             markReadCalls,
         )
+
+        // 5. Off-screen in Tablet Activity Feed -> does NOT mark read until returning to chat!
+        store.setTabletActivityFeedVisible(true)
+        currentTimeline.add(makeItem("m-6", "room-design", "While in Tablet Activity"))
+        unreadCount = 1u
+        eventListener!!.onEvent(FfiCoreEvent.TimelineUpdated("room-design"))
+        advanceUntilIdle()
+        assertEquals(4, markReadCalls.size)
+
+        store.setTabletActivityFeedVisible(false)
+        advanceUntilIdle()
+        assertEquals("room-design:m-6", markReadCalls.last())
+
+        // 6. Off-screen on non-Chats Phone tab -> does NOT mark read until returning to Chats!
+        store.selectCompactTab(MobileRootTab.Settings)
+        currentTimeline.add(makeItem("m-7", "room-design", "While in Settings tab"))
+        unreadCount = 1u
+        eventListener!!.onEvent(FfiCoreEvent.TimelineUpdated("room-design"))
+        advanceUntilIdle()
+        assertEquals(5, markReadCalls.size)
+
+        store.selectCompactTab(MobileRootTab.Chats)
+        advanceUntilIdle()
+        assertEquals("room-design:m-7", markReadCalls.last())
+
+        // 7. Full-screen Call Stage -> does NOT mark read until minimizing or leaving Call Stage!
+        store.startOrJoinCall("room-design", withVideo = false)
+        advanceUntilIdle()
+        currentTimeline.add(makeItem("m-8", "room-design", "While in Call Stage"))
+        unreadCount = 1u
+        eventListener!!.onEvent(FfiCoreEvent.TimelineUpdated("room-design"))
+        advanceUntilIdle()
+        assertEquals(6, markReadCalls.size)
+
+        store.setCallStageExpanded(false)
+        advanceUntilIdle()
+        assertEquals("room-design:m-8", markReadCalls.last())
     }
 
     @Test
@@ -3032,6 +3069,27 @@ class AlkemioStoreTest {
                 ownMessageSent = false,
                 wasPinnedToBottom = false,
                 scrollToTopForPreview = false,
+            ),
+        )
+        // Jumping to an older message suppresses turns.size auto-scroll even if previously pinned at bottom!
+        assertFalse(
+            io.alkem.messenger.ui.timeline.shouldAutoScrollTimelineToBottom(
+                roomChanged = false,
+                ownMessageSent = false,
+                wasPinnedToBottom = true,
+                scrollToTopForPreview = false,
+                isJumpingToMessage = true,
+                hasJumpTarget = false,
+            ),
+        )
+        assertFalse(
+            io.alkem.messenger.ui.timeline.shouldAutoScrollTimelineToBottom(
+                roomChanged = false,
+                ownMessageSent = false,
+                wasPinnedToBottom = true,
+                scrollToTopForPreview = false,
+                isJumpingToMessage = false,
+                hasJumpTarget = true,
             ),
         )
     }
