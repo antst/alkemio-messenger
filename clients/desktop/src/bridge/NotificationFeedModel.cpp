@@ -115,6 +115,15 @@ void NotificationFeedModel::setPage(const AlkemioNotificationsPageDto &page, boo
     emit pageChanged();
 }
 
+void NotificationFeedModel::setUnreadCount(int count) {
+    const int clamped = qMax(0, count);
+    if (m_unreadCount == clamped) {
+        return;
+    }
+    m_unreadCount = clamped;
+    emit unreadCountChanged();
+}
+
 void NotificationFeedModel::markIdsReadLocally(const QStringList &ids) {
     if (ids.isEmpty()) {
         return;
@@ -216,10 +225,8 @@ bool NotificationFeedModel::matchesFilter(const AlkemioNotificationItemDto &item
                item.category.contains(QLatin1String("mention"), Qt::CaseInsensitive);
     }
     if (filter == QLatin1String("invitations")) {
-        return item.kind.contains(QLatin1String("invite"), Qt::CaseInsensitive) ||
-               item.kind.contains(QLatin1String("invitation"), Qt::CaseInsensitive) ||
-               item.category.contains(QLatin1String("invite"), Qt::CaseInsensitive) ||
-               item.category.contains(QLatin1String("invitation"), Qt::CaseInsensitive);
+        return item.kind.contains(QLatin1String("invit"), Qt::CaseInsensitive) ||
+               item.category.contains(QLatin1String("invit"), Qt::CaseInsensitive);
     }
     return true;
 }

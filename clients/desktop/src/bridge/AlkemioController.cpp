@@ -22,6 +22,15 @@
 
 namespace alkemio::bridge {
 
+namespace {
+bool isValidHttpUrl(const QString &rawUrl) {
+    const QUrl parsed(rawUrl.trimmed());
+    return parsed.isValid() &&
+           (parsed.scheme() == QLatin1String("https") || parsed.scheme() == QLatin1String("http")) &&
+           !parsed.host().isEmpty();
+}
+} // namespace
+
 AlkemioController::AlkemioController(std::unique_ptr<AlkemioBackend> backend,
                                      std::unique_ptr<alkemio::platform::PlatformShim> platform,
                                      QObject *parent)
@@ -140,6 +149,7 @@ AlkemioController::AlkemioController(std::unique_ptr<AlkemioBackend> backend,
     m_activityDwellTimer.setInterval(1000);
     connect(&m_activityDwellTimer, &QTimer::timeout, this, [this]() {
         if (m_activeNavSection != QLatin1String("notifications") ||
+            (m_callSession.active && m_callSession.surfaceMode == CallSurfaceMode::Stage) ||
             m_selectedNotificationId.isEmpty() ||
             m_selectedNotificationId != m_dwellNotificationId) {
             m_dwellNotificationId.clear();
@@ -481,7 +491,8 @@ void AlkemioController::setActiveNavSection(const QString &section) {
     if (m_activeNavSection == QLatin1String("notifications")) {
         if (m_notifications.rowCount() == 0) {
             refreshNotificationsFeed(false);
-        } else if (!m_selectedNotificationId.isEmpty()) {
+        } else if (!m_selectedNotificationId.isEmpty() &&
+                   !(m_callSession.active && m_callSession.surfaceMode == CallSurfaceMode::Stage)) {
             const auto item = m_notifications.notificationById(m_selectedNotificationId);
             if (item && !item->isRead) {
                 m_dwellNotificationId = m_selectedNotificationId;
@@ -543,8 +554,8 @@ QVariantMap AlkemioController::selectedNotificationMap() const {
         }
     }
     const QString targetType = notificationTargetType(item->id);
-    const bool isInvitation = item->kind.contains(QLatin1String("invite"), Qt::CaseInsensitive) ||
-                              item->category.contains(QLatin1String("invite"), Qt::CaseInsensitive);
+    const bool isInvitation = item->kind.contains(QLatin1String("invit"), Qt::CaseInsensitive) ||
+                              item->category.contains(QLatin1String("invit"), Qt::CaseInsensitive);
     const bool isMention = item->kind.contains(QLatin1String("mention"), Qt::CaseInsensitive) ||
                            item->category.contains(QLatin1String("mention"), Qt::CaseInsensitive);
     const bool isSpaceUpdate = !item->hasDocumentTarget && !hasChatTarget && !isInvitation &&
@@ -552,6 +563,7 @@ QVariantMap AlkemioController::selectedNotificationMap() const {
                                 item->kind.contains(QLatin1String("space"), Qt::CaseInsensitive) ||
                                 item->kind.contains(QLatin1String("post"), Qt::CaseInsensitive) ||
                                 item->kind.contains(QLatin1String("comment"), Qt::CaseInsensitive));
+    const bool hasCopyableLink = isValidHttpUrl(effectiveUrl);
 
     return {
         {QStringLiteral("notificationId"), item->id},
@@ -573,6 +585,7 @@ QVariantMap AlkemioController::selectedNotificationMap() const {
         {QStringLiteral("documentTitle"), item->documentTitle},
         {QStringLiteral("documentUrl"), item->documentUrl},
         {QStringLiteral("effectiveUrl"), effectiveUrl},
+        {QStringLiteral("hasCopyableLink"), hasCopyableLink},
         {QStringLiteral("hasChatTarget"), hasChatTarget},
         {QStringLiteral("chatRoomId"), chatRoomId},
         {QStringLiteral("targetType"), targetType},
@@ -1027,6 +1040,7 @@ void AlkemioController::selectRoom(const QString &roomId) {
 }
 
 void AlkemioController::selectNextRoom(int delta) {
+    setActiveNavSection(QStringLiteral("chats"));
     const int count = m_rooms.rowCount();
     if (count == 0) {
         return;
@@ -1053,6 +1067,7 @@ void AlkemioController::selectFolder(const QString &folderId) {
 void AlkemioController::selectFolderByIndex(int index) {
     const QString fid = m_folders.folderIdAt(index);
     if (!fid.isEmpty()) {
+        setActiveNavSection(QStringLiteral("chats"));
         selectFolder(fid);
     }
 }
@@ -1060,6 +1075,7 @@ void AlkemioController::selectFolderByIndex(int index) {
 void AlkemioController::stepFolder(int delta) {
     const int count = m_folders.rowCount();
     if (count <= 1) return;
+    setActiveNavSection(QStringLiteral("chats"));
     const int cur = m_folders.indexOfFolder(m_selectedFolderId);
     const int next = (cur < 0) ? 0 : ((cur + delta) % count + count) % count;
     selectFolder(m_folders.folderIdAt(next));
@@ -1154,6 +1170,7 @@ void AlkemioController::searchQuickSwitcher(const QString &query) {
 void AlkemioController::activateQuickSwitcherIndex(int index) {
     const auto item = m_quickSwitcher.itemAt(index);
     if (!item) return;
+    setActiveNavSection(QStringLiteral("chats"));
     if (item->kind == QuickSwitcherKind::Folder) {
         selectFolder(item->id);
     } else {
@@ -1517,7 +1534,8 @@ void AlkemioController::selectNotification(const QString &notificationId) {
         emit selectedNotificationChanged();
     }
 
-    if (m_activeNavSection == QLatin1String("notifications")) {
+    if (m_activeNavSection == QLatin1String("notifications") &&
+        !(m_callSession.active && m_callSession.surfaceMode == CallSurfaceMode::Stage)) {
         const auto item = m_notifications.notificationById(m_selectedNotificationId);
         if (item && !item->isRead) {
             m_dwellNotificationId = m_selectedNotificationId;
@@ -1604,12 +1622,29 @@ void AlkemioController::markNotificationRead(const QString &notificationId) {
     if (item && item->isRead) {
         return;
     }
+    const int previousUnreadCount = m_notifications.unreadCount();
     m_notifications.markIdsReadLocally({id});
-    if (m_backend) {
-        m_backend->markAlkemioNotificationsRead({id}, [](BackendResult<int>) {});
-    }
     if (m_selectedNotificationId == id) {
         emit selectedNotificationChanged();
+    }
+    if (m_backend) {
+        const std::uint64_t gen = m_sessionGen;
+        QPointer<AlkemioController> self(this);
+        m_backend->markAlkemioNotificationsRead({id}, [self, gen, id, previousUnreadCount](BackendResult<int> res) {
+            if (!self || self->m_sessionGen != gen || self->m_authState != QLatin1String("ready")) {
+                return;
+            }
+            if (!res.isOk()) {
+                self->m_notifications.markIdsUnreadLocally({id});
+                self->m_notifications.setUnreadCount(previousUnreadCount);
+                if (self->m_selectedNotificationId == id) {
+                    emit self->selectedNotificationChanged();
+                }
+                self->showErrorToast(*res.error);
+                return;
+            }
+            self->m_notifications.setUnreadCount(*res.value);
+        });
     }
 }
 
@@ -1626,12 +1661,29 @@ void AlkemioController::markNotificationUnread(const QString &notificationId) {
     if (item && !item->isRead) {
         return;
     }
+    const int previousUnreadCount = m_notifications.unreadCount();
     m_notifications.markIdsUnreadLocally({id});
-    if (m_backend) {
-        m_backend->markAlkemioNotificationsUnread({id}, [](BackendResult<int>) {});
-    }
     if (m_selectedNotificationId == id) {
         emit selectedNotificationChanged();
+    }
+    if (m_backend) {
+        const std::uint64_t gen = m_sessionGen;
+        QPointer<AlkemioController> self(this);
+        m_backend->markAlkemioNotificationsUnread({id}, [self, gen, id, previousUnreadCount](BackendResult<int> res) {
+            if (!self || self->m_sessionGen != gen || self->m_authState != QLatin1String("ready")) {
+                return;
+            }
+            if (!res.isOk()) {
+                self->m_notifications.markIdsReadLocally({id});
+                self->m_notifications.setUnreadCount(previousUnreadCount);
+                if (self->m_selectedNotificationId == id) {
+                    emit self->selectedNotificationChanged();
+                }
+                self->showErrorToast(*res.error);
+                return;
+            }
+            self->m_notifications.setUnreadCount(*res.value);
+        });
     }
 }
 
@@ -1655,7 +1707,7 @@ void AlkemioController::toggleSelectedNotificationRead() {
 
 void AlkemioController::copyNotificationLink(const QString &url) {
     const QString trimmed = url.trimmed();
-    if (trimmed.isEmpty()) {
+    if (!isValidHttpUrl(trimmed)) {
         return;
     }
     if (auto *clipboard = QGuiApplication::clipboard()) {
@@ -1771,12 +1823,29 @@ void AlkemioController::markAllNotificationsRead() {
     if (unreadIds.isEmpty()) {
         return;
     }
+    const int previousUnreadCount = m_notifications.unreadCount();
     m_notifications.markIdsReadLocally(unreadIds);
-    if (m_backend) {
-        m_backend->markAlkemioNotificationsRead(unreadIds, [](BackendResult<int>) {});
-    }
     if (!m_selectedNotificationId.isEmpty()) {
         emit selectedNotificationChanged();
+    }
+    if (m_backend) {
+        const std::uint64_t gen = m_sessionGen;
+        QPointer<AlkemioController> self(this);
+        m_backend->markAlkemioNotificationsRead(unreadIds, [self, gen, unreadIds, previousUnreadCount](BackendResult<int> res) {
+            if (!self || self->m_sessionGen != gen || self->m_authState != QLatin1String("ready")) {
+                return;
+            }
+            if (!res.isOk()) {
+                self->m_notifications.markIdsUnreadLocally(unreadIds);
+                self->m_notifications.setUnreadCount(previousUnreadCount);
+                if (!self->m_selectedNotificationId.isEmpty()) {
+                    emit self->selectedNotificationChanged();
+                }
+                self->showErrorToast(*res.error);
+                return;
+            }
+            self->m_notifications.setUnreadCount(*res.value);
+        });
     }
 }
 
@@ -2833,6 +2902,8 @@ void AlkemioController::joinRoomCall(const QString &roomId, bool withVideo) {
     m_callSession.errorMessage.clear();
     m_callSession.stageExpanded = true;
     m_callSession.surfaceMode = RustCoreHelpers::resolveCallSurface(true, true);
+    m_activityDwellTimer.stop();
+    m_dwellNotificationId.clear();
     m_callSession.layoutMode = CallLayoutMode::Grid;
     m_callSession.startedAtMs = QDateTime::currentMSecsSinceEpoch();
     m_callSession.elapsedSecs = 0;
@@ -3091,6 +3162,8 @@ void AlkemioController::expandCallStage() {
     }
     m_callSession.stageExpanded = true;
     m_callSession.surfaceMode = RustCoreHelpers::resolveCallSurface(true, true);
+    m_activityDwellTimer.stop();
+    m_dwellNotificationId.clear();
     emit callStateChanged();
 }
 

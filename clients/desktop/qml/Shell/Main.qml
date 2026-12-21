@@ -27,6 +27,7 @@ ApplicationWindow {
     readonly property bool activityShortcutsEnabled:
         Boolean(AlkemioApp && AlkemioApp.authState === "ready" &&
                 AlkemioApp.activeNavSection === "notifications" &&
+                AlkemioApp.callSurfaceMode !== "stage" &&
                 !quickSwitcherOverlay.open && !rootLightbox.open &&
                 !isTextInputFocused())
 

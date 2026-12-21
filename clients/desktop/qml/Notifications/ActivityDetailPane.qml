@@ -20,6 +20,7 @@ Rectangle {
     readonly property int unreadCount: feedModel ? feedModel.unreadCount : 0
     readonly property string targetType: hasSelection && item.targetType ? item.targetType : "none"
     readonly property string effectiveUrl: hasSelection && item.effectiveUrl ? item.effectiveUrl : ""
+    readonly property bool hasValidHttpUrl: Boolean(effectiveUrl && /^https?:\/\/[^\/\s]+/i.test(effectiveUrl))
     readonly property bool isRead: hasSelection ? Boolean(item.isRead) : false
 
     readonly property string kindBadgeLabel: {
@@ -256,6 +257,8 @@ Rectangle {
                     Rectangle {
                         id: detailCard
                         objectName: "activityDetailCard"
+                        Accessible.role: Accessible.Pane
+                        Accessible.name: root.item.title ? root.item.title : ClarityStrings.feedTitle
                         anchors.left: parent.left
                         anchors.right: parent.right
                         implicitHeight: cardInner.implicitHeight + ClarityTokens.space_s24 * 2
@@ -444,7 +447,7 @@ Rectangle {
 
                                 ClarityButton {
                                     objectName: "activityDetailBrowserBtn"
-                                    visible: root.targetType === "memo" && root.effectiveUrl.length > 0
+                                    visible: root.targetType === "memo" && root.hasValidHttpUrl
                                     variant: "secondary"
                                     implicitHeight: 38
                                     iconSource: ClarityIcons.messageExternalLink
@@ -454,7 +457,7 @@ Rectangle {
 
                                 ClarityButton {
                                     objectName: "activityDetailCopyLinkBtn"
-                                    visible: root.effectiveUrl.length > 0
+                                    visible: root.hasValidHttpUrl
                                     variant: "secondary"
                                     implicitHeight: 38
                                     iconSource: ClarityIcons.messageLink
@@ -483,6 +486,8 @@ Rectangle {
                                     implicitHeight: 30
                                     iconSource: root.isRead ? ClarityIcons.navActivity : ClarityIcons.actionCheckDouble
                                     text: root.isRead ? ClarityStrings.feedMarkUnread : ClarityStrings.feedMarkRead
+                                    Accessible.checkable: true
+                                    Accessible.checked: root.isRead
                                     onClicked: if (root.appController) root.appController.toggleSelectedNotificationRead()
                                 }
 

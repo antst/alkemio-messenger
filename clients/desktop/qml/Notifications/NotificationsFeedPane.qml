@@ -136,6 +136,8 @@ Rectangle {
                         objectName: "feedFilterAll"
                         text: ClarityStrings.feedTabAll
                         selected: !root.feedModel || root.feedModel.filter === "all"
+                        Accessible.checkable: true
+                        Accessible.checked: selected
                         onClicked: if (root.feedModel) root.feedModel.filter = "all"
                     }
 
@@ -144,6 +146,8 @@ Rectangle {
                         text: ClarityStrings.feedTabUnread
                         badgeCount: root.feedModel ? root.feedModel.unreadCount : 0
                         selected: root.feedModel && root.feedModel.filter === "unread"
+                        Accessible.checkable: true
+                        Accessible.checked: selected
                         onClicked: if (root.feedModel) root.feedModel.filter = "unread"
                     }
 
@@ -151,6 +155,8 @@ Rectangle {
                         objectName: "feedFilterMentions"
                         text: ClarityStrings.feedTabMentions
                         selected: root.feedModel && root.feedModel.filter === "mentions"
+                        Accessible.checkable: true
+                        Accessible.checked: selected
                         onClicked: if (root.feedModel) root.feedModel.filter = "mentions"
                     }
 
@@ -158,6 +164,8 @@ Rectangle {
                         objectName: "feedFilterInvitations"
                         text: ClarityStrings.feedTabInvitations
                         selected: root.feedModel && root.feedModel.filter === "invitations"
+                        Accessible.checkable: true
+                        Accessible.checked: selected
                         onClicked: if (root.feedModel) root.feedModel.filter = "invitations"
                     }
                 }
@@ -213,6 +221,7 @@ Rectangle {
                     readonly property string trailingIcon: root.targetGlyphIcon(
                         notificationId, hasDocumentTarget, documentKind, browserUrl)
                     readonly property string effectiveUrl: documentUrl && documentUrl.length > 0 ? documentUrl : browserUrl
+                    readonly property bool hasValidHttpUrl: Boolean(effectiveUrl && /^https?:\/\/[^\/\s]+/i.test(effectiveUrl))
 
                     width: ListView.view.width
                     implicitHeight: rowCard.implicitHeight
@@ -220,6 +229,9 @@ Rectangle {
 
                     Rectangle {
                         id: rowCard
+                        Accessible.role: Accessible.ListItem
+                        Accessible.name: (notifDelegate.isRead ? "" : ClarityStrings.feedStatusUnread + ", ") + notifDelegate.title
+                        Accessible.selected: notifDelegate.isSelected
                         x: ClarityTokens.space_s8
                         width: Math.max(0, parent.width - ClarityTokens.space_s16)
                         implicitHeight: rowLayout.implicitHeight + ClarityTokens.space_s20
@@ -286,7 +298,7 @@ Rectangle {
                             }
 
                             MenuItem {
-                                visible: notifDelegate.effectiveUrl.length > 0
+                                visible: notifDelegate.hasValidHttpUrl
                                 height: visible ? implicitHeight : 0
                                 text: ClarityStrings.feedOpenInBrowserAction
                                 onTriggered: if (root.appController) {
@@ -310,7 +322,7 @@ Rectangle {
                             }
 
                             MenuItem {
-                                visible: notifDelegate.effectiveUrl.length > 0
+                                visible: notifDelegate.hasValidHttpUrl
                                 height: visible ? implicitHeight : 0
                                 text: ClarityStrings.feedCopyLink
                                 onTriggered: if (root.appController) {

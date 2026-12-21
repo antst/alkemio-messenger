@@ -57,6 +57,7 @@ public:
 
     void setLoading(bool loading, bool failed = false);
     void setPage(const AlkemioNotificationsPageDto &page, bool append);
+    void setUnreadCount(int count);
     void markIdsReadLocally(const QStringList &ids);
     void markIdsUnreadLocally(const QStringList &ids);
     void clear();

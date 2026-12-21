@@ -2718,6 +2718,81 @@ private slots:
         controller.signOut();
         QCOMPARE(controller.selectedNotificationId(), QString());
     }
+
+    void activityQuickSwitcherReturnsToChatsAndReadMutationRollback() {
+        auto mock = std::make_unique<MockAlkemioBackend>(true);
+        auto *mockRaw = mock.get();
+        auto platform = createPlatformShim();
+        AlkemioController controller(std::move(mock), std::move(platform));
+        controller.setPersistLayoutEnabled(false);
+        controller.setActivityDwellMsForTest(40);
+        controller.bootstrap();
+        controller.refreshNotificationsFeed(false);
+
+        auto *feed = controller.notifications();
+        QCOMPARE(feed->unreadCount(), 3);
+
+        // 1. Quick Switcher picking a chat while in Activity switches nav section back to "chats"
+        controller.setActiveNavSection(QStringLiteral("notifications"));
+        QCOMPARE(controller.activeNavSection(), QStringLiteral("notifications"));
+        controller.searchQuickSwitcher(QStringLiteral("Maya"));
+        QVERIFY(controller.quickSwitcher()->rowCount() >= 1);
+        controller.activateQuickSwitcherIndex(0);
+        QCOMPARE(controller.activeNavSection(), QStringLiteral("chats"));
+        QCOMPARE(controller.selectedRoomId(), QStringLiteral("room-maya"));
+
+        // 2. Alt+Down/Up (`selectNextRoom`) while in Activity switches nav section back to "chats"
+        controller.setActiveNavSection(QStringLiteral("notifications"));
+        controller.selectNextRoom(1);
+        QCOMPARE(controller.activeNavSection(), QStringLiteral("chats"));
+
+        // 3. Failing backend rolls back markNotificationRead & markNotificationUnread + shows error toast
+        controller.setActiveNavSection(QStringLiteral("notifications"));
+        controller.selectNotification(QStringLiteral("notif-1"));
+        QCOMPARE(feed->notificationById(QStringLiteral("notif-1"))->isRead, false);
+        mockRaw->setNextError(BackendError{ErrorKind::Network, QStringLiteral("offline"), 0});
+        controller.markNotificationRead(QStringLiteral("notif-1"));
+        QCOMPARE(feed->notificationById(QStringLiteral("notif-1"))->isRead, false);
+        QCOMPARE(feed->unreadCount(), 3);
+        QCOMPARE(controller.selectedNotificationMap().value(QStringLiteral("isRead")).toBool(), false);
+        QVERIFY(controller.hasToast());
+        controller.dismissToast();
+
+        // Successful mark read syncs authoritative server unread count, then failing markUnread rolls back
+        controller.markNotificationRead(QStringLiteral("notif-1"));
+        QCOMPARE(feed->notificationById(QStringLiteral("notif-1"))->isRead, true);
+        QCOMPARE(feed->unreadCount(), 2);
+
+        mockRaw->setNextError(BackendError{ErrorKind::Network, QStringLiteral("offline"), 0});
+        controller.markNotificationUnread(QStringLiteral("notif-1"));
+        QCOMPARE(feed->notificationById(QStringLiteral("notif-1"))->isRead, true);
+        QCOMPARE(feed->unreadCount(), 2);
+        QVERIFY(controller.hasToast());
+        controller.dismissToast();
+
+        // Failing markAllNotificationsRead rolls back all items and unreadCount
+        mockRaw->setNextError(BackendError{ErrorKind::Network, QStringLiteral("offline"), 0});
+        controller.markAllNotificationsRead();
+        QCOMPARE(feed->unreadCount(), 2);
+        QCOMPARE(feed->notificationById(QStringLiteral("notif-2"))->isRead, false);
+        QCOMPARE(feed->notificationById(QStringLiteral("notif-3"))->isRead, false);
+        QVERIFY(controller.hasToast());
+        controller.dismissToast();
+
+        // 4. Copy link rejects non-http(s) schemes
+        controller.copyNotificationLink(QStringLiteral("javascript:alert(1)"));
+        QCOMPARE(controller.hasToast(), false);
+        controller.copyNotificationLink(QStringLiteral("file:///etc/passwd"));
+        QCOMPARE(controller.hasToast(), false);
+
+        // 5. Full-screen CallStage gates dwell mark-as-read
+        controller.joinRoomCall(QStringLiteral("room-core-team"), false);
+        QCOMPARE(controller.callSurfaceMode(), QStringLiteral("stage"));
+        controller.selectNotification(QStringLiteral("notif-2"));
+        QTest::qWait(90);
+        QCOMPARE(feed->notificationById(QStringLiteral("notif-2"))->isRead, false);
+        controller.leaveCall();
+    }
 };
 
 QTEST_MAIN(DesktopBridgeTest)

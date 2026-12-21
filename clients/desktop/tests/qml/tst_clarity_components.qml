@@ -1209,6 +1209,33 @@ Item {
                     isSpaceUpdate: false
                 }
                 compare(primaryBtn.text, ClarityStrings.feedOpenChat)
+
+                // 6. Invalid URL scheme hides Copy link & Open in Browser; a11y flags are set
+                compare(chipAll.Accessible.checkable, true)
+                compare(chipAll.Accessible.checked, true)
+                compare(toggleBtn.Accessible.checkable, true)
+                mockActivity.selectedNotificationId = "notif-bad-url"
+                mockActivity.selectedNotification = {
+                    notificationId: "notif-bad-url",
+                    category: "Memo",
+                    kind: "mention",
+                    title: "Untrusted scheme test",
+                    body: "Should hide browser & copy link buttons.",
+                    actorName: "Maya Lin",
+                    actorAvatarMxc: "",
+                    actorAvatarMonogram: "ML",
+                    actorAvatarColorIndex: 1,
+                    isRead: false,
+                    timestampText: "1m ago",
+                    fullTimestampText: "Today · 14:31",
+                    effectiveUrl: "javascript:alert(1)",
+                    targetType: "memo",
+                    isInvitation: false,
+                    isMention: true,
+                    isSpaceUpdate: false
+                }
+                compare(browserBtn.visible, false)
+                compare(copyBtn.visible, false)
             } finally {
                 detail.destroy()
                 sidebar.destroy()
