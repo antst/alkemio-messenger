@@ -1,0 +1,217 @@
+package io.alkem.messenger.ui
+
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.LinearGradient
+import android.graphics.Paint
+import android.graphics.Shader
+import androidx.activity.ComponentActivity
+import androidx.compose.ui.test.junit4.createAndroidComposeRule
+import io.alkem.messenger.core.AlkemioStore
+import io.alkem.messenger.core.InMemoryLocalPreferencesStore
+import io.alkem.messenger.platform.OAuthAuthorizer
+import io.alkem.messenger.platform.OAuthCallbackPayload
+import io.alkem.messenger.platform.OAuthError
+import io.alkem.messenger.ui.shell.AdaptiveMessengerShell
+import io.alkem.messenger.ui.timeline.LocalImageDecodePolicy
+import org.junit.After
+import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.Rule
+import org.junit.Test
+import org.junit.rules.TemporaryFolder
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
+import org.robolectric.annotation.GraphicsMode
+import uniffi.alkemio_ffi.FfiAppearancePreference
+import uniffi.alkemio_ffi.FfiSecureStore
+import java.io.File
+import java.io.FileOutputStream
+
+/**
+ * Headless native-Skia Compose Visual QA Screenshot Harness (`WP-M5b`).
+ *
+ * Renders pixel-accurate Light & Dark PNGs on Phone (`393×852`) and Wide Tablet (`1280×800`)
+ * into `app/build/visual-qa/` (or `-Dalkemio.visualqa.outDir=...`) for `ui-qa` Double-Gate review.
+ */
+@RunWith(RobolectricTestRunner::class)
+@GraphicsMode(GraphicsMode.Mode.NATIVE)
+class VisualQaScreenshotTest {
+
+    @get:Rule
+    val composeRule = createAndroidComposeRule<ComponentActivity>()
+
+    @get:Rule
+    val tempFolder = TemporaryFolder()
+
+    @Before
+    fun enableSynchronousDecodeForScreenshots() {
+        LocalImageDecodePolicy.allowSynchronousDecodeForTests = true
+    }
+
+    @After
+    fun restoreProductionAsyncDecodePolicy() {
+        LocalImageDecodePolicy.allowSynchronousDecodeForTests = false
+    }
+
+    private fun outDir(): File {
+        val configured = System.getProperty("alkemio.visualqa.outDir")
+        val dir = if (!configured.isNullOrBlank()) File(configured) else File("build/visual-qa")
+        dir.mkdirs()
+        return dir
+    }
+
+    private fun createSamplePreviewPng(): String {
+        val file = File(tempFolder.root, "clarity-palette-preview.png")
+        val bmp = Bitmap.createBitmap(640, 360, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(bmp)
+        val bgPaint = Paint().apply {
+            shader = LinearGradient(
+                0f,
+                0f,
+                640f,
+                360f,
+                intArrayOf(0xFF0B7285.toInt(), 0xFF09BCD4.toInt(), 0xFF2D546A.toInt()),
+                null,
+                Shader.TileMode.CLAMP,
+            )
+        }
+        canvas.drawRect(0f, 0f, 640f, 360f, bgPaint)
+        val cardPaint = Paint().apply {
+            color = 0xEEFFFFFF.toInt()
+            isAntiAlias = true
+        }
+        canvas.drawRoundRect(64f, 64f, 576f, 296f, 24f, 24f, cardPaint)
+        val textPaint = Paint().apply {
+            color = 0xFF0B7285.toInt()
+            textSize = 36f
+            isAntiAlias = true
+            isFakeBoldText = true
+        }
+        canvas.drawText("Alkemio Clarity", 104f, 165f, textPaint)
+        val subPaint = Paint().apply {
+            color = 0xFF5C6670.toInt()
+            textSize = 22f
+            isAntiAlias = true
+        }
+        canvas.drawText("Android Jetpack Compose · 4 · 8 · 16", 104f, 215f, subPaint)
+        FileOutputStream(file).use { bmp.compress(Bitmap.CompressFormat.PNG, 100, it) }
+        return file.absolutePath
+    }
+
+    private fun captureScene(
+        scene: String,
+        appearance: FfiAppearancePreference,
+        widthDp: Int,
+        filename: String,
+    ) {
+        val sampleImg = createSamplePreviewPng()
+        val store = AlkemioStore(
+            dataDir = tempFolder.root.absolutePath,
+            secureStore = object : FfiSecureStore {
+                override fun get(key: String): String? = null
+                override fun set(key: String, value: String) {}
+                override fun delete(key: String) {}
+                override fun writerScopeId(): String = "visual-qa"
+            },
+            oauthAuthorizer = object : OAuthAuthorizer {
+                override suspend fun authorize(
+                    authorizeUrl: String,
+                    expectedRedirectUri: String,
+                    expectedState: String,
+                ): OAuthCallbackPayload = throw OAuthError.Cancelled()
+
+                override fun cancelActiveSession() {}
+            },
+            localPrefs = InMemoryLocalPreferencesStore(),
+            demoScene = scene,
+            demoAppearance = appearance,
+            demoImagePath = sampleImg,
+        )
+
+        composeRule.setContent {
+            AdaptiveMessengerShell(store = store, overrideWidthDp = widthDp)
+        }
+        composeRule.waitForIdle()
+
+        var rendered: Bitmap? = null
+        composeRule.runOnUiThread {
+            val view = composeRule.activity.window.decorView
+            val w = view.width.coerceAtLeast(1)
+            val h = view.height.coerceAtLeast(1)
+            val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+            val canvas = Canvas(bmp)
+            view.draw(canvas)
+            rendered = bmp
+        }
+
+        val bitmap = requireNotNull(rendered) { "Failed to render view bitmap" }
+        assertTrue("Rendered bitmap must be non-empty", bitmap.width > 0 && bitmap.height > 0)
+        val outFile = File(outDir(), filename)
+        FileOutputStream(outFile).use { fos ->
+            bitmap.compress(Bitmap.CompressFormat.PNG, 100, fos)
+        }
+        assertTrue("Screenshot must exist: ${outFile.absolutePath}", outFile.exists() && outFile.length() > 1024L)
+    }
+
+    @Test
+    @Config(sdk = [34], qualifiers = "w393dp-h852dp-xxhdpi")
+    fun capturePhoneChatsLight() = captureScene("phone-chats", FfiAppearancePreference.LIGHT, 393, "phone-chats-light.png")
+
+    @Test
+    @Config(sdk = [34], qualifiers = "w393dp-h852dp-xxhdpi")
+    fun capturePhoneChatsDark() = captureScene("phone-chats", FfiAppearancePreference.DARK, 393, "phone-chats-dark.png")
+
+    @Test
+    @Config(sdk = [34], qualifiers = "w393dp-h852dp-xxhdpi")
+    fun capturePhoneTimelineTopLight() = captureScene("phone-timeline-top", FfiAppearancePreference.LIGHT, 393, "phone-timeline-top-light.png")
+
+    @Test
+    @Config(sdk = [34], qualifiers = "w393dp-h852dp-xxhdpi")
+    fun capturePhoneTimelineTopDark() = captureScene("phone-timeline-top", FfiAppearancePreference.DARK, 393, "phone-timeline-top-dark.png")
+
+    @Test
+    @Config(sdk = [34], qualifiers = "w393dp-h852dp-xxhdpi")
+    fun capturePhoneTimelineLight() = captureScene("phone-timeline", FfiAppearancePreference.LIGHT, 393, "phone-timeline-light.png")
+
+    @Test
+    @Config(sdk = [34], qualifiers = "w393dp-h852dp-xxhdpi")
+    fun capturePhoneTimelineDark() = captureScene("phone-timeline", FfiAppearancePreference.DARK, 393, "phone-timeline-dark.png")
+
+    @Test
+    @Config(sdk = [34], qualifiers = "w393dp-h852dp-xxhdpi")
+    fun capturePhoneLongPressLight() = captureScene("phone-longpress", FfiAppearancePreference.LIGHT, 393, "phone-longpress-light.png")
+
+    @Test
+    @Config(sdk = [34], qualifiers = "w393dp-h852dp-xxhdpi")
+    fun capturePhoneLongPressDark() = captureScene("phone-longpress", FfiAppearancePreference.DARK, 393, "phone-longpress-dark.png")
+
+    @Test
+    @Config(sdk = [34], qualifiers = "w393dp-h852dp-xxhdpi")
+    fun capturePhoneActivityLight() = captureScene("phone-activity", FfiAppearancePreference.LIGHT, 393, "phone-activity-light.png")
+
+    @Test
+    @Config(sdk = [34], qualifiers = "w393dp-h852dp-xxhdpi")
+    fun capturePhoneActivityDark() = captureScene("phone-activity", FfiAppearancePreference.DARK, 393, "phone-activity-dark.png")
+
+    @Test
+    @Config(sdk = [34], qualifiers = "w393dp-h852dp-xxhdpi")
+    fun capturePhoneSettingsLight() = captureScene("phone-settings", FfiAppearancePreference.LIGHT, 393, "phone-settings-light.png")
+
+    @Test
+    @Config(sdk = [34], qualifiers = "w393dp-h852dp-xxhdpi")
+    fun capturePhoneSettingsDark() = captureScene("phone-settings", FfiAppearancePreference.DARK, 393, "phone-settings-dark.png")
+
+    @Test
+    @Config(sdk = [34], qualifiers = "w393dp-h852dp-xxhdpi")
+    fun capturePhoneLightboxDark() = captureScene("phone-lightbox", FfiAppearancePreference.DARK, 393, "phone-lightbox-dark.png")
+
+    @Test
+    @Config(sdk = [34], qualifiers = "w1280dp-h800dp-xhdpi")
+    fun captureTabletWideLight() = captureScene("tablet-wide", FfiAppearancePreference.LIGHT, 1280, "tablet-wide-light.png")
+
+    @Test
+    @Config(sdk = [34], qualifiers = "w1280dp-h800dp-xhdpi")
+    fun captureTabletWideDark() = captureScene("tablet-wide", FfiAppearancePreference.DARK, 1280, "tablet-wide-dark.png")
+}

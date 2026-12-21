@@ -20,25 +20,18 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.ModalBottomSheet
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.VerticalDivider
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -49,8 +42,9 @@ import androidx.compose.ui.input.key.isCtrlPressed
 import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
@@ -67,26 +61,22 @@ import io.alkem.messenger.design.ClarityCountBadge
 import io.alkem.messenger.design.ClarityIcon
 import io.alkem.messenger.design.ClarityIconView
 import io.alkem.messenger.design.ClarityRadius
-import io.alkem.messenger.design.ClaritySpace
 import io.alkem.messenger.design.ClarityStrings
 import io.alkem.messenger.design.ClarityTheme
 import io.alkem.messenger.ui.ClarityBreakpoint
 import io.alkem.messenger.ui.activity.ActivityFeedScreen
 import io.alkem.messenger.ui.auth.SignInScreen
 import io.alkem.messenger.ui.chats.ChatListPane
+import io.alkem.messenger.ui.inspector.InspectorPanel
+import io.alkem.messenger.ui.media.MediaLightboxOverlay
 import io.alkem.messenger.ui.settings.SettingsScreen
+import io.alkem.messenger.ui.sheets.FolderEditorBottomSheet
+import io.alkem.messenger.ui.sheets.NewChatBottomSheet
+import io.alkem.messenger.ui.sheets.ProfileEditorBottomSheet
+import io.alkem.messenger.ui.sheets.QuickSwitcherDialog
+import io.alkem.messenger.ui.timeline.ForwardMessageBottomSheet
 import io.alkem.messenger.ui.timeline.TimelinePane
-import uniffi.alkemio_ffi.FfiRoomKind
-import uniffi.alkemio_ffi.FfiRoomSummary
 
-/**
- * Top-level Adaptive Clarity Messenger Shell:
- * - **Compact Phone (`< 600 dp`)**: 3-tab bottom bar (`Chats` | `Activity` | `Settings`),
- *   per-tab state (no nested `NavHost`), bottom bar hidden inside pushed chat, single-column Settings.
- * - **Medium Tablet (`600..1099 dp`)**: `64 dp` rail + chat list + timeline + `360 dp` slide-over Inspector scrim.
- * - **Wide Tablet (`>= 1100 dp`)**: `64 dp` rail + chat list + timeline + docked `340 dp` 3rd-column Inspector +
- *   hardware keyboard shortcuts (`Ctrl+K`, `Ctrl+,`).
- */
 @Composable
 fun AdaptiveMessengerShell(
     store: AlkemioStore,
@@ -162,299 +152,412 @@ private fun SignedInAdaptiveWorkspace(
     totalWidthDp: androidx.compose.ui.unit.Dp,
 ) {
     val colors = ClarityTheme.colors
+    // Hoisted chat-list LazyListState so pushing into a chat and returning preserves exact scroll position
+    val chatListState = rememberLazyListState()
 
-    if (breakpoint.isCompact) {
-        val saveableStateHolder = rememberSaveableStateHolder()
-        val isInPushedChat = uiState.activeCompactTab == MobileRootTab.Chats && uiState.selectedRoomId != null
+    Box(modifier = Modifier.fillMaxSize()) {
+        if (breakpoint.isCompact) {
+            val saveableStateHolder = rememberSaveableStateHolder()
+            val isInPushedChat = uiState.activeCompactTab == MobileRootTab.Chats && uiState.selectedRoomId != null
 
-        BackHandler(
-            enabled = isInPushedChat ||
-                uiState.inspectorMode != InspectorMode.None ||
-                uiState.activeCompactTab != MobileRootTab.Chats,
-        ) {
-            when {
-                uiState.inspectorMode != InspectorMode.None -> store.setInspectorMode(InspectorMode.None)
-                isInPushedChat -> store.deselectRoom()
-                uiState.activeCompactTab != MobileRootTab.Chats -> store.selectCompactTab(MobileRootTab.Chats)
+            BackHandler(
+                enabled = isInPushedChat ||
+                    uiState.inspectorMode != InspectorMode.None ||
+                    uiState.activeCompactTab != MobileRootTab.Chats,
+            ) {
+                when {
+                    uiState.inspectorMode != InspectorMode.None -> store.setInspectorMode(InspectorMode.None)
+                    isInPushedChat -> store.deselectRoom()
+                    uiState.activeCompactTab != MobileRootTab.Chats -> store.selectCompactTab(MobileRootTab.Chats)
+                }
             }
-        }
 
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .background(colors.surfaceCanvas)
-                .statusBarsPadding(),
-        ) {
-            Box(modifier = Modifier.weight(1f)) {
-                saveableStateHolder.SaveableStateProvider(key = uiState.activeCompactTab) {
-                    when (uiState.activeCompactTab) {
-                        MobileRootTab.Chats -> {
-                            if (uiState.selectedRoomId != null) {
-                                TimelinePane(
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(colors.surfaceCanvas)
+                    .statusBarsPadding(),
+            ) {
+                Box(modifier = Modifier.weight(1f)) {
+                    val stateKey = when {
+                        isInPushedChat -> "tab-chats-timeline"
+                        else -> "tab-${uiState.activeCompactTab.name}"
+                    }
+                    saveableStateHolder.SaveableStateProvider(key = stateKey) {
+                        when (uiState.activeCompactTab) {
+                            MobileRootTab.Chats -> {
+                                if (uiState.selectedRoomId != null) {
+                                    TimelinePane(
+                                        uiState = uiState,
+                                        breakpoint = breakpoint,
+                                        onBack = { store.deselectRoom() },
+                                        onToggleInfo = { store.toggleInspector(InspectorMode.RoomInfo) },
+                                        onToggleSearch = { store.toggleInspector(InspectorMode.Search) },
+                                        onComposerTextChanged = { store.updateComposerText(it) },
+                                        onSendMessage = { store.sendCurrentMessage() },
+                                        onSetReplyTarget = { item, quote -> store.setReplyTarget(item, quote) },
+                                        onStartEditingMessage = { store.startEditingMessage(it) },
+                                        onClearComposerMode = { store.clearComposerMode() },
+                                        onInsertMention = { actorId, name -> store.insertMention(actorId, name) },
+                                        onStagePickedFile = { store.stagePickedFile(it) },
+                                        onRemoveStagedAttachment = { store.removeStagedAttachment(it) },
+                                        onSetRecordingVoiceNote = { store.setRecordingVoiceNote(it) },
+                                        onSendVoiceNote = { p, m, s -> store.sendVoiceNote(p, m, s) },
+                                        onToggleReaction = { item, emoji -> store.toggleReaction(item, emoji) },
+                                        onOpenThread = { store.openThread(it) },
+                                        onOpenMediaLightbox = { store.openMediaLightbox(it) },
+                                        onRequestMedia = { mxc, full, r -> store.requestMedia(mxc, full, r) },
+                                        onCancelMediaTransfer = { store.cancelMediaTransfer(it) },
+                                        onRequestUrlPreview = { store.requestUrlPreview(it) },
+                                        onForwardMessage = { store.setForwardingMessage(it) },
+                                        onRedactMessage = { store.redactMessage(it) },
+                                        onLoadMessageReaders = { roomId, msgId -> store.loadMessageReaders(roomId, msgId) },
+                                        onLoadMessageReactions = { roomId, msgId -> store.loadMessageReactions(roomId, msgId) },
+                                        onClearHighlightedMessage = { store.clearHighlightedMessage() },
+                                        onReportError = { store.setErrorBanner(it) },
+                                    )
+                                } else {
+                                    ChatListPane(
+                                        uiState = uiState,
+                                        breakpoint = breakpoint,
+                                        listState = chatListState,
+                                        onSelectRoom = { store.selectRoom(it) },
+                                        onSelectFolder = { store.selectFolder(it) },
+                                        onReorderFolders = { m, t -> store.reorderChatFolders(m, t) },
+                                        onOpenNewChat = { store.setNewChatSheetVisible(true) },
+                                        onOpenFolderEditor = { store.setFolderEditorTarget(it) },
+                                        onSearchQueryChanged = { store.updateChatListSearch(it) },
+                                        onSetPinned = { id, p -> store.setPinned(id, p) },
+                                        onSetMuted = { id, m -> store.setMuted(id, m) },
+                                        onSetArchived = { id, a -> store.setArchived(id, a) },
+                                        onSetMarkedUnread = { id, u -> store.setMarkedUnread(id, u) },
+                                        onRequestAvatarMedia = { store.requestAvatarMedia(it) },
+                                        onOpenProfile = { store.setProfileEditorVisible(true) },
+                                    )
+                                }
+                            }
+                            MobileRootTab.Activity -> {
+                                ActivityFeedScreen(
                                     uiState = uiState,
-                                    breakpoint = breakpoint,
-                                    onBack = { store.deselectRoom() },
-                                    onToggleInfo = { store.toggleInspector(InspectorMode.RoomInfo) },
-                                    onComposerTextChanged = { store.updateComposerText(it) },
-                                    onSendMessage = { store.sendCurrentMessage() },
-                                    onSetReplyTarget = { store.setReplyTarget(it) },
-                                    onToggleReaction = { item, emoji -> store.toggleReaction(item, emoji) },
-                                    onRedactMessage = { store.redactMessage(it) },
-                                    onLoadMessageReaders = { roomId, msgId -> store.loadMessageReaders(roomId, msgId) },
+                                    showCloseButton = false,
+                                    onClose = {},
+                                    onRefresh = { store.loadAlkemioNotifications(reset = true) },
+                                    onLoadMore = { store.loadAlkemioNotifications(reset = false) },
+                                    onMarkRead = { store.markAlkemioNotificationRead(it) },
+                                    onMarkAllRead = { store.markAllAlkemioNotificationsRead() },
                                 )
-                            } else {
-                                ChatListPane(
+                            }
+                            MobileRootTab.Settings -> {
+                                SettingsScreen(
                                     uiState = uiState,
-                                    breakpoint = breakpoint,
-                                    onSelectRoom = { store.selectRoom(it) },
-                                    onSelectFolder = { store.selectFolder(it) },
-                                    onReorderFolders = { m, t -> store.reorderChatFolders(m, t) },
-                                    onSearchQueryChanged = { store.updateChatListSearch(it) },
-                                    onSetPinned = { id, p -> store.setPinned(id, p) },
-                                    onSetMuted = { id, m -> store.setMuted(id, m) },
-                                    onSetArchived = { id, a -> store.setArchived(id, a) },
-                                    onSetMarkedUnread = { id, u -> store.setMarkedUnread(id, u) },
-                                    onRequestAvatarMedia = { store.requestAvatarMedia(it) },
-                                    onOpenProfile = { store.selectCompactTab(MobileRootTab.Settings) },
+                                    showCloseButton = false,
+                                    onClose = {},
+                                    onOpenProfileEditor = { store.setProfileEditorVisible(true) },
+                                    onUpdatePreferences = { store.updateAppPreferences(it) },
+                                    onUpdateAccountPrivacy = { store.updateAccountPrivacySettings(it) },
+                                    onToggleHighContrast = { store.setHighContrastEnabled(it) },
+                                    onSignOut = { store.signOut() },
                                 )
                             }
                         }
-                        MobileRootTab.Activity -> {
+                    }
+                }
+
+                if (!isInPushedChat) {
+                    CompactBottomTabBar(
+                        selectedTab = uiState.activeCompactTab,
+                        chatsUnreadBadge = uiState.effectiveBadgeCount.toInt(),
+                        activityUnreadBadge = uiState.alkemioNotificationsUnreadCount.toInt(),
+                        onSelectTab = { store.selectCompactTab(it) },
+                    )
+                }
+            }
+
+            // Phone Inspector (RoomInfo / Thread / Search) in full-width modal bottom sheet
+            if (uiState.inspectorMode != InspectorMode.None) {
+                ModalBottomSheet(
+                    onDismissRequest = { store.setInspectorMode(InspectorMode.None) },
+                    sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+                    containerColor = colors.surfaceOverlay,
+                ) {
+                    InspectorPanel(
+                        uiState = uiState,
+                        showCloseButton = false,
+                        onClose = { store.setInspectorMode(InspectorMode.None) },
+                        onTogglePinned = { store.setPinned(it.id, !it.isPinned) },
+                        onToggleMuted = { store.setMuted(it.id, !it.isMuted) },
+                        onToggleArchived = { store.setArchived(it.id, !it.isArchived) },
+                        onLeaveRoom = { store.leaveRoom(it.id) },
+                        onThreadTextChanged = { store.updateThreadComposerText(it) },
+                        onSendThreadReply = { store.sendThreadReply() },
+                        onSearchInRoom = { store.searchInRoom(it) },
+                        onJumpToMessage = { msgId ->
+                            store.setInspectorMode(InspectorMode.None)
+                            store.jumpToMessage(msgId)
+                        },
+                    )
+                }
+            }
+        } else {
+            // Medium (600–1099 dp) & Wide (>= 1100 dp) Tablet Workspace
+            BackHandler(enabled = uiState.inspectorMode != InspectorMode.None) {
+                store.setInspectorMode(InspectorMode.None)
+            }
+
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(colors.surfaceCanvas)
+                    .statusBarsPadding()
+                    .navigationBarsPadding()
+                    .onPreviewKeyEvent { event ->
+                        if (event.type == KeyEventType.KeyDown && event.isCtrlPressed) {
+                            when (event.key) {
+                                Key.K -> {
+                                    store.setQuickSwitcherVisible(true)
+                                    true
+                                }
+                                Key.Comma -> {
+                                    store.setTabletSettingsVisible(true)
+                                    true
+                                }
+                                else -> false
+                            }
+                        } else {
+                            false
+                        }
+                    },
+            ) {
+                Row(modifier = Modifier.fillMaxSize()) {
+                    TabletNavigationRail(
+                        uiState = uiState,
+                        onSelectChats = { store.setTabletActivityFeedVisible(false) },
+                        onSelectActivity = { store.setTabletActivityFeedVisible(!uiState.showTabletActivityFeed) },
+                        onOpenSettings = { store.setTabletSettingsVisible(true) },
+                        onOpenProfile = { store.setProfileEditorVisible(true) },
+                    )
+
+                    VerticalDivider(color = colors.separator)
+
+                    Box(
+                        modifier = Modifier
+                            .width(breakpoint.sidebarWidth(totalWidthDp))
+                            .fillMaxHeight(),
+                    ) {
+                        if (uiState.showTabletActivityFeed) {
                             ActivityFeedScreen(
                                 uiState = uiState,
-                                showCloseButton = false,
-                                onClose = {},
+                                showCloseButton = true,
+                                onClose = { store.setTabletActivityFeedVisible(false) },
                                 onRefresh = { store.loadAlkemioNotifications(reset = true) },
                                 onLoadMore = { store.loadAlkemioNotifications(reset = false) },
                                 onMarkRead = { store.markAlkemioNotificationRead(it) },
                                 onMarkAllRead = { store.markAllAlkemioNotificationsRead() },
                             )
-                        }
-                        MobileRootTab.Settings -> {
-                            SettingsScreen(
+                        } else {
+                            ChatListPane(
                                 uiState = uiState,
-                                showCloseButton = false,
-                                onClose = {},
-                                onUpdatePreferences = { store.updateAppPreferences(it) },
-                                onToggleHighContrast = { store.setHighContrastEnabled(it) },
-                                onSignOut = { store.signOut() },
+                                breakpoint = breakpoint,
+                                listState = chatListState,
+                                onSelectRoom = { store.selectRoom(it) },
+                                onSelectFolder = { store.selectFolder(it) },
+                                onReorderFolders = { m, t -> store.reorderChatFolders(m, t) },
+                                onOpenNewChat = { store.setNewChatSheetVisible(true) },
+                                onOpenFolderEditor = { store.setFolderEditorTarget(it) },
+                                onSearchQueryChanged = { store.updateChatListSearch(it) },
+                                onSetPinned = { id, p -> store.setPinned(id, p) },
+                                onSetMuted = { id, m -> store.setMuted(id, m) },
+                                onSetArchived = { id, a -> store.setArchived(id, a) },
+                                onSetMarkedUnread = { id, u -> store.setMarkedUnread(id, u) },
+                                onRequestAvatarMedia = { store.requestAvatarMedia(it) },
+                                onOpenProfile = { store.setProfileEditorVisible(true) },
                             )
                         }
                     }
-                }
-            }
 
-            // Bottom bar hidden inside pushed chat (locked-in mobile UX)
-            if (!isInPushedChat) {
-                CompactBottomTabBar(
-                    selectedTab = uiState.activeCompactTab,
-                    chatsUnreadBadge = uiState.effectiveBadgeCount.toInt(),
-                    activityUnreadBadge = uiState.alkemioNotificationsUnreadCount.toInt(),
-                    onSelectTab = { store.selectCompactTab(it) },
-                )
-            }
-        }
+                    VerticalDivider(color = colors.separator)
 
-        // Phone Room Info full-width responsive modal bottom sheet
-        if (uiState.inspectorMode == InspectorMode.RoomInfo && uiState.selectedRoom != null) {
-            ModalBottomSheet(
-                onDismissRequest = { store.setInspectorMode(InspectorMode.None) },
-                sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
-                containerColor = colors.surfaceOverlay,
-            ) {
-                RoomInfoInspectorContent(
-                    room = uiState.selectedRoom!!,
-                    avatarPath = uiState.selectedRoom?.avatarMxc?.let { uiState.mediaPathCache[it] },
-                    showCloseButton = false,
-                    onClose = { store.setInspectorMode(InspectorMode.None) },
-                    onTogglePinned = { store.setPinned(it.id, !it.isPinned) },
-                    onToggleMuted = { store.setMuted(it.id, !it.isMuted) },
-                    onToggleArchived = { store.setArchived(it.id, !it.isArchived) },
-                )
-            }
-        }
-    } else {
-        // Medium (600–1099 dp) & Wide (>= 1100 dp) Tablet Workspace
-        BackHandler(enabled = uiState.inspectorMode != InspectorMode.None) {
-            store.setInspectorMode(InspectorMode.None)
-        }
+                    TimelinePane(
+                        uiState = uiState,
+                        breakpoint = breakpoint,
+                        onBack = null,
+                        onToggleInfo = { store.toggleInspector(InspectorMode.RoomInfo) },
+                        onToggleSearch = { store.toggleInspector(InspectorMode.Search) },
+                        onComposerTextChanged = { store.updateComposerText(it) },
+                        onSendMessage = { store.sendCurrentMessage() },
+                        onSetReplyTarget = { item, quote -> store.setReplyTarget(item, quote) },
+                        onStartEditingMessage = { store.startEditingMessage(it) },
+                        onClearComposerMode = { store.clearComposerMode() },
+                        onInsertMention = { actorId, name -> store.insertMention(actorId, name) },
+                        onStagePickedFile = { store.stagePickedFile(it) },
+                        onRemoveStagedAttachment = { store.removeStagedAttachment(it) },
+                        onSetRecordingVoiceNote = { store.setRecordingVoiceNote(it) },
+                        onSendVoiceNote = { p, m, s -> store.sendVoiceNote(p, m, s) },
+                        onToggleReaction = { item, emoji -> store.toggleReaction(item, emoji) },
+                        onOpenThread = { store.openThread(it) },
+                        onOpenMediaLightbox = { store.openMediaLightbox(it) },
+                        onRequestMedia = { mxc, full, r -> store.requestMedia(mxc, full, r) },
+                        onCancelMediaTransfer = { store.cancelMediaTransfer(it) },
+                        onRequestUrlPreview = { store.requestUrlPreview(it) },
+                        onForwardMessage = { store.setForwardingMessage(it) },
+                        onRedactMessage = { store.redactMessage(it) },
+                        onLoadMessageReaders = { roomId, msgId -> store.loadMessageReaders(roomId, msgId) },
+                        onLoadMessageReactions = { roomId, msgId -> store.loadMessageReactions(roomId, msgId) },
+                        onClearHighlightedMessage = { store.clearHighlightedMessage() },
+                        onReportError = { store.setErrorBanner(it) },
+                        modifier = Modifier.weight(1f),
+                    )
 
-        Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .background(colors.surfaceCanvas)
-                .statusBarsPadding()
-                .navigationBarsPadding()
-                .onPreviewKeyEvent { event ->
-                    if (event.type == KeyEventType.KeyDown && event.isCtrlPressed) {
-                        when (event.key) {
-                            Key.K -> {
-                                store.setQuickSwitcherVisible(true)
-                                true
-                            }
-                            Key.Comma -> {
-                                store.setTabletSettingsVisible(true)
-                                true
-                            }
-                            else -> false
-                        }
-                    } else {
-                        false
-                    }
-                },
-        ) {
-            Row(modifier = Modifier.fillMaxSize()) {
-                // 64 dp Left Rail
-                TabletNavigationRail(
-                    uiState = uiState,
-                    onSelectChats = { store.setTabletActivityFeedVisible(false) },
-                    onSelectActivity = { store.setTabletActivityFeedVisible(!uiState.showTabletActivityFeed) },
-                    onOpenSettings = { store.setTabletSettingsVisible(true) },
-                )
-
-                VerticalDivider(color = colors.separator)
-
-                // Middle Sidebar: Chat List OR Activity Feed
-                Box(
-                    modifier = Modifier
-                        .width(breakpoint.sidebarWidth(totalWidthDp))
-                        .fillMaxHeight(),
-                ) {
-                    if (uiState.showTabletActivityFeed) {
-                        ActivityFeedScreen(
+                    if (breakpoint.usesDockedInspector && uiState.inspectorMode != InspectorMode.None) {
+                        VerticalDivider(color = colors.separator)
+                        InspectorPanel(
                             uiState = uiState,
                             showCloseButton = true,
-                            onClose = { store.setTabletActivityFeedVisible(false) },
-                            onRefresh = { store.loadAlkemioNotifications(reset = true) },
-                            onLoadMore = { store.loadAlkemioNotifications(reset = false) },
-                            onMarkRead = { store.markAlkemioNotificationRead(it) },
-                            onMarkAllRead = { store.markAllAlkemioNotificationsRead() },
-                        )
-                    } else {
-                        ChatListPane(
-                            uiState = uiState,
-                            breakpoint = breakpoint,
-                            onSelectRoom = { store.selectRoom(it) },
-                            onSelectFolder = { store.selectFolder(it) },
-                            onReorderFolders = { m, t -> store.reorderChatFolders(m, t) },
-                            onSearchQueryChanged = { store.updateChatListSearch(it) },
-                            onSetPinned = { id, p -> store.setPinned(id, p) },
-                            onSetMuted = { id, m -> store.setMuted(id, m) },
-                            onSetArchived = { id, a -> store.setArchived(id, a) },
-                            onSetMarkedUnread = { id, u -> store.setMarkedUnread(id, u) },
-                            onRequestAvatarMedia = { store.requestAvatarMedia(it) },
-                            onOpenProfile = { store.setTabletSettingsVisible(true) },
+                            onClose = { store.setInspectorMode(InspectorMode.None) },
+                            onTogglePinned = { store.setPinned(it.id, !it.isPinned) },
+                            onToggleMuted = { store.setMuted(it.id, !it.isMuted) },
+                            onToggleArchived = { store.setArchived(it.id, !it.isArchived) },
+                            onLeaveRoom = { store.leaveRoom(it.id) },
+                            onThreadTextChanged = { store.updateThreadComposerText(it) },
+                            onSendThreadReply = { store.sendThreadReply() },
+                            onSearchInRoom = { store.searchInRoom(it) },
+                            onJumpToMessage = { store.jumpToMessage(it) },
+                            modifier = Modifier
+                                .width(340.dp)
+                                .fillMaxHeight()
+                                .background(colors.surfaceSidebar),
                         )
                     }
                 }
 
-                VerticalDivider(color = colors.separator)
+                if (breakpoint.usesSlideOverInspector && uiState.inspectorMode != InspectorMode.None) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .background(Color.Black.copy(alpha = 0.28f))
+                            .clickable { store.setInspectorMode(InspectorMode.None) },
+                    ) {
+                        InspectorPanel(
+                            uiState = uiState,
+                            showCloseButton = true,
+                            onClose = { store.setInspectorMode(InspectorMode.None) },
+                            onTogglePinned = { store.setPinned(it.id, !it.isPinned) },
+                            onToggleMuted = { store.setMuted(it.id, !it.isMuted) },
+                            onToggleArchived = { store.setArchived(it.id, !it.isArchived) },
+                            onLeaveRoom = { store.leaveRoom(it.id) },
+                            onThreadTextChanged = { store.updateThreadComposerText(it) },
+                            onSendThreadReply = { store.sendThreadReply() },
+                            onSearchInRoom = { store.searchInRoom(it) },
+                            onJumpToMessage = { store.jumpToMessage(it) },
+                            modifier = Modifier
+                                .align(Alignment.CenterEnd)
+                                .width(360.dp)
+                                .fillMaxHeight()
+                                .background(colors.surfaceSidebar)
+                                .clickable(enabled = false, onClick = {}),
+                        )
+                    }
+                }
+            }
 
-                // Active Timeline Column
-                TimelinePane(
+            if (uiState.showTabletSettingsDialog) {
+                Dialog(
+                    onDismissRequest = { store.setTabletSettingsVisible(false) },
+                    properties = DialogProperties(usePlatformDefaultWidth = false),
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .width(620.dp)
+                            .height(640.dp)
+                            .clip(RoundedCornerShape(ClarityRadius.r14.dp))
+                            .background(colors.surfaceCanvas)
+                            .border(1.dp, colors.separator, RoundedCornerShape(ClarityRadius.r14.dp)),
+                    ) {
+                        SettingsScreen(
+                            uiState = uiState,
+                            showCloseButton = true,
+                            onClose = { store.setTabletSettingsVisible(false) },
+                            onOpenProfileEditor = { store.setProfileEditorVisible(true) },
+                            onUpdatePreferences = { store.updateAppPreferences(it) },
+                            onUpdateAccountPrivacy = { store.updateAccountPrivacySettings(it) },
+                            onToggleHighContrast = { store.setHighContrastEnabled(it) },
+                            onSignOut = {
+                                store.setTabletSettingsVisible(false)
+                                store.signOut()
+                            },
+                        )
+                    }
+                }
+            }
+
+            if (uiState.showQuickSwitcher) {
+                QuickSwitcherDialog(
                     uiState = uiState,
-                    breakpoint = breakpoint,
-                    onBack = null,
-                    onToggleInfo = { store.toggleInspector(InspectorMode.RoomInfo) },
-                    onComposerTextChanged = { store.updateComposerText(it) },
-                    onSendMessage = { store.sendCurrentMessage() },
-                    onSetReplyTarget = { store.setReplyTarget(it) },
-                    onToggleReaction = { item, emoji -> store.toggleReaction(item, emoji) },
-                    onRedactMessage = { store.redactMessage(it) },
-                    onLoadMessageReaders = { roomId, ts -> store.loadMessageReaders(roomId, ts) },
-                    modifier = Modifier.weight(1f),
+                    onQueryChanged = { store.searchQuickSwitcher(it) },
+                    onSelectRoom = { roomId ->
+                        store.setQuickSwitcherVisible(false)
+                        store.selectRoom(roomId)
+                    },
+                    onSelectFolder = { folderId ->
+                        store.setQuickSwitcherVisible(false)
+                        store.selectFolder(folderId)
+                    },
+                    onDismiss = { store.setQuickSwitcherVisible(false) },
                 )
-
-                // Wide Tablet (>= 1100 dp): Docked 3rd-column Inspector
-                if (breakpoint.usesDockedInspector &&
-                    uiState.inspectorMode == InspectorMode.RoomInfo &&
-                    uiState.selectedRoom != null
-                ) {
-                    VerticalDivider(color = colors.separator)
-                    RoomInfoInspectorContent(
-                        room = uiState.selectedRoom!!,
-                        avatarPath = uiState.selectedRoom?.avatarMxc?.let { uiState.mediaPathCache[it] },
-                        showCloseButton = true,
-                        onClose = { store.setInspectorMode(InspectorMode.None) },
-                        onTogglePinned = { store.setPinned(it.id, !it.isPinned) },
-                        onToggleMuted = { store.setMuted(it.id, !it.isMuted) },
-                        onToggleArchived = { store.setArchived(it.id, !it.isArchived) },
-                        modifier = Modifier
-                            .width(340.dp)
-                            .fillMaxHeight()
-                            .background(colors.surfaceSidebar),
-                    )
-                }
-            }
-
-            // Medium Tablet (600–1099 dp): 360 dp trailing slide-over Inspector scrim
-            if (breakpoint.usesSlideOverInspector &&
-                uiState.inspectorMode == InspectorMode.RoomInfo &&
-                uiState.selectedRoom != null
-            ) {
-                Box(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .background(Color.Black.copy(alpha = 0.28f))
-                        .clickable { store.setInspectorMode(InspectorMode.None) },
-                ) {
-                    RoomInfoInspectorContent(
-                        room = uiState.selectedRoom!!,
-                        avatarPath = uiState.selectedRoom?.avatarMxc?.let { uiState.mediaPathCache[it] },
-                        showCloseButton = true,
-                        onClose = { store.setInspectorMode(InspectorMode.None) },
-                        onTogglePinned = { store.setPinned(it.id, !it.isPinned) },
-                        onToggleMuted = { store.setMuted(it.id, !it.isMuted) },
-                        onToggleArchived = { store.setArchived(it.id, !it.isArchived) },
-                        modifier = Modifier
-                            .align(Alignment.CenterEnd)
-                            .width(360.dp)
-                            .fillMaxHeight()
-                            .background(colors.surfaceSidebar)
-                            .clickable(enabled = false, onClick = {}),
-                    )
-                }
             }
         }
 
-        // Tablet Settings Dialog (Ctrl+,)
-        if (uiState.showTabletSettingsDialog) {
-            Dialog(
-                onDismissRequest = { store.setTabletSettingsVisible(false) },
-                properties = DialogProperties(usePlatformDefaultWidth = false),
-            ) {
-                Box(
-                    modifier = Modifier
-                        .width(620.dp)
-                        .height(640.dp)
-                        .clip(RoundedCornerShape(ClarityRadius.r14.dp))
-                        .background(colors.surfaceCanvas)
-                        .border(1.dp, colors.separator, RoundedCornerShape(ClarityRadius.r14.dp)),
-                ) {
-                    SettingsScreen(
-                        uiState = uiState,
-                        showCloseButton = true,
-                        onClose = { store.setTabletSettingsVisible(false) },
-                        onUpdatePreferences = { store.updateAppPreferences(it) },
-                        onToggleHighContrast = { store.setHighContrastEnabled(it) },
-                        onSignOut = {
-                            store.setTabletSettingsVisible(false)
-                            store.signOut()
-                        },
-                    )
-                }
-            }
+        // Cross-breakpoint sheets & full-screen overlays
+        if (uiState.showNewChatSheet) {
+            NewChatBottomSheet(
+                uiState = uiState,
+                onSearchUsers = { store.searchDirectoryUsers(it) },
+                onStartDirect = { store.openOrCreateDirectChat(it) },
+                onCreateGroup = { name, topic, ids -> store.createGroupChat(name, topic, ids) },
+                onDismiss = { store.setNewChatSheetVisible(false) },
+            )
         }
 
-        // Tablet Quick Switcher Dialog (Ctrl+K)
-        if (uiState.showQuickSwitcher) {
-            QuickSwitcherDialog(
-                rooms = uiState.allNonArchivedRooms,
-                onSelectRoom = { roomId ->
-                    store.setQuickSwitcherVisible(false)
-                    store.selectRoom(roomId)
+        uiState.folderEditorTarget?.let { target ->
+            FolderEditorBottomSheet(
+                target = target,
+                uiState = uiState,
+                onCreate = { title, emoji, rooms -> store.createChatFolder(title, emoji, rooms) },
+                onUpdate = { id, title, emoji, hidden, unread, rooms ->
+                    store.updateChatFolder(id, title, emoji, hidden, unread, rooms)
                 },
-                onDismiss = { store.setQuickSwitcherVisible(false) },
+                onDelete = { store.deleteChatFolder(it) },
+                onDismiss = { store.setFolderEditorTarget(null) },
+            )
+        }
+
+        if (uiState.showProfileEditorSheet) {
+            ProfileEditorBottomSheet(
+                uiState = uiState,
+                onSaveProfile = { name, tag, bio -> store.updateMyProfile(name, tag, bio) },
+                onUploadAvatar = { bytes, mime, fn -> store.uploadMyAvatar(bytes, mime, fn) },
+                onRemoveAvatar = { store.removeMyAvatar() },
+                onError = { store.setErrorBanner(it) },
+                onDismiss = { store.setProfileEditorVisible(false) },
+            )
+        }
+
+        uiState.forwardingMessage?.let { msg ->
+            ForwardMessageBottomSheet(
+                rooms = uiState.allNonArchivedRooms,
+                mediaPathCache = uiState.mediaPathCache,
+                onSelectTargetRoom = { targetRoomId -> store.forwardMessage(msg, targetRoomId) },
+                onDismiss = { store.setForwardingMessage(null) },
+            )
+        }
+
+        uiState.lightboxState?.let { lb ->
+            MediaLightboxOverlay(
+                state = lb,
+                mediaPathCache = uiState.mediaPathCache,
+                onPageChanged = { store.setLightboxIndex(it) },
+                onRequestMedia = { mxc, r -> store.requestMedia(mxc, fullSize = true, roomId = r) },
+                onDismiss = { store.closeMediaLightbox() },
             )
         }
     }
@@ -498,6 +601,7 @@ private fun CompactBottomTabBar(
                     modifier = Modifier
                         .weight(1f)
                         .fillMaxHeight()
+                        .semantics { selected = isSelected }
                         .clickable { onSelectTab(tab) },
                 ) {
                     Box {
@@ -535,6 +639,7 @@ private fun TabletNavigationRail(
     onSelectChats: () -> Unit,
     onSelectActivity: () -> Unit,
     onOpenSettings: () -> Unit,
+    onOpenProfile: () -> Unit,
 ) {
     val colors = ClarityTheme.colors
     Column(
@@ -581,7 +686,7 @@ private fun TabletNavigationRail(
             size = 34.dp,
             localImagePath = uiState.myProfile?.avatarMxcUri?.let { uiState.mediaPathCache[it] },
             presenceBorderColor = colors.surfaceRail,
-            modifier = Modifier.clickable(onClick = onOpenSettings),
+            modifier = Modifier.clickable(onClick = onOpenProfile),
         )
     }
 }
@@ -598,9 +703,10 @@ private fun RailIconButton(
     Box(
         contentAlignment = Alignment.Center,
         modifier = Modifier
-            .size(44.dp)
+            .size(48.dp)
             .clip(RoundedCornerShape(ClarityRadius.r10.dp))
             .background(if (isSelected) colors.surfaceSelected else Color.Transparent)
+            .semantics { selected = isSelected }
             .clickable(onClick = onClick),
     ) {
         ClarityIconView(
@@ -616,198 +722,6 @@ private fun RailIconButton(
                     .align(Alignment.TopEnd)
                     .offset(x = 2.dp, y = (-2).dp),
             )
-        }
-    }
-}
-
-@Composable
-private fun RoomInfoInspectorContent(
-    room: FfiRoomSummary,
-    avatarPath: String?,
-    showCloseButton: Boolean,
-    onClose: () -> Unit,
-    onTogglePinned: (FfiRoomSummary) -> Unit,
-    onToggleMuted: (FfiRoomSummary) -> Unit,
-    onToggleArchived: (FfiRoomSummary) -> Unit,
-    modifier: Modifier = Modifier,
-) {
-    val colors = ClarityTheme.colors
-    val type = ClarityTheme.typography
-
-    Column(
-        modifier = modifier
-            .fillMaxWidth()
-            .padding(ClaritySpace.s16.dp),
-        verticalArrangement = Arrangement.spacedBy(ClaritySpace.s16.dp),
-    ) {
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            modifier = Modifier.fillMaxWidth(),
-        ) {
-            Text(
-                text = if (room.kind == FfiRoomKind.DIRECT) {
-                    ClarityStrings.inspectorContactInfo
-                } else {
-                    ClarityStrings.inspectorGroupInfo
-                },
-                style = type.title,
-                color = colors.textPrimary,
-                modifier = Modifier.weight(1f),
-            )
-            if (showCloseButton) {
-                Box(
-                    contentAlignment = Alignment.Center,
-                    modifier = Modifier
-                        .size(32.dp)
-                        .clip(CircleShape)
-                        .clickable(onClick = onClose),
-                ) {
-                    ClarityIconView(
-                        icon = ClarityIcon.ActionClose,
-                        size = 16.dp,
-                        tint = colors.textSecondary,
-                        contentDescription = ClarityStrings.inspectorClose,
-                    )
-                }
-            }
-        }
-
-        Column(
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(8.dp),
-            modifier = Modifier.fillMaxWidth(),
-        ) {
-            ClarityAvatar(
-                monogram = room.avatarMonogram,
-                colorIndex = room.avatarColorIndex,
-                size = 72.dp,
-                localImagePath = avatarPath,
-                presence = if (room.kind == FfiRoomKind.DIRECT) room.peerPresence else null,
-                presenceBorderColor = colors.surfaceSidebar,
-            )
-            Text(
-                text = room.title,
-                style = type.title,
-                color = colors.textPrimary,
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis,
-            )
-            if (!room.topic.isNullOrBlank()) {
-                Text(
-                    text = room.topic!!,
-                    style = type.secondary,
-                    color = colors.textSecondary,
-                )
-            }
-        }
-
-        HorizontalDivider(color = colors.separator)
-
-        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-            InspectorActionRow(
-                icon = if (room.isPinned) ClarityIcon.ActionUnpin else ClarityIcon.ActionPin,
-                label = if (room.isPinned) ClarityStrings.inspectorUnpinChat else ClarityStrings.inspectorPinChat,
-                onClick = { onTogglePinned(room) },
-            )
-            InspectorActionRow(
-                icon = if (room.isMuted) ClarityIcon.ActionUnmute else ClarityIcon.ActionMute,
-                label = if (room.isMuted) "Unmute notifications" else "Mute notifications",
-                onClick = { onToggleMuted(room) },
-            )
-            InspectorActionRow(
-                icon = if (room.isArchived) ClarityIcon.ActionUnarchive else ClarityIcon.ActionArchive,
-                label = if (room.isArchived) ClarityStrings.inspectorUnarchiveChat else ClarityStrings.inspectorArchiveChat,
-                onClick = { onToggleArchived(room) },
-            )
-        }
-        Spacer(Modifier.height(12.dp))
-    }
-}
-
-@Composable
-private fun InspectorActionRow(
-    icon: ClarityIcon,
-    label: String,
-    onClick: () -> Unit,
-) {
-    val colors = ClarityTheme.colors
-    Row(
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(12.dp),
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(ClarityRadius.r10.dp))
-            .background(colors.surfaceRaised)
-            .clickable(onClick = onClick)
-            .padding(horizontal = 12.dp, vertical = 12.dp),
-    ) {
-        ClarityIconView(icon = icon, size = 18.dp, tint = colors.accent)
-        Text(text = label, style = ClarityTheme.typography.bodySmall, color = colors.textPrimary)
-    }
-}
-
-@Composable
-private fun QuickSwitcherDialog(
-    rooms: List<FfiRoomSummary>,
-    onSelectRoom: (String) -> Unit,
-    onDismiss: () -> Unit,
-) {
-    val colors = ClarityTheme.colors
-    val type = ClarityTheme.typography
-    var query by remember { mutableStateOf("") }
-    val filtered = remember(rooms, query) {
-        val q = query.trim().lowercase()
-        if (q.isEmpty()) rooms.take(8)
-        else rooms.filter { it.title.lowercase().contains(q) }
-    }
-
-    Dialog(onDismissRequest = onDismiss) {
-        Column(
-            verticalArrangement = Arrangement.spacedBy(10.dp),
-            modifier = Modifier
-                .fillMaxWidth()
-                .clip(RoundedCornerShape(ClarityRadius.r14.dp))
-                .background(colors.surfaceOverlay)
-                .border(1.dp, colors.separator, RoundedCornerShape(ClarityRadius.r14.dp))
-                .padding(16.dp),
-        ) {
-            OutlinedTextField(
-                value = query,
-                onValueChange = { query = it },
-                placeholder = { Text(ClarityStrings.quickSwitcherPlaceholder) },
-                singleLine = true,
-                modifier = Modifier.fillMaxWidth(),
-            )
-            LazyColumn(
-                verticalArrangement = Arrangement.spacedBy(4.dp),
-                modifier = Modifier.height(260.dp),
-            ) {
-                items(items = filtered, key = { it.id }) { room ->
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(ClarityRadius.r10.dp))
-                            .clickable { onSelectRoom(room.id) }
-                            .padding(horizontal = 10.dp, vertical = 8.dp),
-                    ) {
-                        ClarityAvatar(
-                            monogram = room.avatarMonogram,
-                            colorIndex = room.avatarColorIndex,
-                            size = 32.dp,
-                            presenceBorderColor = colors.surfaceOverlay,
-                        )
-                        Text(
-                            text = room.title,
-                            style = type.rowTitle,
-                            color = colors.textPrimary,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
-                }
-            }
         }
     }
 }

@@ -18,9 +18,11 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
@@ -42,16 +44,20 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import io.alkem.messenger.core.AlkemioUiState
+import io.alkem.messenger.core.FolderEditorTarget
 import io.alkem.messenger.design.ClarityAvatar
+import io.alkem.messenger.design.ClarityColors
 import io.alkem.messenger.design.ClarityCountBadge
 import io.alkem.messenger.design.ClarityIcon
 import io.alkem.messenger.design.ClarityIconView
@@ -72,9 +78,12 @@ import uniffi.alkemio_ffi.FfiRoomSummary
 fun ChatListPane(
     uiState: AlkemioUiState,
     breakpoint: ClarityBreakpoint,
+    listState: LazyListState = rememberLazyListState(),
     onSelectRoom: (String) -> Unit,
     onSelectFolder: (String) -> Unit,
     onReorderFolders: (movingId: String, targetId: String) -> Unit,
+    onOpenNewChat: () -> Unit,
+    onOpenFolderEditor: (FolderEditorTarget) -> Unit,
     onSearchQueryChanged: (String) -> Unit,
     onSetPinned: (roomId: String, pinned: Boolean) -> Unit,
     onSetMuted: (roomId: String, muted: Boolean) -> Unit,
@@ -138,7 +147,7 @@ fun ChatListPane(
             Box(
                 contentAlignment = Alignment.Center,
                 modifier = Modifier
-                    .size(40.dp)
+                    .size(48.dp)
                     .clip(CircleShape)
                     .clickable { showReorderFoldersSheet = true }
                     .semantics { contentDescription = "Reorder folders" },
@@ -147,6 +156,21 @@ fun ChatListPane(
                     icon = ClarityIcon.ActionFilter,
                     size = 18.dp,
                     tint = colors.textSecondary,
+                )
+            }
+
+            Box(
+                contentAlignment = Alignment.Center,
+                modifier = Modifier
+                    .size(48.dp)
+                    .clip(CircleShape)
+                    .clickable(onClick = onOpenNewChat)
+                    .semantics { contentDescription = ClarityStrings.chatlistNewChat },
+            ) {
+                ClarityIconView(
+                    icon = ClarityIcon.ActionNewChat,
+                    size = 19.dp,
+                    tint = colors.accent,
                 )
             }
         }
@@ -173,7 +197,7 @@ fun ChatListPane(
                     Text(
                         text = ClarityStrings.chatlistSearchPlaceholder,
                         style = type.bodySmall,
-                        color = colors.textTertiary,
+                        color = colors.textSecondary,
                     )
                 }
                 BasicTextField(
@@ -201,6 +225,7 @@ fun ChatListPane(
             folders = uiState.visibleChatFolders.ifEmpty { defaultFallbackFolders(uiState) },
             selectedFolderId = uiState.selectedFolderId,
             onSelectFolder = onSelectFolder,
+            onCreateFolder = { onOpenFolderEditor(FolderEditorTarget.Create) },
             onLongPressFolder = {
                 haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                 showReorderFoldersSheet = true
@@ -236,6 +261,7 @@ fun ChatListPane(
             }
         } else {
             LazyColumn(
+                state = listState,
                 modifier = Modifier
                     .fillMaxSize()
                     .semantics { contentDescription = ClarityStrings.a11yChatList },
@@ -323,6 +349,23 @@ fun ChatListPane(
                                 color = colors.textPrimary,
                                 modifier = Modifier.weight(1f),
                             )
+                            Box(
+                                contentAlignment = Alignment.Center,
+                                modifier = Modifier
+                                    .size(36.dp)
+                                    .clip(CircleShape)
+                                    .clickable {
+                                        showReorderFoldersSheet = false
+                                        onOpenFolderEditor(FolderEditorTarget.Edit(summary))
+                                    },
+                            ) {
+                                ClarityIconView(
+                                    icon = ClarityIcon.MessageEdit,
+                                    size = 15.dp,
+                                    tint = colors.textSecondary,
+                                    contentDescription = ClarityStrings.foldersEditFolder,
+                                )
+                            }
                             Box(
                                 contentAlignment = Alignment.Center,
                                 modifier = Modifier
@@ -451,6 +494,7 @@ private fun FolderStrip(
     folders: List<FfiChatFolderSummary>,
     selectedFolderId: String,
     onSelectFolder: (String) -> Unit,
+    onCreateFolder: () -> Unit,
     onLongPressFolder: () -> Unit,
 ) {
     val colors = ClarityTheme.colors
@@ -487,6 +531,7 @@ private fun FolderStrip(
                         color = if (isSelected) colors.accent.copy(alpha = 0.45f) else colors.separator,
                         shape = CircleShape,
                     )
+                    .semantics { selected = isSelected }
                     .combinedClickable(
                         onClick = { onSelectFolder(summary.folder.id) },
                         onLongClick = onLongPressFolder,
@@ -507,6 +552,24 @@ private fun FolderStrip(
                 if (showUnread && badgeCount > 0) {
                     ClarityCountBadge(count = badgeCount, isMuted = isMutedBadge)
                 }
+            }
+        }
+        item(key = "add-folder") {
+            Box(
+                contentAlignment = Alignment.Center,
+                modifier = Modifier
+                    .size(34.dp)
+                    .clip(CircleShape)
+                    .background(colors.surfaceRaised)
+                    .border(0.5.dp, colors.separator, CircleShape)
+                    .clickable(onClick = onCreateFolder)
+                    .semantics { contentDescription = ClarityStrings.foldersNewFolder },
+            ) {
+                ClarityIconView(
+                    icon = ClarityIcon.ActionFolderPlus,
+                    size = 15.dp,
+                    tint = colors.textSecondary,
+                )
             }
         }
     }
@@ -631,48 +694,53 @@ private fun ChatRowContent(
         ) {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
                 modifier = Modifier.fillMaxWidth(),
             ) {
-                if (room.kind == FfiRoomKind.GROUP) {
-                    ClarityIconView(
-                        icon = ClarityIcon.PeopleUsers,
-                        size = 13.dp,
-                        tint = colors.textTertiary,
-                    )
-                }
-                Text(
-                    text = room.title,
-                    style = type.rowTitle,
-                    color = colors.textPrimary,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f, fill = false),
-                )
-                if (room.isVirtualContributor) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                    modifier = Modifier.weight(1f),
+                ) {
+                    if (room.kind == FfiRoomKind.GROUP) {
+                        ClarityIconView(
+                            icon = ClarityIcon.PeopleUsers,
+                            size = 13.dp,
+                            tint = colors.textTertiary,
+                        )
+                    }
                     Text(
-                        text = "AI",
-                        style = type.badge,
-                        color = colors.accent,
-                        modifier = Modifier
-                            .clip(CircleShape)
-                            .background(colors.surfaceSelected)
-                            .padding(horizontal = 5.dp, vertical = 1.dp),
+                        text = room.title,
+                        style = type.rowTitle,
+                        color = colors.textPrimary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false),
                     )
+                    if (room.isVirtualContributor) {
+                        Text(
+                            text = "AI",
+                            style = type.badge,
+                            color = colors.accent,
+                            modifier = Modifier
+                                .clip(CircleShape)
+                                .background(colors.surfaceSelected)
+                                .padding(horizontal = 5.dp, vertical = 1.dp),
+                        )
+                    }
+                    if (room.isMuted) {
+                        ClarityIconView(
+                            icon = ClarityIcon.ActionMute,
+                            size = 12.dp,
+                            tint = colors.textTertiary,
+                        )
+                    }
                 }
-                if (room.isMuted) {
-                    ClarityIconView(
-                        icon = ClarityIcon.ActionMute,
-                        size = 12.dp,
-                        tint = colors.textTertiary,
-                    )
-                }
-                Spacer(Modifier.weight(1f))
                 room.lastMessageTsMs?.let { ts ->
                     Text(
                         text = formatCompactTimestamp(ts),
                         style = type.caption,
-                        color = colors.textTertiary,
+                        color = colors.textSecondary,
                         maxLines = 1,
                     )
                 }
@@ -727,12 +795,17 @@ private fun ChatRowContent(
                 }
 
                 if (hasActiveCall) {
+                    val liveBg = if (colors.isDark) {
+                        colors.success
+                    } else {
+                        Color(ClarityColors.HighContrastLight.success)
+                    }
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(3.dp),
                         modifier = Modifier
                             .clip(CircleShape)
-                            .background(colors.success)
+                            .background(liveBg)
                             .padding(horizontal = 7.dp, vertical = 2.dp),
                     ) {
                         ClarityIconView(

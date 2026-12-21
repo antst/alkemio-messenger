@@ -94,7 +94,7 @@ fun ActivityFeedScreen(
         ) {
             Text(
                 text = "Alkemio Activity",
-                style = type.title,
+                style = if (showCloseButton) type.title else type.display,
                 color = colors.textPrimary,
                 modifier = Modifier.weight(1f),
             )
@@ -403,7 +403,7 @@ private fun NotificationCard(
                 Text(
                     text = formatCompactTimestamp(item.createdAtMs),
                     style = type.badge,
-                    color = colors.textTertiary,
+                    color = colors.textSecondary,
                     maxLines = 1,
                 )
             }

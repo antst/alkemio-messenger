@@ -14,6 +14,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.LineHeightStyle
 import androidx.compose.ui.unit.sp
 import uniffi.alkemio_ffi.FfiAppearancePreference
 
@@ -178,6 +179,10 @@ data class ClarityTypeScale(
         private fun ClarityTypeToken.toTextStyle(): TextStyle = TextStyle(
             fontSize = sizeSp.sp,
             lineHeight = lineHeightSp.sp,
+            lineHeightStyle = LineHeightStyle(
+                alignment = LineHeightStyle.Alignment.Center,
+                trim = LineHeightStyle.Trim.None,
+            ),
             fontWeight = FontWeight(weight),
             fontFamily = if (monospaced) FontFamily.Monospace else FontFamily.Default,
             fontFeatureSettings = if (monospacedDigits) "tnum" else null,
