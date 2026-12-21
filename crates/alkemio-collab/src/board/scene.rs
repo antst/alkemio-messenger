@@ -4,12 +4,13 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use alkemio_domain::{
     BoardAssetRequest, BoardDrawItem, BoardFrame, BoardFrameInfo, BoardImageSize, BoardLayer,
-    BoardRect, DomainResult,
+    BoardMinimap, BoardMinimapItem, BoardRect, BoardSearchHit, DomainResult,
 };
 
 use super::{
     Binding, Board, akdl, export, geometry,
     model::{Element, Kind},
+    text,
 };
 
 #[derive(Clone)]
@@ -19,6 +20,14 @@ struct Entry {
     storage_id: Option<String>,
     draw: BoardDrawItem,
     rank: usize,
+}
+
+impl Entry {
+    fn visible_bounds(&self) -> Option<BoardRect> {
+        self.draw.clip.map_or(Some(self.draw.bounds), |clip| {
+            intersection(self.draw.bounds, clip)
+        })
+    }
 }
 
 /// Geometry is retained separately from the Yjs state and from presence. The
@@ -104,11 +113,11 @@ impl Scene {
                 && let Some(parent) = bound
                 && matches!(parent.kind, Kind::Rectangle | Kind::Ellipse | Kind::Diamond)
             {
-                let mut r = el.rect;
-                r.width = r.width.min((parent.rect.width - 10.0).max(0.0));
-                r.x = parent.rect.x + (parent.rect.width - r.width) / 2.0;
-                r.y = parent.rect.y + ((parent.rect.height - r.height) / 2.0).max(5.0);
-                r
+                text::position(
+                    parent.rect,
+                    el.rect.width.min(text::available_width(&parent.raw)),
+                    el.rect.height,
+                )
             } else {
                 el.rect
             };
@@ -201,14 +210,7 @@ impl Scene {
             self.tree = SpatialTree::new(
                 self.entries
                     .values()
-                    .filter_map(|entry| {
-                        let b = entry.draw.bounds;
-                        let visible = match entry.draw.clip {
-                            Some(clip) => intersection(b, clip)?,
-                            None => b,
-                        };
-                        Some((entry.draw.id.clone(), visible))
-                    })
+                    .filter_map(|entry| Some((entry.draw.id.clone(), entry.visible_bounds()?)))
                     .collect(),
             );
             self.bounds = self.tree.bounds();
@@ -279,6 +281,92 @@ impl Scene {
             asset_requests,
             ..Default::default()
         }
+    }
+
+    pub fn minimap<'a>(
+        &self,
+        viewport: Option<BoardRect>,
+        selection: impl IntoIterator<Item = &'a str>,
+    ) -> BoardMinimap {
+        let selection: HashSet<_> = selection.into_iter().collect();
+        let items = self
+            .order
+            .iter()
+            .filter_map(|id| {
+                let entry = &self.entries[id];
+                let element = &entry.element;
+                Some(BoardMinimapItem {
+                    id: id.clone(),
+                    bounds: entry.visible_bounds()?,
+                    fill_color: element
+                        .raw
+                        .string("backgroundColor")
+                        .filter(|color| geometry::color(color).is_some_and(|rgba| rgba[3] > 0))
+                        .map(str::to_owned),
+                    stroke_color: element
+                        .raw
+                        .string("strokeColor")
+                        .unwrap_or("#1e1e1e")
+                        .into(),
+                    is_frame: element.is_frame(),
+                    is_selected: selection.contains(id.as_str()),
+                })
+            })
+            .collect();
+        BoardMinimap {
+            scene_bounds: self.bounds,
+            viewport,
+            items,
+        }
+    }
+
+    /// The retained order also gives search results a stable canvas order.
+    /// Bound labels are stored text elements, so each appears once.
+    pub fn find_text(&self, query: &str) -> Vec<BoardSearchHit> {
+        let query = query.trim().to_lowercase();
+        if query.is_empty() {
+            return Vec::new();
+        }
+        self.order
+            .iter()
+            .filter_map(|id| {
+                let entry = &self.entries[id];
+                let el = &entry.element;
+                let source = if el.is_frame() {
+                    el.raw
+                        .string("name")
+                        .unwrap_or(if el.kind == Kind::MagicFrame {
+                            "Magic frame"
+                        } else {
+                            "Frame"
+                        })
+                } else if el.kind == Kind::Text {
+                    el.raw
+                        .string("originalText")
+                        .or_else(|| el.raw.string("text"))?
+                } else {
+                    return None;
+                };
+                if !source.to_lowercase().contains(&query) {
+                    return None;
+                }
+                let snippet = source
+                    .lines()
+                    .find(|line| line.to_lowercase().contains(&query))
+                    .unwrap_or(source);
+                Some(BoardSearchHit {
+                    element_id: id.clone(),
+                    snippet: snippet.into(),
+                    bounds: entry.visible_bounds().unwrap_or(entry.draw.bounds),
+                    is_frame: el.is_frame(),
+                })
+            })
+            .collect()
+    }
+
+    pub fn element_bounds(&self, id: &str) -> Option<BoardRect> {
+        let entry = self.entries.get(id)?;
+        Some(entry.visible_bounds().unwrap_or(entry.draw.bounds))
     }
 
     pub fn bounds(&self) -> Option<BoardRect> {

@@ -760,6 +760,30 @@ async fn whiteboard_stays_read_only_and_pulls_scene_presence_follow_and_ephemera
             break;
         }
     }
+    let minimap = view.minimap().unwrap();
+    assert_eq!(
+        minimap.viewport,
+        Some(BoardRect {
+            x: 4.,
+            y: 5.,
+            width: 30.,
+            height: 40.
+        })
+    );
+    assert!(peer_window.minimap().unwrap().viewport.is_none());
+    assert!(minimap.items.iter().any(|item| item.id == "rect"));
+    let hit = view
+        .find_text("frame")
+        .unwrap()
+        .into_iter()
+        .find(|hit| hit.is_frame)
+        .unwrap();
+    view.fit_element(&hit.element_id).unwrap();
+    let fitted = view.take_frame(rev).unwrap();
+    assert_eq!(
+        fitted.camera_request,
+        Some(BoardCameraRequest::FitRect { rect: hit.bounds })
+    );
     view.close().unwrap();
     assert!(peer_window.status().is_ok());
     peer_window.close().unwrap();
@@ -1025,4 +1049,47 @@ async fn whiteboard_offline_journal_reopens_and_read_admission_keeps_local_edits
     assert!(!view.status().unwrap().editable);
     assert_eq!(store.load(ID).unwrap().journal.len(), 1);
     assert!(!store.load(ID).unwrap().writable);
+}
+
+#[tokio::test]
+async fn whiteboard_explicit_persist_waits_for_the_covering_reply() {
+    let (listener, origin) = listen().await;
+    let store = Arc::new(MemoryStore::default());
+    let cancel = watch::channel(false).0;
+    let session = edit_board(&origin, store.clone(), &cancel);
+    let view = Arc::new(session.attach().unwrap());
+    assert!(view.persist().await.is_err());
+    let mut ws = accept_for(&listener, "type=whiteboard").await;
+    assert_eq!(
+        handshake(&mut ws, "write", "", &[0, 0]).await,
+        [0, 1, 2, 0, 0]
+    );
+    let baseline = request(&mut ws).await;
+    board_rectangle(&view);
+    let caller = view.clone();
+    let waiting = tokio::spawn(async move { caller.persist().await });
+    loop {
+        let bytes = data(&mut ws).await;
+        if bytes[0] == 0 {
+            assert_eq!(bytes[1], 2);
+            break;
+        }
+        assert_eq!(bytes[0], 1);
+    }
+    control(&mut ws, json!({"kind":"persisted","requestId":baseline})).await;
+    let save = request(&mut ws).await;
+    assert_ne!(save, baseline);
+    control(&mut ws, json!({"kind":"saved"})).await;
+    control(&mut ws, json!({"kind":"persisted","requestId":baseline})).await;
+    assert!(!waiting.is_finished());
+    assert_eq!(store.load(ID).unwrap().journal.len(), 1);
+    control(&mut ws, json!({"kind":"persisted","requestId":save})).await;
+    tokio::time::timeout(Duration::from_secs(5), waiting)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(store.load(ID).unwrap().journal.is_empty());
+    assert_eq!(view.status().unwrap().save, CollabSaveState::Saved);
+    view.close().unwrap();
 }

@@ -4,6 +4,7 @@ pub mod akdl;
 mod binding;
 mod edit;
 pub mod editor;
+mod elbow;
 mod export;
 mod frame;
 pub mod hit;

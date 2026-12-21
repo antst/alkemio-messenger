@@ -386,6 +386,41 @@ pub struct BoardTextEditRequest {
     pub font_size: f64,
 }
 
+#[uniffi::remote(Record)]
+pub struct BoardImageCrop {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+    pub natural_width: f64,
+    pub natural_height: f64,
+}
+
+#[uniffi::remote(Record)]
+pub struct BoardMinimap {
+    pub scene_bounds: Option<BoardRect>,
+    pub viewport: Option<BoardRect>,
+    pub items: Vec<BoardMinimapItem>,
+}
+
+#[uniffi::remote(Record)]
+pub struct BoardMinimapItem {
+    pub id: String,
+    pub bounds: BoardRect,
+    pub fill_color: Option<String>,
+    pub stroke_color: String,
+    pub is_frame: bool,
+    pub is_selected: bool,
+}
+
+#[uniffi::remote(Record)]
+pub struct BoardSearchHit {
+    pub element_id: String,
+    pub snippet: String,
+    pub bounds: BoardRect,
+    pub is_frame: bool,
+}
+
 #[uniffi::remote(Enum)]
 pub enum BoardCommand {
     SetTool {
@@ -424,6 +459,16 @@ pub enum BoardCommand {
         height: f64,
         x: f64,
         y: f64,
+    },
+    SetImageCrop {
+        element_id: String,
+        crop: Option<BoardImageCrop>,
+    },
+    /// The segment index is the one-based index of its end point.
+    PinElbowSegment {
+        element_id: String,
+        segment_index: u64,
+        pinned: bool,
     },
 }
 
@@ -521,6 +566,15 @@ impl FfiBoardSession {
     }
     pub fn follow(&self, id: Option<u64>) -> Result<(), FfiError> {
         Ok(self.0.follow(id)?)
+    }
+    pub fn minimap(&self) -> Result<BoardMinimap, FfiError> {
+        Ok(self.0.minimap()?)
+    }
+    pub fn find_text(&self, query: String) -> Result<Vec<BoardSearchHit>, FfiError> {
+        Ok(self.0.find_text(&query)?)
+    }
+    pub fn fit_element(&self, id: String) -> Result<(), FfiError> {
+        Ok(self.0.fit_element(&id)?)
     }
     pub fn fit_scene(&self) -> Result<(), FfiError> {
         Ok(self.0.fit_scene()?)

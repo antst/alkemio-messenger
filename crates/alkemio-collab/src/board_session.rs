@@ -7,12 +7,13 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use alkemio_auth::TokenProvider;
 use alkemio_domain::{
     BoardCamera, BoardCameraRequest, BoardCommand, BoardDrawItem, BoardEffect, BoardFrame,
-    BoardOverlay, BoardPoint, BoardPointerButton, BoardPointerPhase, BoardPointerSample,
-    BoardPointerTool, BoardRect, BoardTool, CollabBanner, CollabIdentity, CollabPhase,
-    CollabSaveState, CollabStatus, DocumentId, DocumentIntent, DomainError, DomainResult,
+    BoardMinimap, BoardOverlay, BoardPoint, BoardPointerButton, BoardPointerPhase,
+    BoardPointerSample, BoardPointerTool, BoardRect, BoardSearchHit, BoardTool, CollabBanner,
+    CollabIdentity, CollabPhase, CollabSaveState, CollabStatus, DocumentId, DocumentIntent,
+    DomainError, DomainResult,
 };
 use serde_json::{Value, json};
-use tokio::sync::{Notify, watch};
+use tokio::sync::{Notify, oneshot, watch};
 use tokio::time::Instant;
 use url::Url;
 use yrs::{ReadTxn, Transact, Update, sync::SyncMessage, updates::decoder::Decode};
@@ -59,6 +60,7 @@ struct State {
     sent: Option<u64>,
     due: Option<Instant>,
     barrier: Option<Barrier>,
+    waiters: Vec<(u64, oneshot::Sender<DomainResult<()>>)>,
     save: CollabSaveState,
     restored_through: Option<u64>,
     restored_until: Option<Instant>,
@@ -131,6 +133,7 @@ impl BoardSession {
                 sent: None,
                 due: None,
                 barrier: None,
+                waiters: Vec::new(),
                 save: if restored_through.is_some() {
                     CollabSaveState::Saving
                 } else {
@@ -410,6 +413,36 @@ impl BoardViewer {
         })
     }
 
+    /// Confirm the journal prefix visible to this caller through a correlated
+    /// server durability reply. Edits arriving later have their own barrier.
+    pub async fn persist(&self) -> DomainResult<()> {
+        let confirmation = self.with(|state| {
+            if state.connection.phase != CollabPhase::Live {
+                return Err(DomainError::Unavailable(
+                    "connect the whiteboard before confirming its save".into(),
+                ));
+            }
+            if !state.has_edits() {
+                return Ok(None);
+            }
+            state.require_live_writer()?;
+            self.shared.journal(state)?;
+            let Some((through, _)) = state.pending.back() else {
+                return Ok(None);
+            };
+            let (send, receive) = oneshot::channel();
+            state.waiters.push((*through, send));
+            self.shared.notify.notify_one();
+            Ok(Some(receive))
+        })?;
+        match confirmation {
+            Some(reply) => reply.await.map_err(|_| {
+                DomainError::Unavailable("whiteboard connection ended before confirmation".into())
+            })?,
+            None => Ok(()),
+        }
+    }
+
     pub fn export_excalidraw_scene(&self) -> DomainResult<(String, Scene)> {
         self.with(|state| Ok((state.board.export_excalidraw_json()?, state.scene.clone())))
     }
@@ -481,6 +514,28 @@ impl BoardViewer {
         })
     }
 
+    pub fn minimap(&self) -> DomainResult<BoardMinimap> {
+        self.with(|state| {
+            let view = &state.views[&self.id];
+            Ok(state.scene.minimap(view.viewport, view.editor.selection()))
+        })
+    }
+
+    pub fn find_text(&self, query: &str) -> DomainResult<Vec<BoardSearchHit>> {
+        self.with(|state| Ok(state.scene.find_text(query)))
+    }
+
+    pub fn fit_element(&self, id: &str) -> DomainResult<()> {
+        self.with(|state| {
+            let rect = state
+                .scene
+                .element_bounds(id)
+                .ok_or_else(|| DomainError::NotFound("whiteboard element not found".into()))?;
+            self.fit_bounds(state, Some(rect));
+            Ok(())
+        })
+    }
+
     pub fn fit_scene(&self) -> DomainResult<()> {
         self.fit(None)
     }
@@ -502,15 +557,19 @@ impl BoardViewer {
             } else {
                 state.scene.bounds()
             };
-            let view = state.views.get_mut(&self.id).unwrap();
-            view.followed = None;
-            view.last_fit = None;
-            view.camera = bounds.map(|rect| BoardCameraRequest::FitRect { rect });
-            state.presence.follow(None);
-            self.shared.signal();
-            self.shared.notify.notify_one();
+            self.fit_bounds(state, bounds);
             Ok(())
         })
+    }
+
+    fn fit_bounds(&self, state: &mut State, bounds: Option<BoardRect>) {
+        let view = state.views.get_mut(&self.id).unwrap();
+        view.followed = None;
+        view.last_fit = None;
+        view.camera = bounds.map(|rect| BoardCameraRequest::FitRect { rect });
+        state.presence.follow(None);
+        self.shared.signal();
+        self.shared.notify.notify_one();
     }
 
     /// Freeze one coherent scene for exports that resolve assets off the socket lock.
@@ -619,6 +678,11 @@ impl State {
             users: self.users,
         }
     }
+    fn reject_waiters(&mut self, reason: &str) {
+        for (_, reply) in self.waiters.drain(..) {
+            let _ = reply.send(Err(DomainError::Unavailable(reason.into())));
+        }
+    }
     fn effect(&mut self, effect: BoardEffect) {
         let now = Instant::now();
         for view in self.views.values_mut() {
@@ -641,6 +705,7 @@ impl ConnectionState for State {
         self.sent = None;
         self.due = None;
         self.barrier = None;
+        self.reject_waiters("connection lost before confirming the whiteboard save");
         self.events.clear();
         self.timer = None;
         self.presence.disconnect();
@@ -727,6 +792,14 @@ impl Shared {
                 state.restored_through = None;
                 state.connection.banner = Some(CollabBanner::JournalRestored);
                 state.restored_until = Some(Instant::now() + Duration::from_secs(6));
+            }
+        }
+        let waiting = std::mem::take(&mut state.waiters);
+        for (target, reply) in waiting {
+            if through.is_some_and(|seq| target <= seq) {
+                let _ = reply.send(Ok(()));
+            } else if !reply.is_closed() {
+                state.waiters.push((target, reply));
             }
         }
         state.save = if state.has_edits() {
@@ -880,6 +953,9 @@ impl Transport for Shared {
                         self.persisted(state, barrier.through)?;
                     } else {
                         state.save = CollabSaveState::Delayed;
+                        state.reject_waiters(
+                            "the collaboration service could not confirm the whiteboard save",
+                        );
                         self.signal();
                         if state.connection.closing {
                             return Ok(Incoming::Finish);
@@ -931,6 +1007,7 @@ impl Transport for Shared {
         if state.barrier.as_ref().is_some_and(|b| b.deadline <= now) {
             state.barrier = None;
             state.save = CollabSaveState::Delayed;
+            state.reject_waiters("no durability reply from the collaboration service");
             self.signal();
             if state.connection.closing {
                 return Ok(Outgoing {
@@ -945,8 +1022,10 @@ impl Transport for Shared {
         if write {
             self.journal(state)?;
             send_pending(&state.pending, &mut state.sent, &mut frames)?;
+            state.waiters.retain(|(_, reply)| !reply.is_closed());
             if state.barrier.is_none()
-                && (state.due.is_some_and(|t| t <= now)
+                && (!state.waiters.is_empty()
+                    || state.due.is_some_and(|t| t <= now)
                     || state.connection.closing && state.has_edits())
             {
                 state.barrier = Some(Barrier::request(state.sent, &mut frames));

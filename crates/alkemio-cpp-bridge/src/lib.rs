@@ -1713,6 +1713,51 @@ pub mod ffi {
         pub height: f64,
     }
 
+    #[derive(Debug, Clone, Copy, Default)]
+    pub struct CppBoardImageCrop {
+        pub x: f64,
+        pub y: f64,
+        pub width: f64,
+        pub height: f64,
+        pub natural_width: f64,
+        pub natural_height: f64,
+    }
+
+    #[derive(Debug, Clone)]
+    pub struct CppBoardMinimapItem {
+        pub id: String,
+        pub bounds: CppBoardRect,
+        pub fill_color: CppOptionalString,
+        pub stroke_color: String,
+        pub is_frame: bool,
+        pub is_selected: bool,
+    }
+
+    #[derive(Debug, Clone, Default)]
+    pub struct CppBoardMinimap {
+        pub scene_bounds: CppOptionalBoardRect,
+        pub viewport: CppOptionalBoardRect,
+        pub items: Vec<CppBoardMinimapItem>,
+    }
+
+    #[derive(Debug, Clone)]
+    pub struct CppBoardSearchHit {
+        pub element_id: String,
+        pub snippet: String,
+        pub bounds: CppBoardRect,
+        pub is_frame: bool,
+    }
+
+    pub struct CppBoardMinimapResult {
+        pub value: CppBoardMinimap,
+        pub error: CppError,
+    }
+
+    pub struct CppBoardSearchResult {
+        pub value: Vec<CppBoardSearchHit>,
+        pub error: CppError,
+    }
+
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub enum CppBoardCommandKind {
         SetTool,
@@ -1736,6 +1781,8 @@ pub mod ffi {
         CommitTextEdit,
         CancelTextEdit,
         InsertImage,
+        SetImageCrop,
+        PinElbowSegment,
     }
 
     #[derive(Debug, Clone)]
@@ -1747,6 +1794,10 @@ pub mod ffi {
         pub element_id: String,
         pub text: String,
         pub image: CppBoardImagePlacement,
+        pub has_crop: bool,
+        pub crop: CppBoardImageCrop,
+        pub segment_index: u64,
+        pub pinned: bool,
     }
 
     #[derive(Debug, Clone, Default)]
@@ -1878,6 +1929,9 @@ pub mod ffi {
             tool: CppBoardPointerTool,
         ) -> CppUnitResult;
         fn follow(self: &CppBoardSession, client_id: CppOptionalU64) -> CppUnitResult;
+        fn minimap(self: &CppBoardSession) -> CppBoardMinimapResult;
+        fn find_text(self: &CppBoardSession, query: &str) -> CppBoardSearchResult;
+        fn fit_element(self: &CppBoardSession, id: &str) -> CppUnitResult;
         fn fit_scene(self: &CppBoardSession) -> CppUnitResult;
         fn fit_frame(self: &CppBoardSession, id: &str) -> CppUnitResult;
         fn export_svg(self: &CppBoardSession, id: CppOptionalString) -> CppStringResult;

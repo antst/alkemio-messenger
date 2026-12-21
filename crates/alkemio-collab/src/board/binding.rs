@@ -32,7 +32,7 @@ pub(super) fn linear_points(e: &BoardElement) -> Vec<BoardPoint> {
         .collect()
 }
 
-pub(super) fn set_points(edit: &mut Edit, id: &str, points: &[BoardPoint], elbow: bool) {
+pub(super) fn set_points(edit: &mut Edit, id: &str, points: &[BoardPoint]) {
     let Some(origin) = points.first() else {
         return;
     };
@@ -58,21 +58,6 @@ pub(super) fn set_points(edit: &mut Edit, id: &str, points: &[BoardPoint], elbow
     ] {
         edit.set(id, key, value);
     }
-    if elbow {
-        edit.set(id, "fixedSegments", Value::Null);
-    }
-}
-
-pub(super) fn elbows(a: BoardPoint, b: BoardPoint) -> Vec<BoardPoint> {
-    let x = a.x + (b.x - a.x) / 2.;
-    let y = a.y + (b.y - a.y) / 2.;
-    let mut points = if (a.x - b.x).abs() >= (a.y - b.y).abs() {
-        vec![a, point(x, a.y), point(x, b.y), b]
-    } else {
-        vec![a, point(a.x, y), point(b.x, y), b]
-    };
-    points.dedup();
-    points
 }
 
 pub(super) fn target<'a>(
@@ -247,7 +232,7 @@ pub(super) fn track(
     edit: &mut Edit,
     scene: &Scene,
     zoom: f64,
-    bind: bool,
+    rebind: Option<bool>,
 ) -> DomainResult<()> {
     let updated: HashMap<_, _> = elements
         .iter()
@@ -267,7 +252,10 @@ pub(super) fn track(
         e.string("type") == Some("arrow")
             && e.value("isDeleted").and_then(Value::as_bool) != Some(true)
     }) {
-        let moved_arrow = updated.get(arrow.id.as_str());
+        let projected = updated.get(arrow.id.as_str());
+        // Text reflow can move an attachment while restyling the same
+        // connector. Only an interactive transform rebinds its own ends.
+        let moved_arrow = rebind.and(projected);
         if moved_arrow.is_none()
             && !ENDS.into_iter().any(|key| {
                 arrow
@@ -279,15 +267,16 @@ pub(super) fn track(
             continue;
         }
         let old_points = linear_points(arrow);
-        let Some(last) = old_points.len().checked_sub(1).filter(|last| *last > 0) else {
+        let Some(old_last) = old_points.len().checked_sub(1).filter(|last| *last > 0) else {
             continue;
         };
-        let mut points = moved_arrow.map_or_else(|| old_points.clone(), linear_points);
-        if points.len() != old_points.len() {
+        let mut points = projected.map_or_else(|| old_points.clone(), linear_points);
+        if points.len() < 2 || moved_arrow.is_some() && points.len() != old_points.len() {
             return Err(protocol(
                 "whiteboard arrow transform produced unrepresentable points",
             ));
         }
+        let last = points.len() - 1;
         let drawn_start = points[0];
         let drawn_end = points[last];
         let mut attached = 0;
@@ -300,10 +289,15 @@ pub(super) fn track(
                 && let Some(shape) = updated.get(id)
                 && let Some(old) = by_id.get(id)
             {
-                points[index] = anchor(binding, old, shape, old_points[index]);
+                points[index] = anchor(
+                    binding,
+                    old,
+                    shape,
+                    old_points[if end { 0 } else { old_last }],
+                );
                 attached += 1;
             } else if moved_arrow.is_some() {
-                let target = if bind {
+                let target = if rebind == Some(true) {
                     target_after_transform(scene, elements, Some(&updated), points[index], zoom)
                 } else {
                     None
@@ -317,24 +311,46 @@ pub(super) fn track(
         if moved_arrow.is_some() {
             reconcile(edit, &arrow.id, Some(arrow), |id| by_id.get(id).copied());
         }
-        let elbow = arrow.value("elbowed").and_then(Value::as_bool) == Some(true);
+        let elbow = projected
+            .unwrap_or(arrow)
+            .value("elbowed")
+            .and_then(Value::as_bool)
+            == Some(true);
         let (dx, dy) = (points[0].x - old_points[0].x, points[0].y - old_points[0].y);
         let translated = |from, to| distance(translate(from, dx, dy), to) < 1.0e-8;
-        if translated(old_points[last], points[last])
+        let whole_translation = last == old_last
+            && translated(old_points[old_last], points[last])
             && (moved_arrow.is_none()
                 || old_points[1..last]
                     .iter()
                     .zip(&points[1..last])
-                    .all(|(from, to)| translated(*from, *to)))
-        {
-            // Moving both targets together preserves bends and fixed segments.
+                    .all(|(from, to)| translated(*from, *to)));
+        if elbow {
+            let pin_translation = moved_arrow.map_or(point(0., 0.), |projected| {
+                let raw_dx = projected.number("x", 0.) - arrow.number("x", 0.);
+                let raw_dy = projected.number("y", 0.) - arrow.number("y", 0.);
+                if projected.value("points") == arrow.value("points")
+                    && projected.number("angle", 0.) == arrow.number("angle", 0.)
+                {
+                    point(raw_dx, raw_dy)
+                } else {
+                    point(0., 0.)
+                }
+            });
+            super::elbow::reroute(
+                edit,
+                &arrow.id,
+                Some(arrow),
+                elements,
+                [points[0], points[last]],
+                pin_translation,
+            );
+        } else if whole_translation {
             let r = box_of(arrow);
             edit.set(&arrow.id, "x", json!(r.x + dx));
             edit.set(&arrow.id, "y", json!(r.y + dy));
-        } else if elbow {
-            set_points(edit, &arrow.id, &elbows(points[0], points[last]), true);
         } else if points[0] != drawn_start || points[last] != drawn_end {
-            set_points(edit, &arrow.id, &points, false);
+            set_points(edit, &arrow.id, &points);
         }
     }
     Ok(())

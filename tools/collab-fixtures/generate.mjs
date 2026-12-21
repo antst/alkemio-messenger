@@ -19,7 +19,7 @@ import { TableHeader } from '@tiptap/extension-table-header';
 import TaskList from '@tiptap/extension-task-list';
 import TaskItem from '@tiptap/extension-task-item';
 import { initProseMirrorDoc, prosemirrorJSONToYXmlFragment } from '@tiptap/y-tiptap';
-import { addElementsToFrame, decodeSnapshot, elementToYMap, updateFrameMembershipOfSelectedElements, writeAssetLocators, writeAppState, writeChangedKeys, yMapToElement } from '@excalidraw-yjs/element/headless';
+import { addElementsToFrame, decodeSnapshot, elementToYMap, updateElbowArrowPoints, validateElbowPoints, updateFrameMembershipOfSelectedElements, writeAssetLocators, writeAppState, writeChangedKeys, yMapToElement } from '@excalidraw-yjs/element/headless';
 import { generateKeyBetween } from 'fractional-indexing';
 
 import { akdlPatternVector, akdlVector, viewerBoard, verifyDisplayList } from './board-viewer.mjs';
@@ -312,6 +312,35 @@ if (process.argv[2] === '--verify-rust') {
     const expected = [reboundArrow.startBinding.elementId,reboundArrow.endBinding.elementId].includes(rect.id);
     assert.equal(rect.boundElements?.some(b => b.id === reboundArrow.id && b.type === 'arrow') ?? false, expected);
   }
+
+  // The actual web element package validates the route and normalizes its
+  // segment indices. Compare world coordinates because the arrow origin
+  // changes when the native editor moves its start endpoint.
+  const checkPinnedElbow = (name) => {
+    const elements = editedElements(name);
+    const arrow = elements.find(el => el.type === 'arrow');
+    assert.equal(arrow.elbowed, true);
+    assert.ok(validateElbowPoints(arrow.points));
+    assert.equal(arrow.fixedSegments.length, 1);
+    const check = ({points, fixedSegments, x, y}) => {
+      const pin = fixedSegments[0];
+      assert.ok(pin.index > 1 && pin.index < points.length - 1);
+      assert.deepEqual(points.slice(pin.index - 1,pin.index + 1), [pin.start,pin.end]);
+      return [pin.start,pin.end].map(([u,v]) => [x+u,y+v]);
+    };
+    const pinned = check(arrow);
+    const replay = updateElbowArrowPoints(arrow,new Map(elements.map(el=>[el.id,el])),{});
+    assert.ok(validateElbowPoints(replay.points ?? arrow.points));
+    assert.deepEqual(check({...arrow,...replay}),pinned);
+    for (const binding of [arrow.startBinding,arrow.endBinding].filter(Boolean)) {
+      const target = elements.find(el=>el.id===binding.elementId);
+      assert.ok(target.boundElements.some(link=>link.id===arrow.id&&link.type==='arrow'));
+    }
+    return pinned;
+  };
+  assert.deepEqual(checkPinnedElbow('elbow-pinned'),checkPinnedElbow('elbow-edited'));
+  const editedCrop=editedElements('crop-edited').find(el=>el.type==='image');
+  assert.deepEqual(editedCrop.crop,{x:10,y:15,width:40,height:30,naturalWidth:100,naturalHeight:60});
 
   const viewer = receive('board-viewer-rust.v1');
   const canonical = viewerBoard();
