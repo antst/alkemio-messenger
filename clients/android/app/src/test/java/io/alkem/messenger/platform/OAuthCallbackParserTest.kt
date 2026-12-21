@@ -81,14 +81,36 @@ class OAuthCallbackParserTest {
     }
 
     @Test
-    fun callbackBusDeliversAndCancelsCleanly() = runTest {
-        val (_, deferred) = OAuthCallbackBus.beginAttempt()
+    fun callbackBusIgnoresForgedStateAndDeliversLegitimateCallback() = runTest {
+        val (_, deferred) = OAuthCallbackBus.beginAttempt(
+            expectedRedirectUri = expectedRedirect,
+            expectedState = "real_state_123",
+        )
         assertTrue(OAuthCallbackBus.hasPendingAttempt())
-        assertTrue(OAuthCallbackBus.deliverCallbackUri("io.alkem.messenger:/callback?code=ok&state=st"))
-        assertFalse(OAuthCallbackBus.hasPendingAttempt())
-        assertEquals("io.alkem.messenger:/callback?code=ok&state=st", deferred.await())
 
-        val (attempt2, deferred2) = OAuthCallbackBus.beginAttempt()
+        // Forged callback from another app with mismatched state must be ignored (no DoS!)
+        assertFalse(
+            OAuthCallbackBus.deliverCallbackUri(
+                "io.alkem.messenger:/callback?error=access_denied&state=forged_state",
+            ),
+        )
+        assertFalse(
+            OAuthCallbackBus.deliverCallbackUri(
+                "io.alkem.messenger:/wrong?code=evil&state=real_state_123",
+            ),
+        )
+        assertTrue("Pending attempt must remain alive after forged callback", OAuthCallbackBus.hasPendingAttempt())
+
+        // Real callback with exact matching state completes cleanly
+        assertTrue(
+            OAuthCallbackBus.deliverCallbackUri(
+                "io.alkem.messenger:/callback?code=ok&state=real_state_123",
+            ),
+        )
+        assertFalse(OAuthCallbackBus.hasPendingAttempt())
+        assertEquals("io.alkem.messenger:/callback?code=ok&state=real_state_123", deferred.await())
+
+        val (attempt2, deferred2) = OAuthCallbackBus.beginAttempt(expectedRedirect, "st2")
         OAuthCallbackBus.cancelAttempt(attempt2)
         assertTrue(deferred2.isCancelled || deferred2.isCompleted)
         try {

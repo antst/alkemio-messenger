@@ -1,21 +1,37 @@
 package io.alkem.messenger.ui
 
+import android.content.Intent
+import android.net.Uri
+import android.os.Bundle
+import androidx.activity.compose.LocalOnBackPressedDispatcherOwner
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performTouchInput
+import androidx.compose.ui.test.swipeLeft
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.width
+import io.alkem.messenger.MainActivity
 import io.alkem.messenger.core.AlkemioStore
 import io.alkem.messenger.core.InMemoryLocalPreferencesStore
+import io.alkem.messenger.core.MobileRootTab
 import io.alkem.messenger.platform.OAuthAuthorizer
+import io.alkem.messenger.platform.OAuthCallbackBus
 import io.alkem.messenger.platform.OAuthCallbackPayload
 import io.alkem.messenger.platform.OAuthError
 import io.alkem.messenger.ui.shell.AdaptiveMessengerShell
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
+import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 import uniffi.alkemio_ffi.FfiSecureStore
@@ -53,9 +69,12 @@ class AdaptiveShellUiTest {
     }
 
     @Test
-    fun compactPhoneShowsThreeTabsHidesBottomBarInChatAndUsesMobileSettingsCopy() {
+    fun compactPhoneShowsThreeTabsHidesBottomBarInChatAndBackReturnsToChats() {
         val store = createDemoStore("phone-chats")
+        var triggerBack: (() -> Unit)? = null
         composeRule.setContent {
+            val backDispatcher = LocalOnBackPressedDispatcherOwner.current?.onBackPressedDispatcher
+            triggerBack = { backDispatcher?.onBackPressed() }
             AdaptiveMessengerShell(store = store, overrideWidthDp = 412)
         }
 
@@ -67,6 +86,12 @@ class AdaptiveShellUiTest {
         // Tap Activity tab -> shows "Alkemio Activity" header
         composeRule.onNodeWithText("Activity").performClick()
         composeRule.onNodeWithText("Alkemio Activity").assertIsDisplayed()
+        assertEquals(MobileRootTab.Activity, store.uiState.value.activeCompactTab)
+
+        // System Back on Activity returns cleanly to Chats tab before exiting app
+        composeRule.runOnUiThread { triggerBack?.invoke() }
+        composeRule.waitForIdle()
+        assertEquals(MobileRootTab.Chats, store.uiState.value.activeCompactTab)
 
         // Tap Settings tab -> shows mobile copy "Enable notifications" (NEVER "desktop")
         composeRule.onNodeWithText("Settings").performClick()
@@ -86,8 +111,29 @@ class AdaptiveShellUiTest {
     }
 
     @Test
+    fun repeatedSwipeOnChatRowTogglesMuteOnThenOff() {
+        val store = createDemoStore("phone-chats")
+        composeRule.setContent {
+            AdaptiveMessengerShell(store = store, overrideWidthDp = 412)
+        }
+
+        val initialMuted = store.uiState.value.rooms.first { it.id == "room-design" }.isMuted
+        assertFalse(initialMuted)
+
+        // First left-swipe toggles mute ON
+        composeRule.onNodeWithText("Product Design").performTouchInput { swipeLeft() }
+        composeRule.waitForIdle()
+        assertTrue(store.uiState.value.rooms.first { it.id == "room-design" }.isMuted)
+
+        // Second left-swipe must read fresh state via rememberUpdatedState and toggle mute OFF
+        composeRule.onNodeWithText("Product Design").performTouchInput { swipeLeft() }
+        composeRule.waitForIdle()
+        assertFalse(store.uiState.value.rooms.first { it.id == "room-design" }.isMuted)
+    }
+
+    @Test
     @Config(sdk = [34], qualifiers = "w1280dp-h800dp")
-    fun wideTabletRendersMultiPaneAndDockedInspector() {
+    fun wideTabletRendersMultiPaneDockedInspectorAndCapsQuoteCardWidth() {
         val store = createDemoStore("tablet-wide")
         composeRule.setContent {
             AdaptiveMessengerShell(store = store, overrideWidthDp = 1280)
@@ -99,5 +145,30 @@ class AdaptiveShellUiTest {
         composeRule.onNodeWithText(
             "Awesome! Our outgoing turn stays in one continuous surfaceOwn panel with zero interior seams.",
         ).assertIsDisplayed()
+
+        // Verify QuoteReplyCard is strictly capped <= 520 dp on wide tablet (`widthIn(max = 520.dp)` before `fillMaxWidth()`)
+        val quoteSnippetNode = composeRule.onAllNodesWithText(
+            "Verified the 4 · 8 · 16 spacing tokens and whisper-subtle surfaceOwn tint.",
+        )[1]
+        val quoteWidth = quoteSnippetNode.getUnclippedBoundsInRoot().width
+        assertTrue("Expected quote card width <= 520.dp, got $quoteWidth", quoteWidth <= 520.dp)
+    }
+
+    @Test
+    fun oauthCallbackIntentClearsDataToPreventReplayOnRecreation() {
+        val callbackUri = "io.alkem.messenger:/callback?code=code_ok&state=st_replay"
+        OAuthCallbackBus.beginAttempt("io.alkem.messenger:/callback", "st_replay")
+
+        val launchIntent = Intent(Intent.ACTION_VIEW, Uri.parse(callbackUri)).apply {
+            putExtra(MainActivity.EXTRA_DEMO_SCENE, "phone-chats")
+        }
+        val controller = Robolectric.buildActivity(MainActivity::class.java, launchIntent)
+        val savedState = Bundle().apply { putString("simulated_process_death", "1") }
+        val activity = controller.create(savedState).start().resume().get()
+
+        // Intent data must be cleared immediately after consumption so recreation cannot replay it
+        assertNull(activity.intent.data)
+        assertFalse(OAuthCallbackBus.hasPendingAttempt())
+        controller.pause().stop().destroy()
     }
 }

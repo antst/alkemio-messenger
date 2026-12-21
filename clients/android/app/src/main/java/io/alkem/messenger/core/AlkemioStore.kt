@@ -6,14 +6,15 @@ import io.alkem.messenger.platform.OAuthAuthorizer
 import io.alkem.messenger.platform.OAuthError
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import uniffi.alkemio_ffi.FfiActorProfile
 import uniffi.alkemio_ffi.FfiAlkemioNotificationItem
@@ -36,6 +37,7 @@ import uniffi.alkemio_ffi.FfiSendState
 import uniffi.alkemio_ffi.FfiSyncStatus
 import uniffi.alkemio_ffi.FfiTimelineItem
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 
 enum class SessionState {
@@ -70,6 +72,7 @@ data class AlkemioUiState(
     val effectiveBadgeCount: UInt = 0u,
     val selectedRoomId: String? = null,
     val timeline: List<FfiTimelineItem> = emptyList(),
+    val ownSendNonce: Long = 0L,
     val isLoadingHistory: Boolean = false,
     val composerText: String = "",
     val replyTarget: FfiTimelineItem? = null,
@@ -151,6 +154,7 @@ class AlkemioStore(
     private val localPrefs: LocalPreferencesStore,
     private val clientFactory: AlkemioClientFactory = RealAlkemioClientGateway.DefaultFactory,
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    private val appShutdownScope: CoroutineScope = CoroutineScope(SupervisorJob() + ioDispatcher),
     demoScene: String? = null,
     demoAppearance: FfiAppearancePreference? = null,
 ) : ViewModel() {
@@ -175,10 +179,13 @@ class AlkemioStore(
     )
     val uiState: StateFlow<AlkemioUiState> = _uiState.asStateFlow()
 
+    private val bootstrapped = AtomicBoolean(false)
     private val sessionEpoch = AtomicLong(1L)
-    @Volatile
+    private val roomsRefreshGen = AtomicLong(0L)
+    private val foldersRefreshGen = AtomicLong(0L)
+    private val timelineRefreshGen = AtomicLong(0L)
+    private val clientLock = Any()
     private var client: AlkemioClientGateway? = null
-    @Volatile
     private var subscription: EventSubscriptionHandle? = null
     private var signInJob: Job? = null
     private val inFlightMedia = mutableSetOf<String>()
@@ -186,13 +193,26 @@ class AlkemioStore(
 
     init {
         if (demoScene != null) {
+            bootstrapped.set(true)
             for (room in DemoFixtureFactory.rooms()) {
                 demoTimelines[room.id] = DemoFixtureFactory.timeline(room.id).toMutableList()
             }
         }
     }
 
+    /**
+     * Idempotent once-per-ViewModel bootstrap. Safe to call unconditionally from
+     * `Activity.onCreate` so process-death recreation (non-null `savedInstanceState` + fresh
+     * ViewModel) always restores the session while configuration changes do not re-bootstrap.
+     */
+    fun bootstrapOnce() {
+        if (bootstrapped.compareAndSet(false, true)) {
+            bootstrap()
+        }
+    }
+
     fun bootstrap() {
+        bootstrapped.set(true)
         if (_uiState.value.isDemoMode) return
         viewModelScope.launch {
             _uiState.update { it.copy(sessionState = SessionState.Restoring, errorBanner = null) }
@@ -329,11 +349,13 @@ class AlkemioStore(
         }
 
         viewModelScope.launch {
-            sessionEpoch.incrementAndGet()
-            val activeClient = client
-            val activeSub = subscription
-            subscription = null
-            client = null
+            val (activeClient, activeSub) = synchronized(clientLock) {
+                sessionEpoch.incrementAndGet()
+                val pair = client to subscription
+                client = null
+                subscription = null
+                pair
+            }
             withContext(ioDispatcher) {
                 runCatching { activeSub?.cancel() }
                 runCatching { activeClient?.logout() }
@@ -351,11 +373,14 @@ class AlkemioStore(
     }
 
     suspend fun shutdown(timeoutMs: ULong = 5000UL) {
-        val activeClient = client ?: return
-        val activeSub = subscription
-        subscription = null
-        client = null
-        sessionEpoch.incrementAndGet()
+        val (activeClient, activeSub) = synchronized(clientLock) {
+            sessionEpoch.incrementAndGet()
+            val pair = client to subscription
+            client = null
+            subscription = null
+            pair
+        }
+        if (activeClient == null) return
         withContext(ioDispatcher) {
             runCatching { activeSub?.cancel() }
             runCatching { activeClient.shutdown(timeoutMs) }
@@ -365,12 +390,16 @@ class AlkemioStore(
 
     override fun onCleared() {
         super.onCleared()
-        val activeClient = client
-        val activeSub = subscription
-        subscription = null
-        client = null
+        val (activeClient, activeSub) = synchronized(clientLock) {
+            sessionEpoch.incrementAndGet()
+            val pair = client to subscription
+            client = null
+            subscription = null
+            pair
+        }
         if (activeClient != null) {
-            runBlocking(ioDispatcher) {
+            // Hand teardown off to application-scoped background coroutine; never block Main thread
+            appShutdownScope.launch(ioDispatcher) {
                 runCatching { activeSub?.cancel() }
                 runCatching { activeClient.shutdown(5000UL) }
                 runCatching { activeClient.close() }
@@ -451,7 +480,7 @@ class AlkemioStore(
         }
 
         if (_uiState.value.isDemoMode) return
-        val gw = client ?: return
+        val gw = currentClient() ?: return
         viewModelScope.launch {
             try {
                 withContext(ioDispatcher) { gw.reorderChatFolders(orderedIds) }
@@ -495,7 +524,7 @@ class AlkemioStore(
 
         refreshTimelineFromCache(roomId)
         viewModelScope.launch {
-            val gw = client ?: return@launch
+            val gw = currentClient() ?: return@launch
             try {
                 _uiState.update { it.copy(isLoadingHistory = true) }
                 withContext(ioDispatcher) {
@@ -535,7 +564,7 @@ class AlkemioStore(
             mutateDemoRoom(roomId) { it.copy(isPinned = pinned) }
             return
         }
-        val gw = client ?: return
+        val gw = currentClient() ?: return
         viewModelScope.launch {
             runCatching { withContext(ioDispatcher) { gw.setRoomPinned(roomId, pinned) } }
                 .onFailure { err -> _uiState.update { it.copy(errorBanner = UserFacingError.message(err)) } }
@@ -548,7 +577,7 @@ class AlkemioStore(
             mutateDemoRoom(roomId) { it.copy(isMuted = muted) }
             return
         }
-        val gw = client ?: return
+        val gw = currentClient() ?: return
         viewModelScope.launch {
             runCatching { withContext(ioDispatcher) { gw.setRoomMuted(roomId, muted) } }
                 .onFailure { err -> _uiState.update { it.copy(errorBanner = UserFacingError.message(err)) } }
@@ -561,7 +590,7 @@ class AlkemioStore(
             mutateDemoRoom(roomId) { it.copy(isArchived = archived) }
             return
         }
-        val gw = client ?: return
+        val gw = currentClient() ?: return
         viewModelScope.launch {
             runCatching { withContext(ioDispatcher) { gw.setRoomArchived(roomId, archived) } }
                 .onFailure { err -> _uiState.update { it.copy(errorBanner = UserFacingError.message(err)) } }
@@ -577,7 +606,7 @@ class AlkemioStore(
             }
             return
         }
-        val gw = client ?: return
+        val gw = currentClient() ?: return
         viewModelScope.launch {
             runCatching {
                 withContext(ioDispatcher) {
@@ -656,11 +685,16 @@ class AlkemioStore(
                     draftText = null,
                 )
             }
-            _uiState.update { it.copy(timeline = list.toList()) }
+            _uiState.update {
+                it.copy(
+                    timeline = list.toList(),
+                    ownSendNonce = it.ownSendNonce + 1L,
+                )
+            }
             return
         }
 
-        val gw = client ?: return
+        val gw = currentClient() ?: return
         viewModelScope.launch {
             try {
                 withContext(ioDispatcher) {
@@ -671,6 +705,7 @@ class AlkemioStore(
                         replyToUuid = reply?.id,
                     )
                 }
+                _uiState.update { it.copy(ownSendNonce = it.ownSendNonce + 1L) }
                 refreshTimelineFromCache(roomId)
                 refreshRoomsFromCache()
             } catch (e: Exception) {
@@ -703,7 +738,7 @@ class AlkemioStore(
             return
         }
 
-        val gw = client ?: return
+        val gw = currentClient() ?: return
         viewModelScope.launch {
             runCatching {
                 withContext(ioDispatcher) { gw.toggleReaction(item.roomId, item.id, emoji) }
@@ -724,7 +759,7 @@ class AlkemioStore(
             }
             return
         }
-        val gw = client ?: return
+        val gw = currentClient() ?: return
         viewModelScope.launch {
             runCatching {
                 withContext(ioDispatcher) { gw.redactMessage(item.roomId, item.id, null) }
@@ -739,7 +774,7 @@ class AlkemioStore(
         if (_uiState.value.isDemoMode) {
             return DemoFixtureFactory.sampleReaders()
         }
-        val gw = client ?: return emptyList()
+        val gw = currentClient() ?: return emptyList()
         return withContext(ioDispatcher) {
             runCatching { gw.listMessageReaders(roomId, messageId) }.getOrDefault(emptyList())
         }
@@ -761,7 +796,7 @@ class AlkemioStore(
             }
             return
         }
-        val gw = client ?: return
+        val gw = currentClient() ?: return
         viewModelScope.launch {
             _uiState.update {
                 it.copy(
@@ -816,7 +851,7 @@ class AlkemioStore(
             )
         }
         if (_uiState.value.isDemoMode) return
-        val gw = client ?: return
+        val gw = currentClient() ?: return
         viewModelScope.launch {
             runCatching { withContext(ioDispatcher) { gw.markAlkemioNotificationsRead(listOf(id)) } }
         }
@@ -832,7 +867,7 @@ class AlkemioStore(
             )
         }
         if (_uiState.value.isDemoMode) return
-        val gw = client ?: return
+        val gw = currentClient() ?: return
         viewModelScope.launch {
             runCatching { withContext(ioDispatcher) { gw.markAlkemioNotificationsRead(unreadIds) } }
         }
@@ -844,7 +879,7 @@ class AlkemioStore(
         val updated = transform(_uiState.value.appPreferences)
         _uiState.update { it.copy(appPreferences = updated) }
         if (_uiState.value.isDemoMode) return
-        val gw = client ?: return
+        val gw = currentClient() ?: return
         viewModelScope.launch {
             runCatching {
                 val persisted = withContext(ioDispatcher) { gw.updateAppPreferences(updated) }
@@ -870,7 +905,7 @@ class AlkemioStore(
         synchronized(inFlightMedia) {
             if (!inFlightMedia.add(mxcUri)) return
         }
-        val gw = client ?: return
+        val gw = currentClient() ?: return
         viewModelScope.launch {
             try {
                 val path = withContext(ioDispatcher) { gw.fetchMediaPath(mxcUri, 128u, 128u) }
@@ -885,14 +920,18 @@ class AlkemioStore(
 
     // MARK: - Internal Rust Wiring
 
+    private fun currentClient(): AlkemioClientGateway? = synchronized(clientLock) { client }
+
     private suspend fun createAndAttachClient(
         config: AppConnectionConfig,
         epoch: Long,
     ): AlkemioClientGateway {
-        val prevSub = subscription
-        val prevClient = client
-        subscription = null
-        client = null
+        val (prevClient, prevSub) = synchronized(clientLock) {
+            val pair = client to subscription
+            client = null
+            subscription = null
+            pair
+        }
 
         return withContext(ioDispatcher) {
             runCatching { prevSub?.cancel() }
@@ -908,13 +947,21 @@ class AlkemioStore(
                 }
             }
             val sub = gw.subscribeEvents(listener)
-            if (sessionEpoch.get() != epoch) {
+            val published = synchronized(clientLock) {
+                if (sessionEpoch.get() != epoch) {
+                    false
+                } else {
+                    client = gw
+                    subscription = sub
+                    true
+                }
+            }
+            if (!published) {
                 runCatching { sub.cancel() }
+                runCatching { gw.shutdown(2000UL) }
                 runCatching { gw.close() }
                 throw CancellationException("Session superseded")
             }
-            client = gw
-            subscription = sub
             gw
         }
     }
@@ -1021,7 +1068,9 @@ class AlkemioStore(
     }
 
     private fun refreshRoomsFromCache() {
-        val gw = client ?: return
+        val gw = currentClient() ?: return
+        val epoch = sessionEpoch.get()
+        val gen = roomsRefreshGen.incrementAndGet()
         val folderId = _uiState.value.selectedFolderId
         val includeArchived = _uiState.value.appPreferences.showArchivedChats
         viewModelScope.launch {
@@ -1034,6 +1083,7 @@ class AlkemioStore(
                     RoomCacheSnapshot(filtered, allRooms, badge, effective)
                 }.getOrNull()
             } ?: return@launch
+            if (sessionEpoch.get() != epoch || roomsRefreshGen.get() != gen) return@launch
             _uiState.update {
                 it.copy(
                     rooms = snapshot.rooms,
@@ -1046,11 +1096,14 @@ class AlkemioStore(
     }
 
     private fun refreshFoldersFromCache() {
-        val gw = client ?: return
+        val gw = currentClient() ?: return
+        val epoch = sessionEpoch.get()
+        val gen = foldersRefreshGen.incrementAndGet()
         viewModelScope.launch {
             val folders = withContext(ioDispatcher) {
                 runCatching { gw.listChatFolders() }.getOrDefault(emptyList())
             }
+            if (sessionEpoch.get() != epoch || foldersRefreshGen.get() != gen) return@launch
             if (folders.isNotEmpty()) {
                 _uiState.update { state ->
                     val validSelected = if (folders.any { it.folder.id == state.selectedFolderId }) {
@@ -1065,11 +1118,14 @@ class AlkemioStore(
     }
 
     private fun refreshTimelineFromCache(roomId: String) {
-        val gw = client ?: return
+        val gw = currentClient() ?: return
+        val epoch = sessionEpoch.get()
+        val gen = timelineRefreshGen.incrementAndGet()
         viewModelScope.launch {
             val items = withContext(ioDispatcher) {
                 runCatching { gw.cachedTimeline(roomId, null, 80u) }.getOrDefault(emptyList())
             }
+            if (sessionEpoch.get() != epoch || timelineRefreshGen.get() != gen) return@launch
             if (_uiState.value.selectedRoomId == roomId) {
                 _uiState.update { it.copy(timeline = items) }
             }
@@ -1081,7 +1137,7 @@ class AlkemioStore(
             mutateDemoRoom(roomId) { it.copy(draftText = text.ifBlank { null }) }
             return
         }
-        val gw = client ?: return
+        val gw = currentClient() ?: return
         viewModelScope.launch {
             withContext(ioDispatcher) {
                 runCatching { gw.saveDraft(roomId, text, replyToId) }

@@ -37,6 +37,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -163,13 +164,18 @@ private fun SignedInAdaptiveWorkspace(
     val colors = ClarityTheme.colors
 
     if (breakpoint.isCompact) {
+        val saveableStateHolder = rememberSaveableStateHolder()
         val isInPushedChat = uiState.activeCompactTab == MobileRootTab.Chats && uiState.selectedRoomId != null
 
-        BackHandler(enabled = isInPushedChat || uiState.inspectorMode != InspectorMode.None) {
-            if (uiState.inspectorMode != InspectorMode.None) {
-                store.setInspectorMode(InspectorMode.None)
-            } else if (isInPushedChat) {
-                store.deselectRoom()
+        BackHandler(
+            enabled = isInPushedChat ||
+                uiState.inspectorMode != InspectorMode.None ||
+                uiState.activeCompactTab != MobileRootTab.Chats,
+        ) {
+            when {
+                uiState.inspectorMode != InspectorMode.None -> store.setInspectorMode(InspectorMode.None)
+                isInPushedChat -> store.deselectRoom()
+                uiState.activeCompactTab != MobileRootTab.Chats -> store.selectCompactTab(MobileRootTab.Chats)
             }
         }
 
@@ -180,58 +186,60 @@ private fun SignedInAdaptiveWorkspace(
                 .statusBarsPadding(),
         ) {
             Box(modifier = Modifier.weight(1f)) {
-                when (uiState.activeCompactTab) {
-                    MobileRootTab.Chats -> {
-                        if (uiState.selectedRoomId != null) {
-                            TimelinePane(
+                saveableStateHolder.SaveableStateProvider(key = uiState.activeCompactTab) {
+                    when (uiState.activeCompactTab) {
+                        MobileRootTab.Chats -> {
+                            if (uiState.selectedRoomId != null) {
+                                TimelinePane(
+                                    uiState = uiState,
+                                    breakpoint = breakpoint,
+                                    onBack = { store.deselectRoom() },
+                                    onToggleInfo = { store.toggleInspector(InspectorMode.RoomInfo) },
+                                    onComposerTextChanged = { store.updateComposerText(it) },
+                                    onSendMessage = { store.sendCurrentMessage() },
+                                    onSetReplyTarget = { store.setReplyTarget(it) },
+                                    onToggleReaction = { item, emoji -> store.toggleReaction(item, emoji) },
+                                    onRedactMessage = { store.redactMessage(it) },
+                                    onLoadMessageReaders = { roomId, msgId -> store.loadMessageReaders(roomId, msgId) },
+                                )
+                            } else {
+                                ChatListPane(
+                                    uiState = uiState,
+                                    breakpoint = breakpoint,
+                                    onSelectRoom = { store.selectRoom(it) },
+                                    onSelectFolder = { store.selectFolder(it) },
+                                    onReorderFolders = { m, t -> store.reorderChatFolders(m, t) },
+                                    onSearchQueryChanged = { store.updateChatListSearch(it) },
+                                    onSetPinned = { id, p -> store.setPinned(id, p) },
+                                    onSetMuted = { id, m -> store.setMuted(id, m) },
+                                    onSetArchived = { id, a -> store.setArchived(id, a) },
+                                    onSetMarkedUnread = { id, u -> store.setMarkedUnread(id, u) },
+                                    onRequestAvatarMedia = { store.requestAvatarMedia(it) },
+                                    onOpenProfile = { store.selectCompactTab(MobileRootTab.Settings) },
+                                )
+                            }
+                        }
+                        MobileRootTab.Activity -> {
+                            ActivityFeedScreen(
                                 uiState = uiState,
-                                breakpoint = breakpoint,
-                                onBack = { store.deselectRoom() },
-                                onToggleInfo = { store.toggleInspector(InspectorMode.RoomInfo) },
-                                onComposerTextChanged = { store.updateComposerText(it) },
-                                onSendMessage = { store.sendCurrentMessage() },
-                                onSetReplyTarget = { store.setReplyTarget(it) },
-                                onToggleReaction = { item, emoji -> store.toggleReaction(item, emoji) },
-                                onRedactMessage = { store.redactMessage(it) },
-                                onLoadMessageReaders = { roomId, ts -> store.loadMessageReaders(roomId, ts) },
-                            )
-                        } else {
-                            ChatListPane(
-                                uiState = uiState,
-                                breakpoint = breakpoint,
-                                onSelectRoom = { store.selectRoom(it) },
-                                onSelectFolder = { store.selectFolder(it) },
-                                onReorderFolders = { m, t -> store.reorderChatFolders(m, t) },
-                                onSearchQueryChanged = { store.updateChatListSearch(it) },
-                                onSetPinned = { id, p -> store.setPinned(id, p) },
-                                onSetMuted = { id, m -> store.setMuted(id, m) },
-                                onSetArchived = { id, a -> store.setArchived(id, a) },
-                                onSetMarkedUnread = { id, u -> store.setMarkedUnread(id, u) },
-                                onRequestAvatarMedia = { store.requestAvatarMedia(it) },
-                                onOpenProfile = { store.selectCompactTab(MobileRootTab.Settings) },
+                                showCloseButton = false,
+                                onClose = {},
+                                onRefresh = { store.loadAlkemioNotifications(reset = true) },
+                                onLoadMore = { store.loadAlkemioNotifications(reset = false) },
+                                onMarkRead = { store.markAlkemioNotificationRead(it) },
+                                onMarkAllRead = { store.markAllAlkemioNotificationsRead() },
                             )
                         }
-                    }
-                    MobileRootTab.Activity -> {
-                        ActivityFeedScreen(
-                            uiState = uiState,
-                            showCloseButton = false,
-                            onClose = {},
-                            onRefresh = { store.loadAlkemioNotifications(reset = true) },
-                            onLoadMore = { store.loadAlkemioNotifications(reset = false) },
-                            onMarkRead = { store.markAlkemioNotificationRead(it) },
-                            onMarkAllRead = { store.markAllAlkemioNotificationsRead() },
-                        )
-                    }
-                    MobileRootTab.Settings -> {
-                        SettingsScreen(
-                            uiState = uiState,
-                            showCloseButton = false,
-                            onClose = {},
-                            onUpdatePreferences = { store.updateAppPreferences(it) },
-                            onToggleHighContrast = { store.setHighContrastEnabled(it) },
-                            onSignOut = { store.signOut() },
-                        )
+                        MobileRootTab.Settings -> {
+                            SettingsScreen(
+                                uiState = uiState,
+                                showCloseButton = false,
+                                onClose = {},
+                                onUpdatePreferences = { store.updateAppPreferences(it) },
+                                onToggleHighContrast = { store.setHighContrastEnabled(it) },
+                                onSignOut = { store.signOut() },
+                            )
+                        }
                     }
                 }
             }

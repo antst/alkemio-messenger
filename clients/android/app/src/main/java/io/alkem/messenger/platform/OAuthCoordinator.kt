@@ -8,6 +8,7 @@ import androidx.browser.customtabs.CustomTabColorSchemeParams
 import androidx.browser.customtabs.CustomTabsIntent
 import io.alkem.messenger.design.ClarityColors
 import kotlinx.coroutines.CompletableDeferred
+import java.lang.ref.WeakReference
 import java.net.URI
 import java.net.URLDecoder
 import java.nio.charset.StandardCharsets
@@ -54,11 +55,7 @@ object OAuthCallbackParser {
             throw OAuthError.MalformedCallback("unparseable expected redirect URI")
         }
 
-        val schemeMatch = (actual.scheme ?: "").lowercase() == (expected.scheme ?: "").lowercase()
-        val hostMatch = (actual.host ?: "").lowercase() == (expected.host ?: "").lowercase()
-        val portMatch = actual.port == expected.port
-        val pathMatch = (actual.path ?: "") == (expected.path ?: "")
-        if (!schemeMatch || !hostMatch || !portMatch || !pathMatch) {
+        if (!matchesEndpoint(actual, expected)) {
             throw OAuthError.MalformedCallback("unexpected callback redirect endpoint")
         }
 
@@ -89,6 +86,35 @@ object OAuthCallbackParser {
         return OAuthCallbackPayload(code = code, state = state)
     }
 
+    /**
+     * Checks whether [callbackUri] targets [expectedRedirectUri] AND carries the exact
+     * [expectedState] query parameter. Used by [OAuthCallbackBus] to silently ignore forged
+     * or stale callbacks from other apps without aborting an in-flight sign-in attempt.
+     */
+    fun matchesExpectedAttempt(
+        callbackUri: String,
+        expectedRedirectUri: String,
+        expectedState: String,
+    ): Boolean {
+        return try {
+            val actual = URI(callbackUri)
+            val expected = URI(expectedRedirectUri)
+            if (!matchesEndpoint(actual, expected)) return false
+            val params = parseStrictQueryParams(actual.rawQuery)
+            params["state"] == expectedState
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun matchesEndpoint(actual: URI, expected: URI): Boolean {
+        val schemeMatch = (actual.scheme ?: "").lowercase() == (expected.scheme ?: "").lowercase()
+        val hostMatch = (actual.host ?: "").lowercase() == (expected.host ?: "").lowercase()
+        val portMatch = actual.port == expected.port
+        val pathMatch = (actual.path ?: "") == (expected.path ?: "")
+        return schemeMatch && hostMatch && portMatch && pathMatch
+    }
+
     private fun parseStrictQueryParams(rawQuery: String?): Map<String, String> {
         if (rawQuery.isNullOrEmpty()) return emptyMap()
         val params = linkedMapOf<String, String>()
@@ -117,6 +143,30 @@ object OAuthCallbackParser {
 }
 
 /**
+ * Leak-free holder tracking the currently active foreground [Activity] across configuration
+ * changes via [WeakReference], avoiding Activity leaks inside ViewModels.
+ */
+class CurrentActivityHolder {
+    @Volatile
+    private var ref: WeakReference<Activity>? = null
+
+    fun set(activity: Activity) {
+        ref = WeakReference(activity)
+    }
+
+    fun clearIfMatches(activity: Activity) {
+        if (ref?.get() === activity) {
+            ref = null
+        }
+    }
+
+    fun current(): Activity? {
+        val act = ref?.get() ?: return null
+        return if (act.isFinishing || act.isDestroyed) null else act
+    }
+}
+
+/**
  * Abstraction over system-browser OAuth PKCE authorization (Chrome Custom Tabs in production,
  * never embedded WebView).
  */
@@ -133,55 +183,79 @@ interface OAuthAuthorizer {
 /**
  * Process-scoped coordination bus between [CustomTabsOAuthAuthorizer] and `MainActivity.onNewIntent`
  * receiving `io.alkem.messenger:/callback`.
+ *
+ * Validates `expectedRedirectUri` + `expectedState` BEFORE completing the pending attempt so
+ * a stray or malicious app firing an intent with a mismatched state cannot DoS an active sign-in.
  */
 object OAuthCallbackBus {
+    private data class PendingAttempt(
+        val attemptId: Long,
+        val expectedRedirectUri: String,
+        val expectedState: String,
+        val deferred: CompletableDeferred<String>,
+    )
+
     private val lock = Any()
     private val nextAttemptId = AtomicLong(0)
-    private var activeAttemptId: Long = 0
-    private var pendingCallback: CompletableDeferred<String>? = null
+    private var active: PendingAttempt? = null
 
-    fun beginAttempt(): Pair<Long, CompletableDeferred<String>> = synchronized(lock) {
-        pendingCallback?.completeExceptionally(OAuthError.Cancelled())
+    fun beginAttempt(
+        expectedRedirectUri: String,
+        expectedState: String,
+    ): Pair<Long, CompletableDeferred<String>> = synchronized(lock) {
+        active?.deferred?.completeExceptionally(OAuthError.Cancelled())
         val id = nextAttemptId.incrementAndGet()
         val deferred = CompletableDeferred<String>()
-        activeAttemptId = id
-        pendingCallback = deferred
+        active = PendingAttempt(id, expectedRedirectUri, expectedState, deferred)
         id to deferred
     }
 
     fun deliverCallbackUri(uri: String): Boolean = synchronized(lock) {
-        val current = pendingCallback ?: return false
-        pendingCallback = null
-        current.complete(uri)
+        val current = active ?: return false
+        if (!OAuthCallbackParser.matchesExpectedAttempt(
+                callbackUri = uri,
+                expectedRedirectUri = current.expectedRedirectUri,
+                expectedState = current.expectedState,
+            )
+        ) {
+            // Ignore forged/stray callbacks with wrong state or endpoint; keep sign-in alive!
+            return false
+        }
+        active = null
+        current.deferred.complete(uri)
         true
     }
 
     fun cancelAttempt(attemptId: Long) = synchronized(lock) {
-        if (activeAttemptId == attemptId) {
-            pendingCallback?.completeExceptionally(OAuthError.Cancelled())
-            pendingCallback = null
+        val current = active
+        if (current != null && current.attemptId == attemptId) {
+            active = null
+            current.deferred.completeExceptionally(OAuthError.Cancelled())
         }
     }
 
     fun cancelActive() = synchronized(lock) {
-        activeAttemptId = nextAttemptId.incrementAndGet()
-        pendingCallback?.completeExceptionally(OAuthError.Cancelled())
-        pendingCallback = null
+        nextAttemptId.incrementAndGet()
+        val current = active
+        active = null
+        current?.deferred?.completeExceptionally(OAuthError.Cancelled())
     }
 
     fun hasPendingAttempt(): Boolean = synchronized(lock) {
-        pendingCallback?.isActive == true
+        active?.deferred?.isActive == true
     }
 }
 
 /**
  * Production RFC 8252 Chrome Custom Tabs OAuth authorizer (`io.alkem.messenger:/callback`).
  *
- * Uses Android Custom Tabs (or system browser fallback if no Custom Tabs provider is installed)
- * so system cookies, passkeys, and social IdP sessions work securely. Never embeds a WebView.
+ * Uses Android Custom Tabs (or system browser fallback) via a leak-free [CurrentActivityHolder]
+ * so system cookies, passkeys, and social IdP sessions work cleanly across rotations.
+ * Never embeds a WebView.
  */
 class CustomTabsOAuthAuthorizer(
-    private val contextProvider: () -> Context?,
+    private val activityHolder: CurrentActivityHolder,
+    private val fallbackAppContext: Context,
 ) : OAuthAuthorizer {
 
     override suspend fun authorize(
@@ -189,10 +263,11 @@ class CustomTabsOAuthAuthorizer(
         expectedRedirectUri: String,
         expectedState: String,
     ): OAuthCallbackPayload {
-        val context = contextProvider()
-            ?: throw OAuthError.MalformedCallback("no active Android context to launch browser")
-
-        val (attemptId, deferred) = OAuthCallbackBus.beginAttempt()
+        val context = activityHolder.current() ?: fallbackAppContext
+        val (attemptId, deferred) = OAuthCallbackBus.beginAttempt(
+            expectedRedirectUri = expectedRedirectUri,
+            expectedState = expectedState,
+        )
 
         try {
             launchBrowser(context, authorizeUrl)

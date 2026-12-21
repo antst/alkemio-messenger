@@ -51,6 +51,7 @@ object UserFacingError {
         if (trimmed.isEmpty()) return ClarityStrings.errorUnknown
         val lowered = trimmed.lowercase()
         val forbiddenMarkers = listOf(
+            "://",
             "http ",
             "<!doctype",
             "<html",

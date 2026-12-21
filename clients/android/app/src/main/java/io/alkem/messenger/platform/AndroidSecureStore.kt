@@ -13,6 +13,7 @@ import java.io.IOException
 import java.nio.charset.StandardCharsets
 import java.security.GeneralSecurityException
 import java.security.KeyStore
+import java.security.UnrecoverableKeyException
 import java.util.Base64
 import javax.crypto.AEADBadTagException
 import javax.crypto.Cipher
@@ -21,19 +22,20 @@ import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 
 /**
- * Abstraction over authenticated symmetric encryption so [AndroidSecureStore] uses
- * Android Keystore AES-256-GCM in production while remaining 100% unit-testable on the JVM.
+ * Abstraction over authenticated symmetric encryption with Associated Authenticated Data (AAD)
+ * so [AndroidSecureStore] uses Android Keystore AES-256-GCM in production while remaining
+ * 100% unit-testable on the JVM.
  */
 interface SecureCipher {
     @Throws(GeneralSecurityException::class)
-    fun encrypt(plaintext: ByteArray): ByteArray
+    fun encrypt(plaintext: ByteArray, aad: ByteArray): ByteArray
 
     @Throws(GeneralSecurityException::class)
-    fun decrypt(blob: ByteArray): ByteArray
+    fun decrypt(blob: ByteArray, aad: ByteArray): ByteArray
 
     /**
-     * Deletes and regenerates the underlying secret key when Android Keystore invalidates
-     * an existing alias (e.g., lock-screen/biometric reset or OS upgrade).
+     * Deletes and regenerates the underlying secret key strictly when Android Keystore
+     * permanently invalidates an existing alias (e.g., lock-screen/biometric reset).
      */
     @Throws(GeneralSecurityException::class)
     fun rotateKey()
@@ -42,16 +44,17 @@ interface SecureCipher {
 /**
  * Production AES-256-GCM cipher backed by `AndroidKeyStore`.
  *
- * Wire format: `12-byte GCM IV || ciphertext+128-bit auth tag`.
+ * Wire format: `12-byte GCM IV || ciphertext+128-bit auth tag`, with entry key name bound as AAD.
  */
 class AndroidKeystoreCipher(
     private val keyAlias: String = DEFAULT_KEY_ALIAS,
 ) : SecureCipher {
 
-    override fun encrypt(plaintext: ByteArray): ByteArray {
+    override fun encrypt(plaintext: ByteArray, aad: ByteArray): ByteArray {
         val key = getOrCreateKey()
         val cipher = Cipher.getInstance(TRANSFORMATION)
         cipher.init(Cipher.ENCRYPT_MODE, key)
+        cipher.updateAAD(aad)
         val iv = cipher.iv
         require(iv != null && iv.size == GCM_IV_LENGTH_BYTES) {
             "Unexpected GCM IV length: ${iv?.size}"
@@ -63,7 +66,7 @@ class AndroidKeystoreCipher(
         }
     }
 
-    override fun decrypt(blob: ByteArray): ByteArray {
+    override fun decrypt(blob: ByteArray, aad: ByteArray): ByteArray {
         if (blob.size <= GCM_IV_LENGTH_BYTES) {
             throw AEADBadTagException("Ciphertext blob too short")
         }
@@ -72,6 +75,7 @@ class AndroidKeystoreCipher(
         val ciphertext = blob.copyOfRange(GCM_IV_LENGTH_BYTES, blob.size)
         val cipher = Cipher.getInstance(TRANSFORMATION)
         cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(GCM_TAG_LENGTH_BITS, iv))
+        cipher.updateAAD(aad)
         return cipher.doFinal(ciphertext)
     }
 
@@ -121,10 +125,10 @@ class AndroidKeystoreCipher(
  * Android Keystore + atomic file-backed implementation of Rust [FfiSecureStore].
  *
  * Guarantees:
- * - Encrypted at rest with AES-256-GCM keys held in `AndroidKeyStore`.
+ * - Encrypted at rest with AES-256-GCM keys held in `AndroidKeyStore`, with entry key name bound as GCM AAD.
  * - Atomic write (`temp file -> fsync -> atomic rename`) inside `noBackupFilesDir`.
- * - Graceful recovery on Keystore invalidation/rotation or corrupted entries (never
- *   enters an unrecoverable crash loop).
+ * - Key rotation ONLY on [KeyPermanentlyInvalidatedException] or [UnrecoverableKeyException];
+ *   transient crypto/I/O failures surface as [FfiException.Storage] rather than wiping existing credentials.
  * - Stable [writerScopeId] so Rust `TokenManager` enforces single-writer lease semantics.
  */
 class AndroidSecureStore(
@@ -142,14 +146,14 @@ class AndroidSecureStore(
     ) : this(
         storageFile = File(
             File(context.noBackupFilesDir, "alkemio_secure_store"),
-            "$namespace.v1.json",
+            "$namespace.v1.dat",
         ),
         scopeId = "android-keystore:${context.packageName}:$namespace",
         cipher = AndroidKeystoreCipher(keyAlias),
     )
 
     override fun get(key: String): String? = synchronized(lock) {
-        val entries = loadMapLenient()
+        val entries = loadMap(failOnIoError = false)
         val encoded = entries[key] ?: return null
         val blob = try {
             Base64.getDecoder().decode(encoded)
@@ -158,16 +162,15 @@ class AndroidSecureStore(
             return null
         }
 
+        val aad = key.toByteArray(StandardCharsets.UTF_8)
         return try {
-            val plaintext = cipher.decrypt(blob)
+            val plaintext = cipher.decrypt(blob, aad)
             String(plaintext, StandardCharsets.UTF_8)
         } catch (e: GeneralSecurityException) {
-            // Keystore key rotated/invalidated or ciphertext corrupted: never crash-loop.
+            // Keystore key rotated/invalidated or tampered/corrupted entry: never crash-loop.
             safeLogWarn("Keystore decrypt failed for key '$key'; treating entry as absent", e)
             null
         } catch (e: RuntimeException) {
-            // Some OEM Android Keystore providers throw ProviderException / IllegalStateException
-            // on hardware key invalidation.
             safeLogWarn("Keystore provider error decrypting key '$key'; treating entry as absent", e)
             null
         }
@@ -175,19 +178,21 @@ class AndroidSecureStore(
 
     override fun set(key: String, value: String) = synchronized(lock) {
         val plaintext = value.toByteArray(StandardCharsets.UTF_8)
-        var entries = loadMapLenient()
+        val aad = key.toByteArray(StandardCharsets.UTF_8)
+        // Strictly surface transient I/O read failures on write instead of silently wiping tokens
+        var entries = loadMap(failOnIoError = true)
 
         val encrypted = try {
-            cipher.encrypt(plaintext)
+            cipher.encrypt(plaintext, aad)
         } catch (e: Exception) {
-            if (!isRecoverableKeystoreError(e)) {
+            if (!isPermanentKeyInvalidation(e)) {
                 throw FfiException.Storage("Failed to encrypt secure value: ${e.javaClass.simpleName}")
             }
-            safeLogWarn("Keystore key invalidated during write; rotating key and resetting store", e)
+            safeLogWarn("Keystore key permanently invalidated during write; rotating key and resetting store", e)
             try {
                 cipher.rotateKey()
                 entries = mutableMapOf()
-                cipher.encrypt(plaintext)
+                cipher.encrypt(plaintext, aad)
             } catch (retryErr: Exception) {
                 throw FfiException.Storage("Failed to encrypt after key rotation: ${retryErr.javaClass.simpleName}")
             }
@@ -198,7 +203,7 @@ class AndroidSecureStore(
     }
 
     override fun delete(key: String) = synchronized(lock) {
-        val entries = loadMapLenient()
+        val entries = loadMap(failOnIoError = true)
         if (entries.remove(key) != null) {
             persistMapAtomically(entries)
         }
@@ -206,10 +211,19 @@ class AndroidSecureStore(
 
     override fun writerScopeId(): String = scopeId
 
-    private fun loadMapLenient(): MutableMap<String, String> {
+    private fun loadMap(failOnIoError: Boolean): MutableMap<String, String> {
         if (!storageFile.exists()) return mutableMapOf()
+        val lines = try {
+            storageFile.readLines(StandardCharsets.UTF_8)
+        } catch (e: IOException) {
+            if (failOnIoError) {
+                throw FfiException.Storage("Unable to read secure store: ${e.message ?: "I/O error"}")
+            }
+            safeLogWarn("Transient I/O error reading ${storageFile.name}", e)
+            return mutableMapOf()
+        }
+
         return try {
-            val lines = storageFile.readLines(StandardCharsets.UTF_8)
             val result = mutableMapOf<String, String>()
             val decoder = Base64.getDecoder()
             for (line in lines) {
@@ -217,7 +231,10 @@ class AndroidSecureStore(
                 if (trimmed.isEmpty()) continue
                 val sep = trimmed.indexOf(':')
                 if (sep <= 0 || sep >= trimmed.lastIndex) {
-                    safeLogWarn("Malformed entry in ${storageFile.name}; recovering cleanly", IllegalArgumentException("bad line"))
+                    safeLogWarn(
+                        "Malformed entry in ${storageFile.name}; recovering cleanly",
+                        IllegalArgumentException("malformed line"),
+                    )
                     return mutableMapOf()
                 }
                 val rawKey = String(decoder.decode(trimmed.substring(0, sep)), StandardCharsets.UTF_8)
@@ -225,7 +242,7 @@ class AndroidSecureStore(
                 result[rawKey] = encodedVal
             }
             result
-        } catch (e: Exception) {
+        } catch (e: IllegalArgumentException) {
             safeLogWarn("Corrupted secure store file ${storageFile.name}; recovering cleanly", e)
             mutableMapOf()
         }
@@ -257,7 +274,6 @@ class AndroidSecureStore(
                 fos.fd.sync()
             }
             if (!tmpFile.renameTo(storageFile)) {
-                // Fallback when atomic rename fails on a non-POSIX filesystem
                 FileOutputStream(storageFile).use { fos ->
                     fos.write(payload)
                     fos.flush()
@@ -271,18 +287,16 @@ class AndroidSecureStore(
         }
     }
 
-    private fun isRecoverableKeystoreError(error: Throwable): Boolean {
+    private fun isPermanentKeyInvalidation(error: Throwable): Boolean {
         return error is KeyPermanentlyInvalidatedException ||
-            error is GeneralSecurityException ||
-            error.javaClass.name.contains("ProviderException") ||
-            error is IllegalStateException
+            error is UnrecoverableKeyException
     }
 
     private fun safeLogWarn(message: String, error: Throwable) {
         try {
             Log.w(TAG, message, error)
         } catch (_: RuntimeException) {
-            // Unit-test JVM environment where android.util.Log may not be mocked
+            // Unit-test JVM environment where android.util.Log is unmocked
         }
     }
 

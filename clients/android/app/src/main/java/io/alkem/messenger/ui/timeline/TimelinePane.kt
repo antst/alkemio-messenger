@@ -1,5 +1,6 @@
 package io.alkem.messenger.ui.timeline
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
@@ -7,7 +8,6 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
-import androidx.compose.foundation.gestures.waitForUpOrCancellation
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -17,16 +17,21 @@ import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -45,9 +50,11 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -60,7 +67,9 @@ import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChange
 import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.LocalViewConfiguration
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.AnnotatedString
@@ -203,10 +212,29 @@ fun TimelinePane(
     var confirmDeleteItem by remember { mutableStateOf<FfiTimelineItem?>(null) }
     var seenByReaders by remember { mutableStateOf<List<FfiMessageReader>?>(null) }
 
-    LaunchedEffect(uiState.selectedRoomId, turns.size) {
-        if (turns.isNotEmpty()) {
-            listState.scrollToItem(turns.lastIndex)
+    BackHandler(enabled = longPressedItem != null) {
+        longPressedItem = null
+    }
+
+    val newestItemId = uiState.timeline.lastOrNull()?.id
+    var lastScrolledRoomId by remember { mutableStateOf<String?>(null) }
+    var lastHandledSendNonce by remember { mutableLongStateOf(uiState.ownSendNonce) }
+
+    // Scroll to the true bottom sentinel ONLY on room switch, own send, or when already near bottom.
+    // Never yanks the user while reading older history.
+    LaunchedEffect(uiState.selectedRoomId, newestItemId, uiState.ownSendNonce) {
+        if (turns.isEmpty()) return@LaunchedEffect
+        val roomChanged = lastScrolledRoomId != uiState.selectedRoomId
+        val ownMessageSent = lastHandledSendNonce != uiState.ownSendNonce
+        val layoutInfo = listState.layoutInfo
+        val lastVisibleIndex = layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
+        val isNearBottom = layoutInfo.totalItemsCount <= 1 || lastVisibleIndex >= layoutInfo.totalItemsCount - 2
+
+        if (roomChanged || ownMessageSent || isNearBottom) {
+            listState.scrollToItem(turns.size)
         }
+        lastScrolledRoomId = uiState.selectedRoomId
+        lastHandledSendNonce = uiState.ownSendNonce
     }
 
     Box(
@@ -236,10 +264,17 @@ fun TimelinePane(
                 }
             }
         } else {
+            // On Compact phone (where bottom bar is hidden in pushed chat), clear BOTH
+            // system navigation bar and IME cleanly on targetSdk 35 edge-to-edge.
+            val insetsModifier = if (breakpoint.isCompact) {
+                Modifier.windowInsetsPadding(WindowInsets.navigationBars.union(WindowInsets.ime))
+            } else {
+                Modifier.imePadding()
+            }
             Column(
                 modifier = Modifier
                     .fillMaxSize()
-                    .imePadding(),
+                    .then(insetsModifier),
             ) {
                 // Timeline Header
                 TimelineHeader(
@@ -271,10 +306,7 @@ fun TimelinePane(
                 } else {
                     LazyColumn(
                         state = listState,
-                        contentPadding = PaddingValues(
-                            horizontal = ClarityLayout.timelineHorizontalPadding.dp,
-                            vertical = ClaritySpace.s16.dp,
-                        ),
+                        contentPadding = PaddingValues(vertical = ClaritySpace.s16.dp),
                         verticalArrangement = Arrangement.spacedBy(breakpoint.timelineTurnGap),
                         modifier = Modifier
                             .weight(1f)
@@ -291,6 +323,11 @@ fun TimelinePane(
                                 onLongPress = { item -> longPressedItem = item },
                                 onReactionClick = { item, emoji -> onToggleReaction(item, emoji) },
                             )
+                        }
+                        // Bottom sentinel item so scrollToItem(turns.size) always reveals the bottom
+                        // of the newest message even inside a tall multi-message turn.
+                        item(key = "timeline-bottom-anchor") {
+                            Spacer(Modifier.height(0.dp))
                         }
                     }
                 }
@@ -558,14 +595,19 @@ private fun TimelineTurnBlock(
     val type = ClarityTheme.typography
     val first = turn.items.first()
 
+    val outerGutter = ClarityLayout.timelineHorizontalPadding.dp
+    val ownBleed = ClarityLayout.timelineOwnPanelBleed.dp
+
     Column(
-        verticalArrangement = Arrangement.spacedBy(breakpoint.timelineTurnGap / 2),
+        verticalArrangement = Arrangement.spacedBy(breakpoint.timelineTurnGap),
         modifier = Modifier.fillMaxWidth(),
     ) {
         if (turn.startsNewDay) {
             Box(
                 contentAlignment = Alignment.Center,
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = outerGutter),
             ) {
                 Text(
                     text = formatDatePill(first.timestampMs),
@@ -581,9 +623,12 @@ private fun TimelineTurnBlock(
         }
 
         val panelShape = RoundedCornerShape(ClarityRadius.r10.dp)
+        // Own panel bleeds outward by `ownBleed` (8 dp) so own avatars and text align
+        // at the EXACT same x-coordinate (`20 dp` / `66 dp`) as peer turns.
         val panelModifier = if (turn.isOwn) {
             Modifier
                 .fillMaxWidth()
+                .padding(horizontal = (outerGutter - ownBleed).coerceAtLeast(0.dp))
                 .clip(panelShape)
                 .background(colors.surfaceOwn)
                 .then(
@@ -594,11 +639,13 @@ private fun TimelineTurnBlock(
                     },
                 )
                 .padding(
-                    horizontal = ClarityLayout.timelineOwnPanelBleed.dp,
+                    horizontal = ownBleed,
                     vertical = breakpoint.timelineOwnPanelPadding,
                 )
         } else {
-            Modifier.fillMaxWidth()
+            Modifier
+                .fillMaxWidth()
+                .padding(horizontal = outerGutter)
         }
 
         Column(
@@ -665,6 +712,12 @@ private fun TimelineMessageRow(
     val type = ClarityTheme.typography
     val haptic = LocalHapticFeedback.current
     val gestureScope = rememberCoroutineScope()
+    val touchSlopPx = LocalViewConfiguration.current.touchSlop
+    val density = LocalDensity.current
+    val swipeTriggerPx = remember(density) { with(density) { 56.dp.toPx() } }
+    val swipeMaxDragPx = remember(density) { with(density) { 96.dp.toPx() } }
+    val currentOnSwipeReply by rememberUpdatedState(onSwipeReply)
+    val currentOnLongPress by rememberUpdatedState(onLongPress)
 
     var isPressedForLongPress by remember { mutableStateOf(false) }
     var swipeOffsetPx by remember { mutableFloatStateOf(0f) }
@@ -698,7 +751,7 @@ private fun TimelineMessageRow(
                     delay(160L) // Total 240 ms hold
                     longPressTriggered = true
                     haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                    onLongPress()
+                    currentOnLongPress()
                 }
 
                 try {
@@ -712,11 +765,11 @@ private fun TimelineMessageRow(
                         totalDx += delta.x
                         totalDy += delta.y
 
-                        if (!horizontalLocked && (abs(totalDx) > 14f || abs(totalDy) > 14f)) {
+                        if (!horizontalLocked && (abs(totalDx) > touchSlopPx || abs(totalDy) > touchSlopPx)) {
                             longPressJob.cancel()
                             isPressedForLongPress = false
                             // Strictly horizontal swipe-left: never hijack vertical LazyColumn scroll
-                            if (totalDx < -14f && abs(totalDx) > abs(totalDy) * 1.4f) {
+                            if (totalDx < -touchSlopPx && abs(totalDx) > abs(totalDy) * 1.4f) {
                                 horizontalLocked = true
                             } else {
                                 break
@@ -725,21 +778,20 @@ private fun TimelineMessageRow(
 
                         if (horizontalLocked) {
                             change.consume()
-                            swipeOffsetPx = totalDx.coerceIn(-120f, 0f)
+                            swipeOffsetPx = totalDx.coerceIn(-swipeMaxDragPx, 0f)
                         }
                     }
                 } finally {
                     longPressJob.cancel()
                     isPressedForLongPress = false
-                    if (horizontalLocked && swipeOffsetPx <= -64f && !longPressTriggered) {
+                    if (horizontalLocked && swipeOffsetPx <= -swipeTriggerPx && !longPressTriggered) {
                         haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                        onSwipeReply()
+                        currentOnSwipeReply()
                     }
                     swipeOffsetPx = 0f
                 }
             }
         }
-        .padding(vertical = 2.dp, horizontal = 4.dp)
 
     Column(
         verticalArrangement = Arrangement.spacedBy(ClarityLayout.timelineParagraphGap.dp),
@@ -850,8 +902,8 @@ private fun QuoteReplyCard(
     val shape = RoundedCornerShape(ClarityRadius.r6.dp)
     Row(
         modifier = Modifier
-            .fillMaxWidth()
             .widthIn(max = 520.dp)
+            .fillMaxWidth()
             .height(IntrinsicSize.Min)
             .clip(shape)
             .background(colors.surfaceCanvas)
@@ -1085,8 +1137,8 @@ private fun TelegramLongPressOverlay(
         Column(
             verticalArrangement = Arrangement.spacedBy(10.dp),
             modifier = Modifier
-                .fillMaxWidth()
                 .widthIn(max = 560.dp)
+                .fillMaxWidth()
                 .clickable(enabled = false, onClick = {}),
         ) {
             // Quick Reaction Strip (6 emojis from Rust topReactionEmojis)

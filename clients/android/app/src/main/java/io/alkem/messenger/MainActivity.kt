@@ -22,6 +22,8 @@ class MainActivity : ComponentActivity() {
         enableEdgeToEdge()
 
         val app = application as AlkemioApplication
+        app.activityHolder.set(this)
+
         val demoScene = if (BuildConfig.DEBUG) intent?.getStringExtra(EXTRA_DEMO_SCENE) else null
         val demoAppearance = if (BuildConfig.DEBUG) {
             when (intent?.getStringExtra(EXTRA_DEMO_APPEARANCE)?.lowercase()) {
@@ -33,14 +35,19 @@ class MainActivity : ComponentActivity() {
             null
         }
 
+        // Leak-free factory: never captures `this@MainActivity` across configuration changes
         val factory = object : ViewModelProvider.Factory {
             @Suppress("UNCHECKED_CAST")
             override fun <T : ViewModel> create(modelClass: Class<T>): T {
                 return AlkemioStore(
                     dataDir = app.coreDataDir.absolutePath,
                     secureStore = app.secureStore,
-                    oauthAuthorizer = CustomTabsOAuthAuthorizer { this@MainActivity },
+                    oauthAuthorizer = CustomTabsOAuthAuthorizer(
+                        activityHolder = app.activityHolder,
+                        fallbackAppContext = app,
+                    ),
                     localPrefs = app.localPrefs,
+                    appShutdownScope = app.appScope,
                     demoScene = demoScene,
                     demoAppearance = demoAppearance,
                 ) as T
@@ -50,8 +57,10 @@ class MainActivity : ComponentActivity() {
         store = ViewModelProvider(this, factory)[AlkemioStore::class.java]
         handleOAuthIntentIfPresent(intent)
 
-        if (savedInstanceState == null && demoScene == null) {
-            store.bootstrap()
+        // Idempotent per ViewModel instance: handles cold launch AND process-death recreation
+        // (when savedInstanceState != null) without re-bootstrapping on rotation.
+        if (demoScene == null) {
+            store.bootstrapOnce()
         }
 
         setContent {
@@ -65,13 +74,16 @@ class MainActivity : ComponentActivity() {
         handleOAuthIntentIfPresent(intent)
     }
 
-    private fun handleOAuthIntentIfPresent(intent: Intent?) {
-        val data = intent?.data ?: return
+    internal fun handleOAuthIntentIfPresent(intent: Intent?): Boolean {
+        val data = intent?.data ?: return false
         if (data.scheme.equals(OAUTH_CALLBACK_SCHEME, ignoreCase = true) &&
             data.path == OAUTH_CALLBACK_PATH
         ) {
-            OAuthCallbackBus.deliverCallbackUri(data.toString())
+            // Clear intent data immediately so Activity recreation cannot replay an old callback URI
+            intent.data = null
+            return OAuthCallbackBus.deliverCallbackUri(data.toString())
         }
+        return false
     }
 
     companion object {

@@ -309,6 +309,51 @@ class AlkemioStoreTest {
     }
 
     @Test
+    fun bootstrapOnceIsIdempotentAndRecoversFreshViewModelAfterProcessDeath() = runTest(testDispatcher) {
+        var restoreCalls = 0
+        val gateway = FakeGateway(restoreResult = true)
+        val localPrefs = InMemoryLocalPreferencesStore()
+
+        // First ViewModel instance: calling bootstrapOnce() twice (e.g., rotation) only runs once
+        val store1 = AlkemioStore(
+            dataDir = "/tmp/test-data",
+            secureStore = FakeSecureStore(),
+            oauthAuthorizer = FakeOAuthAuthorizer(),
+            localPrefs = localPrefs,
+            clientFactory = { _, _ ->
+                restoreCalls += 1
+                gateway
+            },
+            ioDispatcher = testDispatcher,
+            appShutdownScope = this,
+        )
+        store1.bootstrapOnce()
+        store1.bootstrapOnce()
+        advanceUntilIdle()
+        assertEquals(SessionState.SignedIn, store1.uiState.value.sessionState)
+        assertEquals(1, restoreCalls)
+
+        // Fresh ViewModel after Android process death: bootstrapOnce() restores cleanly instead of sticking on Restoring
+        val store2 = AlkemioStore(
+            dataDir = "/tmp/test-data",
+            secureStore = FakeSecureStore(),
+            oauthAuthorizer = FakeOAuthAuthorizer(),
+            localPrefs = localPrefs,
+            clientFactory = { _, _ ->
+                restoreCalls += 1
+                gateway
+            },
+            ioDispatcher = testDispatcher,
+            appShutdownScope = this,
+        )
+        assertEquals(SessionState.Restoring, store2.uiState.value.sessionState)
+        store2.bootstrapOnce()
+        advanceUntilIdle()
+        assertEquals(SessionState.SignedIn, store2.uiState.value.sessionState)
+        assertEquals(2, restoreCalls)
+    }
+
+    @Test
     fun userFacingErrorExhaustiveAndJargonFree() {
         val errors: List<FfiException> = listOf(
             FfiException.InvalidArgument("bad matrix room"),
@@ -333,6 +378,10 @@ class AlkemioStoreTest {
         assertEquals(
             "Something went wrong. Try again.",
             UserFacingError.sanitizeBannerMessage("HTTP 503 <!doctype html>"),
+        )
+        assertEquals(
+            "Something went wrong. Try again.",
+            UserFacingError.sanitizeBannerMessage("Failed connecting to https://internal.alkem.io/graphql"),
         )
         assertEquals(
             "Unable to send right now.",
