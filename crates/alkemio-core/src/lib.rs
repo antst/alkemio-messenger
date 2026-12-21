@@ -996,6 +996,7 @@ impl Drop for RoomResetGuard {
 struct ActiveRuntime {
     session_id: Uuid,
     session_epoch: u64,
+    token_generation: u64,
     matrix: Arc<MatrixAdapter>,
     graphql: AlkemioGraphqlClient,
     collab_tokens: Arc<dyn TokenProvider>,
@@ -1575,6 +1576,13 @@ async fn revoke_matrix_grant(
         Err(TokenEndpointError::InvalidGrant) => {
             // Hydra explicitly returned HTTP 400 `error == "invalid_grant"`.
             return RevokeGrantOutcome::ConfirmedRevoked;
+        }
+        Err(TokenEndpointError::PreDispatchNetwork(msg)) => {
+            // Connection failed before any bytes reached Hydra; `rt` is guaranteed unspent,
+            // so restore it onto `state_lock` for the next retry.
+            let mut guard = state_lock.lock().await;
+            guard.refresh_token = Some(rt);
+            return RevokeGrantOutcome::Retryable(DomainError::Network(msg));
         }
         Err(TokenEndpointError::Other(err)) => {
             // Any non-`invalid_grant` rejection (`invalid_client`, 401/403, 5xx, transport)
@@ -2366,6 +2374,12 @@ impl MessengerEngine {
                 login_guard.mark_exchange_resolved();
                 return Err(TokenEndpointError::InvalidGrant.into_domain_error());
             }
+            Err(TokenEndpointError::PreDispatchNetwork(msg)) => {
+                // Connection failed before any HTTP request bytes reached Hydra, so no
+                // device grant could have been activated.
+                login_guard.mark_exchange_resolved();
+                return Err(DomainError::Network(msg));
+            }
             Err(TokenEndpointError::Other(err)) => {
                 return Err(err);
             }
@@ -2771,6 +2785,7 @@ impl MessengerEngine {
             let rt = Arc::new(ActiveRuntime {
                 session_id: Uuid::new_v4(),
                 session_epoch,
+                token_generation: generation,
                 matrix,
                 graphql,
                 collab_tokens: scoped_tokens,
@@ -3019,6 +3034,7 @@ impl MessengerEngine {
         let room_reset_lock = rt.room_reset_lock.clone();
         let room_reset_state = rt.room_reset_state.clone();
         let session_epoch = rt.session_epoch;
+        let token_generation = rt.token_generation;
         let reconcile_lock = self.reconcile_lock.clone();
         let recheck_lock = self.recheck_lock.clone();
         let edit_refresh_lock = self.edit_refresh_lock.clone();
@@ -3026,6 +3042,16 @@ impl MessengerEngine {
         let edit_refresh_notify = self.edit_refresh_notify.clone();
         let events = self.events.clone();
         let shut_down_sync = self.shut_down.clone();
+        let lifecycle_lock_exp = self.lifecycle_lock.clone();
+        let active_session_epoch_exp = self.active_session_epoch.clone();
+        let lifecycle_seq_exp = self.lifecycle_seq.clone();
+        let runtime_exp = self.runtime.clone();
+        let active_store_exp = self.active_store.clone();
+        let active_calls_exp = self.active_calls.clone();
+        let sync_worker_exp = self.sync_worker.clone();
+        let outbox_worker_exp = self.outbox_worker.clone();
+        let outbox_notify_exp = self.outbox_notify.clone();
+        let tokens_exp = self.tokens.clone();
 
         let mut sync_slot = self.sync_worker.write().await;
         if self.shut_down.load(Ordering::Acquire) {
@@ -3041,6 +3067,7 @@ impl MessengerEngine {
             }
             // Run room reconciliation in a dedicated child worker woken by `Notify` so
             // Sliding Sync ticks NEVER block waiting on `/messages` or `/event` HTTP calls.
+            let (child_stop_tx, child_stop_rx) = watch::channel(false);
             let recheck_notify = Arc::new(Notify::new());
             let reconcile_notify_bg = reconcile_notify.clone();
             let recheck_notify_from_rec = recheck_notify.clone();
@@ -3049,7 +3076,7 @@ impl MessengerEngine {
             let store_rec = store.clone();
             let reconcile_lock_rec = reconcile_lock.clone();
             let events_rec = events.clone();
-            let mut stop_rx_rec = stop_rx.clone();
+            let mut stop_rx_rec = child_stop_rx.clone();
             let reconciler_handle = tokio::spawn(async move {
                 const RECONCILE_RETRY_MIN_MS: u64 = 250;
                 const RECONCILE_RETRY_MAX_MS: u64 = 10_000;
@@ -3124,7 +3151,7 @@ impl MessengerEngine {
             let store_chk = store.clone();
             let recheck_lock_chk = recheck_lock.clone();
             let events_chk = events.clone();
-            let mut stop_rx_chk = stop_rx.clone();
+            let mut stop_rx_chk = child_stop_rx.clone();
             let recheck_handle = tokio::spawn(async move {
                 const RECHECK_RETRY_MIN_MS: u64 = 250;
                 const RECHECK_RETRY_MAX_MS: u64 = 10_000;
@@ -3191,7 +3218,7 @@ impl MessengerEngine {
             let store_edit = store.clone();
             let edit_lock_bg = edit_refresh_lock.clone();
             let events_edit = events.clone();
-            let mut stop_rx_edit = stop_rx.clone();
+            let mut stop_rx_edit = child_stop_rx;
             let edit_refresh_handle = tokio::spawn(async move {
                 const EDIT_RETRY_MIN_MS: u64 = 250;
                 const EDIT_RETRY_MAX_MS: u64 = 10_000;
@@ -3255,13 +3282,14 @@ impl MessengerEngine {
             edit_refresh_notify.notify_one();
 
             let events_status = events.clone();
+            let events_exp = events.clone();
             let reconcile_notify_cb = reconcile_notify.clone();
             let recheck_notify_cb = recheck_notify.clone();
             let edit_notify_cb = edit_refresh_notify.clone();
             let matrix_cb = matrix.clone();
             let room_reset_lock_cb = room_reset_lock.clone();
             let room_reset_state_cb = room_reset_state.clone();
-            matrix
+            let sync_exit = matrix
                 .run_sliding_sync_loop(
                     stop_rx,
                     move |status| {
@@ -3481,12 +3509,77 @@ impl MessengerEngine {
                 )
                 .await;
 
+            let _ = child_stop_tx.send(true);
             reconcile_notify.notify_waiters();
             recheck_notify.notify_waiters();
             edit_refresh_notify.notify_waiters();
             let _ = reconciler_handle.await;
             let _ = recheck_handle.await;
             let _ = edit_refresh_handle.await;
+
+            if let alkemio_matrix::SlidingSyncExit::SessionExpired(reason) = sync_exit {
+                warn!(
+                    session_epoch,
+                    reason = %reason,
+                    "sliding sync session expired; tearing down active session and notifying UI"
+                );
+                // Run expiry teardown in a detached task so this sync worker returns immediately
+                // and cannot deadlock against `stop_workers` or a concurrent `logout()`/`shutdown()`.
+                tokio::spawn(async move {
+                    let lifecycle_guard = lifecycle_lock_exp.lock().await;
+                    if shut_down_sync.load(Ordering::Acquire)
+                        || active_session_epoch_exp.load(Ordering::SeqCst) != session_epoch
+                    {
+                        return;
+                    }
+                    if let Err(err) = tokens_exp
+                        .clear_session_if_generation(token_generation)
+                        .await
+                    {
+                        warn!(
+                            error = %err,
+                            "best-effort Keychain clear on expired session failed"
+                        );
+                    }
+                    let (drained_calls, lc_seq) = {
+                        let mut rt_guard = runtime_exp.write().await;
+                        if active_session_epoch_exp.load(Ordering::SeqCst) != session_epoch {
+                            return;
+                        }
+                        active_session_epoch_exp.store(0, Ordering::SeqCst);
+                        let lc_seq = lifecycle_seq_exp.fetch_add(1, Ordering::SeqCst) + 1;
+                        if let Some(prev_rt) = rt_guard.take() {
+                            prev_rt.store.retire_lock_free();
+                            let _ = prev_rt.cancel_tx.send_replace(true);
+                        }
+                        let calls = active_calls_exp
+                            .write()
+                            .await
+                            .drain()
+                            .map(|(_, c)| c)
+                            .collect::<Vec<_>>();
+                        (calls, lc_seq)
+                    };
+                    if let Ok(mut guard) = active_store_exp.write() {
+                        *guard = None;
+                    }
+                    stop_workers(&sync_worker_exp, &outbox_worker_exp, &outbox_notify_exp).await;
+                    for mut call in drained_calls {
+                        if let Some(hb) = call.heartbeat.take() {
+                            let _ = hb.stop_tx.send(true);
+                            let _ = hb.join.await;
+                        }
+                    }
+                    drop(lifecycle_guard);
+                    let _ = events_exp.send_lifecycle_event(
+                        lc_seq,
+                        0,
+                        CoreEvent::SessionChanged {
+                            authenticated: false,
+                        },
+                    );
+                });
+            }
         });
 
         *sync_slot = Some(WorkerHandle { stop_tx, join });
@@ -15542,5 +15635,66 @@ mod tests {
             build_notification_body(None, Some("IMAGE"), Some("Design")),
             "Shared an image"
         );
+    }
+
+    #[tokio::test]
+    async fn start_sync_tears_down_expired_session_and_emits_session_changed_false() {
+        let dir = tempfile::tempdir().unwrap();
+        let secure_store = Arc::new(alkemio_auth::InMemorySecureStore::default());
+        let base = Url::parse("http://127.0.0.1:9").unwrap();
+        let engine = MessengerEngine::new(
+            EngineConfig::new(
+                base.clone(),
+                base.join("/graphql").unwrap(),
+                "alkem.io",
+                dir.path().to_path_buf(),
+                OidcConfig::default(),
+            ),
+            secure_store.clone(),
+        )
+        .unwrap();
+
+        let actor = ActorId(Uuid::new_v4());
+        let mut rx = engine.subscribe();
+        engine
+            .login_with_session(AuthSession {
+                homeserver_url: base.clone(),
+                graphql_url: base.join("/graphql").unwrap(),
+                server_name: "alkem.io".into(),
+                actor_id: actor,
+                matrix_user_id: format!("@{}:alkem.io", actor.0),
+                device_id: DeviceId("dev-expired-core".into()),
+                access_token: "expired-at".into(),
+                refresh_token: None,
+                expires_at_unix_secs: Some(1),
+            })
+            .await
+            .unwrap();
+
+        engine.start_sync().await.unwrap();
+
+        let saw_session_false = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                match rx.recv().await {
+                    Ok(CoreEvent::SessionChanged {
+                        authenticated: false,
+                    }) => return true,
+                    Ok(_) => continue,
+                    Err(_) => return false,
+                }
+            }
+        })
+        .await
+        .expect("timed out waiting for SessionChanged(false)");
+        assert!(saw_session_false);
+        assert!(
+            engine.tokens.current_session().await.is_none(),
+            "expired session must be cleared from TokenManager"
+        );
+        assert!(
+            engine.runtime.read().await.is_none(),
+            "expired session must clear active runtime"
+        );
+        engine.force_shutdown().await;
     }
 }

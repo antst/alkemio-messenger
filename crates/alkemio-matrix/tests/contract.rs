@@ -2431,3 +2431,69 @@ async fn read_markers_private_uses_m_read_private_without_public_m_read() {
     assert_eq!(pub_body["m.read"], codec.format_event(ev));
     assert!(pub_body.get("m.read.private").is_none());
 }
+
+struct UnauthenticatedTokenProvider;
+
+#[async_trait]
+impl TokenProvider for UnauthenticatedTokenProvider {
+    async fn access_token(&self) -> DomainResult<String> {
+        Err(DomainError::Unauthenticated("device revoked".into()))
+    }
+
+    async fn refresh_rejected(&self, _rejected_token: &str) -> DomainResult<String> {
+        Err(DomainError::Unauthenticated("invalid_grant".into()))
+    }
+}
+
+#[tokio::test]
+async fn sliding_sync_exits_session_expired_on_unauthenticated_token() {
+    let dir = tempfile::tempdir().unwrap();
+    let me = ActorId(Uuid::new_v4());
+    let base = Url::parse("http://127.0.0.1:9").unwrap();
+    let session = alkemio_domain::AuthSession {
+        homeserver_url: base.clone(),
+        graphql_url: base.join("/graphql").unwrap(),
+        server_name: "alkem.io".into(),
+        actor_id: me,
+        matrix_user_id: format!("@{}:alkem.io", me.0),
+        device_id: alkemio_domain::DeviceId("dev-expired".into()),
+        access_token: "expired".into(),
+        refresh_token: None,
+        expires_at_unix_secs: Some(1),
+    };
+    let adapter = alkemio_matrix::MatrixAdapter::connect(
+        &session,
+        dir.path(),
+        reqwest::Client::new(),
+        Arc::new(UnauthenticatedTokenProvider),
+    )
+    .await
+    .unwrap();
+
+    let (_stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+    let statuses = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let statuses_cb = statuses.clone();
+    let exit = adapter
+        .run_sliding_sync_loop(
+            stop_rx,
+            move |st| statuses_cb.lock().unwrap().push(st),
+            |_batch| async {},
+        )
+        .await;
+
+    assert_eq!(
+        exit,
+        alkemio_matrix::SlidingSyncExit::SessionExpired("device revoked".into())
+    );
+    let observed = statuses.lock().unwrap().clone();
+    assert!(
+        !observed
+            .iter()
+            .any(|s| matches!(s, alkemio_domain::SyncStatus::Backoff { .. })),
+        "unauthenticated sliding sync must not enter infinite Backoff: {observed:?}"
+    );
+    assert_eq!(
+        observed.last(),
+        Some(&alkemio_domain::SyncStatus::Disconnected)
+    );
+}

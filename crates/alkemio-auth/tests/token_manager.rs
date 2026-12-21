@@ -2966,3 +2966,105 @@ async fn restore_head_preserved_across_refresh_legacy_absent_target_and_concurre
         "writer lease must be released once blocked storage job finishes"
     );
 }
+
+#[tokio::test]
+async fn pre_dispatch_connect_error_preserves_refresh_token_and_recovers_when_online() {
+    // Bind an ephemeral port and immediately drop it so `reqwest` hits `ECONNREFUSED`
+    // (`is_connect() == true`) before any HTTP request bytes are sent.
+    let probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = probe.local_addr().unwrap();
+    drop(probe);
+
+    let base = Url::parse(&format!("http://{addr}")).unwrap();
+    let meta = alkemio_auth::AuthMetadata {
+        issuer: base.to_string(),
+        authorization_endpoint: base.join("/oauth2/auth").unwrap().to_string(),
+        token_endpoint: base.join("/oauth2/token").unwrap().to_string(),
+        revocation_endpoint: None,
+        registration_endpoint: None,
+        account_management_uri: None,
+    };
+
+    let secure_store = Arc::new(InMemorySecureStore::default());
+    let mgr = Arc::new(
+        TokenManager::new(
+            OidcClient::new(reqwest::Client::new()),
+            OidcConfig::default(),
+            secure_store.clone(),
+        )
+        .unwrap(),
+    );
+    let actor = ActorId(Uuid::new_v4());
+    let session_gen = mgr
+        .set_session_with_metadata(
+            AuthSession {
+                homeserver_url: base.clone(),
+                graphql_url: base.join("/graphql").unwrap(),
+                server_name: "alkem.io".into(),
+                actor_id: actor,
+                matrix_user_id: format!("@{}:alkem.io", actor.0),
+                device_id: DeviceId("dev-offline-wake".into()),
+                access_token: "expired-at".into(),
+                refresh_token: Some("rt-survives-offline".into()),
+                expires_at_unix_secs: Some(1),
+            },
+            Some(meta),
+        )
+        .await
+        .unwrap();
+    let provider = mgr.scoped_provider(session_gen);
+
+    // Offline / connect failure must surface `Network`, NOT `Unauthenticated`, and MUST restore
+    // `rt-survives-offline` in both RAM and `SecureStore` so the 14-day session survives.
+    let err = provider.access_token().await.unwrap_err();
+    assert!(
+        matches!(err, DomainError::Network(_)),
+        "expected Network error on connect failure, got {err:?}"
+    );
+    let stored = alkemio_auth::read_stored_session_record(&*secure_store)
+        .unwrap()
+        .expect("stored session must remain present");
+    assert_eq!(
+        stored.session.refresh_token.as_deref(),
+        Some("rt-survives-offline"),
+        "pre-dispatch connect failure must restore unspent refresh_token in SecureStore"
+    );
+
+    // Bring a mock OAuth token endpoint online on the same address; the next refresh succeeds!
+    let listener = TcpListener::bind(addr).await.unwrap();
+    let server = tokio::spawn(async move {
+        if let Ok((mut socket, _)) = listener.accept().await {
+            let mut buf = vec![0u8; 4096];
+            let n = socket.read(&mut buf).await.unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]);
+            assert!(
+                req.contains("refresh_token=rt-survives-offline"),
+                "expected restored refresh token in request: {req}"
+            );
+            let body = r#"{"access_token":"fresh-at-after-wake","token_type":"Bearer","expires_in":600,"refresh_token":"rt-rotated-2"}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = socket.write_all(resp.as_bytes()).await;
+        }
+    });
+
+    let recovered_at = provider.access_token().await.unwrap();
+    assert_eq!(recovered_at, "fresh-at-after-wake");
+    let after = alkemio_auth::read_stored_session_record(&*secure_store)
+        .unwrap()
+        .unwrap();
+    assert_eq!(after.session.refresh_token.as_deref(), Some("rt-rotated-2"));
+
+    // Verify generation-fenced clear refuses mismatched generation and clears matching generation.
+    assert!(
+        !mgr.clear_session_if_generation(session_gen + 99)
+            .await
+            .unwrap()
+    );
+    assert!(mgr.current_session().await.is_some());
+    assert!(mgr.clear_session_if_generation(session_gen).await.unwrap());
+    assert!(mgr.current_session().await.is_none());
+    server.abort();
+}

@@ -6897,7 +6897,7 @@ async fn shutdown_cancel_preserves_revocations_401_refreshes_grant_and_force_shu
                     )
                 } else if method == "POST" && path == "/oauth2/token" {
                     if tok_pause.load(Ordering::SeqCst) {
-                        tok_started.notify_waiters();
+                        tok_started.notify_one();
                         tok_release.notified().await;
                     }
                     if raw.contains("grant_type=refresh_token") {
@@ -6921,7 +6921,7 @@ async fn shutdown_cancel_preserves_revocations_401_refreshes_grant_and_force_shu
                     match lo_mode.load(Ordering::SeqCst) {
                         0 => (503, r#"{"errcode":"M_UNKNOWN"}"#.to_string()),
                         1 => {
-                            lo_stalled.notify_waiters();
+                            lo_stalled.notify_one();
                             lo_release.notified().await;
                             (503, r#"{"errcode":"M_UNKNOWN"}"#.to_string())
                         }
@@ -6973,7 +6973,7 @@ async fn shutdown_cancel_preserves_revocations_401_refreshes_grant_and_force_shu
     let e1_shut = engine1.clone();
     let shut_first = tokio::spawn(async move { e1_shut.shutdown().await });
     tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-    token_release.notify_waiters();
+    token_release.notify_one();
     assert!(matches!(
         shut_first.await.unwrap(),
         Err(DomainError::Unavailable(_))
@@ -6996,7 +6996,7 @@ async fn shutdown_cancel_preserves_revocations_401_refreshes_grant_and_force_shu
     let e1_coalesced = engine1.clone();
     let coalesced = tokio::spawn(async move { e1_coalesced.shutdown().await });
     tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-    logout_release.notify_waiters();
+    logout_release.notify_one();
     assert!(matches!(
         coalesced.await.unwrap(),
         Err(DomainError::Unavailable(_))
@@ -7040,7 +7040,7 @@ async fn shutdown_cancel_preserves_revocations_401_refreshes_grant_and_force_shu
     token_started.notified().await;
     cancel_login.abort();
     let _ = cancel_login.await;
-    token_release.notify_waiters();
+    token_release.notify_one();
     assert!(matches!(
         engine2.shutdown().await,
         Err(DomainError::Network(_))

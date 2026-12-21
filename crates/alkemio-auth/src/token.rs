@@ -749,10 +749,33 @@ impl TokenManager {
         Ok(())
     }
 
+    /// Clears the active session from RAM and `SecureStore` ONLY if the manager's current
+    /// generation still equals `expected_gen`. Returns `Ok(true)` if cleared, `Ok(false)` if
+    /// another login/logout already superseded `expected_gen`.
+    pub async fn clear_session_if_generation(&self, expected_gen: u64) -> DomainResult<bool> {
+        match self
+            .displace_session_inner(None, "session expired", Some(expected_gen))
+            .await
+        {
+            Ok((_, displaced)) => Ok(displaced.is_some()),
+            Err(err) => Err(err.error),
+        }
+    }
+
     async fn displace_session(
         &self,
         replacement: Option<(AuthSession, Option<AuthMetadata>)>,
         cancel_reason: &str,
+    ) -> Result<(u64, Option<(AuthSession, Arc<LogoutTokenProvider>)>), ReplaceSessionError> {
+        self.displace_session_inner(replacement, cancel_reason, None)
+            .await
+    }
+
+    async fn displace_session_inner(
+        &self,
+        replacement: Option<(AuthSession, Option<AuthMetadata>)>,
+        cancel_reason: &str,
+        expected_gen: Option<u64>,
     ) -> Result<(u64, Option<(AuthSession, Arc<LogoutTokenProvider>)>), ReplaceSessionError> {
         let (new_gen, prev_session, prev_meta, inflight_raw) = {
             let _admission = self.inner.admission.lock().await;
@@ -769,6 +792,11 @@ impl TokenManager {
                     return Err(
                         DomainError::Unavailable("token manager is shut down".into()).into(),
                     );
+                }
+                if let Some(g) = expected_gen
+                    && st.generation != g
+                {
+                    return Ok((st.generation, None, None, None));
                 }
                 // Resolve any outstanding `RestoreHead` rollback BEFORE mutating storage.
                 if st.persistence.is_restore_head() {
@@ -1897,12 +1925,45 @@ async fn run_detached_refresh(
     // Step D: Submit single-use refresh token to Hydra outside locks.
     let refresh_res = inner
         .oidc
-        .refresh(&metadata, &inner.config, &submitted_rt)
+        .refresh_typed(&metadata, &inner.config, &submitted_rt)
         .await;
 
     let rotated = match refresh_res {
         Ok(r) => r,
-        Err(err) => {
+        Err(crate::oidc::TokenEndpointError::PreDispatchNetwork(msg)) => {
+            // Connection failed before any HTTP request bytes were transmitted to Hydra
+            // (offline / DNS / refused / TLS handshake failure). The single-use refresh
+            // token is guaranteed unspent, so restore it to RAM and Keychain so waking up
+            // offline (e.g. iOS background wake) never destroys a 14-day session.
+            let rt_restore = submitted_rt.clone();
+            let meta_restore = metadata.clone();
+            let client_id_restore = inner.config.client_id.clone();
+            let _ = run_store_op_holding_state(inner.clone(), move |st, store| {
+                if st.generation != expected_gen
+                    || st.inflight_refresh.as_ref().map(|f| f.flight_id) != Some(flight_id)
+                {
+                    return Ok(());
+                }
+                st.inflight_refresh = None;
+                if let Some(ref mut session) = st.session {
+                    session.refresh_token = Some(rt_restore);
+                }
+                st.metadata = Some(meta_restore);
+                let _ = write_active_slot_in_state(store, st, &client_id_restore);
+                Ok(())
+            })
+            .await;
+            let err = DomainError::Network(msg);
+            return (
+                Err(err),
+                RawRefreshOutcome::NotDispatched {
+                    refresh_token: submitted_rt,
+                    metadata: Some(metadata),
+                },
+            );
+        }
+        Err(other) => {
+            let err = other.into_domain_error();
             let mut st = inner.state.lock().await;
             if st.generation == expected_gen
                 && st.inflight_refresh.as_ref().map(|f| f.flight_id) == Some(flight_id)

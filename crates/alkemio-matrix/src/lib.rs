@@ -160,6 +160,17 @@ pub struct MatrixAdapter {
     pending_chat_folders_account_data: Arc<AsyncMutex<Option<Value>>>,
 }
 
+/// Terminal exit reason of [`MatrixAdapter::run_sliding_sync_loop`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SlidingSyncExit {
+    /// Sync stopped cleanly via its shutdown watch channel.
+    Shutdown,
+    /// Access token or refresh token was terminally rejected (`DomainError::Unauthenticated`),
+    /// e.g. revoked device or `invalid_grant`; callers must surface re-authentication instead
+    /// of silently looping forever in `SyncStatus::Backoff`.
+    SessionExpired(String),
+}
+
 impl MatrixAdapter {
     /// Validates the session identifiers and opens/verifies the SQLite Matrix store
     /// BEFORE mutating credentials or stopping an existing session's workers.
@@ -793,7 +804,8 @@ impl MatrixAdapter {
         mut shutdown: watch::Receiver<bool>,
         on_status: FStatus,
         on_update: FUpdate,
-    ) where
+    ) -> SlidingSyncExit
+    where
         FStatus: Fn(SyncStatus) + Send + Sync,
         FUpdate: Fn(SyncUpdateBatch) -> Fut + Send + Sync,
         Fut: Future<Output = ()> + Send,
@@ -803,13 +815,18 @@ impl MatrixAdapter {
         loop {
             if *shutdown.borrow() {
                 on_status(SyncStatus::Disconnected);
-                return;
+                return SlidingSyncExit::Shutdown;
             }
 
             on_status(SyncStatus::Connecting);
             let active_token = tokio::select! {
                 res = self.tokens.access_token() => match res {
                     Ok(t) => t,
+                    Err(DomainError::Unauthenticated(msg)) => {
+                        warn!(error = %msg, "sliding sync access token unauthenticated; stopping sync loop");
+                        on_status(SyncStatus::Disconnected);
+                        return SlidingSyncExit::SessionExpired(msg);
+                    }
                     Err(err) => {
                         warn!(error = %err, backoff_ms, "sliding sync token acquisition failed");
                         on_status(SyncStatus::Backoff {
@@ -817,7 +834,7 @@ impl MatrixAdapter {
                         });
                         if wait_or_shutdown(&mut shutdown, backoff_ms).await {
                             on_status(SyncStatus::Disconnected);
-                            return;
+                            return SlidingSyncExit::Shutdown;
                         }
                         backoff_ms = (backoff_ms * 2).min(30_000);
                         continue;
@@ -826,7 +843,7 @@ impl MatrixAdapter {
                 changed = shutdown.changed() => {
                     if changed.is_err() || *shutdown.borrow() {
                         on_status(SyncStatus::Disconnected);
-                        return;
+                        return SlidingSyncExit::Shutdown;
                     }
                     continue;
                 }
@@ -836,6 +853,11 @@ impl MatrixAdapter {
             let client = tokio::select! {
                 res = self.build_sdk_client(&active_token) => match res {
                     Ok(c) => c,
+                    Err(DomainError::Unauthenticated(msg)) => {
+                        warn!(error = %msg, "sliding sync client restore unauthenticated; stopping sync loop");
+                        on_status(SyncStatus::Disconnected);
+                        return SlidingSyncExit::SessionExpired(msg);
+                    }
                     Err(err) => {
                         warn!(error = %err, backoff_ms, "sliding sync client init failed");
                         on_status(SyncStatus::Backoff {
@@ -843,7 +865,7 @@ impl MatrixAdapter {
                         });
                         if wait_or_shutdown(&mut shutdown, backoff_ms).await {
                             on_status(SyncStatus::Disconnected);
-                            return;
+                            return SlidingSyncExit::Shutdown;
                         }
                         backoff_ms = (backoff_ms * 2).min(30_000);
                         continue;
@@ -852,7 +874,7 @@ impl MatrixAdapter {
                 changed = shutdown.changed() => {
                     if changed.is_err() || *shutdown.borrow() {
                         on_status(SyncStatus::Disconnected);
-                        return;
+                        return SlidingSyncExit::Shutdown;
                     }
                     continue;
                 }
@@ -871,7 +893,7 @@ impl MatrixAdapter {
                         });
                         if wait_or_shutdown(&mut shutdown, backoff_ms).await {
                             on_status(SyncStatus::Disconnected);
-                            return;
+                            return SlidingSyncExit::Shutdown;
                         }
                         backoff_ms = (backoff_ms * 2).min(30_000);
                         continue;
@@ -881,7 +903,7 @@ impl MatrixAdapter {
                     if changed.is_err() || *shutdown.borrow() {
                         drop(client);
                         on_status(SyncStatus::Disconnected);
-                        return;
+                        return SlidingSyncExit::Shutdown;
                     }
                     drop(client);
                     continue;
@@ -918,7 +940,7 @@ impl MatrixAdapter {
                         changed = shutdown.changed() => {
                             if changed.is_err() || *shutdown.borrow() {
                                 on_status(SyncStatus::Disconnected);
-                                return;
+                                return SlidingSyncExit::Shutdown;
                             }
                         }
                         next = stream.next() => {
@@ -1131,7 +1153,7 @@ impl MatrixAdapter {
                                     .await;
                                     if *shutdown.borrow() {
                                         on_status(SyncStatus::Disconnected);
-                                        return;
+                                        return SlidingSyncExit::Shutdown;
                                     }
                                 }
                                 Some(Err(err)) => {
@@ -1160,6 +1182,11 @@ impl MatrixAdapter {
                             backoff_ms = 1_000;
                             continue;
                         }
+                        Err(DomainError::Unauthenticated(msg)) => {
+                            warn!(error = %msg, "sliding sync token refresh unauthenticated; stopping sync loop");
+                            on_status(SyncStatus::Disconnected);
+                            return SlidingSyncExit::SessionExpired(msg);
+                        }
                         Err(err) => {
                             warn!(error = %err, "sliding sync token refresh failed");
                         }
@@ -1167,7 +1194,7 @@ impl MatrixAdapter {
                     changed = shutdown.changed() => {
                         if changed.is_err() || *shutdown.borrow() {
                             on_status(SyncStatus::Disconnected);
-                            return;
+                            return SlidingSyncExit::Shutdown;
                         }
                     }
                 }
@@ -1178,7 +1205,7 @@ impl MatrixAdapter {
             });
             if wait_or_shutdown(&mut shutdown, backoff_ms).await {
                 on_status(SyncStatus::Disconnected);
-                return;
+                return SlidingSyncExit::Shutdown;
             }
             backoff_ms = (backoff_ms * 2).min(30_000);
         }

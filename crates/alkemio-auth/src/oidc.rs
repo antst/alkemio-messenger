@@ -62,13 +62,20 @@ pub struct TokenResponse {
 /// Typed classification of OAuth 2.0 token endpoint failures.
 ///
 /// Only an HTTP `400` response whose parsed JSON body carries `"error": "invalid_grant"`
-/// maps to [`Self::InvalidGrant`]. All other rejections (`invalid_client`, 401/403, 5xx,
-/// malformed JSON, transport errors) map to [`Self::Other`].
+/// maps to [`Self::InvalidGrant`]. A transport failure where TCP/DNS/TLS connection never
+/// succeeded (`reqwest::Error::is_connect()`) maps to [`Self::PreDispatchNetwork`] so
+/// `TokenManager` can safely restore the unspent single-use refresh token. All other
+/// rejections (`invalid_client`, 401/403, 5xx, malformed JSON, post-connect timeouts) map
+/// to [`Self::Other`].
 #[derive(Debug, Clone)]
 pub enum TokenEndpointError {
     /// Confirmed HTTP 400 with parsed OAuth JSON `error == "invalid_grant"`.
     InvalidGrant,
-    /// Any other token endpoint error; does NOT prove `invalid_grant`.
+    /// Connection failed before any HTTP request bytes reached the token endpoint
+    /// (offline, DNS failure, refused connection, TLS handshake failure).
+    PreDispatchNetwork(String),
+    /// Any other token endpoint error; does NOT prove `invalid_grant`, and does NOT prove
+    /// the request was never delivered to the server.
     Other(DomainError),
 }
 
@@ -78,6 +85,7 @@ impl TokenEndpointError {
             Self::InvalidGrant => {
                 DomainError::Unauthenticated("OAuth grant rejected (invalid_grant)".into())
             }
+            Self::PreDispatchNetwork(msg) => DomainError::Network(msg),
             Self::Other(err) => err,
         }
     }
@@ -248,9 +256,15 @@ impl OidcClient {
             .send()
             .await
             .map_err(|e| {
-                TokenEndpointError::Other(DomainError::Network(format!(
-                    "token endpoint error: {e}"
-                )))
+                if e.is_connect() {
+                    TokenEndpointError::PreDispatchNetwork(format!(
+                        "token endpoint connect error: {e}"
+                    ))
+                } else {
+                    TokenEndpointError::Other(DomainError::Network(format!(
+                        "token endpoint error: {e}"
+                    )))
+                }
             })?;
 
         let status = resp.status();

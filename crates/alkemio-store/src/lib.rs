@@ -1461,6 +1461,23 @@ impl LocalStore {
                 merged.unread_count = 0;
                 merged.highlight_count = 0;
             }
+            // If another device strictly advanced `m.fully_read` to cover the latest message and
+            // server unread is 0, auto-clear any stale local `is_marked_unread` flag (without
+            // clearing manual "Mark as Unread" when `m.fully_read` did not advance).
+            let prev_fully_read = existing.and_then(|e| e.summary.fully_read_event_id);
+            if merged.is_marked_unread
+                && merged.unread_count == 0
+                && let Some(fr_id) = merged.fully_read_event_id
+                && merged.fully_read_event_id != prev_fully_read
+                && receipt_covers_latest(
+                    fr_id,
+                    merged.fully_read_up_to_ts_ms,
+                    merged.last_message_id,
+                    merged.last_message_ts_ms,
+                )
+            {
+                merged.is_marked_unread = false;
+            }
             if let Some(last_id) = merged.last_message_id
                 && is_event_redacted_on(&tx, &room_key, &last_id.0.to_string())?
             {
@@ -9221,10 +9238,26 @@ fn resolve_pending_receipts_on(conn: &Connection, room_id: RoomId) -> DomainResu
         }
     }
 
+    let prev_is_marked_unread = room.is_marked_unread;
+    if room.is_marked_unread
+        && room.unread_count == 0
+        && let Some(fr_id) = room.fully_read_event_id
+        && room.fully_read_event_id != prev_fully_read
+        && receipt_covers_latest(
+            fr_id,
+            room.fully_read_up_to_ts_ms,
+            room.last_message_id,
+            room.last_message_ts_ms,
+        )
+    {
+        room.is_marked_unread = false;
+    }
+
     let summary_changed = room.fully_read_event_id != prev_fully_read
         || room.fully_read_up_to_ts_ms != prev_fully_read_ts
         || room.unread_count != prev_unread
         || room.highlight_count != prev_highlight
+        || room.is_marked_unread != prev_is_marked_unread
         || room.peer_read_event_id != prev_peer_event
         || room.peer_read_up_to_ts_ms != prev_peer_ts;
     if !summary_changed && local_read_receipt_ts_ms == prev_local_read_ts {
@@ -9232,9 +9265,10 @@ fn resolve_pending_receipts_on(conn: &Connection, room_id: RoomId) -> DomainResu
     }
     let updated_json = serde_json::to_string(&room).map_err(ser_err)?;
     conn.execute(
-        "UPDATE rooms SET unread_count = ?1, local_read_receipt_ts_ms = ?2, summary_json = ?3, updated_at_ms = ?4 WHERE id = ?5",
+        "UPDATE rooms SET unread_count = ?1, is_marked_unread = ?2, local_read_receipt_ts_ms = ?3, summary_json = ?4, updated_at_ms = ?5 WHERE id = ?6",
         params![
             room.unread_count as i64,
+            room.is_marked_unread as i64,
             local_read_receipt_ts_ms,
             updated_json,
             now_ms(),
@@ -17471,6 +17505,91 @@ mod tests {
         assert_eq!(
             preview.snippet,
             "Together, exchanging ideas, and driving collective progress."
+        );
+    }
+
+    #[test]
+    fn cross_device_fully_read_advance_clears_local_marked_unread_without_clearing_static_manual_mark()
+     {
+        let dir = tempfile::tempdir().unwrap();
+        let store = LocalStore::open(dir.path(), 1_000_000).unwrap();
+        let room_id = RoomId(Uuid::new_v4());
+        let m1 = MessageId(Uuid::new_v4());
+        let m2 = MessageId(Uuid::new_v4());
+        let m3 = MessageId(Uuid::new_v4());
+
+        let mut base = sample_room(room_id.0, RoomKind::Direct, false, 1_000, 0);
+        base.last_message_id = Some(m1);
+        base.last_message_ts_ms = Some(1_000);
+        base.fully_read_event_id = Some(m1);
+        base.fully_read_up_to_ts_ms = Some(1_000);
+        base.unread_count = 0;
+        store.sync_rooms(&[base.clone()]).unwrap();
+        let mut item1 = sample_sent(room_id, m1, "first");
+        item1.timestamp_ms = 1_000;
+        store.upsert_message(&item1).unwrap();
+
+        // Manual "Mark as Unread" on an already-read room must survive repeated sync ticks
+        // when `m.fully_read` does NOT advance.
+        store.set_room_marked_unread(room_id, true).unwrap();
+        store.sync_rooms(&[base.clone()]).unwrap();
+        let after_static = store
+            .list_conversations(&ChatFilter::All, false)
+            .unwrap()
+            .into_iter()
+            .find(|r| r.id == room_id)
+            .unwrap();
+        assert!(
+            after_static.is_marked_unread,
+            "manual mark-unread must persist when m.fully_read has not advanced"
+        );
+
+        // When another device reads a newer message `m2` (cached locally), advancing
+        // `m.fully_read` to cover `last_message_ts_ms` with `unread_count == 0` auto-clears
+        // the stale local `is_marked_unread` flag.
+        let mut item2 = sample_sent(room_id, m2, "second");
+        item2.timestamp_ms = 2_000;
+        store.upsert_message(&item2).unwrap();
+        let mut read_m2 = base.clone();
+        read_m2.last_message_id = Some(m2);
+        read_m2.last_message_ts_ms = Some(2_000);
+        read_m2.fully_read_event_id = Some(m2);
+        read_m2.fully_read_up_to_ts_ms = None;
+        read_m2.unread_count = 0;
+        store.sync_rooms(&[read_m2]).unwrap();
+        let after_advance = store
+            .list_conversations(&ChatFilter::All, false)
+            .unwrap()
+            .into_iter()
+            .find(|r| r.id == room_id)
+            .unwrap();
+        assert!(
+            !after_advance.is_marked_unread,
+            "cross-device m.fully_read advance covering latest message must clear local is_marked_unread"
+        );
+
+        // Same auto-clear works via deferred `resolve_pending_receipts` when `m3` hydrates later.
+        store.set_room_marked_unread(room_id, true).unwrap();
+        let mut read_m3_uncached = base.clone();
+        read_m3_uncached.last_message_id = Some(m3);
+        read_m3_uncached.last_message_ts_ms = Some(3_000);
+        read_m3_uncached.fully_read_event_id = Some(m3);
+        read_m3_uncached.fully_read_up_to_ts_ms = None;
+        read_m3_uncached.unread_count = 0;
+        store.sync_rooms(&[read_m3_uncached]).unwrap();
+        let mut item3 = sample_sent(room_id, m3, "third");
+        item3.timestamp_ms = 3_000;
+        store.upsert_messages_batch(&[item3]).unwrap();
+        let after_deferred = store
+            .list_conversations(&ChatFilter::All, false)
+            .unwrap()
+            .into_iter()
+            .find(|r| r.id == room_id)
+            .unwrap();
+        assert_eq!(after_deferred.fully_read_event_id, Some(m3));
+        assert!(
+            !after_deferred.is_marked_unread,
+            "deferred cross-device m.fully_read resolution must clear local is_marked_unread"
         );
     }
 }
