@@ -39,8 +39,8 @@ import io.alkem.messenger.design.ClarityTheme
 import io.alkem.messenger.ui.timeline.LocalImageDecodePolicy
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
-import java.util.Collections
 import uniffi.alkemio_ffi.BoardDrawItem
 import uniffi.alkemio_ffi.BoardFrameInfo
 import uniffi.alkemio_ffi.BoardLayer
@@ -199,26 +199,25 @@ fun WhiteboardCanvas(
 
     val decodedCache = remember { LruCache<DecodedItemKey, List<AkdlOp>>(2048) }
     val tileCache = remember { LruCache<TilePatternKey, CachedTileShader>(64) }
-    val assetBitmapCache = remember {
+    val imageCoordinator = remember {
         // Standard Android LruCache heap-fraction sizing (1/8 of JVM maxMemory in KiB)
         val cacheSizeKb = ((Runtime.getRuntime().maxMemory() / 1024L) / 8L)
             .toInt()
             .coerceIn(4 * 1024, 128 * 1024)
-        object : LruCache<String, Bitmap>(cacheSizeKb) {
-            override fun sizeOf(key: String, value: Bitmap): Int =
-                (value.allocationByteCount / 1024).coerceAtLeast(1)
-        }
+        BoardImageDecodeCoordinator<Bitmap>(
+            maxSizeKb = cacheSizeKb,
+            sizeOfKb = { bmp -> (bmp.allocationByteCount / 1024).coerceAtLeast(1) },
+        )
     }
     var assetBitmapVersion by remember { mutableIntStateOf(0) }
-    val pendingDecodeIds = remember { Collections.synchronizedSet(LinkedHashSet<String>()) }
-    val failedDecodePaths = remember { Collections.synchronizedMap(HashMap<String, String>()) }
     val decodeTrigger = remember { Channel<Unit>(Channel.CONFLATED) }
 
-    // Enqueue newly resolved board image assets for off-main-thread decode
+    // Reset eviction guard & enqueue newly resolved board image assets
     LaunchedEffect(resolvedAssetPaths) {
+        imageCoordinator.resetEvictionGuard()
         var queued = false
-        for (fileId in resolvedAssetPaths.keys) {
-            if (assetBitmapCache.get(fileId) == null && pendingDecodeIds.add(fileId)) {
+        for ((fileId, path) in resolvedAssetPaths) {
+            if (imageCoordinator.requestDecodeIfNeeded(fileId, path)) {
                 queued = true
             }
         }
@@ -227,34 +226,38 @@ fun WhiteboardCanvas(
         }
     }
 
-    // Single background decode worker handling both initial loads and evicted visible image re-decodes
+    // After camera settles on a new viewport, allow previously evicted visible images one fresh decode pass
+    LaunchedEffect(camera) {
+        delay(60L)
+        if (imageCoordinator.resetEvictionGuard()) {
+            assetBitmapVersion += 1
+        }
+    }
+
+    // Single background decode worker handling initial loads and bounded on-demand re-decodes
     LaunchedEffect(Unit) {
         for (signal in decodeTrigger) {
             if (signal == Unit) {
                 while (true) {
-                    val batch = synchronized(pendingDecodeIds) {
-                        if (pendingDecodeIds.isEmpty()) {
-                            emptyList()
-                        } else {
-                            pendingDecodeIds.toList().also { pendingDecodeIds.clear() }
-                        }
-                    }
+                    val batch = imageCoordinator.drainPendingBatch()
                     if (batch.isEmpty()) break
                     var decodedAny = false
                     for (fileId in batch) {
                         val path = latestResolvedPaths[fileId] ?: continue
-                        if (assetBitmapCache.get(fileId) != null) continue
-                        if (failedDecodePaths[fileId] == path) continue
+                        if (!imageCoordinator.shouldDecodeNow(fileId, path)) continue
                         val bmp = if (LocalImageDecodePolicy.allowSynchronousDecodeForTests) {
-                            decodeBoardBitmapBounded(path)
+                            decodeBoardBitmapBounded(path, maxByteBudget = imageCoordinator.maxSingleItemBytes)
                         } else {
-                            withContext(Dispatchers.IO) { decodeBoardBitmapBounded(path) }
+                            withContext(Dispatchers.IO) {
+                                decodeBoardBitmapBounded(path, maxByteBudget = imageCoordinator.maxSingleItemBytes)
+                            }
                         }
                         if (bmp != null) {
-                            assetBitmapCache.put(fileId, bmp)
-                            decodedAny = true
+                            if (imageCoordinator.put(fileId, bmp)) {
+                                decodedAny = true
+                            }
                         } else {
-                            failedDecodePaths[fileId] = path
+                            imageCoordinator.markDecodeFailed(fileId, path)
                         }
                     }
                     if (decodedAny) {
@@ -335,13 +338,10 @@ fun WhiteboardCanvas(
                         order = order,
                         frames = frames,
                         overlay = overlay,
-                        bitmaps = assetBitmapCache,
+                        bitmaps = imageCoordinator,
                         onImageCacheMiss = { fileId ->
                             val path = latestResolvedPaths[fileId]
-                            if (path != null &&
-                                failedDecodePaths[fileId] != path &&
-                                pendingDecodeIds.add(fileId)
-                            ) {
+                            if (path != null && imageCoordinator.requestDecodeIfNeeded(fileId, path)) {
                                 decodeTrigger.trySend(Unit)
                             }
                         },
@@ -387,7 +387,7 @@ private class BoardNativeRenderer(
         order: List<String>,
         frames: List<BoardFrameInfo>,
         overlay: BoardOverlay?,
-        bitmaps: LruCache<String, Bitmap>,
+        bitmaps: BoardImageDecodeCoordinator<Bitmap>,
         onImageCacheMiss: (String) -> Unit,
         reactions: List<BoardFloatingReaction>,
         surfaceRaisedArgb: Int,
@@ -521,7 +521,7 @@ private class BoardNativeRenderer(
         canvas: AndroidCanvas,
         item: BoardDrawItem,
         cameraZoom: Double,
-        bitmaps: LruCache<String, Bitmap>,
+        bitmaps: BoardImageDecodeCoordinator<Bitmap>,
         onImageCacheMiss: (String) -> Unit,
         surfaceRaisedArgb: Int,
         separatorArgb: Int,
@@ -1099,13 +1099,110 @@ internal fun bestContrastTextArgb(bgArgb: Int): Int {
 
 private fun isLightArgb(argb: Int): Boolean = relativeLuminance(argb) > 0.35
 
-private fun decodeBoardBitmapBounded(path: String, maxDimension: Int = 2048): Bitmap? = runCatching {
+/**
+ * Bounded byte-budget LRU coordinator for board images with a per-viewport eviction guard
+ * (`evictedInPass`) that mathematically prevents perpetual re-decode/placeholder flicker
+ * when visible images exceed cache capacity.
+ */
+internal class BoardImageDecodeCoordinator<T : Any>(
+    val maxSizeKb: Int,
+    private val sizeOfKb: (T) -> Int,
+) {
+    private val lock = Any()
+    private val cache = LinkedHashMap<String, T>(16, 0.75f, true)
+    private var currentSizeKb: Int = 0
+    private val pendingDecodeIds = LinkedHashSet<String>()
+    private val evictedInPass = HashSet<String>()
+    private val failedDecodePaths = HashMap<String, String>()
+
+    /** Caps any single decoded bitmap to `<= cacheMaxBytes / 4` so it can never self-evict. */
+    val maxSingleItemBytes: Long = (maxSizeKb.toLong() * 1024L / 4L).coerceAtLeast(64L * 1024L)
+
+    fun get(fileId: String): T? = synchronized(lock) { cache[fileId] }
+
+    fun requestDecodeIfNeeded(fileId: String, path: String): Boolean = synchronized(lock) {
+        if (cache.containsKey(fileId)) return false
+        if (evictedInPass.contains(fileId)) return false
+        if (failedDecodePaths[fileId] == path) return false
+        pendingDecodeIds.add(fileId)
+    }
+
+    fun drainPendingBatch(): List<String> = synchronized(lock) {
+        if (pendingDecodeIds.isEmpty()) return emptyList()
+        val batch = pendingDecodeIds.toList()
+        pendingDecodeIds.clear()
+        batch
+    }
+
+    fun shouldDecodeNow(fileId: String, path: String): Boolean = synchronized(lock) {
+        !cache.containsKey(fileId) &&
+            !evictedInPass.contains(fileId) &&
+            failedDecodePaths[fileId] != path
+    }
+
+    fun put(fileId: String, value: T): Boolean = synchronized(lock) {
+        val itemKb = sizeOfKb(value).coerceAtLeast(1)
+        if (itemKb > maxSizeKb) {
+            // Single entry exceeds entire cache budget: do not thrash; mark evicted for this pass
+            evictedInPass.add(fileId)
+            return false
+        }
+        cache.remove(fileId)?.let { prev ->
+            currentSizeKb -= sizeOfKb(prev).coerceAtLeast(1)
+        }
+        cache[fileId] = value
+        currentSizeKb += itemKb
+        val it = cache.entries.iterator()
+        while (currentSizeKb > maxSizeKb && it.hasNext()) {
+            val eldest = it.next()
+            if (eldest.key == fileId) break
+            currentSizeKb -= sizeOfKb(eldest.value).coerceAtLeast(1)
+            evictedInPass.add(eldest.key)
+            it.remove()
+        }
+        true
+    }
+
+    fun markDecodeFailed(fileId: String, path: String) = synchronized(lock) {
+        failedDecodePaths[fileId] = path
+    }
+
+    /** Clears the per-pass eviction guard when camera settles or assets change; returns true if any keys were evicted. */
+    fun resetEvictionGuard(): Boolean = synchronized(lock) {
+        if (evictedInPass.isEmpty()) return false
+        evictedInPass.clear()
+        true
+    }
+}
+
+internal fun computeBoardImageSampleSize(
+    outWidth: Int,
+    outHeight: Int,
+    maxDimension: Int = 2048,
+    maxByteBudget: Long = 8L * 1024L * 1024L,
+): Int {
+    if (outWidth <= 0 || outHeight <= 0) return 1
+    var sample = 1
+    while (true) {
+        val scaledW = (outWidth / sample).coerceAtLeast(1)
+        val scaledH = (outHeight / sample).coerceAtLeast(1)
+        val approxBytes = scaledW.toLong() * scaledH.toLong() * 4L
+        if (scaledW <= maxDimension && scaledH <= maxDimension && approxBytes <= maxByteBudget) {
+            return sample
+        }
+        if (scaledW <= 1 && scaledH <= 1) return sample
+        sample *= 2
+    }
+}
+
+private fun decodeBoardBitmapBounded(
+    path: String,
+    maxDimension: Int = 2048,
+    maxByteBudget: Long = 8L * 1024L * 1024L,
+): Bitmap? = runCatching {
     val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
     BitmapFactory.decodeFile(path, bounds)
     if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return@runCatching null
-    var sample = 1
-    while (bounds.outWidth / sample > maxDimension || bounds.outHeight / sample > maxDimension) {
-        sample *= 2
-    }
+    val sample = computeBoardImageSampleSize(bounds.outWidth, bounds.outHeight, maxDimension, maxByteBudget)
     BitmapFactory.decodeFile(path, BitmapFactory.Options().apply { inSampleSize = sample })
 }.getOrNull()

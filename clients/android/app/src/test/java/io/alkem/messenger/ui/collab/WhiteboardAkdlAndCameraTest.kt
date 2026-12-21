@@ -190,4 +190,49 @@ class WhiteboardAkdlAndCameraTest {
         assertEquals(0xFF141619.toInt(), bestContrastTextArgb(0xFFC77700.toInt())) // Amber -> dark ink (~5.1:1)
         assertEquals(0xFFFFFFFF.toInt(), bestContrastTextArgb(0xFF0B7285.toInt())) // Deep teal -> white ink (~5.5:1)
     }
+
+    @Test
+    fun imageDecodeCoordinatorSettlesWithoutInfiniteLoopWhenVisibleImagesExceedCache() {
+        // 5 visible images (40 KiB each = 200 KiB total) inside a tiny 100 KiB cache
+        val coordinator = BoardImageDecodeCoordinator<Int>(maxSizeKb = 100, sizeOfKb = { it })
+        val visibleIds = listOf("img-1", "img-2", "img-3", "img-4", "img-5")
+        val paths = visibleIds.associateWith { "/tmp/$it.png" }
+
+        var totalDecodes = 0
+        // Simulate 12 consecutive draw -> decode -> redraw passes on a stationary viewport
+        for (pass in 0 until 12) {
+            var anyQueued = false
+            for (id in visibleIds) {
+                if (coordinator.get(id) == null && coordinator.requestDecodeIfNeeded(id, paths.getValue(id))) {
+                    anyQueued = true
+                }
+            }
+            if (!anyQueued) break
+            val batch = coordinator.drainPendingBatch()
+            for (id in batch) {
+                if (coordinator.shouldDecodeNow(id, paths.getValue(id))) {
+                    totalDecodes += 1
+                    coordinator.put(id, 40)
+                }
+            }
+        }
+
+        // Loop MUST settle in <= 5 decodes (at most 1 decode per visible image, zero infinite thrash)
+        assertEquals(5, totalDecodes)
+        // Subsequent redraws on the same stationary viewport queue 0 decodes
+        assertFalse(visibleIds.any { coordinator.requestDecodeIfNeeded(it, paths.getValue(it)) })
+
+        // Panning/zooming to a new viewport resets the eviction guard so evicted images re-decode on demand
+        assertTrue(coordinator.resetEvictionGuard())
+        assertTrue(coordinator.requestDecodeIfNeeded("img-1", paths.getValue("img-1")))
+
+        // Single-bitmap byte budget downsampling caps decoded size <= cacheMaxBytes / 4
+        val sample = computeBoardImageSampleSize(
+            outWidth = 4096,
+            outHeight = 4096,
+            maxDimension = 2048,
+            maxByteBudget = 1024L * 1024L, // 1 MiB budget -> 512x512x4 = 1 MiB -> sample = 8
+        )
+        assertEquals(8, sample)
+    }
 }
