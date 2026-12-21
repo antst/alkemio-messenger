@@ -198,7 +198,7 @@ private fun SignedInAdaptiveWorkspace(
                                         onSetReplyTarget = { item, quote -> store.setReplyTarget(item, quote) },
                                         onStartEditingMessage = { store.startEditingMessage(it) },
                                         onClearComposerMode = { store.clearComposerMode() },
-                                        onInsertMention = { store.insertMention(it) },
+                                        onInsertMention = { actorId, name -> store.insertMention(actorId, name) },
                                         onStagePickedFile = { store.stagePickedFile(it) },
                                         onRemoveStagedAttachment = { store.removeStagedAttachment(it) },
                                         onSetRecordingVoiceNote = { store.setRecordingVoiceNote(it) },
@@ -214,6 +214,7 @@ private fun SignedInAdaptiveWorkspace(
                                         onLoadMessageReaders = { roomId, msgId -> store.loadMessageReaders(roomId, msgId) },
                                         onLoadMessageReactions = { roomId, msgId -> store.loadMessageReactions(roomId, msgId) },
                                         onClearHighlightedMessage = { store.clearHighlightedMessage() },
+                                        onReportError = { store.setErrorBanner(it) },
                                     )
                                 } else {
                                     ChatListPane(
@@ -387,7 +388,7 @@ private fun SignedInAdaptiveWorkspace(
                         onSetReplyTarget = { item, quote -> store.setReplyTarget(item, quote) },
                         onStartEditingMessage = { store.startEditingMessage(it) },
                         onClearComposerMode = { store.clearComposerMode() },
-                        onInsertMention = { store.insertMention(it) },
+                        onInsertMention = { actorId, name -> store.insertMention(actorId, name) },
                         onStagePickedFile = { store.stagePickedFile(it) },
                         onRemoveStagedAttachment = { store.removeStagedAttachment(it) },
                         onSetRecordingVoiceNote = { store.setRecordingVoiceNote(it) },
@@ -403,6 +404,7 @@ private fun SignedInAdaptiveWorkspace(
                         onLoadMessageReaders = { roomId, msgId -> store.loadMessageReaders(roomId, msgId) },
                         onLoadMessageReactions = { roomId, msgId -> store.loadMessageReactions(roomId, msgId) },
                         onClearHighlightedMessage = { store.clearHighlightedMessage() },
+                        onReportError = { store.setErrorBanner(it) },
                         modifier = Modifier.weight(1f),
                     )
 

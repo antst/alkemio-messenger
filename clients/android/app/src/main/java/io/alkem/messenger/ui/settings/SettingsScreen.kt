@@ -438,7 +438,7 @@ fun SettingsScreen(
             Text(
                 text = "Alkemio Messenger v${BuildConfig.VERSION_NAME}",
                 style = type.caption,
-                color = colors.textTertiary,
+                color = colors.textSecondary,
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(vertical = 8.dp),
@@ -493,7 +493,7 @@ private fun SettingsSectionLabel(title: String) {
     Text(
         text = title.uppercase(),
         style = ClarityTheme.typography.badge,
-        color = ClarityTheme.colors.textTertiary,
+        color = ClarityTheme.colors.textSecondary,
         modifier = Modifier.padding(horizontal = 4.dp),
     )
 }
@@ -544,6 +544,10 @@ private fun SettingsToggleRow(
             colors = SwitchDefaults.colors(
                 checkedThumbColor = colors.textOnAccent,
                 checkedTrackColor = colors.accent,
+                checkedBorderColor = colors.accent,
+                uncheckedThumbColor = colors.textSecondary,
+                uncheckedTrackColor = colors.surfaceCanvas,
+                uncheckedBorderColor = colors.separator,
             ),
         )
     }

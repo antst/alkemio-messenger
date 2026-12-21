@@ -1,5 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <paths>
-    <cache-path name="shared_media" path="." />
-    <files-path name="core_media" path="alkemio_core/" />
+    <cache-path name="staged_uploads" path="staged_uploads/" />
+    <cache-path name="voice_notes" path="voice_notes/" />
+    <cache-path name="shared_exports" path="shared_exports/" />
 </paths>

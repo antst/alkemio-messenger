@@ -13,7 +13,10 @@ import io.alkem.messenger.platform.OAuthAuthorizer
 import io.alkem.messenger.platform.OAuthCallbackPayload
 import io.alkem.messenger.platform.OAuthError
 import io.alkem.messenger.ui.shell.AdaptiveMessengerShell
+import io.alkem.messenger.ui.timeline.LocalImageDecodePolicy
+import org.junit.After
 import org.junit.Assert.assertTrue
+import org.junit.Before
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
@@ -41,6 +44,16 @@ class VisualQaScreenshotTest {
 
     @get:Rule
     val tempFolder = TemporaryFolder()
+
+    @Before
+    fun enableSynchronousDecodeForScreenshots() {
+        LocalImageDecodePolicy.allowSynchronousDecodeForTests = true
+    }
+
+    @After
+    fun restoreProductionAsyncDecodePolicy() {
+        LocalImageDecodePolicy.allowSynchronousDecodeForTests = false
+    }
 
     private fun outDir(): File {
         val configured = System.getProperty("alkemio.visualqa.outDir")
@@ -149,6 +162,14 @@ class VisualQaScreenshotTest {
     @Test
     @Config(sdk = [34], qualifiers = "w393dp-h852dp-xxhdpi")
     fun capturePhoneChatsDark() = captureScene("phone-chats", FfiAppearancePreference.DARK, 393, "phone-chats-dark.png")
+
+    @Test
+    @Config(sdk = [34], qualifiers = "w393dp-h852dp-xxhdpi")
+    fun capturePhoneTimelineTopLight() = captureScene("phone-timeline-top", FfiAppearancePreference.LIGHT, 393, "phone-timeline-top-light.png")
+
+    @Test
+    @Config(sdk = [34], qualifiers = "w393dp-h852dp-xxhdpi")
+    fun capturePhoneTimelineTopDark() = captureScene("phone-timeline-top", FfiAppearancePreference.DARK, 393, "phone-timeline-top-dark.png")
 
     @Test
     @Config(sdk = [34], qualifiers = "w393dp-h852dp-xxhdpi")

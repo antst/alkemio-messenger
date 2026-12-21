@@ -42,6 +42,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import io.alkem.messenger.core.AlkemioUiState
 import io.alkem.messenger.core.InspectorMode
+import io.alkem.messenger.core.displayBodyPlain
 import io.alkem.messenger.design.ClarityAvatar
 import io.alkem.messenger.design.ClarityIcon
 import io.alkem.messenger.design.ClarityIconView
@@ -275,7 +276,7 @@ private fun RoomInfoInspector(
                         Text(
                             text = member.role.name.lowercase().replaceFirstChar { it.uppercase() },
                             style = type.badge,
-                            color = colors.textTertiary,
+                            color = colors.textSecondary,
                         )
                     }
                 }
@@ -327,7 +328,7 @@ private fun RoomInfoInspector(
                 Text(
                     text = emptyText,
                     style = type.secondary,
-                    color = colors.textTertiary,
+                    color = colors.textSecondary,
                     modifier = Modifier.padding(vertical = 8.dp),
                 )
             }
@@ -498,10 +499,10 @@ private fun ThreadInspector(
                     Text(
                         text = formatMessageTime(root.timestampMs),
                         style = type.badge,
-                        color = colors.textTertiary,
+                        color = colors.textSecondary,
                     )
                 }
-                Text(text = root.bodyPlain, style = type.bodySmall, color = colors.textPrimary)
+                Text(text = root.displayBodyPlain(), style = type.bodySmall, color = colors.textPrimary)
             }
             HorizontalDivider(color = colors.separator)
         }
@@ -543,10 +544,10 @@ private fun ThreadInspector(
                                 Text(
                                     text = formatMessageTime(reply.timestampMs),
                                     style = type.badge,
-                                    color = colors.textTertiary,
+                                    color = colors.textSecondary,
                                 )
                             }
-                            Text(text = reply.bodyPlain, style = type.bodySmall, color = colors.textPrimary)
+                            Text(text = reply.displayBodyPlain(), style = type.bodySmall, color = colors.textPrimary)
                         }
                     }
                 }
@@ -574,7 +575,7 @@ private fun ThreadInspector(
                     Text(
                         text = ClarityStrings.threadReplyPlaceholder,
                         style = type.bodySmall,
-                        color = colors.textTertiary,
+                        color = colors.textSecondary,
                     )
                 }
                 BasicTextField(
@@ -699,11 +700,11 @@ private fun InChatSearchInspector(
                             Text(
                                 text = formatCompactTimestamp(hit.message.timestampMs),
                                 style = type.badge,
-                                color = colors.textTertiary,
+                                color = colors.textSecondary,
                             )
                         }
                         Text(
-                            text = hit.message.bodyPlain,
+                            text = hit.message.displayBodyPlain(),
                             style = type.bodySmall,
                             color = colors.textPrimary,
                             maxLines = 2,

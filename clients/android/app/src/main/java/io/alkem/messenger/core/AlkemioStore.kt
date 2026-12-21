@@ -2,6 +2,7 @@ package io.alkem.messenger.core
 
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import io.alkem.messenger.platform.MediaFileHelper
 import io.alkem.messenger.platform.OAuthAuthorizer
 import io.alkem.messenger.platform.OAuthError
 import io.alkem.messenger.platform.PickedLocalFile
@@ -104,6 +105,12 @@ data class StagedAttachment(
     val isVoiceNote: Boolean = false,
 )
 
+data class PendingMention(
+    val actorId: String,
+    val displayName: String,
+    val token: String = "@$displayName",
+)
+
 data class MediaLightboxState(
     val items: List<FfiTimelineItem>,
     val currentIndex: Int,
@@ -137,6 +144,7 @@ data class AlkemioUiState(
     val ownSendNonce: Long = 0L,
     val isLoadingHistory: Boolean = false,
     val composerText: String = "",
+    val pendingMentions: List<PendingMention> = emptyList(),
     val composerMode: ComposerMode = ComposerMode.Normal,
     val stagedAttachments: List<StagedAttachment> = emptyList(),
     val isRecordingVoiceNote: Boolean = false,
@@ -164,6 +172,7 @@ data class AlkemioUiState(
     val mediaTransfers: Map<String, MediaTransferState> = emptyMap(),
     val lightboxState: MediaLightboxState? = null,
     val initialLongPressItemId: String? = null,
+    val scrollToTopForPreview: Boolean = false,
     val forwardingMessage: FfiTimelineItem? = null,
     val showNewChatSheet: Boolean = false,
     val showProfileEditorSheet: Boolean = false,
@@ -231,6 +240,63 @@ fun reorderFolderIds(
 }
 
 /**
+ * Checks whether [token] (e.g. `"@Ann"` or `"@everyone"`) appears in [text] at clean mention
+ * boundaries so `"@Ann"` never matches `"@Anna"` or `"mail@ann.example"`.
+ */
+fun containsMentionToken(text: String, token: String): Boolean {
+    if (token.isEmpty()) return false
+    var fromIndex = 0
+    while (fromIndex <= text.length - token.length) {
+        val idx = text.indexOf(token, startIndex = fromIndex, ignoreCase = true)
+        if (idx < 0) return false
+        val beforeOk = idx == 0 || text[idx - 1].isWhitespace()
+        val endIdx = idx + token.length
+        val afterOk = endIdx == text.length || (!text[endIdx].isLetterOrDigit() && text[endIdx] != '_')
+        if (beforeOk && afterOk) return true
+        fromIndex = idx + 1
+    }
+    return false
+}
+
+/**
+ * Extracts plain display text from `displayRichBlocks` (which strips redundant leading quote
+ * lines when `replyQuoteExcerpt` is shown), falling back to `bodyPlain`.
+ */
+fun FfiTimelineItem.displayBodyPlain(): String {
+    if (isRedacted) return "Message deleted"
+    val blocks = displayRichBlocks
+    if (blocks.isEmpty()) return bodyPlain
+    val rendered = blocks.mapNotNull { block ->
+        when (block) {
+            is FfiRichBlock.Paragraph -> plainTextFromSpans(block.spans)
+            is FfiRichBlock.Quote -> plainTextFromSpans(block.spans)
+            is FfiRichBlock.CodeBlock -> block.code
+            is FfiRichBlock.BulletList -> block.items.joinToString("\n") { "• ${plainTextFromSpans(it)}" }
+            is FfiRichBlock.OrderedList -> block.items.mapIndexed { idx, spans ->
+                "${block.start.toInt() + idx}. ${plainTextFromSpans(spans)}"
+            }.joinToString("\n")
+        }.takeIf { it.isNotEmpty() }
+    }.joinToString("\n")
+    return rendered.ifBlank { bodyPlain }
+}
+
+private fun plainTextFromSpans(spans: List<FfiInlineSpan>): String = buildString {
+    for (span in spans) {
+        when (span) {
+            is FfiInlineSpan.Text -> append(span.text)
+            is FfiInlineSpan.Bold -> append(span.text)
+            is FfiInlineSpan.Italic -> append(span.text)
+            is FfiInlineSpan.Underline -> append(span.text)
+            is FfiInlineSpan.Strikethrough -> append(span.text)
+            is FfiInlineSpan.Code -> append(span.code)
+            is FfiInlineSpan.Spoiler -> append(span.text)
+            is FfiInlineSpan.Link -> append(span.label)
+            is FfiInlineSpan.StyledLink -> append(span.label)
+        }
+    }
+}
+
+/**
  * Extracts a trailing `@mention` query from composer text (e.g. `"Hey @sof"` -> `"sof"`),
  * or `null` if the cursor is not in a mention token.
  */
@@ -295,6 +361,13 @@ class AlkemioStore(
     private var client: AlkemioClientGateway? = null
     private var subscription: EventSubscriptionHandle? = null
     private var signInJob: Job? = null
+    private var roomSearchJob: Job? = null
+    private var quickSwitcherJob: Job? = null
+    private var directorySearchJob: Job? = null
+    private var jumpLoadJob: Job? = null
+    private val roomSearchSeq = AtomicLong(0L)
+    private val quickSwitcherSeq = AtomicLong(0L)
+    private val directorySearchSeq = AtomicLong(0L)
     private val inFlightMedia = mutableSetOf<String>()
     private val inFlightUrlPreviews = mutableSetOf<String>()
     private val demoTimelines = mutableMapOf<String, MutableList<FfiTimelineItem>>()
@@ -757,25 +830,51 @@ class AlkemioStore(
         if (previousRoomId != null && previousRoomId != roomId && currentState.composerText.isNotBlank()) {
             saveDraft(previousRoomId, currentState.composerText, currentState.replyTarget?.id)
         }
+        val discardedAttachments = if (previousRoomId != roomId && !currentState.isDemoMode) {
+            currentState.stagedAttachments
+        } else {
+            emptyList()
+        }
+        if (previousRoomId != roomId) {
+            roomSearchJob?.cancel()
+            jumpLoadJob?.cancel()
+            roomSearchSeq.incrementAndGet()
+        }
 
         val targetRoom = currentState.rooms.firstOrNull { it.id == roomId }
             ?: currentState.allNonArchivedRooms.firstOrNull { it.id == roomId }
 
         _uiState.update {
+            val nextInspector = when (it.inspectorMode) {
+                is InspectorMode.Thread, InspectorMode.Search -> InspectorMode.None
+                else -> it.inspectorMode
+            }
             it.copy(
                 selectedRoomId = roomId,
                 activeCompactTab = MobileRootTab.Chats,
                 showTabletActivityFeed = false,
                 composerText = targetRoom?.draftText.orEmpty(),
+                pendingMentions = emptyList(),
                 composerMode = ComposerMode.Normal,
                 stagedAttachments = emptyList(),
+                isRecordingVoiceNote = false,
+                inspectorMode = nextInspector,
                 activeThreadRoot = null,
                 threadReplies = emptyList(),
+                threadComposerText = "",
+                isLoadingThread = false,
                 roomSearchQuery = "",
                 roomSearchHits = emptyList(),
+                isSearchingRoom = false,
                 highlightedMessageId = null,
+                jumpToMessageId = null,
                 errorBanner = null,
             )
+        }
+        if (discardedAttachments.isNotEmpty()) {
+            viewModelScope.launch(ioDispatcher) {
+                discardedAttachments.forEach { MediaFileHelper.deleteTempUploadFileIfOwned(it.localPath) }
+            }
         }
 
         if (_uiState.value.isDemoMode) {
@@ -818,16 +917,34 @@ class AlkemioStore(
         if (currentRoom != null) {
             saveDraft(currentRoom, state.composerText, state.replyTarget?.id)
         }
+        val discardedAttachments = if (!state.isDemoMode) state.stagedAttachments else emptyList()
+        roomSearchJob?.cancel()
+        jumpLoadJob?.cancel()
+        roomSearchSeq.incrementAndGet()
         _uiState.update {
             it.copy(
                 selectedRoomId = null,
                 timeline = emptyList(),
+                pendingMentions = emptyList(),
                 composerMode = ComposerMode.Normal,
                 stagedAttachments = emptyList(),
+                isRecordingVoiceNote = false,
                 activeThreadRoot = null,
                 threadReplies = emptyList(),
+                threadComposerText = "",
+                isLoadingThread = false,
+                roomSearchQuery = "",
+                roomSearchHits = emptyList(),
+                isSearchingRoom = false,
+                highlightedMessageId = null,
+                jumpToMessageId = null,
                 inspectorMode = InspectorMode.None,
             )
+        }
+        if (discardedAttachments.isNotEmpty()) {
+            viewModelScope.launch(ioDispatcher) {
+                discardedAttachments.forEach { MediaFileHelper.deleteTempUploadFileIfOwned(it.localPath) }
+            }
         }
     }
 
@@ -946,7 +1063,12 @@ class AlkemioStore(
     // MARK: - Composer, Attachments, Mentions, Edits, Replies, Forward, Voice Notes
 
     fun updateComposerText(text: String) {
-        _uiState.update { it.copy(composerText = text) }
+        _uiState.update { state ->
+            state.copy(
+                composerText = text,
+                pendingMentions = state.pendingMentions.filter { containsMentionToken(text, it.token) },
+            )
+        }
     }
 
     fun setReplyTarget(item: FfiTimelineItem?, quoteExcerpt: String? = null) {
@@ -972,6 +1094,7 @@ class AlkemioStore(
             it.copy(
                 composerMode = ComposerMode.Normal,
                 composerText = if (wasEdit) "" else it.composerText,
+                pendingMentions = if (wasEdit) emptyList() else it.pendingMentions,
             )
         }
     }
@@ -988,7 +1111,15 @@ class AlkemioStore(
     }
 
     fun removeStagedAttachment(id: String) {
-        _uiState.update { it.copy(stagedAttachments = it.stagedAttachments.filter { a -> a.id != id }) }
+        val state = _uiState.value
+        val removed = state.stagedAttachments.firstOrNull { it.id == id }
+        val remaining = state.stagedAttachments.filter { a -> a.id != id }
+        _uiState.update { it.copy(stagedAttachments = remaining) }
+        if (removed != null && !state.isDemoMode && remaining.none { it.localPath == removed.localPath }) {
+            viewModelScope.launch(ioDispatcher) {
+                MediaFileHelper.deleteTempUploadFileIfOwned(removed.localPath)
+            }
+        }
     }
 
     fun setRecordingVoiceNote(recording: Boolean) {
@@ -1007,11 +1138,20 @@ class AlkemioStore(
         sendCurrentMessage()
     }
 
-    fun insertMention(displayName: String) {
+    fun insertMention(actorId: String?, displayName: String) {
         val current = _uiState.value.composerText
         val query = extractTrailingMentionQuery(current) ?: return
         val prefix = current.substring(0, query.first)
-        _uiState.update { it.copy(composerText = "$prefix@$displayName ") }
+        val nextText = "$prefix@$displayName "
+        _uiState.update { state ->
+            val kept = state.pendingMentions.filter { containsMentionToken(nextText, it.token) }
+            val updated = if (actorId != null && kept.none { it.actorId == actorId }) {
+                kept + PendingMention(actorId = actorId, displayName = displayName)
+            } else {
+                kept
+            }
+            state.copy(composerText = nextText, pendingMentions = updated)
+        }
     }
 
     fun sendCurrentMessage() {
@@ -1061,16 +1201,17 @@ class AlkemioStore(
             rawPlain
         }
 
-        // Resolve @mentions against room members
-        val mentionRoom = finalPlain.contains("@everyone", ignoreCase = true)
-        val mentionedUserIds = state.roomMembers.mapNotNull { m ->
-            val name = m.displayName?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
-            if (finalPlain.contains("@$name", ignoreCase = true)) m.matrixUserId else null
-        }
+        // Resolve strictly recorded @mentions still present in the final text at token boundaries
+        val mentionRoom = containsMentionToken(finalPlain, "@everyone")
+        val mentionedUserIds = state.pendingMentions
+            .filter { containsMentionToken(finalPlain, it.token) }
+            .map { it.actorId }
+            .distinct()
 
         _uiState.update {
             it.copy(
                 composerText = "",
+                pendingMentions = emptyList(),
                 composerMode = ComposerMode.Normal,
                 stagedAttachments = emptyList(),
                 errorBanner = null,
@@ -1204,6 +1345,7 @@ class AlkemioStore(
                                     expectedMembershipGen = null,
                                 ),
                             )
+                            MediaFileHelper.deleteTempUploadFileIfOwned(att.localPath)
                         }
                     } else {
                         gw.sendTextMessage(
@@ -1322,6 +1464,8 @@ class AlkemioStore(
         _uiState.update {
             it.copy(
                 activeThreadRoot = rootItem,
+                threadReplies = emptyList(),
+                threadComposerText = "",
                 inspectorMode = InspectorMode.Thread(rootItem.id),
                 isLoadingThread = !it.isDemoMode,
             )
@@ -1333,18 +1477,38 @@ class AlkemioStore(
             return
         }
         val gw = currentClient() ?: return
+        val epoch = sessionEpoch.get()
+        val targetRoomId = rootItem.roomId
+        val targetRootId = rootItem.id
         viewModelScope.launch {
             val cached = withContext(ioDispatcher) {
-                val draft = runCatching { gw.getThreadDraft(rootItem.roomId, rootItem.id) }.getOrNull().orEmpty()
-                val items = runCatching { gw.cachedThread(rootItem.roomId, rootItem.id, 60u) }.getOrDefault(emptyList())
+                val draft = runCatching { gw.getThreadDraft(targetRoomId, targetRootId) }.getOrNull().orEmpty()
+                val items = runCatching { gw.cachedThread(targetRoomId, targetRootId, 60u) }.getOrDefault(emptyList())
                 draft to items
             }
-            _uiState.update { it.copy(threadComposerText = cached.first, threadReplies = cached.second) }
+            if (sessionEpoch.get() != epoch ||
+                _uiState.value.selectedRoomId != targetRoomId ||
+                _uiState.value.activeThreadRoot?.id != targetRootId
+            ) {
+                return@launch
+            }
+            _uiState.update { state ->
+                state.copy(
+                    threadComposerText = state.threadComposerText.ifEmpty { cached.first },
+                    threadReplies = cached.second,
+                )
+            }
             runCatching {
-                withContext(ioDispatcher) { gw.fetchThreadReplies(rootItem.roomId, rootItem.id, null, 60u) }
+                withContext(ioDispatcher) { gw.fetchThreadReplies(targetRoomId, targetRootId, null, 60u) }
             }
             val fresh = withContext(ioDispatcher) {
-                runCatching { gw.cachedThread(rootItem.roomId, rootItem.id, 60u) }.getOrDefault(cached.second)
+                runCatching { gw.cachedThread(targetRoomId, targetRootId, 60u) }.getOrDefault(cached.second)
+            }
+            if (sessionEpoch.get() != epoch ||
+                _uiState.value.selectedRoomId != targetRoomId ||
+                _uiState.value.activeThreadRoot?.id != targetRootId
+            ) {
+                return@launch
             }
             _uiState.update { it.copy(threadReplies = fresh, isLoadingThread = false) }
         }
@@ -1364,12 +1528,12 @@ class AlkemioStore(
     fun sendThreadReply() {
         val state = _uiState.value
         val root = state.activeThreadRoot ?: return
-        val plain = state.threadComposerText.trim()
+        val sentText = state.threadComposerText
+        val plain = sentText.trim()
         if (plain.isEmpty()) return
 
-        _uiState.update { it.copy(threadComposerText = "") }
-
         if (state.isDemoMode) {
+            _uiState.update { it.copy(threadComposerText = "") }
             val myId = state.myProfile?.id ?: DemoFixtureFactory.MY_ACTOR_ID
             val reply = FfiTimelineItem(
                 id = "demo-tr-${UUID.randomUUID()}",
@@ -1410,18 +1574,39 @@ class AlkemioStore(
         }
 
         val gw = currentClient() ?: return
+        val epoch = sessionEpoch.get()
+        val targetRoomId = root.roomId
+        val targetRootId = root.id
         viewModelScope.launch {
-            runCatching {
+            val sendResult = runCatching {
                 withContext(ioDispatcher) {
-                    gw.clearThreadDraft(root.roomId, root.id)
-                    gw.sendTextMessage(roomUuid = root.roomId, plain = plain, threadRootUuid = root.id)
+                    gw.sendTextMessage(roomUuid = targetRoomId, plain = plain, threadRootUuid = targetRootId)
                 }
-            }.onFailure { err -> _uiState.update { it.copy(errorBanner = UserFacingError.message(err)) } }
-            val fresh = withContext(ioDispatcher) {
-                runCatching { gw.cachedThread(root.roomId, root.id, 60u) }.getOrDefault(emptyList())
             }
-            _uiState.update { it.copy(threadReplies = fresh) }
-            refreshTimelineFromCache(root.roomId)
+            if (sendResult.isFailure) {
+                if (sessionEpoch.get() == epoch) {
+                    _uiState.update {
+                        it.copy(errorBanner = UserFacingError.message(sendResult.exceptionOrNull()!!))
+                    }
+                }
+                return@launch
+            }
+            withContext(ioDispatcher) { runCatching { gw.clearThreadDraft(targetRoomId, targetRootId) } }
+            val fresh = withContext(ioDispatcher) {
+                runCatching { gw.cachedThread(targetRoomId, targetRootId, 60u) }.getOrDefault(emptyList())
+            }
+            if (sessionEpoch.get() == epoch &&
+                _uiState.value.selectedRoomId == targetRoomId &&
+                _uiState.value.activeThreadRoot?.id == targetRootId
+            ) {
+                _uiState.update { cur ->
+                    cur.copy(
+                        threadComposerText = if (cur.threadComposerText == sentText) "" else cur.threadComposerText,
+                        threadReplies = fresh,
+                    )
+                }
+            }
+            refreshTimelineFromCache(targetRoomId)
         }
     }
 
@@ -1431,22 +1616,31 @@ class AlkemioStore(
         val roomId = _uiState.value.selectedRoomId ?: return
         _uiState.update { it.copy(roomSearchQuery = query) }
         val trimmed = query.trim()
+        val seq = roomSearchSeq.incrementAndGet()
+        roomSearchJob?.cancel()
         if (trimmed.isEmpty()) {
             _uiState.update { it.copy(roomSearchHits = emptyList(), isSearchingRoom = false) }
             return
         }
         if (_uiState.value.isDemoMode) {
             val hits = _uiState.value.timeline
-                .filter { it.bodyPlain.contains(trimmed, ignoreCase = true) }
+                .filter { it.displayBodyPlain().contains(trimmed, ignoreCase = true) }
                 .map { FfiSearchHit(roomId, it, 1f, emptyList(), emptyList()) }
             _uiState.update { it.copy(roomSearchHits = hits, isSearchingRoom = false) }
             return
         }
         val gw = currentClient() ?: return
-        viewModelScope.launch {
+        val epoch = sessionEpoch.get()
+        roomSearchJob = viewModelScope.launch {
             _uiState.update { it.copy(isSearchingRoom = true) }
             val results = withContext(ioDispatcher) {
                 runCatching { gw.searchMessages(trimmed, listOf(roomId), 30u, null) }.getOrNull()
+            }
+            if (sessionEpoch.get() != epoch ||
+                roomSearchSeq.get() != seq ||
+                _uiState.value.selectedRoomId != roomId
+            ) {
+                return@launch
             }
             _uiState.update {
                 it.copy(
@@ -1458,6 +1652,8 @@ class AlkemioStore(
     }
 
     fun jumpToMessage(messageId: String) {
+        jumpLoadJob?.cancel()
+        val state = _uiState.value
         _uiState.update {
             it.copy(
                 highlightedMessageId = messageId,
@@ -1465,13 +1661,47 @@ class AlkemioStore(
                 jumpToMessageNonce = it.jumpToMessageNonce + 1L,
             )
         }
+        val roomId = state.selectedRoomId ?: return
+        if (state.isDemoMode || state.timeline.any { it.id == messageId }) return
+
+        val gw = currentClient() ?: return
+        val epoch = sessionEpoch.get()
+        jumpLoadJob = viewModelScope.launch {
+            var nextToken: String? = null
+            var limit = 160u
+            for (step in 0 until 5) {
+                if (sessionEpoch.get() != epoch || _uiState.value.selectedRoomId != roomId) return@launch
+                val page = withContext(ioDispatcher) {
+                    runCatching { gw.fetchRoomHistory(roomId, nextToken, 80u) }.getOrNull()
+                }
+                val loaded = withContext(ioDispatcher) {
+                    runCatching { gw.cachedTimeline(roomId, null, limit) }.getOrDefault(emptyList())
+                }
+                if (sessionEpoch.get() != epoch || _uiState.value.selectedRoomId != roomId) return@launch
+                val found = loaded.any { it.id == messageId }
+                if (loaded.isNotEmpty()) {
+                    _uiState.update { cur ->
+                        cur.copy(
+                            timeline = loaded,
+                            jumpToMessageNonce = if (found) cur.jumpToMessageNonce + 1L else cur.jumpToMessageNonce,
+                        )
+                    }
+                }
+                if (found) return@launch
+                nextToken = page?.nextBatch
+                if (nextToken.isNullOrBlank()) return@launch
+                limit += 80u
+            }
+        }
     }
 
     fun clearHighlightedMessage() {
-        _uiState.update { it.copy(highlightedMessageId = null) }
+        _uiState.update { it.copy(highlightedMessageId = null, jumpToMessageId = null) }
     }
 
     fun searchQuickSwitcher(query: String) {
+        val seq = quickSwitcherSeq.incrementAndGet()
+        quickSwitcherJob?.cancel()
         if (_uiState.value.isDemoMode) {
             val q = query.trim().lowercase()
             val roomHits = _uiState.value.allNonArchivedRooms
@@ -1495,15 +1725,19 @@ class AlkemioStore(
             return
         }
         val gw = currentClient() ?: return
-        viewModelScope.launch {
+        val epoch = sessionEpoch.get()
+        quickSwitcherJob = viewModelScope.launch {
             val hits = withContext(ioDispatcher) {
                 runCatching { gw.quickSwitcherSearch(query, 20u) }.getOrDefault(emptyList())
             }
+            if (sessionEpoch.get() != epoch || quickSwitcherSeq.get() != seq) return@launch
             _uiState.update { it.copy(quickSwitcherResults = hits) }
         }
     }
 
     fun searchDirectoryUsers(query: String) {
+        val seq = directorySearchSeq.incrementAndGet()
+        directorySearchJob?.cancel()
         if (_uiState.value.isDemoMode) {
             val q = query.trim().lowercase()
             val hits = DemoFixtureFactory.directoryUsers().filter {
@@ -1513,11 +1747,13 @@ class AlkemioStore(
             return
         }
         val gw = currentClient() ?: return
-        viewModelScope.launch {
+        val epoch = sessionEpoch.get()
+        directorySearchJob = viewModelScope.launch {
             _uiState.update { it.copy(isSearchingDirectory = true) }
             val users = withContext(ioDispatcher) {
                 runCatching { gw.searchUsers(query, 25u) }.getOrDefault(emptyList())
             }
+            if (sessionEpoch.get() != epoch || directorySearchSeq.get() != seq) return@launch
             _uiState.update { it.copy(directorySearchResults = users, isSearchingDirectory = false) }
         }
     }

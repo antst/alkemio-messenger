@@ -44,6 +44,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalHapticFeedback
@@ -56,6 +57,7 @@ import androidx.compose.ui.unit.dp
 import io.alkem.messenger.core.AlkemioUiState
 import io.alkem.messenger.core.FolderEditorTarget
 import io.alkem.messenger.design.ClarityAvatar
+import io.alkem.messenger.design.ClarityColors
 import io.alkem.messenger.design.ClarityCountBadge
 import io.alkem.messenger.design.ClarityIcon
 import io.alkem.messenger.design.ClarityIconView
@@ -195,7 +197,7 @@ fun ChatListPane(
                     Text(
                         text = ClarityStrings.chatlistSearchPlaceholder,
                         style = type.bodySmall,
-                        color = colors.textTertiary,
+                        color = colors.textSecondary,
                     )
                 }
                 BasicTextField(
@@ -738,7 +740,7 @@ private fun ChatRowContent(
                     Text(
                         text = formatCompactTimestamp(ts),
                         style = type.caption,
-                        color = colors.textTertiary,
+                        color = colors.textSecondary,
                         maxLines = 1,
                     )
                 }
@@ -793,12 +795,17 @@ private fun ChatRowContent(
                 }
 
                 if (hasActiveCall) {
+                    val liveBg = if (colors.isDark) {
+                        colors.success
+                    } else {
+                        Color(ClarityColors.HighContrastLight.success)
+                    }
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(3.dp),
                         modifier = Modifier
                             .clip(CircleShape)
-                            .background(colors.success)
+                            .background(liveBg)
                             .padding(horizontal = 7.dp, vertical = 2.dp),
                     ) {
                         ClarityIconView(

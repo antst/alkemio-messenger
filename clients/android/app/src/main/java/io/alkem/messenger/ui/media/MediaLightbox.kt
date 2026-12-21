@@ -1,6 +1,5 @@
 package io.alkem.messenger.ui.media
 
-import android.graphics.BitmapFactory
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.Image
@@ -40,7 +39,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
@@ -55,6 +53,7 @@ import io.alkem.messenger.design.ClarityIconView
 import io.alkem.messenger.design.ClarityStrings
 import io.alkem.messenger.design.ClarityTheme
 import io.alkem.messenger.platform.MediaFileHelper
+import io.alkem.messenger.ui.timeline.rememberDecodedLocalImage
 import kotlinx.coroutines.launch
 import java.io.File
 import kotlin.math.abs
@@ -173,23 +172,7 @@ fun MediaLightboxOverlay(
                         },
                     ),
             ) {
-                val decodedBitmap = remember(localPath) {
-                    if (!localPath.isNullOrBlank() && File(localPath).exists()) {
-                        runCatching {
-                            val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-                            BitmapFactory.decodeFile(localPath, opts)
-                            val maxSide = maxOf(opts.outWidth, opts.outHeight)
-                            var sample = 1
-                            while (maxSide / sample > 2048) sample *= 2
-                            BitmapFactory.decodeFile(
-                                localPath,
-                                BitmapFactory.Options().apply { inSampleSize = sample },
-                            )?.asImageBitmap()
-                        }.getOrNull()
-                    } else {
-                        null
-                    }
-                }
+                val decodedBitmap = rememberDecodedLocalImage(localPath = localPath, maxDimPx = 2048)
                 if (decodedBitmap != null) {
                     Image(
                         bitmap = decodedBitmap,
@@ -204,7 +187,7 @@ fun MediaLightboxOverlay(
                                 translationY = offset.y,
                             ),
                     )
-                } else if (!localPath.isNullOrBlank() && File(localPath).exists()) {
+                } else if (!localPath.isNullOrBlank()) {
                     AsyncImage(
                         model = File(localPath),
                         contentDescription = item.mediaFilename ?: "Media preview",

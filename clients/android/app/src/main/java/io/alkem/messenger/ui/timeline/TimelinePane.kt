@@ -9,11 +9,14 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.relocation.BringIntoViewRequester
+import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -96,6 +99,7 @@ import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withLink
 import androidx.compose.ui.text.withStyle
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
@@ -104,6 +108,7 @@ import io.alkem.messenger.core.ComposerMode
 import io.alkem.messenger.core.InspectorMode
 import io.alkem.messenger.core.MediaTransferState
 import io.alkem.messenger.core.StagedAttachment
+import io.alkem.messenger.core.displayBodyPlain
 import io.alkem.messenger.core.extractTrailingMentionQuery
 import io.alkem.messenger.design.ClarityAvatar
 import io.alkem.messenger.design.ClarityIcon
@@ -285,7 +290,7 @@ fun TimelinePane(
     onSetReplyTarget: (FfiTimelineItem?, String?) -> Unit,
     onStartEditingMessage: (FfiTimelineItem) -> Unit,
     onClearComposerMode: () -> Unit,
-    onInsertMention: (String) -> Unit,
+    onInsertMention: (actorId: String?, displayName: String) -> Unit,
     onStagePickedFile: (PickedLocalFile) -> Unit,
     onRemoveStagedAttachment: (String) -> Unit,
     onSetRecordingVoiceNote: (Boolean) -> Unit,
@@ -301,6 +306,7 @@ fun TimelinePane(
     onLoadMessageReaders: suspend (roomId: String, messageId: String) -> List<FfiMessageReader>,
     onLoadMessageReactions: suspend (roomId: String, messageId: String) -> List<FfiReactionSender>,
     onClearHighlightedMessage: () -> Unit,
+    onReportError: (String) -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val colors = ClarityTheme.colors
@@ -321,14 +327,16 @@ fun TimelinePane(
     }
     val listState = rememberLazyListState()
 
-    val audioPlayer = remember { AudioPlaybackManager(scope) }
+    val audioPlayer = remember(uiState.selectedRoomId) { AudioPlaybackManager(scope) }
     val audioState by audioPlayer.state.collectAsState()
-    val voiceRecorder = remember(context) { VoiceNoteRecorder(context) }
+    val voiceRecorder = remember(context, uiState.selectedRoomId) { VoiceNoteRecorder(context) }
+    var recordingRoomId by remember(uiState.selectedRoomId) { mutableStateOf<String?>(null) }
 
-    DisposableEffect(Unit) {
+    DisposableEffect(uiState.selectedRoomId, audioPlayer, voiceRecorder) {
         onDispose {
             audioPlayer.stop()
             voiceRecorder.cancelRecording()
+            recordingRoomId = null
         }
     }
 
@@ -339,11 +347,11 @@ fun TimelinePane(
             },
         )
     }
-    var confirmDeleteItem by remember { mutableStateOf<FfiTimelineItem?>(null) }
-    var seenByReaders by remember { mutableStateOf<List<FfiMessageReader>?>(null) }
-    var reactorsSheetList by remember { mutableStateOf<List<FfiReactionSender>?>(null) }
-    var emojiPickerTargetItem by remember { mutableStateOf<FfiTimelineItem?>(null) }
-    var showAttachPickerSheet by remember { mutableStateOf(false) }
+    var confirmDeleteItem by remember(uiState.selectedRoomId) { mutableStateOf<FfiTimelineItem?>(null) }
+    var seenByReaders by remember(uiState.selectedRoomId) { mutableStateOf<List<FfiMessageReader>?>(null) }
+    var reactorsSheetList by remember(uiState.selectedRoomId) { mutableStateOf<List<FfiReactionSender>?>(null) }
+    var emojiPickerTargetItem by remember(uiState.selectedRoomId) { mutableStateOf<FfiTimelineItem?>(null) }
+    var showAttachPickerSheet by remember(uiState.selectedRoomId) { mutableStateOf(false) }
 
     val visualMediaLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.PickVisualMedia(),
@@ -370,7 +378,9 @@ fun TimelinePane(
     val micPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission(),
     ) { granted ->
-        if (granted && voiceRecorder.startRecording()) {
+        val activeRoomId = uiState.selectedRoomId
+        if (granted && activeRoomId != null && voiceRecorder.startRecording()) {
+            recordingRoomId = activeRoomId
             onSetRecordingVoiceNote(true)
         }
     }
@@ -379,23 +389,34 @@ fun TimelinePane(
         longPressedItem = null
     }
 
-    // Jump to searched/replied message and briefly highlight it
-    LaunchedEffect(uiState.jumpToMessageNonce) {
+    // Jump to searched/replied message (re-fires as paginated history loads the target into turns)
+    LaunchedEffect(uiState.jumpToMessageNonce, turns.size) {
         val targetId = uiState.jumpToMessageId ?: return@LaunchedEffect
         val turnIdx = turns.indexOfFirst { turn -> turn.items.any { it.id == targetId } }
         if (turnIdx >= 0) {
             listState.animateScrollToItem(turnIdx)
-            delay(1800L)
-            onClearHighlightedMessage()
         }
+    }
+
+    // Always clear highlight after timeout so it never sticks permanently if target isn't found
+    LaunchedEffect(uiState.highlightedMessageId, uiState.jumpToMessageNonce) {
+        if (uiState.highlightedMessageId == null) return@LaunchedEffect
+        delay(2000L)
+        onClearHighlightedMessage()
     }
 
     val newestItemId = uiState.timeline.lastOrNull()?.id
     var lastScrolledRoomId by remember { mutableStateOf<String?>(null) }
     var lastHandledSendNonce by remember { mutableLongStateOf(uiState.ownSendNonce) }
 
-    LaunchedEffect(uiState.selectedRoomId, newestItemId, uiState.ownSendNonce) {
+    LaunchedEffect(uiState.selectedRoomId, newestItemId, uiState.ownSendNonce, uiState.scrollToTopForPreview) {
         if (turns.isEmpty()) return@LaunchedEffect
+        if (uiState.scrollToTopForPreview) {
+            listState.scrollToItem(0)
+            lastScrolledRoomId = uiState.selectedRoomId
+            lastHandledSendNonce = uiState.ownSendNonce
+            return@LaunchedEffect
+        }
         val roomChanged = lastScrolledRoomId != uiState.selectedRoomId
         val ownMessageSent = lastHandledSendNonce != uiState.ownSendNonce
         val layoutInfo = listState.layoutInfo
@@ -512,6 +533,8 @@ fun TimelinePane(
                                         itemId = item.id,
                                         localPath = path.orEmpty(),
                                         fallbackDurationMs = item.mediaDurationMs?.toLong() ?: 15_000L,
+                                        allowSyntheticDemoFallback = uiState.isDemoMode,
+                                        onError = onReportError,
                                     )
                                 },
                                 onSeekAudio = { itemId, frac -> audioPlayer.seekTo(itemId, frac) },
@@ -540,12 +563,14 @@ fun TimelinePane(
                     onRemoveAttachment = onRemoveStagedAttachment,
                     onOpenAttachPicker = { showAttachPickerSheet = true },
                     onStartVoiceRecord = {
+                        val activeRoomId = uiState.selectedRoomId
                         val granted = ContextCompat.checkSelfPermission(
                             context,
                             Manifest.permission.RECORD_AUDIO,
                         ) == PackageManager.PERMISSION_GRANTED
                         if (granted) {
-                            if (voiceRecorder.startRecording()) {
+                            if (activeRoomId != null && voiceRecorder.startRecording()) {
+                                recordingRoomId = activeRoomId
                                 onSetRecordingVoiceNote(true)
                             }
                         } else {
@@ -554,17 +579,21 @@ fun TimelinePane(
                     },
                     onCancelVoiceRecord = {
                         voiceRecorder.cancelRecording()
+                        recordingRoomId = null
                         onSetRecordingVoiceNote(false)
                     },
                     onFinishVoiceRecord = {
+                        val expectedRoom = recordingRoomId
+                        recordingRoomId = null
                         val recorded = voiceRecorder.stopRecording()
-                        if (recorded != null) {
+                        if (recorded != null && expectedRoom != null && expectedRoom == uiState.selectedRoomId) {
                             onSendVoiceNote(
                                 recorded.file.absolutePath,
                                 recorded.mimeType,
                                 recorded.file.length(),
                             )
                         } else {
+                            recorded?.file?.delete()
                             onSetRecordingVoiceNote(false)
                         }
                     },
@@ -734,7 +763,7 @@ fun TimelinePane(
                                 Text(
                                     text = formatMessageTime(readAt),
                                     style = type.caption,
-                                    color = colors.textTertiary,
+                                    color = colors.textSecondary,
                                 )
                             }
                         }
@@ -1003,8 +1032,10 @@ private fun TimelineTurnBlock(
             verticalArrangement = Arrangement.spacedBy(breakpoint.timelineBurstGap),
             modifier = panelModifier,
         ) {
+            // Side-by-side 36 dp avatar + [SenderName + Timestamp directly above 1st message]
+            // (matches Apple & Qt's ~20 dp name-to-body baseline pitch)
             Row(
-                verticalAlignment = Alignment.CenterVertically,
+                verticalAlignment = Alignment.Top,
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
                 modifier = Modifier.fillMaxWidth(),
             ) {
@@ -1015,23 +1046,65 @@ private fun TimelineTurnBlock(
                     localImagePath = first.senderAvatarMxc?.let { mediaPathCache[it] },
                     presenceBorderColor = if (turn.isOwn) colors.surfaceOwn else colors.surfaceCanvas,
                 )
-                Text(
-                    text = first.senderName?.takeIf { it.isNotBlank() } ?: ClarityStrings.headerUnknownPerson,
-                    style = type.rowTitle,
-                    color = if (turn.isOwn) colors.accent else colors.textPrimary,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f, fill = false),
-                )
-                Text(
-                    text = formatMessageTime(first.timestampMs),
-                    style = type.caption,
-                    color = colors.textSecondary,
-                )
+                Column(
+                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                    modifier = Modifier.weight(1f),
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text(
+                            text = first.senderName?.takeIf { it.isNotBlank() } ?: ClarityStrings.headerUnknownPerson,
+                            style = type.rowTitle,
+                            color = if (turn.isOwn) colors.accent else colors.textPrimary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false),
+                        )
+                        Text(
+                            text = formatMessageTime(first.timestampMs),
+                            style = type.caption,
+                            color = colors.textSecondary,
+                        )
+                    }
+                    val firstTransfer = first.mediaMxcUri?.let { mxc ->
+                        mediaTransfers.values.firstOrNull { it.mxcUri == mxc }
+                    }
+                    TimelineMessageRow(
+                        item = first,
+                        room = room,
+                        isOwn = turn.isOwn,
+                        isBurstEnd = turn.items.size == 1,
+                        isHighlighted = highlightedMessageId == first.id,
+                        leadingStartPadding = 0.dp,
+                        localMediaPath = first.mediaMxcUri?.let { mediaPathCache[it] },
+                        mediaTransfer = firstTransfer,
+                        urlPreviews = urlPreviews,
+                        showLinkPreviews = showLinkPreviews,
+                        audioState = audioState,
+                        onSwipeReply = { onSwipeReply(first) },
+                        onLongPress = { onLongPress(first) },
+                        onReactionClick = { emoji -> onReactionClick(first, emoji) },
+                        onOpenReactors = { onOpenReactors(first) },
+                        onOpenThread = { onOpenThread(first) },
+                        onOpenMediaLightbox = { onOpenMediaLightbox(first) },
+                        onRequestMedia = { full ->
+                            first.mediaMxcUri?.let { onRequestMedia(it, full, first.roomId) }
+                        },
+                        onCancelMediaTransfer = onCancelMediaTransfer,
+                        onRequestUrlPreview = onRequestUrlPreview,
+                        onToggleAudioPlay = { onToggleAudioPlay(first, first.mediaMxcUri?.let { mediaPathCache[it] }) },
+                        onSeekAudio = { frac -> onSeekAudio(first.id, frac) },
+                        onCycleAudioSpeed = onCycleAudioSpeed,
+                        onCopyMessage = { onCopyMessage(first) },
+                    )
+                }
             }
 
-            turn.items.forEachIndexed { idx, item ->
-                val isBurstEnd = idx == turn.items.lastIndex
+            turn.items.drop(1).forEachIndexed { tailIdx, item ->
+                val isBurstEnd = tailIdx == turn.items.lastIndex - 1
                 val transfer = item.mediaMxcUri?.let { mxc ->
                     mediaTransfers.values.firstOrNull { it.mxcUri == mxc }
                 }
@@ -1041,6 +1114,7 @@ private fun TimelineTurnBlock(
                     isOwn = turn.isOwn,
                     isBurstEnd = isBurstEnd,
                     isHighlighted = highlightedMessageId == item.id,
+                    leadingStartPadding = 46.dp,
                     localMediaPath = item.mediaMxcUri?.let { mediaPathCache[it] },
                     mediaTransfer = transfer,
                     urlPreviews = urlPreviews,
@@ -1067,7 +1141,7 @@ private fun TimelineTurnBlock(
     }
 }
 
-@OptIn(ExperimentalLayoutApi::class)
+@OptIn(ExperimentalLayoutApi::class, ExperimentalFoundationApi::class)
 @Composable
 private fun TimelineMessageRow(
     item: FfiTimelineItem,
@@ -1075,6 +1149,7 @@ private fun TimelineMessageRow(
     isOwn: Boolean,
     isBurstEnd: Boolean,
     isHighlighted: Boolean,
+    leadingStartPadding: Dp,
     localMediaPath: String?,
     mediaTransfer: MediaTransferState?,
     urlPreviews: Map<String, FfiUrlPreview>,
@@ -1130,9 +1205,18 @@ private fun TimelineMessageRow(
         }
     }
 
+    val bringIntoViewRequester = remember { BringIntoViewRequester() }
+    LaunchedEffect(isHighlighted) {
+        if (isHighlighted) {
+            delay(60L)
+            runCatching { bringIntoViewRequester.bringIntoView() }
+        }
+    }
+
     val rowModifier = Modifier
         .fillMaxWidth()
-        .padding(start = 46.dp)
+        .padding(start = leadingStartPadding)
+        .bringIntoViewRequester(bringIntoViewRequester)
         .offset { IntOffset(swipeOffsetPx.roundToInt(), 0) }
         .scale(pressScale)
         .clip(RoundedCornerShape(ClarityRadius.r6.dp))
@@ -1224,7 +1308,7 @@ private fun TimelineMessageRow(
             Text(
                 text = "Message deleted",
                 style = type.bodySmall.copy(fontStyle = FontStyle.Italic),
-                color = colors.textTertiary,
+                color = colors.textSecondary,
             )
         } else {
             val blocks = item.displayRichBlocks.ifEmpty { item.richBlocks }
@@ -1308,7 +1392,7 @@ private fun TimelineMessageRow(
                     Text(
                         text = ClarityStrings.timelineEdited,
                         style = type.caption,
-                        color = colors.textTertiary,
+                        color = colors.textSecondary,
                     )
                 }
                 if (showDeliveryGlyph) {
@@ -1680,11 +1764,12 @@ private fun TelegramLongPressOverlay(
     val colors = ClarityTheme.colors
     val type = ClarityTheme.typography
 
+    val scrimAlpha = if (colors.isDark) 0.56f else 0.52f
     Box(
         contentAlignment = Alignment.Center,
         modifier = Modifier
             .fillMaxSize()
-            .background(Color.Black.copy(alpha = 0.42f))
+            .background(Color.Black.copy(alpha = scrimAlpha))
             .clickable(onClick = onDismiss)
             .padding(ClaritySpace.s20.dp),
     ) {
@@ -1751,7 +1836,7 @@ private fun TelegramLongPressOverlay(
                 )
                 SelectionContainer {
                     Text(
-                        text = item.bodyPlain,
+                        text = item.displayBodyPlain(),
                         style = type.body,
                         color = colors.textPrimary,
                     )
@@ -1768,7 +1853,7 @@ private fun TelegramLongPressOverlay(
             ) {
                 OverlayActionRow(icon = ClarityIcon.MessageReply, label = ClarityStrings.timelineReply, onClick = onReply)
                 HorizontalDivider(color = colors.separator)
-                OverlayActionRow(icon = ClarityIcon.MessageReply, label = "Quote", onClick = onQuote)
+                OverlayActionRow(icon = ClarityIcon.MessageQuote, label = "Quote", onClick = onQuote)
                 HorizontalDivider(color = colors.separator)
                 OverlayActionRow(icon = ClarityIcon.MessageThread, label = ClarityStrings.composerPlaceholderThread, onClick = onReplyInThread)
                 HorizontalDivider(color = colors.separator)
@@ -1815,6 +1900,12 @@ private fun OverlayActionRow(
     }
 }
 
+private data class MentionCandidate(
+    val actorId: String?,
+    val displayName: String,
+    val disambiguator: String?,
+)
+
 @Composable
 private fun ComposerBar(
     roomTitle: String,
@@ -1825,7 +1916,7 @@ private fun ComposerBar(
     isRecordingVoiceNote: Boolean,
     onTextChanged: (String) -> Unit,
     onClearMode: () -> Unit,
-    onInsertMention: (String) -> Unit,
+    onInsertMention: (actorId: String?, displayName: String) -> Unit,
     onRemoveAttachment: (String) -> Unit,
     onOpenAttachPicker: () -> Unit,
     onStartVoiceRecord: () -> Unit,
@@ -1838,15 +1929,27 @@ private fun ComposerBar(
 
     val mentionQuery = remember(text) { extractTrailingMentionQuery(text) }
     val mentionMatches = remember(mentionQuery, roomMembers) {
-        val q = mentionQuery?.second?.lowercase() ?: return@remember emptyList<Pair<String, String>>()
+        val q = mentionQuery?.second?.lowercase() ?: return@remember emptyList<MentionCandidate>()
+        val nameCounts = roomMembers
+            .mapNotNull { it.displayName?.trim()?.lowercase()?.takeIf { n -> n.isNotEmpty() } }
+            .groupingBy { it }
+            .eachCount()
         buildList {
             if ("everyone".contains(q)) {
-                add("everyone" to ClarityStrings.composerEveryoneLabel)
+                add(MentionCandidate(actorId = null, displayName = "everyone", disambiguator = null))
             }
             roomMembers.forEach { m ->
-                val name = m.displayName?.takeIf { it.isNotBlank() } ?: return@forEach
+                val name = m.displayName?.trim()?.takeIf { it.isNotBlank() } ?: return@forEach
                 if (q.isEmpty() || name.lowercase().contains(q) || m.matrixUserId.lowercase().contains(q)) {
-                    add(name to m.matrixUserId)
+                    val isDuplicate = (nameCounts[name.lowercase()] ?: 0) > 1
+                    val handle = m.matrixUserId.removePrefix("@").substringBefore(":").takeIf { it.isNotBlank() }
+                    add(
+                        MentionCandidate(
+                            actorId = m.actorId,
+                            displayName = name,
+                            disambiguator = if (isDuplicate) handle ?: m.avatarMonogram else null,
+                        ),
+                    )
                 }
             }
         }.take(5)
@@ -1866,15 +1969,20 @@ private fun ComposerBar(
                     .fillMaxWidth()
                     .padding(bottom = 8.dp),
             ) {
-                items(mentionMatches, key = { it.first + it.second }) { (label, _) ->
+                items(mentionMatches, key = { it.actorId ?: "everyone" }) { candidate ->
+                    val chipText = if (candidate.disambiguator != null) {
+                        "@${candidate.displayName} · ${candidate.disambiguator}"
+                    } else {
+                        "@${candidate.displayName}"
+                    }
                     Text(
-                        text = "@$label",
+                        text = chipText,
                         style = type.caption.copy(fontWeight = FontWeight.SemiBold),
                         color = colors.accent,
                         modifier = Modifier
                             .clip(CircleShape)
                             .background(colors.surfaceSelected)
-                            .clickable { onInsertMention(label) }
+                            .clickable { onInsertMention(candidate.actorId, candidate.displayName) }
                             .padding(horizontal = 10.dp, vertical = 6.dp),
                     )
                 }
@@ -2078,7 +2186,7 @@ private fun ComposerBar(
                                 ClarityStrings.composerPlaceholderChat.replace("{name}", roomTitle)
                             },
                             style = type.body,
-                            color = colors.textTertiary,
+                            color = colors.textSecondary,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                         )

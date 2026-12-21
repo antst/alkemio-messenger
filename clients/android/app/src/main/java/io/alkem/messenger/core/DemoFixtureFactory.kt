@@ -43,9 +43,9 @@ import uniffi.alkemio_ffi.FfiUserDirectoryEntry
  */
 object DemoFixtureFactory {
     const val MY_ACTOR_ID = "demo-actor-me"
-    const val DEMO_IMAGE_MXC = "mxc://alkem.io/demo-clarity-preview"
-    const val DEMO_VOICE_MXC = "mxc://alkem.io/demo-voice-note"
-    const val DEMO_FILE_MXC = "mxc://alkem.io/demo-clarity-spec-pdf"
+    const val DEMO_IMAGE_MXC = "mxc://example.org/demo-clarity-preview"
+    const val DEMO_VOICE_MXC = "mxc://example.org/demo-voice-note"
+    const val DEMO_FILE_MXC = "mxc://example.org/demo-clarity-spec-pdf"
     private const val BASE_TS_MS = 1_766_200_000_000L
 
     fun defaultPreferences(): FfiAppPreferences = FfiAppPreferences(
@@ -115,7 +115,7 @@ object DemoFixtureFactory {
     fun rooms(): List<FfiRoomSummary> = listOf(
         FfiRoomSummary(
             id = "room-design",
-            matrixRoomId = "!design:alkem.io",
+            matrixRoomId = "!design:example.org",
             kind = FfiRoomKind.GROUP,
             title = "Product Design",
             topic = "Alkemio Clarity Android & adaptive shell",
@@ -124,9 +124,9 @@ object DemoFixtureFactory {
             avatarColorIndex = 0u,
             unreadCount = 0u,
             highlightCount = 0u,
-            lastMessageId = "demo-m5",
-            lastMessagePreview = "Looks crisp in both Light and Dark themes!",
-            lastMessageTsMs = BASE_TS_MS - 60_000L,
+            lastMessageId = "demo-m6",
+            lastMessagePreview = "Pushed the updated Compose typography pass — ready for review.",
+            lastMessageTsMs = BASE_TS_MS - 15_000L,
             typingActorIds = emptyList(),
             typingNames = emptyList(),
             isPinned = true,
@@ -153,7 +153,7 @@ object DemoFixtureFactory {
         ),
         FfiRoomSummary(
             id = "room-sofia",
-            matrixRoomId = "!sofia:alkem.io",
+            matrixRoomId = "!sofia:example.org",
             kind = FfiRoomKind.DIRECT,
             title = "Sofia Lind",
             topic = null,
@@ -191,7 +191,7 @@ object DemoFixtureFactory {
         ),
         FfiRoomSummary(
             id = "room-release",
-            matrixRoomId = "!release:alkem.io",
+            matrixRoomId = "!release:example.org",
             kind = FfiRoomKind.GROUP,
             title = "Release Sync",
             topic = "Weekly shipping cadence",
@@ -229,7 +229,7 @@ object DemoFixtureFactory {
         ),
         FfiRoomSummary(
             id = "room-marcus",
-            matrixRoomId = "!marcus:alkem.io",
+            matrixRoomId = "!marcus:example.org",
             kind = FfiRoomKind.DIRECT,
             title = "Marcus Chen",
             topic = null,
@@ -267,7 +267,7 @@ object DemoFixtureFactory {
         ),
         FfiRoomSummary(
             id = "room-ci",
-            matrixRoomId = "!ci:alkem.io",
+            matrixRoomId = "!ci:example.org",
             kind = FfiRoomKind.GROUP,
             title = "CI & Alerts",
             topic = null,
@@ -305,7 +305,7 @@ object DemoFixtureFactory {
         ),
         FfiRoomSummary(
             id = "room-ai",
-            matrixRoomId = "!ai:alkem.io",
+            matrixRoomId = "!ai:example.org",
             kind = FfiRoomKind.DIRECT,
             title = "Alkemio Guidance",
             topic = null,
@@ -382,17 +382,17 @@ object DemoFixtureFactory {
     )
 
     fun roomMembers(): List<FfiRoomMember> = listOf(
-        FfiRoomMember(MY_ACTOR_ID, "@elena:alkem.io", "Elena Vance", null, "EV", 0u, FfiMemberRole.ADMIN, FfiPresenceState.ONLINE),
-        FfiRoomMember("demo-marcus", "@marcus:alkem.io", "Marcus Chen", null, "MC", 1u, FfiMemberRole.MODERATOR, FfiPresenceState.ONLINE),
-        FfiRoomMember("demo-priya", "@priya:alkem.io", "Priya Patel", null, "PP", 2u, FfiMemberRole.MEMBER, FfiPresenceState.UNAVAILABLE),
-        FfiRoomMember("demo-sofia", "@sofia:alkem.io", "Sofia Lind", null, "SL", 4u, FfiMemberRole.MEMBER, FfiPresenceState.ONLINE),
+        FfiRoomMember(MY_ACTOR_ID, "@elena:example.org", "Elena Vance", null, "EV", 0u, FfiMemberRole.ADMIN, FfiPresenceState.ONLINE),
+        FfiRoomMember("demo-marcus", "@marcus:example.org", "Marcus Chen", null, "MC", 1u, FfiMemberRole.MODERATOR, FfiPresenceState.ONLINE),
+        FfiRoomMember("demo-priya", "@priya:example.org", "Priya Patel", null, "PP", 2u, FfiMemberRole.MEMBER, FfiPresenceState.UNAVAILABLE),
+        FfiRoomMember("demo-sofia", "@sofia:example.org", "Sofia Lind", null, "SL", 4u, FfiMemberRole.MEMBER, FfiPresenceState.ONLINE),
     )
 
     fun directoryUsers(): List<FfiUserDirectoryEntry> = listOf(
-        FfiUserDirectoryEntry("demo-sofia", "@sofia:alkem.io", "Sofia Lind", null, "SL", 4u),
-        FfiUserDirectoryEntry("demo-marcus", "@marcus:alkem.io", "Marcus Chen", null, "MC", 1u),
-        FfiUserDirectoryEntry("demo-priya", "@priya:alkem.io", "Priya Patel", null, "PP", 2u),
-        FfiUserDirectoryEntry("demo-noah", "@noah:alkem.io", "Noah Becker", null, "NB", 5u),
+        FfiUserDirectoryEntry("demo-sofia", "@sofia:example.org", "Sofia Lind", null, "SL", 4u),
+        FfiUserDirectoryEntry("demo-marcus", "@marcus:example.org", "Marcus Chen", null, "MC", 1u),
+        FfiUserDirectoryEntry("demo-priya", "@priya:example.org", "Priya Patel", null, "PP", 2u),
+        FfiUserDirectoryEntry("demo-noah", "@noah:example.org", "Noah Becker", null, "NB", 5u),
     )
 
     fun timeline(roomId: String): List<FfiTimelineItem> {
@@ -411,13 +411,20 @@ object DemoFixtureFactory {
                 senderAvatarMonogram = "MC",
                 senderAvatarColorIndex = 1u,
                 timestampMs = BASE_TS_MS - 600_000L,
-                bodyPlain = "Kicking off the Android Jetpack Compose Clarity shell today. Spec: https://alkem.io/clarity",
+                bodyPlain = "Kicking off the Android Jetpack Compose Clarity shell today. Spec: https://example.org/clarity\n\nSecond paragraph confirming the 4 dp paragraph rhythm inside a single message.",
                 bodyHtml = null,
                 richBlocks = listOf(
                     FfiRichBlock.Paragraph(
                         listOf(
                             FfiInlineSpan.Text("Kicking off the Android Jetpack Compose Clarity shell today. Spec: "),
-                            FfiInlineSpan.Link("alkem.io/clarity", "https://alkem.io/clarity"),
+                            FfiInlineSpan.Link("example.org/clarity", "https://example.org/clarity"),
+                        ),
+                    ),
+                    FfiRichBlock.Paragraph(
+                        listOf(
+                            FfiInlineSpan.Text("Second paragraph confirming the "),
+                            FfiInlineSpan.Bold("4 dp"),
+                            FfiInlineSpan.Text(" paragraph rhythm inside a single message."),
                         ),
                     ),
                     FfiRichBlock.Quote(
@@ -428,7 +435,14 @@ object DemoFixtureFactory {
                     FfiRichBlock.Paragraph(
                         listOf(
                             FfiInlineSpan.Text("Kicking off the Android Jetpack Compose Clarity shell today. Spec: "),
-                            FfiInlineSpan.Link("alkem.io/clarity", "https://alkem.io/clarity"),
+                            FfiInlineSpan.Link("example.org/clarity", "https://example.org/clarity"),
+                        ),
+                    ),
+                    FfiRichBlock.Paragraph(
+                        listOf(
+                            FfiInlineSpan.Text("Second paragraph confirming the "),
+                            FfiInlineSpan.Bold("4 dp"),
+                            FfiInlineSpan.Text(" paragraph rhythm inside a single message."),
                         ),
                     ),
                     FfiRichBlock.Quote(
@@ -485,7 +499,10 @@ object DemoFixtureFactory {
                 isVoiceNote = true,
                 isRedacted = false,
                 isEdited = false,
-                replyToId = null,
+                replyToId = "demo-m1",
+                replySenderName = "Marcus Chen",
+                replyPreviewSnippet = "Kicking off the Android Jetpack Compose Clarity shell today.",
+                replyQuoteExcerpt = null,
                 threadRootId = null,
                 threadReplyCount = 2u,
                 reactions = reactions,
@@ -626,6 +643,46 @@ object DemoFixtureFactory {
                 mediaKind = FfiMediaKind.IMAGE,
                 mediaWidth = 800u,
                 mediaHeight = 450u,
+                isVoiceNote = false,
+                isRedacted = false,
+                isEdited = false,
+                replyToId = null,
+                threadRootId = null,
+                threadReplyCount = 0u,
+                reactions = emptyList(),
+                sendState = FfiSendState.SENT,
+                localEchoId = null,
+                serverTsObserved = true,
+                isGroupedWithPrevious = false,
+                startsNewDayUtc = false,
+            ),
+            FfiTimelineItem(
+                id = "demo-m6",
+                matrixEventId = "\$demo-m6",
+                roomId = roomId,
+                senderId = MY_ACTOR_ID,
+                senderName = "Elena Vance",
+                senderAvatarMxc = null,
+                senderAvatarMonogram = "EV",
+                senderAvatarColorIndex = 0u,
+                timestampMs = BASE_TS_MS - 15_000L,
+                bodyPlain = "Pushed the updated Compose typography pass — ready for review.",
+                bodyHtml = null,
+                richBlocks = listOf(
+                    FfiRichBlock.Paragraph(
+                        listOf(FfiInlineSpan.Text("Pushed the updated Compose typography pass — ready for review.")),
+                    ),
+                ),
+                displayRichBlocks = listOf(
+                    FfiRichBlock.Paragraph(
+                        listOf(FfiInlineSpan.Text("Pushed the updated Compose typography pass — ready for review.")),
+                    ),
+                ),
+                mentionedUserIds = emptyList(),
+                mentionsRoom = false,
+                mediaMxcUri = null,
+                mediaMimeType = null,
+                mediaFilename = null,
                 isVoiceNote = false,
                 isRedacted = false,
                 isEdited = false,
@@ -813,17 +870,17 @@ object DemoFixtureFactory {
                 sizeBytes = null,
                 durationMs = null,
                 isVoiceNote = false,
-                url = "https://alkem.io/clarity",
-                urlDomain = "alkem.io",
+                url = "https://example.org/clarity",
+                urlDomain = "example.org",
                 textSnippet = "Alkemio Clarity Design System Specification",
             ),
         )
     }
 
     fun urlPreviews(): Map<String, FfiUrlPreview> = mapOf(
-        "https://alkem.io/clarity" to FfiUrlPreview(
-            url = "https://alkem.io/clarity",
-            canonicalUrl = "https://alkem.io/clarity",
+        "https://example.org/clarity" to FfiUrlPreview(
+            url = "https://example.org/clarity",
+            canonicalUrl = "https://example.org/clarity",
             siteName = "Alkemio",
             title = "Alkemio Clarity — Cross-Platform Design System",
             description = "Unified calm tokens, typography, and adaptive mobile/desktop layouts.",
@@ -844,7 +901,7 @@ object DemoFixtureFactory {
             actorAvatarColorIndex = 1u,
             isRead = false,
             createdAtMs = BASE_TS_MS - 300_000L,
-            browserUrl = "https://alkem.io/spaces/climate-lab",
+            browserUrl = "https://example.org/spaces/climate-lab",
         ),
         FfiAlkemioNotificationItem(
             id = "notif-2",
@@ -858,7 +915,7 @@ object DemoFixtureFactory {
             actorAvatarColorIndex = 4u,
             isRead = false,
             createdAtMs = BASE_TS_MS - 2_400_000L,
-            browserUrl = "https://alkem.io/challenges/design-systems",
+            browserUrl = "https://example.org/challenges/design-systems",
         ),
         FfiAlkemioNotificationItem(
             id = "notif-3",
@@ -872,7 +929,7 @@ object DemoFixtureFactory {
             actorAvatarColorIndex = 2u,
             isRead = true,
             createdAtMs = BASE_TS_MS - 10_800_000L,
-            browserUrl = "https://alkem.io/posts/android-roadmap",
+            browserUrl = "https://example.org/posts/android-roadmap",
         ),
     )
 
@@ -911,7 +968,7 @@ object DemoFixtureFactory {
         }
         val demoRooms = rooms()
         val selectedRoomId = when (scene) {
-            "phone-timeline", "phone-longpress", "phone-lightbox", "phone-thread", "tablet-medium", "tablet-wide" -> "room-design"
+            "phone-timeline", "phone-timeline-top", "phone-longpress", "phone-lightbox", "phone-thread", "tablet-medium", "tablet-wide" -> "room-design"
             else -> null
         }
         val selectedTab = when (scene) {
@@ -963,6 +1020,7 @@ object DemoFixtureFactory {
             mediaPathCache = mediaCache,
             lightboxState = lightbox,
             initialLongPressItemId = if (scene == "phone-longpress") "demo-m3" else null,
+            scrollToTopForPreview = scene == "phone-timeline-top",
             activeThreadRoot = if (scene == "phone-thread") tl.firstOrNull { it.id == "demo-m2" } else null,
             threadReplies = if (scene == "phone-thread") threadReplies("room-design", "demo-m2") else emptyList(),
             topReactionEmojis = listOf("👍", "❤️", "😂", "🔥", "👀", "🚀"),

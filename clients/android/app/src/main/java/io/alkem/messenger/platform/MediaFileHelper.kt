@@ -142,10 +142,11 @@ object MediaFileHelper {
     fun shareFile(context: Context, localFile: File, mimeType: String) {
         if (!localFile.exists()) return
         runCatching {
+            val shareable = ensureInShareableCacheDir(context, localFile)
             val contentUri = FileProvider.getUriForFile(
                 context,
                 "${context.packageName}.fileprovider",
-                localFile,
+                shareable,
             )
             val intent = Intent(Intent.ACTION_SEND).apply {
                 type = mimeType.ifBlank { "*/*" }
@@ -154,6 +155,47 @@ object MediaFileHelper {
             }
             context.startActivity(Intent.createChooser(intent, ClarityStrings.mediaShare))
         }
+    }
+
+    /**
+     * Deletes a temporary staged upload or recorded voice-note file strictly when it lives
+     * inside our `staged_uploads/` or `voice_notes/` cache subdirectories.
+     */
+    fun deleteTempUploadFileIfOwned(path: String) {
+        if (path.isBlank()) return
+        runCatching {
+            val file = File(path).canonicalFile
+            val parentName = file.parentFile?.name
+            if (parentName == "staged_uploads" || parentName == "voice_notes") {
+                file.delete()
+            }
+        }
+    }
+
+    private fun ensureInShareableCacheDir(context: Context, source: File): File {
+        val canonicalSource = source.canonicalFile
+        val allowedRoots = listOf(
+            File(context.cacheDir, "staged_uploads"),
+            File(context.cacheDir, "voice_notes"),
+            File(context.cacheDir, "shared_exports"),
+        ).map { it.canonicalPath + File.separator }
+        if (allowedRoots.any { canonicalSource.path.startsWith(it) }) {
+            return canonicalSource
+        }
+        val exportDir = File(context.cacheDir, "shared_exports").apply { mkdirs() }
+        // Opportunistically prune stale shared exports older than 1 hour
+        val cutoffMs = System.currentTimeMillis() - 3_600_000L
+        exportDir.listFiles()?.forEach { existing ->
+            if (existing.lastModified() < cutoffMs) existing.delete()
+        }
+        val safeName = source.name.replace(Regex("[^A-Za-z0-9._-]"), "_").ifBlank { "media" }
+        val exported = File(exportDir, "${UUID.randomUUID().toString().take(8)}-$safeName")
+        FileInputStream(source).use { input ->
+            FileOutputStream(exported).use { output ->
+                input.copyTo(output)
+            }
+        }
+        return exported
     }
 
     fun formatFileSize(bytes: Long): String {

@@ -45,6 +45,7 @@ enum class ClarityIcon(@DrawableRes val drawableRes: Int) {
     ActionMinus(R.drawable.ic_clarity_minus),
 
     MessageReply(R.drawable.ic_clarity_reply),
+    MessageQuote(R.drawable.ic_action_quote),
     MessageThread(R.drawable.ic_clarity_message_square_text),
     MessageReact(R.drawable.ic_clarity_smile_plus),
     MessageEdit(R.drawable.ic_clarity_pencil),

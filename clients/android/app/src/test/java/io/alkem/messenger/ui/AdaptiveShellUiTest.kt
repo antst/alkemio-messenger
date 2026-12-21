@@ -142,11 +142,11 @@ class AdaptiveShellUiTest {
         // Sidebar chat list + active timeline + docked Group Info inspector all visible simultaneously
         composeRule.onNodeWithText("Release Sync").assertIsDisplayed()
         composeRule.onNodeWithText("Group Info").assertIsDisplayed()
-        composeRule.onNodeWithText(
-            "Awesome! Our outgoing turn stays in one continuous surfaceOwn panel with zero interior seams.",
-        ).assertIsDisplayed()
+        composeRule.onNodeWithText("Looks crisp in both Light and Dark themes!").assertIsDisplayed()
 
-        // Verify QuoteReplyCard is strictly capped <= 520 dp on wide tablet (`widthIn(max = 520.dp)` before `fillMaxWidth()`)
+        // Jump to demo-m3 to verify QuoteReplyCard width is strictly capped <= 520 dp on wide tablet
+        store.jumpToMessage("demo-m3")
+        composeRule.waitForIdle()
         val quoteNodes = composeRule.onAllNodesWithText(
             "Verified the 4 · 8 · 16 spacing tokens and whisper-subtle surfaceOwn tint.",
         )

@@ -41,12 +41,14 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
@@ -64,11 +66,42 @@ import io.alkem.messenger.design.ClarityStrings
 import io.alkem.messenger.design.ClarityTheme
 import io.alkem.messenger.platform.AudioPlaybackState
 import io.alkem.messenger.platform.MediaFileHelper
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import uniffi.alkemio_ffi.FfiReactionSender
 import uniffi.alkemio_ffi.FfiRoomSummary
 import uniffi.alkemio_ffi.FfiTimelineItem
 import uniffi.alkemio_ffi.FfiUrlPreview
 import java.io.File
+
+/**
+ * Controls local image decoding strategy. Production ALWAYS decodes off the main thread via
+ * `Dispatchers.IO` / Coil; Robolectric visual-QA tests may opt into synchronous local decode so
+ * single-frame headless Skia screenshots are deterministic.
+ */
+object LocalImageDecodePolicy {
+    @Volatile
+    var allowSynchronousDecodeForTests: Boolean = false
+}
+
+@Composable
+fun rememberDecodedLocalImage(
+    localPath: String?,
+    maxDimPx: Int,
+): ImageBitmap? {
+    if (localPath.isNullOrBlank()) return null
+    if (LocalImageDecodePolicy.allowSynchronousDecodeForTests) {
+        return remember(localPath, maxDimPx) {
+            decodeSampledBitmap(localPath, maxDimPx)?.asImageBitmap()
+        }
+    }
+    val decoded by produceState<ImageBitmap?>(initialValue = null, key1 = localPath, key2 = maxDimPx) {
+        value = withContext(Dispatchers.IO) {
+            decodeSampledBitmap(localPath, maxDimPx)?.asImageBitmap()
+        }
+    }
+    return decoded
+}
 
 @Composable
 fun InlineImageCard(
@@ -101,13 +134,7 @@ fun InlineImageCard(
             .border(1.dp, colors.separator, shape)
             .clickable(onClick = onOpenLightbox),
     ) {
-        val decodedBitmap = remember(localPath) {
-            if (!localPath.isNullOrBlank() && File(localPath).exists()) {
-                decodeSampledBitmap(localPath, maxDimPx = 1024)?.asImageBitmap()
-            } else {
-                null
-            }
-        }
+        val decodedBitmap = rememberDecodedLocalImage(localPath = localPath, maxDimPx = 1024)
         if (decodedBitmap != null) {
             Image(
                 bitmap = decodedBitmap,
@@ -115,7 +142,7 @@ fun InlineImageCard(
                 contentScale = ContentScale.Crop,
                 modifier = Modifier.fillMaxWidth().height(200.dp),
             )
-        } else if (!localPath.isNullOrBlank() && File(localPath).exists()) {
+        } else if (!localPath.isNullOrBlank()) {
             AsyncImage(
                 model = File(localPath),
                 contentDescription = item.mediaFilename ?: "Image attachment",
@@ -730,11 +757,14 @@ fun formatDurationMs(ms: Long): String {
     return "%d:%02d".format(mins, secs)
 }
 
-private fun decodeSampledBitmap(path: String, maxDimPx: Int): android.graphics.Bitmap? {
+internal fun decodeSampledBitmap(path: String, maxDimPx: Int): android.graphics.Bitmap? {
     return runCatching {
+        val file = File(path)
+        if (!file.exists()) return null
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         BitmapFactory.decodeFile(path, bounds)
         val maxSide = maxOf(bounds.outWidth, bounds.outHeight)
+        if (maxSide <= 0) return null
         var sampleSize = 1
         while (maxSide / sampleSize > maxDimPx) {
             sampleSize *= 2

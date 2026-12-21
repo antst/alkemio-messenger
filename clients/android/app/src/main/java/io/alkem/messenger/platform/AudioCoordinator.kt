@@ -39,7 +39,13 @@ class AudioPlaybackManager(
     private var mediaPlayer: MediaPlayer? = null
     private var progressJob: Job? = null
 
-    fun togglePlay(itemId: String, localPath: String, fallbackDurationMs: Long = 0L) {
+    fun togglePlay(
+        itemId: String,
+        localPath: String,
+        fallbackDurationMs: Long = 0L,
+        allowSyntheticDemoFallback: Boolean = false,
+        onError: ((String) -> Unit)? = null,
+    ) {
         val current = _state.value
         if (current.activeItemId == itemId && mediaPlayer != null) {
             val mp = mediaPlayer ?: return
@@ -59,22 +65,27 @@ class AudioPlaybackManager(
         }
 
         stop()
-        val file = File(localPath)
-        if (!file.exists()) {
-            // Demo/synthetic playback timer fallback when no physical audio file exists
-            _state.value = AudioPlaybackState(
-                activeItemId = itemId,
-                isPlaying = true,
-                positionMs = 0L,
-                durationMs = fallbackDurationMs.coerceAtLeast(15_000L),
-                speed = current.speed,
-            )
-            startSyntheticProgressLoop(itemId)
+        val file = if (localPath.isNotBlank()) File(localPath) else null
+        if (file == null || !file.exists()) {
+            if (allowSyntheticDemoFallback) {
+                // Synthetic demo playback timer strictly restricted to Demo Mode
+                _state.value = AudioPlaybackState(
+                    activeItemId = itemId,
+                    isPlaying = true,
+                    positionMs = 0L,
+                    durationMs = fallbackDurationMs.coerceAtLeast(15_000L),
+                    speed = current.speed,
+                )
+                startSyntheticProgressLoop(itemId)
+            } else {
+                onError?.invoke("Audio file is still downloading or unavailable.")
+            }
             return
         }
 
-        runCatching {
-            val mp = MediaPlayer().apply {
+        var localMp: MediaPlayer? = null
+        try {
+            localMp = MediaPlayer().apply {
                 setDataSource(localPath)
                 prepare()
                 applyPlaybackSpeed(this, current.speed)
@@ -84,8 +95,8 @@ class AudioPlaybackManager(
                 }
                 start()
             }
-            mediaPlayer = mp
-            val dur = mp.duration.toLong().coerceAtLeast(fallbackDurationMs)
+            mediaPlayer = localMp
+            val dur = localMp.duration.toLong().coerceAtLeast(fallbackDurationMs)
             _state.value = AudioPlaybackState(
                 activeItemId = itemId,
                 isPlaying = true,
@@ -94,8 +105,10 @@ class AudioPlaybackManager(
                 speed = current.speed,
             )
             startProgressLoop()
-        }.onFailure {
+        } catch (_: Exception) {
+            runCatching { localMp?.release() }
             stop()
+            onError?.invoke("Could not play this audio message.")
         }
     }
 
@@ -194,14 +207,15 @@ class VoiceNoteRecorder(
         cancelRecording()
         val dir = File(context.cacheDir, "voice_notes").apply { mkdirs() }
         val file = File(dir, "voice-${UUID.randomUUID()}.m4a")
+        var localRec: MediaRecorder? = null
         return try {
-            val rec = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            localRec = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                 MediaRecorder(context)
             } else {
                 @Suppress("DEPRECATION")
                 MediaRecorder()
             }
-            rec.apply {
+            localRec.apply {
                 setAudioSource(MediaRecorder.AudioSource.MIC)
                 setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
                 setAudioEncoder(MediaRecorder.AudioEncoder.AAC)
@@ -211,11 +225,12 @@ class VoiceNoteRecorder(
                 prepare()
                 start()
             }
-            recorder = rec
+            recorder = localRec
             outputFile = file
             startedAtMs = System.currentTimeMillis()
             true
         } catch (_: Exception) {
+            runCatching { localRec?.release() }
             file.delete()
             cancelRecording()
             false

@@ -3,6 +3,9 @@ package io.alkem.messenger.core
 import io.alkem.messenger.platform.OAuthAuthorizer
 import io.alkem.messenger.platform.OAuthCallbackPayload
 import io.alkem.messenger.platform.OAuthError
+import io.alkem.messenger.platform.PickedLocalFile
+import java.io.File
+import kotlin.io.path.createTempDirectory
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.test.StandardTestDispatcher
@@ -98,6 +101,13 @@ class AlkemioStoreTest {
         var getMyProfileCalls = 0
         var reorderedIds: List<String>? = null
         val requestedFilters: MutableList<FfiChatFilter> = mutableListOf()
+        val sentMentionActorIds: MutableList<List<String>> = mutableListOf()
+        var failNextSendText: Boolean = false
+        var clearThreadDraftCalls: Int = 0
+        var fetchRoomHistoryCalls: Int = 0
+        var cachedTimelineOverride: ((String, UInt) -> List<FfiTimelineItem>)? = null
+        var fetchRoomHistoryOverride: ((String, String?) -> FfiTimelinePage)? = null
+        var threadDrafts: MutableMap<String, String> = mutableMapOf()
         var prefs: FfiAppPreferences = DemoFixtureFactory.defaultPreferences()
         val folders: MutableList<FfiChatFolderSummary> = DemoFixtureFactory.folders().toMutableList()
         val rooms: List<FfiRoomSummary> = DemoFixtureFactory.rooms()
@@ -152,16 +162,25 @@ class AlkemioStoreTest {
         override suspend fun setChatFolderMembership(folderId: String, roomUuid: String, isMember: Boolean) {}
         override suspend fun markFolderRead(folderId: String): UInt = 0u
         override fun cachedTimeline(roomUuid: String, beforeTsMs: Long?, limit: UInt): List<FfiTimelineItem> =
-            DemoFixtureFactory.timeline(roomUuid)
+            cachedTimelineOverride?.invoke(roomUuid, limit) ?: DemoFixtureFactory.timeline(roomUuid)
         override fun cachedThread(roomUuid: String, threadRootUuid: String, limit: UInt): List<FfiTimelineItem> =
             DemoFixtureFactory.threadReplies(roomUuid, threadRootUuid)
-        override suspend fun fetchRoomHistory(roomUuid: String, fromToken: String?, limit: UInt): FfiTimelinePage =
-            FfiTimelinePage(DemoFixtureFactory.timeline(roomUuid), null, emptyList())
+        override suspend fun fetchRoomHistory(roomUuid: String, fromToken: String?, limit: UInt): FfiTimelinePage {
+            fetchRoomHistoryCalls += 1
+            return fetchRoomHistoryOverride?.invoke(roomUuid, fromToken)
+                ?: FfiTimelinePage(DemoFixtureFactory.timeline(roomUuid), null, emptyList())
+        }
         override suspend fun fetchThreadReplies(roomUuid: String, rootUuid: String, fromToken: String?, limit: UInt): FfiTimelinePage =
             FfiTimelinePage(DemoFixtureFactory.threadReplies(roomUuid, rootUuid), null, emptyList())
-        override fun getThreadDraft(roomUuid: String, threadRootUuid: String): String? = null
-        override fun saveThreadDraft(roomUuid: String, threadRootUuid: String, text: String): ULong = 1UL
-        override fun clearThreadDraft(roomUuid: String, threadRootUuid: String) {}
+        override fun getThreadDraft(roomUuid: String, threadRootUuid: String): String? = threadDrafts[threadRootUuid]
+        override fun saveThreadDraft(roomUuid: String, threadRootUuid: String, text: String): ULong {
+            threadDrafts[threadRootUuid] = text
+            return 1UL
+        }
+        override fun clearThreadDraft(roomUuid: String, threadRootUuid: String) {
+            clearThreadDraftCalls += 1
+            threadDrafts.remove(threadRootUuid)
+        }
 
         override suspend fun sendTextMessage(
             roomUuid: String,
@@ -172,7 +191,14 @@ class AlkemioStoreTest {
             mentionUserIds: List<String>,
             mentionSpans: List<FfiMentionSpan>,
             mentionRoom: Boolean,
-        ): FfiOutboxReceipt = FfiOutboxReceipt("txn-1", "ev-1")
+        ): FfiOutboxReceipt {
+            if (failNextSendText) {
+                failNextSendText = false
+                throw FfiException.Network("offline")
+            }
+            sentMentionActorIds.add(mentionUserIds)
+            return FfiOutboxReceipt("txn-1", "ev-1")
+        }
         override suspend fun sendMediaFile(req: FfiSendMediaRequest): FfiOutboxReceipt = FfiOutboxReceipt("txn-m", "ev-m")
         override suspend fun editMessage(
             roomUuid: String,
@@ -459,5 +485,183 @@ class AlkemioStoreTest {
             "Unable to send right now.",
             UserFacingError.sanitizeBannerMessage("Unable to send right now."),
         )
+    }
+
+    @Test
+    fun mentionsTrackExactChosenActorIdsAndPruneWhenEditedOut() = runTest(testDispatcher) {
+        val gateway = FakeGateway(restoreResult = true)
+        val store = AlkemioStore(
+            dataDir = "/tmp/test-data",
+            secureStore = FakeSecureStore(),
+            oauthAuthorizer = FakeOAuthAuthorizer(),
+            localPrefs = InMemoryLocalPreferencesStore(),
+            clientFactory = { _, _ -> gateway },
+            ioDispatcher = testDispatcher,
+            appShutdownScope = this,
+        )
+        store.bootstrap()
+        advanceUntilIdle()
+        store.selectRoom("room-design")
+        advanceUntilIdle()
+
+        // Pick second duplicate "Alex" -> sends strictly actor-alex-2
+        store.updateComposerText("Hi @al")
+        store.insertMention(actorId = "actor-alex-2", displayName = "Alex")
+        assertEquals("Hi @Alex ", store.uiState.value.composerText)
+        assertEquals(listOf("actor-alex-2"), store.uiState.value.pendingMentions.map { it.actorId })
+
+        // Pick "Ann" then edit it to "@Anna" -> Ann must be pruned (no prefix false-positive!)
+        store.updateComposerText("${store.uiState.value.composerText}@an")
+        store.insertMention(actorId = "actor-ann", displayName = "Ann")
+        assertEquals(listOf("actor-alex-2", "actor-ann"), store.uiState.value.pendingMentions.map { it.actorId })
+
+        store.updateComposerText("Hi @Alex and @Anna")
+        assertEquals(listOf("actor-alex-2"), store.uiState.value.pendingMentions.map { it.actorId })
+
+        store.sendCurrentMessage()
+        advanceUntilIdle()
+
+        assertEquals(listOf(listOf("actor-alex-2")), gateway.sentMentionActorIds)
+        assertTrue(store.uiState.value.pendingMentions.isEmpty())
+    }
+
+    @Test
+    fun roomSwitchClosesThreadResetsVoiceRecordingAndDeletesDiscardedTempFiles() = runTest(testDispatcher) {
+        val gateway = FakeGateway(restoreResult = true)
+        val store = AlkemioStore(
+            dataDir = "/tmp/test-data",
+            secureStore = FakeSecureStore(),
+            oauthAuthorizer = FakeOAuthAuthorizer(),
+            localPrefs = InMemoryLocalPreferencesStore(),
+            clientFactory = { _, _ -> gateway },
+            ioDispatcher = testDispatcher,
+            appShutdownScope = this,
+        )
+        store.bootstrap()
+        advanceUntilIdle()
+        store.selectRoom("room-design")
+        advanceUntilIdle()
+
+        val rootMsg = store.uiState.value.timeline.first()
+        store.openThread(rootMsg)
+        advanceUntilIdle()
+        store.updateThreadComposerText("Unfinished thread draft")
+        store.setRecordingVoiceNote(true)
+
+        val stagedDir = File(createTempDirectory("staged-test").toFile(), "staged_uploads").apply { mkdirs() }
+        val tempFile = File(stagedDir, "draft-photo.png").apply { writeBytes(byteArrayOf(1, 2, 3)) }
+        store.stagePickedFile(PickedLocalFile(tempFile, "draft-photo.png", "image/png", 3L))
+        assertTrue(tempFile.exists())
+
+        // Switch room -> closes Thread inspector, clears thread draft & recording flag, cleans temp file
+        store.selectRoom("room-sofia")
+        advanceUntilIdle()
+
+        val state = store.uiState.value
+        assertEquals("room-sofia", state.selectedRoomId)
+        assertEquals(InspectorMode.None, state.inspectorMode)
+        assertNull(state.activeThreadRoot)
+        assertEquals("", state.threadComposerText)
+        assertFalse(state.isRecordingVoiceNote)
+        assertFalse("Discarded staged temp upload must be deleted", tempFile.exists())
+    }
+
+    @Test
+    fun threadReplyPreservesDraftOnFailureAndClearsAfterSuccess() = runTest(testDispatcher) {
+        val gateway = FakeGateway(restoreResult = true)
+        val store = AlkemioStore(
+            dataDir = "/tmp/test-data",
+            secureStore = FakeSecureStore(),
+            oauthAuthorizer = FakeOAuthAuthorizer(),
+            localPrefs = InMemoryLocalPreferencesStore(),
+            clientFactory = { _, _ -> gateway },
+            ioDispatcher = testDispatcher,
+            appShutdownScope = this,
+        )
+        store.bootstrap()
+        advanceUntilIdle()
+        store.selectRoom("room-design")
+        advanceUntilIdle()
+
+        val root1 = store.uiState.value.timeline[0]
+        val root2 = store.uiState.value.timeline[1]
+        store.openThread(root1)
+        advanceUntilIdle()
+        store.updateThreadComposerText("Important reply")
+
+        // Opening another thread immediately clears previous threadComposerText
+        store.openThread(root2)
+        assertEquals("", store.uiState.value.threadComposerText)
+        advanceUntilIdle()
+
+        // Failed send preserves threadComposerText and never clears persisted draft
+        store.updateThreadComposerText("Retryable reply")
+        gateway.failNextSendText = true
+        store.sendThreadReply()
+        advanceUntilIdle()
+
+        assertEquals("Retryable reply", store.uiState.value.threadComposerText)
+        assertEquals(0, gateway.clearThreadDraftCalls)
+        assertNotNull(store.uiState.value.errorBanner)
+
+        // Successful send clears both UI composer text and persisted draft
+        store.sendThreadReply()
+        advanceUntilIdle()
+        assertEquals("", store.uiState.value.threadComposerText)
+        assertEquals(1, gateway.clearThreadDraftCalls)
+    }
+
+    @Test
+    fun jumpToMessagePaginatesBackForUnloadedHistoryAndDeletesSentTempMedia() = runTest(testDispatcher) {
+        val gateway = FakeGateway(restoreResult = true)
+        val baseItems = DemoFixtureFactory.timeline("room-design")
+        val olderMsg = baseItems.first().copy(id = "older-history-msg", matrixEventId = "\$older")
+        var allowOlderHistory = false
+        var paginated = false
+        gateway.cachedTimelineOverride = { _, _ ->
+            if (paginated) listOf(olderMsg) + baseItems else baseItems
+        }
+        gateway.fetchRoomHistoryOverride = { _, _ ->
+            if (allowOlderHistory) {
+                paginated = true
+                FfiTimelinePage(listOf(olderMsg), "batch-2", emptyList())
+            } else {
+                FfiTimelinePage(baseItems, "batch-1", emptyList())
+            }
+        }
+
+        val store = AlkemioStore(
+            dataDir = "/tmp/test-data",
+            secureStore = FakeSecureStore(),
+            oauthAuthorizer = FakeOAuthAuthorizer(),
+            localPrefs = InMemoryLocalPreferencesStore(),
+            clientFactory = { _, _ -> gateway },
+            ioDispatcher = testDispatcher,
+            appShutdownScope = this,
+        )
+        store.bootstrap()
+        advanceUntilIdle()
+        store.selectRoom("room-design")
+        advanceUntilIdle()
+
+        // older-history-msg is not in initially loaded timeline; jumpToMessage must paginate back
+        assertFalse(store.uiState.value.timeline.any { it.id == "older-history-msg" })
+        allowOlderHistory = true
+        val historyCallsBefore = gateway.fetchRoomHistoryCalls
+        val nonceBefore = store.uiState.value.jumpToMessageNonce
+        store.jumpToMessage("older-history-msg")
+        advanceUntilIdle()
+
+        assertTrue("jumpToMessage should paginate back", gateway.fetchRoomHistoryCalls > historyCallsBefore)
+        assertTrue("Target message should now be in loaded timeline", store.uiState.value.timeline.any { it.id == "older-history-msg" })
+        assertTrue("jumpToMessageNonce should advance when loaded", store.uiState.value.jumpToMessageNonce > nonceBefore + 1L)
+
+        // Verify staged media temp file is cleaned up after sendMediaFile succeeds
+        val stagedDir = File(createTempDirectory("send-media-test").toFile(), "staged_uploads").apply { mkdirs() }
+        val uploadFile = File(stagedDir, "upload.png").apply { writeBytes(byteArrayOf(9, 8, 7)) }
+        store.stagePickedFile(PickedLocalFile(uploadFile, "upload.png", "image/png", 3L))
+        store.sendCurrentMessage()
+        advanceUntilIdle()
+        assertFalse("Temp upload file should be deleted after successful send", uploadFile.exists())
     }
 }
