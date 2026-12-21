@@ -48,6 +48,61 @@ pub trait JournalStore: Send + Sync {
         through: Option<u64>,
     ) -> DomainResult<()>;
     fn discard(&self, id: DocumentId) -> DomainResult<()>;
+
+    fn blocked(&self, _id: DocumentId) -> DomainResult<Option<CollabBanner>> {
+        Ok(None)
+    }
+    fn set_blocked(&self, _id: DocumentId, _banner: Option<CollabBanner>) -> DomainResult<()> {
+        Ok(())
+    }
+}
+
+pub(crate) fn record_blocked(
+    store: &dyn JournalStore,
+    id: DocumentId,
+    has_journal: bool,
+    banner: CollabBanner,
+) -> bool {
+    if !has_journal {
+        return true;
+    }
+    store.set_blocked(id, Some(banner)).is_ok()
+}
+
+pub(crate) fn connection_from_journal(
+    store: &dyn JournalStore,
+    id: DocumentId,
+    intent: DocumentIntent,
+    background: bool,
+) -> DomainResult<Connection> {
+    let banner = if intent == DocumentIntent::Edit {
+        store.blocked(id)?
+    } else {
+        None
+    };
+    if background && banner.is_some() {
+        return Err(DomainError::Unavailable(
+            "the collaboration journal requires user recovery".into(),
+        ));
+    }
+    let phase = if banner.is_some() {
+        CollabPhase::Ended
+    } else {
+        CollabPhase::Connecting
+    };
+    Ok(Connection {
+        phase,
+        banner,
+        background,
+        ..Connection::default()
+    })
+}
+
+pub(crate) fn drain_identity() -> CollabIdentity {
+    CollabIdentity {
+        name: String::new(),
+        color: "#222222".into(),
+    }
 }
 
 pub struct DocumentSession {
@@ -61,7 +116,6 @@ pub(crate) struct Shared {
     store: Arc<dyn JournalStore>,
     id: DocumentId,
     intent: DocumentIntent,
-    identity: CollabIdentity,
 }
 
 pub(crate) struct Barrier {
@@ -166,10 +220,43 @@ impl DocumentSession {
         identity: CollabIdentity,
         cancel: watch::Receiver<bool>,
     ) -> DomainResult<Self> {
+        Self::open_mode(id, intent, origin, tokens, store, Some(identity), cancel)
+    }
+
+    /// Sync an account journal through the same socket before a window is opened.
+    pub fn open_background(
+        id: DocumentId,
+        origin: &Url,
+        tokens: Arc<dyn TokenProvider>,
+        store: Arc<dyn JournalStore>,
+        cancel: watch::Receiver<bool>,
+    ) -> DomainResult<Self> {
+        Self::open_mode(
+            id,
+            DocumentIntent::Edit,
+            origin,
+            tokens,
+            store,
+            None,
+            cancel,
+        )
+    }
+
+    fn open_mode(
+        id: DocumentId,
+        intent: DocumentIntent,
+        origin: &Url,
+        tokens: Arc<dyn TokenProvider>,
+        store: Arc<dyn JournalStore>,
+        identity: Option<CollabIdentity>,
+        cancel: watch::Receiver<bool>,
+    ) -> DomainResult<Self> {
+        let connection = connection_from_journal(&*store, id, intent, identity.is_none())?;
+        let identity = identity.unwrap_or_else(drain_identity);
         let endpoint = crate::net::endpoint(origin, id, "memo", intent)?;
         let stored = store.load(id)?;
         let memo = load_memo(&stored)?;
-        let presence = Presence::new(&memo, identity.clone());
+        let presence = Presence::new(&memo, identity);
         let pending: VecDeque<_> = stored.journal.into();
         let restored_through = pending.back().map(|(seq, _)| *seq);
         let save = if pending.is_empty() {
@@ -183,7 +270,7 @@ impl DocumentSession {
             state: Mutex::new(State {
                 memo,
                 presence,
-                connection: Connection::default(),
+                connection,
                 save,
                 users: 0,
                 cached_writable: stored.writable,
@@ -202,7 +289,6 @@ impl DocumentSession {
             store,
             id,
             intent,
-            identity,
         });
         tokio::spawn(crate::net::run(shared.clone(), endpoint, tokens, cancel));
         Ok(Self { shared })
@@ -342,13 +428,27 @@ impl DocumentSession {
         }
     }
 
+    pub fn release_background(&self) -> bool {
+        self.shared.release_background()
+    }
+
     /// Retakes a window's existing session while it is draining.
     pub fn reopen(&self) -> bool {
+        self.reopen_with_identity(None)
+    }
+
+    pub fn reopen_with_identity(&self, identity: Option<CollabIdentity>) -> bool {
         let mut state = self.shared.lock();
         if state.connection.phase == CollabPhase::Closed {
             return false;
         }
         state.connection.closing = false;
+        if state.connection.background
+            && let Some(identity) = identity
+        {
+            state.presence.set_identity(identity);
+        }
+        state.connection.background = false;
         if state.connection.phase == CollabPhase::Draining {
             state.connection.phase = CollabPhase::Live;
         }
@@ -369,6 +469,9 @@ impl DocumentSession {
             ));
         }
         self.shared.journal(&mut state)?;
+        if state.connection.phase == CollabPhase::Ended {
+            self.shared.store.set_blocked(self.shared.id, None)?;
+        }
         state.connection.retry += 1;
         state.connection.phase = CollabPhase::Connecting;
         state.connection.banner = None;
@@ -381,11 +484,17 @@ impl DocumentSession {
         if state.connection.closing || state.connection.phase == CollabPhase::Closed {
             return Err(DomainError::Unavailable("memo session is closed".into()));
         }
+        if self.shared.intent == DocumentIntent::View && state.has_edits() {
+            return Err(DomainError::Forbidden(
+                "open the memo for editing to recover local changes".into(),
+            ));
+        }
         self.shared.store.discard(self.shared.id)?;
+        state.disconnected();
         let revision = state.memo.revision();
         state.memo = Memo::default();
         state.memo.advance_revision(revision);
-        state.presence = Presence::new(&state.memo, self.shared.identity.clone());
+        state.presence = Presence::new(&state.memo, state.presence.identity().clone());
         state.pending.clear();
         state.volatile = None;
         state.restored_through = None;
@@ -463,7 +572,11 @@ impl State {
     }
 
     pub(crate) fn leave(&self) -> Option<Vec<u8>> {
-        self.admitted.and_then(|_| self.presence.leave())
+        if self.connection.background {
+            None
+        } else {
+            self.admitted.and_then(|_| self.presence.leave())
+        }
     }
 }
 
@@ -579,7 +692,11 @@ impl Shared {
                 let Some(write) = state.admitted else {
                     return Err(protocol("sync before collaboration admission"));
                 };
-                if !write || self.intent == DocumentIntent::View || state.volatile.is_some() {
+                if !write
+                    || self.intent == DocumentIntent::View
+                    || state.volatile.is_some()
+                    || state.connection.background && !state.has_edits()
+                {
                     return send(wire::EMPTY_SYNC_STEP_2.to_vec());
                 }
                 let diff = state.memo.doc.transact().encode_state_as_update_v1(&vector);
@@ -598,6 +715,11 @@ impl Shared {
                         && self.intent == DocumentIntent::Edit
                         && state.has_edits()
                     {
+                        if state.connection.background
+                            && state.read_reason == Some(CollabBanner::SingleEditor)
+                        {
+                            return Ok(Incoming::Reconnect);
+                        }
                         return Ok(Incoming::End(CollabBanner::AccessChangedWithLocalEdits));
                     }
                     state.connection.phase = CollabPhase::Live;
@@ -609,11 +731,14 @@ impl Shared {
                         && self.intent == DocumentIntent::Edit
                         && !state.has_edits()
                         && state.save == CollabSaveState::Unconfirmed
+                        && !state.connection.background
                     {
                         // Establish a durability baseline, including pre-existing room state.
                         state.due = Some(Instant::now());
                     }
-                    if let Some(frame) = state.presence.frame(true) {
+                    if !state.connection.background
+                        && let Some(frame) = state.presence.frame(true)
+                    {
                         return send(frame);
                     }
                 } else {
@@ -674,6 +799,9 @@ impl Shared {
                                         | "a previous update from this session was not accepted"
                                 ) {
                                     return Ok(Incoming::Reconnect);
+                                }
+                                if state.connection.background {
+                                    state.due = Some(Instant::now() + SAVE_DEBOUNCE);
                                 }
                             }
                         }
@@ -776,8 +904,9 @@ impl Shared {
                 state.due = None;
             }
         }
-        let close =
-            state.connection.closing && (!write || !state.has_edits() && state.barrier.is_none());
+        let close = state.connection.closing
+            && (!write || !state.has_edits() && state.barrier.is_none())
+            || state.connection.background && !state.has_edits() && state.barrier.is_none();
         if state
             .checkpoint_due
             .is_some_and(|due| close || due <= Instant::now())
@@ -786,7 +915,7 @@ impl Shared {
         }
         if close {
             frames.extend(state.leave());
-        } else {
+        } else if !state.connection.background {
             frames.extend(state.presence.frame(renew));
         }
         Ok(Outgoing { frames, close })
@@ -822,6 +951,10 @@ impl Transport for Shared {
     fn handle(&self, state: &mut State, frame: Frame) -> DomainResult<Incoming> {
         Shared::handle(self, state, frame)
     }
+    fn ended(&self, state: &mut State, banner: CollabBanner) -> bool {
+        record_blocked(&*self.store, self.id, !state.pending.is_empty(), banner)
+    }
+
     fn outgoing(&self, state: &mut State, renew: bool) -> DomainResult<Outgoing> {
         Shared::outgoing(self, state, renew)
     }

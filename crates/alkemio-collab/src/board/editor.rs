@@ -120,7 +120,23 @@ impl Editor {
             fields: self.base("rectangle"),
             bound_elements: BTreeMap::new(),
         };
+        let (image, arrow) = match selection.as_slice() {
+            [image] if image.string("type") == Some("image") => (Some(*image), None),
+            [arrow] if arrow.string("type") == Some("arrow") && flag(arrow, "elbowed") => {
+                (None, Some(*arrow))
+            }
+            _ => (None, None),
+        };
+        let (interior, pinned) = arrow.map(elbow::inspect_segments).unwrap_or_default();
         BoardUiState {
+            selected_ids: selection.iter().map(|e| e.id.clone()).collect(),
+            selected_image_id: image.map(|e| e.id.clone()),
+            selected_image_crop: image
+                .and_then(|e| e.fields.get("crop"))
+                .and_then(|crop| serde_json::from_value(crop.clone()).ok()),
+            selected_elbow_id: arrow.map(|e| e.id.clone()),
+            selected_elbow_interior_segments: interior,
+            selected_elbow_pinned_segments: pinned,
             tool: self.tool,
             tool_locked: self.tool_locked,
             selection_count: selection.len() as u64,
@@ -339,7 +355,7 @@ impl Editor {
         Ok(())
     }
 
-    fn clear_gesture(&mut self) {
+    pub(crate) fn clear_gesture(&mut self) {
         self.gesture = None;
         self.hand_at = None;
         self.pan = None;
@@ -1302,11 +1318,10 @@ impl Editor {
             CancelTextEdit => self.text = None,
             SetImageCrop { element_id, crop } => {
                 let image = editable_element(&elements, &element_id)?;
-                if image.string("type") != Some("image")
-                    || crop.is_some_and(|crop| !crop.is_valid())
-                {
+                if image.string("type") != Some("image") {
                     return Err(protocol("invalid whiteboard image crop"));
                 }
+                let crop = crop.map(normalize_crop).transpose()?;
                 edit.set(&element_id, "crop", json!(crop));
             }
             PinElbowSegment {
@@ -1489,6 +1504,33 @@ fn reflow_resized_labels(edit: &mut Edit, elements: &[BoardElement]) -> DomainRe
         }
     }
     Ok(())
+}
+
+fn normalize_crop(mut crop: BoardImageCrop) -> DomainResult<BoardImageCrop> {
+    // Crop edges are usually computed by a normalized pointer transform in
+    // the shell. Accept its rounding error without storing pixels outside
+    // the source image.
+    const CROP_EPSILON: f64 = 1e-6;
+    let clip = |x: f64, width: f64, limit: f64| {
+        let overshoot = x + width - limit;
+        if overshoot > 0. && overshoot <= CROP_EPSILON {
+            let width = limit - x;
+            if x + width > limit {
+                width.next_down()
+            } else {
+                width
+            }
+        } else {
+            width
+        }
+    };
+    crop.width = clip(crop.x, crop.width, crop.natural_width);
+    crop.height = clip(crop.y, crop.height, crop.natural_height);
+    if crop.is_valid() {
+        Ok(crop)
+    } else {
+        Err(protocol("invalid whiteboard image crop"))
+    }
 }
 
 fn editable_element<'a>(elements: &'a [BoardElement], id: &str) -> DomainResult<&'a BoardElement> {

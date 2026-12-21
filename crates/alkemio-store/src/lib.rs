@@ -583,6 +583,9 @@ impl LocalStore {
             ));
         }
         conn.execute_batch(SCHEMA_SQL).map_err(sql_err)?;
+        // Install the collaboration tables before any chat or journal worker
+        // can start. Snapshot and journal writes keep their own FULL connection.
+        conn.execute_batch(collab::SCHEMA).map_err(sql_err)?;
         seed_builtin_chat_folders_on(&conn)?;
         ensure_column(
             &conn,

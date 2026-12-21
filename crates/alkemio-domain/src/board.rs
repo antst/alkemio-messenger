@@ -390,6 +390,18 @@ pub struct BoardUiState {
     pub grid_enabled: bool,
     pub snap_enabled: bool,
     pub cursor_kind: BoardCursorKind,
+    #[serde(default)]
+    pub selected_ids: Vec<String>,
+    #[serde(default)]
+    pub selected_image_id: Option<String>,
+    #[serde(default)]
+    pub selected_image_crop: Option<BoardImageCrop>,
+    #[serde(default)]
+    pub selected_elbow_id: Option<String>,
+    #[serde(default)]
+    pub selected_elbow_interior_segments: Vec<u64>,
+    #[serde(default)]
+    pub selected_elbow_pinned_segments: Vec<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

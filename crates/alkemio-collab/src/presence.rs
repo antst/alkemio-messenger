@@ -32,6 +32,15 @@ pub struct Presence {
 }
 
 impl Presence {
+    pub(crate) fn identity(&self) -> &CollabIdentity {
+        &self.local.user
+    }
+
+    pub(crate) fn set_identity(&mut self, identity: CollabIdentity) {
+        self.local.user = identity;
+        self.dirty = true;
+    }
+
     pub fn new(memo: &Memo, user: CollabIdentity) -> Self {
         Self {
             awareness: Awareness::new(memo.doc.clone()),

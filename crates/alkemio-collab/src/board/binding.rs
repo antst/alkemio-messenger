@@ -22,13 +22,28 @@ pub(super) fn box_of(e: &BoardElement) -> BoardRect {
     }
 }
 
-pub(super) fn linear_points(e: &BoardElement) -> Vec<BoardPoint> {
+/// Convert a stored point, including fixed-segment endpoints, from the
+/// element origin into the same scene coordinates used for hit testing.
+pub(super) fn world_point(e: &BoardElement, [x, y]: [f64; 2]) -> BoardPoint {
+    use std::f64::consts::{FRAC_PI_2, PI, TAU};
     let r = box_of(e);
-    let c = center(r);
-    let angle = e.number("angle", 0.);
+    let at = point(x + r.x, y + r.y);
+    let pivot = center(r);
+    let angle = e.number("angle", 0.).rem_euclid(TAU);
+    let (dx, dy) = (at.x - pivot.x, at.y - pivot.y);
+    match angle {
+        0. => at,
+        FRAC_PI_2 => translate(pivot, -dy, dx),
+        PI => translate(pivot, -dx, -dy),
+        a if a == PI + FRAC_PI_2 => translate(pivot, dy, -dx),
+        _ => rotate(at, pivot, angle),
+    }
+}
+
+pub(super) fn linear_points(e: &BoardElement) -> Vec<BoardPoint> {
     e.points()
         .into_iter()
-        .map(|[x, y]| rotate(point(x + r.x, y + r.y), c, angle))
+        .map(|point| world_point(e, point))
         .collect()
 }
 

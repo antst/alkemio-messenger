@@ -61,6 +61,7 @@ pub(crate) struct Connection {
     pub phase: CollabPhase,
     pub banner: Option<CollabBanner>,
     pub closing: bool,
+    pub background: bool,
     pub retry: u64,
 }
 
@@ -70,6 +71,7 @@ impl Default for Connection {
             phase: CollabPhase::Connecting,
             banner: None,
             closing: false,
+            background: false,
             retry: 0,
         }
     }
@@ -105,6 +107,15 @@ pub(crate) trait Transport: Send + Sync + 'static {
     fn handle(&self, state: &mut Self::State, frame: Frame) -> DomainResult<Incoming>;
     fn outgoing(&self, state: &mut Self::State, renew: bool) -> DomainResult<Outgoing>;
 
+    fn state_changed(&self, _state: &mut Self::State) {}
+
+    /// Return false if a terminal journal could not be marked for recovery.
+    /// Keep a headless owner in that case so the coordinator cannot retry it
+    /// in a loop as soon as the transport disappears.
+    fn ended(&self, _state: &mut Self::State, _banner: CollabBanner) -> bool {
+        true
+    }
+
     fn lock(&self) -> MutexGuard<'_, Self::State> {
         self.state().lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -114,9 +125,27 @@ pub(crate) trait Transport: Send + Sync + 'static {
     fn signal_incoming(&self) {
         self.signal();
     }
+    /// Hand off a headless document to an interactive session of another intent.
+    /// Fencing the old transport keeps late replies from touching the journal.
+    fn release_background(&self) -> bool {
+        let mut state = self.lock();
+        if state.connection().phase == CollabPhase::Closed {
+            return true;
+        }
+        if !state.connection().background {
+            return false;
+        }
+        state.connection().closing = true;
+        state.connection().retry += 1;
+        self.finish(&mut state);
+        self.notify().notify_one();
+        true
+    }
+
     fn finish(&self, state: &mut Self::State) {
         state.disconnected();
         state.connection().phase = CollabPhase::Closed;
+        self.state_changed(state);
         self.signal();
     }
 }
@@ -225,8 +254,18 @@ async fn reconnect(shared: &impl Transport, endpoint: Url, tokens: Arc<dyn Token
                 shared.finish(&mut state);
                 return;
             }
-            state.connection().phase = CollabPhase::Connecting;
-            state.connection().retry
+            if state.connection().phase == CollabPhase::Ended {
+                None
+            } else {
+                state.connection().phase = CollabPhase::Connecting;
+                shared.state_changed(&mut state);
+                Some(state.connection().retry)
+            }
+        };
+        let Some(version) = version else {
+            shared.notify().notified().await;
+            attempt = 0;
+            continue;
         };
         shared.signal();
         let mut connecting = std::pin::pin!(connect(&endpoint, tokens.as_ref()));
@@ -250,14 +289,21 @@ async fn reconnect(shared: &impl Transport, endpoint: Url, tokens: Arc<dyn Token
                 shared.finish(&mut state);
                 return;
             }
-            state.disconnected();
             if state.connection().retry != version {
                 continue;
+            }
+            if !matches!(exit, Exit::End(_)) {
+                state.disconnected();
             }
             match exit {
                 Exit::End(banner) => {
                     state.connection().phase = CollabPhase::Ended;
                     state.connection().banner = Some(banner);
+                    if shared.ended(&mut state, banner) && state.connection().background {
+                        shared.finish(&mut state);
+                        return;
+                    }
+                    state.disconnected();
                 }
                 Exit::RoomFull => {
                     state.connection().phase = CollabPhase::Reconnecting;
@@ -274,21 +320,10 @@ async fn reconnect(shared: &impl Transport, endpoint: Url, tokens: Arc<dyn Token
                 Exit::Changed => continue,
                 Exit::Closed => unreachable!(),
             }
+            shared.state_changed(&mut state);
         }
         shared.signal();
         if matches!(exit, Exit::End(_)) {
-            loop {
-                shared.notify().notified().await;
-                let mut state = shared.lock();
-                if state.connection().closing {
-                    shared.finish(&mut state);
-                    return;
-                }
-                if state.connection().retry != version {
-                    break;
-                }
-            }
-            attempt = 0;
             continue;
         }
         if live {
@@ -354,6 +389,7 @@ async fn pump(
                 return Exit::Changed;
             }
             let outgoing = shared.outgoing(&mut state, renew);
+            shared.state_changed(&mut state);
             if outgoing.as_ref().is_ok_and(|value| value.close) {
                 shared.finish(&mut state);
             }
@@ -446,6 +482,7 @@ async fn pump(
                 return Exit::Changed;
             }
             let incoming = wire::decode(&data).and_then(|frame| shared.handle(&mut state, frame));
+            shared.state_changed(&mut state);
             *was_live |= state.connection().phase == CollabPhase::Live;
             incoming
         };

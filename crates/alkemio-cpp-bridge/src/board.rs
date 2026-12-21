@@ -484,6 +484,16 @@ impl CppBoardSession {
     pub fn retry(&self) -> CppUnitResult {
         self.window().and_then(WhiteboardSession::retry).into()
     }
+    pub fn discard_local_edits(&self) -> CppUnitResult {
+        self.window()
+            .and_then(WhiteboardSession::discard_local_edits)
+            .into()
+    }
+    pub fn reload_saved(&self) -> CppUnitResult {
+        self.window()
+            .and_then(WhiteboardSession::reload_saved)
+            .into()
+    }
     pub fn close(&self) -> CppUnitResult {
         self.window().and_then(WhiteboardSession::close).into()
     }
@@ -684,6 +694,24 @@ impl From<BoardUiState> for CppBoardUiState {
             grid_enabled: v.grid_enabled,
             snap_enabled: v.snap_enabled,
             cursor_kind: v.cursor_kind.into(),
+            selected_ids: v.selected_ids,
+            selected_image_id: v.selected_image_id.into(),
+            selected_image_crop: v.selected_image_crop.map_or_else(Default::default, |crop| {
+                CppOptionalBoardImageCrop {
+                    has_value: true,
+                    value: CppBoardImageCrop {
+                        x: crop.x,
+                        y: crop.y,
+                        width: crop.width,
+                        height: crop.height,
+                        natural_width: crop.natural_width,
+                        natural_height: crop.natural_height,
+                    },
+                }
+            }),
+            selected_elbow_id: v.selected_elbow_id.into(),
+            selected_elbow_interior_segments: v.selected_elbow_interior_segments,
+            selected_elbow_pinned_segments: v.selected_elbow_pinned_segments,
         }
     }
 }
