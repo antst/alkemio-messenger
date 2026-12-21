@@ -244,7 +244,7 @@ public:
     virtual void fetchOlderHistory(const QString &roomId,
                                    std::function<void(BackendResult<QVector<TimelineItemDto>>)> cb) = 0;
     virtual void markRoomRead(const QString &roomId,
-                              std::function<void(BackendResult<Unit>)> cb) = 0;
+                              std::function<void(BackendResult<bool>)> cb) = 0;
     virtual void setRoomMuted(const QString &roomId,
                               bool muted,
                               std::function<void(BackendResult<Unit>)> cb) = 0;

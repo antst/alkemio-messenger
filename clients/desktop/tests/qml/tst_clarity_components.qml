@@ -756,7 +756,22 @@ Item {
                 compare(GapFillHarness.controller.timelineAtBottom, false)
                 compare(lv.contentY, scrolledY)
 
-                // 5. Scrolling back to bottom re-pins and restores timelineAtBottom === true
+                // 5. Switching from scrolled-up Room A to Room B MUST scroll Room B cleanly to bottom!
+                const prevRoomId = GapFillHarness.controller.selectedRoomId
+                GapFillHarness.selectAlternateHydratedRoom(24)
+                verify(GapFillHarness.controller.selectedRoomId !== prevRoomId)
+                wait(40)
+                waitForRendering(lv)
+                compare(lv.count, 26)
+                compare(lv.pinnedToBottom, true)
+                compare(GapFillHarness.controller.timelineAtBottom, true)
+                verify(lv.atYEnd)
+
+                // 6. Scrolling up and back to bottom re-pins and restores timelineAtBottom === true
+                lv.pinnedToBottom = false
+                lv.contentY = lv.originY + 24
+                wait(20)
+                compare(GapFillHarness.controller.timelineAtBottom, false)
                 lv.scrollToBottom()
                 wait(30)
                 waitForRendering(lv)

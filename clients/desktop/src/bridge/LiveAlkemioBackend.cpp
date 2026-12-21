@@ -1769,14 +1769,14 @@ void LiveAlkemioBackend::fetchOlderHistory(const QString &roomId,
 }
 
 void LiveAlkemioBackend::markRoomRead(const QString &roomId,
-                                      std::function<void(BackendResult<Unit>)> cbFn) {
+                                      std::function<void(BackendResult<bool>)> cbFn) {
     std::shared_ptr<ClientInstance> inst;
     {
         QMutexLocker locker(&m_clientMutex);
         inst = m_client;
     }
     if (!inst) {
-        cbFn(BackendResult<Unit>::ok(Unit{}));
+        cbFn(BackendResult<bool>::ok(false));
         return;
     }
     QPointer<LiveAlkemioBackend> self(this);
@@ -1785,12 +1785,13 @@ void LiveAlkemioBackend::markRoomRead(const QString &roomId,
         if (res.error.has_error) {
             const auto err = mapError(res.error);
             QMetaObject::invokeMethod(
-                self, [cbFn = std::move(cbFn), err]() { cbFn(BackendResult<Unit>::err(err)); },
+                self, [cbFn = std::move(cbFn), err]() { cbFn(BackendResult<bool>::err(err)); },
                 Qt::QueuedConnection);
             return;
         }
+        const bool marked = res.value;
         QMetaObject::invokeMethod(
-            self, [cbFn = std::move(cbFn)]() { cbFn(BackendResult<Unit>::ok(Unit{})); },
+            self, [cbFn = std::move(cbFn), marked]() { cbFn(BackendResult<bool>::ok(marked)); },
             Qt::QueuedConnection);
     });
 }
