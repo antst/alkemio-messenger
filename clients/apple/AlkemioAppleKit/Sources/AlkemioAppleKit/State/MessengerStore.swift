@@ -1,3 +1,4 @@
+import AVFoundation
 import AlkemioFFI
 import Foundation
 import ImageIO
@@ -364,6 +365,8 @@ public final class MessengerStore {
     public var selectedCallAudioOutputId: String?
     public var callVideoInputDevices: [CallVideoDevice] = []
     public var selectedCallVideoInputId: String?
+    public var callMicPermissionStatus: CallMediaPermissionStatus = .authorized
+    public var callCameraPermissionStatus: CallMediaPermissionStatus = .authorized
 
     public var bannedMembers: [FfiUserDirectoryEntry] = []
     public var isLoadingBannedMembers: Bool = false
@@ -5483,6 +5486,8 @@ public final class MessengerStore {
         selectedCallAudioOutputId = snapshot.selectedAudioOutputId
         callVideoInputDevices = snapshot.videoInputDevices
         selectedCallVideoInputId = snapshot.selectedVideoInputId
+        callMicPermissionStatus = snapshot.micPermissionStatus
+        callCameraPermissionStatus = snapshot.cameraPermissionStatus
     }
 
     /// Starts a new LiveKit call or joins an existing active call in `roomId`.
@@ -5907,6 +5912,14 @@ public final class MessengerStore {
             selectedCallVideoInputId = deviceId
         } catch {
             errorBanner = "Failed to switch camera: \(describeError(error))"
+        }
+    }
+
+    public func requestCallMediaPermission(for mediaType: AVMediaType) async {
+        do {
+            try await callTransport.requestMediaPermission(for: mediaType)
+        } catch {
+            errorBanner = describeError(error)
         }
     }
 

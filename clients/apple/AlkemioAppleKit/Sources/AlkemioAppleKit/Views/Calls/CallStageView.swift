@@ -781,6 +781,15 @@ public struct CallStageView: View {
         )
     }
 
+    #if os(macOS)
+    private static func openPrivacySettings(camera: Bool) {
+        let anchor = camera ? "Privacy_Camera" : "Privacy_Microphone"
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?\(anchor)") {
+            NSWorkspace.shared.open(url)
+        }
+    }
+    #endif
+
     // MARK: - Single Floating HUD Capsule (44 pt circular buttons + ONE Leave pill)
 
     private var floatingControlHud: some View {
@@ -798,16 +807,31 @@ public struct CallStageView: View {
 
                 #if os(macOS)
                 Menu {
+                    if store.callMicPermissionStatus == .denied {
+                        Button("Microphone access denied — Open System Settings…") {
+                            Self.openPrivacySettings(camera: false)
+                        }
+                        Divider()
+                    } else if store.callMicPermissionStatus == .notDetermined {
+                        Button("Allow Microphone Access…") {
+                            Task { await store.requestCallMediaPermission(for: .audio) }
+                        }
+                        Divider()
+                    }
                     if !store.callAudioInputDevices.isEmpty {
                         Section("Microphone") {
                             ForEach(store.callAudioInputDevices) { device in
-                                Button {
-                                    Task { await store.selectCallAudioInput(device.id) }
-                                } label: {
-                                    Label(
-                                        device.name,
-                                        systemImage: store.selectedCallAudioInputId == device.id ? "checkmark" : ""
+                                Toggle(
+                                    isOn: Binding(
+                                        get: { store.selectedCallAudioInputId == device.id },
+                                        set: { isOn in
+                                            if isOn {
+                                                Task { await store.selectCallAudioInput(device.id) }
+                                            }
+                                        }
                                     )
+                                ) {
+                                    Text(device.name)
                                 }
                             }
                         }
@@ -815,13 +839,17 @@ public struct CallStageView: View {
                     if !store.callAudioOutputDevices.isEmpty {
                         Section("Speaker") {
                             ForEach(store.callAudioOutputDevices) { device in
-                                Button {
-                                    Task { await store.selectCallAudioOutput(device.id) }
-                                } label: {
-                                    Label(
-                                        device.name,
-                                        systemImage: store.selectedCallAudioOutputId == device.id ? "checkmark" : ""
+                                Toggle(
+                                    isOn: Binding(
+                                        get: { store.selectedCallAudioOutputId == device.id },
+                                        set: { isOn in
+                                            if isOn {
+                                                Task { await store.selectCallAudioOutput(device.id) }
+                                            }
+                                        }
                                     )
+                                ) {
+                                    Text(device.name)
                                 }
                             }
                         }
@@ -829,13 +857,17 @@ public struct CallStageView: View {
                     if !store.callVideoInputDevices.isEmpty {
                         Section("Camera") {
                             ForEach(store.callVideoInputDevices) { device in
-                                Button {
-                                    Task { await store.selectCallVideoInput(device.id) }
-                                } label: {
-                                    Label(
-                                        device.name,
-                                        systemImage: store.selectedCallVideoInputId == device.id ? "checkmark" : ""
+                                Toggle(
+                                    isOn: Binding(
+                                        get: { store.selectedCallVideoInputId == device.id },
+                                        set: { isOn in
+                                            if isOn {
+                                                Task { await store.selectCallVideoInput(device.id) }
+                                            }
+                                        }
                                     )
+                                ) {
+                                    Text(device.name)
                                 }
                             }
                         }
@@ -873,16 +905,31 @@ public struct CallStageView: View {
 
                 #if os(macOS)
                 Menu {
+                    if store.callCameraPermissionStatus == .denied {
+                        Button("Camera access denied — Open System Settings…") {
+                            Self.openPrivacySettings(camera: true)
+                        }
+                        Divider()
+                    } else if store.callCameraPermissionStatus == .notDetermined {
+                        Button("Allow Camera Access…") {
+                            Task { await store.requestCallMediaPermission(for: .video) }
+                        }
+                        Divider()
+                    }
                     if !store.callVideoInputDevices.isEmpty {
                         Section("Camera") {
                             ForEach(store.callVideoInputDevices) { device in
-                                Button {
-                                    Task { await store.selectCallVideoInput(device.id) }
-                                } label: {
-                                    Label(
-                                        device.name,
-                                        systemImage: store.selectedCallVideoInputId == device.id ? "checkmark" : ""
+                                Toggle(
+                                    isOn: Binding(
+                                        get: { store.selectedCallVideoInputId == device.id },
+                                        set: { isOn in
+                                            if isOn {
+                                                Task { await store.selectCallVideoInput(device.id) }
+                                            }
+                                        }
                                     )
+                                ) {
+                                    Text(device.name)
                                 }
                             }
                         }

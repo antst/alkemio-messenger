@@ -465,4 +465,58 @@ final class ClaritySlice6Tests: XCTestCase {
         XCTAssertEqual(transport.selectedVideoIds, ["cam-usb"])
         XCTAssertEqual(store.selectedCallVideoInputId, "cam-usb")
     }
+
+    func testReconcileAudioSelectionFollowsDefaultAndFallsBackOnDisconnect() {
+        // Following System Default stays pinned to defaultId on OS changes.
+        let follow = LiveKitCallTransport.reconcileAudioSelection(
+            currentId: "default",
+            availableIds: ["default", "airpods", "builtin"],
+            defaultId: "default",
+            followDefault: true
+        )
+        XCTAssertEqual(follow.selectedId, "default")
+        XCTAssertTrue(follow.followDefault)
+        XCTAssertFalse(follow.switchedToDefault)
+
+        // Manual device stays selected while still connected.
+        let keepManual = LiveKitCallTransport.reconcileAudioSelection(
+            currentId: "airpods",
+            availableIds: ["default", "airpods", "builtin"],
+            defaultId: "default",
+            followDefault: false
+        )
+        XCTAssertEqual(keepManual.selectedId, "airpods")
+        XCTAssertFalse(keepManual.followDefault)
+        XCTAssertFalse(keepManual.switchedToDefault)
+
+        // Disconnected manual device falls back cleanly to System Default.
+        let fallback = LiveKitCallTransport.reconcileAudioSelection(
+            currentId: "airpods",
+            availableIds: ["default", "builtin"],
+            defaultId: "default",
+            followDefault: false
+        )
+        XCTAssertEqual(fallback.selectedId, "default")
+        XCTAssertTrue(fallback.followDefault)
+        XCTAssertTrue(fallback.switchedToDefault)
+    }
+
+    func testMediaPermissionStatusMapping() {
+        XCTAssertEqual(
+            LiveKitCallTransport.mediaPermissionStatus(for: .video, statusProvider: { _ in .authorized }),
+            .authorized
+        )
+        XCTAssertEqual(
+            LiveKitCallTransport.mediaPermissionStatus(for: .audio, statusProvider: { _ in .notDetermined }),
+            .notDetermined
+        )
+        XCTAssertEqual(
+            LiveKitCallTransport.mediaPermissionStatus(for: .video, statusProvider: { _ in .denied }),
+            .denied
+        )
+        XCTAssertEqual(
+            LiveKitCallTransport.mediaPermissionStatus(for: .audio, statusProvider: { _ in .restricted }),
+            .denied
+        )
+    }
 }
