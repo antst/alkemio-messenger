@@ -3,7 +3,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Once};
 use std::time::Duration;
 
+mod board;
 mod call_media;
+use board::CppBoardSession;
 mod collab;
 use collab::{CppDocumentEvents, CppMemoSession};
 
@@ -1297,6 +1299,186 @@ pub mod ffi {
         pub error: CppError,
     }
 
+    #[derive(Debug, Clone, Copy, Default)]
+    pub struct CppBoardRect {
+        pub x: f64,
+        pub y: f64,
+        pub width: f64,
+        pub height: f64,
+    }
+
+    #[derive(Debug, Clone, Copy, Default)]
+    pub struct CppOptionalBoardRect {
+        pub has_value: bool,
+        pub value: CppBoardRect,
+    }
+
+    #[derive(Debug, Clone, Copy, Default)]
+    pub struct CppBoardPoint {
+        pub x: f64,
+        pub y: f64,
+    }
+
+    #[derive(Debug, Clone, Copy)]
+    pub struct CppOptionalBoardPoint {
+        pub has_value: bool,
+        pub value: CppBoardPoint,
+    }
+
+    #[derive(Debug, Clone, Copy, Default)]
+    pub struct CppOptionalU64 {
+        pub has_value: bool,
+        pub value: u64,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum CppBoardLayer {
+        Base,
+        Lifted,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum CppBoardPointerButton {
+        Up,
+        Down,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum CppBoardPointerTool {
+        Pointer,
+        Laser,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum CppBoardImageSize {
+        Card,
+        Screen,
+        Original,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum CppBoardEffectKind {
+        Reaction,
+        TimerChanged,
+    }
+
+    #[derive(Debug, Clone)]
+    pub struct CppBoardEffect {
+        pub kind: CppBoardEffectKind,
+        pub emoji: String,
+        pub x: f64,
+        pub y: f64,
+        pub sender_name: String,
+        pub color: String,
+    }
+
+    #[derive(Debug, Clone)]
+    pub struct CppBoardDrawItem {
+        pub id: String,
+        pub epoch: u64,
+        pub x: f64,
+        pub y: f64,
+        pub width: f64,
+        pub height: f64,
+        pub angle: f64,
+        pub bounds: CppBoardRect,
+        pub opacity: f64,
+        pub clip: CppOptionalBoardRect,
+        pub layer: CppBoardLayer,
+        pub ops: Vec<u8>,
+    }
+
+    #[derive(Debug, Clone)]
+    pub struct CppBoardFrameInfo {
+        pub id: String,
+        pub name: String,
+        pub x: f64,
+        pub y: f64,
+        pub width: f64,
+        pub height: f64,
+    }
+
+    #[derive(Debug, Clone)]
+    pub struct CppBoardCursor {
+        pub client_id: u64,
+        pub display_name: String,
+        pub color: String,
+        pub x: f64,
+        pub y: f64,
+        pub button: CppBoardPointerButton,
+        pub tool: CppBoardPointerTool,
+        pub viewport_bounds: CppOptionalBoardRect,
+        pub is_followed: bool,
+        pub selected_element_ids: Vec<String>,
+    }
+
+    #[derive(Debug, Clone)]
+    pub struct CppBoardLaserTrail {
+        pub client_id: u64,
+        pub color: String,
+        pub points: Vec<CppBoardPoint>,
+    }
+
+    #[derive(Debug, Clone, Default)]
+    pub struct CppBoardTimer {
+        pub started_by: String,
+        pub remaining_seconds: u32,
+    }
+
+    #[derive(Debug, Clone, Default)]
+    pub struct CppBoardOverlay {
+        pub cursors: Vec<CppBoardCursor>,
+        pub laser_trails: Vec<CppBoardLaserTrail>,
+        pub has_timer: bool,
+        pub timer: CppBoardTimer,
+        pub frame_labels: Vec<CppBoardFrameInfo>,
+        pub presenter: CppOptionalU64,
+    }
+
+    #[derive(Debug, Clone)]
+    pub struct CppBoardAssetRequest {
+        pub file_id: String,
+        pub storage_id: String,
+        pub size: CppBoardImageSize,
+    }
+
+    #[derive(Debug, Clone, Copy, Default)]
+    pub struct CppBoardCameraRequest {
+        pub has_value: bool,
+        pub fit_rect: CppBoardRect,
+    }
+
+    #[derive(Debug, Clone, Default)]
+    pub struct CppBoardFrame {
+        pub rev: u64,
+        pub full: bool,
+        pub upserts: Vec<CppBoardDrawItem>,
+        pub removes: Vec<String>,
+        pub has_order: bool,
+        pub order: Vec<String>,
+        pub background_color: String,
+        pub scene_bounds: CppOptionalBoardRect,
+        pub frames: Vec<CppBoardFrameInfo>,
+        pub has_overlay: bool,
+        pub overlay: CppBoardOverlay,
+        pub camera_request: CppBoardCameraRequest,
+        pub effects: Vec<CppBoardEffect>,
+        pub asset_requests: Vec<CppBoardAssetRequest>,
+    }
+
+    pub struct CppBoardOpenResult {
+        pub board: Box<CppBoardSession>,
+        pub error: CppError,
+    }
+    pub struct CppBoardFrameResult {
+        pub value: CppBoardFrame,
+        pub error: CppError,
+    }
+    pub struct CppBoardPdfResult {
+        pub value: Vec<u8>,
+        pub error: CppError,
+    }
+
     unsafe extern "C++" {
         include!("alkemio_cpp_bridge_host.h");
 
@@ -1323,6 +1505,43 @@ pub mod ffi {
             events: &CppDocumentEvents,
             timeout_ms: u32,
         ) -> CppDocumentChange;
+        type CppBoardSession;
+        fn open_whiteboard(
+            self: &CppAlkemioClient,
+            id: &str,
+            intent: CppDocumentIntent,
+        ) -> CppBoardOpenResult;
+        fn open_whiteboard_with_identity(
+            self: &CppAlkemioClient,
+            id: &str,
+            intent: CppDocumentIntent,
+            identity: CppCollabIdentity,
+        ) -> CppBoardOpenResult;
+        fn session_id(self: &CppBoardSession) -> String;
+        fn document_id(self: &CppBoardSession) -> String;
+        fn status(self: &CppBoardSession) -> CppCollabStatusResult;
+        fn take_frame(self: &CppBoardSession, since_rev: CppOptionalU64) -> CppBoardFrameResult;
+        fn set_viewport(self: &CppBoardSession, rect: CppBoardRect) -> CppUnitResult;
+        fn set_pointer(
+            self: &CppBoardSession,
+            point: CppOptionalBoardPoint,
+            button: CppBoardPointerButton,
+            tool: CppBoardPointerTool,
+        ) -> CppUnitResult;
+        fn follow(self: &CppBoardSession, client_id: CppOptionalU64) -> CppUnitResult;
+        fn fit_scene(self: &CppBoardSession) -> CppUnitResult;
+        fn fit_frame(self: &CppBoardSession, id: &str) -> CppUnitResult;
+        fn export_svg(self: &CppBoardSession, id: CppOptionalString) -> CppStringResult;
+        fn export_pdf(self: &CppBoardSession, id: CppOptionalString) -> CppBoardPdfResult;
+        fn resolve_asset(
+            self: &CppBoardSession,
+            storage_id: &str,
+            size: CppBoardImageSize,
+        ) -> CppStringResult;
+        fn park(self: &CppBoardSession) -> CppUnitResult;
+        fn retry(self: &CppBoardSession) -> CppUnitResult;
+        fn close(self: &CppBoardSession) -> CppUnitResult;
+
         type CppMemoSession;
         fn document_info(self: &CppAlkemioClient, id: &str) -> CppDocumentInfoResult;
         fn resolve_document_link(self: &CppAlkemioClient, url: &str) -> CppDocumentInfoResult;

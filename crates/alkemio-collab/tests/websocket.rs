@@ -90,6 +90,10 @@ impl JournalStore for MemoryStore {
 type Server = WebSocketStream<TcpStream>;
 
 async fn accept(listener: &TcpListener) -> Server {
+    accept_for(listener, "type=memo").await
+}
+
+async fn accept_for(listener: &TcpListener, query: &str) -> Server {
     let (stream, _) = tokio::time::timeout(Duration::from_secs(10), listener.accept())
         .await
         .unwrap()
@@ -99,7 +103,7 @@ async fn accept(listener: &TcpListener) -> Server {
             req.uri().path(),
             "/collab/00000000-0000-0000-0000-000000000002"
         );
-        assert_eq!(req.uri().query(), Some("type=memo"));
+        assert_eq!(req.uri().query(), Some(query));
         assert_eq!(
             req.headers().get("Authorization").unwrap(),
             "Bearer fixture-bearer"
@@ -571,4 +575,258 @@ async fn remote_burst_checkpoints_once_before_a_dependent_local_edit() {
         replay.apply(&update).unwrap();
     }
     assert_eq!(session.markdown(), replay.markdown());
+}
+
+#[tokio::test]
+async fn whiteboard_stays_read_only_and_pulls_scene_presence_follow_and_ephemera() {
+    use alkemio_collab::{BoardSession, BoardViewer, board::Board};
+    use alkemio_domain::{BoardCameraRequest, BoardEffect, BoardFrame, BoardRect};
+    use yrs::ClientID;
+    use yrs::encoding::write::Write;
+    use yrs::sync::{AwarenessUpdate, awareness::AwarenessUpdateEntry};
+
+    const RICH: &[u8] = include_bytes!("fixtures/board-viewer.v1");
+    async fn pull(
+        session: &BoardSession,
+        view: &BoardViewer,
+        since: &mut Option<u64>,
+        test: impl Fn(&BoardFrame) -> bool,
+    ) -> BoardFrame {
+        let mut changed = session.subscribe();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let frame = view.take_frame(*since).unwrap();
+                *since = Some(frame.rev);
+                if test(&frame) {
+                    return frame;
+                }
+                changed.changed().await.unwrap();
+            }
+        })
+        .await
+        .expect("expected board frame")
+    }
+    async fn awareness(ws: &mut Server, clock: u32, bounds: [u32; 4]) {
+        let update=AwarenessUpdate{clients:[(ClientID::new(42),AwarenessUpdateEntry{clock,json:json!({"user":{"username":"Web Viewer","color":"#123456"},"pointer":{"x":28,"y":35,"tool":"laser"},"button":"down","viewportBounds":bounds,"selectedElementIds":{"rect":true}}).to_string().into()})].into()};
+        ws.send(Message::Binary(
+            yrs::sync::Message::Awareness(update).encode_v1().into(),
+        ))
+        .await
+        .unwrap();
+    }
+    async fn ephemeral(ws: &mut Server, value: Value) {
+        let mut bytes = vec![2];
+        bytes.write_string(&value.to_string());
+        ws.send(Message::Binary(bytes.into())).await.unwrap();
+    }
+
+    let (listener, origin) = listen().await;
+    let store = Arc::new(MemoryStore::default());
+    store.0.lock().unwrap().document.snapshot = Some(RICH.into());
+    let cancel = watch::channel(false).0;
+    let identity = CollabIdentity {
+        name: "Native Viewer".into(),
+        color: "#112233".into(),
+    };
+    assert!(matches!(
+        BoardSession::open(
+            ID,
+            DocumentIntent::Edit,
+            &origin,
+            Arc::new(StaticTokenProvider::new("fixture-bearer")),
+            store.clone(),
+            identity.clone(),
+            cancel.subscribe()
+        ),
+        Err(alkemio_domain::DomainError::Forbidden(_))
+    ));
+    let session = BoardSession::open(
+        ID,
+        DocumentIntent::View,
+        &origin,
+        Arc::new(StaticTokenProvider::new("fixture-bearer")),
+        store.clone(),
+        identity,
+        cancel.subscribe(),
+    )
+    .unwrap();
+    let view = session.attach().unwrap();
+    let peer_window = session.attach().unwrap();
+    let mut ws = accept_for(&listener, "type=whiteboard&mode=view").await;
+    // Even a write admission from a server without a viewer slot must not
+    // send cached content or ever request durable persistence.
+    let response = handshake(&mut ws, "write", "", &[0, 0]).await;
+    assert_eq!(response, [0, 1, 2, 0, 0]);
+    let mut changed = session.subscribe();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while session.status().phase != CollabPhase::Live {
+            changed.changed().await.unwrap();
+        }
+    })
+    .await
+    .unwrap();
+    assert!(session.status().view_only && !session.status().editable);
+    let mut rev = None;
+    let full = pull(&session, &view, &mut rev, |frame| {
+        frame.full && frame.upserts.len() == 15
+    })
+    .await;
+    assert!(peer_window.take_frame(None).unwrap().full);
+
+    let peer = Board::default();
+    peer.apply(RICH).unwrap();
+    let mut peer = peer;
+    peer.patch("rect", [("x".into(), Some(json!(39)))].into())
+        .unwrap();
+    peer.delete("diamond", 1700000000002).unwrap();
+    send_sync(&mut ws, SyncMessage::Update(peer.encode())).await;
+    let delta = pull(&session, &view, &mut rev, |frame| {
+        frame.removes.iter().any(|id| id == "diamond")
+    })
+    .await;
+    assert!(!delta.full && delta.rev > full.rev);
+    assert!(
+        delta
+            .upserts
+            .iter()
+            .any(|item| item.id == "rect" && item.x == 39.0)
+    );
+
+    awareness(&mut ws, 1, [10, 20, 110, 220]).await;
+    let presence = pull(&session, &view, &mut rev, |frame| {
+        frame
+            .overlay
+            .as_ref()
+            .is_some_and(|o| !o.cursors.is_empty())
+    })
+    .await
+    .overlay
+    .unwrap();
+    assert_eq!(presence.cursors[0].display_name, "Web Viewer");
+    assert_eq!(presence.cursors[0].selected_element_ids, ["rect"]);
+    assert_eq!(presence.laser_trails[0].points.len(), 1);
+    view.follow(Some(42)).unwrap();
+    let follow = pull(&session, &view, &mut rev, |frame| {
+        frame.camera_request.is_some()
+    })
+    .await;
+    assert_eq!(
+        follow.camera_request,
+        Some(BoardCameraRequest::FitRect {
+            rect: BoardRect {
+                x: 10.0,
+                y: 20.0,
+                width: 100.0,
+                height: 200.0
+            }
+        })
+    );
+    awareness(&mut ws, 2, [12, 20, 112, 220]).await;
+    let moved = pull(&session, &view, &mut rev, |frame| {
+        frame.camera_request.is_some()
+    })
+    .await;
+    assert!(matches!(moved.camera_request,Some(BoardCameraRequest::FitRect{rect}) if rect.x==12.0));
+    assert!(
+        peer_window
+            .take_frame(None)
+            .unwrap()
+            .camera_request
+            .is_none()
+    );
+
+    ephemeral(&mut ws,json!({"type":"EMOJI_REACTION","payload":{"id":"fixture-reaction","emoji":"👏","x":10,"y":40}})).await;
+    let reaction = pull(&session, &view, &mut rev, |frame| !frame.effects.is_empty()).await;
+    assert!(matches!(&reaction.effects[..],[BoardEffect::Reaction{emoji,..}] if emoji=="👏"));
+    assert!(view.take_frame(rev).unwrap().effects.is_empty());
+    ephemeral(&mut ws,json!({"type":"COUNTDOWN_TIMER","payload":{"remainingSeconds":20,"active":true,"startedBy":"Web Viewer"}})).await;
+    let timer = pull(&session, &view, &mut rev, |frame| {
+        frame.effects.contains(&BoardEffect::TimerChanged)
+    })
+    .await;
+    assert_eq!(timer.overlay.unwrap().timer.unwrap().remaining_seconds, 20);
+
+    view.set_viewport(BoardRect {
+        x: 4.0,
+        y: 5.0,
+        width: 30.0,
+        height: 40.0,
+    })
+    .unwrap();
+    loop {
+        let outgoing = data(&mut ws).await;
+        assert_eq!(outgoing[0], 1, "a viewer only sends presence after sync");
+        let mut reader = yrs::updates::decoder::DecoderV1::from(outgoing.as_slice());
+        let message = yrs::sync::Message::decode(&mut reader).unwrap();
+        let yrs::sync::Message::Awareness(message) = message else {
+            panic!("expected awareness");
+        };
+        if message.clients.values().any(|entry| {
+            serde_json::from_str::<Value>(&entry.json).unwrap()["viewportBounds"]
+                == json!([4.0, 5.0, 34.0, 45.0])
+        }) {
+            break;
+        }
+    }
+    view.close().unwrap();
+    assert!(peer_window.status().is_ok());
+    peer_window.close().unwrap();
+    loop {
+        match read(&mut ws).await {
+            Message::Close(_) => break,
+            Message::Binary(bytes) => assert_eq!(bytes[0], 1),
+            other => panic!("unexpected viewer frame: {other:?}"),
+        }
+    }
+    let cached = store.load(ID).unwrap();
+    assert!(cached.journal.is_empty() && !cached.writable);
+    let restored = Board::default();
+    restored.apply(&cached.snapshot.unwrap()).unwrap();
+    assert_eq!(
+        restored
+            .elements()
+            .iter()
+            .find(|e| e.id == "rect")
+            .unwrap()
+            .fields["x"],
+        json!(39)
+    );
+}
+
+#[tokio::test]
+async fn whiteboard_read_admission_never_uploads_nonempty_cached_state() {
+    use alkemio_collab::BoardSession;
+    const RICH: &[u8] = include_bytes!("fixtures/board-viewer.v1");
+    let (listener, origin) = listen().await;
+    let store = Arc::new(MemoryStore::default());
+    store.0.lock().unwrap().document.snapshot = Some(RICH.into());
+    let cancel = watch::channel(false).0;
+    let session = BoardSession::open(
+        ID,
+        DocumentIntent::View,
+        &origin,
+        Arc::new(StaticTokenProvider::new("fixture-bearer")),
+        store,
+        CollabIdentity {
+            name: "Reader".into(),
+            color: "#112233".into(),
+        },
+        cancel.subscribe(),
+    )
+    .unwrap();
+    let viewer = session.attach().unwrap();
+    let mut ws = accept_for(&listener, "type=whiteboard&mode=view").await;
+    assert_eq!(
+        handshake(&mut ws, "read", "multi-user-not-allowed", &[0, 0]).await,
+        [0, 1, 2, 0, 0]
+    );
+    assert_eq!(viewer.take_frame(None).unwrap().upserts.len(), 15);
+    viewer.close().unwrap();
+    loop {
+        match read(&mut ws).await {
+            Message::Close(_) => break,
+            Message::Binary(bytes) => assert_eq!(bytes.first(), Some(&1)),
+            other => panic!("unexpected whiteboard frame: {other:?}"),
+        }
+    }
 }

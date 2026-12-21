@@ -12,6 +12,8 @@ use alkemio_domain::{
 };
 use serde_json::json;
 
+mod board_viewer;
+
 const MEMO: &[u8] = include_bytes!("fixtures/memo.v1");
 const BOARD: &[u8] = include_bytes!("fixtures/board.v1");
 const MEMO_PEER: &[u8] = include_bytes!("fixtures/memo-peer.v1");

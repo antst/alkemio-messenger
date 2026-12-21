@@ -17,6 +17,7 @@ use yrs::sync::SyncMessage;
 use yrs::{ReadTxn, Transact};
 
 use crate::memo::Memo;
+use crate::net::{Connection, ConnectionState, Incoming, Outgoing, Transport};
 use crate::presence::Presence;
 use crate::protocol;
 use crate::wire::{self, Frame};
@@ -74,8 +75,7 @@ type SaveWaiter = (Option<u64>, oneshot::Sender<DomainResult<()>>);
 pub(crate) struct State {
     memo: Memo,
     presence: Presence,
-    pub(crate) phase: CollabPhase,
-    pub(crate) banner: Option<CollabBanner>,
+    connection: Connection,
     save: CollabSaveState,
     users: u32,
     cached_writable: bool,
@@ -87,8 +87,6 @@ pub(crate) struct State {
     sent: Option<u64>,
     barrier: Option<Barrier>,
     waiters: Vec<SaveWaiter>,
-    pub(crate) closing: bool,
-    pub(crate) retry: u64,
     pub(crate) due: Option<Instant>,
     restored_banner_until: Option<Instant>,
     checkpoint_due: Option<Instant>,
@@ -104,13 +102,12 @@ impl DocumentSession {
         identity: CollabIdentity,
         cancel: watch::Receiver<bool>,
     ) -> DomainResult<Self> {
-        let endpoint = crate::net::endpoint(origin, id)?;
+        let endpoint = crate::net::endpoint(origin, id, "memo")?;
         let stored = store.load(id)?;
         let memo = load_memo(&stored)?;
         let presence = Presence::new(&memo, identity.clone());
         let pending: VecDeque<_> = stored.journal.into();
         let restored_through = pending.back().map(|(seq, _)| *seq);
-        let phase = CollabPhase::Connecting;
         let save = if pending.is_empty() {
             CollabSaveState::Unconfirmed
         } else {
@@ -122,8 +119,7 @@ impl DocumentSession {
             state: Mutex::new(State {
                 memo,
                 presence,
-                phase,
-                banner: None,
+                connection: Connection::default(),
                 save,
                 users: 0,
                 cached_writable: stored.writable,
@@ -135,8 +131,6 @@ impl DocumentSession {
                 sent: None,
                 barrier: None,
                 waiters: Vec::new(),
-                closing: false,
-                retry: 0,
                 due: None,
                 restored_banner_until: None,
                 checkpoint_due: None,
@@ -153,14 +147,14 @@ impl DocumentSession {
     pub fn status(&self) -> CollabStatus {
         let state = self.shared.lock();
         CollabStatus {
-            phase: state.phase,
+            phase: state.connection.phase,
             save: state.save,
-            banner: state.banner.or(state.read_reason),
+            banner: state.connection.banner.or(state.read_reason),
             editable: self.shared.editable(&state),
             view_only: self.shared.intent == DocumentIntent::View
                 || state.admitted == Some(false)
                 || matches!(
-                    state.phase,
+                    state.connection.phase,
                     CollabPhase::Offline | CollabPhase::Reconnecting
                 ) && !state.cached_writable,
             has_unsaved_edits: state.has_edits(),
@@ -222,7 +216,12 @@ impl DocumentSession {
 
     pub fn selection(&self, revision: u64, selection: Option<MemoSelection>) -> DomainResult<()> {
         let mut state = self.shared.lock();
-        if state.closing || matches!(state.phase, CollabPhase::Closed | CollabPhase::Ended) {
+        if state.connection.closing
+            || matches!(
+                state.connection.phase,
+                CollabPhase::Closed | CollabPhase::Ended
+            )
+        {
             return Err(DomainError::Unavailable(
                 "memo session is closed or ended".into(),
             ));
@@ -242,7 +241,7 @@ impl DocumentSession {
     pub async fn persist(&self) -> DomainResult<()> {
         let waiter = {
             let mut state = self.shared.lock();
-            if state.phase != CollabPhase::Live {
+            if state.connection.phase != CollabPhase::Live {
                 return Err(DomainError::Unavailable(
                     "connect the memo before confirming its save".into(),
                 ));
@@ -270,11 +269,11 @@ impl DocumentSession {
 
     pub fn close(&self) -> DomainResult<()> {
         let mut state = self.shared.lock();
-        if state.phase == CollabPhase::Closed {
+        if state.connection.phase == CollabPhase::Closed {
             return Ok(());
         }
         self.shared.journal(&mut state)?;
-        state.closing = true;
+        state.connection.closing = true;
         self.shared.wake();
         Ok(())
     }
@@ -283,8 +282,8 @@ impl DocumentSession {
     /// Accepted edits are already durable in the journal.
     pub fn close_abandoned(&self) {
         let mut state = self.shared.lock();
-        if state.phase != CollabPhase::Closed {
-            state.closing = true;
+        if state.connection.phase != CollabPhase::Closed {
+            state.connection.closing = true;
             self.shared.wake();
         }
     }
@@ -292,12 +291,12 @@ impl DocumentSession {
     /// Retakes a window's existing session while it is draining.
     pub fn reopen(&self) -> bool {
         let mut state = self.shared.lock();
-        if state.phase == CollabPhase::Closed {
+        if state.connection.phase == CollabPhase::Closed {
             return false;
         }
-        state.closing = false;
-        if state.phase == CollabPhase::Draining {
-            state.phase = CollabPhase::Live;
+        state.connection.closing = false;
+        if state.connection.phase == CollabPhase::Draining {
+            state.connection.phase = CollabPhase::Live;
         }
         self.shared.wake();
         true
@@ -305,27 +304,27 @@ impl DocumentSession {
 
     pub fn retry(&self) -> DomainResult<()> {
         let mut state = self.shared.lock();
-        if state.closing || state.phase == CollabPhase::Closed {
+        if state.connection.closing || state.connection.phase == CollabPhase::Closed {
             return Err(DomainError::Unavailable("memo session is closed".into()));
         }
-        if state.phase == CollabPhase::Ended
-            && !matches!(state.banner, Some(CollabBanner::Unavailable))
+        if state.connection.phase == CollabPhase::Ended
+            && !matches!(state.connection.banner, Some(CollabBanner::Unavailable))
         {
             return Err(DomainError::Unavailable(
                 "reload the saved memo to recover this session".into(),
             ));
         }
         self.shared.journal(&mut state)?;
-        state.retry += 1;
-        state.phase = CollabPhase::Connecting;
-        state.banner = None;
+        state.connection.retry += 1;
+        state.connection.phase = CollabPhase::Connecting;
+        state.connection.banner = None;
         self.shared.wake();
         Ok(())
     }
 
     pub fn reload_saved(&self) -> DomainResult<()> {
         let mut state = self.shared.lock();
-        if state.closing || state.phase == CollabPhase::Closed {
+        if state.connection.closing || state.connection.phase == CollabPhase::Closed {
             return Err(DomainError::Unavailable("memo session is closed".into()));
         }
         self.shared.store.discard(self.shared.id)?;
@@ -341,9 +340,9 @@ impl DocumentSession {
         state.cached_writable = false;
         state.read_reason = None;
         state.save = CollabSaveState::Unconfirmed;
-        state.banner = None;
-        state.phase = CollabPhase::Connecting;
-        state.retry += 1;
+        state.connection.banner = None;
+        state.connection.phase = CollabPhase::Connecting;
+        state.connection.retry += 1;
         self.shared.wake();
         Ok(())
     }
@@ -393,14 +392,19 @@ impl State {
             .filter(|_| {
                 self.barrier.is_none()
                     && self.admitted == Some(true)
-                    && matches!(self.phase, CollabPhase::Live | CollabPhase::Draining)
+                    && matches!(
+                        self.connection.phase,
+                        CollabPhase::Live | CollabPhase::Draining
+                    )
             })
             .into_iter()
             .chain(self.restored_banner_until)
-            .chain(
-                self.checkpoint_due
-                    .filter(|_| matches!(self.phase, CollabPhase::Live | CollabPhase::Draining)),
-            )
+            .chain(self.checkpoint_due.filter(|_| {
+                matches!(
+                    self.connection.phase,
+                    CollabPhase::Live | CollabPhase::Draining
+                )
+            }))
             .chain(self.barrier.as_ref().map(|barrier| barrier.deadline))
     }
 
@@ -421,10 +425,10 @@ impl Shared {
 
     fn editable(&self, state: &State) -> bool {
         self.intent == DocumentIntent::Edit
-            && state.banner != Some(CollabBanner::RoomFull)
-            && !state.closing
+            && state.connection.banner != Some(CollabBanner::RoomFull)
+            && !state.connection.closing
             && state.volatile.is_none()
-            && match state.phase {
+            && match state.connection.phase {
                 CollabPhase::Live => state.admitted == Some(true),
                 CollabPhase::Connecting
                 | CollabPhase::Loading
@@ -482,7 +486,7 @@ impl Shared {
         let send = |frame| Ok(Incoming::Send(frame));
         match frame {
             Frame::Control(msg) if msg.kind == "admission" => {
-                if state.phase != CollabPhase::Connecting {
+                if state.connection.phase != CollabPhase::Connecting {
                     return Err(protocol("unexpected collaboration admission"));
                 }
                 state.admitted = Some(match msg.mode.as_str() {
@@ -494,10 +498,10 @@ impl Shared {
                 let access_changed = state.cached_writable != writable;
                 state.cached_writable = writable;
                 if matches!(
-                    state.banner,
+                    state.connection.banner,
                     Some(CollabBanner::RoomFull | CollabBanner::Offline)
                 ) {
-                    state.banner = None;
+                    state.connection.banner = None;
                 }
                 if state.admitted == Some(false) {
                     state.read_reason = Some(if msg.reason == "multi-user-not-allowed" {
@@ -506,7 +510,7 @@ impl Shared {
                         CollabBanner::NoEditPermission
                     });
                 }
-                state.phase = CollabPhase::Loading;
+                state.connection.phase = CollabPhase::Loading;
                 if access_changed {
                     // Record revocation before exposing any new offline edits.
                     self.checkpoint(state, None)?;
@@ -531,7 +535,7 @@ impl Shared {
                 if state.admitted.is_none() {
                     return Err(protocol("sync before collaboration admission"));
                 }
-                if state.phase == CollabPhase::Loading {
+                if state.connection.phase == CollabPhase::Loading {
                     self.apply_remote(state, &bytes)?;
                     if state.admitted == Some(false)
                         && self.intent == DocumentIntent::Edit
@@ -539,7 +543,7 @@ impl Shared {
                     {
                         return Ok(Incoming::End(CollabBanner::AccessChangedWithLocalEdits));
                     }
-                    state.phase = CollabPhase::Live;
+                    state.connection.phase = CollabPhase::Live;
                     state.due = (state.has_edits()
                         && self.intent == DocumentIntent::Edit
                         && state.admitted == Some(true))
@@ -602,7 +606,7 @@ impl Shared {
                                 state.reject_waiters(
                                     "the collaboration service could not confirm the save",
                                 );
-                                if state.closing {
+                                if state.connection.closing {
                                     return Ok(Incoming::Finish);
                                 }
                                 // server-go's durability protocol puts lost-frame and
@@ -622,7 +626,7 @@ impl Shared {
                 Ok(Incoming::Continue)
             }
             Frame::Heartbeat(id) => Ok(Incoming::Heartbeat(id)),
-            Frame::Ignored => Ok(Incoming::Continue),
+            Frame::Ignored | Frame::Ephemeral(_) => Ok(Incoming::Continue),
         }
     }
 
@@ -633,7 +637,7 @@ impl Shared {
             state.pending.retain(|(seq, _)| *seq > through);
             if state.restored_through.is_some_and(|seq| seq <= through) {
                 state.restored_through = None;
-                state.banner = Some(CollabBanner::JournalRestored);
+                state.connection.banner = Some(CollabBanner::JournalRestored);
                 state.restored_banner_until = Some(Instant::now() + Duration::from_secs(6));
             }
         }
@@ -656,33 +660,29 @@ impl Shared {
         Ok(())
     }
 
-    pub(crate) fn refuse_updates(&self) {
-        let mut state = self.lock();
-        state.phase = CollabPhase::Ended;
-        state.banner = Some(CollabBanner::ContentRefused);
-        self.changed.send_modify(|rev| *rev += 1);
-    }
-
     pub(crate) fn outgoing(&self, state: &mut State, renew: bool) -> DomainResult<Outgoing> {
         if state
             .restored_banner_until
             .is_some_and(|until| until <= Instant::now())
         {
             state.restored_banner_until = None;
-            if state.banner == Some(CollabBanner::JournalRestored) {
-                state.banner = None;
+            if state.connection.banner == Some(CollabBanner::JournalRestored) {
+                state.connection.banner = None;
             }
             self.changed.send_modify(|rev| *rev += 1);
         }
         let mut frames = Vec::new();
-        if !matches!(state.phase, CollabPhase::Live | CollabPhase::Draining) {
+        if !matches!(
+            state.connection.phase,
+            CollabPhase::Live | CollabPhase::Draining
+        ) {
             return Ok(Outgoing {
                 frames,
-                close: state.closing,
+                close: state.connection.closing,
             });
         }
-        if state.closing {
-            state.phase = CollabPhase::Draining;
+        if state.connection.closing {
+            state.connection.phase = CollabPhase::Draining;
         }
         if state
             .barrier
@@ -693,7 +693,7 @@ impl Shared {
             state.save = CollabSaveState::Delayed;
             state.reject_waiters("no durability reply from the collaboration service");
             self.changed.send_modify(|rev| *rev += 1);
-            if state.closing {
+            if state.connection.closing {
                 return Ok(Outgoing {
                     frames: state.leave().into_iter().collect(),
                     close: true,
@@ -722,7 +722,7 @@ impl Shared {
             let explicit = state.waiters.iter().any(|(_, waiter)| !waiter.is_closed());
             if state.barrier.is_none()
                 && (explicit
-                    || state.closing && state.has_edits()
+                    || state.connection.closing && state.has_edits()
                     || state.due.is_some_and(|due| due <= Instant::now()))
             {
                 let id = Uuid::new_v4().to_string();
@@ -735,7 +735,8 @@ impl Shared {
                 state.due = None;
             }
         }
-        let close = state.closing && (!write || !state.has_edits() && state.barrier.is_none());
+        let close =
+            state.connection.closing && (!write || !state.has_edits() && state.barrier.is_none());
         if state
             .checkpoint_due
             .is_some_and(|due| close || due <= Instant::now())
@@ -749,25 +750,38 @@ impl Shared {
         }
         Ok(Outgoing { frames, close })
     }
+}
 
-    pub(crate) fn finish(&self, state: &mut State) {
-        state.disconnected();
-        state.phase = CollabPhase::Closed;
-        self.changed.send_modify(|rev| *rev += 1);
+impl ConnectionState for State {
+    fn connection(&mut self) -> &mut Connection {
+        &mut self.connection
+    }
+    fn disconnected(&mut self) {
+        State::disconnected(self);
+    }
+    fn next_deadline(&self) -> impl Iterator<Item = Instant> {
+        State::next_deadline(self)
+    }
+    fn leave(&self) -> Vec<Vec<u8>> {
+        State::leave(self).into_iter().collect()
     }
 }
 
-pub(crate) struct Outgoing {
-    pub frames: Vec<Vec<u8>>,
-    pub close: bool,
-}
-
-pub(crate) enum Incoming {
-    Continue,
-    Send(Vec<u8>),
-    Heartbeat(String),
-    Refused,
-    Finish,
-    Reconnect,
-    End(CollabBanner),
+impl Transport for Shared {
+    type State = State;
+    fn state(&self) -> &Mutex<State> {
+        &self.state
+    }
+    fn notify(&self) -> &Notify {
+        &self.notify
+    }
+    fn changed(&self) -> &watch::Sender<u64> {
+        &self.changed
+    }
+    fn handle(&self, state: &mut State, frame: Frame) -> DomainResult<Incoming> {
+        Shared::handle(self, state, frame)
+    }
+    fn outgoing(&self, state: &mut State, renew: bool) -> DomainResult<Outgoing> {
+        Shared::outgoing(self, state, renew)
+    }
 }

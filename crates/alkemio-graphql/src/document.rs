@@ -283,3 +283,71 @@ impl AlkemioGraphqlClient {
         }
     }
 }
+
+impl AlkemioGraphqlClient {
+    /// Board assets use the file service's verdict-protected REST route. An
+    /// omitted size selects the original because `original` is not a tier.
+    pub async fn board_image(
+        &self,
+        id: uuid::Uuid,
+        size: alkemio_domain::BoardImageSize,
+    ) -> DomainResult<Vec<u8>> {
+        use alkemio_domain::BoardImageSize;
+        let mut url = self
+            .endpoint
+            .join(&format!("/api/files/{id}"))
+            .map_err(|_| DomainError::InvalidConfig("invalid whiteboard image endpoint".into()))?;
+        if let Some(tier) = match size {
+            BoardImageSize::Card => Some("card"),
+            BoardImageSize::Screen => Some("screen"),
+            BoardImageSize::Original => None,
+        } {
+            url.query_pairs_mut().append_pair("size", tier);
+        }
+        let token = self.tokens.access_token().await?;
+        let send = |token: String| self.http.get(url.clone()).bearer_auth(token).send();
+        let network =
+            |_: reqwest::Error| DomainError::Network("whiteboard image request failed".into());
+        let mut response = send(token.clone()).await.map_err(network)?;
+        if response.status() == StatusCode::UNAUTHORIZED {
+            response = send(self.tokens.refresh_rejected(&token).await?)
+                .await
+                .map_err(network)?;
+        }
+        if response.url().origin() != url.origin() {
+            return Err(DomainError::Protocol(
+                "whiteboard image redirected to a different origin".into(),
+            ));
+        }
+        match response.status() {
+            StatusCode::OK => {
+                let content_type = response
+                    .headers()
+                    .get(reqwest::header::CONTENT_TYPE)
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or_default();
+                if !content_type.starts_with("image/") {
+                    return Err(DomainError::Protocol(
+                        "whiteboard asset is not an image".into(),
+                    ));
+                }
+                Ok(response.bytes().await.map_err(network)?.to_vec())
+            }
+            StatusCode::UNAUTHORIZED => Err(DomainError::Unauthenticated(
+                "whiteboard image authorization failed".into(),
+            )),
+            StatusCode::FORBIDDEN => Err(DomainError::Forbidden(
+                "whiteboard image access denied".into(),
+            )),
+            StatusCode::NOT_FOUND => Err(DomainError::NotFound(
+                "whiteboard image is unavailable".into(),
+            )),
+            StatusCode::TOO_MANY_REQUESTS | StatusCode::SERVICE_UNAVAILABLE => Err(
+                DomainError::Unavailable("whiteboard image service is busy".into()),
+            ),
+            _ => Err(DomainError::Network(
+                "whiteboard image service returned an error".into(),
+            )),
+        }
+    }
+}
