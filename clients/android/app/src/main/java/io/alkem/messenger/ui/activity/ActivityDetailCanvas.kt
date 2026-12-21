@@ -28,6 +28,7 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -57,6 +58,7 @@ import io.alkem.messenger.design.ClarityTheme
 import io.alkem.messenger.design.formatDatePill
 import io.alkem.messenger.design.formatMessageTime
 import kotlinx.coroutines.delay
+import java.net.URI
 import uniffi.alkemio_ffi.DocumentKind
 import uniffi.alkemio_ffi.FfiAlkemioNotificationItem
 import uniffi.alkemio_ffi.FfiNotificationDocumentTarget
@@ -216,15 +218,27 @@ private fun ActivityEmptyDetailState(
                     ClarityStrings.feedUnreadCountMany.replace("{count}", unreadCount.toString())
                 }
                 Spacer(Modifier.height(4.dp))
-                Text(
-                    text = unreadLabel,
-                    style = type.caption.copy(fontWeight = FontWeight.SemiBold),
-                    color = colors.accent,
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
                     modifier = Modifier
                         .clip(CircleShape)
                         .background(colors.surfaceSelected)
+                        .border(1.dp, colors.accent.copy(alpha = 0.55f), CircleShape)
                         .padding(horizontal = 12.dp, vertical = 5.dp),
-                )
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(6.dp)
+                            .clip(CircleShape)
+                            .background(colors.accent),
+                    )
+                    Text(
+                        text = unreadLabel,
+                        style = type.caption.copy(fontWeight = FontWeight.SemiBold),
+                        color = colors.textPrimary,
+                    )
+                }
                 TextButton(onClick = onMarkAllRead) {
                     Text(
                         text = ClarityStrings.feedMarkAllRead,
@@ -263,7 +277,9 @@ private fun ActivityDetailCard(
     }
 
     val docTarget = item.documentTarget
-    val externalUrl = (docTarget?.url ?: item.browserUrl)?.trim()?.takeIf { it.isNotEmpty() }
+    val externalUrl = (docTarget?.url ?: item.browserUrl)
+        ?.trim()
+        ?.takeIf { isSafeHttpUrl(it) }
     val kindLabel = notificationKindLabel(item)
 
     Column(
@@ -318,20 +334,33 @@ private fun ActivityDetailCard(
                         .border(1.dp, colors.separator, CircleShape)
                         .padding(horizontal = 9.dp, vertical = 4.dp),
                 )
-                Text(
-                    text = if (item.isRead) ClarityStrings.feedStatusRead else ClarityStrings.feedStatusUnread,
-                    style = type.badge.copy(fontWeight = FontWeight.SemiBold),
-                    color = if (item.isRead) colors.textSecondary else colors.accent,
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(5.dp),
                     modifier = Modifier
                         .clip(CircleShape)
                         .background(if (item.isRead) colors.surfaceCanvas else colors.surfaceSelected)
                         .border(
                             width = 1.dp,
-                            color = if (item.isRead) colors.separator else colors.accent.copy(alpha = 0.45f),
+                            color = if (item.isRead) colors.separator else colors.accent.copy(alpha = 0.55f),
                             shape = CircleShape,
                         )
                         .padding(horizontal = 9.dp, vertical = 4.dp),
-                )
+                ) {
+                    if (!item.isRead) {
+                        Box(
+                            modifier = Modifier
+                                .size(6.dp)
+                                .clip(CircleShape)
+                                .background(colors.accent),
+                        )
+                    }
+                    Text(
+                        text = if (item.isRead) ClarityStrings.feedStatusRead else ClarityStrings.feedStatusUnread,
+                        style = type.badge.copy(fontWeight = FontWeight.SemiBold),
+                        color = if (item.isRead) colors.textSecondary else colors.textPrimary,
+                    )
+                }
             }
         }
 
@@ -468,7 +497,7 @@ private fun ActivityDetailCard(
 
         HorizontalDivider(color = colors.separator)
 
-        // Utility Row: Mark as unread/read + Copy link
+        // Utility Row: Mark as unread/read + Copy link (48 dp minimum touch targets)
         Row(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(12.dp),
@@ -478,6 +507,7 @@ private fun ActivityDetailCard(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                 modifier = Modifier
+                    .minimumInteractiveComponentSize()
                     .clip(RoundedCornerShape(ClarityRadius.r6.dp))
                     .clickable(onClick = onToggleRead)
                     .padding(horizontal = 8.dp, vertical = 8.dp),
@@ -499,6 +529,7 @@ private fun ActivityDetailCard(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                     modifier = Modifier
+                        .minimumInteractiveComponentSize()
                         .clip(RoundedCornerShape(ClarityRadius.r6.dp))
                         .clickable {
                             clipboard.setText(AnnotatedString(externalUrl))
@@ -535,4 +566,12 @@ internal fun notificationKindLabel(item: FfiAlkemioNotificationItem): String {
             ClarityStrings.feedKindSpace
         else -> ClarityStrings.feedKindUpdate
     }
+}
+
+/** Validates that a notification URL is a safe `http://` or `https://` URL before offering Copy Link or Browser open. */
+internal fun isSafeHttpUrl(rawUrl: String?): Boolean {
+    val trimmed = rawUrl?.trim()?.takeIf { it.isNotEmpty() } ?: return false
+    val uri = runCatching { URI(trimmed) }.getOrNull() ?: return false
+    val scheme = uri.scheme?.lowercase() ?: return false
+    return (scheme == "https" || scheme == "http") && !uri.host.isNullOrBlank()
 }

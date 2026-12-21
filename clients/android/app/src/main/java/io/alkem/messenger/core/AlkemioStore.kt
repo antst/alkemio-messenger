@@ -2504,14 +2504,17 @@ class AlkemioStore(
         val epoch = sessionEpoch.get()
         viewModelScope.launch {
             val result = runCatching { withContext(ioDispatcher) { gw.markAlkemioNotificationsRead(listOf(id)) } }
-            if (result.isFailure && sessionEpoch.get() == epoch) {
+            if (sessionEpoch.get() != epoch) return@launch
+            result.onSuccess { serverUnreadCount ->
+                _uiState.update { it.copy(alkemioNotificationsUnreadCount = serverUnreadCount) }
+            }.onFailure { err ->
                 _uiState.update { state ->
                     state.copy(
                         alkemioNotifications = state.alkemioNotifications.map {
                             if (it.id == id) it.copy(isRead = false) else it
                         },
                         alkemioNotificationsUnreadCount = state.alkemioNotificationsUnreadCount + 1u,
-                        errorBanner = UserFacingError.message(result.exceptionOrNull()!!),
+                        errorBanner = UserFacingError.message(err),
                     )
                 }
             }
@@ -2548,7 +2551,10 @@ class AlkemioStore(
         val epoch = sessionEpoch.get()
         viewModelScope.launch {
             val result = runCatching { withContext(ioDispatcher) { gw.markAlkemioNotificationsUnread(listOf(id)) } }
-            if (result.isFailure && sessionEpoch.get() == epoch) {
+            if (sessionEpoch.get() != epoch) return@launch
+            result.onSuccess { serverUnreadCount ->
+                _uiState.update { it.copy(alkemioNotificationsUnreadCount = serverUnreadCount) }
+            }.onFailure { err ->
                 _uiState.update { state ->
                     state.copy(
                         alkemioNotifications = state.alkemioNotifications.map {
@@ -2559,7 +2565,7 @@ class AlkemioStore(
                         } else {
                             0u
                         },
-                        errorBanner = UserFacingError.message(result.exceptionOrNull()!!),
+                        errorBanner = UserFacingError.message(err),
                     )
                 }
             }
@@ -2589,8 +2595,13 @@ class AlkemioStore(
         }
         if (_uiState.value.isDemoMode) return
         val gw = currentClient() ?: return
+        val epoch = sessionEpoch.get()
         viewModelScope.launch {
-            runCatching { withContext(ioDispatcher) { gw.markAlkemioNotificationsRead(unreadIds) } }
+            val result = runCatching { withContext(ioDispatcher) { gw.markAlkemioNotificationsRead(unreadIds) } }
+            if (sessionEpoch.get() != epoch) return@launch
+            result.onSuccess { serverUnreadCount ->
+                _uiState.update { it.copy(alkemioNotificationsUnreadCount = serverUnreadCount) }
+            }
         }
     }
 

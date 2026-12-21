@@ -209,5 +209,14 @@ class ClarityLayoutAndTimelineTest {
         assertEquals(MobileRootTab.Activity, phoneActivityDetail.activeCompactTab)
         assertEquals("notif-3", phoneActivityDetail.selectedNotificationId)
         assertNotNull(phoneActivityDetail.selectedNotification)
+
+        // Safe http/https URL scheme validation for Copy Link / Browser open
+        assertTrue(io.alkem.messenger.ui.activity.isSafeHttpUrl("https://alkem.io/spaces/climate-lab"))
+        assertTrue(io.alkem.messenger.ui.activity.isSafeHttpUrl("http://example.org/doc/1"))
+        assertFalse(io.alkem.messenger.ui.activity.isSafeHttpUrl("javascript:alert(1)"))
+        assertFalse(io.alkem.messenger.ui.activity.isSafeHttpUrl("file:///etc/passwd"))
+        assertFalse(io.alkem.messenger.ui.activity.isSafeHttpUrl("intent://open"))
+        assertFalse(io.alkem.messenger.ui.activity.isSafeHttpUrl(""))
+        assertFalse(io.alkem.messenger.ui.activity.isSafeHttpUrl(null))
     }
 }

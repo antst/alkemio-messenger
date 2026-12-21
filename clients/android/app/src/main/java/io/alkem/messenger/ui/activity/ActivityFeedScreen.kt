@@ -28,6 +28,7 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -86,13 +87,14 @@ fun ActivityFeedScreen(
             .fillMaxSize()
             .background(colors.surfaceSidebar),
     ) {
-        // Header: "Alkemio Activity" + Mark all read + Refresh
+        // Header: 56 dp height matching Chats header — "Alkemio Activity" + Mark all read + Refresh
         Row(
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(4.dp),
+            horizontalArrangement = Arrangement.spacedBy(2.dp),
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = ClaritySpace.s16.dp, vertical = 10.dp),
+                .height(56.dp)
+                .padding(start = ClaritySpace.s16.dp, end = 6.dp),
         ) {
             Text(
                 text = "Alkemio Activity",
@@ -118,7 +120,7 @@ fun ActivityFeedScreen(
             Box(
                 contentAlignment = Alignment.Center,
                 modifier = Modifier
-                    .size(32.dp)
+                    .minimumInteractiveComponentSize()
                     .clip(CircleShape)
                     .clickable(onClick = onRefresh),
             ) {
@@ -133,7 +135,7 @@ fun ActivityFeedScreen(
                 Box(
                     contentAlignment = Alignment.Center,
                     modifier = Modifier
-                        .size(32.dp)
+                        .minimumInteractiveComponentSize()
                         .clip(CircleShape)
                         .clickable(onClick = onClose),
                 ) {
@@ -149,10 +151,11 @@ fun ActivityFeedScreen(
 
         HorizontalDivider(color = colors.separator)
 
-        // Filter Chips Bar: All / Unread / Mentions / Invitations
+        // Filter Chips Bar: uniform 32 dp equal-height chips vertically centered
         LazyRow(
             contentPadding = PaddingValues(horizontal = ClaritySpace.s16.dp, vertical = 8.dp),
             horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalAlignment = Alignment.CenterVertically,
             modifier = Modifier.fillMaxWidth(),
         ) {
             item(key = "filter-all") {
@@ -349,21 +352,23 @@ private fun ActivityFilterChip(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(5.dp),
         modifier = Modifier
+            .height(32.dp)
             .clip(CircleShape)
             .background(if (isSelected) colors.surfaceSelected else colors.surfaceRaised)
             .border(
                 width = 1.dp,
-                color = if (isSelected) colors.accent.copy(alpha = 0.45f) else colors.separator,
+                color = if (isSelected) colors.accent.copy(alpha = 0.55f) else colors.separator,
                 shape = CircleShape,
             )
             .clickable(onClick = onClick)
             .semantics { selected = isSelected }
-            .padding(horizontal = 10.dp, vertical = 6.dp),
+            .padding(horizontal = 10.dp),
     ) {
         Text(
             text = label,
             style = type.caption.copy(fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Medium),
-            color = if (isSelected) colors.accent else colors.textSecondary,
+            // High-contrast textPrimary on surfaceSelected (>= 7.9:1 Dark, >= 12.4:1 Light)
+            color = if (isSelected) colors.textPrimary else colors.textSecondary,
             maxLines = 1,
         )
         if (badgeCount > 0) {
@@ -387,6 +392,8 @@ private fun NotificationCard(
     val cardShape = RoundedCornerShape(ClarityRadius.r10.dp)
     val cardBg = if (isSelected) colors.surfaceSelected else colors.surfaceCanvas
     val cardBorder = if (isSelected) colors.accent else colors.separator
+    // Keep WCAG-AA >= 4.5:1 across all text & icons on surfaceSelected
+    val secondaryInk = if (isSelected) colors.textPrimary else colors.textSecondary
 
     val docTarget = item.documentTarget
     val trailingIcon = when {
@@ -396,7 +403,11 @@ private fun NotificationCard(
         !item.browserUrl.isNullOrBlank() -> ClarityIcon.MessageExternalLink
         else -> null
     }
-    val trailingTint = if (docTarget != null || hasChatTarget || isSelected) colors.accent else colors.textSecondary
+    val trailingTint = when {
+        isSelected -> colors.textPrimary
+        docTarget != null || hasChatTarget -> colors.accent
+        else -> colors.textSecondary
+    }
 
     Row(
         verticalAlignment = Alignment.Top,
@@ -425,11 +436,10 @@ private fun NotificationCard(
                 Box(
                     modifier = Modifier
                         .align(Alignment.TopStart)
-                        .offset(x = (-2).dp, y = (-2).dp)
-                        .size(9.dp)
+                        .offset(x = (-1).dp, y = (-1).dp)
+                        .size(6.dp)
                         .clip(CircleShape)
-                        .background(colors.accent)
-                        .border(1.5.dp, cardBg, CircleShape),
+                        .background(colors.accent),
                 )
             }
         }
@@ -456,7 +466,7 @@ private fun NotificationCard(
                 Text(
                     text = formatCompactTimestamp(item.createdAtMs),
                     style = type.badge,
-                    color = colors.textSecondary,
+                    color = secondaryInk,
                     maxLines = 1,
                 )
             }
@@ -465,7 +475,7 @@ private fun NotificationCard(
                 Text(
                     text = item.body,
                     style = type.secondary,
-                    color = colors.textSecondary,
+                    color = secondaryInk,
                     maxLines = 2,
                     overflow = TextOverflow.Ellipsis,
                 )
@@ -486,8 +496,12 @@ private fun NotificationCard(
                 }
                 Text(
                     text = label,
-                    style = type.badge,
-                    color = if (docTarget != null || hasChatTarget) colors.accent else colors.textSecondary,
+                    style = type.badge.copy(fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Medium),
+                    color = when {
+                        isSelected -> colors.textPrimary
+                        docTarget != null || hasChatTarget -> colors.accent
+                        else -> colors.textSecondary
+                    },
                     maxLines = 1,
                     modifier = Modifier.weight(1f),
                 )

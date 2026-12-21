@@ -144,6 +144,11 @@ class AlkemioStoreTest {
         var resetPushBadgeCalls: Int = 0
         val markedReadNotificationIds: MutableList<String> = mutableListOf()
         val markedUnreadNotificationIds: MutableList<String> = mutableListOf()
+        val serverUnreadNotificationIds: MutableSet<String> = DemoFixtureFactory.notifications()
+            .filter { !it.isRead }
+            .map { it.id }
+            .toMutableSet()
+        var nextNotificationUnreadCountOverride: UInt? = null
         var failNextMarkNotificationRead: Boolean = false
         var failNextMarkNotificationUnread: Boolean = false
         var threadDrafts: MutableMap<String, String> = mutableMapOf()
@@ -314,7 +319,10 @@ class AlkemioStoreTest {
                 throw FfiException.Network("offline")
             }
             markedReadNotificationIds.addAll(notificationUuids)
-            return notificationUuids.size.toUInt()
+            serverUnreadNotificationIds.removeAll(notificationUuids.toSet())
+            val override = nextNotificationUnreadCountOverride
+            nextNotificationUnreadCountOverride = null
+            return override ?: serverUnreadNotificationIds.size.toUInt()
         }
 
         override suspend fun markAlkemioNotificationsUnread(notificationUuids: List<String>): UInt {
@@ -323,7 +331,10 @@ class AlkemioStoreTest {
                 throw FfiException.Network("offline")
             }
             markedUnreadNotificationIds.addAll(notificationUuids)
-            return notificationUuids.size.toUInt()
+            serverUnreadNotificationIds.addAll(notificationUuids)
+            val override = nextNotificationUnreadCountOverride
+            nextNotificationUnreadCountOverride = null
+            return override ?: serverUnreadNotificationIds.size.toUInt()
         }
 
         override suspend fun getMyProfile(): FfiActorProfile {
@@ -1679,14 +1690,15 @@ class AlkemioStoreTest {
         assertTrue(store.uiState.value.alkemioNotifications.first { it.id == "notif-1" }.isRead)
         assertEquals(2u, store.uiState.value.alkemioNotificationsUnreadCount)
 
-        // Toggle back to unread via gateway
+        // Toggle back to unread via gateway — authoritative server count is applied on success
+        gateway.nextNotificationUnreadCountOverride = 7u
         store.toggleNotificationRead("notif-1")
         advanceUntilIdle()
         assertFalse(store.uiState.value.alkemioNotifications.first { it.id == "notif-1" }.isRead)
-        assertEquals(3u, store.uiState.value.alkemioNotificationsUnreadCount)
+        assertEquals(7u, store.uiState.value.alkemioNotificationsUnreadCount)
         assertEquals(listOf("notif-1"), gateway.markedUnreadNotificationIds)
 
-        // Mark read again, then fail next markUnread -> optimistic toggle rolls back cleanly
+        // Mark read again -> server count (2u) reconciles cleanly, then fail next markUnread -> rolls back cleanly
         store.markAlkemioNotificationRead("notif-1")
         advanceUntilIdle()
         assertEquals(2u, store.uiState.value.alkemioNotificationsUnreadCount)
