@@ -1353,6 +1353,7 @@ Item {
                     property int pinMidCount: 0
                     property int resetPinsCount: 0
                     property int discardCount: 0
+                    property int reloadSavedCount: 0
                     property string lastCommittedText: ""
                     signal textEditSessionStarted(string elementId, string initialText)
                     function refreshDocumentInfo() {}
@@ -1362,6 +1363,7 @@ Item {
                     function pinMiddleElbowSegment() { pinMidCount += 1; selectedElbowPinnedSegments = [3] }
                     function resetAllElbowPins() { resetPinsCount += 1; selectedElbowPinnedSegments = [] }
                     function discardLocalEdits() { discardCount += 1 }
+                    function reloadSaved() { reloadSavedCount += 1 }
                     function setFindQuery(q, nav) { findQuery = q; findMatchCount = q.length > 0 ? 2 : 0; findCurrentIndex = q.length > 0 ? 0 : -1 }
                     function findNext() { findNextCount += 1; if (findMatchCount > 0) findCurrentIndex = (findCurrentIndex + 1) % findMatchCount }
                     function findPrev() { findPrevCount += 1; if (findMatchCount > 0) findCurrentIndex = (findCurrentIndex - 1 + findMatchCount) % findMatchCount }
@@ -1384,7 +1386,6 @@ Item {
                     function openInBrowser() {}
                     function copyLinkToClipboard() {}
                     function retry() {}
-                    function reloadSaved() {}
                 }
             `, testRoot)
 
@@ -1471,16 +1472,28 @@ Item {
                 mockBoardCtrl.styleValues = { strokeColor: "#1A1D21", backgroundColor: "#E6F7FA", fillStyle: "solid", strokeWidth: 2, strokeStyle: "solid", roughness: 1, rounded: true, opacity: 0, arrowType: "curved", endArrowhead: "arrow", fontSize: 20, fontFamily: 2, textAlign: "left" }
                 compare(opacityValue.text, "0%")
 
-                // 5. Banner action matrix: editsNotSaved shows Export + Reload (no Try Again); journalRestored shows 0 buttons
+                // 5. Banner action matrix: editsNotSaved shows Export + Reload (no Try Again);
+                //    accessChangedWithLocalEdits "Discard" calls reloadSaved() (live board!);
+                //    close dialog "Discard and Close" calls discardLocalEdits()!
+                const bannerDiscardBtn = findChild(win.contentItem, "boardBannerDiscardBtn")
+                const dialogDiscardBtn = findChild(win, "unsavedBoardDiscardBtn")
                 mockBoardCtrl.banner = "editsNotSaved"
                 compare(bannerExportBtn.visible, true)
                 compare(bannerReloadBtn.visible, true)
                 compare(bannerTryAgainBtn.visible, false)
+                mockBoardCtrl.banner = "accessChangedWithLocalEdits"
+                compare(bannerDiscardBtn.visible, true)
+                bannerDiscardBtn.clicked()
+                compare(mockBoardCtrl.reloadSavedCount, 1)
+                compare(mockBoardCtrl.discardCount, 0)
                 mockBoardCtrl.banner = "journalRestored"
                 compare(bannerExportBtn.visible, false)
                 compare(bannerReloadBtn.visible, false)
                 compare(bannerTryAgainBtn.visible, false)
                 mockBoardCtrl.banner = ""
+                verify(dialogDiscardBtn !== null)
+                dialogDiscardBtn.clicked()
+                compare(mockBoardCtrl.discardCount, 1)
 
                 // 6. Minimap toggle button (visibility-gated minimapActive) & Find on Canvas bar
                 compare(minimapCard.visible, false)

@@ -1097,7 +1097,7 @@ Window {
                     variant: "ghost"
                     implicitHeight: 26
                     text: ClarityStrings.docActionDiscard
-                    onClicked: if (root.docController) root.docController.discardLocalEdits()
+                    onClicked: if (root.docController) root.docController.reloadSaved()
                 }
 
                 ClarityButton {

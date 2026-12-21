@@ -808,9 +808,14 @@ void WhiteboardDocumentController::resetAllElbowPins() {
         return;
     }
     const QString id = *m_uiState.selectedElbowId;
-    const QVector<quint64> pinned = m_uiState.selectedElbowPinnedSegments;
-    for (const quint64 seg : pinned) {
-        if (seg < 2) continue;
+    // Each unpin in Rust (`elbow.rs`) reroutes and re-indexes remaining pinned segments,
+    // so unpin the current first pinned segment and pull fresh UI state each pass.
+    const int maxPasses = m_uiState.selectedElbowPinnedSegments.size();
+    for (int pass = 0; pass < maxPasses && !m_uiState.selectedElbowPinnedSegments.isEmpty(); ++pass) {
+        const quint64 seg = m_uiState.selectedElbowPinnedSegments.first();
+        if (seg < 2) {
+            break;
+        }
         BoardCommandDto cmd;
         cmd.kind = QStringLiteral("pinElbowSegment");
         cmd.elementId = id;
@@ -821,8 +826,8 @@ void WhiteboardDocumentController::resetAllElbowPins() {
             showToast(UserFacingError::message(*res.error));
             break;
         }
+        pullFrame(/*forceFull=*/false);
     }
-    pullFrame(/*forceFull=*/false);
 }
 
 void WhiteboardDocumentController::sendPointerBatch(const QVector<BoardPointerSampleDto> &samples,

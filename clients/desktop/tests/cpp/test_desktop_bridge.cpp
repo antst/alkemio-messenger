@@ -3471,7 +3471,7 @@ private slots:
         QCOMPARE(boardCtrl->selectedImageHasCrop(), false);
         QCOMPARE(boardCtrl->sessionForTest()->lastCropWasResetForTest(), true);
 
-        // 4. Authoritative BoardUiState Elbow Pinning (interior segment >= 2, Pin Mid, Reset Pins)
+        // 4. Authoritative BoardUiState Elbow Pinning (interior segment >= 2, Pin Mid, re-index-safe Reset Pins)
         boardCtrl->pinElbowSegment(QStringLiteral("el-arrow-1"), 1, true);
         QCOMPARE(boardCtrl->sessionForTest()->lastPinnedElbowForTest().has_value(), false);
         boardCtrl->sessionForTest()->simulateSelectionForTest(
@@ -3482,12 +3482,13 @@ private slots:
         QVERIFY(boardCtrl->sessionForTest()->lastPinnedElbowForTest().has_value());
         QCOMPARE(boardCtrl->sessionForTest()->lastPinnedElbowForTest()->first, quint64(3));
         QCOMPARE(boardCtrl->sessionForTest()->lastPinnedElbowForTest()->second, true);
-        boardCtrl->pinElbowSegment(QStringLiteral("el-arrow-1"), 2, true);
+        // Pin segment 4 too; unpinning 3 re-indexes 4 -> 3 in Mock/Rust, proving re-index-safe loop!
+        boardCtrl->pinElbowSegment(QStringLiteral("el-arrow-1"), 4, true);
         QCOMPARE(boardCtrl->selectedElbowPinnedSegmentsVariant().size(), 2);
         boardCtrl->resetAllElbowPins();
         QCOMPARE(boardCtrl->selectedElbowPinnedSegmentsVariant().size(), 0);
 
-        // 5. Real WP-COLLAB-5a discardLocalEdits() & reloadSaved() recovery
+        // 5. Real WP-COLLAB-5a reloadSaved() (keeps live board) & discardLocalEdits() (ends session cleanly)
         CollabStatusDto unsaveable;
         unsaveable.phase = QStringLiteral("live");
         unsaveable.editable = true;
@@ -3496,18 +3497,12 @@ private slots:
         unsaveable.banner = QStringLiteral("accessChangedWithLocalEdits");
         boardCtrl->sessionForTest()->setSimulatedStatusForTest(unsaveable);
         QCOMPARE(boardCtrl->closingBlocked(), true);
-        boardCtrl->discardLocalEdits();
-        QCOMPARE(boardCtrl->sessionForTest()->discardCountForTest(), 1);
-        QCOMPARE(boardCtrl->closingBlocked(), false);
-        QCOMPARE(boardCtrl->banner(), QString());
-
-        unsaveable.banner = QStringLiteral("editsNotSaved");
-        boardCtrl->sessionForTest()->setSimulatedStatusForTest(unsaveable);
-        QCOMPARE(boardCtrl->closingBlocked(), true);
         boardCtrl->reloadSaved();
         QCOMPARE(boardCtrl->sessionForTest()->reloadSavedCountForTest(), 1);
+        QCOMPARE(boardCtrl->phase(), QStringLiteral("live"));
         QCOMPARE(boardCtrl->closingBlocked(), false);
         QCOMPARE(boardCtrl->banner(), QString());
+        QVERIFY(boardCtrl->retainedItemCountForTest() >= 8);
 
         // 6. Mid-stroke editability drop clears local pointer state WITHOUT spurious network CANCEL
         boardCtrl->setTool(QStringLiteral("rectangle"));
@@ -3521,6 +3516,15 @@ private slots:
         boardCtrl->sessionForTest()->setSimulatedStatusForTest(demoted);
         QCOMPARE(boardCtrl->editable(), false);
         QCOMPARE(boardCtrl->sessionForTest()->pointerCancelCountForTest(), 0);
+
+        // 7. discardLocalEdits() (used by close dialog "Discard and Close") transitions to ended & unblocks close
+        unsaveable.banner = QStringLiteral("editsNotSaved");
+        boardCtrl->sessionForTest()->setSimulatedStatusForTest(unsaveable);
+        QCOMPARE(boardCtrl->closingBlocked(), true);
+        boardCtrl->discardLocalEdits();
+        QCOMPARE(boardCtrl->sessionForTest()->discardCountForTest(), 1);
+        QCOMPARE(boardCtrl->phase(), QStringLiteral("ended"));
+        QCOMPARE(boardCtrl->closingBlocked(), false);
 
         controller.closeDocumentWindow(QStringLiteral("doc-board-mobility"));
     }

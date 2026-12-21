@@ -2740,7 +2740,14 @@ public:
                     m_ui.selectedElbowPinnedSegments.append(cmd.segmentIndex);
                 }
             } else {
-                m_ui.selectedElbowPinnedSegments.removeAll(cmd.segmentIndex);
+                // Mirror Rust `elbow.rs` reroute re-indexing: removing a pinned segment shifts
+                // higher pinned segment indices down by 1 (clamped >= 2).
+                QVector<quint64> reindexed;
+                for (const quint64 seg : m_ui.selectedElbowPinnedSegments) {
+                    if (seg == cmd.segmentIndex) continue;
+                    reindexed.append(seg > cmd.segmentIndex ? qMax<quint64>(2, seg - 1) : seg);
+                }
+                m_ui.selectedElbowPinnedSegments = std::move(reindexed);
             }
             m_ui.canUndo = true;
             m_ui.canRedo = false;
@@ -3000,8 +3007,11 @@ public:
         ++m_discardCount;
         m_status.hasUnsavedEdits = false;
         m_status.banner.clear();
-        m_status.phase = QStringLiteral("live");
+        m_status.phase = QStringLiteral("ended");
+        m_items.clear();
+        m_order.clear();
         m_activeTextEdit.reset();
+        ++m_rev;
         emitChanged();
         return BackendResult<Unit>::ok(Unit{});
     }
