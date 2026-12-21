@@ -1850,6 +1850,44 @@ object DemoFixtureFactory {
             null
         }
 
+        val sceneBounds = BoardRect(20.0, 30.0, 1050.0, 430.0)
+        val demoMinimap = if (editable) {
+            uniffi.alkemio_ffi.BoardMinimap(
+                sceneBounds = sceneBounds,
+                viewport = BoardRect(10.0, 20.0, 1080.0, 460.0),
+                items = listOf(
+                    uniffi.alkemio_ffi.BoardMinimapItem("el-frame-1", BoardRect(frame1.x, frame1.y, frame1.width, frame1.height), "#FFFFFF", "#475569", isFrame = true, isSelected = false),
+                    uniffi.alkemio_ffi.BoardMinimapItem("el-frame-2", BoardRect(frame2.x, frame2.y, frame2.width, frame2.height), "#FFFFFF", "#475569", isFrame = true, isSelected = false),
+                    uniffi.alkemio_ffi.BoardMinimapItem("el-rect-core", BoardRect(76.0, 104.0, 210.0, 104.0), "#0B728533", "#0B7285", isFrame = false, isSelected = true),
+                    uniffi.alkemio_ffi.BoardMinimapItem("el-diamond-sync", BoardRect(342.0, 92.0, 180.0, 128.0), "#F59F0033", "#C77700", isFrame = false, isSelected = false),
+                    uniffi.alkemio_ffi.BoardMinimapItem("el-ellipse-skia", BoardRect(160.0, 286.0, 240.0, 112.0), "#7A4DD833", "#5F3DC4", isFrame = false, isSelected = false),
+                    uniffi.alkemio_ffi.BoardMinimapItem("el-bp-tablet", BoardRect(644.0, 104.0, 220.0, 132.0), "#0B728522", "#0B7285", isFrame = false, isSelected = false),
+                    uniffi.alkemio_ffi.BoardMinimapItem("el-bp-phone", BoardRect(890.0, 104.0, 128.0, 132.0), "#F1F3F6", "#1A1D21", isFrame = false, isSelected = false),
+                    uniffi.alkemio_ffi.BoardMinimapItem("el-embed-proto", BoardRect(644.0, 264.0, 374.0, 134.0), "#F1F3F6", "#94A3B8", isFrame = false, isSelected = false),
+                ),
+            )
+        } else {
+            null
+        }
+        val demoFindHits = if (editable) {
+            listOf(
+                uniffi.alkemio_ffi.BoardSearchHit(
+                    elementId = "el-diamond-sync",
+                    snippet = "Sync Gate",
+                    bounds = BoardRect(342.0, 92.0, 180.0, 128.0),
+                    isFrame = false,
+                ),
+                uniffi.alkemio_ffi.BoardSearchHit(
+                    elementId = "el-rect-core",
+                    snippet = "Rust Core Engine",
+                    bounds = BoardRect(76.0, 104.0, 210.0, 104.0),
+                    isFrame = false,
+                ),
+            )
+        } else {
+            emptyList()
+        }
+
         return ActiveBoardState(
             documentId = documentId,
             sessionId = "demo-board-session",
@@ -1871,10 +1909,16 @@ object DemoFixtureFactory {
             backgroundColor = "#F8F9FA",
             itemsById = items.associateBy { it.id },
             order = items.map { it.id },
-            sceneBounds = BoardRect(20.0, 30.0, 1050.0, 430.0),
+            sceneBounds = sceneBounds,
             frames = listOf(frame1, frame2),
             overlay = overlay,
             ui = demoUi,
+            minimapVisible = editable,
+            minimap = demoMinimap,
+            findVisible = editable,
+            findQuery = if (editable) "Sync" else "",
+            findHits = demoFindHits,
+            findActiveIndex = if (editable) 0 else -1,
             reactions = listOf(
                 BoardFloatingReaction(
                     id = 1L,

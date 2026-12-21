@@ -19,6 +19,9 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -27,16 +30,28 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.isShiftPressed
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import io.alkem.messenger.design.ClarityIcon
@@ -49,6 +64,7 @@ import uniffi.alkemio_ffi.BoardArrowType
 import uniffi.alkemio_ffi.BoardArrowhead
 import uniffi.alkemio_ffi.BoardCommand
 import uniffi.alkemio_ffi.BoardFillStyle
+import uniffi.alkemio_ffi.BoardImageCrop
 import uniffi.alkemio_ffi.BoardStrokeStyle
 import uniffi.alkemio_ffi.BoardStyleField
 import uniffi.alkemio_ffi.BoardStylePatch
@@ -141,6 +157,7 @@ internal fun BoardStatusBanner(
     hasSafeBrowserUrl: Boolean,
     onExportMyVersion: () -> Unit,
     onRetry: () -> Unit,
+    onReloadSaved: () -> Unit,
     onOpenBrowser: () -> Unit,
     onClose: () -> Unit,
     onDismiss: () -> Unit,
@@ -195,21 +212,23 @@ internal fun BoardStatusBanner(
             }
             CollabBanner.EDITS_NOT_SAVED,
             CollabBanner.SIZE_LIMIT,
-            CollabBanner.ACCESS_CHANGED_WITH_LOCAL_EDITS,
+            CollabBanner.CONTENT_REFUSED,
             -> {
+                // WP-COLLAB-5a: reloadSaved() discards unsaveable local edits and reloads the live
+                // server snapshot (discardLocalEdits() alone ends the session -> used only on Discard and Close).
                 TextButton(onClick = onExportMyVersion) {
                     Text(ClarityStrings.docActionExportMine, style = type.caption.copy(fontWeight = FontWeight.SemiBold), color = colors.accent)
                 }
-                TextButton(onClick = onRetry) {
-                    Text(ClarityStrings.docActionTryAgain, style = type.caption.copy(fontWeight = FontWeight.SemiBold), color = colors.accent)
+                TextButton(onClick = onReloadSaved) {
+                    Text(ClarityStrings.docActionReloadSaved, style = type.caption.copy(fontWeight = FontWeight.SemiBold), color = colors.accent)
                 }
             }
-            CollabBanner.CONTENT_REFUSED -> {
+            CollabBanner.ACCESS_CHANGED_WITH_LOCAL_EDITS -> {
                 TextButton(onClick = onExportMyVersion) {
                     Text(ClarityStrings.docActionExportMine, style = type.caption.copy(fontWeight = FontWeight.SemiBold), color = colors.accent)
                 }
-                TextButton(onClick = onDismiss) {
-                    Text(ClarityStrings.inspectorClose, style = type.caption, color = colors.textSecondary)
+                TextButton(onClick = onReloadSaved) {
+                    Text(ClarityStrings.docActionDiscard, style = type.caption.copy(fontWeight = FontWeight.SemiBold), color = colors.accent)
                 }
             }
             CollabBanner.SINGLE_EDITOR -> {
@@ -469,12 +488,37 @@ internal fun emptyStylePatch(): BoardStylePatch = BoardStylePatch(
  * elements are selected or a drawing/creation tool is active). Shows `"Mixed"` badges
  * whenever selected elements disagree on a style field.
  */
+internal fun computeDefaultImageCrop(
+    currentCrop: BoardImageCrop?,
+    itemWidth: Double,
+    itemHeight: Double,
+): BoardImageCrop {
+    val nw = (currentCrop?.naturalWidth ?: itemWidth).coerceAtLeast(1.0)
+    val nh = (currentCrop?.naturalHeight ?: itemHeight).coerceAtLeast(1.0)
+    return BoardImageCrop(
+        x = nw * 0.1,
+        y = nh * 0.1,
+        width = nw * 0.8,
+        height = nh * 0.8,
+        naturalWidth = nw,
+        naturalHeight = nh,
+    )
+}
+
+internal fun pickMiddleElbowSegment(interiorSegments: List<ULong>): ULong? {
+    val valid = interiorSegments.filter { it >= 2uL }
+    if (valid.isEmpty()) return null
+    return valid[valid.size / 2]
+}
+
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun FloatingBoardStyleInspector(
     ui: BoardUiState,
     fingerDrawEnabled: Boolean,
+    selectedImageSize: Pair<Double, Double>? = null,
     onCommand: (BoardCommand) -> Unit,
+    onResetElbowPins: (elementId: String) -> Unit = {},
     onToggleFingerDraw: (Boolean) -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -666,6 +710,62 @@ internal fun FloatingBoardStyleInspector(
                         onClick = { patch { copy(endArrowhead = ah) } },
                     )
                 }
+            }
+        }
+
+        // Authoritative Elbow Segments pinning (driven strictly by Rust BoardUiState)
+        val elbowId = ui.selectedElbowId
+        val midElbowSeg = if (elbowId != null) pickMiddleElbowSegment(ui.selectedElbowInteriorSegments) else null
+        if (elbowId != null && midElbowSeg != null) {
+            val isMidPinned = midElbowSeg in ui.selectedElbowPinnedSegments
+            InspectorSectionHeader(title = "Elbow Segments", isMixed = false)
+            Row(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                InspectorChip(
+                    label = "Pin Mid",
+                    isSelected = isMidPinned,
+                    onClick = {
+                        onCommand(
+                            BoardCommand.PinElbowSegment(
+                                elementId = elbowId,
+                                segmentIndex = midElbowSeg,
+                                pinned = !isMidPinned,
+                            ),
+                        )
+                    },
+                )
+                InspectorChip(
+                    label = "Reset Pins",
+                    isSelected = false,
+                    onClick = { onResetElbowPins(elbowId) },
+                )
+            }
+        }
+
+        // Authoritative Image Crop controls (driven strictly by Rust BoardUiState)
+        val selectedImgId = ui.selectedImageId
+        if (selectedImgId != null) {
+            val (itemW, itemH) = selectedImageSize ?: (400.0 to 300.0)
+            InspectorSectionHeader(title = "Image Crop", isMixed = false)
+            Row(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                InspectorChip(
+                    label = "Crop",
+                    isSelected = ui.selectedImageCrop != null,
+                    onClick = {
+                        onCommand(
+                            BoardCommand.SetImageCrop(
+                                elementId = selectedImgId,
+                                crop = computeDefaultImageCrop(ui.selectedImageCrop, itemW, itemH),
+                            ),
+                        )
+                    },
+                )
+                InspectorChip(
+                    label = "Reset Crop",
+                    isSelected = false,
+                    onClick = {
+                        onCommand(BoardCommand.SetImageCrop(elementId = selectedImgId, crop = null))
+                    },
+                )
             }
         }
 
@@ -1010,5 +1110,135 @@ internal fun BoardTimerSheetContent(
             }
         }
         Spacer(Modifier.height(12.dp))
+    }
+}
+
+/**
+ * Compact floating Find on Canvas bar (`WP-COLLAB-4b`):
+ * - Positioned top-right below header, clear of floating Tool Palette & Style Inspector.
+ * - `Enter` -> next hit, `Shift+Enter` -> prev hit, `Escape` -> dismiss.
+ */
+@Composable
+internal fun FloatingBoardFindBar(
+    query: String,
+    hitCount: Int,
+    activeIndex: Int,
+    onQueryChange: (String) -> Unit,
+    onPrevHit: () -> Unit,
+    onNextHit: () -> Unit,
+    onDismiss: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val colors = ClarityTheme.colors
+    val type = ClarityTheme.typography
+    val shape = RoundedCornerShape(ClarityRadius.r10.dp)
+    val focusRequester = remember { FocusRequester() }
+
+    LaunchedEffect(Unit) {
+        runCatching { focusRequester.requestFocus() }
+    }
+
+    val counterLabel = when {
+        query.isBlank() -> ""
+        hitCount == 0 -> "0 / 0"
+        else -> "${(activeIndex.coerceIn(0, hitCount - 1)) + 1} / $hitCount"
+    }
+
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(4.dp),
+        modifier = modifier
+            .width(276.dp)
+            .shadow(6.dp, shape)
+            .clip(shape)
+            .background(colors.surfaceOverlay)
+            .border(1.dp, colors.separator, shape)
+            .padding(horizontal = 8.dp, vertical = 5.dp),
+    ) {
+        ClarityIconView(icon = ClarityIcon.ActionSearch, size = 15.dp, tint = colors.textSecondary)
+        Box(
+            contentAlignment = Alignment.CenterStart,
+            modifier = Modifier.weight(1f),
+        ) {
+            if (query.isEmpty()) {
+                Text(
+                    text = ClarityStrings.boardFind,
+                    style = type.caption,
+                    color = colors.textSecondary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            BasicTextField(
+                value = query,
+                onValueChange = onQueryChange,
+                singleLine = true,
+                textStyle = type.caption.copy(color = colors.textPrimary),
+                cursorBrush = SolidColor(colors.accent),
+                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                keyboardActions = KeyboardActions(onSearch = { onNextHit() }),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .focusRequester(focusRequester)
+                    .onPreviewKeyEvent { ev ->
+                        if (ev.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
+                        when {
+                            ev.key == Key.Escape -> {
+                                onDismiss()
+                                true
+                            }
+                            ev.key == Key.Enter && ev.isShiftPressed -> {
+                                onPrevHit()
+                                true
+                            }
+                            ev.key == Key.Enter -> {
+                                onNextHit()
+                                true
+                            }
+                            else -> false
+                        }
+                    },
+            )
+        }
+        if (counterLabel.isNotEmpty()) {
+            Text(
+                text = counterLabel,
+                style = type.badge.copy(fontWeight = FontWeight.SemiBold),
+                color = if (hitCount > 0) colors.textPrimary else colors.textSecondary,
+                maxLines = 1,
+            )
+        }
+        Box(
+            contentAlignment = Alignment.Center,
+            modifier = Modifier
+                .size(26.dp)
+                .clip(RoundedCornerShape(ClarityRadius.r6.dp))
+                .alpha(if (hitCount > 0) 1f else 0.4f)
+                .clickable(enabled = hitCount > 0, onClick = onPrevHit)
+                .semantics { contentDescription = "Previous match" },
+        ) {
+            ClarityIconView(icon = ClarityIcon.ActionChevronUp, size = 15.dp, tint = colors.textPrimary)
+        }
+        Box(
+            contentAlignment = Alignment.Center,
+            modifier = Modifier
+                .size(26.dp)
+                .clip(RoundedCornerShape(ClarityRadius.r6.dp))
+                .alpha(if (hitCount > 0) 1f else 0.4f)
+                .clickable(enabled = hitCount > 0, onClick = onNextHit)
+                .semantics { contentDescription = "Next match" },
+        ) {
+            ClarityIconView(icon = ClarityIcon.ActionChevronDown, size = 15.dp, tint = colors.textPrimary)
+        }
+        Box(
+            contentAlignment = Alignment.Center,
+            modifier = Modifier
+                .size(26.dp)
+                .clip(RoundedCornerShape(ClarityRadius.r6.dp))
+                .clickable(onClick = onDismiss)
+                .semantics { contentDescription = ClarityStrings.inspectorClose },
+        ) {
+            ClarityIconView(icon = ClarityIcon.ActionClose, size = 14.dp, tint = colors.textSecondary)
+        }
     }
 }

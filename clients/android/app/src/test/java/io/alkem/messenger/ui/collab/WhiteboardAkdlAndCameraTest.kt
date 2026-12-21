@@ -625,4 +625,83 @@ class WhiteboardAkdlAndCameraTest {
         assertFalse(isBoardBannerDanger(uniffi.alkemio_ffi.CollabBanner.OFFLINE))
         assertFalse(isBoardBannerDanger(uniffi.alkemio_ffi.CollabBanner.JOURNAL_RESTORED))
     }
+
+    @Test
+    fun minimapProjectionDragFreezeContrastFallbackCropAndElbowHelpersWork() {
+        val bounds = BoardRect(0.0, 0.0, 1000.0, 500.0)
+        val proj = BoardMinimapProjection(sceneBounds = bounds, widthPx = 180f, heightPx = 112f, paddingPx = 8f)
+        val miniX = proj.sceneToMiniX(420.0)
+        val miniY = proj.sceneToMiniY(180.0)
+        val back = proj.miniToScene(miniX, miniY)
+        assertEquals(420.0, back.x, 1e-3)
+        assertEquals(180.0, back.y, 1e-3)
+
+        // Drag-frozen projection ignores shifting live union bounds mid-drag AND honors BoardCameraState's
+        // screenX = sceneX * zoom + offsetX sign convention at both zoom = 1.0 and zoom = 2.0!
+        val drag = BoardMinimapDragController()
+        drag.beginDrag(proj)
+        val shiftedLiveProj = BoardMinimapProjection(
+            sceneBounds = BoardRect(-2000.0, -2000.0, 6000.0, 4000.0),
+            widthPx = 180f,
+            heightPx = 112f,
+            paddingPx = 8f,
+        )
+        for (z in listOf(1.0, 2.0)) {
+            val baseCam = BoardCameraState(offsetX = 0.0, offsetY = 0.0, zoom = z)
+            val panned = drag.cameraForDragPosition(
+                miniX = miniX,
+                miniY = miniY,
+                fallbackProjection = shiftedLiveProj,
+                currentCamera = baseCam,
+                viewportWidthPx = 400f,
+                viewportHeightPx = 200f,
+            )
+            // Center of viewport (200, 100) MUST map back to the exact frozen scene point (420, 180)!
+            assertEquals(420.0, panned.screenToSceneX(200.0), 1e-2)
+            assertEquals(180.0, panned.screenToSceneY(100.0), 1e-2)
+            // Dragging right on the minimap shifts scene right under center (offsetX becomes more negative)
+            val pannedRight = drag.cameraForDragPosition(
+                miniX = miniX + 10f,
+                miniY = miniY,
+                fallbackProjection = shiftedLiveProj,
+                currentCamera = baseCam,
+                viewportWidthPx = 400f,
+                viewportHeightPx = 200f,
+            )
+            assertTrue(pannedRight.screenToSceneX(200.0) > panned.screenToSceneX(200.0))
+        }
+        drag.endDrag()
+        assertEquals(null, drag.frozenProjection)
+
+        // Minimap contrast rules: frames >= 5.9:1 on light & dark boards; pale/near-bg strokes get visible fallback
+        val lightBg = 0xFFF8F9FA.toInt()
+        val darkBg = 0xFF1A1D21.toInt()
+        assertEquals(0xFF475569.toInt(), minimapStrokeArgb("#CCCCCC", lightBg, isFrame = true, isSelected = false))
+        assertEquals(0xFFCBD5E1.toInt(), minimapStrokeArgb("#333333", darkBg, isFrame = true, isSelected = false))
+        assertTrue(contrastRatioArgb(0xFF475569.toInt(), lightBg) >= 5.9)
+        assertTrue(contrastRatioArgb(0xFFCBD5E1.toInt(), darkBg) >= 5.9)
+        assertEquals(0xFF0B7285.toInt(), minimapStrokeArgb("#000000", lightBg, isFrame = false, isSelected = true))
+        assertEquals(0xFF2EC4DA.toInt(), minimapStrokeArgb("#000000", darkBg, isFrame = false, isSelected = true))
+        // Pale stroke on light bg -> dark slate fallback; dark stroke on dark bg -> light slate fallback
+        assertEquals(0xFF334155.toInt(), minimapStrokeArgb("#F1F5F9", lightBg, isFrame = false, isSelected = false))
+        assertEquals(0xFFE2E8F0.toInt(), minimapStrokeArgb("#22252A", darkBg, isFrame = false, isSelected = false))
+
+        // Authoritative Image Crop & Elbow Segment Pin helpers
+        val freshCrop = computeDefaultImageCrop(currentCrop = null, itemWidth = 500.0, itemHeight = 300.0)
+        assertEquals(50.0, freshCrop.x, 1e-6)
+        assertEquals(30.0, freshCrop.y, 1e-6)
+        assertEquals(400.0, freshCrop.width, 1e-6)
+        assertEquals(240.0, freshCrop.height, 1e-6)
+        assertEquals(500.0, freshCrop.naturalWidth, 1e-6)
+        val reCrop = computeDefaultImageCrop(
+            currentCrop = freshCrop.copy(naturalWidth = 1000.0, naturalHeight = 600.0),
+            itemWidth = 200.0,
+            itemHeight = 120.0,
+        )
+        assertEquals(1000.0, reCrop.naturalWidth, 1e-6)
+
+        assertEquals(null, pickMiddleElbowSegment(listOf(0uL, 1uL)))
+        assertEquals(3uL, pickMiddleElbowSegment(listOf(1uL, 2uL, 3uL, 4uL)))
+        assertEquals(2uL, pickMiddleElbowSegment(listOf(2uL)))
+    }
 }
