@@ -2,6 +2,21 @@ package io.alkem.messenger.core
 
 import io.alkem.messenger.platform.CallAudioRoute
 import io.alkem.messenger.platform.CallParticipantSnapshot
+import io.alkem.messenger.ui.collab.AkdlDecoder
+import io.alkem.messenger.ui.collab.AkdlEncoder
+import io.alkem.messenger.ui.collab.AkdlOp
+import io.alkem.messenger.ui.collab.AkdlRect
+import uniffi.alkemio_ffi.BoardCursor
+import uniffi.alkemio_ffi.BoardDrawItem
+import uniffi.alkemio_ffi.BoardFrameInfo
+import uniffi.alkemio_ffi.BoardLaserTrail
+import uniffi.alkemio_ffi.BoardLayer
+import uniffi.alkemio_ffi.BoardOverlay
+import uniffi.alkemio_ffi.BoardPoint
+import uniffi.alkemio_ffi.BoardPointerButton
+import uniffi.alkemio_ffi.BoardPointerTool
+import uniffi.alkemio_ffi.BoardRect
+import uniffi.alkemio_ffi.BoardTimer
 import uniffi.alkemio_ffi.CollabPhase
 import uniffi.alkemio_ffi.CollabSaveState
 import uniffi.alkemio_ffi.CollabStatus
@@ -1423,6 +1438,16 @@ object DemoFixtureFactory {
                 emptyMap()
             },
             activePhoneMemoId = if (scene == "phone-memo" || scene == "tablet-memo") "doc-memo-policy" else null,
+            openBoards = if (scene == "phone-whiteboard-viewer" || scene == "tablet-whiteboard-viewer") {
+                mapOf("doc-board-system" to sampleBoardState())
+            } else {
+                emptyMap()
+            },
+            activePhoneBoardId = if (scene == "phone-whiteboard-viewer" || scene == "tablet-whiteboard-viewer") {
+                "doc-board-system"
+            } else {
+                null
+            },
             appPreferences = prefs,
             activeCompactTab = selectedTab,
             showTabletActivityFeed = showTabletActivity,
@@ -1430,6 +1455,343 @@ object DemoFixtureFactory {
             activeCall = activeCall,
             incomingCall = incomingCall,
             isDemoMode = true,
+        )
+    }
+
+    /**
+     * Rich multi-element demo Whiteboard encoded as genuine AKDL v1 & v2 display lists
+     * showcasing frames, AKDL v2 hachure & zigzag TileFills, solid shapes, curved arrows,
+     * dashed lines, cubic freedraw curves, multi-line text, embed placeholder, live cursors,
+     * laser trail, and countdown timer.
+     */
+    fun sampleBoardState(
+        documentId: String = "doc-board-system",
+        title: String = "Clarity Mobile System Map",
+        browserUrl: String? = "https://example.org/spaces/product-design/whiteboards/doc-board-system",
+    ): ActiveBoardState {
+        fun rectItem(
+            id: String,
+            x: Double,
+            y: Double,
+            w: Double,
+            h: Double,
+            ops: List<AkdlOp>,
+            angle: Double = 0.0,
+            layer: BoardLayer = BoardLayer.BASE,
+            clip: BoardRect? = null,
+        ) = BoardDrawItem(
+            id = id,
+            epoch = 1uL,
+            x = x,
+            y = y,
+            width = w,
+            height = h,
+            angle = angle,
+            bounds = BoardRect(x, y, w, h),
+            opacity = 1.0,
+            clip = clip,
+            layer = layer,
+            ops = AkdlEncoder.encode(ops),
+        )
+
+        val frame1 = BoardFrameInfo("frame-arch", "1. System Architecture", 40.0, 60.0, 520.0, 380.0)
+        val frame2 = BoardFrameInfo("frame-ui", "2. Adaptive Breakpoints", 610.0, 60.0, 440.0, 380.0)
+
+        fun roundedRectOps(w: Double, h: Double, r: Double = 14.0): List<AkdlOp> = listOf(
+            AkdlOp.PathBegin(AkdlDecoder.FILL_NONZERO),
+            AkdlOp.Move(r, 0.0),
+            AkdlOp.Line(w - r, 0.0),
+            AkdlOp.Quad(w, 0.0, w, r),
+            AkdlOp.Line(w, h - r),
+            AkdlOp.Quad(w, h, w - r, h),
+            AkdlOp.Line(r, h),
+            AkdlOp.Quad(0.0, h, 0.0, h - r),
+            AkdlOp.Line(0.0, r),
+            AkdlOp.Quad(0.0, 0.0, r, 0.0),
+            AkdlOp.Close,
+        )
+
+        val tealInk = AkdlDecoder.rgbaToArgb(11, 114, 133, 255)
+        val tealTile = AkdlDecoder.rgbaToArgb(11, 114, 133, 72)
+        val amberInk = AkdlDecoder.rgbaToArgb(199, 119, 0, 255)
+        val amberTile = AkdlDecoder.rgbaToArgb(245, 159, 0, 96)
+        val indigoInk = AkdlDecoder.rgbaToArgb(95, 61, 196, 255)
+        val indigoSoft = AkdlDecoder.rgbaToArgb(122, 77, 216, 40)
+        val charcoal = AkdlDecoder.rgbaToArgb(26, 29, 33, 255)
+        val mutedSlate = AkdlDecoder.rgbaToArgb(92, 102, 112, 255)
+        val frameBorder = AkdlDecoder.rgbaToArgb(148, 163, 184, 180)
+        val frameBg = AkdlDecoder.rgbaToArgb(255, 255, 255, 235)
+
+        val items = listOf(
+            // Frame 1 container
+            rectItem(
+                id = "el-frame-1",
+                x = frame1.x,
+                y = frame1.y,
+                w = frame1.width,
+                h = frame1.height,
+                ops = roundedRectOps(frame1.width, frame1.height, 12.0) + listOf(
+                    AkdlOp.Fill(frameBg),
+                    AkdlOp.Stroke(frameBorder, 1.5, AkdlDecoder.CAP_ROUND, AkdlDecoder.JOIN_ROUND, doubleArrayOf(), 0.0),
+                ),
+            ),
+            // Frame 2 container
+            rectItem(
+                id = "el-frame-2",
+                x = frame2.x,
+                y = frame2.y,
+                w = frame2.width,
+                h = frame2.height,
+                ops = roundedRectOps(frame2.width, frame2.height, 12.0) + listOf(
+                    AkdlOp.Fill(frameBg),
+                    AkdlOp.Stroke(frameBorder, 1.5, AkdlDecoder.CAP_ROUND, AkdlDecoder.JOIN_ROUND, doubleArrayOf(), 0.0),
+                ),
+            ),
+            // AKDL v2 hachure tile-filled rectangle: Rust Core
+            rectItem(
+                id = "el-rect-core",
+                x = 76.0,
+                y = 104.0,
+                w = 210.0,
+                h = 104.0,
+                ops = roundedRectOps(210.0, 104.0, 12.0) + listOf(
+                    AkdlOp.TileFill(
+                        argb = tealTile,
+                        size = 12.0,
+                        angleRad = -Math.PI / 4.0,
+                        width = 1.6,
+                        edgeY = 6.0,
+                        middleY = 6.5,
+                        zigzag = false,
+                    ),
+                    AkdlOp.Stroke(tealInk, 2.2, AkdlDecoder.CAP_ROUND, AkdlDecoder.JOIN_ROUND, doubleArrayOf(), 0.0),
+                    AkdlOp.TextLine(2, 16.0, charcoal, 12.0, 46.0, 186.0, AkdlDecoder.ALIGN_CENTER, "Rust Core Engine"),
+                    AkdlOp.TextLine(3, 12.0, mutedSlate, 12.0, 68.0, 186.0, AkdlDecoder.ALIGN_CENTER, "AKDL v1/v2 · Yjs CRDT"),
+                ),
+            ),
+            // AKDL v2 zigzag tile-filled diamond: Sync Gate
+            rectItem(
+                id = "el-diamond-sync",
+                x = 342.0,
+                y = 92.0,
+                w = 180.0,
+                h = 128.0,
+                ops = listOf(
+                    AkdlOp.PathBegin(AkdlDecoder.FILL_NONZERO),
+                    AkdlOp.Move(90.0, 0.0),
+                    AkdlOp.Line(180.0, 64.0),
+                    AkdlOp.Line(90.0, 128.0),
+                    AkdlOp.Line(0.0, 64.0),
+                    AkdlOp.Close,
+                    AkdlOp.TileFill(
+                        argb = amberTile,
+                        size = 14.0,
+                        angleRad = Math.PI / 6.0,
+                        width = 1.6,
+                        edgeY = 6.0,
+                        middleY = 10.5,
+                        zigzag = true,
+                    ),
+                    AkdlOp.Stroke(amberInk, 2.2, AkdlDecoder.CAP_ROUND, AkdlDecoder.JOIN_ROUND, doubleArrayOf(), 0.0),
+                    AkdlOp.TextLine(2, 14.0, charcoal, 24.0, 60.0, 132.0, AkdlDecoder.ALIGN_CENTER, "Sync Gate"),
+                    AkdlOp.TextLine(2, 12.0, mutedSlate, 24.0, 78.0, 132.0, AkdlDecoder.ALIGN_CENTER, "mode=view"),
+                ),
+            ),
+            // Solid-filled ellipse: Android Skia Canvas
+            rectItem(
+                id = "el-ellipse-skia",
+                x = 160.0,
+                y = 286.0,
+                w = 240.0,
+                h = 112.0,
+                ops = listOf(
+                    AkdlOp.PathBegin(AkdlDecoder.FILL_NONZERO),
+                    AkdlOp.Move(120.0, 0.0),
+                    AkdlOp.Cubic(186.2, 0.0, 240.0, 25.0, 240.0, 56.0),
+                    AkdlOp.Cubic(240.0, 87.0, 186.2, 112.0, 120.0, 112.0),
+                    AkdlOp.Cubic(53.8, 112.0, 0.0, 87.0, 0.0, 56.0),
+                    AkdlOp.Cubic(0.0, 25.0, 53.8, 0.0, 120.0, 0.0),
+                    AkdlOp.Close,
+                    AkdlOp.Fill(indigoSoft),
+                    AkdlOp.Stroke(indigoInk, 2.2, AkdlDecoder.CAP_ROUND, AkdlDecoder.JOIN_ROUND, doubleArrayOf(), 0.0),
+                    AkdlOp.TextLine(2, 15.0, charcoal, 24.0, 52.0, 192.0, AkdlDecoder.ALIGN_CENTER, "Android Canvas"),
+                    AkdlOp.TextLine(2, 12.0, mutedSlate, 24.0, 72.0, 192.0, AkdlDecoder.ALIGN_CENTER, "Clipped BitmapShader"),
+                ),
+            ),
+            // Dashed connector Core -> Sync Gate
+            rectItem(
+                id = "el-line-dashed",
+                x = 286.0,
+                y = 152.0,
+                w = 56.0,
+                h = 10.0,
+                ops = listOf(
+                    AkdlOp.PathBegin(AkdlDecoder.FILL_NONZERO),
+                    AkdlOp.Move(0.0, 4.0),
+                    AkdlOp.Line(54.0, 4.0),
+                    AkdlOp.Stroke(mutedSlate, 2.0, AkdlDecoder.CAP_ROUND, AkdlDecoder.JOIN_ROUND, doubleArrayOf(6.0, 5.0), 0.0),
+                ),
+            ),
+            // Curved arrow Sync Gate -> Android Canvas
+            rectItem(
+                id = "el-arrow-flow",
+                x = 395.0,
+                y = 220.0,
+                w = 60.0,
+                h = 122.0,
+                ops = listOf(
+                    AkdlOp.PathBegin(AkdlDecoder.FILL_NONZERO),
+                    AkdlOp.Move(36.0, 0.0),
+                    AkdlOp.Quad(44.0, 88.0, 6.0, 112.0),
+                    AkdlOp.Stroke(tealInk, 2.2, AkdlDecoder.CAP_ROUND, AkdlDecoder.JOIN_ROUND, doubleArrayOf(), 0.0),
+                    AkdlOp.PathBegin(AkdlDecoder.FILL_NONZERO),
+                    AkdlOp.Move(18.0, 102.0),
+                    AkdlOp.Line(6.0, 112.0),
+                    AkdlOp.Line(18.0, 120.0),
+                    AkdlOp.Stroke(tealInk, 2.2, AkdlDecoder.CAP_ROUND, AkdlDecoder.JOIN_ROUND, doubleArrayOf(), 0.0),
+                ),
+            ),
+            // Freedraw callout curve
+            rectItem(
+                id = "el-freedraw",
+                x = 78.0,
+                y = 226.0,
+                w = 88.0,
+                h = 74.0,
+                ops = listOf(
+                    AkdlOp.PathBegin(AkdlDecoder.FILL_NONZERO),
+                    AkdlOp.Move(10.0, 4.0),
+                    AkdlOp.Cubic(12.0, 42.0, 38.0, 58.0, 78.0, 64.0),
+                    AkdlOp.Stroke(tealInk, 2.6, AkdlDecoder.CAP_ROUND, AkdlDecoder.JOIN_ROUND, doubleArrayOf(), 0.0),
+                ),
+            ),
+            // Frame 2: Tablet card with cross-hatch (two rotated TileFills!)
+            rectItem(
+                id = "el-bp-tablet",
+                x = 644.0,
+                y = 104.0,
+                w = 220.0,
+                h = 132.0,
+                ops = roundedRectOps(220.0, 132.0, 10.0) + listOf(
+                    AkdlOp.TileFill(tealTile, 14.0, Math.PI / 4.0, 1.3, 7.0, 7.0, false),
+                    AkdlOp.TileFill(tealTile, 14.0, -Math.PI / 4.0, 1.3, 7.0, 7.0, false),
+                    AkdlOp.Stroke(tealInk, 2.0, AkdlDecoder.CAP_ROUND, AkdlDecoder.JOIN_ROUND, doubleArrayOf(), 0.0),
+                    AkdlOp.TextLine(2, 15.0, charcoal, 14.0, 44.0, 192.0, AkdlDecoder.ALIGN_LEFT, "Wide Tablet >= 840 dp"),
+                    AkdlOp.TextLine(2, 12.0, mutedSlate, 14.0, 68.0, 192.0, AkdlDecoder.ALIGN_LEFT, "DocumentActivity window"),
+                    AkdlOp.TextLine(2, 12.0, mutedSlate, 14.0, 88.0, 192.0, AkdlDecoder.ALIGN_LEFT, "Ctrl+/-/0 · Shift+1 · PgDn"),
+                ),
+            ),
+            // Frame 2: Phone card
+            rectItem(
+                id = "el-bp-phone",
+                x = 890.0,
+                y = 104.0,
+                w = 128.0,
+                h = 132.0,
+                ops = roundedRectOps(128.0, 132.0, 10.0) + listOf(
+                    AkdlOp.Fill(AkdlDecoder.rgbaToArgb(241, 243, 246, 255)),
+                    AkdlOp.Stroke(charcoal, 1.8, AkdlDecoder.CAP_ROUND, AkdlDecoder.JOIN_ROUND, doubleArrayOf(), 0.0),
+                    AkdlOp.TextLine(2, 14.0, charcoal, 10.0, 46.0, 108.0, AkdlDecoder.ALIGN_CENTER, "Phone"),
+                    AkdlOp.TextLine(2, 12.0, mutedSlate, 10.0, 68.0, 108.0, AkdlDecoder.ALIGN_CENTER, "Pinch & pan"),
+                    AkdlOp.TextLine(2, 12.0, mutedSlate, 10.0, 86.0, 108.0, AkdlDecoder.ALIGN_CENTER, "View only"),
+                ),
+            ),
+            // Frame 2: Embed placeholder card
+            rectItem(
+                id = "el-embed-proto",
+                x = 644.0,
+                y = 264.0,
+                w = 374.0,
+                h = 134.0,
+                ops = listOf(
+                    AkdlOp.Placeholder(
+                        kind = AkdlDecoder.PLACEHOLDER_EMBED,
+                        rect = AkdlRect(0.0, 0.0, 374.0, 134.0),
+                        label = "Interactive Figma Spec · Open in Browser",
+                    ),
+                ),
+            ),
+        )
+
+        val overlay = BoardOverlay(
+            cursors = listOf(
+                BoardCursor(
+                    clientId = 101uL,
+                    displayName = "Sofia Lind",
+                    color = "#0B7285",
+                    x = 304.0,
+                    y = 228.0,
+                    button = BoardPointerButton.UP,
+                    tool = BoardPointerTool.POINTER,
+                    viewportBounds = BoardRect(frame1.x, frame1.y, frame1.width, frame1.height),
+                    isFollowed = false,
+                    selectedElementIds = listOf("el-rect-core"),
+                ),
+                BoardCursor(
+                    clientId = 202uL,
+                    displayName = "Marcus Chen",
+                    color = "#C77700",
+                    x = 768.0,
+                    y = 248.0,
+                    button = BoardPointerButton.UP,
+                    tool = BoardPointerTool.POINTER,
+                    viewportBounds = BoardRect(frame2.x, frame2.y, frame2.width, frame2.height),
+                    isFollowed = false,
+                    selectedElementIds = emptyList(),
+                ),
+            ),
+            laserTrails = listOf(
+                BoardLaserTrail(
+                    clientId = 101uL,
+                    color = "#E53935",
+                    points = listOf(
+                        BoardPoint(88.0, 196.0),
+                        BoardPoint(132.0, 186.0),
+                        BoardPoint(188.0, 194.0),
+                        BoardPoint(258.0, 182.0),
+                    ),
+                ),
+            ),
+            timer = BoardTimer(startedBy = "Sofia Lind", remainingSeconds = 165u),
+            frameLabels = listOf(frame1, frame2),
+            presenter = 101uL,
+        )
+
+        return ActiveBoardState(
+            documentId = documentId,
+            sessionId = "demo-board-session",
+            title = title,
+            contextLine = "Whiteboard · Product Design",
+            browserUrl = browserUrl,
+            status = CollabStatus(
+                phase = CollabPhase.LIVE,
+                save = CollabSaveState.SAVED,
+                banner = null,
+                editable = false,
+                viewOnly = true,
+                hasUnsavedEdits = false,
+                users = 3u,
+            ),
+            isLoading = false,
+            rev = 1uL,
+            backgroundColor = "#F8F9FA",
+            itemsById = items.associateBy { it.id },
+            order = items.map { it.id },
+            sceneBounds = BoardRect(20.0, 30.0, 1050.0, 430.0),
+            frames = listOf(frame1, frame2),
+            overlay = overlay,
+            reactions = listOf(
+                BoardFloatingReaction(
+                    id = 1L,
+                    emoji = "🚀",
+                    x = 112.0,
+                    y = 358.0,
+                    senderName = "Sofia Lind",
+                    color = "#0B7285",
+                    createdAtMs = System.currentTimeMillis(),
+                    durationMs = 60_000L,
+                ),
+            ),
         )
     }
 }

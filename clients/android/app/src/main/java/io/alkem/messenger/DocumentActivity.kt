@@ -17,6 +17,8 @@ import androidx.compose.ui.Modifier
 import io.alkem.messenger.core.ActiveAlkemioStoreHolder
 import io.alkem.messenger.design.AlkemioClarityTheme
 import io.alkem.messenger.ui.collab.MemoEditorScreen
+import io.alkem.messenger.ui.collab.WhiteboardViewerScreen
+import uniffi.alkemio_ffi.DocumentKind
 
 /**
  * Dedicated Android Tablet Document Activity (`sw >= 600dp`, spec §1.2):
@@ -27,12 +29,18 @@ import io.alkem.messenger.ui.collab.MemoEditorScreen
 class DocumentActivity : ComponentActivity() {
 
     private var documentId: String = ""
+    private var documentKind: DocumentKind = DocumentKind.MEMO
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
 
         documentId = intent?.getStringExtra(EXTRA_DOCUMENT_ID).orEmpty()
+        documentKind = if (intent?.getStringExtra(EXTRA_DOCUMENT_KIND) == KIND_WHITEBOARD) {
+            DocumentKind.WHITEBOARD
+        } else {
+            DocumentKind.MEMO
+        }
         val initialTitle = intent?.getStringExtra(EXTRA_DOCUMENT_TITLE)
         val initialUrl = intent?.getStringExtra(EXTRA_DOCUMENT_URL)
         val store = ActiveAlkemioStoreHolder.current
@@ -41,17 +49,27 @@ class DocumentActivity : ComponentActivity() {
             return
         }
 
-        store.openMemoDocument(
-            documentId = documentId,
-            title = initialTitle,
-            browserUrl = initialUrl,
-            openInlineInPhoneShell = false,
-        )
+        if (documentKind == DocumentKind.WHITEBOARD) {
+            store.openWhiteboardDocument(
+                documentId = documentId,
+                title = initialTitle,
+                browserUrl = initialUrl,
+                openInlineInPhoneShell = false,
+            )
+        } else {
+            store.openMemoDocument(
+                documentId = documentId,
+                title = initialTitle,
+                browserUrl = initialUrl,
+                openInlineInPhoneShell = false,
+            )
+        }
 
         val isTablet = resources.configuration.smallestScreenWidthDp >= 600
         setContent {
             val uiState by store.uiState.collectAsState()
             val memo = uiState.openMemos[documentId]
+            val board = uiState.openBoards[documentId]
             AlkemioClarityTheme(
                 appearance = uiState.appPreferences.appearance,
                 highContrast = uiState.highContrastEnabled,
@@ -63,7 +81,17 @@ class DocumentActivity : ComponentActivity() {
                         .statusBarsPadding()
                         .navigationBarsPadding(),
                 ) {
-                    if (memo != null) {
+                    if (documentKind == DocumentKind.WHITEBOARD && board != null) {
+                        WhiteboardViewerScreen(
+                            board = board,
+                            store = store,
+                            isTablet = isTablet,
+                            onClose = {
+                                store.closeWhiteboardDocument(documentId)
+                                finishAndRemoveTask()
+                            },
+                        )
+                    } else if (memo != null) {
                         MemoEditorScreen(
                             memo = memo,
                             store = store,
@@ -81,29 +109,41 @@ class DocumentActivity : ComponentActivity() {
 
     override fun onStop() {
         super.onStop()
-        ActiveAlkemioStoreHolder.current?.flushOpenMemoJournals()
+        if (documentKind == DocumentKind.MEMO) {
+            ActiveAlkemioStoreHolder.current?.flushOpenMemoJournals()
+        }
     }
 
     override fun onDestroy() {
         if (isFinishing && documentId.isNotBlank()) {
-            ActiveAlkemioStoreHolder.current?.closeMemoDocument(documentId)
+            if (documentKind == DocumentKind.WHITEBOARD) {
+                ActiveAlkemioStoreHolder.current?.closeWhiteboardDocument(documentId)
+            } else {
+                ActiveAlkemioStoreHolder.current?.closeMemoDocument(documentId)
+            }
         }
         super.onDestroy()
     }
 
     companion object {
         const val EXTRA_DOCUMENT_ID = "alkemio_document_id"
+        const val EXTRA_DOCUMENT_KIND = "alkemio_document_kind"
         const val EXTRA_DOCUMENT_TITLE = "alkemio_document_title"
         const val EXTRA_DOCUMENT_URL = "alkemio_document_url"
+        const val KIND_MEMO = "memo"
+        const val KIND_WHITEBOARD = "whiteboard"
 
         fun createLaunchIntent(
             context: Context,
             documentId: String,
             title: String?,
             url: String?,
+            kind: DocumentKind = DocumentKind.MEMO,
         ): Intent = Intent(context, DocumentActivity::class.java).apply {
-            data = Uri.parse("alkemio-doc://$documentId")
+            val kindSlug = if (kind == DocumentKind.WHITEBOARD) KIND_WHITEBOARD else KIND_MEMO
+            data = Uri.parse("alkemio-doc://$kindSlug/$documentId")
             putExtra(EXTRA_DOCUMENT_ID, documentId)
+            putExtra(EXTRA_DOCUMENT_KIND, kindSlug)
             putExtra(EXTRA_DOCUMENT_TITLE, title)
             putExtra(EXTRA_DOCUMENT_URL, url)
             // Omit FLAG_ACTIVITY_MULTIPLE_TASK so android:documentLaunchMode="intoExisting"

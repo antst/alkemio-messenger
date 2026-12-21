@@ -91,6 +91,7 @@ import io.alkem.messenger.ui.call.IncomingCallBanner
 import io.alkem.messenger.ui.call.MinimizedCallBubble
 import io.alkem.messenger.ui.chats.ChatListPane
 import io.alkem.messenger.ui.collab.MemoEditorScreen
+import io.alkem.messenger.ui.collab.WhiteboardViewerScreen
 import io.alkem.messenger.ui.inspector.InspectorPanel
 import io.alkem.messenger.ui.media.MediaLightboxOverlay
 import io.alkem.messenger.ui.settings.SettingsScreen
@@ -264,14 +265,24 @@ private fun SignedInAdaptiveWorkspace(
         }
     }
 
-    fun openMemoTarget(target: FfiNotificationDocumentTarget) {
+    fun openDocumentTarget(target: FfiNotificationDocumentTarget) {
+        val isWhiteboard = target.kind == DocumentKind.WHITEBOARD
         if (breakpoint.isCompact || uiState.isDemoMode) {
-            store.openMemoDocument(
-                documentId = target.id,
-                title = target.title,
-                browserUrl = target.url,
-                openInlineInPhoneShell = true,
-            )
+            if (isWhiteboard) {
+                store.openWhiteboardDocument(
+                    documentId = target.id,
+                    title = target.title,
+                    browserUrl = target.url,
+                    openInlineInPhoneShell = true,
+                )
+            } else {
+                store.openMemoDocument(
+                    documentId = target.id,
+                    title = target.title,
+                    browserUrl = target.url,
+                    openInlineInPhoneShell = true,
+                )
+            }
         } else {
             // Android tablet (`sw >= 600dp`): launch dedicated DocumentActivity (1 Recents entry per doc).
             val intent = DocumentActivity.createLaunchIntent(
@@ -279,14 +290,24 @@ private fun SignedInAdaptiveWorkspace(
                 documentId = target.id,
                 title = target.title,
                 url = target.url,
+                kind = target.kind,
             )
             runCatching { context.startActivity(intent) }.onFailure {
-                store.openMemoDocument(
-                    documentId = target.id,
-                    title = target.title,
-                    browserUrl = target.url,
-                    openInlineInPhoneShell = true,
-                )
+                if (isWhiteboard) {
+                    store.openWhiteboardDocument(
+                        documentId = target.id,
+                        title = target.title,
+                        browserUrl = target.url,
+                        openInlineInPhoneShell = true,
+                    )
+                } else {
+                    store.openMemoDocument(
+                        documentId = target.id,
+                        title = target.title,
+                        browserUrl = target.url,
+                        openInlineInPhoneShell = true,
+                    )
+                }
             }
         }
     }
@@ -305,12 +326,8 @@ private fun SignedInAdaptiveWorkspace(
             return
         }
         when {
-            docTarget != null && docTarget.kind == DocumentKind.MEMO -> openMemoTarget(docTarget)
-            docTarget != null && docTarget.kind == DocumentKind.WHITEBOARD -> {
-                if (fallbackUrl != null) {
-                    openSafeBrowserUrl(context, fallbackUrl)
-                }
-            }
+            docTarget != null && (docTarget.kind == DocumentKind.MEMO || docTarget.kind == DocumentKind.WHITEBOARD) ->
+                openDocumentTarget(docTarget)
             else -> {
                 val chatRoomId = store.resolveNotificationChatRoomId(item)
                 when {
@@ -448,11 +465,7 @@ private fun SignedInAdaptiveWorkspace(
                                         onBack = { store.clearNotificationSelection() },
                                         onOpenDocument = { target, notifId ->
                                             store.markAlkemioNotificationRead(notifId)
-                                            if (target.kind == DocumentKind.MEMO) {
-                                                openMemoTarget(target)
-                                            } else {
-                                                target.url?.takeIf { it.isNotBlank() }?.let { openSafeBrowserUrl(context, it) }
-                                            }
+                                            openDocumentTarget(target)
                                         },
                                         onOpenChat = { roomId, notifId ->
                                             store.openChatFromNotification(roomId, notifId)
@@ -554,8 +567,10 @@ private fun SignedInAdaptiveWorkspace(
                     .statusBarsPadding()
                     .navigationBarsPadding()
                     .onPreviewKeyEvent { event ->
-                        // Respect command scope: `app` & `activity` shortcuts do not fire while a Memo editor is focused.
-                        if (uiState.activePhoneMemoId != null) return@onPreviewKeyEvent false
+                        // Respect command scope: `app` & `activity` shortcuts do not fire while a Memo or Whiteboard is focused.
+                        if (uiState.activePhoneMemoId != null || uiState.activePhoneBoardId != null) {
+                            return@onPreviewKeyEvent false
+                        }
                         if (event.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
 
                         // App-scoped shortcuts
@@ -680,11 +695,7 @@ private fun SignedInAdaptiveWorkspace(
                                     onBack = { store.clearNotificationSelection() },
                                     onOpenDocument = { target, notifId ->
                                         store.markAlkemioNotificationRead(notifId)
-                                        if (target.kind == DocumentKind.MEMO) {
-                                            openMemoTarget(target)
-                                        } else {
-                                            target.url?.takeIf { it.isNotBlank() }?.let { openSafeBrowserUrl(context, it) }
-                                        }
+                                        openDocumentTarget(target)
                                     },
                                     onOpenChat = { roomId, notifId ->
                                         store.openChatFromNotification(roomId, notifId)
@@ -833,11 +844,7 @@ private fun SignedInAdaptiveWorkspace(
                             onBack = { store.clearNotificationSelection() },
                             onOpenDocument = { target, notifId ->
                                 store.markAlkemioNotificationRead(notifId)
-                                if (target.kind == DocumentKind.MEMO) {
-                                    openMemoTarget(target)
-                                } else {
-                                    target.url?.takeIf { it.isNotBlank() }?.let { openSafeBrowserUrl(context, it) }
-                                }
+                                openDocumentTarget(target)
                             },
                             onOpenChat = { roomId, notifId ->
                                 store.openChatFromNotification(roomId, notifId)
@@ -1007,6 +1014,25 @@ private fun SignedInAdaptiveWorkspace(
                     store = store,
                     isTablet = breakpoint != ClarityBreakpoint.Compact,
                     onClose = { store.closeMemoDocument(activeMemo.documentId) },
+                )
+            }
+        }
+
+        // Full-screen Native Whiteboard Viewer (phone push or tablet demo preview; live tablets use DocumentActivity)
+        val activeBoard = uiState.activePhoneBoardId?.let { uiState.openBoards[it] }
+        if (activeBoard != null) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(colors.surfaceCanvas)
+                    .statusBarsPadding()
+                    .navigationBarsPadding(),
+            ) {
+                WhiteboardViewerScreen(
+                    board = activeBoard,
+                    store = store,
+                    isTablet = breakpoint != ClarityBreakpoint.Compact,
+                    onClose = { store.closeWhiteboardDocument(activeBoard.documentId) },
                 )
             }
         }

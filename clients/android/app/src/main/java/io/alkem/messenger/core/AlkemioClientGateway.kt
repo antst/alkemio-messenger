@@ -1,6 +1,12 @@
 package io.alkem.messenger.core
 
 import uniffi.alkemio_ffi.AlkemioClient
+import uniffi.alkemio_ffi.BoardFrame
+import uniffi.alkemio_ffi.BoardImageSize
+import uniffi.alkemio_ffi.BoardPoint
+import uniffi.alkemio_ffi.BoardPointerButton
+import uniffi.alkemio_ffi.BoardPointerTool
+import uniffi.alkemio_ffi.BoardRect
 import uniffi.alkemio_ffi.CollabIdentity
 import uniffi.alkemio_ffi.CollabStatus
 import uniffi.alkemio_ffi.DocumentIntent
@@ -9,6 +15,7 @@ import uniffi.alkemio_ffi.FfiActorProfile
 import uniffi.alkemio_ffi.FfiAlkemioNotificationsPage
 import uniffi.alkemio_ffi.FfiAppPreferences
 import uniffi.alkemio_ffi.FfiBadgeSummary
+import uniffi.alkemio_ffi.FfiBoardSession
 import uniffi.alkemio_ffi.FfiChatFilter
 import uniffi.alkemio_ffi.FfiChatFolder
 import uniffi.alkemio_ffi.FfiChatFolderSummary
@@ -86,6 +93,49 @@ class RealMemoSessionGateway(
     override fun exportMarkdown(): String = session.exportMarkdown()
     override suspend fun persist() = session.persist()
     override suspend fun exportPdf(): ByteArray = session.exportPdf()
+}
+
+interface BoardSessionGateway {
+    fun sessionId(): String
+    fun documentId(): String
+    fun status(): CollabStatus
+    fun takeFrame(sinceRev: ULong?): BoardFrame
+    fun setViewport(rect: BoardRect)
+    fun setPointer(point: BoardPoint?, button: BoardPointerButton, tool: BoardPointerTool)
+    fun follow(clientId: ULong?)
+    fun fitScene()
+    fun fitFrame(id: String)
+    fun exportSvg(frameId: String?): String
+    suspend fun exportPdf(frameId: String?): ByteArray
+    suspend fun resolveAsset(storageId: String, size: BoardImageSize): String
+    fun park()
+    fun retry()
+    fun closeWindow()
+}
+
+class RealBoardSessionGateway(
+    private val session: FfiBoardSession,
+) : BoardSessionGateway {
+    override fun sessionId(): String = session.sessionId()
+    override fun documentId(): String = session.documentId()
+    override fun status(): CollabStatus = session.status()
+    override fun takeFrame(sinceRev: ULong?): BoardFrame = session.takeFrame(sinceRev)
+    override fun setViewport(rect: BoardRect) = session.setViewport(rect)
+    override fun setPointer(point: BoardPoint?, button: BoardPointerButton, tool: BoardPointerTool) =
+        session.setPointer(point, button, tool)
+    override fun follow(clientId: ULong?) = session.follow(clientId)
+    override fun fitScene() = session.fitScene()
+    override fun fitFrame(id: String) = session.fitFrame(id)
+    override fun exportSvg(frameId: String?): String = session.exportSvg(frameId)
+    override suspend fun exportPdf(frameId: String?): ByteArray = session.exportPdf(frameId)
+    override suspend fun resolveAsset(storageId: String, size: BoardImageSize): String =
+        session.resolveAsset(storageId, size)
+    override fun park() = session.park()
+    override fun retry() = session.retry()
+    override fun closeWindow() {
+        runCatching { session.closeWindow() }
+        runCatching { session.close() }
+    }
 }
 
 /**
@@ -261,6 +311,7 @@ interface AlkemioClientGateway {
     suspend fun renameDocument(id: String, title: String) {}
     suspend fun deleteDocument(id: String) {}
     suspend fun openMemo(id: String, intent: DocumentIntent, identity: CollabIdentity): MemoSessionGateway? = null
+    suspend fun openWhiteboard(id: String, intent: DocumentIntent, identity: CollabIdentity): BoardSessionGateway? = null
 
     fun close()
 }
@@ -525,6 +576,11 @@ class RealAlkemioClientGateway(
         intent: DocumentIntent,
         identity: CollabIdentity,
     ): MemoSessionGateway = RealMemoSessionGateway(client.openMemo(id, intent, identity))
+    override suspend fun openWhiteboard(
+        id: String,
+        intent: DocumentIntent,
+        identity: CollabIdentity,
+    ): BoardSessionGateway = RealBoardSessionGateway(client.openWhiteboardWithIdentity(id, intent, identity))
 
     override fun close() = client.close()
 

@@ -35,6 +35,13 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import uniffi.alkemio_ffi.BoardCameraRequest
+import uniffi.alkemio_ffi.BoardDrawItem
+import uniffi.alkemio_ffi.BoardEffect
+import uniffi.alkemio_ffi.BoardFrame
+import uniffi.alkemio_ffi.BoardFrameInfo
+import uniffi.alkemio_ffi.BoardOverlay
+import uniffi.alkemio_ffi.BoardRect
 import uniffi.alkemio_ffi.CollabBanner
 import uniffi.alkemio_ffi.CollabIdentity
 import uniffi.alkemio_ffi.CollabPhase
@@ -266,6 +273,149 @@ data class ActiveMemoState(
         }
 }
 
+data class BoardFloatingReaction(
+    val id: Long,
+    val emoji: String,
+    val x: Double,
+    val y: Double,
+    val senderName: String,
+    val color: String,
+    val createdAtMs: Long,
+    val durationMs: Long = 2_400L,
+)
+
+data class ActiveBoardState(
+    val documentId: String,
+    val sessionId: String? = null,
+    val title: String = "Whiteboard",
+    val contextLine: String = "Whiteboard",
+    val browserUrl: String? = null,
+    val status: CollabStatus = CollabStatus(
+        phase = CollabPhase.CONNECTING,
+        save = CollabSaveState.SAVED,
+        banner = null,
+        editable = false,
+        viewOnly = true,
+        hasUnsavedEdits = false,
+        users = 1u,
+    ),
+    val isLoading: Boolean = true,
+    val rev: ULong? = null,
+    val backgroundColor: String = "#ffffff",
+    val itemsById: Map<String, BoardDrawItem> = emptyMap(),
+    val order: List<String> = emptyList(),
+    val sceneBounds: BoardRect? = null,
+    val frames: List<BoardFrameInfo> = emptyList(),
+    val overlay: BoardOverlay? = null,
+    val pendingCameraRequest: BoardCameraRequest? = null,
+    val cameraRequestNonce: Long = 0L,
+    val followedClientId: ULong? = null,
+    val followedName: String? = null,
+    val resolvedAssetPaths: Map<String, String> = emptyMap(),
+    val failedAssetFileIds: Set<String> = emptySet(),
+    val reactions: List<BoardFloatingReaction> = emptyList(),
+    val statusMessage: String? = null,
+    val exporting: Boolean = false,
+)
+
+/**
+ * Pure deterministic reducer applying a Rust [BoardFrame] (full or incremental delta)
+ * onto an [ActiveBoardState].
+ */
+internal fun applyBoardFrame(
+    current: ActiveBoardState,
+    status: CollabStatus,
+    frame: BoardFrame,
+    sessionId: String?,
+    nowMs: Long,
+    nextReactionId: () -> Long,
+): ActiveBoardState {
+    val items = if (frame.full) {
+        LinkedHashMap<String, BoardDrawItem>(frame.upserts.size)
+    } else {
+        LinkedHashMap(current.itemsById).apply {
+            for (removedId in frame.removes) {
+                remove(removedId)
+            }
+        }
+    }
+    for (item in frame.upserts) {
+        items[item.id] = item
+    }
+
+    val nextOrder = when {
+        frame.order != null -> frame.order!!
+        frame.full -> frame.upserts.map { it.id }
+        else -> {
+            val kept = current.order.filterTo(ArrayList(items.size)) { items.containsKey(it) }
+            val existing = kept.toHashSet()
+            for (item in frame.upserts) {
+                if (existing.add(item.id)) {
+                    kept.add(item.id)
+                }
+            }
+            kept
+        }
+    }
+
+    val nextOverlay = frame.overlay ?: current.overlay
+    var nextFollowedId = current.followedClientId
+    var nextFollowedName = current.followedName
+    var nextStatusMessage = current.statusMessage
+
+    if (nextFollowedId != null && nextOverlay != null) {
+        val stillPresent = nextOverlay.cursors.any { it.clientId == nextFollowedId }
+        if (!stillPresent) {
+            val departedName = nextFollowedName?.takeIf { it.isNotBlank() } ?: "Collaborator"
+            nextStatusMessage = ClarityStrings.boardFollowEnded.replace("{name}", departedName)
+            nextFollowedId = null
+            nextFollowedName = null
+        }
+    }
+
+    val addedReactions = frame.effects.mapNotNull { effect ->
+        when (effect) {
+            is BoardEffect.Reaction -> BoardFloatingReaction(
+                id = nextReactionId(),
+                emoji = effect.emoji,
+                x = effect.x,
+                y = effect.y,
+                senderName = effect.senderName,
+                color = effect.color,
+                createdAtMs = nowMs,
+            )
+            BoardEffect.TimerChanged -> null
+        }
+    }
+    val nextReactions = (current.reactions + addedReactions).takeLast(16)
+
+    val nextCameraRequest = frame.cameraRequest ?: current.pendingCameraRequest
+    val nextCameraNonce = if (frame.cameraRequest != null) {
+        current.cameraRequestNonce + 1L
+    } else {
+        current.cameraRequestNonce
+    }
+
+    return current.copy(
+        sessionId = sessionId ?: current.sessionId,
+        status = status,
+        isLoading = false,
+        rev = frame.rev,
+        backgroundColor = frame.backgroundColor.ifBlank { current.backgroundColor },
+        itemsById = items,
+        order = nextOrder,
+        sceneBounds = frame.sceneBounds,
+        frames = frame.frames,
+        overlay = nextOverlay,
+        pendingCameraRequest = nextCameraRequest,
+        cameraRequestNonce = nextCameraNonce,
+        followedClientId = nextFollowedId,
+        followedName = nextFollowedName,
+        reactions = nextReactions,
+        statusMessage = nextStatusMessage,
+    )
+}
+
 /**
  * Shared reference to the active process-level [AlkemioStore] so tablet [DocumentActivity]
  * windows (one Android Recents entry per document) attach directly to the live Rust engine.
@@ -346,6 +496,8 @@ data class AlkemioUiState(
     val selectedNotificationId: String? = null,
     val openMemos: Map<String, ActiveMemoState> = emptyMap(),
     val activePhoneMemoId: String? = null,
+    val openBoards: Map<String, ActiveBoardState> = emptyMap(),
+    val activePhoneBoardId: String? = null,
     val appPreferences: FfiAppPreferences = DemoFixtureFactory.defaultPreferences(),
     val highContrastEnabled: Boolean = false,
     val mediaPathCache: Map<String, String> = emptyMap(),
@@ -736,6 +888,12 @@ class AlkemioStore(
             openMemoSessions.clear()
             memoCommandMutexes.clear()
             memoEditSeqCounters.clear()
+            val activeBoards = openBoardSessions.values.toList()
+            openBoardSessions.clear()
+            boardPullMutexes.clear()
+            boardViewportJobs.values.forEach { it.cancel() }
+            boardViewportJobs.clear()
+            boardInFlightAssets.clear()
             withContext(ioDispatcher) {
                 if (activeCallSnapshot?.joinToken != null) {
                     runCatching {
@@ -745,6 +903,9 @@ class AlkemioStore(
                 activeMemos.forEach { memo ->
                     runCatching { memo.persist() }
                     runCatching { memo.closeWindow() }
+                }
+                activeBoards.forEach { board ->
+                    runCatching { board.closeWindow() }
                 }
                 runCatching { activeDocSub?.cancel() }
                 runCatching { activeSub?.cancel() }
@@ -802,11 +963,20 @@ class AlkemioStore(
         val activeMemos = openMemoSessions.values.toList()
         openMemoSessions.clear()
         memoCommandMutexes.clear()
+        val activeBoards = openBoardSessions.values.toList()
+        openBoardSessions.clear()
+        boardPullMutexes.clear()
+        boardViewportJobs.values.forEach { it.cancel() }
+        boardViewportJobs.clear()
+        boardInFlightAssets.clear()
         appShutdownScope.launch(ioDispatcher) {
             runCatching { callTransport.disconnect() }
             activeMemos.forEach { memo ->
                 runCatching { memo.persist() }
                 runCatching { memo.closeWindow() }
+            }
+            activeBoards.forEach { board ->
+                runCatching { board.closeWindow() }
             }
             runCatching { activeDocSub?.cancel() }
             if (activeClient != null) {
@@ -3619,12 +3789,21 @@ class AlkemioStore(
     private val openMemoSessions = java.util.concurrent.ConcurrentHashMap<String, MemoSessionGateway>()
     private val memoCommandMutexes = java.util.concurrent.ConcurrentHashMap<String, Mutex>()
     private val memoEditSeqCounters = java.util.concurrent.ConcurrentHashMap<String, AtomicLong>()
+    private val openBoardSessions = java.util.concurrent.ConcurrentHashMap<String, BoardSessionGateway>()
+    private val boardPullMutexes = java.util.concurrent.ConcurrentHashMap<String, Mutex>()
+    private val boardViewportJobs = java.util.concurrent.ConcurrentHashMap<String, Job>()
+    private val boardPendingViewports = java.util.concurrent.ConcurrentHashMap<String, BoardRect>()
+    private val boardInFlightAssets = java.util.Collections.synchronizedSet(mutableSetOf<String>())
+    private val boardReactionSeq = AtomicLong(0L)
     private val pendingDocRefreshBeforeAttach = java.util.concurrent.atomic.AtomicBoolean(false)
     @Volatile
     private var documentEventsSub: EventSubscriptionHandle? = null
 
     private fun memoMutexFor(documentId: String): Mutex =
         memoCommandMutexes.computeIfAbsent(documentId) { Mutex() }
+
+    private fun boardMutexFor(documentId: String): Mutex =
+        boardPullMutexes.computeIfAbsent(documentId) { Mutex() }
 
     /**
      * B2(a): Single memo-wide monotonic sequence counter shared across ALL Flow & Table cell
@@ -3752,19 +3931,28 @@ class AlkemioStore(
                         override fun onDocumentChanged(sessionId: String?) {
                             viewModelScope.launch {
                                 if (sessionId == null) {
-                                    if (openMemoSessions.isEmpty()) {
+                                    if (openMemoSessions.isEmpty() && openBoardSessions.isEmpty()) {
                                         pendingDocRefreshBeforeAttach.set(true)
                                     } else {
                                         openMemoSessions.keys.forEach { refreshMemoFromSession(it) }
+                                        openBoardSessions.keys.forEach { pullBoardFrame(it) }
                                     }
                                 } else {
-                                    val match = openMemoSessions.entries
+                                    val memoMatch = openMemoSessions.entries
                                         .firstOrNull { (_, s) -> runCatching { s.sessionId() }.getOrNull() == sessionId }
-                                    if (match != null) {
-                                        refreshMemoFromSession(match.key)
+                                    val boardMatch = if (memoMatch == null) {
+                                        openBoardSessions.entries
+                                            .firstOrNull { (_, s) -> runCatching { s.sessionId() }.getOrNull() == sessionId }
                                     } else {
-                                        // A1 open race: event arrived before openMemo returned & registered.
-                                        pendingDocRefreshBeforeAttach.set(true)
+                                        null
+                                    }
+                                    when {
+                                        memoMatch != null -> refreshMemoFromSession(memoMatch.key)
+                                        boardMatch != null -> pullBoardFrame(boardMatch.key)
+                                        else -> {
+                                            // A1 open race: event arrived before openMemo/openWhiteboard registered.
+                                            pendingDocRefreshBeforeAttach.set(true)
+                                        }
                                     }
                                 }
                             }
@@ -4412,6 +4600,368 @@ class AlkemioStore(
         }
     }
 
+    // MARK: - Collaborative Whiteboards (WP-COLLAB-2b, Read-Only Viewer)
+
+    fun openWhiteboardDocument(
+        documentId: String,
+        title: String? = null,
+        browserUrl: String? = null,
+        openInlineInPhoneShell: Boolean = true,
+    ) {
+        val cleanId = documentId.trim()
+        if (cleanId.isEmpty()) return
+        val existing = _uiState.value.openBoards[cleanId]
+        if (existing != null) {
+            if (openInlineInPhoneShell) {
+                _uiState.update { it.copy(activePhoneBoardId = cleanId) }
+            }
+            return
+        }
+
+        if (_uiState.value.isDemoMode) {
+            val demoBoard = DemoFixtureFactory.sampleBoardState(
+                documentId = cleanId,
+                title = title?.takeIf { it.isNotBlank() } ?: "Clarity Mobile System Map",
+                browserUrl = browserUrl,
+            )
+            _uiState.update { st ->
+                st.copy(
+                    openBoards = st.openBoards + (cleanId to demoBoard),
+                    activePhoneBoardId = if (openInlineInPhoneShell) cleanId else st.activePhoneBoardId,
+                )
+            }
+            return
+        }
+
+        val initialState = ActiveBoardState(
+            documentId = cleanId,
+            title = title?.takeIf { it.isNotBlank() } ?: ClarityStrings.docKindWhiteboard,
+            contextLine = ClarityStrings.docKindWhiteboard,
+            browserUrl = browserUrl,
+            isLoading = true,
+        )
+        _uiState.update { st ->
+            st.copy(
+                openBoards = st.openBoards + (cleanId to initialState),
+                activePhoneBoardId = if (openInlineInPhoneShell) cleanId else st.activePhoneBoardId,
+            )
+        }
+
+        val gw = currentClient() ?: return
+        val epoch = sessionEpoch.get()
+        viewModelScope.launch {
+            ensureDocumentEventsSubscription(gw)
+            val info = withContext(ioDispatcher) { runCatching { gw.documentInfo(cleanId) }.getOrNull() }
+            if (sessionEpoch.get() != epoch) return@launch
+            if (info != null) {
+                updateBoardState(cleanId) { st ->
+                    st.copy(
+                        title = info.card.title.takeIf { it.isNotBlank() } ?: st.title,
+                        contextLine = info.card.context?.takeIf { it.isNotBlank() }
+                            ?.let { "${ClarityStrings.docKindWhiteboard} · $it" } ?: st.contextLine,
+                        browserUrl = info.card.url ?: st.browserUrl,
+                    )
+                }
+            }
+            val profileName = _uiState.value.myProfile?.displayName?.takeIf { it.isNotBlank() } ?: "You"
+            val identity = CollabIdentity(name = profileName, color = "#0B7285")
+            val opened = withContext(ioDispatcher) {
+                runCatching { gw.openWhiteboard(cleanId, DocumentIntent.VIEW, identity) }
+            }
+            if (sessionEpoch.get() != epoch) {
+                opened.getOrNull()?.let { s -> withContext(ioDispatcher) { runCatching { s.closeWindow() } } }
+                return@launch
+            }
+            opened.onSuccess { session ->
+                if (session == null) {
+                    updateBoardState(cleanId) {
+                        it.copy(
+                            isLoading = false,
+                            status = it.status.copy(
+                                phase = CollabPhase.ENDED,
+                                viewOnly = true,
+                                editable = false,
+                                banner = CollabBanner.UNAVAILABLE,
+                            ),
+                        )
+                    }
+                    return@onSuccess
+                }
+                openBoardSessions[cleanId] = session
+                pendingDocRefreshBeforeAttach.set(false)
+                pullBoardFrame(cleanId)
+            }.onFailure { err ->
+                updateBoardState(cleanId) {
+                    it.copy(
+                        isLoading = false,
+                        status = it.status.copy(
+                            phase = CollabPhase.ENDED,
+                            viewOnly = true,
+                            editable = false,
+                            banner = CollabBanner.UNAVAILABLE,
+                        ),
+                        statusMessage = err.message ?: ClarityStrings.docUnavailableToast,
+                    )
+                }
+            }
+        }
+    }
+
+    private suspend fun pullBoardFrame(documentId: String) {
+        val session = openBoardSessions[documentId] ?: return
+        boardMutexFor(documentId).withLock {
+            val currentState = _uiState.value.openBoards[documentId] ?: return@withLock
+            val sinceRev = currentState.rev
+            val pulled = withContext(ioDispatcher) {
+                runCatching {
+                    try {
+                        val sid = session.sessionId()
+                        val status = session.status()
+                        val frame = session.takeFrame(sinceRev)
+                        Triple(sid, status, frame)
+                    } finally {
+                        // Always re-arm edge-triggered DocumentChanged signal after pull burst
+                        runCatching { session.park() }
+                    }
+                }
+            }.getOrNull() ?: return@withLock
+
+            val (sid, status, frame) = pulled
+            val nowMs = System.currentTimeMillis()
+            val addedReactionIds = mutableListOf<Long>()
+            updateBoardState(documentId) { st ->
+                applyBoardFrame(
+                    current = st,
+                    status = status,
+                    frame = frame,
+                    sessionId = sid,
+                    nowMs = nowMs,
+                    nextReactionId = {
+                        boardReactionSeq.incrementAndGet().also { addedReactionIds.add(it) }
+                    },
+                )
+            }
+
+            if (addedReactionIds.isNotEmpty()) {
+                val idsToPrune = addedReactionIds.toSet()
+                viewModelScope.launch {
+                    delay(2_500L)
+                    updateBoardState(documentId) { st ->
+                        st.copy(reactions = st.reactions.filterNot { it.id in idsToPrune })
+                    }
+                }
+            }
+
+            if (frame.assetRequests.isNotEmpty()) {
+                val latest = _uiState.value.openBoards[documentId]
+                val resolved = latest?.resolvedAssetPaths.orEmpty()
+                val failed = latest?.failedAssetFileIds.orEmpty()
+                for (req in frame.assetRequests) {
+                    val assetKey = "$documentId:${req.fileId}"
+                    if (req.fileId in resolved || req.fileId in failed) continue
+                    if (!boardInFlightAssets.add(assetKey)) continue
+                    viewModelScope.launch {
+                        try {
+                            val res = withContext(ioDispatcher) {
+                                runCatching { session.resolveAsset(req.storageId, req.size) }
+                            }
+                            res.onSuccess { localPath ->
+                                updateBoardState(documentId) { st ->
+                                    st.copy(resolvedAssetPaths = st.resolvedAssetPaths + (req.fileId to localPath))
+                                }
+                            }.onFailure {
+                                updateBoardState(documentId) { st ->
+                                    st.copy(failedAssetFileIds = st.failedAssetFileIds + req.fileId)
+                                }
+                            }
+                        } finally {
+                            boardInFlightAssets.remove(assetKey)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fun boardSetViewport(documentId: String, rect: BoardRect) {
+        if (_uiState.value.isDemoMode) return
+        if (!openBoardSessions.containsKey(documentId)) return
+        boardPendingViewports[documentId] = rect
+        if (boardViewportJobs[documentId]?.isActive == true) return
+        boardViewportJobs[documentId] = viewModelScope.launch {
+            delay(BOARD_VIEWPORT_THROTTLE_MS)
+            val latestRect = boardPendingViewports.remove(documentId) ?: return@launch
+            val session = openBoardSessions[documentId] ?: return@launch
+            withContext(ioDispatcher) {
+                runCatching { session.setViewport(latestRect) }
+            }
+        }
+    }
+
+    fun boardFollow(documentId: String, clientId: ULong?, displayName: String?) {
+        val current = _uiState.value.openBoards[documentId] ?: return
+        val demoCursor = if (clientId != null) {
+            current.overlay?.cursors?.firstOrNull { it.clientId == clientId }
+        } else {
+            null
+        }
+        updateBoardState(documentId) { st ->
+            val updatedOverlay = st.overlay?.let { ov ->
+                ov.copy(
+                    cursors = ov.cursors.map { c -> c.copy(isFollowed = clientId != null && c.clientId == clientId) },
+                )
+            }
+            val demoFit = if (st.isLoading.not() && _uiState.value.isDemoMode && demoCursor?.viewportBounds != null) {
+                BoardCameraRequest.FitRect(demoCursor.viewportBounds!!)
+            } else {
+                null
+            }
+            st.copy(
+                followedClientId = clientId,
+                followedName = if (clientId != null) displayName ?: demoCursor?.displayName else null,
+                overlay = updatedOverlay,
+                pendingCameraRequest = demoFit ?: st.pendingCameraRequest,
+                cameraRequestNonce = if (demoFit != null) st.cameraRequestNonce + 1L else st.cameraRequestNonce,
+                statusMessage = null,
+            )
+        }
+        if (_uiState.value.isDemoMode) return
+        val session = openBoardSessions[documentId] ?: return
+        viewModelScope.launch {
+            withContext(ioDispatcher) {
+                runCatching { session.follow(clientId) }
+            }
+            pullBoardFrame(documentId)
+        }
+    }
+
+    fun boardFitScene(documentId: String) {
+        val current = _uiState.value.openBoards[documentId] ?: return
+        if (_uiState.value.isDemoMode) {
+            val bounds = current.sceneBounds ?: return
+            updateBoardState(documentId) { st ->
+                st.copy(
+                    pendingCameraRequest = BoardCameraRequest.FitRect(bounds),
+                    cameraRequestNonce = st.cameraRequestNonce + 1L,
+                )
+            }
+            return
+        }
+        val session = openBoardSessions[documentId] ?: return
+        viewModelScope.launch {
+            withContext(ioDispatcher) { runCatching { session.fitScene() } }
+            pullBoardFrame(documentId)
+        }
+    }
+
+    fun boardFitFrame(documentId: String, frameId: String) {
+        val current = _uiState.value.openBoards[documentId] ?: return
+        if (_uiState.value.isDemoMode) {
+            val frame = current.frames.firstOrNull { it.id == frameId } ?: return
+            updateBoardState(documentId) { st ->
+                st.copy(
+                    pendingCameraRequest = BoardCameraRequest.FitRect(
+                        BoardRect(frame.x, frame.y, frame.width, frame.height),
+                    ),
+                    cameraRequestNonce = st.cameraRequestNonce + 1L,
+                )
+            }
+            return
+        }
+        val session = openBoardSessions[documentId] ?: return
+        viewModelScope.launch {
+            withContext(ioDispatcher) { runCatching { session.fitFrame(frameId) } }
+            pullBoardFrame(documentId)
+        }
+    }
+
+    fun boardExportPdf(
+        documentId: String,
+        frameId: String? = null,
+        onReady: (ByteArray) -> Unit,
+    ) {
+        val current = _uiState.value.openBoards[documentId] ?: return
+        if (_uiState.value.isDemoMode) {
+            val tag = frameId ?: "board"
+            onReady("%PDF-1.4\n% Alkemio Whiteboard Demo ($tag)\n%%EOF\n".toByteArray())
+            return
+        }
+        val session = openBoardSessions[documentId] ?: return
+        updateBoardState(documentId) { it.copy(exporting = true, statusMessage = null) }
+        viewModelScope.launch {
+            val res = withContext(ioDispatcher) { runCatching { session.exportPdf(frameId) } }
+            updateBoardState(documentId) { it.copy(exporting = false) }
+            res.onSuccess { bytes -> onReady(bytes) }
+                .onFailure { err ->
+                    updateBoardState(documentId) {
+                        it.copy(statusMessage = err.message ?: "Unable to export PDF")
+                    }
+                }
+        }
+    }
+
+    fun boardExportSvg(
+        documentId: String,
+        frameId: String? = null,
+        onReady: (String) -> Unit,
+    ) {
+        val current = _uiState.value.openBoards[documentId] ?: return
+        if (_uiState.value.isDemoMode) {
+            val title = current.title
+            onReady("<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 800 500\"><title>$title</title></svg>")
+            return
+        }
+        val session = openBoardSessions[documentId] ?: return
+        updateBoardState(documentId) { it.copy(exporting = true, statusMessage = null) }
+        viewModelScope.launch {
+            val res = withContext(ioDispatcher) { runCatching { session.exportSvg(frameId) } }
+            updateBoardState(documentId) { it.copy(exporting = false) }
+            res.onSuccess { svg -> onReady(svg) }
+                .onFailure { err ->
+                    updateBoardState(documentId) {
+                        it.copy(statusMessage = err.message ?: "Unable to export SVG")
+                    }
+                }
+        }
+    }
+
+    fun boardRetry(documentId: String) {
+        val session = openBoardSessions[documentId] ?: return
+        viewModelScope.launch {
+            withContext(ioDispatcher) { runCatching { session.retry() } }
+            pullBoardFrame(documentId)
+        }
+    }
+
+    fun boardClearStatusMessage(documentId: String) {
+        updateBoardState(documentId) { it.copy(statusMessage = null) }
+    }
+
+    fun closeWhiteboardDocument(documentId: String) {
+        val session = openBoardSessions.remove(documentId)
+        boardPullMutexes.remove(documentId)
+        boardViewportJobs.remove(documentId)?.cancel()
+        boardPendingViewports.remove(documentId)
+        _uiState.update { st ->
+            st.copy(
+                openBoards = st.openBoards - documentId,
+                activePhoneBoardId = if (st.activePhoneBoardId == documentId) null else st.activePhoneBoardId,
+            )
+        }
+        if (session != null) {
+            appShutdownScope.launch(ioDispatcher) {
+                runCatching { session.closeWindow() }
+            }
+        }
+    }
+
+    private fun updateBoardState(documentId: String, transform: (ActiveBoardState) -> ActiveBoardState) {
+        _uiState.update { st ->
+            val current = st.openBoards[documentId] ?: return@update st
+            st.copy(openBoards = st.openBoards + (documentId to transform(current)))
+        }
+    }
+
     private fun recomputeMemoFindMatches(state: ActiveMemoState): ActiveMemoState {
         val q = state.findQuery
         if (q.isEmpty()) return state.copy(findMatchOffsets = emptyList(), findCurrentIndex = -1)
@@ -4483,5 +5033,6 @@ class AlkemioStore(
         const val DEFAULT_TIMELINE_LIMIT: UInt = 80u
         const val TIMELINE_PAGE_STEP: UInt = 80u
         const val DEFAULT_NOTIFICATION_DWELL_MS: Long = 1_000L
+        const val BOARD_VIEWPORT_THROTTLE_MS: Long = 100L
     }
 }
