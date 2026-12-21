@@ -549,6 +549,7 @@ data class AlkemioUiState(
     val incomingCall: IncomingCallRing? = null,
     val pendingExternalBrowserUrl: String? = null,
     val errorBanner: String? = null,
+    val errorBannerOpenSettings: Boolean = false,
     val isDemoMode: Boolean = false,
 ) {
     val selectedRoom: FfiRoomSummary?
@@ -2893,12 +2894,17 @@ class AlkemioStore(
         _uiState.update { it.copy(highContrastEnabled = enabled) }
     }
 
-    fun setErrorBanner(message: String?) {
-        _uiState.update { it.copy(errorBanner = message) }
+    fun setErrorBanner(message: String?, offerOpenSettings: Boolean = false) {
+        _uiState.update {
+            it.copy(
+                errorBanner = message,
+                errorBannerOpenSettings = offerOpenSettings && !message.isNullOrBlank(),
+            )
+        }
     }
 
     fun dismissErrorBanner() {
-        _uiState.update { it.copy(errorBanner = null) }
+        _uiState.update { it.copy(errorBanner = null, errorBannerOpenSettings = false) }
     }
 
     // MARK: - LiveKit MatrixRTC Calls

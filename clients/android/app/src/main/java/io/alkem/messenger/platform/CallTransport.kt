@@ -137,6 +137,37 @@ object CallContractHelpers {
         isFrontCamera: Boolean,
     ): Boolean = !isScreenShare && isLocal && isFrontCamera
 
+    /**
+     * Reconciles the active call audio route on live device hot-plug / disconnect:
+     * - If the user explicitly pinned a route that is still available, keeps it pinned.
+     * - If unpinned and a Bluetooth or Wired/USB headset is available, routes smoothly to it.
+     * - If the active route disconnected, falls back cleanly to WiredHeadset / Speaker / Earpiece.
+     */
+    fun reconcileAudioRoute(
+        previousRoute: CallAudioRoute,
+        availableRoutes: List<CallAudioRoute>,
+        userPinnedRoute: CallAudioRoute?,
+    ): CallAudioRoute {
+        val safeAvailable = availableRoutes.ifEmpty { listOf(CallAudioRoute.Speaker, CallAudioRoute.Earpiece) }
+        if (userPinnedRoute != null && userPinnedRoute in safeAvailable) {
+            return userPinnedRoute
+        }
+        if (userPinnedRoute == null) {
+            if (CallAudioRoute.Bluetooth in safeAvailable) return CallAudioRoute.Bluetooth
+            if (CallAudioRoute.WiredHeadset in safeAvailable) return CallAudioRoute.WiredHeadset
+        }
+        if (previousRoute in safeAvailable) {
+            return previousRoute
+        }
+        return when {
+            CallAudioRoute.Bluetooth in safeAvailable -> CallAudioRoute.Bluetooth
+            CallAudioRoute.WiredHeadset in safeAvailable -> CallAudioRoute.WiredHeadset
+            CallAudioRoute.Speaker in safeAvailable -> CallAudioRoute.Speaker
+            CallAudioRoute.Earpiece in safeAvailable -> CallAudioRoute.Earpiece
+            else -> safeAvailable.first()
+        }
+    }
+
     fun formatCallElapsedDuration(elapsedSecs: Long): String {
         val safe = elapsedSecs.coerceAtLeast(0L)
         val hours = safe / 3600L

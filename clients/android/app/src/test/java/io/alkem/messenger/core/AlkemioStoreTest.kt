@@ -2816,4 +2816,72 @@ class AlkemioStoreTest {
         assertFalse(CallContractHelpers.shouldMirrorVideoRenderer(isLocal = false, isScreenShare = false, isFrontCamera = true))
         assertFalse(CallContractHelpers.shouldMirrorVideoRenderer(isLocal = false, isScreenShare = true, isFrontCamera = true))
     }
+
+    @Test
+    fun reconcileAudioRouteHandlesDisconnectFallbackHotplugAndPinnedSpeakerAndPermissionSettingsState() =
+        runTest(testDispatcher) {
+            // 1. Bluetooth disconnects mid-call -> falls back cleanly to WiredHeadset if plugged, else Speaker
+            assertEquals(
+                CallAudioRoute.WiredHeadset,
+                CallContractHelpers.reconcileAudioRoute(
+                    previousRoute = CallAudioRoute.Bluetooth,
+                    availableRoutes = listOf(CallAudioRoute.Speaker, CallAudioRoute.Earpiece, CallAudioRoute.WiredHeadset),
+                    userPinnedRoute = CallAudioRoute.Bluetooth,
+                ),
+            )
+            assertEquals(
+                CallAudioRoute.Speaker,
+                CallContractHelpers.reconcileAudioRoute(
+                    previousRoute = CallAudioRoute.Bluetooth,
+                    availableRoutes = listOf(CallAudioRoute.Speaker, CallAudioRoute.Earpiece),
+                    userPinnedRoute = null,
+                ),
+            )
+
+            // 2. Bluetooth (or Wired/USB headset) hot-plugs while unpinned -> auto-routes smoothly
+            assertEquals(
+                CallAudioRoute.Bluetooth,
+                CallContractHelpers.reconcileAudioRoute(
+                    previousRoute = CallAudioRoute.Speaker,
+                    availableRoutes = listOf(CallAudioRoute.Speaker, CallAudioRoute.Earpiece, CallAudioRoute.Bluetooth),
+                    userPinnedRoute = null,
+                ),
+            )
+            assertEquals(
+                CallAudioRoute.WiredHeadset,
+                CallContractHelpers.reconcileAudioRoute(
+                    previousRoute = CallAudioRoute.Earpiece,
+                    availableRoutes = listOf(CallAudioRoute.Speaker, CallAudioRoute.Earpiece, CallAudioRoute.WiredHeadset),
+                    userPinnedRoute = null,
+                ),
+            )
+
+            // 3. User-pinned Speaker stays pinned even when Bluetooth hot-plugs
+            assertEquals(
+                CallAudioRoute.Speaker,
+                CallContractHelpers.reconcileAudioRoute(
+                    previousRoute = CallAudioRoute.Speaker,
+                    availableRoutes = listOf(CallAudioRoute.Speaker, CallAudioRoute.Earpiece, CallAudioRoute.Bluetooth),
+                    userPinnedRoute = CallAudioRoute.Speaker,
+                ),
+            )
+
+            // 4. Denied permission banner exposes Open Settings action and clears cleanly
+            val store = AlkemioStore(
+                dataDir = java.nio.file.Files.createTempDirectory("alkemio-perm-banner").toFile().absolutePath,
+                secureStore = FakeSecureStore(),
+                oauthAuthorizer = FakeOAuthAuthorizer(),
+                localPrefs = InMemoryLocalPreferencesStore(),
+                clientFactory = { _, _ -> FakeGateway(restoreResult = true) },
+                ioDispatcher = testDispatcher,
+                appShutdownScope = this,
+            )
+            store.setErrorBanner("Microphone permission is required to join a call.", offerOpenSettings = true)
+            assertEquals("Microphone permission is required to join a call.", store.uiState.value.errorBanner)
+            assertTrue(store.uiState.value.errorBannerOpenSettings)
+
+            store.dismissErrorBanner()
+            assertNull(store.uiState.value.errorBanner)
+            assertFalse(store.uiState.value.errorBannerOpenSettings)
+        }
 }
