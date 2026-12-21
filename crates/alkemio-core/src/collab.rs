@@ -489,4 +489,41 @@ mod tests {
                 .is_none()
         );
     }
+
+    #[tokio::test]
+    async fn wss_dial_builds_explicit_rustls_provider_without_panicking() {
+        // Reserve and immediately release an ephemeral localhost port so TCP connect fails
+        // deterministically AFTER constructing the rustls Connector for `wss://`.
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let origin = url::Url::parse(&format!("https://127.0.0.1:{port}")).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let (cancel, _) = watch::channel(false);
+        let store = Arc::new(LocalStore::open(dir.path(), 0).unwrap());
+        let session = DocumentSession::open(
+            DocumentId(Uuid::new_v4()),
+            DocumentIntent::View,
+            &origin,
+            Arc::new(StaticTokenProvider::new("fixture-token")),
+            Arc::new(SqliteJournal(store)),
+            CollabIdentity {
+                name: "Fixture".into(),
+                color: "#222222".into(),
+            },
+            cancel.subscribe(),
+        )
+        .unwrap();
+        let mut changed = session.subscribe();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while session.status().phase != CollabPhase::Offline {
+                changed.changed().await.unwrap();
+            }
+        })
+        .await
+        .expect("wss:// dial must transition to Offline rather than panicking on CryptoProvider");
+        session.close().unwrap();
+    }
 }

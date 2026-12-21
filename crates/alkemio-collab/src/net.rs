@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: EUPL-1.2
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use alkemio_auth::TokenProvider;
@@ -15,7 +15,9 @@ use tokio_tungstenite::tungstenite::protocol::{
     CloseFrame, WebSocketConfig, frame::coding::CloseCode,
 };
 use tokio_tungstenite::tungstenite::{Error, Message};
-use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async_with_config};
+use tokio_tungstenite::{
+    Connector, MaybeTlsStream, WebSocketStream, connect_async_tls_with_config,
+};
 use url::Url;
 
 use crate::session::{Incoming, Shared};
@@ -72,6 +74,26 @@ async fn connect(endpoint: &Url, tokens: &dyn TokenProvider) -> Result<Socket, E
     }
 }
 
+fn tls_connector() -> Result<Connector, Error> {
+    static TLS_CONFIG: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
+    if let Some(config) = TLS_CONFIG.get() {
+        return Ok(Connector::Rustls(Arc::clone(config)));
+    }
+    let roots = rustls::RootCertStore {
+        roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
+    };
+    let config = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .map_err(|err| Error::Io(std::io::Error::other(err)))?
+    .with_root_certificates(roots)
+    .with_no_client_auth();
+    let config = Arc::new(config);
+    let _ = TLS_CONFIG.set(Arc::clone(&config));
+    Ok(Connector::Rustls(config))
+}
+
 async fn dial(endpoint: &Url, token: &str) -> Result<Socket, Error> {
     let mut request = endpoint.as_str().into_client_request()?;
     let header = HeaderValue::from_str(&format!("Bearer {token}"))?;
@@ -81,7 +103,12 @@ async fn dial(endpoint: &Url, token: &str) -> Result<Socket, Error> {
     let config = WebSocketConfig::default()
         .max_frame_size(None)
         .max_message_size(None);
-    connect_async_with_config(request, Some(config), true)
+    let connector = if endpoint.scheme() == "wss" {
+        Some(tls_connector()?)
+    } else {
+        None
+    };
+    connect_async_tls_with_config(request, Some(config), true, connector)
         .await
         .map(|(socket, _)| socket)
 }
