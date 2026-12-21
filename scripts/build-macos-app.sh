@@ -167,14 +167,21 @@ fi
 
 echo "==> Building AlkemioMac release binary..."
 cd "$APPLE_DIR"
-SWIFT_BUILD_ARGS=(-c release)
 if [[ "$MACOS_UNIVERSAL" == "true" ]]; then
-  echo "==> Universal macOS build enabled (arm64 + x86_64)..."
-  SWIFT_BUILD_ARGS+=(--arch arm64 --arch x86_64)
+  echo "==> Universal macOS build enabled (arm64 + x86_64 via separate SwiftPM builds + lipo)..."
+  swift build -c release --arch arm64 --product AlkemioMac
+  BIN_DIR_ARM64="$(swift build -c release --arch arm64 --show-bin-path)"
+  swift build -c release --arch x86_64 --product AlkemioMac
+  BIN_DIR_X86_64="$(swift build -c release --arch x86_64 --show-bin-path)"
+  BIN_DIR="$BIN_DIR_ARM64"
+  BIN_PATH="$WORK_TMP/AlkemioMac-universal"
+  lipo -create "$BIN_DIR_ARM64/AlkemioMac" "$BIN_DIR_X86_64/AlkemioMac" -output "$BIN_PATH"
+  lipo -info "$BIN_PATH"
+else
+  swift build -c release --product AlkemioMac
+  BIN_DIR="$(swift build -c release --show-bin-path)"
+  BIN_PATH="$BIN_DIR/AlkemioMac"
 fi
-swift build "${SWIFT_BUILD_ARGS[@]}" --product AlkemioMac
-BIN_DIR="$(swift build "${SWIFT_BUILD_ARGS[@]}" --show-bin-path)"
-BIN_PATH="$BIN_DIR/AlkemioMac"
 RESOURCE_BUNDLE="$BIN_DIR/AlkemioApple_AlkemioAppleKit.bundle"
 if [[ ! -d "$RESOURCE_BUNDLE" ]]; then
   echo "error: SwiftPM resource bundle not found at $RESOURCE_BUNDLE" >&2
