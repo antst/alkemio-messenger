@@ -818,10 +818,9 @@ Item {
                                                         segDelegate.index, cellBox.index, prefix, prevEnd, inserted)
                                                     cellHasPendingEdit = false
                                                     if (accepted) {
-                                                        // B1: Refresh diff baseline immediately after accepted edit so back-to-back
-                                                        // keystrokes before DocumentChanged never diff against stale text!
-                                                        lastSyncedCellText = root.docController.flowTextForSegment(
-                                                            segDelegate.index, cellBox.index)
+                                                        // Refresh cell text & baseline immediately after accepted edit so both
+                                                        // back-to-back keystrokes AND rare concurrent remote edits during stale retries stay in sync!
+                                                        syncCell()
                                                         const remapped = root.docController.lastRemappedCaret()
                                                         const finalCaret = remapped >= 0 ? remapped : targetCaret
                                                         cellEdit.cursorPosition = Math.min(finalCaret, cellEdit.length)

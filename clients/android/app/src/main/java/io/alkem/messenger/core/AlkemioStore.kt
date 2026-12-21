@@ -4169,7 +4169,6 @@ class AlkemioStore(
 
     fun closeMemoDocument(documentId: String) {
         val session = openMemoSessions.remove(documentId)
-        memoEditSeqCounters.remove(documentId)
         memoCommandMutexes.remove(documentId)
         _uiState.update { st ->
             st.copy(

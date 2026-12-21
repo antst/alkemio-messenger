@@ -1786,24 +1786,28 @@ private fun MemoStatusPill(
 ) {
     val colors = ClarityTheme.colors
     val type = ClarityTheme.typography
+    val isDrainingUnsaved = memo.status.phase == CollabPhase.DRAINING &&
+        memo.status.hasUnsavedEdits &&
+        (memo.status.save == CollabSaveState.SAVING || memo.status.save == CollabSaveState.UNCONFIRMED)
     val (icon, label, tint) = when {
         memo.closingBlocked || memo.status.banner == CollabBanner.DOCUMENT_DELETED || memo.status.banner == CollabBanner.UNAVAILABLE ->
             Triple(ClarityIcon.StatusAlert, ClarityStrings.docStatusProblem, colors.danger)
         memo.status.viewOnly || memo.status.banner == CollabBanner.SINGLE_EDITOR || memo.status.banner == CollabBanner.NO_EDIT_PERMISSION ->
             Triple(ClarityIcon.DocViewOnly, ClarityStrings.docStatusViewOnly, colors.textSecondary)
-        memo.status.phase == CollabPhase.OFFLINE ->
-            Triple(ClarityIcon.DocOffline, ClarityStrings.docStatusOffline, colors.warning)
-        memo.status.save == CollabSaveState.DELAYED ->
-            Triple(ClarityIcon.DocSaveDelayed, ClarityStrings.docStatusSaveDelayed, colors.warning)
-        memo.status.save == CollabSaveState.SAVING ->
-            Triple(ClarityIcon.DocSaving, ClarityStrings.docStatusSaving, colors.textSecondary)
         memo.status.phase == CollabPhase.CONNECTING ->
             Triple(ClarityIcon.StatusRefresh, ClarityStrings.docStatusConnecting, colors.textSecondary)
         memo.status.phase == CollabPhase.LOADING ->
             Triple(ClarityIcon.StatusRefresh, ClarityStrings.docStatusLoading, colors.textSecondary)
         memo.status.phase == CollabPhase.RECONNECTING ->
             Triple(ClarityIcon.StatusRefresh, ClarityStrings.docStatusReconnecting, colors.textSecondary)
+        memo.status.phase == CollabPhase.OFFLINE ->
+            Triple(ClarityIcon.DocOffline, ClarityStrings.docStatusOffline, colors.warning)
+        memo.status.save == CollabSaveState.DELAYED ->
+            Triple(ClarityIcon.DocSaveDelayed, ClarityStrings.docStatusSaveDelayed, colors.warning)
+        isDrainingUnsaved ->
+            Triple(ClarityIcon.DocSaving, ClarityStrings.docStatusSaving, colors.textSecondary)
         else ->
+            // Match `client-web` & Apple (`d180453`): stay calmly on "Saved" while online and healthy.
             Triple(ClarityIcon.DocSaved, ClarityStrings.docStatusSaved, colors.textSecondary)
     }
 

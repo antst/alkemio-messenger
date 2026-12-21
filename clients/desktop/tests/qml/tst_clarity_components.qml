@@ -993,31 +993,38 @@ Item {
                 import Alkemio.App
                 MemoEditorView { width: 640; height: 400 }
             `, testRoot)
-            view.docController = mockCtrl
-            wait(20)
-            const cellEdit = findChild(view, "memoTableCellEdit_0_0")
-            verify(cellEdit !== null)
-            mockCtrl.cellTarget = cellEdit
-            compare(cellEdit.text, "Ready")
+            try {
+                view.docController = mockCtrl
+                waitForRendering(view)
+                const cellEdit = findChild(view, "memoTableCellEdit_0_0")
+                verify(cellEdit !== null)
+                mockCtrl.cellTarget = cellEdit
+                compare(cellEdit.text, "Ready")
 
-            // Focus cell and perform two back-to-back keystrokes before any external DocumentChanged:
-            // baseline MUST advance after keystroke 1 so keystroke 2 sends (6, 6, "?"), not (5, 5, "!?")!
-            cellEdit.forceActiveFocus()
-            cellEdit.cursorPosition = cellEdit.length
-            cellEdit.insert(5, "!")
-            cellEdit.insert(6, "?")
+                // Focus cell and perform two back-to-back keystrokes before any external DocumentChanged:
+                // baseline MUST advance after keystroke 1 so keystroke 2 sends (6, 6, "?"), not (5, 5, "!?")!
+                if (testRoot.Window.window) {
+                    testRoot.Window.window.requestActivate()
+                }
+                mouseClick(cellEdit)
+                cellEdit.forceActiveFocus()
+                tryVerify(function() { return cellEdit.activeFocus }, 500)
+                cellEdit.cursorPosition = cellEdit.length
+                cellEdit.insert(5, "!")
+                cellEdit.insert(6, "?")
 
-            compare(mockCtrl.cellText, "Ready!?")
-            compare(mockCtrl.editLog.length, 2)
-            compare(mockCtrl.editLog[0].lo, 5)
-            compare(mockCtrl.editLog[0].hi, 5)
-            compare(mockCtrl.editLog[0].text, "!")
-            compare(mockCtrl.editLog[1].lo, 6)
-            compare(mockCtrl.editLog[1].hi, 6)
-            compare(mockCtrl.editLog[1].text, "?")
-
-            view.destroy()
-            mockCtrl.destroy()
+                compare(mockCtrl.cellText, "Ready!?")
+                compare(mockCtrl.editLog.length, 2)
+                compare(mockCtrl.editLog[0].lo, 5)
+                compare(mockCtrl.editLog[0].hi, 5)
+                compare(mockCtrl.editLog[0].text, "!")
+                compare(mockCtrl.editLog[1].lo, 6)
+                compare(mockCtrl.editLog[1].hi, 6)
+                compare(mockCtrl.editLog[1].text, "?")
+            } finally {
+                view.destroy()
+                mockCtrl.destroy()
+            }
         }
     }
 }

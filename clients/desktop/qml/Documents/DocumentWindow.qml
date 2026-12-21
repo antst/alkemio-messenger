@@ -109,7 +109,13 @@ Window {
         }
     }
 
-    // Helper: status pill presentation (spec §1.5)
+    // Helper: calm status pill presentation matching `client-web` & Apple (`d180453`):
+    // - While online (`live`), show calm "Saved" during normal 2-5s background DB flushes (`saving`/`unconfirmed`).
+    // - Keep "Saving…" for `draining` when closing with unsaved edits, "Saving is taking longer than usual…" for `delayed`.
+    readonly property bool isDrainingUnsaved:
+        docController && docController.phase === "draining" && docController.hasUnsavedEdits &&
+        (docController.saveState === "saving" || docController.saveState === "unconfirmed")
+
     readonly property string statusLabel: {
         if (!docController) return ClarityStrings.docStatusConnecting
         if (docController.closingBlocked || docController.banner === "documentDeleted" || docController.banner === "unavailable") {
@@ -123,7 +129,7 @@ Window {
         if (docController.phase === "reconnecting") return ClarityStrings.docStatusReconnecting
         if (docController.phase === "offline") return ClarityStrings.docStatusOffline
         if (docController.saveState === "delayed") return ClarityStrings.docStatusSaveDelayed
-        if (docController.saveState === "saving") return ClarityStrings.docStatusSaving
+        if (isDrainingUnsaved) return ClarityStrings.docStatusSaving
         return ClarityStrings.docStatusSaved
     }
 
@@ -135,9 +141,12 @@ Window {
         if (docController.viewOnly || docController.banner === "singleEditor" || docController.banner === "noEditPermission") {
             return ClarityIcons.docViewOnly
         }
+        if (docController.phase === "connecting" || docController.phase === "loading" || docController.phase === "reconnecting") {
+            return ClarityIcons.statusRefresh
+        }
         if (docController.phase === "offline") return ClarityIcons.docOffline
         if (docController.saveState === "delayed") return ClarityIcons.docSaveDelayed
-        if (docController.saveState === "saving") return ClarityIcons.docSaving
+        if (isDrainingUnsaved) return ClarityIcons.docSaving
         return ClarityIcons.docSaved
     }
 

@@ -1141,7 +1141,7 @@ class AlkemioStoreTest {
     @Test
     fun notificationsContainTypedDocumentTargetsAndMemoLifecycleWorks() = runTest(testDispatcher) {
         val store = AlkemioStore(
-            dataDir = "/tmp/alkemio-memo-test",
+            dataDir = java.nio.file.Files.createTempDirectory("alkemio-memo-test").toFile().absolutePath,
             secureStore = FakeSecureStore(),
             oauthAuthorizer = FakeOAuthAuthorizer(),
             localPrefs = InMemoryLocalPreferencesStore(),
@@ -1229,7 +1229,7 @@ class AlkemioStoreTest {
         }
 
         val store = AlkemioStore(
-            dataDir = "/tmp/alkemio-live-memo-park",
+            dataDir = java.nio.file.Files.createTempDirectory("alkemio-live-memo-park").toFile().absolutePath,
             secureStore = FakeSecureStore(),
             oauthAuthorizer = FakeOAuthAuthorizer(),
             localPrefs = InMemoryLocalPreferencesStore(),
@@ -1401,7 +1401,7 @@ class AlkemioStoreTest {
         }
 
         val store = AlkemioStore(
-            dataDir = "/tmp/alkemio-strict-memo",
+            dataDir = java.nio.file.Files.createTempDirectory("alkemio-strict-memo").toFile().absolutePath,
             secureStore = FakeSecureStore(),
             oauthAuthorizer = FakeOAuthAuthorizer(),
             localPrefs = InMemoryLocalPreferencesStore(),
@@ -1507,7 +1507,7 @@ class AlkemioStoreTest {
         }
 
         val store = AlkemioStore(
-            dataDir = "/tmp/alkemio-b2-test",
+            dataDir = java.nio.file.Files.createTempDirectory("alkemio-b2-test").toFile().absolutePath,
             secureStore = FakeSecureStore(),
             oauthAuthorizer = FakeOAuthAuthorizer(),
             localPrefs = InMemoryLocalPreferencesStore(),
