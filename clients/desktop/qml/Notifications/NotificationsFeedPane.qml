@@ -281,9 +281,12 @@ Rectangle {
                             id: notifContextMenu
 
                             MenuItem {
-                                visible: notifDelegate.hasDocumentTarget && notifDelegate.documentKind === "memo"
+                                visible: notifDelegate.hasDocumentTarget &&
+                                         (notifDelegate.documentKind === "memo" || notifDelegate.documentKind === "whiteboard")
                                 height: visible ? implicitHeight : 0
-                                text: ClarityStrings.feedOpenMemo
+                                text: notifDelegate.documentKind === "whiteboard"
+                                      ? ClarityStrings.feedOpenWhiteboard
+                                      : ClarityStrings.feedOpenMemo
                                 onTriggered: if (root.appController) {
                                     root.appController.openNotificationItem(
                                         notifDelegate.notificationId,
@@ -393,7 +396,7 @@ Rectangle {
 
                                     Text {
                                         text: notifDelegate.timestampText
-                                        color: ClarityTokens.textTertiary
+                                        color: ClarityTokens.textSecondary
                                         font.pixelSize: ClarityTokens.fontSize_caption
                                     }
 

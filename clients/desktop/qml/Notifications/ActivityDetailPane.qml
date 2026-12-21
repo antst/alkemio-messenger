@@ -58,7 +58,6 @@ Rectangle {
 
     readonly property string contextHintText: {
         if (!hasSelection) return ""
-        if (targetType === "whiteboard") return ClarityStrings.feedWhiteboardBrowserHint
         if (item.isSpaceUpdate) return ClarityStrings.feedSpaceBrowserHint
         return ""
     }
@@ -440,14 +439,14 @@ Rectangle {
                                     text: root.primaryActionLabel
                                     onClicked: {
                                         if (!root.appController) return
-                                        const forceBrowser = (root.targetType === "whiteboard" || root.targetType === "browser")
+                                        const forceBrowser = (root.targetType === "browser")
                                         root.appController.openSelectedNotification(forceBrowser)
                                     }
                                 }
 
                                 ClarityButton {
                                     objectName: "activityDetailBrowserBtn"
-                                    visible: root.targetType === "memo" && root.hasValidHttpUrl
+                                    visible: (root.targetType === "memo" || root.targetType === "whiteboard") && root.hasValidHttpUrl
                                     variant: "secondary"
                                     implicitHeight: 38
                                     iconSource: ClarityIcons.messageExternalLink

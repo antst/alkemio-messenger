@@ -72,6 +72,36 @@ public:
     virtual int parkCountForTest() const { return 0; }
 };
 
+/// Abstract session handle bridging one open read-only Whiteboard window (`WP-COLLAB-2b`)
+/// to either `alkemio-cpp-bridge` (`LiveAlkemioBackend`) or the in-memory fixture (`MockAlkemioBackend`).
+class BoardSessionBridge {
+public:
+    virtual ~BoardSessionBridge() = default;
+
+    virtual QString sessionId() const = 0;
+    virtual QString documentId() const = 0;
+    virtual BackendResult<CollabStatusDto> status() const = 0;
+    virtual BackendResult<BoardFrameDto> takeFrame(std::optional<quint64> sinceRev) = 0;
+    virtual BackendResult<Unit> setViewport(const BoardRectDto &rect) = 0;
+    virtual BackendResult<Unit> setPointer(std::optional<BoardPointDto> point,
+                                           bool buttonDown,
+                                           bool isLaser) = 0;
+    virtual BackendResult<Unit> follow(std::optional<quint64> clientId) = 0;
+    virtual BackendResult<Unit> fitScene() = 0;
+    virtual BackendResult<Unit> fitFrame(const QString &frameId) = 0;
+    virtual BackendResult<QString> exportSvg(std::optional<QString> frameId) const = 0;
+    virtual void exportPdf(std::optional<QString> frameId,
+                           std::function<void(BackendResult<QByteArray>)> cb) = 0;
+    virtual void resolveAsset(const QString &storageId,
+                              const QString &size,
+                              std::function<void(BackendResult<QString>)> cb) = 0;
+    virtual void park() = 0;
+    virtual BackendResult<Unit> retry() = 0;
+    virtual BackendResult<Unit> closeWindow() = 0;
+    virtual int parkCountForTest() const { return 0; }
+    virtual void pushDeltaForTest(const BoardFrameDto & /*delta*/) {}
+};
+
 /// Abstract backend interface mirrored directly from `alkemio-ffi`'s `AlkemioClient`.
 ///
 /// Today backed by `MockAlkemioBackend` for headless Qt tests & Clarity UI verification;
@@ -414,6 +444,14 @@ public:
                           std::function<void(BackendResult<std::shared_ptr<MemoSessionBridge>>)> cb) {
         cb(BackendResult<std::shared_ptr<MemoSessionBridge>>::err(
             BackendError{ErrorKind::Unavailable, QStringLiteral("collaborative memos unavailable"), 0}));
+    }
+    virtual void openWhiteboard(const QString & /*id*/,
+                                const QString & /*intent*/,
+                                const QString & /*userName*/,
+                                const QString & /*userColor*/,
+                                std::function<void(BackendResult<std::shared_ptr<BoardSessionBridge>>)> cb) {
+        cb(BackendResult<std::shared_ptr<BoardSessionBridge>>::err(
+            BackendError{ErrorKind::Unavailable, QStringLiteral("whiteboards unavailable"), 0}));
     }
 
 signals:

@@ -1236,10 +1236,125 @@ Item {
                 }
                 compare(browserBtn.visible, false)
                 compare(copyBtn.visible, false)
+
+                // 7. Whiteboard notification card opens natively (forceBrowser === false) with Open in Browser secondary
+                mockActivity.openCount = 0
+                mockActivity.selectedNotificationId = "notif-2"
+                mockActivity.selectedNotification = {
+                    notificationId: "notif-2",
+                    category: "Whiteboard",
+                    kind: "post_published",
+                    title: "Liam Patel · Circular Mobility System Map",
+                    body: "Published a new whiteboard.",
+                    actorName: "Liam Patel",
+                    actorAvatarMxc: "",
+                    actorAvatarMonogram: "LP",
+                    actorAvatarColorIndex: 2,
+                    isRead: false,
+                    timestampText: "45m ago",
+                    fullTimestampText: "Today · 05:50",
+                    effectiveUrl: "https://alkem.io/circular-cities/collaboration/mobility-map",
+                    targetType: "whiteboard",
+                    isInvitation: false,
+                    isMention: false,
+                    isSpaceUpdate: false
+                }
+                compare(primaryBtn.text, ClarityStrings.feedOpenWhiteboard)
+                compare(browserBtn.visible, true)
+                primaryBtn.clicked()
+                compare(mockActivity.openCount, 1)
+                compare(mockActivity.lastForceBrowser, false)
             } finally {
                 detail.destroy()
                 sidebar.destroy()
                 mockActivity.destroy()
+            }
+        }
+
+        function test_whiteboard_window_chrome_hud_and_board_commands() {
+            // Verify generated scope:"board" viewer commands exist
+            compare(ClarityCommands.chord_boardZoomIn, "Ctrl++")
+            compare(ClarityCommands.chord_boardZoomOut, "Ctrl+-")
+            compare(ClarityCommands.chord_boardZoomReset, "Ctrl+0")
+            compare(ClarityCommands.chord_boardZoomFit, "Shift+1")
+            compare(ClarityCommands.chord_boardNextFrame, "PageDown")
+            compare(ClarityCommands.chord_boardPrevFrame, "PageUp")
+            compare(ClarityCommands.chord_boardExportPdf, "Ctrl+Shift+E")
+
+            const mockBoardCtrl = Qt.createQmlObject(`
+                import QtQuick 6.8
+                QtObject {
+                    property string documentId: "doc-board-test"
+                    property string title: "Circular Mobility System Map"
+                    property string contextLine: "Whiteboard · Circular Cities Hub"
+                    property string browserUrl: "https://alkem.io/circular-cities/collaboration/mobility-map"
+                    property string phase: "live"
+                    property string banner: ""
+                    property bool viewOnly: true
+                    property int activeFrameIndex: 0
+                    property string followedClientId: ""
+                    property string followedUserName: ""
+                    property string statusToast: ""
+                    property var activeTimer: ({ active: true, startedBy: "Maya Lin", remainingSeconds: 272, formattedText: "04:32" })
+                    property var frames: [
+                        { frameId: "frame-core", name: "1 · Urban Mobility Core", index: 0 },
+                        { frameId: "frame-pilots", name: "2 · Regional Pilots", index: 1 }
+                    ]
+                    property var collaborators: [
+                        { clientId: "5101", name: "Maya Lin", monogram: "ML", color: "#2B6CB0", isFollowed: false, hasViewport: true }
+                    ]
+                    property int fitSceneCount: 0
+                    property string lastFollowed: ""
+                    function refreshDocumentInfo() {}
+                    function fitScene() { fitSceneCount += 1 }
+                    function fitFrame(id) {}
+                    function stepFrame(d) {}
+                    function followCollaborator(id) { lastFollowed = id; followedClientId = id; followedUserName = "Maya Lin" }
+                    function stopFollowing() { followedClientId = ""; followedUserName = "" }
+                    function openInBrowser() {}
+                    function copyLinkToClipboard() {}
+                    function retry() {}
+                }
+            `, testRoot)
+
+            const win = Qt.createQmlObject(`
+                import QtQuick 6.8
+                import Alkemio.App
+                WhiteboardWindow { visible: false; width: 960; height: 640 }
+            `, testRoot)
+
+            try {
+                win.docController = mockBoardCtrl
+                win.documentId = "doc-board-test"
+
+                const hdrTitle = findChild(win.contentItem, "whiteboardHeaderTitle")
+                const viewOnlyPill = findChild(win.contentItem, "whiteboardViewOnlyPill")
+                const timerText = findChild(win.contentItem, "whiteboardTimerText")
+                const canvas = findChild(win.contentItem, "whiteboardCanvas")
+                const zoomInBtn = findChild(win.contentItem, "boardHudZoomInBtn")
+                const zoomResetBtn = findChild(win.contentItem, "boardHudZoomResetBtn")
+                const fitBtn = findChild(win.contentItem, "boardHudFitBtn")
+                const gridBtn = findChild(win.contentItem, "boardHudGridBtn")
+
+                verify(hdrTitle !== null && viewOnlyPill !== null && canvas !== null)
+                compare(hdrTitle.text, "Circular Mobility System Map")
+                compare(timerText.text, "04:32")
+
+                const initialZoom = canvas.zoom
+                zoomInBtn.clicked()
+                verify(canvas.zoom > initialZoom)
+                zoomResetBtn.clicked()
+                fuzzyCompare(canvas.zoom, 1.0, 0.01)
+
+                const prevGrid = canvas.showGrid
+                gridBtn.clicked()
+                compare(canvas.showGrid, !prevGrid)
+
+                fitBtn.clicked()
+                compare(mockBoardCtrl.fitSceneCount, 1)
+            } finally {
+                win.destroy()
+                mockBoardCtrl.destroy()
             }
         }
     }
