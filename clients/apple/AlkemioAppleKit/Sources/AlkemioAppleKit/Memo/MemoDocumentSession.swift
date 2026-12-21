@@ -372,22 +372,24 @@ public final class MemoDocumentSession: Identifiable {
         openTask = Task { @MainActor [weak self] in
             guard let self else { return }
             defer { self.isOpening = false }
-            async let fetchedInfo: FfiDocumentInfo? = {
-                try? await self.infoHandler(self.documentId)
-            }()
+            // Fetch document metadata in parallel without ever blocking session binding or park().
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                if let resolvedInfo = try? await self.infoHandler(self.documentId), !self.isClosed {
+                    self.info = resolvedInfo
+                }
+            }
             do {
                 let identity = self.identityProvider()
                 let session = try await self.openHandler(self.documentId, intent, identity)
-                if let resolvedInfo = await fetchedInfo {
-                    self.info = resolvedInfo
+                guard !self.isClosed else {
+                    try? session.closeWindow()
+                    return
                 }
                 self.ffiSession = session
                 self.sessionId = session.sessionId()
                 self.refreshFromSession(fullSnapshot: true)
             } catch {
-                if let resolvedInfo = await fetchedInfo {
-                    self.info = resolvedInfo
-                }
                 self.errorMessage = UserFacingError.message(for: error)
                 self.status = CollabStatus(
                     phase: .ended,
@@ -517,14 +519,20 @@ public final class MemoDocumentSession: Identifiable {
 
     public func sendCommand(_ command: MemoCommand) {
         guard let ffiSession, canEdit else { return }
+        let previousSnapshot = snapshot
         do {
             try ffiSession.command(revision: snapshot.revision, command: command)
             refreshFromSession()
         } catch let err as FfiError {
-            // B5: On stale revision (`Unavailable`), refresh snapshot, remap offsets, and retry once.
+            // B5 / R3 #2: On stale revision (`Unavailable`), refresh snapshot, remap offsets via
+            // common-prefix/suffix UTF-16 diff, and retry once.
             if case .Unavailable = err {
                 refreshFromSession(fullSnapshot: true)
-                let remapped = remapCommandToCurrentSnapshot(command)
+                let remapped = Self.remapCommand(
+                    command,
+                    from: previousSnapshot,
+                    to: snapshot
+                )
                 do {
                     try ffiSession.command(revision: snapshot.revision, command: remapped)
                     refreshFromSession()
@@ -542,46 +550,84 @@ public final class MemoDocumentSession: Identifiable {
         }
     }
 
-    private func remapCommandToCurrentSnapshot(_ command: MemoCommand) -> MemoCommand {
-        func clampPoint(_ pt: MemoPoint) -> MemoPoint {
-            let maxSeg = UInt32(max(0, snapshot.segments.count - 1))
+    public static func remapCommand(
+        _ command: MemoCommand,
+        from previousSnapshot: MemoSnapshot,
+        to currentSnapshot: MemoSnapshot
+    ) -> MemoCommand {
+        func shiftPoint(_ pt: MemoPoint) -> MemoPoint {
+            let maxSeg = UInt32(max(0, currentSnapshot.segments.count - 1))
             let seg = min(pt.segment, maxSeg)
-            let maxOffset = flowUtf16Length(segment: seg, cell: pt.cell)
-            return MemoPoint(segment: seg, cell: pt.cell, offset: min(pt.offset, maxOffset))
+            let oldText = flowText(in: previousSnapshot, segment: pt.segment, cell: pt.cell)
+            let newText = flowText(in: currentSnapshot, segment: seg, cell: pt.cell)
+            let shifted = shiftUtf16Offset(pt.offset, oldText: oldText, newText: newText)
+            return MemoPoint(segment: seg, cell: pt.cell, offset: shifted)
         }
         switch command {
         case let .replace(range, text):
             return .replace(
-                range: MemoSelection(anchor: clampPoint(range.anchor), head: clampPoint(range.head)),
+                range: MemoSelection(anchor: shiftPoint(range.anchor), head: shiftPoint(range.head)),
                 text: text
             )
         case let .format(range, mark, enabled):
             return .format(
-                range: MemoSelection(anchor: clampPoint(range.anchor), head: clampPoint(range.head)),
+                range: MemoSelection(anchor: shiftPoint(range.anchor), head: shiftPoint(range.head)),
                 mark: mark,
                 enabled: enabled
             )
         case let .split(point):
-            return .split(point: clampPoint(point))
+            return .split(point: shiftPoint(point))
         default:
             return command
         }
     }
 
-    private func flowUtf16Length(segment: UInt32, cell: UInt32?) -> UInt32 {
+    /// Shifts a UTF-16 offset across a concurrent remote edit using common-prefix / common-suffix diff.
+    public static func shiftUtf16Offset(_ offset: UInt32, oldText: String, newText: String) -> UInt32 {
+        let oldUnits = Array(oldText.utf16)
+        let newUnits = Array(newText.utf16)
+        let oldLen = oldUnits.count
+        let newLen = newUnits.count
+        let clamped = min(Int(offset), oldLen)
+        if oldUnits == newUnits {
+            return UInt32(min(clamped, newLen))
+        }
+        var prefix = 0
+        let minLen = min(oldLen, newLen)
+        while prefix < minLen && oldUnits[prefix] == newUnits[prefix] {
+            prefix += 1
+        }
+        var suffix = 0
+        while suffix < (minLen - prefix)
+            && oldUnits[oldLen - 1 - suffix] == newUnits[newLen - 1 - suffix]
+        {
+            suffix += 1
+        }
+        if clamped <= prefix {
+            return UInt32(clamped)
+        }
+        if clamped >= oldLen - suffix {
+            return UInt32(max(0, min(newLen, clamped + (newLen - oldLen))))
+        }
+        return UInt32(max(prefix, min(newLen - suffix, clamped)))
+    }
+
+    private static func flowText(in snapshot: MemoSnapshot, segment: UInt32, cell: UInt32?) -> String {
         let segIdx = Int(segment)
-        guard segIdx >= 0, segIdx < snapshot.segments.count else { return 0 }
+        guard segIdx >= 0, segIdx < snapshot.segments.count else { return "" }
         switch snapshot.segments[segIdx] {
         case let .flow(flow):
-            return UInt32(flow.text.utf16.count)
+            return flow.text
         case let .table(_, cells):
-            guard let cellIdx = cell.map(Int.init), cellIdx >= 0, cellIdx < cells.count else { return 0 }
-            return UInt32(cells[cellIdx].flow.text.utf16.count)
+            guard let cellIdx = cell.map(Int.init), cellIdx >= 0, cellIdx < cells.count else { return "" }
+            return cells[cellIdx].flow.text
         }
     }
 
-    /// B6: Translates native editor text mutations (plain typing, Enter with selection, multi-line
-    /// paste, and cross-paragraph Backspace/Delete merges) into valid Rust `MemoCommand`s.
+    /// Translates native editor text mutations into atomic Rust `MemoCommand`s (`c56e738`):
+    /// - Collapsed `Enter` uses `MemoCommand.split` so Enter inside a list item creates a new bullet.
+    /// - Plain typing, cross-paragraph Backspace/Delete merges, `Shift+Enter` (`\u{2028}` hardBreak),
+    ///   and multi-line paste (even over multi-paragraph selections) go through ONE atomic `MemoCommand.replace`.
     public func applyTextMutation(
         segment: UInt32,
         cell: UInt32? = nil,
@@ -589,101 +635,33 @@ public final class MemoDocumentSession: Identifiable {
         endOffset: UInt32,
         replacement: String
     ) {
-        // 1. Multi-line paste or Enter (with or without selection)
-        if replacement.contains("\n") {
-            let lines = replacement.components(separatedBy: "\n")
-            if startOffset < endOffset || !lines[0].isEmpty {
-                replaceText(
-                    segment: segment,
-                    cell: cell,
-                    startOffset: startOffset,
-                    endOffset: endOffset,
-                    text: lines[0]
-                )
-            }
-            var cursor = startOffset + UInt32(lines[0].utf16.count)
-            for line in lines.dropFirst() {
-                split(at: MemoPoint(segment: segment, cell: cell, offset: cursor))
-                cursor += 1
-                if !line.isEmpty {
-                    replaceText(
-                        segment: segment,
-                        cell: cell,
-                        startOffset: cursor,
-                        endOffset: cursor,
-                        text: line
-                    )
-                    cursor += UInt32(line.utf16.count)
-                }
-            }
+        let normalized = replacement
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+            .replacingOccurrences(of: "\u{FFFC}", with: "")
+
+        // R3 #7: Keep local selection & remote presence caret in sync after typed mutations so
+        // collaborators see live caret movement and slash-command stripping targets the exact '/'.
+        defer {
+            let postCaretOffset = UInt32(MemoFlowRenderer.nextCaretOffset(start: startOffset, replacement: normalized))
+            let postPoint = MemoPoint(segment: segment, cell: cell, offset: postCaretOffset)
+            updateSelection(MemoSelection(anchor: postPoint, head: postPoint))
+        }
+
+        // Collapsed Enter: preserve structural split (e.g. new list item on Enter).
+        if startOffset == endOffset && normalized == "\n" {
+            split(at: MemoPoint(segment: segment, cell: cell, offset: startOffset))
             return
         }
 
-        // 2. Cross-paragraph deletion (Backspace at paragraph start / Delete at paragraph end):
-        //    translate to `MemoCommand.splice` merging the two adjacent paragraphs.
-        if replacement.isEmpty && startOffset < endOffset,
-           let mergeSplice = crossParagraphMergeSplice(
-               segment: segment,
-               cell: cell,
-               startOffset: startOffset,
-               endOffset: endOffset
-           )
-        {
-            sendCommand(mergeSplice)
-            return
-        }
-
-        // 3. Standard intra-paragraph replacement
+        // Everything else (intra-paragraph typing, cross-paragraph Backspace/Delete merges,
+        // Shift+Enter '\u{2028}' hardBreak, multi-line paste) is handled atomically by Rust `Replace`.
         replaceText(
             segment: segment,
             cell: cell,
             startOffset: startOffset,
             endOffset: endOffset,
-            text: replacement
-        )
-    }
-
-    private func crossParagraphMergeSplice(
-        segment: UInt32,
-        cell: UInt32?,
-        startOffset: UInt32,
-        endOffset: UInt32
-    ) -> MemoCommand? {
-        let segIdx = Int(segment)
-        guard segIdx >= 0, segIdx < snapshot.segments.count else { return nil }
-        let flow: MemoFlow
-        switch snapshot.segments[segIdx] {
-        case let .flow(f): flow = f
-        case let .table(_, cells):
-            guard let c = cell.map(Int.init), c >= 0, c < cells.count else { return nil }
-            flow = cells[c].flow
-        }
-        guard let firstIdx = flow.paragraphs.firstIndex(where: { startOffset >= $0.start && startOffset <= $0.end }),
-              let lastIdx = flow.paragraphs.firstIndex(where: { endOffset >= $0.start && endOffset <= $0.end }),
-              firstIdx < lastIdx
-        else { return nil }
-
-        let first = flow.paragraphs[firstIdx]
-        let last = flow.paragraphs[lastIdx]
-        guard let firstParent = first.path.dropLast().nilIfEmptyOrRoot,
-              let lastParent = last.path.dropLast().nilIfEmptyOrRoot,
-              firstParent == lastParent,
-              let firstChildIdx = first.path.last,
-              let lastChildIdx = last.path.last,
-              lastChildIdx >= firstChildIdx
-        else { return nil }
-
-        let mergedNode = MemoNode(
-            depth: 0,
-            kind: first.kind,
-            attributes: first.attributes,
-            runs: first.runs + last.runs
-        )
-        return .splice(
-            parent: firstParent,
-            index: firstChildIdx,
-            delete: (lastChildIdx - firstChildIdx) + 1,
-            nodes: [mergedNode]
+            text: normalized
         )
     }
 
@@ -742,13 +720,19 @@ public final class MemoDocumentSession: Identifiable {
     public func insertBlock(_ kind: MemoNodeKind, headingLevel: UInt32? = nil, stripTriggerSlash: Bool = false) {
         if stripTriggerSlash, let sel = currentSelection, sel.anchor.offset > 0 {
             let slashStart = sel.anchor.offset - 1
-            replaceText(
-                segment: sel.anchor.segment,
-                cell: sel.anchor.cell,
-                startOffset: slashStart,
-                endOffset: sel.anchor.offset,
-                text: ""
-            )
+            let currentText = Self.flowText(in: snapshot, segment: sel.anchor.segment, cell: sel.anchor.cell)
+            let units = Array(currentText.utf16)
+            if Int(slashStart) < units.count && units[Int(slashStart)] == 0x002F { // '/'
+                replaceText(
+                    segment: sel.anchor.segment,
+                    cell: sel.anchor.cell,
+                    startOffset: slashStart,
+                    endOffset: sel.anchor.offset,
+                    text: ""
+                )
+                let newPt = MemoPoint(segment: sel.anchor.segment, cell: sel.anchor.cell, offset: slashStart)
+                updateSelection(MemoSelection(anchor: newPt, head: newPt))
+            }
         }
         let emptyAttrs = MemoAttributes(
             level: nil, start: nil, checked: nil, language: nil,
@@ -798,6 +782,27 @@ public final class MemoDocumentSession: Identifiable {
     }
 
     private func rootInsertIndex() -> UInt32 {
+        // R3 #7: Insert immediately after the caret's current root block when a selection exists.
+        if let sel = currentSelection {
+            let segIdx = Int(sel.head.segment)
+            if segIdx >= 0, segIdx < snapshot.segments.count {
+                switch snapshot.segments[segIdx] {
+                case let .flow(flow):
+                    if let para = flow.paragraphs.first(where: { sel.head.offset >= $0.start && sel.head.offset <= $0.end }),
+                       let rootIdx = para.path.first
+                    {
+                        return rootIdx + 1
+                    }
+                    if let lastRoot = flow.paragraphs.last?.path.first {
+                        return lastRoot + 1
+                    }
+                case let .table(path, _):
+                    if let rootIdx = path.first {
+                        return rootIdx + 1
+                    }
+                }
+            }
+        }
         var maxRootIndex: UInt32 = 0
         var hasAny = false
         for seg in snapshot.segments {
@@ -927,11 +932,5 @@ public final class MemoDocumentSession: Identifiable {
 
     public func park() {
         ffiSession?.park()
-    }
-}
-
-private extension ArraySlice where Element == UInt32 {
-    var nilIfEmptyOrRoot: [UInt32]? {
-        Array(self)
     }
 }

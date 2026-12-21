@@ -27,6 +27,10 @@ public struct MemoEditorWindowView: View {
     @State private var showPresencePopover: Bool = false
     @State private var showOverflowMenu: Bool = false
     @State private var isExportingPdf: Bool = false
+    #if os(macOS)
+    @State private var hostWindow: NSWindow?
+    @State private var bypassCloseConfirmation: Bool = false
+    #endif
 
     public init(
         session: MemoDocumentSession,
@@ -90,9 +94,19 @@ public struct MemoEditorWindowView: View {
         #if os(macOS)
         .background(
             MemoWindowCloseInterceptor(
-                shouldConfirmClose: { session.requiresUnsavedCloseConfirmation },
+                onAttachWindow: { window in
+                    if hostWindow !== window {
+                        hostWindow = window
+                    }
+                },
+                shouldConfirmClose: {
+                    !bypassCloseConfirmation && session.requiresUnsavedCloseConfirmation
+                },
                 onNeedsConfirmation: { session.showUnsavedCloseAlert = true },
-                onConfirmedClose: { session.closeWindowNow() }
+                onConfirmedClose: {
+                    session.closeWindowNow()
+                    onClose?()
+                }
             )
         )
         #endif
@@ -502,41 +516,14 @@ public struct MemoEditorWindowView: View {
                             .foregroundStyle(ClarityTokens.Colors.textSecondary)
                     }
                     .padding(.top, ClarityTokens.Space.s24)
-                } else if session.snapshot.segments.isEmpty {
-                    // B7: Brand-new empty Memo still renders an editable flow surface so the user can type immediately.
-                    MemoFlowTextView(
-                        segmentIndex: 0,
-                        cellIndex: nil,
-                        isLastSegment: true,
-                        flow: MemoFlow(text: "", paragraphs: []),
-                        revision: session.snapshot.revision,
-                        collaborators: session.snapshot.collaborators,
-                        isEditable: session.canEdit,
-                        findQuery: session.findQuery,
-                        pendingScrollSelection: session.pendingScrollToSelection,
-                        onMutateText: { start, end, text in
-                            session.applyTextMutation(
-                                segment: 0,
-                                cell: nil,
-                                startOffset: start,
-                                endOffset: end,
-                                replacement: text
-                            )
-                        },
-                        onSelectionChanged: { sel in
-                            session.updateSelection(sel)
-                        },
-                        onSlashTriggered: {
-                            session.slashQuery = ""
-                            session.showSlashMenu = true
-                        },
-                        onClearPendingScroll: {
-                            session.pendingScrollToSelection = nil
-                        }
-                    )
                 } else {
-                    let segmentCount = session.snapshot.segments.count
-                    ForEach(Array(session.snapshot.segments.enumerated()), id: \.offset) { segIdx, segment in
+                    // R3 #5: Use ONE ForEach with a stable segment 0 identity when empty so typing
+                    // the first character in a brand-new Memo never recreates the text view or drops focus.
+                    let displayedSegments: [MemoSegment] = session.snapshot.segments.isEmpty
+                        ? [.flow(flow: MemoFlow(text: "", paragraphs: []))]
+                        : session.snapshot.segments
+                    let segmentCount = displayedSegments.count
+                    ForEach(Array(displayedSegments.enumerated()), id: \.offset) { segIdx, segment in
                         switch segment {
                         case let .flow(flow):
                             MemoFlowTextView(
@@ -910,11 +897,19 @@ public struct MemoEditorWindowView: View {
     }
 
     private func performClose() {
-        if let onClose {
-            onClose()
+        onClose?()
+        #if os(macOS)
+        // R3 #6: Actually close the pop-out NSWindow on "Discard & Close" and Delete instead of
+        // leaving an empty window behind.
+        bypassCloseConfirmation = true
+        if let window = hostWindow {
+            window.close()
         } else {
             dismiss()
         }
+        #else
+        dismiss()
+        #endif
     }
 
     private func exportMarkdownFile() {
@@ -993,12 +988,14 @@ public struct MemoEditorWindowView: View {
 /// Intercepts the macOS window close button so unsaveable local edits prompt before closing
 /// (`WP-COLLAB-1b` unsaved-close contract) and normal closes invoke `closeWindowNow()`.
 private struct MemoWindowCloseInterceptor: NSViewRepresentable {
+    let onAttachWindow: (NSWindow) -> Void
     let shouldConfirmClose: () -> Bool
     let onNeedsConfirmation: () -> Void
     let onConfirmedClose: () -> Void
 
     func makeCoordinator() -> Coordinator {
         Coordinator(
+            onAttachWindow: onAttachWindow,
             shouldConfirmClose: shouldConfirmClose,
             onNeedsConfirmation: onNeedsConfirmation,
             onConfirmedClose: onConfirmedClose
@@ -1014,6 +1011,7 @@ private struct MemoWindowCloseInterceptor: NSViewRepresentable {
     }
 
     func updateNSView(_ nsView: NSView, context: Context) {
+        context.coordinator.onAttachWindow = onAttachWindow
         context.coordinator.shouldConfirmClose = shouldConfirmClose
         context.coordinator.onNeedsConfirmation = onNeedsConfirmation
         context.coordinator.onConfirmedClose = onConfirmedClose
@@ -1028,17 +1026,21 @@ private struct MemoWindowCloseInterceptor: NSViewRepresentable {
 
     @MainActor
     final class Coordinator: NSObject, NSWindowDelegate {
+        var onAttachWindow: (NSWindow) -> Void
         var shouldConfirmClose: () -> Bool
         var onNeedsConfirmation: () -> Void
         var onConfirmedClose: () -> Void
         private weak var attachedWindow: NSWindow?
         private weak var previousDelegate: (any NSWindowDelegate)?
+        private var didConfirmClose = false
 
         init(
+            onAttachWindow: @escaping (NSWindow) -> Void,
             shouldConfirmClose: @escaping () -> Bool,
             onNeedsConfirmation: @escaping () -> Void,
             onConfirmedClose: @escaping () -> Void
         ) {
+            self.onAttachWindow = onAttachWindow
             self.shouldConfirmClose = shouldConfirmClose
             self.onNeedsConfirmation = onNeedsConfirmation
             self.onConfirmedClose = onConfirmedClose
@@ -1051,6 +1053,8 @@ private struct MemoWindowCloseInterceptor: NSViewRepresentable {
                 window.delegate = self
             }
             attachedWindow = window
+            didConfirmClose = false
+            onAttachWindow(window)
         }
 
         func detach() {
@@ -1066,8 +1070,29 @@ private struct MemoWindowCloseInterceptor: NSViewRepresentable {
                 onNeedsConfirmation()
                 return false
             }
-            onConfirmedClose()
             return previousDelegate?.windowShouldClose?(sender) ?? true
+        }
+
+        func windowWillClose(_ notification: Notification) {
+            if !didConfirmClose {
+                didConfirmClose = true
+                onConfirmedClose()
+            }
+            previousDelegate?.windowWillClose?(notification)
+        }
+
+        override func responds(to aSelector: Selector!) -> Bool {
+            if super.responds(to: aSelector) {
+                return true
+            }
+            return previousDelegate?.responds(to: aSelector) ?? false
+        }
+
+        override func forwardingTarget(for aSelector: Selector!) -> Any? {
+            if let previousDelegate, previousDelegate.responds(to: aSelector) {
+                return previousDelegate
+            }
+            return super.forwardingTarget(for: aSelector)
         }
     }
 }

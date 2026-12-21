@@ -59,6 +59,14 @@ private final class InMemoryMemoSessionMock: FfiMemoSessionProtocol, @unchecked 
             currentSnapshot.revision += 1
             throw FfiError.Unavailable(message: "stale revision")
         }
+        guard revision == currentSnapshot.revision else {
+            throw FfiError.Unavailable(message: "revision mismatch \(revision) != \(currentSnapshot.revision)")
+        }
+        if case let .replace(_, text) = command {
+            if text.contains("\r") || text.contains("\u{FFFC}") {
+                throw FfiError.InvalidArgument(message: "illegal control character in replace")
+            }
+        }
         receivedCommands.append((revision, command))
         currentSnapshot.revision += 1
         if case .undo = command {
@@ -491,27 +499,49 @@ final class WPCollab1bTests: XCTestCase {
             identityProvider: { CollabIdentity(name: "Test User", color: "#0B7285") }
         )
 
-        // B6: Backspace across the paragraph boundary at UTF-16 offset 14..15 merges paragraphs via .splice
+        // c56e738: Cross-paragraph Backspace merges via ONE atomic Rust `.replace`
         session.applyTextMutation(segment: 0, cell: nil, startOffset: 14, endOffset: 15, replacement: "")
         XCTAssertEqual(mock.receivedCommands.count, 1)
-        if case let .splice(parent, index, delete, insert) = mock.receivedCommands[0].1 {
-            XCTAssertEqual(parent, [])
-            XCTAssertEqual(index, 0)
-            XCTAssertEqual(delete, 2)
-            XCTAssertEqual(insert.count, 1)
+        if case let .replace(range, text) = mock.receivedCommands[0].1 {
+            XCTAssertEqual(range.anchor.offset, 14)
+            XCTAssertEqual(range.head.offset, 15)
+            XCTAssertEqual(text, "")
         } else {
-            XCTFail("Expected .splice command for cross-paragraph merge, got \(mock.receivedCommands[0].1)")
+            XCTFail("Expected atomic .replace command for cross-paragraph merge, got \(mock.receivedCommands[0].1)")
         }
 
-        // B5: Stale revision refreshes snapshot and retries command once
+        // Shift+Enter ('\u{2028}' hardBreak) & multi-line paste (with \r\n normalization) go through ONE atomic `.replace`
+        session.applyTextMutation(segment: 0, cell: nil, startOffset: 2, endOffset: 2, replacement: "\u{2028}")
+        if case let .replace(_, text) = mock.receivedCommands[1].1 {
+            XCTAssertEqual(text, "\u{2028}")
+        } else {
+            XCTFail("Expected .replace for Shift+Enter hardBreak")
+        }
+        session.applyTextMutation(segment: 0, cell: nil, startOffset: 0, endOffset: 16, replacement: "Line 1\r\nLine 2\u{FFFC}")
+        if case let .replace(_, text) = mock.receivedCommands[2].1 {
+            XCTAssertEqual(text, "Line 1\nLine 2")
+        } else {
+            XCTFail("Expected normalized .replace for multi-line paste")
+        }
+
+        // Collapsed Enter uses `.split` so list items create new bullets cleanly
+        session.applyTextMutation(segment: 0, cell: nil, startOffset: 4, endOffset: 4, replacement: "\n")
+        if case let .split(point) = mock.receivedCommands[3].1 {
+            XCTAssertEqual(point.offset, 4)
+        } else {
+            XCTFail("Expected .split for collapsed Enter")
+        }
+
+        // B5 / R3 #2: Stale revision refreshes snapshot and retries command once
         mock.failNextCommandWithStaleRevision = true
         let revBefore = session.snapshot.revision
         session.applyTextMutation(segment: 0, cell: nil, startOffset: 0, endOffset: 2, replacement: "Q4")
-        XCTAssertEqual(mock.receivedCommands.count, 2)
-        XCTAssertGreaterThan(mock.receivedCommands[1].0, revBefore)
+        XCTAssertEqual(mock.receivedCommands.count, 5)
+        XCTAssertGreaterThan(mock.receivedCommands[4].0, revBefore)
 
         // toggleMark turns an active mark OFF when selection is already bold ("native memos" is 20..32)
         let boldSnap = Self.sampleSnapshot()
+        mock.currentSnapshot = boldSnap
         session.snapshot = boldSnap
         session.currentSelection = MemoSelection(
             anchor: MemoPoint(segment: 0, cell: nil, offset: 20),
@@ -524,6 +554,76 @@ final class WPCollab1bTests: XCTestCase {
             XCTAssertFalse(enabled, "Expected toggleMark(.bold) on bold text to disable bold")
         } else {
             XCTFail("Expected .format command")
+        }
+    }
+
+    func testStaleRevisionDiffShiftAndSlashStripAtCaretBlock() {
+        // R3 #2: True common-prefix/suffix UTF-16 offset shift when remote inserts before caret
+        XCTAssertEqual(
+            MemoDocumentSession.shiftUtf16Offset(10, oldText: "Hello world\n", newText: "Prefix Hello world\n"),
+            17
+        )
+        // Offset before remote edit stays unchanged
+        XCTAssertEqual(
+            MemoDocumentSession.shiftUtf16Offset(3, oldText: "Hello world\n", newText: "Hello brave world\n"),
+            3
+        )
+
+        // R3 #7: Typing '/' updates currentSelection so stripTriggerSlash removes '/' and inserts at caret block
+        let liveStatus = CollabStatus(
+            phase: .live,
+            save: .saved,
+            banner: nil,
+            editable: true,
+            viewOnly: false,
+            hasUnsavedEdits: false,
+            users: 1
+        )
+        var snap = Self.sampleSnapshot()
+        // Put '/' at the end of H1 ("Q3 Launch Plan/" -> offset 14..15)
+        if case var .flow(flow) = snap.segments[0] {
+            flow.text = "Q3 Launch Plan/\nShip native memos with yrs sync across all platforms.\n"
+            flow.paragraphs[0].end = 15
+            flow.paragraphs[0].runs = [MemoRun(text: "Q3 Launch Plan/", marks: [], attachment: nil, attributes: Self.emptyAttributes())]
+            flow.paragraphs[1].start = 16
+            flow.paragraphs[1].end = 66
+            snap.segments[0] = .flow(flow: flow)
+        }
+        let mock = InMemoryMemoSessionMock(status: liveStatus, snapshot: snap)
+        let session = MemoDocumentSession(
+            documentId: mock.docId,
+            info: nil,
+            initialStatus: liveStatus,
+            initialSnapshot: snap,
+            ffiSession: mock,
+            openHandler: { _, _, _ in mock },
+            infoHandler: { _ in throw FfiError.NotFound(message: "unused") },
+            renameHandler: { _, _ in },
+            deleteHandler: { _ in },
+            identityProvider: { CollabIdentity(name: "Test User", color: "#0B7285") }
+        )
+
+        // Caret right after '/' at offset 15 (inside root block 0)
+        session.currentSelection = MemoSelection(
+            anchor: MemoPoint(segment: 0, cell: nil, offset: 15),
+            head: MemoPoint(segment: 0, cell: nil, offset: 15)
+        )
+        session.insertBlock(.heading, headingLevel: 2, stripTriggerSlash: true)
+        XCTAssertEqual(mock.receivedCommands.count, 2)
+        if case let .replace(range, text) = mock.receivedCommands[0].1 {
+            XCTAssertEqual(range.anchor.offset, 14)
+            XCTAssertEqual(range.head.offset, 15)
+            XCTAssertEqual(text, "")
+        } else {
+            XCTFail("Expected slash strip .replace command")
+        }
+        if case let .splice(parent, index, delete, nodes) = mock.receivedCommands[1].1 {
+            XCTAssertEqual(parent, [])
+            XCTAssertEqual(index, 1, "Expected block inserted right after caret's root block 0, not appended at end")
+            XCTAssertEqual(delete, 0)
+            XCTAssertEqual(nodes.first?.kind, .heading)
+        } else {
+            XCTFail("Expected .splice block insert command")
         }
     }
 

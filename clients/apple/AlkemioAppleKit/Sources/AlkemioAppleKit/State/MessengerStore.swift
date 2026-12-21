@@ -503,7 +503,9 @@ public final class MessengerStore {
     private var documentEventSubscription: FfiSubscriptionProtocol?
 
     /// Active native Memo document sessions keyed by `documentId` (`WP-COLLAB-1b`).
-    public private(set) var openMemoSessions: [String: MemoDocumentSession] = [:]
+    /// Marked `@ObservationIgnored` so closing a Memo window never triggers a spurious `WindowGroup`
+    /// re-evaluation that recreates a session for the closing document.
+    @ObservationIgnored public private(set) var openMemoSessions: [String: MemoDocumentSession] = [:]
     /// Active full-screen Memo document ID presented on iOS/iPadOS (`AdaptiveMessengerShellView`).
     public var activeMobileDocumentId: String? = nil
     /// macOS app hook bound by `AlkemioMacApp` to open or focus `WindowGroup(id: "document", for: String.self)`.
