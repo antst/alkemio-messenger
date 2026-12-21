@@ -118,6 +118,7 @@ final class AlkemioMacAppDelegate: NSObject, NSApplicationDelegate {
 struct AlkemioMacApp: App {
     @NSApplicationDelegateAdaptor(AlkemioMacAppDelegate.self) private var appDelegate
     @Environment(\.openWindow) private var openWindow
+    @FocusedValue(\.activeMemoSession) private var activeMemoSession
     @State private var store: MessengerStore
 
     init() {
@@ -183,6 +184,9 @@ struct AlkemioMacApp: App {
                     AlkemioMacAppDelegate.reopenMainWindow = {
                         openWindow(id: "main")
                     }
+                    store.onOpenDocumentWindow = { docId in
+                        openWindow(id: "document", value: docId)
+                    }
                 }
         }
         .defaultSize(width: 1180, height: 760)
@@ -190,11 +194,16 @@ struct AlkemioMacApp: App {
         .commands {
             CommandMenu("Alkemio") {
                 Button("Quick Switcher…") {
-                    openWindow(id: "main")
-                    store.showQuickSwitcher = true
+                    if let memo = activeMemoSession {
+                        memo.linkDraftUrl = ""
+                        memo.showLinkPopover = true
+                    } else {
+                        openWindow(id: "main")
+                        store.showQuickSwitcher = true
+                    }
                 }
                 .keyboardShortcut("k", modifiers: .command)
-                .disabled(store.sessionState != .signedIn)
+                .disabled(activeMemoSession == nil && store.sessionState != .signedIn)
 
                 Button("New Chat…") {
                     openWindow(id: "main")
@@ -206,11 +215,15 @@ struct AlkemioMacApp: App {
                 Divider()
 
                 Button("Search in Chat") {
-                    openWindow(id: "main")
-                    store.toggleInspector(.search)
+                    if let memo = activeMemoSession {
+                        memo.showFindBar = true
+                    } else {
+                        openWindow(id: "main")
+                        store.toggleInspector(.search)
+                    }
                 }
                 .keyboardShortcut("f", modifiers: .command)
-                .disabled(store.selectedRoomId == nil)
+                .disabled(activeMemoSession == nil && store.selectedRoomId == nil)
 
                 Button("Toggle Chat Info") {
                     openWindow(id: "main")
@@ -220,6 +233,18 @@ struct AlkemioMacApp: App {
                 .disabled(store.selectedRoomId == nil)
             }
         }
+
+        WindowGroup(id: "document", for: String.self) { $documentId in
+            if let documentId, !documentId.isEmpty {
+                MemoEditorWindowView(
+                    session: store.memoSession(for: documentId),
+                    onClose: { store.closeMemoSession(documentId: documentId) }
+                )
+                .frame(minWidth: 520, minHeight: 420)
+                .preferredColorScheme(Self.colorScheme(for: store.appPreferences.appearance))
+            }
+        }
+        .defaultSize(width: 820, height: 740)
 
         Settings {
             SettingsSheetView(store: store, isEmbeddedWindow: true)

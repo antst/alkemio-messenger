@@ -242,12 +242,17 @@ public struct AlkemioNotificationsFeedView: View {
 
     private func notificationRow(_ item: FfiAlkemioNotificationItem) -> some View {
         Button {
+            #if os(macOS)
+            let forceBrowser = NSEvent.modifierFlags.contains(.command)
+            #else
+            let forceBrowser = false
+            #endif
             Task { await store.markAlkemioNotificationRead(id: item.id) }
-            if let raw = item.browserUrl, let url = URL(string: raw),
-               let scheme = url.scheme?.lowercased(), scheme == "https" || scheme == "http"
-            {
-                openURL(url)
-            }
+            store.handleNotificationDocumentTap(
+                item,
+                openInBrowser: { url in openURL(url) },
+                forceBrowser: forceBrowser
+            )
         } label: {
             HStack(alignment: .top, spacing: 10) {
                 ZStack(alignment: .topLeading) {
@@ -289,7 +294,23 @@ public struct AlkemioNotificationsFeedView: View {
                             .fixedSize(horizontal: false, vertical: true)
                     }
 
-                    if item.browserUrl != nil {
+                    if let target = item.documentTarget {
+                        HStack(spacing: 4) {
+                            ClarityIconView(
+                                target.kind == .memo ? .docMemo : .docWhiteboard,
+                                size: 11.5,
+                                lineWidth: 1.75
+                            )
+                            Text(
+                                target.kind == .memo
+                                    ? "\(ClarityStrings.docOpen) \(ClarityStrings.docKindMemo)"
+                                    : "\(ClarityStrings.docOpen) \(ClarityStrings.docKindWhiteboard)"
+                            )
+                            .font(ClarityTokens.Typography.badge.font.weight(.medium))
+                        }
+                        .foregroundStyle(ClarityTokens.Colors.accent)
+                        .padding(.top, 2)
+                    } else if item.browserUrl != nil {
                         HStack(spacing: 4) {
                             ClarityIconView(.messageExternalLink, size: 11, lineWidth: 1.75)
                             Text(ClarityStrings.feedOpenInBrowser)
@@ -318,5 +339,40 @@ public struct AlkemioNotificationsFeedView: View {
             .contentShape(RoundedRectangle(cornerRadius: ClarityTokens.Radius.r10, style: .continuous))
         }
         .buttonStyle(.plain)
+        .contextMenu {
+            if let target = item.documentTarget, target.kind == .memo {
+                Button {
+                    Task { await store.markAlkemioNotificationRead(id: item.id) }
+                    store.handleNotificationDocumentTap(
+                        item,
+                        openInBrowser: { url in openURL(url) },
+                        forceBrowser: false
+                    )
+                } label: {
+                    Label("\(ClarityStrings.docOpen) \(ClarityStrings.docKindMemo)", systemImage: "doc.text")
+                }
+            }
+            if let raw = item.documentTarget?.url ?? item.browserUrl,
+               let url = URL(string: raw),
+               let scheme = url.scheme?.lowercased(), scheme == "https" || scheme == "http"
+            {
+                Button {
+                    Task { await store.markAlkemioNotificationRead(id: item.id) }
+                    openURL(url)
+                } label: {
+                    Label(ClarityStrings.docOpenInBrowser, systemImage: "safari")
+                }
+                Button {
+                    #if os(macOS)
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(url.absoluteString, forType: .string)
+                    #else
+                    UIPasteboard.general.string = url.absoluteString
+                    #endif
+                } label: {
+                    Label(ClarityStrings.docCopyLink, systemImage: "link")
+                }
+            }
+        }
     }
 }

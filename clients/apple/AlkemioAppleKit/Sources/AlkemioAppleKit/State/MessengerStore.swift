@@ -24,6 +24,25 @@ private final class EventListenerBridge: FfiEventListener, @unchecked Sendable {
     }
 }
 
+/// Weak bridge implementing `FfiDocumentEventListener` so Rust's collab event stream never
+/// retains `MessengerStore`.
+private final class DocumentEventListenerBridge: FfiDocumentEventListener, @unchecked Sendable {
+    weak var store: MessengerStore?
+    private let subscriptionEpoch: UInt64
+
+    init(store: MessengerStore, subscriptionEpoch: UInt64) {
+        self.store = store
+        self.subscriptionEpoch = subscriptionEpoch
+    }
+
+    func onDocumentChanged(sessionId: String?) {
+        let epoch = subscriptionEpoch
+        Task { @MainActor [weak store] in
+            store?.handleDocumentChanged(sessionId: sessionId, fromSubscriptionEpoch: epoch)
+        }
+    }
+}
+
 /// Pending local attachment staged above the composer (from clipboard paste, drop, or file picker)
 /// so the user can review a thumbnail and optionally type a caption before sending.
 public struct StagedAttachment: Identifiable, Equatable, Sendable {
@@ -481,6 +500,14 @@ public final class MessengerStore {
 
     private var client: AlkemioClientProtocol?
     private var eventSubscription: FfiSubscriptionProtocol?
+    private var documentEventSubscription: FfiSubscriptionProtocol?
+
+    /// Active native Memo document sessions keyed by `documentId` (`WP-COLLAB-1b`).
+    public private(set) var openMemoSessions: [String: MemoDocumentSession] = [:]
+    /// Active full-screen Memo document ID presented on iOS/iPadOS (`AdaptiveMessengerShellView`).
+    public var activeMobileDocumentId: String? = nil
+    /// macOS app hook bound by `AlkemioMacApp` to open or focus `WindowGroup(id: "document", for: String.self)`.
+    @ObservationIgnored public var onOpenDocumentWindow: ((String) -> Void)?
     private var activeSignOutTask: Task<Error?, Never>?
     private var signOutTaskEpoch: UInt64 = 0
     private var signOutCompletionWaiters: [UUID: CheckedContinuation<Bool, Never>] = [:]
@@ -1288,6 +1315,13 @@ public final class MessengerStore {
             activeSubscriptionEpoch &+= 1
             eventSubscription?.cancel()
             eventSubscription = nil
+            documentEventSubscription?.cancel()
+            documentEventSubscription = nil
+            for session in openMemoSessions.values {
+                session.closeWindowNow()
+            }
+            openMemoSessions.removeAll()
+            activeMobileDocumentId = nil
             inflightMediaTasks.removeAll()
             inflightMediaCallerCountByCacheKey.removeAll()
             reactionSendersCacheByEventId.removeAll()
@@ -1409,6 +1443,13 @@ public final class MessengerStore {
         searchRequestEpoch &+= 1
         eventSubscription?.cancel()
         eventSubscription = nil
+        documentEventSubscription?.cancel()
+        documentEventSubscription = nil
+        for session in openMemoSessions.values {
+            session.closeWindowNow()
+        }
+        openMemoSessions.removeAll()
+        activeMobileDocumentId = nil
         for task in inflightMediaTasks.values {
             task.cancel()
         }
@@ -7713,6 +7754,13 @@ public final class MessengerStore {
         let subscriptionEpoch = activeSubscriptionEpoch
         eventSubscription?.cancel()
         eventSubscription = nil
+        documentEventSubscription?.cancel()
+        documentEventSubscription = nil
+        for session in openMemoSessions.values {
+            session.closeWindowNow()
+        }
+        openMemoSessions.removeAll()
+        activeMobileDocumentId = nil
         let subscription = try await client.subscribeEvents(
             listener: EventListenerBridge(store: self, subscriptionEpoch: subscriptionEpoch)
         )
@@ -7740,6 +7788,18 @@ public final class MessengerStore {
             return
         }
         eventSubscription = admitted.subscription
+        documentEventSubscription?.cancel()
+        documentEventSubscription = nil
+        let docSubEpoch = admitted.subscriptionEpoch
+        if let docSub = try? await client.subscribeDocumentEvents(
+            listener: DocumentEventListenerBridge(store: self, subscriptionEpoch: docSubEpoch)
+        ) {
+            if activeSubscriptionEpoch == docSubEpoch {
+                documentEventSubscription = docSub
+            } else {
+                docSub.cancel()
+            }
+        }
         refreshCachedRooms()
         do {
             try await client.startSync()
@@ -7875,6 +7935,143 @@ public final class MessengerStore {
             return true
         } catch {
             return false
+        }
+    }
+
+    // MARK: - Native Collab Documents (`WP-COLLAB-1b`)
+
+    public func currentCollabIdentity() -> CollabIdentity {
+        let name = myProfile?.displayName?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedName = (name?.isEmpty == false ? name! : nil) ?? "Alkemio Member"
+        let palette = ["#0B7285", "#2B8A3E", "#C92A2A", "#862E9C", "#D9480F", "#1864AB"]
+        let idx = Int(myProfile?.avatarColorIndex ?? 0) % palette.count
+        return CollabIdentity(name: resolvedName, color: palette[idx])
+    }
+
+    /// Returns an existing open `MemoDocumentSession` for `documentId` or creates one bound to
+    /// the current authenticated Rust client.
+    public func memoSession(
+        for documentId: String,
+        fallbackTitle: String? = nil,
+        fallbackUrl: String? = nil
+    ) -> MemoDocumentSession {
+        if let existing = openMemoSessions[documentId], !existing.isClosed {
+            if let fallbackTitle, !fallbackTitle.isEmpty {
+                existing.fallbackTitle = fallbackTitle
+            }
+            if let fallbackUrl, !fallbackUrl.isEmpty {
+                existing.fallbackUrl = fallbackUrl
+            }
+            return existing
+        }
+
+        let clientBox = ClientBox(client)
+        let session = MemoDocumentSession(
+            documentId: documentId,
+            fallbackTitle: fallbackTitle ?? ClarityStrings.docKindMemo,
+            fallbackUrl: fallbackUrl,
+            openHandler: { id, intent, identity in
+                guard let c = clientBox.client else {
+                    throw FfiError.Unauthenticated(message: "Sign in to open documents.")
+                }
+                return try await c.openMemo(id: id, intent: intent, identity: identity)
+            },
+            infoHandler: { id in
+                guard let c = clientBox.client else { return nil }
+                return try await c.documentInfo(id: id)
+            },
+            renameHandler: { id, title in
+                guard let c = clientBox.client else {
+                    throw FfiError.Unauthenticated(message: "Sign in to rename documents.")
+                }
+                try await c.renameDocument(id: id, title: title)
+            },
+            deleteHandler: { id in
+                guard let c = clientBox.client else {
+                    throw FfiError.Unauthenticated(message: "Sign in to delete documents.")
+                }
+                try await c.deleteDocument(id: id)
+            },
+            identityProvider: { [weak self] in
+                self?.currentCollabIdentity() ?? CollabIdentity(name: "Alkemio Member", color: "#0B7285")
+            }
+        )
+        openMemoSessions[documentId] = session
+        return session
+    }
+
+    public func closeMemoSession(documentId: String) {
+        if let session = openMemoSessions.removeValue(forKey: documentId) {
+            session.closeWindowNow()
+        }
+        if activeMobileDocumentId == documentId {
+            activeMobileDocumentId = nil
+        }
+    }
+
+    /// Opens a Memo natively (pop-out window on macOS, full-screen editor on iOS/iPadOS) or
+    /// falls back to the browser for Whiteboards (`WP-COLLAB-2`) and non-document URLs.
+    public func openDocument(
+        id: String,
+        kind: DocumentKind,
+        title: String? = nil,
+        fallbackUrl: String? = nil,
+        openInBrowser: (URL) -> Void = { _ in }
+    ) {
+        switch kind {
+        case .memo:
+            _ = memoSession(for: id, fallbackTitle: title, fallbackUrl: fallbackUrl)
+            if let onOpenDocumentWindow {
+                onOpenDocumentWindow(id)
+            } else {
+                activeMobileDocumentId = id
+            }
+        case .whiteboard:
+            if let raw = fallbackUrl, let url = URL(string: raw),
+               let scheme = url.scheme?.lowercased(), scheme == "https" || scheme == "http"
+            {
+                openInBrowser(url)
+            }
+        }
+    }
+
+    /// Routes an Alkemio notification tap: Memo targets open natively (unless `forceBrowser`),
+    /// Whiteboard targets open in browser cleanly until `WP-COLLAB-2`, and other notifications
+    /// open `browserUrl`.
+    public func handleNotificationDocumentTap(
+        _ item: FfiAlkemioNotificationItem,
+        openInBrowser: (URL) -> Void,
+        forceBrowser: Bool = false
+    ) {
+        if !forceBrowser, let target = item.documentTarget {
+            openDocument(
+                id: target.id,
+                kind: target.kind,
+                title: target.title,
+                fallbackUrl: target.url ?? item.browserUrl,
+                openInBrowser: openInBrowser
+            )
+            return
+        }
+        let raw = item.documentTarget?.url ?? item.browserUrl
+        if let raw, let url = URL(string: raw),
+           let scheme = url.scheme?.lowercased(), scheme == "https" || scheme == "http"
+        {
+            openInBrowser(url)
+        }
+    }
+
+    func handleDocumentChanged(sessionId: String?, fromSubscriptionEpoch epoch: UInt64) {
+        guard epoch == activeSubscriptionEpoch else { return }
+        if let sessionId {
+            if let matching = openMemoSessions.values.first(where: { $0.sessionId == sessionId }) {
+                matching.refreshFromSession()
+            }
+        } else {
+            // Lagged delivery: refresh every open document window with a full snapshot.
+            for session in openMemoSessions.values {
+                session.refreshFromSession(fullSnapshot: true)
+            }
         }
     }
 

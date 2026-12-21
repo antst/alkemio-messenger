@@ -184,6 +184,17 @@ public struct AdaptiveMessengerShellView: View {
                 store.lightboxMedia = nil
             }
         }
+        .fullScreenCoverIfSupported(
+            item: Binding<IdentifiableDocumentID?>(
+                get: { store.activeMobileDocumentId.map(IdentifiableDocumentID.init) },
+                set: { store.activeMobileDocumentId = $0?.id }
+            )
+        ) { target in
+            MemoEditorWindowView(
+                session: store.memoSession(for: target.id),
+                onClose: { store.closeMemoSession(documentId: target.id) }
+            )
+        }
         .alert(
             ClarityStrings.timelineDeleteMessage,
             isPresented: Binding(
@@ -784,6 +795,10 @@ public struct AdaptiveMessengerShellView: View {
             SettingsSheetView(store: store)
         }
     }
+}
+
+private struct IdentifiableDocumentID: Identifiable {
+    let id: String
 }
 
 private extension View {

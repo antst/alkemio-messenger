@@ -270,6 +270,16 @@ private final class MockAlkemioClient: AlkemioClientProtocol, @unchecked Sendabl
     func topReactionEmojis(limit: UInt32) throws -> [String] {
         Array(["👍", "❤️", "😂", "🎉", "👀", "🔥"].prefix(Int(limit)))
     }
+    func deleteDocument(id: String) async throws {}
+    func documentInfo(id: String) async throws -> FfiDocumentInfo? { nil }
+    func openMemo(id: String, intent: DocumentIntent, identity: CollabIdentity) async throws -> FfiMemoSession {
+        FfiMemoSession(noHandle: .init())
+    }
+    func renameDocument(id: String, title: String) async throws {}
+    func resolveDocumentLink(url: String) async throws -> FfiDocumentInfo? { nil }
+    func subscribeDocumentEvents(listener: FfiDocumentEventListener) async throws -> FfiSubscription {
+        FakeSubscription()
+    }
     func uploadMyAvatar(bytes: Data, mimeType: String, filename: String, aspectRatio: Double?) async throws -> FfiActorProfile {
         FfiActorProfile(
             id: "self", isSelf: true, actorType: "USER", kind: .user,
