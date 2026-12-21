@@ -239,10 +239,45 @@ final class WPCollab2bWhiteboardTests: XCTestCase {
         XCTAssertEqual(session.floatingReactions.count, 1)
         XCTAssertEqual(mock.parkCount, 2)
 
-        // Follow Presenter
+        // Follow Presenter + cancel on resetZoom / fitToScene + follow-ended toast on peer disconnect
         session.follow(clientId: 7)
         XCTAssertEqual(session.followedClientId, 7)
         XCTAssertEqual(mock.followCalls, [7])
+        session.resetZoom()
+        XCTAssertNil(session.followedClientId)
+        XCTAssertEqual(mock.followCalls, [7, nil])
+
+        // Re-follow peer 7, then peer 7 leaves -> shows ClarityStrings.boardFollowEnded toast
+        session.follow(clientId: 7)
+        let peerLeftFrame = BoardFrame(
+            rev: 3,
+            full: false,
+            upserts: [],
+            removes: [],
+            order: nil,
+            backgroundColor: "#ffffff",
+            sceneBounds: BoardRect(x: 200, y: 40, width: 220, height: 140),
+            frames: frame1.frames,
+            overlay: BoardOverlay(cursors: [], laserTrails: [], timer: nil, frameLabels: [], presenter: nil),
+            cameraRequest: nil,
+            effects: [],
+            assetRequests: []
+        )
+        mock.queuedFrames.append(peerLeftFrame)
+        session.refreshFromSession()
+        XCTAssertNil(session.followedClientId)
+        XCTAssertEqual(session.toastMessage, ClarityStrings.boardFollowEnded)
+
+        // browserUrl rejects hostless URLs
+        let hostlessSession = WhiteboardDocumentSession(
+            documentId: "hostless",
+            fallbackUrl: "https://",
+            ffiSession: mock,
+            openHandler: { _, _, _ in mock },
+            infoHandler: { _ in nil },
+            identityProvider: { CollabIdentity(name: "Test", color: "#0B7285") }
+        )
+        XCTAssertNil(hostlessSession.browserUrl)
 
         // Exports: default PDF (nil), frame PDF ("frame-1"), and SVG (nil)
         _ = await session.exportPdf(frameId: nil)
@@ -253,6 +288,139 @@ final class WPCollab2bWhiteboardTests: XCTestCase {
 
         session.closeWindowNow()
         XCTAssertEqual(mock.closeCount, 1)
+    }
+
+    func testAKDLDecoderStrictValidationRejectsMalformedAndHostileStreams() {
+        // 1. Bad magic
+        XCTAssertThrowsError(try AKDLDecoder.decode(Data("NOPE\u{01}\u{00}".utf8))) { err in
+            XCTAssertEqual(err as? AKDLError, .invalidMagic)
+        }
+        // 2. Versions 0 & 3
+        XCTAssertThrowsError(try AKDLDecoder.decode(Self.buildAKDL(version: 0) { _ in })) { err in
+            XCTAssertEqual(err as? AKDLError, .unsupportedVersion(0))
+        }
+        XCTAssertThrowsError(try AKDLDecoder.decode(Self.buildAKDL(version: 3) { _ in })) { err in
+            XCTAssertEqual(err as? AKDLError, .unsupportedVersion(3))
+        }
+        // 3. Tag 12 (TILE_FILL) in v1
+        let tileInV1 = Self.buildAKDL(version: 1) { d in
+            d.append(1); d.append(0)
+            d.append(2); Self.appendF64(&d, 0); Self.appendF64(&d, 0)
+            d.append(12); d.append(contentsOf: [0, 0, 0, 255])
+            Self.appendF64(&d, 10); Self.appendF64(&d, 0); Self.appendF64(&d, 1); Self.appendF64(&d, 5); Self.appendF64(&d, 5); d.append(0)
+        }
+        XCTAssertThrowsError(try AKDLDecoder.decode(tileInV1)) { err in
+            XCTAssertEqual(err as? AKDLError, .unknownTag(12))
+        }
+        // 4. Truncation & hostile dash count / string length
+        XCTAssertThrowsError(try AKDLDecoder.decode(Data([0x41, 0x4B, 0x44]))) { err in
+            XCTAssertEqual(err as? AKDLError, .truncated)
+        }
+        let hostileDash = Self.buildAKDL(version: 1) { d in
+            d.append(1); d.append(0)
+            d.append(2); Self.appendF64(&d, 0); Self.appendF64(&d, 0)
+            d.append(8); d.append(contentsOf: [0, 0, 0, 255]); Self.appendF64(&d, 1.0); d.append(0); d.append(0)
+            Self.appendU32(&d, 0xFFFF_FFFF)
+        }
+        XCTAssertThrowsError(try AKDLDecoder.decode(hostileDash)) { err in
+            XCTAssertEqual(err as? AKDLError, .truncated)
+        }
+        let hostileString = Self.buildAKDL(version: 1) { d in
+            d.append(9); Self.appendU16(&d, 1); Self.appendF64(&d, 12); d.append(contentsOf: [0, 0, 0, 255])
+            Self.appendF64(&d, 0); Self.appendF64(&d, 0); Self.appendF64(&d, 10); d.append(0)
+            Self.appendU32(&d, 0x7FFF_FFFF)
+        }
+        XCTAssertThrowsError(try AKDLDecoder.decode(hostileString)) { err in
+            XCTAssertEqual(err as? AKDLError, .truncated)
+        }
+        // 5. Invalid UTF-8
+        let badUtf8 = Self.buildAKDL(version: 1) { d in
+            d.append(9); Self.appendU16(&d, 1); Self.appendF64(&d, 12); d.append(contentsOf: [0, 0, 0, 255])
+            Self.appendF64(&d, 0); Self.appendF64(&d, 0); Self.appendF64(&d, 10); d.append(0)
+            Self.appendU32(&d, 2); d.append(contentsOf: [0xFF, 0xFE])
+        }
+        XCTAssertThrowsError(try AKDLDecoder.decode(badUtf8)) { err in
+            XCTAssertEqual(err as? AKDLError, .invalidUtf8)
+        }
+        // 6. Out-of-range enums: image flags > 3 & zigzag > 1
+        let badImageFlags = Self.buildAKDL(version: 1) { d in
+            d.append(10); Self.appendString(&d, "f1")
+            Self.appendF64(&d, 0); Self.appendF64(&d, 0); Self.appendF64(&d, 10); Self.appendF64(&d, 10)
+            Self.appendF64(&d, 0); Self.appendF64(&d, 0); Self.appendF64(&d, 1); Self.appendF64(&d, 1)
+            d.append(4) // invalid flags (> 3)
+        }
+        XCTAssertThrowsError(try AKDLDecoder.decode(badImageFlags)) { err in
+            XCTAssertEqual(err as? AKDLError, .invalidEnumValue(tag: 10, value: 4))
+        }
+        let badZigzag = Self.buildAKDL(version: 2) { d in
+            d.append(1); d.append(0)
+            d.append(2); Self.appendF64(&d, 0); Self.appendF64(&d, 0)
+            d.append(12); d.append(contentsOf: [0, 0, 0, 255])
+            Self.appendF64(&d, 10); Self.appendF64(&d, 0); Self.appendF64(&d, 1); Self.appendF64(&d, 5); Self.appendF64(&d, 5)
+            d.append(2) // invalid zigzag (> 1)
+        }
+        XCTAssertThrowsError(try AKDLDecoder.decode(badZigzag)) { err in
+            XCTAssertEqual(err as? AKDLError, .invalidEnumValue(tag: 12, value: 2))
+        }
+        // 7. Path state machine violations
+        let moveWithoutBegin = Self.buildAKDL(version: 1) { d in
+            d.append(2); Self.appendF64(&d, 0); Self.appendF64(&d, 0)
+        }
+        XCTAssertThrowsError(try AKDLDecoder.decode(moveWithoutBegin)) { err in
+            XCTAssertEqual(err as? AKDLError, .invalidPathState(tag: 2))
+        }
+        let lineBeforeMove = Self.buildAKDL(version: 1) { d in
+            d.append(1); d.append(0)
+            d.append(3); Self.appendF64(&d, 10); Self.appendF64(&d, 10)
+        }
+        XCTAssertThrowsError(try AKDLDecoder.decode(lineBeforeMove)) { err in
+            XCTAssertEqual(err as? AKDLError, .invalidPathState(tag: 3))
+        }
+        let fillAfterTextReset = Self.buildAKDL(version: 1) { d in
+            d.append(1); d.append(0)
+            d.append(2); Self.appendF64(&d, 0); Self.appendF64(&d, 0)
+            d.append(9); Self.appendU16(&d, 1); Self.appendF64(&d, 12); d.append(contentsOf: [0, 0, 0, 255])
+            Self.appendF64(&d, 0); Self.appendF64(&d, 0); Self.appendF64(&d, 10); d.append(0); Self.appendString(&d, "hi")
+            d.append(7); d.append(contentsOf: [0, 0, 0, 255])
+        }
+        XCTAssertThrowsError(try AKDLDecoder.decode(fillAfterTextReset)) { err in
+            XCTAssertEqual(err as? AKDLError, .invalidPathState(tag: 7))
+        }
+        // 8. Non-finite coordinates, negative dimensions & rect overflow
+        let nanMove = Self.buildAKDL(version: 1) { d in
+            d.append(1); d.append(0)
+            d.append(2); Self.appendF64(&d, .nan); Self.appendF64(&d, 0)
+        }
+        XCTAssertThrowsError(try AKDLDecoder.decode(nanMove)) { err in
+            XCTAssertEqual(err as? AKDLError, .nonFiniteValue)
+        }
+        let negStroke = Self.buildAKDL(version: 1) { d in
+            d.append(1); d.append(0)
+            d.append(2); Self.appendF64(&d, 0); Self.appendF64(&d, 0)
+            d.append(8); d.append(contentsOf: [0, 0, 0, 255]); Self.appendF64(&d, -1.0); d.append(0); d.append(0); Self.appendU32(&d, 0); Self.appendF64(&d, 0)
+        }
+        XCTAssertThrowsError(try AKDLDecoder.decode(negStroke)) { err in
+            XCTAssertEqual(err as? AKDLError, .negativeDimension)
+        }
+        let overflowRect = Self.buildAKDL(version: 1) { d in
+            d.append(11); d.append(0)
+            Self.appendF64(&d, Double.greatestFiniteMagnitude); Self.appendF64(&d, 0)
+            Self.appendF64(&d, Double.greatestFiniteMagnitude); Self.appendF64(&d, 10)
+            Self.appendString(&d, "overflow")
+        }
+        XCTAssertThrowsError(try AKDLDecoder.decode(overflowRect)) { err in
+            XCTAssertEqual(err as? AKDLError, .invalidRectangle)
+        }
+        // 9. Tile geometry checks
+        let badTileWidth = Self.buildAKDL(version: 2) { d in
+            d.append(1); d.append(0)
+            d.append(2); Self.appendF64(&d, 0); Self.appendF64(&d, 0)
+            d.append(12); d.append(contentsOf: [0, 0, 0, 255])
+            Self.appendF64(&d, 10); Self.appendF64(&d, 0); Self.appendF64(&d, 12); Self.appendF64(&d, 5); Self.appendF64(&d, 5); d.append(0)
+        }
+        XCTAssertThrowsError(try AKDLDecoder.decode(badTileWidth)) { err in
+            XCTAssertEqual(err as? AKDLError, .invalidTileGeometry)
+        }
     }
 
     // MARK: - AKDL Binary Builder Helper for Rich Synthetic QA Scene
@@ -286,11 +454,8 @@ final class WPCollab2bWhiteboardTests: XCTestCase {
         d.append(contentsOf: utf8)
     }
 
-    private static func makeSyntheticQABoardFrame(isDarkBoard: Bool = false) throws -> BoardFrame {
+    private static func makeSyntheticQABoardFrame() throws -> BoardFrame {
         let patternBytes = try Self.fixtureData("akdl-pattern.v2")
-        let hatchedTextRGBA: [UInt8] = isDarkBoard ? [232, 238, 245, 255] : [15, 23, 42, 255]
-        let hatchedTileRGBA: [UInt8] = isDarkBoard ? [56, 189, 212, 105] : [11, 114, 133, 95]
-        let hatchedStrokeRGBA: [UInt8] = isDarkBoard ? [56, 189, 212, 230] : [11, 114, 133, 255]
 
         // 1. Frame border
         let frameOps = buildAKDL(version: 1) { d in
@@ -303,7 +468,7 @@ final class WPCollab2bWhiteboardTests: XCTestCase {
             d.append(8); d.append(contentsOf: [148, 163, 184, 180]); appendF64(&d, 1.5); d.append(1); d.append(1); appendU32(&d, 2); appendF64(&d, 8); appendF64(&d, 6); appendF64(&d, 0)
         }
 
-        // 2. Hatched teal rectangle (AKDL v2 `TILE_FILL` tag 12 rendered via native clipped `CGPattern`)
+        // 2. Cross-hatched teal rectangle (AKDL v2 `TILE_FILL` tag 12 rendered via native clipped `CGPattern`)
         let hatchedOps = buildAKDL(version: 2) { d in
             d.append(1); d.append(0) // PATH_BEGIN nonzero
             d.append(2); appendF64(&d, 12); appendF64(&d, 0)
@@ -316,19 +481,28 @@ final class WPCollab2bWhiteboardTests: XCTestCase {
             d.append(3); appendF64(&d, 0); appendF64(&d, 12)
             d.append(4); appendF64(&d, 0); appendF64(&d, 0); appendF64(&d, 12); appendF64(&d, 0)
             d.append(6) // CLOSE
-            // Tag 12: TILE_FILL (RGBA, tileSize=14, rotation=-pi/4, strokeWidth=1.5, edgeY=7, middleY=7, zigzag=0)
+            // Tag 12 pass 1: hachure (-45 deg)
             d.append(12)
-            d.append(contentsOf: hatchedTileRGBA)
+            d.append(contentsOf: [11, 114, 133, 85])
             appendF64(&d, 14.0)
             appendF64(&d, -Double.pi / 4.0)
             appendF64(&d, 1.5)
             appendF64(&d, 7.0)
             appendF64(&d, 7.0)
             d.append(0)
+            // Tag 12 pass 2: cross-hatch (+45 deg)
+            d.append(12)
+            d.append(contentsOf: [11, 114, 133, 60])
+            appendF64(&d, 14.0)
+            appendF64(&d, Double.pi / 4.0)
+            appendF64(&d, 1.25)
+            appendF64(&d, 7.0)
+            appendF64(&d, 7.0)
+            d.append(0)
             // Crisp border stroke
-            d.append(8); d.append(contentsOf: hatchedStrokeRGBA); appendF64(&d, 2.0); d.append(1); d.append(1); appendU32(&d, 0); appendF64(&d, 0)
+            d.append(8); d.append(contentsOf: [11, 114, 133, 255]); appendF64(&d, 2.0); d.append(1); d.append(1); appendU32(&d, 0); appendF64(&d, 0)
             // Label
-            d.append(9); appendU16(&d, 1); appendF64(&d, 17); d.append(contentsOf: hatchedTextRGBA); appendF64(&d, 12); appendF64(&d, 66); appendF64(&d, 196); d.append(1); appendString(&d, "Yjs CRDT Scene")
+            d.append(9); appendU16(&d, 1); appendF64(&d, 17); d.append(contentsOf: [15, 23, 42, 255]); appendF64(&d, 12); appendF64(&d, 66); appendF64(&d, 196); d.append(1); appendString(&d, "Yjs CRDT Scene")
         }
         let hatchedRect = BoardDrawItem(
             id: "hatched-card",
@@ -345,6 +519,46 @@ final class WPCollab2bWhiteboardTests: XCTestCase {
             ops: hatchedOps
         )
         _ = patternBytes
+
+        // 2b. Zigzag-filled amber badge (`TILE_FILL` tag 12 with `zigzag = 1`)
+        let zigzagOps = buildAKDL(version: 2) { d in
+            d.append(1); d.append(0)
+            d.append(2); appendF64(&d, 10); appendF64(&d, 0)
+            d.append(3); appendF64(&d, 190); appendF64(&d, 0)
+            d.append(4); appendF64(&d, 200); appendF64(&d, 0); appendF64(&d, 200); appendF64(&d, 10)
+            d.append(3); appendF64(&d, 200); appendF64(&d, 66)
+            d.append(4); appendF64(&d, 200); appendF64(&d, 76); appendF64(&d, 190); appendF64(&d, 76)
+            d.append(3); appendF64(&d, 10); appendF64(&d, 76)
+            d.append(4); appendF64(&d, 0); appendF64(&d, 76); appendF64(&d, 0); appendF64(&d, 66)
+            d.append(3); appendF64(&d, 0); appendF64(&d, 10)
+            d.append(4); appendF64(&d, 0); appendF64(&d, 0); appendF64(&d, 10); appendF64(&d, 0)
+            d.append(6)
+            // Tag 12: zigzag=1 tile fill
+            d.append(12)
+            d.append(contentsOf: [217, 119, 6, 95])
+            appendF64(&d, 14.0)
+            appendF64(&d, -0.35)
+            appendF64(&d, 1.5)
+            appendF64(&d, 4.0)
+            appendF64(&d, 11.0)
+            d.append(1) // zigzag = 1
+            d.append(8); d.append(contentsOf: [180, 83, 9, 255]); appendF64(&d, 1.8); d.append(1); d.append(1); appendU32(&d, 0); appendF64(&d, 0)
+            d.append(9); appendU16(&d, 2); appendF64(&d, 13); d.append(contentsOf: [15, 23, 42, 255]); appendF64(&d, 10); appendF64(&d, 43); appendF64(&d, 180); d.append(1); appendString(&d, "Zigzag Pattern v2")
+        }
+        let zigzagCard = BoardDrawItem(
+            id: "zigzag-card",
+            epoch: 1,
+            x: 420,
+            y: 310,
+            width: 200,
+            height: 76,
+            angle: 0,
+            bounds: BoardRect(x: 420, y: 310, width: 200, height: 76),
+            opacity: 1.0,
+            clip: nil,
+            layer: .base,
+            ops: zigzagOps
+        )
 
         // 3. Arrow connecting hatched card -> ellipse node
         let arrowOps = buildAKDL(version: 1) { d in
@@ -390,6 +604,7 @@ final class WPCollab2bWhiteboardTests: XCTestCase {
             BoardDrawItem(id: "arrow-1", epoch: 1, x: 268, y: 100, width: 144, height: 40, angle: 0, bounds: BoardRect(x: 268, y: 100, width: 144, height: 40), opacity: 1, clip: nil, layer: .base, ops: arrowOps),
             BoardDrawItem(id: "node-1", epoch: 1, x: 420, y: 60, width: 220, height: 120, angle: 0, bounds: BoardRect(x: 420, y: 60, width: 220, height: 120), opacity: 1, clip: nil, layer: .base, ops: nodeOps),
             BoardDrawItem(id: "embed-1", epoch: 1, x: 40, y: 240, width: 260, height: 110, angle: 0, bounds: BoardRect(x: 40, y: 240, width: 260, height: 110), opacity: 1, clip: nil, layer: .base, ops: embedOps),
+            zigzagCard,
         ]
 
         let frameInfo = BoardFrameInfo(id: "frame-1", name: "System Architecture", x: 0, y: 0, width: 680, height: 420)
@@ -399,7 +614,7 @@ final class WPCollab2bWhiteboardTests: XCTestCase {
             upserts: items,
             removes: [],
             order: items.map(\.id),
-            backgroundColor: isDarkBoard ? "#181A1F" : "#ffffff",
+            backgroundColor: "#ffffff",
             sceneBounds: BoardRect(x: -20, y: -30, width: 720, height: 470),
             frames: [frameInfo],
             overlay: BoardOverlay(
@@ -433,8 +648,8 @@ final class WPCollab2bWhiteboardTests: XCTestCase {
         let fm = FileManager.default
         try fm.createDirectory(atPath: outDir, withIntermediateDirectories: true)
 
-        let lightFrame = try Self.makeSyntheticQABoardFrame(isDarkBoard: false)
-        let darkFrame = try Self.makeSyntheticQABoardFrame(isDarkBoard: true)
+        // Render the SAME light-authored board under BOTH Light and Dark window chrome (matching client-web & Android).
+        let boardFrame = try Self.makeSyntheticQABoardFrame()
         let liveStatus = CollabStatus(
             phase: .live,
             save: .saved,
@@ -491,33 +706,31 @@ final class WPCollab2bWhiteboardTests: XCTestCase {
             try png.write(to: URL(fileURLWithPath: outDir).appendingPathComponent(filename))
         }
 
-        // Desktop Light & Dark
-        let desktopLightSession = makeSession(frame: lightFrame, viewport: CGSize(width: 1080, height: 668))
+        // Desktop Light & Dark (same light-authored board under Light vs Dark chrome & HUD)
+        let desktopSession = makeSession(frame: boardFrame, viewport: CGSize(width: 1080, height: 668))
         try renderPNG(
-            WhiteboardWindowView(session: desktopLightSession, isCompactPhone: false).preferredColorScheme(.light),
+            WhiteboardWindowView(session: desktopSession, isCompactPhone: false).preferredColorScheme(.light),
             size: CGSize(width: 1080, height: 720),
             appearance: .aqua,
             filename: "01-whiteboard-desktop-light.png"
         )
-        let desktopDarkSession = makeSession(frame: darkFrame, viewport: CGSize(width: 1080, height: 668))
         try renderPNG(
-            WhiteboardWindowView(session: desktopDarkSession, isCompactPhone: false).preferredColorScheme(.dark),
+            WhiteboardWindowView(session: desktopSession, isCompactPhone: false).preferredColorScheme(.dark),
             size: CGSize(width: 1080, height: 720),
             appearance: .darkAqua,
             filename: "01-whiteboard-desktop-dark.png"
         )
 
         // Compact Phone Light & Dark
-        let phoneLightSession = makeSession(frame: lightFrame, viewport: CGSize(width: 393, height: 740))
+        let phoneSession = makeSession(frame: boardFrame, viewport: CGSize(width: 393, height: 740))
         try renderPNG(
-            WhiteboardWindowView(session: phoneLightSession, isCompactPhone: true).preferredColorScheme(.light),
+            WhiteboardWindowView(session: phoneSession, isCompactPhone: true).preferredColorScheme(.light),
             size: CGSize(width: 393, height: 852),
             appearance: .aqua,
             filename: "02-whiteboard-phone-light.png"
         )
-        let phoneDarkSession = makeSession(frame: darkFrame, viewport: CGSize(width: 393, height: 740))
         try renderPNG(
-            WhiteboardWindowView(session: phoneDarkSession, isCompactPhone: true).preferredColorScheme(.dark),
+            WhiteboardWindowView(session: phoneSession, isCompactPhone: true).preferredColorScheme(.dark),
             size: CGSize(width: 393, height: 852),
             appearance: .darkAqua,
             filename: "02-whiteboard-phone-dark.png"

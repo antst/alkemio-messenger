@@ -82,6 +82,7 @@ public final class WhiteboardDocumentSession {
     @ObservationIgnored private var viewportThrottleTask: Task<Void, Never>?
     @ObservationIgnored private var pendingViewportRect: BoardRect?
     @ObservationIgnored private var lastViewportSentAt: Date = .distantPast
+    @ObservationIgnored private var lastPointerSentAt: Date = .distantPast
     @ObservationIgnored private var inFlightAssetRequests: Set<String> = []
     @ObservationIgnored private var lastViewportSize: CGSize = CGSize(width: 900, height: 640)
 
@@ -137,7 +138,8 @@ public final class WhiteboardDocumentSession {
         let raw = info?.card.url ?? fallbackUrl
         guard let raw, let url = URL(string: raw),
               let scheme = url.scheme?.lowercased(),
-              scheme == "https" || scheme == "http"
+              scheme == "https" || scheme == "http",
+              let host = url.host, !host.isEmpty
         else { return nil }
         return url
     }
@@ -247,12 +249,14 @@ public final class WhiteboardDocumentSession {
         frames = frame.frames
         overlay = frame.overlay
 
-        // Clear follow banner if followed user disconnected
+        // Clear follow & show Follow Ended notice if followed user disconnected
         if let fid = followedClientId,
            let cursors = frame.overlay?.cursors,
            !cursors.contains(where: { $0.clientId == fid })
         {
             followedClientId = nil
+            try? ffiSession?.follow(id: nil)
+            showTransientToast(ClarityStrings.boardFollowEnded)
         }
 
         if let req = frame.cameraRequest {
@@ -359,6 +363,9 @@ public final class WhiteboardDocumentSession {
     }
 
     public func fitToScene(viewportSize: CGSize? = nil) {
+        if followedClientId != nil {
+            stopFollowing()
+        }
         let size = viewportSize ?? lastViewportSize
         if let bounds = sceneBounds, bounds.width > 0, bounds.height > 0 {
             fitCamera(to: bounds, viewportSize: size)
@@ -368,6 +375,9 @@ public final class WhiteboardDocumentSession {
     }
 
     public func fitToFrame(_ frame: BoardFrameInfo, viewportSize: CGSize? = nil) {
+        if followedClientId != nil {
+            stopFollowing()
+        }
         let size = viewportSize ?? lastViewportSize
         activeFrameIndex = frames.firstIndex(where: { $0.id == frame.id })
         fitCamera(
@@ -406,6 +416,9 @@ public final class WhiteboardDocumentSession {
     }
 
     public func resetZoom(viewportSize: CGSize? = nil) {
+        if followedClientId != nil {
+            stopFollowing()
+        }
         let size = viewportSize ?? lastViewportSize
         let center = CGPoint(x: size.width * 0.5, y: size.height * 0.5)
         let sceneCenter = camera.viewToScene(center)
@@ -471,7 +484,24 @@ public final class WhiteboardDocumentSession {
     }
 
     public func updatePointer(scenePoint: BoardPoint?) {
-        try? ffiSession?.setPointer(point: scenePoint, button: .up, tool: .pointer)
+        if let scenePoint {
+            let now = Date()
+            guard now.timeIntervalSince(lastPointerSentAt) >= 0.05 else { return }
+            lastPointerSentAt = now
+            try? ffiSession?.setPointer(point: scenePoint, button: .up, tool: .pointer)
+        } else {
+            lastPointerSentAt = .distantPast
+            try? ffiSession?.setPointer(point: nil, button: .up, tool: .pointer)
+        }
+    }
+
+    private func showTransientToast(_ message: String) {
+        toastMessage = message
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 3_500_000_000)
+            guard let self, self.toastMessage == message else { return }
+            self.toastMessage = nil
+        }
     }
 
     public func exportSvg(frameId: String? = nil) -> String? {

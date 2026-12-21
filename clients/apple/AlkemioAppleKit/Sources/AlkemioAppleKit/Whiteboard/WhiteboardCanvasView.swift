@@ -116,15 +116,14 @@ public struct WhiteboardCanvasView: View {
                     Text(reaction.emoji)
                         .font(.system(size: 26))
                     if !reaction.senderName.isEmpty {
+                        let bg = MemoFlowRenderer.color(fromHex: reaction.color, isDark: colorScheme == .dark)
+                        let ink = Self.contrastingInk(forHex: reaction.color, isDark: colorScheme == .dark)
                         Text(reaction.senderName)
                             .font(.system(size: 10, weight: .semibold))
-                            .foregroundStyle(.white)
+                            .foregroundStyle(ink)
                             .padding(.horizontal, 6)
                             .padding(.vertical, 2)
-                            .background(
-                                MemoFlowRenderer.color(fromHex: reaction.color, isDark: colorScheme == .dark),
-                                in: Capsule(style: .circular)
-                            )
+                            .background(bg, in: Capsule(style: .circular))
                     }
                 }
                 .position(x: pt.x, y: pt.y - 24)
@@ -185,9 +184,10 @@ public struct WhiteboardCanvasView: View {
             .frame(width: 12, height: 15)
 
             if !cursor.displayName.isEmpty {
+                let ink = Self.contrastingInk(forHex: cursor.color, isDark: colorScheme == .dark)
                 Text(cursor.displayName)
                     .font(.system(size: 10.5, weight: .semibold))
-                    .foregroundStyle(.white)
+                    .foregroundStyle(ink)
                     .lineLimit(1)
                     .padding(.horizontal, 6)
                     .padding(.vertical, 2)
@@ -195,6 +195,35 @@ public struct WhiteboardCanvasView: View {
                     .offset(y: 7)
             }
         }
+    }
+
+    /// Selects dark or white ink based on higher WCAG 2.1 contrast ratio against the pill background.
+    static func contrastingInk(forHex raw: String, isDark: Bool) -> Color {
+        let color = MemoFlowRenderer.color(fromHex: raw, isDark: isDark)
+        #if os(macOS)
+        let resolved = NSColor(color).usingColorSpace(.sRGB)
+        let r = Double(resolved?.redComponent ?? 0.04)
+        let g = Double(resolved?.greenComponent ?? 0.45)
+        let b = Double(resolved?.blueComponent ?? 0.52)
+        #else
+        var rF: CGFloat = 0.04
+        var gF: CGFloat = 0.45
+        var bF: CGFloat = 0.52
+        var aF: CGFloat = 1.0
+        UIColor(color).getRed(&rF, green: &gF, blue: &bF, alpha: &aF)
+        let r = Double(rF)
+        let g = Double(gF)
+        let b = Double(bF)
+        #endif
+        func linearize(_ c: Double) -> Double {
+            c <= 0.04045 ? c / 12.92 : pow((c + 0.055) / 1.055, 2.4)
+        }
+        let lum = 0.2126 * linearize(r) + 0.7152 * linearize(g) + 0.0722 * linearize(b)
+        let contrastWithWhite = (1.0 + 0.05) / (lum + 0.05)
+        let contrastWithDark = (lum + 0.05) / (0.015 + 0.05) // #0F172A relative luminance ~0.015
+        return contrastWithDark > contrastWithWhite
+            ? Color(red: 15.0 / 255.0, green: 23.0 / 255.0, blue: 42.0 / 255.0)
+            : .white
     }
 
     public static func formatTimer(_ remainingSeconds: UInt32) -> String {
@@ -229,6 +258,7 @@ public struct WhiteboardCanvasView: View {
         ctx.scaleBy(x: cam.zoom, y: cam.zoom)
 
         // Render base layer first, then lifted layer in retained z-order, culling off-screen bounds.
+        let canvasIsDark = AKDLRenderer.isDarkBackground(fromHex: session.backgroundColor, fallbackIsDark: isDark)
         for targetLayer in [BoardLayer.base, BoardLayer.lifted] {
             for id in session.itemOrder {
                 guard let item = session.itemsById[id], item.layer == targetLayer else { continue }
@@ -237,7 +267,7 @@ public struct WhiteboardCanvasView: View {
                     continue
                 }
                 guard let decoded = session.decodedOpsById[id], !decoded.ops.isEmpty else { continue }
-                AKDLRenderer.renderItem(item, ops: decoded.ops, in: ctx, images: session.imagesByFileId, isDark: isDark)
+                AKDLRenderer.renderItem(item, ops: decoded.ops, in: ctx, images: session.imagesByFileId, isDark: canvasIsDark)
             }
         }
     }

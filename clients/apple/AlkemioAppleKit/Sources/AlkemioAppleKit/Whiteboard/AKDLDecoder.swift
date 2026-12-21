@@ -17,6 +17,11 @@ public enum AKDLError: Error, Equatable, Sendable {
     case unknownTag(UInt8)
     case invalidUtf8
     case invalidEnumValue(tag: UInt8, value: UInt8)
+    case invalidPathState(tag: UInt8)
+    case nonFiniteValue
+    case negativeDimension
+    case invalidRectangle
+    case invalidTileGeometry
 }
 
 public struct AKDLColor: Equatable, Sendable {
@@ -180,6 +185,8 @@ public enum AKDLDecoder {
         }
 
         var ops: [AKDLOp] = []
+        var hasOpenPath = false
+        var hasCurrentPoint = false
         while !cursor.isAtEnd {
             let tag = try cursor.readU8()
             switch tag {
@@ -188,22 +195,29 @@ public enum AKDLDecoder {
                 guard let rule = AKDLFillRule(rawValue: raw) else {
                     throw AKDLError.invalidEnumValue(tag: tag, value: raw)
                 }
+                hasOpenPath = true
+                hasCurrentPoint = false
                 ops.append(.pathBegin(fillRule: rule))
             case 2: // MOVE
+                guard hasOpenPath else { throw AKDLError.invalidPathState(tag: tag) }
                 let x = try cursor.readF64LE()
                 let y = try cursor.readF64LE()
+                hasCurrentPoint = true
                 ops.append(.move(x: x, y: y))
             case 3: // LINE
+                guard hasCurrentPoint else { throw AKDLError.invalidPathState(tag: tag) }
                 let x = try cursor.readF64LE()
                 let y = try cursor.readF64LE()
                 ops.append(.line(x: x, y: y))
             case 4: // QUAD
+                guard hasCurrentPoint else { throw AKDLError.invalidPathState(tag: tag) }
                 let cx = try cursor.readF64LE()
                 let cy = try cursor.readF64LE()
                 let x = try cursor.readF64LE()
                 let y = try cursor.readF64LE()
                 ops.append(.quad(cx: cx, cy: cy, x: x, y: y))
             case 5: // CUBIC
+                guard hasCurrentPoint else { throw AKDLError.invalidPathState(tag: tag) }
                 let c1x = try cursor.readF64LE()
                 let c1y = try cursor.readF64LE()
                 let c2x = try cursor.readF64LE()
@@ -212,13 +226,16 @@ public enum AKDLDecoder {
                 let y = try cursor.readF64LE()
                 ops.append(.cubic(c1x: c1x, c1y: c1y, c2x: c2x, c2y: c2y, x: x, y: y))
             case 6: // CLOSE
+                guard hasCurrentPoint else { throw AKDLError.invalidPathState(tag: tag) }
                 ops.append(.close)
             case 7: // FILL
+                guard hasCurrentPoint else { throw AKDLError.invalidPathState(tag: tag) }
                 let color = try cursor.readColor()
                 ops.append(.fill(color: color))
             case 8: // STROKE
+                guard hasCurrentPoint else { throw AKDLError.invalidPathState(tag: tag) }
                 let color = try cursor.readColor()
-                let width = try cursor.readF64LE()
+                let width = try cursor.readNonNegativeF64LE()
                 let capRaw = try cursor.readU8()
                 guard let cap = AKDLLineCap(rawValue: capRaw) else {
                     throw AKDLError.invalidEnumValue(tag: tag, value: capRaw)
@@ -228,10 +245,13 @@ public enum AKDLDecoder {
                     throw AKDLError.invalidEnumValue(tag: tag, value: joinRaw)
                 }
                 let dashCount = Int(try cursor.readU32LE())
+                guard dashCount <= cursor.remainingBytes / 8 else {
+                    throw AKDLError.truncated
+                }
                 var dashes: [Double] = []
-                dashes.reserveCapacity(min(dashCount, 64))
+                dashes.reserveCapacity(dashCount)
                 for _ in 0..<dashCount {
-                    dashes.append(try cursor.readF64LE())
+                    dashes.append(try cursor.readNonNegativeF64LE())
                 }
                 let dashPhase = try cursor.readF64LE()
                 ops.append(.stroke(
@@ -244,16 +264,18 @@ public enum AKDLDecoder {
                 ))
             case 9: // TEXT_LINE
                 let fontId = try cursor.readU16LE()
-                let size = try cursor.readF64LE()
+                let size = try cursor.readNonNegativeF64LE()
                 let color = try cursor.readColor()
                 let x = try cursor.readF64LE()
                 let baselineY = try cursor.readF64LE()
-                let width = try cursor.readF64LE()
+                let width = try cursor.readNonNegativeF64LE()
                 let alignRaw = try cursor.readU8()
                 guard let align = AKDLTextAlign(rawValue: alignRaw) else {
                     throw AKDLError.invalidEnumValue(tag: tag, value: alignRaw)
                 }
                 let text = try cursor.readString()
+                hasOpenPath = false
+                hasCurrentPoint = false
                 ops.append(.textLine(
                     fontId: fontId,
                     size: size,
@@ -269,6 +291,11 @@ public enum AKDLDecoder {
                 let dest = try cursor.readRect()
                 let srcCrop = try cursor.readRect()
                 let flags = try cursor.readU8()
+                guard flags <= 3 else {
+                    throw AKDLError.invalidEnumValue(tag: tag, value: flags)
+                }
+                hasOpenPath = false
+                hasCurrentPoint = false
                 ops.append(.image(
                     fileId: fileId,
                     dest: dest,
@@ -283,18 +310,32 @@ public enum AKDLDecoder {
                 }
                 let rect = try cursor.readRect()
                 let label = try cursor.readString()
+                hasOpenPath = false
+                hasCurrentPoint = false
                 ops.append(.placeholder(kind: kind, rect: rect, label: label))
             case 12: // TILE_FILL (v2)
                 guard version >= 2 else {
                     throw AKDLError.unknownTag(tag)
                 }
+                guard hasCurrentPoint else { throw AKDLError.invalidPathState(tag: tag) }
                 let color = try cursor.readColor()
                 let tileSize = try cursor.readF64LE()
                 let rotation = try cursor.readF64LE()
                 let strokeWidth = try cursor.readF64LE()
                 let edgeY = try cursor.readF64LE()
                 let middleY = try cursor.readF64LE()
-                let zigzag = (try cursor.readU8()) != 0
+                let zigzagRaw = try cursor.readU8()
+                guard zigzagRaw <= 1 else {
+                    throw AKDLError.invalidEnumValue(tag: tag, value: zigzagRaw)
+                }
+                guard tileSize > 0.0,
+                      strokeWidth > 0.0,
+                      strokeWidth <= tileSize,
+                      edgeY >= 0.0, edgeY <= tileSize,
+                      middleY >= 0.0, middleY <= tileSize
+                else {
+                    throw AKDLError.invalidTileGeometry
+                }
                 ops.append(.tileFill(
                     color: color,
                     tileSize: tileSize,
@@ -302,7 +343,7 @@ public enum AKDLDecoder {
                     strokeWidth: strokeWidth,
                     edgeY: edgeY,
                     middleY: middleY,
-                    zigzag: zigzag
+                    zigzag: zigzagRaw != 0
                 ))
             default:
                 throw AKDLError.unknownTag(tag)
@@ -320,6 +361,7 @@ public enum AKDLDecoder {
         }
 
         var isAtEnd: Bool { offset >= bytes.count }
+        var remainingBytes: Int { max(0, bytes.count - offset) }
 
         mutating func readU8() throws -> UInt8 {
             guard offset + 1 <= bytes.count else { throw AKDLError.truncated }
@@ -351,7 +393,15 @@ public enum AKDLDecoder {
                 bits |= UInt64(bytes[offset + i]) << (i * 8)
             }
             offset += 8
-            return Double(bitPattern: bits)
+            let value = Double(bitPattern: bits)
+            guard value.isFinite else { throw AKDLError.nonFiniteValue }
+            return value
+        }
+
+        mutating func readNonNegativeF64LE() throws -> Double {
+            let value = try readF64LE()
+            guard value >= 0.0 else { throw AKDLError.negativeDimension }
+            return value
         }
 
         mutating func readColor() throws -> AKDLColor {
@@ -365,8 +415,11 @@ public enum AKDLDecoder {
         mutating func readRect() throws -> AKDLRect {
             let x = try readF64LE()
             let y = try readF64LE()
-            let w = try readF64LE()
-            let h = try readF64LE()
+            let w = try readNonNegativeF64LE()
+            let h = try readNonNegativeF64LE()
+            guard (x + w).isFinite, (y + h).isFinite else {
+                throw AKDLError.invalidRectangle
+            }
             return AKDLRect(x: x, y: y, width: w, height: h)
         }
 
@@ -578,7 +631,8 @@ public enum AKDLRenderer {
             let info = Unmanaged<TileFillInfo>.fromOpaque(infoPtr).takeUnretainedValue()
             ctx.setStrokeColor(info.color)
             ctx.setLineWidth(max(0.5, info.strokeWidth))
-            ctx.setLineCap(.round)
+            // Use `.butt` line caps so semi-transparent tile strokes never double-paint a dot at cell seams.
+            ctx.setLineCap(.butt)
             ctx.setLineJoin(.round)
             ctx.beginPath()
             ctx.move(to: CGPoint(x: 0, y: info.edgeY))
@@ -824,5 +878,13 @@ public enum AKDLRenderer {
         return fallbackIsDark
             ? AKDLColor(r: 24, g: 26, b: 31, a: 255).cgColor
             : AKDLColor(r: 255, g: 255, b: 255, a: 255).cgColor
+    }
+
+    /// Returns true if the resolved canvas background color is perceptually dark.
+    public static func isDarkBackground(fromHex raw: String, fallbackIsDark: Bool) -> Bool {
+        let color = cgColor(fromHex: raw, fallbackIsDark: fallbackIsDark)
+        guard let comps = color.components, comps.count >= 3 else { return fallbackIsDark }
+        let lum = 0.2126 * comps[0] + 0.7152 * comps[1] + 0.0722 * comps[2]
+        return lum < 0.45
     }
 }

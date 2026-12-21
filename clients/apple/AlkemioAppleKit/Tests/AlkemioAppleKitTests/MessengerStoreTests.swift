@@ -191,24 +191,28 @@ private final class MockAlkemioClient: AlkemioClientProtocol, @unchecked Sendabl
         if !includeArchived, filter == .all, let err = cachedConversationsUnfilteredNonArchivedError {
             throw err
         }
-        return rooms.filter { room in
-            if !includeArchived && room.isArchived { return false }
-            switch filter {
-            case .all: return true
-            case .unread: return room.unreadCount > 0 || room.isMarkedUnread
-            case .direct: return room.kind == .direct
-            case .groups: return room.kind == .group
-            case .folder(let folderId): return room.folderIds.contains(folderId)
+        return stateLock.withLock {
+            rooms.filter { room in
+                if !includeArchived && room.isArchived { return false }
+                switch filter {
+                case .all: return true
+                case .unread: return room.unreadCount > 0 || room.isMarkedUnread
+                case .direct: return room.kind == .direct
+                case .groups: return room.kind == .group
+                case .folder(let folderId): return room.folderIds.contains(folderId)
+                }
             }
         }
     }
     var customFolders: [FfiChatFolderSummary] = []
     func badgeSummary() throws -> FfiBadgeSummary {
-        let unmuted = rooms.filter { !$0.isArchived && !$0.isMuted }
-        let unreadChats = UInt32(unmuted.filter { $0.unreadCount > 0 || $0.isMarkedUnread }.count)
-        let unreadMessages = unmuted.reduce(0) { $0 + $1.unreadCount }
-        let mentions = unmuted.reduce(0) { $0 + $1.highlightCount }
-        return FfiBadgeSummary(unreadChats: unreadChats, unreadMessages: unreadMessages, mentions: mentions)
+        stateLock.withLock {
+            let unmuted = rooms.filter { !$0.isArchived && !$0.isMuted }
+            let unreadChats = UInt32(unmuted.filter { $0.unreadCount > 0 || $0.isMarkedUnread }.count)
+            let unreadMessages = unmuted.reduce(0) { $0 + $1.unreadCount }
+            let mentions = unmuted.reduce(0) { $0 + $1.highlightCount }
+            return FfiBadgeSummary(unreadChats: unreadChats, unreadMessages: unreadMessages, mentions: mentions)
+        }
     }
     func listChatFolders() throws -> [FfiChatFolderSummary] {
         customFolders
@@ -243,13 +247,15 @@ private final class MockAlkemioClient: AlkemioClientProtocol, @unchecked Sendabl
     }
     func reorderChatFolders(orderedFolderIds: [String]) async throws {}
     func setChatFolderMembership(folderId: String, roomUuid: String, isMember: Bool) async throws {
-        if let idx = rooms.firstIndex(where: { $0.id == roomUuid }) {
-            if isMember {
-                if !rooms[idx].folderIds.contains(folderId) {
-                    rooms[idx].folderIds.append(folderId)
+        stateLock.withLock {
+            if let idx = rooms.firstIndex(where: { $0.id == roomUuid }) {
+                if isMember {
+                    if !rooms[idx].folderIds.contains(folderId) {
+                        rooms[idx].folderIds.append(folderId)
+                    }
+                } else {
+                    rooms[idx].folderIds.removeAll { $0 == folderId }
                 }
-            } else {
-                rooms[idx].folderIds.removeAll { $0 == folderId }
             }
         }
     }
