@@ -544,6 +544,8 @@ private final class MacWhiteboardNSView: NSView {
         self.session = session
         self.isDark = isDark
         super.init(frame: .zero)
+        // Redraw cleanly during live window resize so Core Graphics content never stretches.
+        layerContentsRedrawPolicy = .duringViewResize
         appResignObserver = NotificationCenter.default.addObserver(
             forName: NSApplication.didResignActiveNotification,
             object: nil,
@@ -836,6 +838,8 @@ private final class IOSWhiteboardUIView: UIView {
         super.init(frame: .zero)
         isOpaque = true
         isMultipleTouchEnabled = true
+        // Redraw cleanly on rotation / Split View resize instead of UIKit's default `.scaleToFill` bitmap stretch.
+        contentMode = .redraw
 
         let directOnly: [NSNumber] = [NSNumber(value: UITouch.TouchType.direct.rawValue)]
         let pan = UIPanGestureRecognizer(target: self, action: #selector(handlePan(_:)))
@@ -857,6 +861,11 @@ private final class IOSWhiteboardUIView: UIView {
 
     @available(*, unavailable)
     required init?(coder: NSCoder) { fatalError() }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        setNeedsDisplay()
+    }
 
     override func draw(_ rect: CGRect) {
         guard let ctx = UIGraphicsGetCurrentContext() else { return }
