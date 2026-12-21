@@ -4659,6 +4659,7 @@ class AlkemioStore(
             return
         }
 
+        val gw = currentClient() ?: return
         val initialState = ActiveBoardState(
             documentId = cleanId,
             title = title?.takeIf { it.isNotBlank() } ?: ClarityStrings.docKindWhiteboard,
@@ -4673,7 +4674,6 @@ class AlkemioStore(
             )
         }
 
-        val gw = currentClient() ?: return
         val epoch = sessionEpoch.get()
         val openToken = docOpenSeq.incrementAndGet()
         boardOpenTokens[cleanId] = openToken

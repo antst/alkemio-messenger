@@ -38,7 +38,9 @@ import io.alkem.messenger.design.ClarityStrings
 import io.alkem.messenger.design.ClarityTheme
 import io.alkem.messenger.ui.timeline.LocalImageDecodePolicy
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.withContext
+import java.util.Collections
 import uniffi.alkemio_ffi.BoardDrawItem
 import uniffi.alkemio_ffi.BoardFrameInfo
 import uniffi.alkemio_ffi.BoardLayer
@@ -193,34 +195,73 @@ fun WhiteboardCanvas(
     val latestCamera by rememberUpdatedState(camera)
     val latestSceneBounds by rememberUpdatedState(sceneBounds)
     val latestOnCameraChange by rememberUpdatedState(onCameraChange)
+    val latestResolvedPaths by rememberUpdatedState(resolvedAssetPaths)
 
     val decodedCache = remember { LruCache<DecodedItemKey, List<AkdlOp>>(2048) }
     val tileCache = remember { LruCache<TilePatternKey, CachedTileShader>(64) }
     val assetBitmapCache = remember {
-        object : LruCache<String, Bitmap>(32 * 1024) { // 32 MiB bounded image cache
+        // Standard Android LruCache heap-fraction sizing (1/8 of JVM maxMemory in KiB)
+        val cacheSizeKb = ((Runtime.getRuntime().maxMemory() / 1024L) / 8L)
+            .toInt()
+            .coerceIn(4 * 1024, 128 * 1024)
+        object : LruCache<String, Bitmap>(cacheSizeKb) {
             override fun sizeOf(key: String, value: Bitmap): Int =
                 (value.allocationByteCount / 1024).coerceAtLeast(1)
         }
     }
     var assetBitmapVersion by remember { mutableIntStateOf(0) }
+    val pendingDecodeIds = remember { Collections.synchronizedSet(LinkedHashSet<String>()) }
+    val failedDecodePaths = remember { Collections.synchronizedMap(HashMap<String, String>()) }
+    val decodeTrigger = remember { Channel<Unit>(Channel.CONFLATED) }
 
-    // Decode newly resolved board image assets off-main-thread (synchronous in Robolectric QA tests)
+    // Enqueue newly resolved board image assets for off-main-thread decode
     LaunchedEffect(resolvedAssetPaths) {
-        var changed = false
-        for ((fileId, path) in resolvedAssetPaths) {
-            if (assetBitmapCache.get(fileId) != null) continue
-            val bmp = if (LocalImageDecodePolicy.allowSynchronousDecodeForTests) {
-                decodeBoardBitmapBounded(path)
-            } else {
-                withContext(Dispatchers.IO) { decodeBoardBitmapBounded(path) }
-            }
-            if (bmp != null) {
-                assetBitmapCache.put(fileId, bmp)
-                changed = true
+        var queued = false
+        for (fileId in resolvedAssetPaths.keys) {
+            if (assetBitmapCache.get(fileId) == null && pendingDecodeIds.add(fileId)) {
+                queued = true
             }
         }
-        if (changed) {
-            assetBitmapVersion += 1
+        if (queued) {
+            decodeTrigger.trySend(Unit)
+        }
+    }
+
+    // Single background decode worker handling both initial loads and evicted visible image re-decodes
+    LaunchedEffect(Unit) {
+        for (signal in decodeTrigger) {
+            if (signal == Unit) {
+                while (true) {
+                    val batch = synchronized(pendingDecodeIds) {
+                        if (pendingDecodeIds.isEmpty()) {
+                            emptyList()
+                        } else {
+                            pendingDecodeIds.toList().also { pendingDecodeIds.clear() }
+                        }
+                    }
+                    if (batch.isEmpty()) break
+                    var decodedAny = false
+                    for (fileId in batch) {
+                        val path = latestResolvedPaths[fileId] ?: continue
+                        if (assetBitmapCache.get(fileId) != null) continue
+                        if (failedDecodePaths[fileId] == path) continue
+                        val bmp = if (LocalImageDecodePolicy.allowSynchronousDecodeForTests) {
+                            decodeBoardBitmapBounded(path)
+                        } else {
+                            withContext(Dispatchers.IO) { decodeBoardBitmapBounded(path) }
+                        }
+                        if (bmp != null) {
+                            assetBitmapCache.put(fileId, bmp)
+                            decodedAny = true
+                        } else {
+                            failedDecodePaths[fileId] = path
+                        }
+                    }
+                    if (decodedAny) {
+                        assetBitmapVersion += 1
+                    }
+                }
+            }
         }
     }
 
@@ -295,6 +336,15 @@ fun WhiteboardCanvas(
                         frames = frames,
                         overlay = overlay,
                         bitmaps = assetBitmapCache,
+                        onImageCacheMiss = { fileId ->
+                            val path = latestResolvedPaths[fileId]
+                            if (path != null &&
+                                failedDecodePaths[fileId] != path &&
+                                pendingDecodeIds.add(fileId)
+                            ) {
+                                decodeTrigger.trySend(Unit)
+                            }
+                        },
                         reactions = reactions,
                         surfaceRaisedArgb = surfaceRaisedArgb,
                         separatorArgb = separatorArgb,
@@ -338,6 +388,7 @@ private class BoardNativeRenderer(
         frames: List<BoardFrameInfo>,
         overlay: BoardOverlay?,
         bitmaps: LruCache<String, Bitmap>,
+        onImageCacheMiss: (String) -> Unit,
         reactions: List<BoardFloatingReaction>,
         surfaceRaisedArgb: Int,
         separatorArgb: Int,
@@ -378,6 +429,7 @@ private class BoardNativeRenderer(
                     item = item,
                     cameraZoom = camera.zoom,
                     bitmaps = bitmaps,
+                    onImageCacheMiss = onImageCacheMiss,
                     surfaceRaisedArgb = placeholderBgArgb,
                     separatorArgb = placeholderBorderArgb,
                     textSecondaryArgb = placeholderTextArgb,
@@ -470,6 +522,7 @@ private class BoardNativeRenderer(
         item: BoardDrawItem,
         cameraZoom: Double,
         bitmaps: LruCache<String, Bitmap>,
+        onImageCacheMiss: (String) -> Unit,
         surfaceRaisedArgb: Int,
         separatorArgb: Int,
         textSecondaryArgb: Int,
@@ -588,10 +641,14 @@ private class BoardNativeRenderer(
                         canvas.drawText(op.text, drawX, op.baseline.toFloat(), textPaint)
                     }
                     is AkdlOp.Image -> {
+                        val bmp = bitmaps.get(op.fileId)
+                        if (bmp == null) {
+                            onImageCacheMiss(op.fileId)
+                        }
                         drawImageOp(
                             canvas = canvas,
                             op = op,
-                            bitmap = bitmaps.get(op.fileId),
+                            bitmap = bmp,
                             surfaceRaisedArgb = surfaceRaisedArgb,
                             separatorArgb = separatorArgb,
                             textSecondaryArgb = textSecondaryArgb,

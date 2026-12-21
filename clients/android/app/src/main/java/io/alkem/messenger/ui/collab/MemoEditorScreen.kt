@@ -74,6 +74,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -110,6 +111,9 @@ import io.alkem.messenger.design.ClarityRadius
 import io.alkem.messenger.design.ClaritySpace
 import io.alkem.messenger.design.ClarityStrings
 import io.alkem.messenger.design.ClarityTheme
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import uniffi.alkemio_ffi.CollabBanner
 import uniffi.alkemio_ffi.CollabPhase
 import uniffi.alkemio_ffi.CollabSaveState
@@ -142,6 +146,7 @@ fun MemoEditorScreen(
     val type = ClarityTheme.typography
     val context = LocalContext.current
     val clipboard = LocalClipboardManager.current
+    val scope = rememberCoroutineScope()
 
     var showOverflowMenu by remember { mutableStateOf(false) }
     var showFormatSheet by remember { mutableStateOf(false) }
@@ -166,21 +171,33 @@ fun MemoEditorScreen(
     BackHandler(onBack = ::handleBackOrClose)
 
     fun shareFile(filename: String, mimeType: String, bytes: ByteArray) {
-        runCatching {
-            val exportDir = File(context.cacheDir, "shared_exports").apply { mkdirs() }
-            val outFile = File(exportDir, filename)
-            outFile.writeBytes(bytes)
-            val uri = FileProvider.getUriForFile(
-                context,
-                "${context.packageName}.fileprovider",
-                outFile,
-            )
-            val shareIntent = Intent(Intent.ACTION_SEND).apply {
-                this.type = mimeType
-                putExtra(Intent.EXTRA_STREAM, uri)
-                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        scope.launch {
+            val uriResult = withContext(Dispatchers.IO) {
+                runCatching {
+                    val exportDir = File(context.cacheDir, "shared_exports").apply { mkdirs() }
+                    val outFile = File(exportDir, filename)
+                    outFile.writeBytes(bytes)
+                    FileProvider.getUriForFile(
+                        context,
+                        "${context.packageName}.fileprovider",
+                        outFile,
+                    )
+                }
             }
-            context.startActivity(Intent.createChooser(shareIntent, filename))
+            uriResult.onSuccess { uri ->
+                runCatching {
+                    val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                        this.type = mimeType
+                        putExtra(Intent.EXTRA_STREAM, uri)
+                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    }
+                    context.startActivity(Intent.createChooser(shareIntent, filename))
+                }.onFailure {
+                    store.setErrorBanner(ClarityStrings.docExportFailed)
+                }
+            }.onFailure {
+                store.setErrorBanner(ClarityStrings.docExportFailed)
+            }
         }
     }
 
