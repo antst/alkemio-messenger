@@ -169,6 +169,7 @@ data class IncomingCallRing(
     val roomTitle: String,
     val callerId: String,
     val callerName: String,
+    val callerAvatarColorIndex: UByte = 0u,
     val callId: String,
     val isVideo: Boolean,
     val notificationEventId: String,
@@ -436,6 +437,9 @@ class AlkemioStore(
     private var jumpLoadJob: Job? = null
     private var callJoinJob: Job? = null
     private val callAttemptSeq = AtomicLong(0L)
+    private var lastAutoFocusedSharerId: String? = null
+    private var pendingDeepLinkRoomId: String? = null
+    private var pendingDeepLinkUrl: String? = null
     @Volatile
     private var activeTimelineLimit: UInt = DEFAULT_TIMELINE_LIMIT
     private val roomSearchSeq = AtomicLong(0L)
@@ -2335,8 +2339,13 @@ class AlkemioStore(
             return
         }
 
-        val hasExistingRoomCall = !room.activeCallId.isNullOrBlank() || room.activeCallParticipants.isNotEmpty()
-        val callId = room.activeCallId?.takeIf { it.isNotBlank() } ?: "call-${UUID.randomUUID()}"
+        // Prod MatrixRTC contract (matching Element Call, Rust 8001888, Apple 80face5, Qt 06005a7):
+        // New calls default to callId = "" and joining an active room call reuses room.activeCallId
+        // verbatim even when it is "" so Android lands in the exact same LiveKit room.
+        val hasExistingRoomCall = room.activeCallMemberships.isNotEmpty() ||
+            room.activeCallParticipants.isNotEmpty() ||
+            room.activeCallId != null
+        val callId = if (hasExistingRoomCall) (room.activeCallId ?: "") else ""
         launchCallJoin(
             roomId = room.id,
             roomTitle = room.title,
@@ -2408,6 +2417,7 @@ class AlkemioStore(
         )
 
         if (_uiState.value.isDemoMode) {
+            lastAutoFocusedSharerId = null
             val demoPeers = DemoFixtureFactory.callParticipants(includeScreenShare = false)
             _uiState.update {
                 it.copy(
@@ -2429,6 +2439,11 @@ class AlkemioStore(
             return
         }
 
+        // Guard null client BEFORE mutating activeCall so a call can never stick in CONNECTING
+        val gw = currentClient() ?: return
+        val epoch = sessionEpoch.get()
+        lastAutoFocusedSharerId = null
+
         // Initialize desired mic/camera UI state BEFORE joinCall so user toggles while connecting are preserved
         _uiState.update {
             it.copy(
@@ -2448,8 +2463,6 @@ class AlkemioStore(
             )
         }
 
-        val gw = currentClient() ?: return
-        val epoch = sessionEpoch.get()
         callJoinJob = viewModelScope.launch {
             // Tear down any previous call strictly via leaveCallAttempt(roomId, joinToken)
             if (previousCall != null) {
@@ -2570,6 +2583,7 @@ class AlkemioStore(
         callAttemptSeq.incrementAndGet()
         callJoinJob?.cancel()
         callJoinJob = null
+        lastAutoFocusedSharerId = null
         callServiceController.stopCallService()
         _uiState.update { it.copy(activeCall = null) }
 
@@ -2666,11 +2680,21 @@ class AlkemioStore(
             viewModelScope.launch {
                 runCatching { callTransport.startScreenShare(permissionResultData) }
                     .onFailure { err ->
+                        callServiceController.startCallService(
+                            roomTitle = call.roomTitle,
+                            includeCamera = call.isCameraEnabled,
+                            includeScreenShare = false,
+                        )
                         _uiState.update { st ->
+                            val cur = st.activeCall
                             st.copy(
-                                activeCall = st.activeCall?.copy(
+                                activeCall = cur?.copy(
                                     isScreenSharing = false,
                                     sharingSourceTitle = null,
+                                    layoutMode = FfiCallLayoutMode.GRID,
+                                    participants = cur.participants.map {
+                                        if (it.isLocal) it.copy(hasScreenShare = false) else it
+                                    },
                                 ),
                                 errorBanner = UserFacingError.message(err),
                             )
@@ -2727,6 +2751,10 @@ class AlkemioStore(
         callTransport.detachVideoRenderer(participantId, isScreenShare, renderer)
     }
 
+    fun detachAndReleaseCallVideoRenderer(participantId: String, isScreenShare: Boolean, renderer: Any) {
+        callTransport.detachAndReleaseVideoRenderer(participantId, isScreenShare, renderer)
+    }
+
     private fun handleCallTransportEvent(event: CallTransportEvent) {
         when (event) {
             CallTransportEvent.Connected, CallTransportEvent.Reconnected -> {
@@ -2741,6 +2769,7 @@ class AlkemioStore(
             }
             is CallTransportEvent.Disconnected -> {
                 val active = _uiState.value.activeCall ?: return
+                lastAutoFocusedSharerId = null
                 callServiceController.stopCallService()
                 _uiState.update { it.copy(activeCall = null) }
                 val gw = currentClient()
@@ -2756,7 +2785,22 @@ class AlkemioStore(
                 _uiState.update { st ->
                     val current = st.activeCall ?: return@update st
                     val sharer = event.participants.firstOrNull { it.hasScreenShare }
-                    val nextLayout = if (sharer != null) FfiCallLayoutMode.SHARE_FOCUS else FfiCallLayoutMode.GRID
+                    // Auto-switch to SHARE_FOCUS only when a NEW sharer begins sharing, and back
+                    // to GRID when sharing ends — never overwrite the user's manual layout toggle!
+                    val nextLayout = when {
+                        sharer != null && sharer.id != lastAutoFocusedSharerId -> {
+                            lastAutoFocusedSharerId = sharer.id
+                            FfiCallLayoutMode.SHARE_FOCUS
+                        }
+                        sharer == null && lastAutoFocusedSharerId != null -> {
+                            lastAutoFocusedSharerId = null
+                            FfiCallLayoutMode.GRID
+                        }
+                        sharer == null && current.layoutMode == FfiCallLayoutMode.SHARE_FOCUS -> {
+                            FfiCallLayoutMode.GRID
+                        }
+                        else -> current.layoutMode
+                    }
                     st.copy(
                         activeCall = current.copy(
                             participants = event.participants,
@@ -2825,6 +2869,15 @@ class AlkemioStore(
     }
 
     fun handleNotificationDeepLink(roomId: String?, rawUrl: String?) {
+        if (_uiState.value.sessionState != SessionState.SignedIn) {
+            pendingDeepLinkRoomId = roomId?.takeIf { it.isNotBlank() }
+            pendingDeepLinkUrl = rawUrl?.takeIf { it.isNotBlank() }
+            return
+        }
+        applyNotificationDeepLink(roomId, rawUrl)
+    }
+
+    private fun applyNotificationDeepLink(roomId: String?, rawUrl: String?) {
         if (!roomId.isNullOrBlank()) {
             selectRoom(roomId)
             return
@@ -2918,6 +2971,14 @@ class AlkemioStore(
 
         refreshFoldersFromCache()
         refreshRoomsFromCache()
+
+        val queuedRoom = pendingDeepLinkRoomId
+        val queuedUrl = pendingDeepLinkUrl
+        if (queuedRoom != null || queuedUrl != null) {
+            pendingDeepLinkRoomId = null
+            pendingDeepLinkUrl = null
+            applyNotificationDeepLink(queuedRoom, queuedUrl)
+        }
 
         viewModelScope.launch {
             runCatching { withContext(ioDispatcher) { gw.startSync() } }
@@ -3023,6 +3084,7 @@ class AlkemioStore(
                             roomTitle = roomTitle,
                             callerId = event.callerId,
                             callerName = callerName,
+                            callerAvatarColorIndex = room?.avatarColorIndex ?: 0u,
                             callId = event.callId,
                             isVideo = event.isVideo,
                             notificationEventId = event.eventId,

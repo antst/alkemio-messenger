@@ -60,7 +60,8 @@ class MainActivity : ComponentActivity() {
         }
 
         store = ViewModelProvider(this, factory)[AlkemioStore::class.java]
-        CallForegroundService.onLeaveCallRequested = { store.leaveActiveCall() }
+        val activeStore = store
+        CallForegroundService.onLeaveCallRequested = { activeStore.leaveActiveCall() }
         handleOAuthIntentIfPresent(intent)
         handleNotificationIntentIfPresent(intent)
 
@@ -80,6 +81,13 @@ class MainActivity : ComponentActivity() {
         if (::store.isInitialized) {
             store.onAppResumed()
         }
+    }
+
+    override fun onDestroy() {
+        if (isFinishing) {
+            CallForegroundService.onLeaveCallRequested = null
+        }
+        super.onDestroy()
     }
 
     override fun onNewIntent(intent: Intent) {

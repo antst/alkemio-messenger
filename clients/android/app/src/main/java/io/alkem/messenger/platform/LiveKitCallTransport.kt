@@ -48,6 +48,8 @@ class LiveKitCallTransport(
     private val initializedRenderers = java.util.Collections.newSetFromMap(
         java.util.IdentityHashMap<SurfaceViewRenderer, Boolean>(),
     )
+    private val rendererBindings = java.util.IdentityHashMap<SurfaceViewRenderer, Pair<String, Boolean>>()
+    private val attachedTracks = java.util.IdentityHashMap<SurfaceViewRenderer, VideoTrack>()
 
     override suspend fun connect(
         livekitUrl: String,
@@ -69,6 +71,7 @@ class LiveKitCallTransport(
                 when (event) {
                     is RoomEvent.Connected -> {
                         _events.tryEmit(CallTransportEvent.Connected)
+                        rebindAllRenderers(lkRoom)
                         emitParticipantSnapshot(lkRoom)
                     }
                     is RoomEvent.Reconnecting -> {
@@ -76,6 +79,7 @@ class LiveKitCallTransport(
                     }
                     is RoomEvent.Reconnected -> {
                         _events.tryEmit(CallTransportEvent.Reconnected)
+                        rebindAllRenderers(lkRoom)
                         emitParticipantSnapshot(lkRoom)
                     }
                     is RoomEvent.Disconnected -> {
@@ -91,6 +95,7 @@ class LiveKitCallTransport(
                     is RoomEvent.TrackUnmuted,
                     is RoomEvent.ActiveSpeakersChanged,
                     -> {
+                        rebindAllRenderers(lkRoom)
                         emitParticipantSnapshot(lkRoom)
                     }
                     is RoomEvent.FailedToConnect -> {
@@ -108,6 +113,7 @@ class LiveKitCallTransport(
                 runCatching { lkRoom.localParticipant.setCameraEnabled(true) }
             }
             _events.tryEmit(CallTransportEvent.Connected)
+            rebindAllRenderers(lkRoom)
             emitParticipantSnapshot(lkRoom)
         } catch (e: Exception) {
             disconnect()
@@ -124,6 +130,7 @@ class LiveKitCallTransport(
     override suspend fun setCameraEnabled(enabled: Boolean) {
         val lkRoom = room ?: return
         lkRoom.localParticipant.setCameraEnabled(enabled)
+        rebindAllRenderers(lkRoom)
         emitParticipantSnapshot(lkRoom)
     }
 
@@ -141,12 +148,14 @@ class LiveKitCallTransport(
             enabled = true,
             screenCaptureParams = ScreenCaptureParams(mediaProjectionPermissionResultData),
         )
+        rebindAllRenderers(lkRoom)
         emitParticipantSnapshot(lkRoom)
     }
 
     override suspend fun stopScreenShare() {
         val lkRoom = room ?: return
         runCatching { lkRoom.localParticipant.setScreenShareEnabled(false) }
+        rebindAllRenderers(lkRoom)
         emitParticipantSnapshot(lkRoom)
     }
 
@@ -163,20 +172,28 @@ class LiveKitCallTransport(
     }
 
     override fun attachVideoRenderer(participantId: String, isScreenShare: Boolean, renderer: Any) {
-        val lkRoom = room ?: return
         val surfaceRenderer = renderer as? SurfaceViewRenderer ?: return
-        if (initializedRenderers.add(surfaceRenderer)) {
-            runCatching { lkRoom.initVideoRenderer(surfaceRenderer) }
-        }
-        val track = resolveVideoTrack(lkRoom, participantId, isScreenShare) ?: return
-        runCatching { track.addRenderer(surfaceRenderer) }
+        rendererBindings[surfaceRenderer] = participantId to isScreenShare
+        val lkRoom = room ?: return
+        rebindRenderer(lkRoom, surfaceRenderer, participantId, isScreenShare)
     }
 
     override fun detachVideoRenderer(participantId: String, isScreenShare: Boolean, renderer: Any) {
-        val lkRoom = room ?: return
         val surfaceRenderer = renderer as? SurfaceViewRenderer ?: return
+        rendererBindings.remove(surfaceRenderer)
+        attachedTracks.remove(surfaceRenderer)?.let { prevTrack ->
+            runCatching { prevTrack.removeRenderer(surfaceRenderer) }
+        }
+        val lkRoom = room ?: return
         val track = resolveVideoTrack(lkRoom, participantId, isScreenShare)
         runCatching { track?.removeRenderer(surfaceRenderer) }
+    }
+
+    override fun detachAndReleaseVideoRenderer(participantId: String, isScreenShare: Boolean, renderer: Any) {
+        val surfaceRenderer = renderer as? SurfaceViewRenderer ?: return
+        detachVideoRenderer(participantId, isScreenShare, surfaceRenderer)
+        initializedRenderers.remove(surfaceRenderer)
+        runCatching { surfaceRenderer.release() }
     }
 
     override suspend fun disconnect() {
@@ -184,12 +201,47 @@ class LiveKitCallTransport(
         eventCollectorJob = null
         val current = room
         room = null
+        attachedTracks.forEach { (surfaceRenderer, track) ->
+            runCatching { track.removeRenderer(surfaceRenderer) }
+        }
+        attachedTracks.clear()
+        rendererBindings.clear()
         initializedRenderers.clear()
         if (current != null) {
             runCatching { current.disconnect() }
             runCatching { current.release() }
         }
         releaseCallAudioFocus()
+    }
+
+    private fun rebindAllRenderers(lkRoom: Room) {
+        rendererBindings.entries.toList().forEach { (surfaceRenderer, binding) ->
+            rebindRenderer(lkRoom, surfaceRenderer, binding.first, binding.second)
+        }
+    }
+
+    private fun rebindRenderer(
+        lkRoom: Room,
+        surfaceRenderer: SurfaceViewRenderer,
+        participantId: String,
+        isScreenShare: Boolean,
+    ) {
+        if (initializedRenderers.add(surfaceRenderer)) {
+            runCatching { lkRoom.initVideoRenderer(surfaceRenderer) }
+        }
+        val targetTrack = resolveVideoTrack(lkRoom, participantId, isScreenShare)
+        val existingTrack = attachedTracks[surfaceRenderer]
+        if (existingTrack === targetTrack) return
+        if (existingTrack != null) {
+            runCatching { existingTrack.removeRenderer(surfaceRenderer) }
+            attachedTracks.remove(surfaceRenderer)
+        }
+        if (targetTrack != null) {
+            runCatching {
+                targetTrack.addRenderer(surfaceRenderer)
+                attachedTracks[surfaceRenderer] = targetTrack
+            }
+        }
     }
 
     private fun resolveVideoTrack(

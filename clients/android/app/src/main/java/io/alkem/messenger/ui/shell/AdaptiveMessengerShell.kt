@@ -199,35 +199,49 @@ private fun SignedInAdaptiveWorkspace(
         openSafeBrowserUrl(context, url)
     }
 
-    // Call mic/camera runtime permission coordination
-    var pendingCallAction by remember { mutableStateOf<(() -> Unit)?>(null) }
+    // Call mic/camera runtime permission coordination — strictly inspects grant results so
+    // Android 14+ (targetSdk 35) never starts a microphone FGS without RECORD_AUDIO granted.
+    var pendingCallAction by remember { mutableStateOf<((micGranted: Boolean, camGranted: Boolean) -> Unit)?>(null) }
     val callPermissionsLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestMultiplePermissions(),
-    ) { _ ->
+    ) { grants ->
         val action = pendingCallAction
         pendingCallAction = null
-        action?.invoke()
+        val micGranted = grants[Manifest.permission.RECORD_AUDIO]
+            ?: (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED)
+        val camGranted = grants[Manifest.permission.CAMERA]
+            ?: (ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED)
+        action?.invoke(micGranted, camGranted)
     }
 
-    fun requestCallPermissionsAndRun(withVideo: Boolean, action: () -> Unit) {
+    fun requestCallPermissionsAndRun(
+        requireMic: Boolean = true,
+        withVideo: Boolean,
+        action: (effectiveVideo: Boolean) -> Unit,
+    ) {
         if (uiState.isDemoMode) {
-            action()
+            action(withVideo)
             return
         }
+        val hasMic = ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+        val hasCam = ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
         val needed = buildList {
-            if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
-                add(Manifest.permission.RECORD_AUDIO)
-            }
-            if (withVideo &&
-                ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED
-            ) {
-                add(Manifest.permission.CAMERA)
-            }
+            if (requireMic && !hasMic) add(Manifest.permission.RECORD_AUDIO)
+            if (withVideo && !hasCam) add(Manifest.permission.CAMERA)
         }
         if (needed.isEmpty()) {
-            action()
+            action(withVideo && hasCam)
         } else {
-            pendingCallAction = action
+            pendingCallAction = { micGranted, camGranted ->
+                if (requireMic && !micGranted) {
+                    store.setErrorBanner("Microphone permission is required to join a call.")
+                } else if (!requireMic && withVideo && !camGranted) {
+                    store.setErrorBanner("Camera permission is required to turn on video.")
+                } else {
+                    // Fall back cleanly to audio-only when CAMERA was denied on a video call
+                    action(withVideo && camGranted)
+                }
+            }
             callPermissionsLauncher.launch(needed.toTypedArray())
         }
     }
@@ -264,6 +278,17 @@ private fun SignedInAdaptiveWorkspace(
                     .background(colors.surfaceCanvas)
                     .statusBarsPadding(),
             ) {
+                // Docked minimized call banner inside the layout column -> pushes header/timeline down with zero overlap
+                val compactMiniCall = uiState.activeCall
+                if (uiState.callSurfaceMode == FfiCallSurfaceMode.MINIMIZED_CARD && compactMiniCall != null) {
+                    MinimizedCallBubble(
+                        call = compactMiniCall,
+                        onExpand = { store.setCallStageExpanded(true) },
+                        onToggleMic = { store.toggleCallMic() },
+                        onLeave = { store.leaveActiveCall() },
+                    )
+                    HorizontalDivider(color = colors.separator)
+                }
                 Box(modifier = Modifier.weight(1f)) {
                     val stateKey = when {
                         isInPushedChat -> "tab-chats-timeline"
@@ -282,21 +307,21 @@ private fun SignedInAdaptiveWorkspace(
                                         canStartCall = store.canStartCall(uiState.selectedRoom),
                                         onStartVoiceCall = {
                                             uiState.selectedRoomId?.let { rid ->
-                                                requestCallPermissionsAndRun(withVideo = false) {
+                                                requestCallPermissionsAndRun(withVideo = false) { _ ->
                                                     store.startOrJoinCall(rid, withVideo = false)
                                                 }
                                             }
                                         },
                                         onStartVideoCall = {
                                             uiState.selectedRoomId?.let { rid ->
-                                                requestCallPermissionsAndRun(withVideo = true) {
-                                                    store.startOrJoinCall(rid, withVideo = true)
+                                                requestCallPermissionsAndRun(withVideo = true) { effectiveVideo ->
+                                                    store.startOrJoinCall(rid, withVideo = effectiveVideo)
                                                 }
                                             }
                                         },
                                         onJoinActiveCall = {
                                             uiState.selectedRoomId?.let { rid ->
-                                                requestCallPermissionsAndRun(withVideo = false) {
+                                                requestCallPermissionsAndRun(withVideo = false) { _ ->
                                                     store.startOrJoinCall(rid, withVideo = false)
                                                 }
                                             }
@@ -436,7 +461,19 @@ private fun SignedInAdaptiveWorkspace(
                         }
                     },
             ) {
-                Row(modifier = Modifier.fillMaxSize()) {
+                Column(modifier = Modifier.fillMaxSize()) {
+                    // Docked minimized call strip above the tablet multi-pane workspace -> zero overlap on headers
+                    val tabletMiniCall = uiState.activeCall
+                    if (uiState.callSurfaceMode == FfiCallSurfaceMode.MINIMIZED_CARD && tabletMiniCall != null) {
+                        MinimizedCallBubble(
+                            call = tabletMiniCall,
+                            onExpand = { store.setCallStageExpanded(true) },
+                            onToggleMic = { store.toggleCallMic() },
+                            onLeave = { store.leaveActiveCall() },
+                        )
+                        HorizontalDivider(color = colors.separator)
+                    }
+                    Row(modifier = Modifier.weight(1f).fillMaxWidth()) {
                     TabletNavigationRail(
                         uiState = uiState,
                         onSelectChats = { store.setTabletActivityFeedVisible(false) },
@@ -494,21 +531,21 @@ private fun SignedInAdaptiveWorkspace(
                         canStartCall = store.canStartCall(uiState.selectedRoom),
                         onStartVoiceCall = {
                             uiState.selectedRoomId?.let { rid ->
-                                requestCallPermissionsAndRun(withVideo = false) {
+                                requestCallPermissionsAndRun(withVideo = false) { _ ->
                                     store.startOrJoinCall(rid, withVideo = false)
                                 }
                             }
                         },
                         onStartVideoCall = {
                             uiState.selectedRoomId?.let { rid ->
-                                requestCallPermissionsAndRun(withVideo = true) {
-                                    store.startOrJoinCall(rid, withVideo = true)
+                                requestCallPermissionsAndRun(withVideo = true) { effectiveVideo ->
+                                    store.startOrJoinCall(rid, withVideo = effectiveVideo)
                                 }
                             }
                         },
                         onJoinActiveCall = {
                             uiState.selectedRoomId?.let { rid ->
-                                requestCallPermissionsAndRun(withVideo = false) {
+                                requestCallPermissionsAndRun(withVideo = false) { _ ->
                                     store.startOrJoinCall(rid, withVideo = false)
                                 }
                             }
@@ -557,6 +594,7 @@ private fun SignedInAdaptiveWorkspace(
                                 .fillMaxHeight()
                                 .background(colors.surfaceSidebar),
                         )
+                    }
                     }
                 }
 
@@ -691,61 +729,50 @@ private fun SignedInAdaptiveWorkspace(
             )
         }
 
-        // Single-surface LiveKit Call overlays (STAGE full-screen OR MINIMIZED_CARD floating pill)
+        // Single-surface LiveKit Call Stage overlay (MINIMIZED_CARD is docked inside layout Columns above)
         val activeCall = uiState.activeCall
-        when (uiState.callSurfaceMode) {
-            FfiCallSurfaceMode.STAGE -> {
-                if (activeCall != null) {
-                    CallStageScreen(
-                        call = activeCall,
-                        isDemoMode = uiState.isDemoMode,
-                        mediaPathCache = uiState.mediaPathCache,
-                        onMinimize = { store.setCallStageExpanded(false) },
-                        onToggleMic = { store.toggleCallMic() },
-                        onToggleCamera = {
-                            if (!activeCall.isCameraEnabled) {
-                                requestCallPermissionsAndRun(withVideo = true) { store.toggleCallCamera() }
-                            } else {
-                                store.toggleCallCamera()
-                            }
-                        },
-                        onFlipCamera = { store.flipCallCamera() },
-                        onSelectAudioRoute = { store.selectCallAudioRoute(it) },
-                        onToggleScreenShare = {
-                            if (activeCall.isScreenSharing) {
-                                store.stopCallScreenShare()
-                            } else if (uiState.isDemoMode) {
-                                store.startCallScreenShare(android.content.Intent())
-                            } else {
-                                val mgr = context.getSystemService(Context.MEDIA_PROJECTION_SERVICE) as? MediaProjectionManager
-                                if (mgr != null) {
-                                    screenShareLauncher.launch(mgr.createScreenCaptureIntent())
-                                }
-                            }
-                        },
-                        onSetLayoutMode = { store.setCallLayoutMode(it) },
-                        onLeave = { store.leaveActiveCall() },
-                        onAttachVideoRenderer = { id, isScreen, renderer ->
-                            store.attachCallVideoRenderer(id, isScreen, renderer)
-                        },
-                        onDetachVideoRenderer = { id, isScreen, renderer ->
-                            store.detachCallVideoRenderer(id, isScreen, renderer)
-                        },
-                    )
-                }
-            }
-            FfiCallSurfaceMode.MINIMIZED_CARD -> {
-                if (activeCall != null) {
-                    MinimizedCallBubble(
-                        call = activeCall,
-                        onExpand = { store.setCallStageExpanded(true) },
-                        onToggleMic = { store.toggleCallMic() },
-                        onLeave = { store.leaveActiveCall() },
-                        modifier = Modifier.align(Alignment.TopCenter),
-                    )
-                }
-            }
-            FfiCallSurfaceMode.HIDDEN -> {}
+        if (uiState.callSurfaceMode == FfiCallSurfaceMode.STAGE && activeCall != null) {
+            CallStageScreen(
+                call = activeCall,
+                isDemoMode = uiState.isDemoMode,
+                mediaPathCache = uiState.mediaPathCache,
+                onMinimize = { store.setCallStageExpanded(false) },
+                onToggleMic = { store.toggleCallMic() },
+                onToggleCamera = {
+                    if (!activeCall.isCameraEnabled) {
+                        requestCallPermissionsAndRun(requireMic = false, withVideo = true) { effectiveVideo ->
+                            if (effectiveVideo) store.toggleCallCamera()
+                        }
+                    } else {
+                        store.toggleCallCamera()
+                    }
+                },
+                onFlipCamera = { store.flipCallCamera() },
+                onSelectAudioRoute = { store.selectCallAudioRoute(it) },
+                onToggleScreenShare = {
+                    if (activeCall.isScreenSharing) {
+                        store.stopCallScreenShare()
+                    } else if (uiState.isDemoMode) {
+                        store.startCallScreenShare(android.content.Intent())
+                    } else {
+                        val mgr = context.getSystemService(Context.MEDIA_PROJECTION_SERVICE) as? MediaProjectionManager
+                        if (mgr != null) {
+                            screenShareLauncher.launch(mgr.createScreenCaptureIntent())
+                        }
+                    }
+                },
+                onSetLayoutMode = { store.setCallLayoutMode(it) },
+                onLeave = { store.leaveActiveCall() },
+                onAttachVideoRenderer = { id, isScreen, renderer ->
+                    store.attachCallVideoRenderer(id, isScreen, renderer)
+                },
+                onDetachVideoRenderer = { id, isScreen, renderer ->
+                    store.detachCallVideoRenderer(id, isScreen, renderer)
+                },
+                onDetachAndReleaseVideoRenderer = { id, isScreen, renderer ->
+                    store.detachAndReleaseCallVideoRenderer(id, isScreen, renderer)
+                },
+            )
         }
 
         // Incoming Call Ring Banner (always visible above chat / minimized call)
@@ -753,13 +780,13 @@ private fun SignedInAdaptiveWorkspace(
             IncomingCallBanner(
                 ring = ring,
                 onAcceptAudio = {
-                    requestCallPermissionsAndRun(withVideo = false) {
+                    requestCallPermissionsAndRun(withVideo = false) { _ ->
                         store.acceptIncomingCall(withVideo = false)
                     }
                 },
                 onAcceptVideo = {
-                    requestCallPermissionsAndRun(withVideo = true) {
-                        store.acceptIncomingCall(withVideo = true)
+                    requestCallPermissionsAndRun(withVideo = true) { effectiveVideo ->
+                        store.acceptIncomingCall(withVideo = effectiveVideo)
                     }
                 },
                 onDecline = { store.declineIncomingCall() },

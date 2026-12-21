@@ -23,6 +23,7 @@ import uniffi.alkemio_ffi.FfiAppPreferences
 object NotificationCoordinator {
     const val CHANNEL_MESSAGES = "alkemio_messages"
     const val CHANNEL_INCOMING_CALLS = "alkemio_incoming_calls"
+    const val CHANNEL_ONGOING_CALL = "alkemio_ongoing_call"
     const val CHANNEL_ACTIVITY = "alkemio_activity"
 
     const val EXTRA_NOTIFICATION_ROOM_ID = "alkemio_notif_room_id"
@@ -45,7 +46,17 @@ object NotificationCoordinator {
             "Incoming Calls",
             NotificationManager.IMPORTANCE_HIGH,
         ).apply {
-            description = "Incoming and ongoing voice and video calls"
+            description = "Incoming voice and video calls"
+        }
+
+        val ongoingCall = NotificationChannel(
+            CHANNEL_ONGOING_CALL,
+            "Ongoing Call",
+            NotificationManager.IMPORTANCE_LOW,
+        ).apply {
+            description = "Persistent indicator while a call is active"
+            setSound(null, null)
+            enableVibration(false)
         }
 
         val activity = NotificationChannel(
@@ -56,7 +67,7 @@ object NotificationCoordinator {
             description = "Updates from Alkemio spaces, challenges, and posts"
         }
 
-        manager.createNotificationChannels(listOf(messages, calls, activity))
+        manager.createNotificationChannels(listOf(messages, calls, ongoingCall, activity))
     }
 
     fun hasNotificationPermission(context: Context): Boolean {

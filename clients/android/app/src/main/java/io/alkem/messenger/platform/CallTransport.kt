@@ -64,6 +64,7 @@ interface CallTransport {
     fun selectAudioRoute(route: CallAudioRoute)
     fun attachVideoRenderer(participantId: String, isScreenShare: Boolean, renderer: Any)
     fun detachVideoRenderer(participantId: String, isScreenShare: Boolean, renderer: Any)
+    fun detachAndReleaseVideoRenderer(participantId: String, isScreenShare: Boolean, renderer: Any)
     suspend fun disconnect()
 }
 
@@ -100,6 +101,7 @@ class NoopCallTransport(
     }
     override fun attachVideoRenderer(participantId: String, isScreenShare: Boolean, renderer: Any) {}
     override fun detachVideoRenderer(participantId: String, isScreenShare: Boolean, renderer: Any) {}
+    override fun detachAndReleaseVideoRenderer(participantId: String, isScreenShare: Boolean, renderer: Any) {}
     override suspend fun disconnect() {}
 }
 

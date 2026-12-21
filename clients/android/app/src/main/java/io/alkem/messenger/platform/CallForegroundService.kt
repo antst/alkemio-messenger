@@ -65,27 +65,38 @@ class CallForegroundService : Service() {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
 
-        val notification = NotificationCompat.Builder(this, NotificationCoordinator.CHANNEL_INCOMING_CALLS)
+        val fgsType = resolveForegroundServiceType(
+            includeCamera = includeCamera,
+            includeScreenShare = includeScreenShare,
+        )
+        // Android 14+ (API 34 / targetSdk 35) forbids starting a typed FGS without at least one
+        // granted runtime FGS type; abort cleanly so Android never crashes the app 10s later.
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && fgsType == 0) {
+            stopSelf()
+            return START_NOT_STICKY
+        }
+
+        val notification = NotificationCompat.Builder(this, NotificationCoordinator.CHANNEL_ONGOING_CALL)
             .setSmallIcon(R.drawable.ic_clarity_phone)
             .setContentTitle(roomTitle)
             .setContentText(
                 if (includeScreenShare) "Sharing screen · Call in progress" else "Call in progress",
             )
             .setOngoing(true)
+            .setOnlyAlertOnce(true)
             .setCategory(NotificationCompat.CATEGORY_CALL)
-            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setPriority(NotificationCompat.PRIORITY_LOW)
             .setContentIntent(contentPending)
             .addAction(R.drawable.ic_clarity_phone_off, ClarityStrings.callsLeave, leavePending)
             .build()
 
-        val fgsType = resolveForegroundServiceType(
-            includeCamera = includeCamera,
-            includeScreenShare = includeScreenShare,
-        )
-        runCatching {
+        return try {
             ServiceCompat.startForeground(this, NOTIFICATION_ID, notification, fgsType)
+            START_NOT_STICKY
+        } catch (_: Exception) {
+            stopSelf()
+            START_NOT_STICKY
         }
-        return START_STICKY
     }
 
     private fun resolveForegroundServiceType(

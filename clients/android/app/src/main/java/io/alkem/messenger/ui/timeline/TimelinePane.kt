@@ -50,6 +50,8 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.ModalBottomSheet
@@ -494,6 +496,7 @@ fun TimelinePane(
                 TimelineHeader(
                     room = room,
                     avatarPath = room.avatarMxc?.let { uiState.mediaPathCache[it] },
+                    isCompact = breakpoint.isCompact,
                     showBackButton = onBack != null,
                     isInfoOpen = uiState.inspectorMode is InspectorMode.RoomInfo,
                     isSearchOpen = uiState.inspectorMode is InspectorMode.Search,
@@ -877,6 +880,7 @@ fun TimelinePane(
 private fun TimelineHeader(
     room: FfiRoomSummary,
     avatarPath: String?,
+    isCompact: Boolean,
     showBackButton: Boolean,
     isInfoOpen: Boolean,
     isSearchOpen: Boolean,
@@ -889,6 +893,7 @@ private fun TimelineHeader(
 ) {
     val colors = ClarityTheme.colors
     val type = ClarityTheme.typography
+    var showOverflowMenu by remember(room.id) { mutableStateOf(false) }
     Row(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(4.dp),
@@ -955,67 +960,144 @@ private fun TimelineHeader(
             }
         }
 
-        if (canStartCall) {
+        if (isCompact) {
+            // Compact phone (< 600 dp): 2 clean 48 dp header buttons (Call + Overflow) so the
+            // chat title keeps full breathing room while all actions remain one tap away.
+            if (canStartCall) {
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .size(48.dp)
+                        .clip(CircleShape)
+                        .clickable(onClick = onStartVoiceCall)
+                        .semantics { contentDescription = ClarityStrings.a11yStartVoiceCall },
+                ) {
+                    ClarityIconView(
+                        icon = ClarityIcon.CallPhone,
+                        size = 19.dp,
+                        tint = colors.textSecondary,
+                    )
+                }
+            }
+            Box {
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .size(48.dp)
+                        .clip(CircleShape)
+                        .background(if (isInfoOpen || isSearchOpen) colors.surfaceSelected else Color.Transparent)
+                        .clickable { showOverflowMenu = true }
+                        .semantics { contentDescription = ClarityStrings.a11yToggleInspector },
+                ) {
+                    ClarityIconView(
+                        icon = ClarityIcon.ActionMore,
+                        size = 19.dp,
+                        tint = if (isInfoOpen || isSearchOpen) colors.accent else colors.textSecondary,
+                    )
+                }
+                DropdownMenu(
+                    expanded = showOverflowMenu,
+                    onDismissRequest = { showOverflowMenu = false },
+                    containerColor = colors.surfaceOverlay,
+                ) {
+                    if (canStartCall) {
+                        DropdownMenuItem(
+                            text = { Text(ClarityStrings.a11yStartVideoCall, style = type.bodySmall, color = colors.textPrimary) },
+                            leadingIcon = { ClarityIconView(icon = ClarityIcon.CallVideo, size = 18.dp, tint = colors.textSecondary) },
+                            onClick = {
+                                showOverflowMenu = false
+                                onStartVideoCall()
+                            },
+                        )
+                    }
+                    DropdownMenuItem(
+                        text = { Text(ClarityStrings.headerSearchInChat, style = type.bodySmall, color = colors.textPrimary) },
+                        leadingIcon = { ClarityIconView(icon = ClarityIcon.ActionSearch, size = 18.dp, tint = colors.textSecondary) },
+                        onClick = {
+                            showOverflowMenu = false
+                            onToggleSearch()
+                        },
+                    )
+                    DropdownMenuItem(
+                        text = {
+                            Text(
+                                text = if (room.kind == FfiRoomKind.GROUP) ClarityStrings.inspectorGroupInfo else ClarityStrings.inspectorContactInfo,
+                                style = type.bodySmall,
+                                color = colors.textPrimary,
+                            )
+                        },
+                        leadingIcon = { ClarityIconView(icon = ClarityIcon.MessageInfo, size = 18.dp, tint = colors.textSecondary) },
+                        onClick = {
+                            showOverflowMenu = false
+                            onToggleInfo()
+                        },
+                    )
+                }
+            }
+        } else {
+            // Medium & Wide Tablet: all 4 header actions side-by-side
+            if (canStartCall) {
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .size(44.dp)
+                        .clip(CircleShape)
+                        .clickable(onClick = onStartVoiceCall)
+                        .semantics { contentDescription = ClarityStrings.a11yStartVoiceCall },
+                ) {
+                    ClarityIconView(
+                        icon = ClarityIcon.CallPhone,
+                        size = 18.dp,
+                        tint = colors.textSecondary,
+                    )
+                }
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .size(44.dp)
+                        .clip(CircleShape)
+                        .clickable(onClick = onStartVideoCall)
+                        .semantics { contentDescription = ClarityStrings.a11yStartVideoCall },
+                ) {
+                    ClarityIconView(
+                        icon = ClarityIcon.CallVideo,
+                        size = 18.dp,
+                        tint = colors.textSecondary,
+                    )
+                }
+            }
+
             Box(
                 contentAlignment = Alignment.Center,
                 modifier = Modifier
                     .size(44.dp)
                     .clip(CircleShape)
-                    .clickable(onClick = onStartVoiceCall)
-                    .semantics { contentDescription = ClarityStrings.a11yStartVoiceCall },
+                    .background(if (isSearchOpen) colors.surfaceSelected else Color.Transparent)
+                    .clickable(onClick = onToggleSearch)
+                    .semantics { contentDescription = ClarityStrings.a11ySearchInChat },
             ) {
                 ClarityIconView(
-                    icon = ClarityIcon.CallPhone,
+                    icon = ClarityIcon.ActionSearch,
                     size = 18.dp,
-                    tint = colors.textSecondary,
+                    tint = if (isSearchOpen) colors.accent else colors.textSecondary,
                 )
             }
+
             Box(
                 contentAlignment = Alignment.Center,
                 modifier = Modifier
                     .size(44.dp)
                     .clip(CircleShape)
-                    .clickable(onClick = onStartVideoCall)
-                    .semantics { contentDescription = ClarityStrings.a11yStartVideoCall },
+                    .background(if (isInfoOpen) colors.surfaceSelected else Color.Transparent)
+                    .clickable(onClick = onToggleInfo)
+                    .semantics { contentDescription = ClarityStrings.a11yToggleInspector },
             ) {
                 ClarityIconView(
-                    icon = ClarityIcon.CallVideo,
-                    size = 18.dp,
-                    tint = colors.textSecondary,
+                    icon = ClarityIcon.MessageInfo,
+                    size = 19.dp,
+                    tint = if (isInfoOpen) colors.accent else colors.textSecondary,
                 )
             }
-        }
-
-        Box(
-            contentAlignment = Alignment.Center,
-            modifier = Modifier
-                .size(44.dp)
-                .clip(CircleShape)
-                .background(if (isSearchOpen) colors.surfaceSelected else Color.Transparent)
-                .clickable(onClick = onToggleSearch)
-                .semantics { contentDescription = ClarityStrings.a11ySearchInChat },
-        ) {
-            ClarityIconView(
-                icon = ClarityIcon.ActionSearch,
-                size = 18.dp,
-                tint = if (isSearchOpen) colors.accent else colors.textSecondary,
-            )
-        }
-
-        Box(
-            contentAlignment = Alignment.Center,
-            modifier = Modifier
-                .size(44.dp)
-                .clip(CircleShape)
-                .background(if (isInfoOpen) colors.surfaceSelected else Color.Transparent)
-                .clickable(onClick = onToggleInfo)
-                .semantics { contentDescription = ClarityStrings.a11yToggleInspector },
-        ) {
-            ClarityIconView(
-                icon = ClarityIcon.MessageInfo,
-                size = 19.dp,
-                tint = if (isInfoOpen) colors.accent else colors.textSecondary,
-            )
         }
     }
 }

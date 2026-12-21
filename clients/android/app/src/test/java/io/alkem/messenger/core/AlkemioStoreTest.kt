@@ -3,6 +3,7 @@ package io.alkem.messenger.core
 import io.alkem.messenger.design.ClarityStrings
 import io.alkem.messenger.platform.CallAudioRoute
 import io.alkem.messenger.platform.CallContractHelpers
+import io.alkem.messenger.platform.CallParticipantSnapshot
 import io.alkem.messenger.platform.CallServiceController
 import io.alkem.messenger.platform.CallTransport
 import io.alkem.messenger.platform.CallTransportEvent
@@ -41,6 +42,7 @@ import uniffi.alkemio_ffi.FfiAlkemioNotificationsPage
 import uniffi.alkemio_ffi.FfiAppPreferences
 import uniffi.alkemio_ffi.FfiBadgeSummary
 import uniffi.alkemio_ffi.FfiCallConnectionState
+import uniffi.alkemio_ffi.FfiCallLayoutMode
 import uniffi.alkemio_ffi.FfiCallSurfaceMode
 import uniffi.alkemio_ffi.FfiChatFilter
 import uniffi.alkemio_ffi.FfiChatFolder
@@ -131,6 +133,7 @@ class AlkemioStoreTest {
         var joinCallGate: CompletableDeferred<Unit>? = null
         var joinCallTokenSeq: Int = 0
         val joinCallRooms: MutableList<String> = mutableListOf()
+        val joinCallIds: MutableList<Pair<String, String>> = mutableListOf()
         val sendCallNotifyCalls: MutableList<Pair<String, Boolean>> = mutableListOf()
         val declineCallEvents: MutableList<String> = mutableListOf()
         val leaveCallAttempts: MutableList<Pair<String, String>> = mutableListOf()
@@ -320,6 +323,7 @@ class AlkemioStoreTest {
 
         override suspend fun joinCall(roomUuid: String, callId: String): FfiLiveKitJoin {
             joinCallRooms.add(roomUuid)
+            joinCallIds.add(roomUuid to callId)
             val seq = ++joinCallTokenSeq
             joinCallGate?.await()
             return FfiLiveKitJoin(
@@ -903,6 +907,7 @@ class AlkemioStoreTest {
             override fun selectAudioRoute(route: CallAudioRoute) {}
             override fun attachVideoRenderer(participantId: String, isScreenShare: Boolean, renderer: Any) {}
             override fun detachVideoRenderer(participantId: String, isScreenShare: Boolean, renderer: Any) {}
+            override fun detachAndReleaseVideoRenderer(participantId: String, isScreenShare: Boolean, renderer: Any) {}
             override suspend fun disconnect() { disconnectCalls += 1 }
         }
         val fakeService = object : CallServiceController {
@@ -933,11 +938,12 @@ class AlkemioStoreTest {
         advanceUntilIdle()
         assertNull(store.uiState.value.activeCall)
 
-        // Fresh call in room-design -> joins, connects, starts foreground service, fires sendCallNotify
+        // Fresh call in room-design -> uses prod MatrixRTC callId = "", joins, connects, fires sendCallNotify
         store.startOrJoinCall("room-design", withVideo = true)
         advanceUntilIdle()
         assertEquals(FfiCallConnectionState.CONNECTED, store.uiState.value.activeCall?.connectionState)
         assertEquals(FfiCallSurfaceMode.STAGE, store.uiState.value.callSurfaceMode)
+        assertEquals(listOf("room-design" to ""), gateway.joinCallIds)
         assertEquals(1, connectCalls)
         assertEquals(1, serviceStarts)
         assertEquals(listOf("room-design" to true), gateway.sendCallNotifyCalls)
@@ -970,12 +976,83 @@ class AlkemioStoreTest {
         assertTrue(gateway.leaveCallAttempts.contains("room-design" to "join-token-2"))
         assertEquals(0, gateway.unconditionalLeaveCallCount)
 
-        // Joining room-release (already has activeCallId) must NOT send a duplicate call notify
+        // Joining room-release (already has activeCallId = "call-sync") reuses it verbatim & skips duplicate notify
         val notifyCountBefore = gateway.sendCallNotifyCalls.size
         store.startOrJoinCall("room-release", withVideo = false)
         advanceUntilIdle()
         assertEquals("room-release", store.uiState.value.activeCall?.roomId)
+        assertEquals("call-sync", store.uiState.value.activeCall?.callId)
         assertEquals(notifyCountBefore, gateway.sendCallNotifyCalls.size)
+    }
+
+    @Test
+    fun callLayoutPreservesUserGridChoiceAcrossSpeakerUpdatesAndQueuesColdStartDeepLinks() = runTest(testDispatcher) {
+        val gateway = FakeGateway(restoreResult = true)
+        val eventsFlow = MutableSharedFlow<CallTransportEvent>(extraBufferCapacity = 16)
+        val fakeTransport = object : CallTransport {
+            override val supportsLiveCalls = true
+            override val events: SharedFlow<CallTransportEvent> = eventsFlow.asSharedFlow()
+            override suspend fun connect(livekitUrl: String, jwt: String, enableMic: Boolean, enableCamera: Boolean) {}
+            override suspend fun setMicEnabled(enabled: Boolean) {}
+            override suspend fun setCameraEnabled(enabled: Boolean) {}
+            override suspend fun flipCamera() {}
+            override suspend fun startScreenShare(mediaProjectionPermissionResultData: android.content.Intent) {
+                throw IllegalStateException("capture denied")
+            }
+            override suspend fun stopScreenShare() {}
+            override fun selectAudioRoute(route: CallAudioRoute) {}
+            override fun attachVideoRenderer(participantId: String, isScreenShare: Boolean, renderer: Any) {}
+            override fun detachVideoRenderer(participantId: String, isScreenShare: Boolean, renderer: Any) {}
+            override fun detachAndReleaseVideoRenderer(participantId: String, isScreenShare: Boolean, renderer: Any) {}
+            override suspend fun disconnect() {}
+        }
+
+        val store = AlkemioStore(
+            dataDir = "/tmp/test-data",
+            secureStore = FakeSecureStore(),
+            oauthAuthorizer = FakeOAuthAuthorizer(),
+            localPrefs = InMemoryLocalPreferencesStore(),
+            clientFactory = { _, _ -> gateway },
+            callTransport = fakeTransport,
+            ioDispatcher = testDispatcher,
+            appShutdownScope = this,
+        )
+
+        // Cold-start notification deep link before SignedIn is queued and applied once signed in
+        store.handleNotificationDeepLink(roomId = "room-sofia", rawUrl = null)
+        assertNull(store.uiState.value.selectedRoomId)
+
+        store.bootstrap()
+        advanceUntilIdle()
+        assertEquals("room-sofia", store.uiState.value.selectedRoomId)
+
+        // Start call and emit a remote sharer -> auto-focuses SHARE_FOCUS
+        store.startOrJoinCall("room-design", withVideo = false)
+        advanceUntilIdle()
+        val sharerList = listOf(
+            CallParticipantSnapshot("me", "You", isLocal = true),
+            CallParticipantSnapshot("peer-1", "Marcus", hasScreenShare = true, isSpeaking = false),
+        )
+        eventsFlow.tryEmit(CallTransportEvent.ParticipantsChanged(sharerList))
+        advanceUntilIdle()
+        assertEquals(FfiCallLayoutMode.SHARE_FOCUS, store.uiState.value.activeCall?.layoutMode)
+
+        // User switches to GRID -> subsequent active-speaker update MUST NOT overwrite GRID
+        store.setCallLayoutMode(FfiCallLayoutMode.GRID)
+        eventsFlow.tryEmit(
+            CallTransportEvent.ParticipantsChanged(
+                sharerList.map { if (it.id == "peer-1") it.copy(isSpeaking = true) else it },
+            ),
+        )
+        advanceUntilIdle()
+        assertEquals(FfiCallLayoutMode.GRID, store.uiState.value.activeCall?.layoutMode)
+
+        // Failed local screen share cleanly reverts hasScreenShare & layoutMode
+        store.startCallScreenShare(android.content.Intent())
+        advanceUntilIdle()
+        assertFalse(store.uiState.value.activeCall?.isScreenSharing == true)
+        assertFalse(store.uiState.value.activeCall?.participants?.any { it.isLocal && it.hasScreenShare } == true)
+        assertEquals(FfiCallLayoutMode.GRID, store.uiState.value.activeCall?.layoutMode)
     }
 
     @Test

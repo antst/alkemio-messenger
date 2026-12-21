@@ -1096,6 +1096,7 @@ object DemoFixtureFactory {
                 roomTitle = "Sofia Lind",
                 callerId = "demo-sofia",
                 callerName = "Sofia Lind",
+                callerAvatarColorIndex = 4u,
                 callId = "demo-ring-1",
                 isVideo = true,
                 notificationEventId = "ev-ring-1",

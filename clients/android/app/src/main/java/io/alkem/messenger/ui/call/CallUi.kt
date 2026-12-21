@@ -113,7 +113,7 @@ fun IncomingCallBanner(
         ) {
             ClarityAvatar(
                 monogram = UserFacingError.participantInitials(ring.callerName),
-                colorIndex = 0u,
+                colorIndex = ring.callerAvatarColorIndex,
                 size = 44.dp,
                 presenceBorderColor = colors.surfaceOverlay,
             )
@@ -125,25 +125,18 @@ fun IncomingCallBanner(
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
+                val subtitle = if (ring.roomTitle.equals(ring.callerName, ignoreCase = true)) {
+                    if (ring.isVideo) "Incoming video call" else "Incoming voice call"
+                } else {
+                    val kind = if (ring.isVideo) "video call" else "voice call"
+                    "${ring.callerName} · Incoming $kind"
+                }
                 Text(
-                    text = ClarityStrings.callsIncoming.replace("{name}", ring.callerName),
+                    text = subtitle,
                     style = type.secondary,
                     color = colors.textSecondary,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
-                )
-            }
-            Box(
-                contentAlignment = Alignment.Center,
-                modifier = Modifier
-                    .size(32.dp)
-                    .clip(CircleShape)
-                    .background(colors.surfaceSelected),
-            ) {
-                ClarityIconView(
-                    icon = if (ring.isVideo) ClarityIcon.CallVideo else ClarityIcon.CallPhone,
-                    size = 16.dp,
-                    tint = colors.accent,
                 )
             }
         }
@@ -220,8 +213,8 @@ fun IncomingCallBanner(
 }
 
 /**
- * Compact floating pill shown while the user navigates back to chats during an active call
- * (`FfiCallSurfaceMode.MINIMIZED_CARD`).
+ * Docked active-call banner placed inside the workspace layout column so it cleanly pushes the
+ * chat header and timeline down with zero overlap (`FfiCallSurfaceMode.MINIMIZED_CARD`).
  */
 @Composable
 fun MinimizedCallBubble(
@@ -234,20 +227,16 @@ fun MinimizedCallBubble(
     val colors = ClarityTheme.colors
     val type = ClarityTheme.typography
     val elapsedSecs = rememberElapsedCallSeconds(call)
+    val leaveDangerBg = Color(ClarityColors.Light.danger)
 
     Row(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(10.dp),
         modifier = modifier
-            .statusBarsPadding()
-            .padding(horizontal = ClaritySpace.s12.dp, vertical = 8.dp)
-            .widthIn(max = 460.dp)
             .fillMaxWidth()
-            .clip(CircleShape)
             .background(colors.surfaceStage)
-            .border(1.dp, colors.accent.copy(alpha = 0.5f), CircleShape)
             .clickable(onClick = onExpand)
-            .padding(horizontal = 14.dp, vertical = 8.dp),
+            .padding(horizontal = ClaritySpace.s16.dp, vertical = 8.dp),
     ) {
         Box(
             modifier = Modifier
@@ -270,7 +259,7 @@ fun MinimizedCallBubble(
                     else -> "${CallContractHelpers.formatCallElapsedDuration(elapsedSecs)} · ${ClarityStrings.callsExpandStage}"
                 },
                 style = type.badge,
-                color = Color.White.copy(alpha = 0.78f),
+                color = Color.White.copy(alpha = 0.82f),
                 maxLines = 1,
             )
         }
@@ -280,7 +269,7 @@ fun MinimizedCallBubble(
             modifier = Modifier
                 .size(38.dp)
                 .clip(CircleShape)
-                .background(if (call.isMicEnabled) Color.White.copy(alpha = 0.14f) else colors.danger.copy(alpha = 0.85f))
+                .background(if (call.isMicEnabled) Color.White.copy(alpha = 0.14f) else leaveDangerBg)
                 .clickable(onClick = onToggleMic)
                 .semantics {
                     contentDescription = if (call.isMicEnabled) ClarityStrings.callsMuteMic else ClarityStrings.callsUnmuteMic
@@ -298,7 +287,7 @@ fun MinimizedCallBubble(
             modifier = Modifier
                 .size(38.dp)
                 .clip(CircleShape)
-                .background(colors.danger)
+                .background(leaveDangerBg)
                 .clickable(onClick = onLeave)
                 .semantics { contentDescription = ClarityStrings.callsLeave },
         ) {
@@ -334,6 +323,7 @@ fun CallStageScreen(
     onLeave: () -> Unit,
     onAttachVideoRenderer: (participantId: String, isScreenShare: Boolean, renderer: Any) -> Unit,
     onDetachVideoRenderer: (participantId: String, isScreenShare: Boolean, renderer: Any) -> Unit,
+    onDetachAndReleaseVideoRenderer: (participantId: String, isScreenShare: Boolean, renderer: Any) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     BackHandler(onBack = onMinimize)
@@ -404,13 +394,14 @@ fun CallStageScreen(
                     isDemoMode = isDemoMode,
                     onAttachVideoRenderer = onAttachVideoRenderer,
                     onDetachVideoRenderer = onDetachVideoRenderer,
+                    onDetachAndReleaseVideoRenderer = onDetachAndReleaseVideoRenderer,
                     modifier = Modifier
                         .weight(1f)
                         .fillMaxWidth(),
                 )
                 Spacer(Modifier.height(10.dp))
                 LazyRow(
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
                     modifier = Modifier
                         .fillMaxWidth()
                         .height(108.dp),
@@ -423,6 +414,7 @@ fun CallStageScreen(
                             compact = true,
                             onAttachVideoRenderer = onAttachVideoRenderer,
                             onDetachVideoRenderer = onDetachVideoRenderer,
+                            onDetachAndReleaseVideoRenderer = onDetachAndReleaseVideoRenderer,
                             modifier = Modifier
                                 .width(136.dp)
                                 .height(108.dp),
@@ -437,7 +429,7 @@ fun CallStageScreen(
                 LazyVerticalGrid(
                     columns = GridCells.Fixed(columns),
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp, Alignment.CenterVertically),
                     contentPadding = PaddingValues(vertical = 4.dp),
                     modifier = Modifier.fillMaxSize(),
                 ) {
@@ -449,6 +441,7 @@ fun CallStageScreen(
                             compact = false,
                             onAttachVideoRenderer = onAttachVideoRenderer,
                             onDetachVideoRenderer = onDetachVideoRenderer,
+                            onDetachAndReleaseVideoRenderer = onDetachAndReleaseVideoRenderer,
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .aspectRatio(if (columns == 1) 0.85f else 0.92f),
@@ -623,7 +616,7 @@ fun CallStageScreen(
                     modifier = Modifier
                         .height(48.dp)
                         .clip(CircleShape)
-                        .background(colors.danger)
+                        .background(Color(ClarityColors.Light.danger))
                         .clickable(onClick = onLeave)
                         .padding(horizontal = 16.dp)
                         .semantics { contentDescription = ClarityStrings.callsLeave },
@@ -707,6 +700,7 @@ private fun ScreenShareHeroCanvas(
     isDemoMode: Boolean,
     onAttachVideoRenderer: (participantId: String, isScreenShare: Boolean, renderer: Any) -> Unit,
     onDetachVideoRenderer: (participantId: String, isScreenShare: Boolean, renderer: Any) -> Unit,
+    onDetachAndReleaseVideoRenderer: (participantId: String, isScreenShare: Boolean, renderer: Any) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val colors = ClarityTheme.colors
@@ -725,6 +719,7 @@ private fun ScreenShareHeroCanvas(
                 isScreenShare = true,
                 onAttach = onAttachVideoRenderer,
                 onDetach = onDetachVideoRenderer,
+                onDetachAndRelease = onDetachAndReleaseVideoRenderer,
                 modifier = Modifier.fillMaxSize(),
             )
         } else {
@@ -814,6 +809,7 @@ private fun ParticipantStageTile(
     compact: Boolean,
     onAttachVideoRenderer: (participantId: String, isScreenShare: Boolean, renderer: Any) -> Unit,
     onDetachVideoRenderer: (participantId: String, isScreenShare: Boolean, renderer: Any) -> Unit,
+    onDetachAndReleaseVideoRenderer: (participantId: String, isScreenShare: Boolean, renderer: Any) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val colors = ClarityTheme.colors
@@ -834,6 +830,7 @@ private fun ParticipantStageTile(
                 isScreenShare = false,
                 onAttach = onAttachVideoRenderer,
                 onDetach = onDetachVideoRenderer,
+                onDetachAndRelease = onDetachAndReleaseVideoRenderer,
                 modifier = Modifier.fillMaxSize(),
             )
         } else {
@@ -886,6 +883,7 @@ private fun LiveKitVideoSurface(
     isScreenShare: Boolean,
     onAttach: (participantId: String, isScreenShare: Boolean, renderer: Any) -> Unit,
     onDetach: (participantId: String, isScreenShare: Boolean, renderer: Any) -> Unit,
+    onDetachAndRelease: (participantId: String, isScreenShare: Boolean, renderer: Any) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     var rendererRef by remember { mutableStateOf<SurfaceViewRenderer?>(null) }
@@ -905,6 +903,12 @@ private fun LiveKitVideoSurface(
     AndroidView(
         factory = { ctx ->
             SurfaceViewRenderer(ctx).also { rendererRef = it }
+        },
+        onRelease = { renderer ->
+            onDetachAndRelease(participantId, isScreenShare, renderer)
+            if (rendererRef === renderer) {
+                rendererRef = null
+            }
         },
         modifier = modifier,
     )
