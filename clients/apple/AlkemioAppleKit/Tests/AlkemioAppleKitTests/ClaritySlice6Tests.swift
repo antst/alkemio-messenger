@@ -407,4 +407,62 @@ final class ClaritySlice6Tests: XCTestCase {
             XCTFail("Expected granted .notDetermined to succeed, got \(error)")
         }
     }
+
+    func testVideoInputDeviceSnapshotHydrationAndSelection() async {
+        @MainActor
+        final class MockVideoCallTransport: CallTransport {
+            var onSnapshotChanged: ((CallTransportSnapshot) -> Void)?
+            var selectedVideoIds: [String] = []
+            var devices: [CallVideoDevice] = [
+                CallVideoDevice(id: "cam-builtin", name: "FaceTime HD Camera", isDefault: true),
+                CallVideoDevice(id: "cam-usb", name: "Logitech Brio 4K", isDefault: false),
+            ]
+            var activeId: String? = "cam-builtin"
+
+            func connect(url: String, token: String, enableMic: Bool, enableVideo: Bool) async throws {}
+            func disconnect() async {}
+            func setMicrophone(enabled: Bool) async throws {}
+            func setCamera(enabled: Bool) async throws {}
+            func startScreenShare(source: ScreenShareSourceDescriptor?, options: ScreenShareOptions) async throws {}
+            func stopScreenShare() async throws {}
+            func selectAudioInput(deviceId: String) async {}
+            func selectAudioOutput(deviceId: String) async {}
+            func selectVideoInput(deviceId: String) async throws {
+                selectedVideoIds.append(deviceId)
+                activeId = deviceId
+                emit()
+            }
+
+            func emit() {
+                onSnapshotChanged?(
+                    CallTransportSnapshot(
+                        connectionState: .connected,
+                        isMicEnabled: true,
+                        isCameraEnabled: true,
+                        videoInputDevices: devices,
+                        selectedVideoInputId: activeId
+                    )
+                )
+            }
+        }
+
+        let transport = MockVideoCallTransport()
+        let store = MessengerStore(
+            dataDir: FileManager.default.temporaryDirectory
+                .appendingPathComponent("alkemio-slice6-cam-\(UUID().uuidString)")
+                .path,
+            secureStore: Slice6SecureStore(),
+            oauthAuthorizer: Slice6OAuthAuthorizer(),
+            callTransport: transport
+        )
+        store.sessionState = .signedIn
+
+        transport.emit()
+        XCTAssertEqual(store.callVideoInputDevices.map(\.id), ["cam-builtin", "cam-usb"])
+        XCTAssertEqual(store.selectedCallVideoInputId, "cam-builtin")
+
+        await store.selectCallVideoInput("cam-usb")
+        XCTAssertEqual(transport.selectedVideoIds, ["cam-usb"])
+        XCTAssertEqual(store.selectedCallVideoInputId, "cam-usb")
+    }
 }

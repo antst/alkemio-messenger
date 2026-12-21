@@ -826,8 +826,25 @@ public struct CallStageView: View {
                             }
                         }
                     }
-                    if store.callAudioInputDevices.isEmpty && store.callAudioOutputDevices.isEmpty {
-                        Text("Using system audio devices")
+                    if !store.callVideoInputDevices.isEmpty {
+                        Section("Camera") {
+                            ForEach(store.callVideoInputDevices) { device in
+                                Button {
+                                    Task { await store.selectCallVideoInput(device.id) }
+                                } label: {
+                                    Label(
+                                        device.name,
+                                        systemImage: store.selectedCallVideoInputId == device.id ? "checkmark" : ""
+                                    )
+                                }
+                            }
+                        }
+                    }
+                    if store.callAudioInputDevices.isEmpty
+                        && store.callAudioOutputDevices.isEmpty
+                        && store.callVideoInputDevices.isEmpty
+                    {
+                        Text("Using system audio & video devices")
                     }
                 } label: {
                     Image(systemName: "chevron.up")
@@ -843,15 +860,48 @@ public struct CallStageView: View {
                 #endif
             }
 
-            // Camera toggle
-            hudCircleButton(
-                icon: store.isCallCameraEnabled ? .callVideo : .callVideoOff,
-                help: store.isCallCameraEnabled ? ClarityStrings.callsCameraOff : ClarityStrings.callsCameraOn,
-                isActive: store.isCallCameraEnabled
-            ) {
-                Task { await store.toggleCallCamera() }
+            // Camera toggle + macOS camera device chevron
+            HStack(spacing: 2) {
+                hudCircleButton(
+                    icon: store.isCallCameraEnabled ? .callVideo : .callVideoOff,
+                    help: store.isCallCameraEnabled ? ClarityStrings.callsCameraOff : ClarityStrings.callsCameraOn,
+                    isActive: store.isCallCameraEnabled
+                ) {
+                    Task { await store.toggleCallCamera() }
+                }
+                .focused($focusedHudControl, equals: .camera)
+
+                #if os(macOS)
+                Menu {
+                    if !store.callVideoInputDevices.isEmpty {
+                        Section("Camera") {
+                            ForEach(store.callVideoInputDevices) { device in
+                                Button {
+                                    Task { await store.selectCallVideoInput(device.id) }
+                                } label: {
+                                    Label(
+                                        device.name,
+                                        systemImage: store.selectedCallVideoInputId == device.id ? "checkmark" : ""
+                                    )
+                                }
+                            }
+                        }
+                    } else {
+                        Text("Using system camera")
+                    }
+                } label: {
+                    Image(systemName: "chevron.up")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(Color.white.opacity(0.8))
+                        .frame(width: 22, height: 44)
+                }
+                .menuStyle(.borderlessButton)
+                .menuIndicator(.hidden)
+                .fixedSize()
+                .help("Camera")
+                .accessibilityLabel("Camera")
+                #endif
             }
-            .focused($focusedHudControl, equals: .camera)
 
             // Screen share toggle
             hudCircleButton(

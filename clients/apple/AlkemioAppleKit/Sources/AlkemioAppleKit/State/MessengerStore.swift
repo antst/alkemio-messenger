@@ -362,6 +362,8 @@ public final class MessengerStore {
     public var callAudioOutputDevices: [CallAudioDevice] = []
     public var selectedCallAudioInputId: String?
     public var selectedCallAudioOutputId: String?
+    public var callVideoInputDevices: [CallVideoDevice] = []
+    public var selectedCallVideoInputId: String?
 
     public var bannedMembers: [FfiUserDirectoryEntry] = []
     public var isLoadingBannedMembers: Bool = false
@@ -5479,6 +5481,8 @@ public final class MessengerStore {
         callAudioOutputDevices = snapshot.audioOutputDevices
         selectedCallAudioInputId = snapshot.selectedAudioInputId
         selectedCallAudioOutputId = snapshot.selectedAudioOutputId
+        callVideoInputDevices = snapshot.videoInputDevices
+        selectedCallVideoInputId = snapshot.selectedVideoInputId
     }
 
     /// Starts a new LiveKit call or joins an existing active call in `roomId`.
@@ -5895,6 +5899,15 @@ public final class MessengerStore {
 
     public func selectCallAudioOutput(_ deviceId: String) async {
         await callTransport.selectAudioOutput(deviceId: deviceId)
+    }
+
+    public func selectCallVideoInput(_ deviceId: String) async {
+        do {
+            try await callTransport.selectVideoInput(deviceId: deviceId)
+            selectedCallVideoInputId = deviceId
+        } catch {
+            errorBanner = "Failed to switch camera: \(describeError(error))"
+        }
     }
 
     // MARK: - Room Management, Moderation & Virtual Contributor Reset (WP-M3)

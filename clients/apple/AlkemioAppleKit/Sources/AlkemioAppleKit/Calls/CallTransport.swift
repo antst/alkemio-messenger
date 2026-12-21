@@ -131,6 +131,19 @@ public struct CallAudioDevice: Identifiable, Equatable, Sendable {
     }
 }
 
+/// Camera / video input device descriptor (used for macOS multi-camera switching).
+public struct CallVideoDevice: Identifiable, Equatable, Sendable {
+    public let id: String
+    public let name: String
+    public let isDefault: Bool
+
+    public init(id: String, name: String, isDefault: Bool = false) {
+        self.id = id
+        self.name = name
+        self.isDefault = isDefault
+    }
+}
+
 /// User-facing media capture permission error thrown when camera or microphone access is denied.
 public enum CallMediaPermissionError: LocalizedError, Equatable, Sendable {
     case cameraDenied
@@ -276,6 +289,8 @@ public struct CallTransportSnapshot: @unchecked Sendable {
     public let audioOutputDevices: [CallAudioDevice]
     public let selectedAudioInputId: String?
     public let selectedAudioOutputId: String?
+    public let videoInputDevices: [CallVideoDevice]
+    public let selectedVideoInputId: String?
 
     public init(
         connectionState: CallConnectionState = .disconnected,
@@ -286,7 +301,9 @@ public struct CallTransportSnapshot: @unchecked Sendable {
         audioInputDevices: [CallAudioDevice] = [],
         audioOutputDevices: [CallAudioDevice] = [],
         selectedAudioInputId: String? = nil,
-        selectedAudioOutputId: String? = nil
+        selectedAudioOutputId: String? = nil,
+        videoInputDevices: [CallVideoDevice] = [],
+        selectedVideoInputId: String? = nil
     ) {
         self.connectionState = connectionState
         self.participants = participants
@@ -297,6 +314,8 @@ public struct CallTransportSnapshot: @unchecked Sendable {
         self.audioOutputDevices = audioOutputDevices
         self.selectedAudioInputId = selectedAudioInputId
         self.selectedAudioOutputId = selectedAudioOutputId
+        self.videoInputDevices = videoInputDevices
+        self.selectedVideoInputId = selectedVideoInputId
     }
 }
 
@@ -482,10 +501,12 @@ public protocol CallTransport: AnyObject {
     func stopScreenShare() async throws
     func selectAudioInput(deviceId: String) async
     func selectAudioOutput(deviceId: String) async
+    func selectVideoInput(deviceId: String) async throws
     func switchCameraPosition() async throws
 }
 
 public extension CallTransport {
+    func selectVideoInput(deviceId: String) async throws {}
     func switchCameraPosition() async throws {}
 }
 
@@ -545,9 +566,46 @@ public final class LiveKitCallTransport: NSObject, CallTransport {
     /// Tracked cancellable `publish(...)` tasks so `disconnect()` / retirement cancels queued
     /// publishes immediately.
     private var activePublishTasks: [UUID: Task<LocalTrackPublication, Error>] = [:]
+    #if os(macOS)
+    private static let persistedVideoInputDefaultsKey = "alkemio.call.selectedVideoInputId"
+    private var selectedVideoInputId: String?
+    private nonisolated(unsafe) var videoDeviceObservers: [NSObjectProtocol] = []
+    #endif
 
     public override init() {
         super.init()
+        #if os(macOS)
+        selectedVideoInputId = UserDefaults.standard.string(forKey: Self.persistedVideoInputDefaultsKey)
+        let center = NotificationCenter.default
+        let handleChange: @Sendable (Notification) -> Void = { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.emitSnapshot()
+            }
+        }
+        videoDeviceObservers = [
+            center.addObserver(
+                forName: AVCaptureDevice.wasConnectedNotification,
+                object: nil,
+                queue: nil,
+                using: handleChange
+            ),
+            center.addObserver(
+                forName: AVCaptureDevice.wasDisconnectedNotification,
+                object: nil,
+                queue: nil,
+                using: handleChange
+            ),
+        ]
+        #endif
+    }
+
+    deinit {
+        #if os(macOS)
+        let center = NotificationCenter.default
+        for observer in videoDeviceObservers {
+            center.removeObserver(observer)
+        }
+        #endif
     }
 
     public func connect(url: String, token: String, enableMic: Bool, enableVideo: Bool) async throws {
@@ -1196,7 +1254,18 @@ public final class LiveKitCallTransport: NSObject, CallTransport {
               self.cameraEpoch == myCameraEpoch,
               self.isCameraDesired
         else { return nil }
+        #if os(macOS)
+        let cameraOptions: CameraCaptureOptions
+        if let chosenDevice = resolvedSelectedVideoInputDevice() {
+            selectedVideoInputId = chosenDevice.uniqueID
+            cameraOptions = CameraCaptureOptions(device: chosenDevice)
+        } else {
+            cameraOptions = CameraCaptureOptions()
+        }
+        let track = await LocalVideoTrack.createCameraTrack(options: cameraOptions)
+        #else
         let track = await LocalVideoTrack.createCameraTrack()
+        #endif
         return try await publishTrackedVideo(track: track, in: room, gen: gen, myCameraEpoch: myCameraEpoch)
     }
 
@@ -1726,6 +1795,59 @@ public final class LiveKitCallTransport: NSObject, CallTransport {
         #endif
     }
 
+    #if os(macOS)
+    private static func discoverVideoInputDevices() -> [AVCaptureDevice] {
+        let discovery = AVCaptureDevice.DiscoverySession(
+            deviceTypes: [.builtInWideAngleCamera, .external, .continuityCamera],
+            mediaType: .video,
+            position: .unspecified
+        )
+        return discovery.devices
+    }
+
+    private func resolvedSelectedVideoInputDevice() -> AVCaptureDevice? {
+        let devices = Self.discoverVideoInputDevices()
+        if let saved = selectedVideoInputId,
+           let matched = devices.first(where: { $0.uniqueID == saved })
+        {
+            return matched
+        }
+        return AVCaptureDevice.default(for: .video) ?? devices.first
+    }
+    #endif
+
+    public func selectVideoInput(deviceId: String) async throws {
+        #if os(macOS)
+        let devices = Self.discoverVideoInputDevices()
+        guard let device = devices.first(where: { $0.uniqueID == deviceId }) else {
+            emitSnapshot()
+            return
+        }
+        selectedVideoInputId = device.uniqueID
+        UserDefaults.standard.set(device.uniqueID, forKey: Self.persistedVideoInputDefaultsKey)
+        if let room, isRoomConnected {
+            for pub in room.localParticipant.localVideoTracks where pub.source == .camera {
+                if let videoTrack = pub.track as? LocalVideoTrack,
+                   let cameraCapturer = videoTrack.capturer as? CameraCapturer
+                {
+                    let currentOptions = cameraCapturer.options
+                    let newOptions = CameraCaptureOptions(
+                        deviceType: device.deviceType,
+                        device: device,
+                        position: device.position,
+                        preferredFormat: currentOptions.preferredFormat,
+                        dimensions: currentOptions.dimensions,
+                        fps: currentOptions.fps
+                    )
+                    try await cameraCapturer.set(options: newOptions)
+                    break
+                }
+            }
+        }
+        emitSnapshot()
+        #endif
+    }
+
     private func emitSnapshot() {
         let participants = buildParticipantStates()
         #if os(macOS)
@@ -1737,11 +1859,34 @@ public final class LiveKitCallTransport: NSObject, CallTransport {
         }
         let selectedInput = AudioManager.shared.inputDevice.deviceId
         let selectedOutput = AudioManager.shared.outputDevice.deviceId
+        let discoveredCameras = Self.discoverVideoInputDevices()
+        let defaultCameraId = AVCaptureDevice.default(for: .video)?.uniqueID
+        let videoInputs = discoveredCameras.map {
+            CallVideoDevice(
+                id: $0.uniqueID,
+                name: $0.localizedName,
+                isDefault: $0.uniqueID == defaultCameraId
+            )
+        }
+        let activeCapturerDeviceId: String? = room?.localParticipant.localVideoTracks
+            .first(where: { $0.source == .camera && !$0.isMuted })
+            .flatMap { ($0.track as? LocalVideoTrack)?.capturer as? CameraCapturer }?
+            .options.device?.uniqueID
+        let selectedVideoId: String?
+        if let saved = selectedVideoInputId, videoInputs.contains(where: { $0.id == saved }) {
+            selectedVideoId = saved
+        } else if let active = activeCapturerDeviceId, videoInputs.contains(where: { $0.id == active }) {
+            selectedVideoId = active
+        } else {
+            selectedVideoId = defaultCameraId ?? videoInputs.first?.id
+        }
         #else
         let inputs: [CallAudioDevice] = []
         let outputs: [CallAudioDevice] = []
         let selectedInput: String? = nil
         let selectedOutput: String? = nil
+        let videoInputs: [CallVideoDevice] = []
+        let selectedVideoId: String? = nil
         #endif
 
         let snapshot = CallTransportSnapshot(
@@ -1753,7 +1898,9 @@ public final class LiveKitCallTransport: NSObject, CallTransport {
             audioInputDevices: inputs,
             audioOutputDevices: outputs,
             selectedAudioInputId: selectedInput,
-            selectedAudioOutputId: selectedOutput
+            selectedAudioOutputId: selectedOutput,
+            videoInputDevices: videoInputs,
+            selectedVideoInputId: selectedVideoId
         )
         onSnapshotChanged?(snapshot)
     }
