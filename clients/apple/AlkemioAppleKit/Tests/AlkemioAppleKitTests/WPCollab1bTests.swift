@@ -406,6 +406,27 @@ final class WPCollab1bTests: XCTestCase {
             XCTAssertFalse(presentation.message.isEmpty)
         }
 
+        // Client-web parity: while live & healthy, background DB flush (.saving/.unconfirmed)
+        // keeps the visible pill calmly on "Saved"; .draining with unsaved edits shows "Saving…";
+        // .delayed still surfaces "Save delayed".
+        session.status = CollabStatus(
+            phase: .live, save: .saving, banner: nil,
+            editable: true, viewOnly: false, hasUnsavedEdits: true, users: 1
+        )
+        XCTAssertEqual(session.statusPill.label, ClarityStrings.docStatusSaved)
+
+        session.status = CollabStatus(
+            phase: .draining, save: .saving, banner: nil,
+            editable: false, viewOnly: false, hasUnsavedEdits: true, users: 1
+        )
+        XCTAssertEqual(session.statusPill.label, ClarityStrings.docStatusSaving)
+
+        session.status = CollabStatus(
+            phase: .live, save: .delayed, banner: nil,
+            editable: true, viewOnly: false, hasUnsavedEdits: true, users: 1
+        )
+        XCTAssertEqual(session.statusPill.label, ClarityStrings.docStatusSaveDelayed)
+
         // Unsaved close confirmation ONLY fires for unsaveable states, NOT normal offline
         session.status = CollabStatus(
             phase: .offline, save: .unconfirmed, banner: .offline,

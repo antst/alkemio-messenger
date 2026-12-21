@@ -241,18 +241,15 @@ public final class MemoDocumentSession: Identifiable {
                 icon: .docOffline,
                 tone: .warning
             )
-        case .live, .draining, .ended, .closed:
+        case .live:
+            // Match `alkem-io/client-web` (`unifiedCollabProvider.ts`): while online and healthy,
+            // keep the pill calmly on "Saved" as soon as edits are sent over WebSocket instead of
+            // flashing "Saving…" during the server's 4-5s background DB flush window.
             switch status.save {
-            case .saved:
+            case .saved, .saving, .unconfirmed:
                 return MemoStatusPillPresentation(
                     label: ClarityStrings.docStatusSaved,
                     icon: .docSaved,
-                    tone: .info
-                )
-            case .saving, .unconfirmed:
-                return MemoStatusPillPresentation(
-                    label: ClarityStrings.docStatusSaving,
-                    icon: .docSaving,
                     tone: .info
                 )
             case .delayed:
@@ -260,6 +257,42 @@ public final class MemoDocumentSession: Identifiable {
                     label: ClarityStrings.docStatusSaveDelayed,
                     icon: .docSaveDelayed,
                     tone: .warning
+                )
+            }
+        case .draining:
+            switch status.save {
+            case .delayed:
+                return MemoStatusPillPresentation(
+                    label: ClarityStrings.docStatusSaveDelayed,
+                    icon: .docSaveDelayed,
+                    tone: .warning
+                )
+            case .saving, .unconfirmed where status.hasUnsavedEdits:
+                return MemoStatusPillPresentation(
+                    label: ClarityStrings.docStatusSaving,
+                    icon: .docSaving,
+                    tone: .info
+                )
+            default:
+                return MemoStatusPillPresentation(
+                    label: ClarityStrings.docStatusSaved,
+                    icon: .docSaved,
+                    tone: .info
+                )
+            }
+        case .ended, .closed:
+            switch status.save {
+            case .delayed:
+                return MemoStatusPillPresentation(
+                    label: ClarityStrings.docStatusSaveDelayed,
+                    icon: .docSaveDelayed,
+                    tone: .warning
+                )
+            case .saved, .saving, .unconfirmed:
+                return MemoStatusPillPresentation(
+                    label: ClarityStrings.docStatusSaved,
+                    icon: .docSaved,
+                    tone: .info
                 )
             }
         }
