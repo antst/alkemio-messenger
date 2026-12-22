@@ -642,4 +642,129 @@ final class ClaritySlice6Tests: XCTestCase {
         XCTAssertFalse(MessengerStore.canEditMessage(otherSent, myActorId: "actor-me"))
         XCTAssertFalse(MessengerStore.canDeleteMessage(otherSent, myActorId: "actor-me"))
     }
+
+    func testMobileVerticalResizeOffsetShiftsTimelineOnKeyboardAndPreservesScrolledUpOnDismiss() {
+        // 1. Keyboard opens while pinned at bottom -> stays glued to new maxOffsetY.
+        let shrinkPinned = TimelineViewportPlanner.verticalResizeTargetOffsetY(
+            wasPinnedToBottom: true,
+            previousOffsetY: 1200,
+            previousViewportHeight: 700,
+            newViewportHeight: 400,
+            minOffsetY: 0,
+            maxOffsetY: 1500
+        )
+        XCTAssertEqual(shrinkPinned, 1500)
+
+        // 2. Keyboard opens while scrolled up -> shifts up by deltaH (300) so message above composer stays visible.
+        let shrinkScrolledUp = TimelineViewportPlanner.verticalResizeTargetOffsetY(
+            wasPinnedToBottom: false,
+            previousOffsetY: 600,
+            previousViewportHeight: 700,
+            newViewportHeight: 400,
+            minOffsetY: 0,
+            maxOffsetY: 1500
+        )
+        XCTAssertEqual(shrinkScrolledUp, 900)
+
+        // 3. Short conversation (contentHeight < newViewportHeight -> maxOffsetY == minOffsetY == 0) stays at minOffsetY.
+        let shrinkShort = TimelineViewportPlanner.verticalResizeTargetOffsetY(
+            wasPinnedToBottom: true,
+            previousOffsetY: 0,
+            previousViewportHeight: 700,
+            newViewportHeight: 400,
+            minOffsetY: 0,
+            maxOffsetY: 0
+        )
+        XCTAssertEqual(shrinkShort, 0)
+
+        // 4. Keyboard dismisses while scrolled up -> returns nil so reading position is NEVER yanked upward.
+        let growScrolledUp = TimelineViewportPlanner.verticalResizeTargetOffsetY(
+            wasPinnedToBottom: false,
+            previousOffsetY: 600,
+            previousViewportHeight: 400,
+            newViewportHeight: 700,
+            minOffsetY: 0,
+            maxOffsetY: 1200
+        )
+        XCTAssertNil(growScrolledUp)
+
+        // 5. Keyboard dismisses while pinned at bottom -> rides cleanly back down to maxOffsetY.
+        let growPinned = TimelineViewportPlanner.verticalResizeTargetOffsetY(
+            wasPinnedToBottom: true,
+            previousOffsetY: 1500,
+            previousViewportHeight: 400,
+            newViewportHeight: 700,
+            minOffsetY: 0,
+            maxOffsetY: 1200
+        )
+        XCTAssertEqual(growPinned, 1200)
+    }
+
+    func testUpwardScrollDismissesKeyboardOnDistanceOrFastFlickOnlyOnce() {
+        // 1. Upward scroll >= 64 pt dismisses keyboard.
+        XCTAssertTrue(
+            TimelineViewportPlanner.shouldDismissKeyboardOnUpwardScroll(
+                dragStartOffsetY: 1000,
+                currentOffsetY: 936,
+                velocityY: nil,
+                isUserDragging: true,
+                hasAlreadyDismissed: false
+            )
+        )
+
+        // 2. Latch blocks duplicate dismissal within the same drag.
+        XCTAssertFalse(
+            TimelineViewportPlanner.shouldDismissKeyboardOnUpwardScroll(
+                dragStartOffsetY: 1000,
+                currentOffsetY: 800,
+                velocityY: -1.2,
+                isUserDragging: true,
+                hasAlreadyDismissed: true
+            )
+        )
+
+        // 3. Fast upward flick (velocityY <= -0.6 pt/ms with > 8 pt upward travel) dismisses.
+        XCTAssertTrue(
+            TimelineViewportPlanner.shouldDismissKeyboardOnUpwardScroll(
+                dragStartOffsetY: 1000,
+                currentOffsetY: 985,
+                velocityY: -0.75,
+                isUserDragging: true,
+                hasAlreadyDismissed: false
+            )
+        )
+
+        // 4. Small slow nudge (< 64 pt, slow velocity) does NOT dismiss.
+        XCTAssertFalse(
+            TimelineViewportPlanner.shouldDismissKeyboardOnUpwardScroll(
+                dragStartOffsetY: 1000,
+                currentOffsetY: 960,
+                velocityY: -0.2,
+                isUserDragging: true,
+                hasAlreadyDismissed: false
+            )
+        )
+
+        // 5. Downward scroll toward newer messages does NOT dismiss.
+        XCTAssertFalse(
+            TimelineViewportPlanner.shouldDismissKeyboardOnUpwardScroll(
+                dragStartOffsetY: 1000,
+                currentOffsetY: 1120,
+                velocityY: 1.0,
+                isUserDragging: true,
+                hasAlreadyDismissed: false
+            )
+        )
+
+        // 6. Programmatic scroll (`isUserDragging == false`) does NOT dismiss.
+        XCTAssertFalse(
+            TimelineViewportPlanner.shouldDismissKeyboardOnUpwardScroll(
+                dragStartOffsetY: 1000,
+                currentOffsetY: 700,
+                velocityY: -2.0,
+                isUserDragging: false,
+                hasAlreadyDismissed: false
+            )
+        )
+    }
 }

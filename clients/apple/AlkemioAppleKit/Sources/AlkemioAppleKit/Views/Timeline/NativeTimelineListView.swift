@@ -139,6 +139,72 @@ public enum TimelineViewportPlanner {
         previousHeight > 1 && currentHeight > 1 && abs(currentHeight - previousHeight) > tolerance
     }
 
+    /// Computes the target scroll offset on mobile (iOS/iPadOS) when the timeline viewport height
+    /// changes (e.g. software keyboard opening/closing, multiline composer growth, reply/edit banner):
+    /// - **Shrink** (`deltaH > 0.5`, keyboard opening / composer expanding) while not actively
+    ///   dragging: stays glued to bottom if `wasPinnedToBottom`, otherwise shifts upward by
+    ///   `deltaH` (clamped) so messages just above the composer are never hidden.
+    /// - **Grow** (`deltaH < -0.5`, keyboard dismissing / composer shrinking): stays glued to
+    ///   bottom if `wasPinnedToBottom && !isUserInteracting`; when scrolled up (e.g. user scrolled
+    ///   up into history to dismiss the keyboard), returns `nil` (clamping only if beyond
+    ///   `maxOffsetY`) so reading position is never yanked upward.
+    public static func verticalResizeTargetOffsetY(
+        wasPinnedToBottom: Bool,
+        previousOffsetY: CGFloat,
+        previousViewportHeight: CGFloat,
+        newViewportHeight: CGFloat,
+        minOffsetY: CGFloat,
+        maxOffsetY: CGFloat,
+        isUserInteracting: Bool = false
+    ) -> CGFloat? {
+        guard previousViewportHeight > 1, newViewportHeight > 1 else { return nil }
+        let deltaH = previousViewportHeight - newViewportHeight
+        if deltaH > 0.5 {
+            guard !isUserInteracting else { return nil }
+            if wasPinnedToBottom {
+                return bottomOffsetY(minOffsetY: minOffsetY, maxOffsetY: maxOffsetY)
+            }
+            return clampOffsetY(previousOffsetY + deltaH, minOffsetY: minOffsetY, maxOffsetY: maxOffsetY)
+        }
+        if deltaH < -0.5 {
+            if wasPinnedToBottom && !isUserInteracting {
+                return bottomOffsetY(minOffsetY: minOffsetY, maxOffsetY: maxOffsetY)
+            }
+            if previousOffsetY > maxOffsetY + 0.5 {
+                return clampOffsetY(previousOffsetY, minOffsetY: minOffsetY, maxOffsetY: maxOffsetY)
+            }
+            return nil
+        }
+        return nil
+    }
+
+    /// Telegram-style upward history scroll keyboard dismissal:
+    /// Dismisses the software keyboard once per drag gesture when the user scrolls upward into
+    /// older messages by at least `distanceThreshold` (default `64 pt`) or flicks upward at
+    /// `velocityY <= velocityThreshold` (default `-0.6 pt/ms` = `-600 pt/s`, with at least `8 pt`
+    /// of upward travel so opposite-direction nudges never falsely dismiss).
+    public static func shouldDismissKeyboardOnUpwardScroll(
+        dragStartOffsetY: CGFloat?,
+        currentOffsetY: CGFloat,
+        velocityY: CGFloat?,
+        isUserDragging: Bool,
+        hasAlreadyDismissed: Bool,
+        distanceThreshold: CGFloat = 64.0,
+        velocityThreshold: CGFloat = -0.6
+    ) -> Bool {
+        guard isUserDragging, !hasAlreadyDismissed, let startY = dragStartOffsetY else {
+            return false
+        }
+        let upwardDistance = startY - currentOffsetY
+        if upwardDistance >= distanceThreshold {
+            return true
+        }
+        if let velocityY, velocityY <= velocityThreshold, upwardDistance > 8.0 {
+            return true
+        }
+        return false
+    }
+
     /// Computes the target scroll offset after a viewport resize (vertical height change,
     /// horizontal width re-wrap, or diagonal live-drag resize).
     ///
@@ -2095,6 +2161,9 @@ struct NativeTimelineListView<RowContent: View>: UIViewRepresentable {
         collectionView.onDidMoveToWindow = { [weak coordinator = context.coordinator] in
             coordinator?.flushDeferredReadReceiptIfActive()
         }
+        collectionView.onBoundsSizeChanged = { [weak coordinator = context.coordinator] in
+            coordinator?.handleViewportDidResize()
+        }
         collectionView.backgroundColor = .clear
         collectionView.alwaysBounceVertical = true
         collectionView.keyboardDismissMode = .interactive
@@ -2111,11 +2180,24 @@ struct NativeTimelineListView<RowContent: View>: UIViewRepresentable {
 
     private final class TimelineUICollectionView: UICollectionView {
         var onDidMoveToWindow: (() -> Void)?
+        var onBoundsSizeChanged: (() -> Void)?
+        private var lastLaidOutBoundsSize: CGSize = .zero
 
         override func didMoveToWindow() {
             super.didMoveToWindow()
             if window != nil {
                 onDidMoveToWindow?()
+            }
+        }
+
+        override func layoutSubviews() {
+            super.layoutSubviews()
+            let currentSize = bounds.size
+            if abs(currentSize.width - lastLaidOutBoundsSize.width) > 0.5
+                || abs(currentSize.height - lastLaidOutBoundsSize.height) > 0.5
+            {
+                lastLaidOutBoundsSize = currentSize
+                onBoundsSizeChanged?()
             }
         }
     }
@@ -2147,6 +2229,11 @@ struct NativeTimelineListView<RowContent: View>: UIViewRepresentable {
         private var animationEpoch: UInt64 = 0
         private var hasRequestedAutoPaginateForCurrentEntries: Bool = false
         private var hasDeferredReadReceiptWhileInactive: Bool = false
+        private var lastKnownViewportHeight: CGFloat = 0
+        private var lastKnownViewportWidth: CGFloat = 0
+        private var isPinnedToBottom: Bool = true
+        private var dragStartOffsetY: CGFloat?
+        private var hasDismissedKeyboardForCurrentDrag: Bool = false
         private var observers: [NSObjectProtocol] = []
 
         @discardableResult
@@ -2289,10 +2376,18 @@ struct NativeTimelineListView<RowContent: View>: UIViewRepresentable {
                 MainActor.assumeIsolated {
                     guard let self,
                           self.programmaticScrollDepth == 0,
-                          self.needsInitialPositioningOnLayout,
                           cv.bounds.height > 1
                     else { return }
-                    self.positionInitialViewport()
+                    if self.needsInitialPositioningOnLayout {
+                        self.lastKnownViewportHeight = cv.bounds.height
+                        self.lastKnownViewportWidth = cv.bounds.width
+                        self.positionInitialViewport()
+                    } else if TimelineViewportPlanner.isViewportHeightResize(
+                        previousHeight: self.lastKnownViewportHeight,
+                        currentHeight: cv.bounds.height
+                    ) || (self.lastKnownViewportWidth > 1 && abs(cv.bounds.width - self.lastKnownViewportWidth) > 0.5) {
+                        self.handleViewportDidResize()
+                    }
                 }
             }
             let registration = UICollectionView.CellRegistration<UICollectionViewCell, String> { [weak self] cell, _, itemId in
@@ -2699,6 +2794,9 @@ struct NativeTimelineListView<RowContent: View>: UIViewRepresentable {
                 snappedUnreadDividerForRoomId = nil
                 hasRequestedAutoPaginateForCurrentEntries = false
                 hasDeferredReadReceiptWhileInactive = false
+                isPinnedToBottom = true
+                dragStartOffsetY = nil
+                hasDismissedKeyboardForCurrentDrag = false
                 handledScrollToMessageNonce = 0
                 lastScrollToBottomTrigger = newParent.scrollToBottomTrigger
                 lastPaginationRestoreGeneration = newParent.paginationRestoreGeneration
@@ -2989,7 +3087,76 @@ struct NativeTimelineListView<RowContent: View>: UIViewRepresentable {
                 scrollToBottom(animated: false)
             }
             hasCompletedInitialPositioning = true
-            return isCurrentlyAtBottom() && !isUserInteractingWithScrollView()
+            let finalBounds = scrollBounds()
+            if finalBounds.viewportHeight > 1 {
+                lastKnownViewportHeight = finalBounds.viewportHeight
+            }
+            if cv.bounds.width > 1 {
+                lastKnownViewportWidth = cv.bounds.width
+            }
+            let atBottom = isCurrentlyAtBottom()
+            isPinnedToBottom = atBottom
+            return atBottom && !isUserInteractingWithScrollView()
+        }
+
+        func handleViewportDidResize() {
+            guard programmaticScrollDepth == 0, let cv = collectionView else { return }
+            let bounds = scrollBounds()
+            if needsInitialPositioningOnLayout && bounds.viewportHeight > 1 {
+                lastKnownViewportHeight = bounds.viewportHeight
+                if cv.bounds.width > 1 {
+                    lastKnownViewportWidth = cv.bounds.width
+                }
+                positionInitialViewport()
+                return
+            }
+            guard hasCompletedInitialPositioning, bounds.viewportHeight > 1 else { return }
+
+            let wasPinned = isPinnedToBottom
+            let prevH = lastKnownViewportHeight
+            let prevW = lastKnownViewportWidth
+            let prevOffsetY = cv.contentOffset.y
+            lastKnownViewportHeight = bounds.viewportHeight
+            if cv.bounds.width > 1 {
+                lastKnownViewportWidth = cv.bounds.width
+            }
+
+            let widthChanged = prevW > 1 && cv.bounds.width > 1 && abs(cv.bounds.width - prevW) > 0.5
+            let targetY: CGFloat?
+            if widthChanged && wasPinned && !isUserInteractingWithScrollView() {
+                targetY = TimelineViewportPlanner.bottomOffsetY(
+                    minOffsetY: bounds.minOffsetY,
+                    maxOffsetY: bounds.maxOffsetY
+                )
+            } else {
+                targetY = TimelineViewportPlanner.verticalResizeTargetOffsetY(
+                    wasPinnedToBottom: wasPinned,
+                    previousOffsetY: prevOffsetY,
+                    previousViewportHeight: prevH,
+                    newViewportHeight: bounds.viewportHeight,
+                    minOffsetY: bounds.minOffsetY,
+                    maxOffsetY: bounds.maxOffsetY,
+                    isUserInteracting: isUserInteractingWithScrollView()
+                )
+            }
+
+            if let targetY,
+               programmaticAnimationCount == 0,
+               abs(targetY - cv.contentOffset.y) > 0.5
+            {
+                withProgrammaticScroll {
+                    let point = CGPoint(x: cv.contentOffset.x, y: targetY)
+                    if UIView.inheritedAnimationDuration > 0 {
+                        // Animate in lockstep with UIKit/SwiftUI keyboard slide transaction.
+                        cv.contentOffset = point
+                    } else {
+                        cv.setContentOffset(point, animated: false)
+                    }
+                }
+            }
+
+            isPinnedToBottom = wasPinned || isCurrentlyAtBottom()
+            reportViewportStateIfChanged()
         }
 
         private func positionInitialViewport() {
@@ -3050,6 +3217,8 @@ struct NativeTimelineListView<RowContent: View>: UIViewRepresentable {
         // MARK: - UIScrollViewDelegate
 
         func scrollViewWillBeginDragging(_ scrollView: UIScrollView) {
+            dragStartOffsetY = scrollView.contentOffset.y
+            hasDismissedKeyboardForCurrentDrag = false
             let isPending = parent.scrollToMessageId != nil
                 && parent.scrollToMessageNonce != handledScrollToMessageNonce
             if TimelineViewportPlanner.shouldCancelPendingJumpOnUserScroll(
@@ -3067,7 +3236,26 @@ struct NativeTimelineListView<RowContent: View>: UIViewRepresentable {
             hasDeferredReadReceiptWhileInactive = false
         }
 
+        func scrollViewWillEndDragging(
+            _ scrollView: UIScrollView,
+            withVelocity velocity: CGPoint,
+            targetContentOffset: UnsafeMutablePointer<CGPoint>
+        ) {
+            if TimelineViewportPlanner.shouldDismissKeyboardOnUpwardScroll(
+                dragStartOffsetY: dragStartOffsetY,
+                currentOffsetY: scrollView.contentOffset.y,
+                velocityY: velocity.y,
+                isUserDragging: true,
+                hasAlreadyDismissed: hasDismissedKeyboardForCurrentDrag
+            ) {
+                hasDismissedKeyboardForCurrentDrag = true
+                scrollView.window?.endEditing(true)
+            }
+        }
+
         func scrollViewDidEndDragging(_ scrollView: UIScrollView, willDecelerate decelerate: Bool) {
+            dragStartOffsetY = nil
+            hasDismissedKeyboardForCurrentDrag = false
             guard !decelerate else { return }
             if executePendingMessageJumpIfReady() {
                 return
@@ -3092,9 +3280,37 @@ struct NativeTimelineListView<RowContent: View>: UIViewRepresentable {
 
         func scrollViewDidScroll(_ scrollView: UIScrollView) {
             guard programmaticScrollDepth == 0 && programmaticAnimationCount == 0 else { return }
+            let bounds = scrollBounds()
+            if TimelineViewportPlanner.isViewportHeightResize(
+                previousHeight: lastKnownViewportHeight,
+                currentHeight: bounds.viewportHeight
+            ) {
+                // Delegate keyboard/composer vertical resize without clobbering `isPinnedToBottom`.
+                handleViewportDidResize()
+                return
+            }
+            if bounds.viewportHeight > 1 {
+                lastKnownViewportHeight = bounds.viewportHeight
+            }
+            if scrollView.bounds.width > 1 {
+                lastKnownViewportWidth = scrollView.bounds.width
+            }
             let atBottom = isCurrentlyAtBottom()
+            isPinnedToBottom = atBottom
             if !atBottom {
                 hasDeferredReadReceiptWhileInactive = false
+            }
+            if scrollView.isDragging,
+               TimelineViewportPlanner.shouldDismissKeyboardOnUpwardScroll(
+                   dragStartOffsetY: dragStartOffsetY,
+                   currentOffsetY: scrollView.contentOffset.y,
+                   velocityY: nil,
+                   isUserDragging: true,
+                   hasAlreadyDismissed: hasDismissedKeyboardForCurrentDrag
+               )
+            {
+                hasDismissedKeyboardForCurrentDrag = true
+                scrollView.window?.endEditing(true)
             }
             reportViewportStateIfChanged()
             if atBottom && hasCompletedInitialPositioning && !isUserInteractingWithScrollView() {

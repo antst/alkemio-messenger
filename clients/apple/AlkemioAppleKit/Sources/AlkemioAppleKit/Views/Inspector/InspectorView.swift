@@ -154,6 +154,7 @@ public struct InspectorView: View {
                 }
                 .padding(ClarityTokens.Space.s16)
             }
+            .scrollDismissesKeyboard(.interactively)
 
             Rectangle()
                 .fill(ClarityTokens.Colors.separator)
