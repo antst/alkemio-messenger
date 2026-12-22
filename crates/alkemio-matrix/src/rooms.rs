@@ -651,27 +651,5 @@ pub fn extract_muted_rooms_from_push_rules(
         }
     }
 
-    if let Some(room_rules) = global.get("room").and_then(Value::as_array) {
-        for rule in room_rules.iter().filter_map(Value::as_object) {
-            if rule.get("enabled").and_then(Value::as_bool) != Some(true)
-                || rule.get("default").and_then(Value::as_bool) == Some(true)
-            {
-                continue;
-            }
-            let Some(rule_id) = rule.get("rule_id").and_then(Value::as_str) else {
-                continue;
-            };
-            if !rule_id.starts_with('!') {
-                continue;
-            }
-            let Ok(room_id) = codec.parse_room(rule_id) else {
-                continue;
-            };
-            if has_no_notify_action(rule) {
-                muted.insert(room_id);
-            }
-        }
-    }
-
     muted
 }

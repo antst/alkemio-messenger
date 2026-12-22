@@ -3364,14 +3364,60 @@ impl MessengerEngine {
                                     warn!(error = %err, "failed to reconcile synced rooms");
                                 }
                             }
-                            if let Some(ref muted_rooms) = batch.muted_rooms
-                                && let Err(err) =
-                                    store_inner.apply_muted_rooms_from_push_rules(muted_rooms)
-                            {
-                                warn!(
-                                    error = %err,
-                                    "failed to apply m.push_rules muted rooms from Sliding Sync"
-                                );
+                            if let Some(ref muted_rooms) = batch.muted_rooms {
+                                let mut effective_muted = muted_rooms.clone();
+                                if !store_inner.is_push_rules_mute_migrated().unwrap_or(true) {
+                                    let local_muted =
+                                        store_inner.list_muted_room_ids().unwrap_or_default();
+                                    let missing_on_server: Vec<RoomId> = local_muted
+                                        .into_iter()
+                                        .filter(|rid| !effective_muted.contains(rid))
+                                        .collect();
+                                    let mut all_migrated = true;
+                                    for rid in missing_on_server {
+                                        match matrix_inner.set_room_muted(rid, true).await {
+                                            Ok(()) => {
+                                                matrix_inner
+                                                    .record_confirmed_room_mute(rid, true)
+                                                    .await;
+                                                effective_muted.insert(rid);
+                                            }
+                                            Err(
+                                                DomainError::Forbidden(_)
+                                                | DomainError::NotFound(_),
+                                            ) => {
+                                                // Room is no longer accessible on the server; do not
+                                                // block one-time migration completion on a stale room.
+                                            }
+                                            Err(err) => {
+                                                effective_muted.insert(rid);
+                                                all_migrated = false;
+                                                warn!(
+                                                    error = %err,
+                                                    room = %rid.0,
+                                                    "failed to migrate pre-upgrade local room mute to push rule; will retry"
+                                                );
+                                            }
+                                        }
+                                    }
+                                    if all_migrated
+                                        && let Err(err) =
+                                            store_inner.mark_push_rules_mute_migrated()
+                                    {
+                                        warn!(
+                                            error = %err,
+                                            "failed to record push_rules_mute_migrated flag"
+                                        );
+                                    }
+                                }
+                                if let Err(err) =
+                                    store_inner.apply_muted_rooms_from_push_rules(&effective_muted)
+                                {
+                                    warn!(
+                                        error = %err,
+                                        "failed to apply m.push_rules muted rooms from Sliding Sync"
+                                    );
+                                }
                             }
                             if batch.reconcile_muted_rooms {
                                 let seq_before = matrix_inner.mute_mutation_seq();
@@ -5831,24 +5877,6 @@ impl MessengerEngine {
                 cached
             };
             if let Some((store_reset_epoch, cached)) = cached_for_broadcast {
-                if was_marked_unread
-                    && !*rt_cancel.borrow()
-                    && !*engine_cancel.borrow()
-                    && !rt.store.is_retired()
-                {
-                    let clear_res = tokio::select! {
-                        biased;
-                        _ = rt_cancel.changed() => None,
-                        _ = engine_cancel.changed() => None,
-                        _ = room_reset_rx.changed() => None,
-                        res = rt.matrix.set_room_marked_unread(room_id, false) => Some(res),
-                    };
-                    if let Some(Ok(true)) = clear_res {
-                        rt.matrix
-                            .record_confirmed_room_marked_unread(room_id, false)
-                            .await;
-                    }
-                }
                 let _ = self.events.send_rooms_snapshot_with_room_reset(
                     rt.session_epoch,
                     &rt.store,
@@ -5860,6 +5888,32 @@ impl MessengerEngine {
                     },
                     cached,
                 );
+                if was_marked_unread
+                    && !*rt_cancel.borrow()
+                    && !*engine_cancel.borrow()
+                    && !rt.store.is_retired()
+                {
+                    let op_lock = rt.marked_unread_op_lock(room_id);
+                    let _guard = op_lock.lock().await;
+                    if !*rt_cancel.borrow()
+                        && !*engine_cancel.borrow()
+                        && !rt.store.is_retired()
+                        && !rt.store.is_room_marked_unread(room_id).unwrap_or(false)
+                    {
+                        let clear_res = tokio::select! {
+                            biased;
+                            _ = rt_cancel.changed() => None,
+                            _ = engine_cancel.changed() => None,
+                            _ = room_reset_rx.changed() => None,
+                            res = rt.matrix.set_room_marked_unread(room_id, false) => Some(res),
+                        };
+                        if let Some(Ok(true)) = clear_res {
+                            rt.matrix
+                                .record_confirmed_room_marked_unread(room_id, false)
+                                .await;
+                        }
+                    }
+                }
             }
         }
         Ok(())
@@ -6207,17 +6261,25 @@ impl MessengerEngine {
             && !*engine_cancel.borrow()
             && !rt.store.is_retired()
         {
-            let clear_res = tokio::select! {
-                biased;
-                _ = rt_cancel.changed() => None,
-                _ = engine_cancel.changed() => None,
-                _ = room_reset_rx.changed() => None,
-                res = rt.matrix.set_room_marked_unread(room_id, false) => Some(res),
-            };
-            if let Some(Ok(true)) = clear_res {
-                rt.matrix
-                    .record_confirmed_room_marked_unread(room_id, false)
-                    .await;
+            let op_lock = rt.marked_unread_op_lock(room_id);
+            let _guard = op_lock.lock().await;
+            if !*rt_cancel.borrow()
+                && !*engine_cancel.borrow()
+                && !rt.store.is_retired()
+                && !rt.store.is_room_marked_unread(room_id).unwrap_or(false)
+            {
+                let clear_res = tokio::select! {
+                    biased;
+                    _ = rt_cancel.changed() => None,
+                    _ = engine_cancel.changed() => None,
+                    _ = room_reset_rx.changed() => None,
+                    res = rt.matrix.set_room_marked_unread(room_id, false) => Some(res),
+                };
+                if let Some(Ok(true)) = clear_res {
+                    rt.matrix
+                        .record_confirmed_room_marked_unread(room_id, false)
+                        .await;
+                }
             }
         }
         Ok(updated.is_some_and(|r| r.unread_count == 0 && !r.is_marked_unread))
@@ -16094,6 +16156,257 @@ mod tests {
         assert_eq!(reqs[0].0, "PUT");
         assert_eq!(reqs[1].0, "PUT");
         assert_eq!(reqs[2].0, "DELETE");
+
+        engine.force_shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn pre_upgrade_local_room_mutes_migrate_once_to_push_rules() {
+        let dir = tempfile::tempdir().unwrap();
+        let me = ActorId(Uuid::new_v4());
+        let room_a = RoomId(Uuid::new_v4());
+        let room_b = RoomId(Uuid::new_v4());
+        let codec = MatrixIdCodec::new("alkem.io").unwrap();
+        let room_a_wire = codec.format_room(room_a);
+        let room_b_wire = codec.format_room(room_b);
+        let put_paths = Arc::new(StdMutex::new(Vec::<String>::new()));
+        let put_paths_srv = put_paths.clone();
+        let sync_tick = Arc::new(AtomicU64::new(0));
+        let sync_tick_srv = sync_tick.clone();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base = Url::parse(&format!("http://{addr}")).unwrap();
+        tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let put_paths_srv = put_paths_srv.clone();
+                let sync_tick_srv = sync_tick_srv.clone();
+                let room_a_wire = room_a_wire.clone();
+                let room_b_wire = room_b_wire.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 64 * 1024];
+                    let Ok(n) = socket.read(&mut buf).await else {
+                        return;
+                    };
+                    let raw = String::from_utf8_lossy(&buf[..n]);
+                    let Some((head, _)) = raw.split_once("\r\n\r\n") else {
+                        return;
+                    };
+                    let req_line = head.lines().next().unwrap_or("");
+                    let mut parts = req_line.split_whitespace();
+                    let method = parts.next().unwrap_or("").to_string();
+                    let path = parts.next().unwrap_or("").to_string();
+                    let (status, resp_body) = if path == "/_matrix/client/versions" {
+                        (
+                            200,
+                            br#"{"versions":["v1.11"],"unstable_features":{"org.matrix.simplified_msc3575":true}}"#.to_vec(),
+                        )
+                    } else if method == "PUT"
+                        && path.starts_with("/_matrix/client/v3/pushrules/global/override/")
+                    {
+                        put_paths_srv.lock().unwrap().push(path);
+                        (200, b"{}".to_vec())
+                    } else if path
+                        .starts_with("/_matrix/client/unstable/org.matrix.simplified_msc3575/sync")
+                    {
+                        let n = sync_tick_srv.fetch_add(1, Ordering::SeqCst);
+                        if n == 0 {
+                            let payload = serde_json::json!({
+                                "pos": "p1",
+                                "lists": {
+                                    "direct_messages": { "count": 2, "ops": [] },
+                                    "group_conversations": { "count": 0, "ops": [] }
+                                },
+                                "rooms": {
+                                    room_a_wire.clone(): {
+                                        "name": "Alpha",
+                                        "initial": true,
+                                        "timeline": [],
+                                        "required_state": [
+                                            { "type": "m.room.create", "state_key": "", "sender": "@a:alkem.io", "origin_server_ts": 1, "event_id": "$c1", "content": { "room_version": "11" } }
+                                        ]
+                                    },
+                                    room_b_wire.clone(): {
+                                        "name": "Beta",
+                                        "initial": true,
+                                        "timeline": [],
+                                        "required_state": [
+                                            { "type": "m.room.create", "state_key": "", "sender": "@a:alkem.io", "origin_server_ts": 1, "event_id": "$c2", "content": { "room_version": "11" } }
+                                        ]
+                                    }
+                                },
+                                "extensions": {
+                                    "account_data": {
+                                        "global": [{
+                                            "type": "m.push_rules",
+                                            "content": {
+                                                "global": {
+                                                    "override": [{
+                                                        "rule_id": room_b_wire.clone(),
+                                                        "default": false,
+                                                        "enabled": true,
+                                                        "actions": [],
+                                                        "conditions": [{
+                                                            "kind": "event_match",
+                                                            "key": "room_id",
+                                                            "pattern": room_b_wire.clone()
+                                                        }]
+                                                    }]
+                                                }
+                                            }
+                                        }]
+                                    }
+                                }
+                            });
+                            (200, serde_json::to_vec(&payload).unwrap())
+                        } else if n == 1 {
+                            // Server now unmutes both rooms after migration completed.
+                            let payload = serde_json::json!({
+                                "pos": "p2",
+                                "lists": {
+                                    "direct_messages": { "count": 2, "ops": [] },
+                                    "group_conversations": { "count": 0, "ops": [] }
+                                },
+                                "rooms": {},
+                                "extensions": {
+                                    "account_data": {
+                                        "global": [{
+                                            "type": "m.push_rules",
+                                            "content": { "global": { "override": [] } }
+                                        }]
+                                    }
+                                }
+                            });
+                            (200, serde_json::to_vec(&payload).unwrap())
+                        } else {
+                            tokio::time::sleep(Duration::from_secs(30)).await;
+                            return;
+                        }
+                    } else {
+                        (200, b"{}".to_vec())
+                    };
+                    let header = format!(
+                        "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        resp_body.len()
+                    );
+                    let _ = socket.write_all(header.as_bytes()).await;
+                    let _ = socket.write_all(&resp_body).await;
+                });
+            }
+        });
+
+        let engine = MessengerEngine::new(
+            EngineConfig::new(
+                base.clone(),
+                base.join("/graphql").unwrap(),
+                "alkem.io",
+                dir.path().to_path_buf(),
+                OidcConfig::default(),
+            ),
+            Arc::new(alkemio_auth::InMemorySecureStore::default()),
+        )
+        .unwrap();
+        let mut rx = engine.subscribe();
+        engine
+            .login_with_session(AuthSession {
+                homeserver_url: base.clone(),
+                graphql_url: base.join("/graphql").unwrap(),
+                server_name: "alkem.io".into(),
+                actor_id: me,
+                matrix_user_id: codec.format_user(me),
+                device_id: DeviceId("dev-mute-migrate".into()),
+                access_token: "tok-core-migrate".into(),
+                refresh_token: None,
+                expires_at_unix_secs: None,
+            })
+            .await
+            .unwrap();
+
+        // Seed pre-upgrade local-only mute on room_a (before `push_rules_mute_migrated` is set).
+        {
+            let store = engine.require_store().unwrap();
+            store
+                .upsert_room(&RoomSummary {
+                    id: room_a,
+                    matrix_room_id: codec.format_room(room_a),
+                    kind: RoomKind::Direct,
+                    title: "Alpha".into(),
+                    topic: None,
+                    avatar_mxc: None,
+                    avatar_monogram: "A".into(),
+                    avatar_color_index: 0,
+                    unread_count: 0,
+                    highlight_count: 0,
+                    last_message_id: None,
+                    last_message_preview: None,
+                    last_message_ts_ms: None,
+                    typing_actors: vec![],
+                    typing_names: vec![],
+                    is_pinned: false,
+                    is_muted: true,
+                    is_archived: false,
+                    is_marked_unread: false,
+                    draft_text: None,
+                    peer_presence: None,
+                    fully_read_event_id: None,
+                    fully_read_up_to_ts_ms: None,
+                    peer_read_event_id: None,
+                    peer_read_up_to_ts_ms: None,
+                    direct_peer_id: None,
+                    is_virtual_contributor: false,
+                    active_call_id: None,
+                    active_call_participants: vec![],
+                    active_call_memberships: vec![],
+                    folder_ids: vec![],
+                    context: None,
+                    capabilities: alkemio_domain::RoomCapabilities::default(),
+                })
+                .unwrap();
+            assert!(!store.is_push_rules_mute_migrated().unwrap());
+        }
+
+        engine.start_sync().await.unwrap();
+
+        // Tick 0 migrates room_a up to push rules (keeping both room_a and room_b muted),
+        // then Tick 1 unmutes both via authoritative server `m.push_rules` without re-migrating.
+        let mut saw_both_muted = false;
+        let mut saw_both_unmuted = false;
+        let done = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Ok(CoreEvent::RoomsUpdated(rooms)) = rx.recv().await {
+                    let a_muted = rooms.iter().find(|r| r.id == room_a).map(|r| r.is_muted);
+                    let b_muted = rooms.iter().find(|r| r.id == room_b).map(|r| r.is_muted);
+                    if a_muted == Some(true) && b_muted == Some(true) {
+                        saw_both_muted = true;
+                    }
+                    if saw_both_muted && a_muted == Some(false) && b_muted == Some(false) {
+                        saw_both_unmuted = true;
+                        return true;
+                    }
+                }
+            }
+        })
+        .await
+        .expect("timed out waiting for migration + subsequent server unmute");
+        assert!(done && saw_both_muted && saw_both_unmuted);
+        assert!(
+            engine
+                .require_store()
+                .unwrap()
+                .is_push_rules_mute_migrated()
+                .unwrap()
+        );
+        let puts = put_paths.lock().unwrap().clone();
+        assert_eq!(
+            puts.len(),
+            1,
+            "pre-upgrade local mute must be pushed to server exactly once: {puts:?}"
+        );
+        assert!(puts[0].contains(&room_a.0.to_string()));
 
         engine.force_shutdown().await;
     }

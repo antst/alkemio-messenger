@@ -4829,7 +4829,7 @@ impl CppAlkemioClient {
                 };
             }
         };
-        let thread_root = if thread_root_id.has_value && !thread_root_id.value.is_empty() {
+        let thread_root = if thread_root_id.has_value {
             match parse_uuid(&thread_root_id.value, "thread_root_id") {
                 Ok(u) => Some(MessageId(u)),
                 Err(err) => {

@@ -3779,6 +3779,52 @@ impl LocalStore {
         Ok(changed)
     }
 
+    /// Returns whether this local SQLite database has already completed the one-time migration
+    /// that pushes pre-upgrade local-only room mutes up to Matrix `m.push_rules`.
+    pub fn is_push_rules_mute_migrated(&self) -> DomainResult<bool> {
+        let conn = self.lock()?;
+        let migrated: bool = conn
+            .query_row(
+                "SELECT 1 FROM kv_meta WHERE key = 'push_rules_mute_migrated'",
+                [],
+                |_| Ok(true),
+            )
+            .optional()
+            .map_err(sql_err)?
+            .unwrap_or(false);
+        Ok(migrated)
+    }
+
+    /// Records that pre-upgrade local-only room mutes have been migrated to Matrix `m.push_rules`.
+    pub fn mark_push_rules_mute_migrated(&self) -> DomainResult<()> {
+        let conn = self.lock()?;
+        conn.execute(
+            "INSERT OR REPLACE INTO kv_meta (key, value) VALUES ('push_rules_mute_migrated', '1')",
+            [],
+        )
+        .map_err(sql_err)?;
+        Ok(())
+    }
+
+    /// Lists all room IDs currently marked `is_muted = 1` in local SQLite cache.
+    pub fn list_muted_room_ids(&self) -> DomainResult<Vec<RoomId>> {
+        let conn = self.lock()?;
+        let mut stmt = conn
+            .prepare("SELECT id FROM rooms WHERE is_muted = 1")
+            .map_err(sql_err)?;
+        let rows = stmt
+            .query_map([], |r| r.get::<_, String>(0))
+            .map_err(sql_err)?;
+        let mut out = Vec::new();
+        for row in rows {
+            let raw = row.map_err(sql_err)?;
+            if let Ok(uuid) = Uuid::parse_str(&raw) {
+                out.push(RoomId(uuid));
+            }
+        }
+        Ok(out)
+    }
+
     /// Reconciles cached rooms' `is_marked_unread` flags against authoritative Matrix v1.12
     /// `m.marked_unread` room account data delivered over Sliding Sync. Returns `true` if any
     /// room changed.

@@ -2568,7 +2568,14 @@ async fn room_mute_push_rule_put_delete_and_fetch_contract() {
                     }]
                 }
             ],
-            "room": []
+            "room": [
+                {
+                    "rule_id": room_d_wire,
+                    "default": false,
+                    "enabled": true,
+                    "actions": []
+                }
+            ]
         }
     });
     let push_rules_bytes = serde_json::to_vec(&push_rules_payload).unwrap();
