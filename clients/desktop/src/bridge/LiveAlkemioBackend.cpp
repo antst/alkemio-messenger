@@ -1796,6 +1796,44 @@ void LiveAlkemioBackend::markRoomRead(const QString &roomId,
     });
 }
 
+void LiveAlkemioBackend::markRead(const QString &roomId,
+                                  const QString &eventId,
+                                  bool isPrivate,
+                                  const std::optional<QString> &threadRootId,
+                                  std::function<void(BackendResult<Unit>)> cbFn) {
+    std::shared_ptr<ClientInstance> inst;
+    {
+        QMutexLocker locker(&m_clientMutex);
+        inst = m_client;
+    }
+    if (!inst) {
+        cbFn(BackendResult<Unit>::err(
+            BackendError{ErrorKind::Unauthenticated, QStringLiteral("not signed in"), 0}));
+        return;
+    }
+    QPointer<LiveAlkemioBackend> self(this);
+    m_workerPool.start(
+        [self, inst, roomId, eventId, isPrivate, threadRootId, cbFn = std::move(cbFn)]() mutable {
+            const bool hasThreadRoot = threadRootId.has_value() && !threadRootId->isEmpty();
+            cb::CppOptionalString optThreadRoot{
+                hasThreadRoot,
+                hasThreadRoot ? threadRootId->toStdString() : std::string{},
+            };
+            const auto res = inst->client->mark_read(
+                roomId.toStdString(), eventId.toStdString(), isPrivate, std::move(optThreadRoot));
+            if (res.error.has_error) {
+                const auto err = mapError(res.error);
+                QMetaObject::invokeMethod(
+                    self, [cbFn = std::move(cbFn), err]() { cbFn(BackendResult<Unit>::err(err)); },
+                    Qt::QueuedConnection);
+                return;
+            }
+            QMetaObject::invokeMethod(
+                self, [cbFn = std::move(cbFn)]() { cbFn(BackendResult<Unit>::ok(Unit{})); },
+                Qt::QueuedConnection);
+        });
+}
+
 void LiveAlkemioBackend::setRoomMuted(const QString &roomId,
                                       bool muted,
                                       std::function<void(BackendResult<Unit>)> cbFn) {

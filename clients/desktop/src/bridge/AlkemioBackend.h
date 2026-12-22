@@ -245,6 +245,11 @@ public:
                                    std::function<void(BackendResult<QVector<TimelineItemDto>>)> cb) = 0;
     virtual void markRoomRead(const QString &roomId,
                               std::function<void(BackendResult<bool>)> cb) = 0;
+    virtual void markRead(const QString &roomId,
+                          const QString &eventId,
+                          bool isPrivate,
+                          const std::optional<QString> &threadRootId,
+                          std::function<void(BackendResult<Unit>)> cb) = 0;
     virtual void setRoomMuted(const QString &roomId,
                               bool muted,
                               std::function<void(BackendResult<Unit>)> cb) = 0;

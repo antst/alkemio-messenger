@@ -79,6 +79,11 @@ public:
                            std::function<void(BackendResult<QVector<TimelineItemDto>>)> cb) override;
     void markRoomRead(const QString &roomId,
                       std::function<void(BackendResult<bool>)> cb) override;
+    void markRead(const QString &roomId,
+                  const QString &eventId,
+                  bool isPrivate,
+                  const std::optional<QString> &threadRootId,
+                  std::function<void(BackendResult<Unit>)> cb) override;
     void setRoomMuted(const QString &roomId,
                       bool muted,
                       std::function<void(BackendResult<Unit>)> cb) override;
@@ -167,6 +172,17 @@ public:
                         const QString &userColor,
                         std::function<void(BackendResult<std::shared_ptr<BoardSessionBridge>>)> cb) override;
 
+    struct RecordedMarkReadCall {
+        QString roomId;
+        QString eventId;
+        bool isPrivate = false;
+        std::optional<QString> threadRootId;
+    };
+    const QVector<RecordedMarkReadCall> &recordedMarkReadCalls() const {
+        return m_recordedMarkReadCalls;
+    }
+    void clearRecordedMarkReadCalls() { m_recordedMarkReadCalls.clear(); }
+
     void setNextError(std::optional<BackendError> error) { m_nextError = std::move(error); }
     void registerMediaFixture(const QString &mxcUri, const QString &localPath) {
         m_mediaPaths.insert(mxcUri, localPath);
@@ -197,6 +213,7 @@ private:
     QHash<QString, DocumentInfoDto> m_documents;
     QHash<QString, std::shared_ptr<MemoSessionBridge>> m_mockMemos;
     QHash<QString, std::shared_ptr<BoardSessionBridge>> m_mockBoards;
+    QVector<RecordedMarkReadCall> m_recordedMarkReadCalls;
     int m_avatarUploadSeq = 0;
 };
 

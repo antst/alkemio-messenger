@@ -148,6 +148,13 @@ public:
     void markRoomRead(const QString &r, std::function<void(alkemio::bridge::BackendResult<bool>)> cb) override {
         m_inner.markRoomRead(r, std::move(cb));
     }
+    void markRead(const QString &r,
+                  const QString &e,
+                  bool priv,
+                  const std::optional<QString> &tr,
+                  std::function<void(alkemio::bridge::BackendResult<alkemio::bridge::Unit>)> cb) override {
+        m_inner.markRead(r, e, priv, tr, std::move(cb));
+    }
     void setRoomMuted(const QString &r, bool m, std::function<void(alkemio::bridge::BackendResult<alkemio::bridge::Unit>)> cb) override { m_inner.setRoomMuted(r, m, std::move(cb)); }
     void setRoomPinned(const QString &r, bool p, std::function<void(alkemio::bridge::BackendResult<alkemio::bridge::Unit>)> cb) override { m_inner.setRoomPinned(r, p, std::move(cb)); }
     void openOrCreateDirect(const QString &p, std::function<void(alkemio::bridge::BackendResult<QString>)> cb) override { m_inner.openOrCreateDirect(p, std::move(cb)); }

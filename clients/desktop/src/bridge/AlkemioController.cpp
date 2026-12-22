@@ -274,6 +274,7 @@ AlkemioController::AlkemioController(std::unique_ptr<AlkemioBackend> backend,
                                 m_backend->cachedThreadReplies(roomId, m_activeThreadMessageId));
                             m_activeThreadRoot = m_timeline.messageInfo(m_activeThreadMessageId);
                             emit activeThreadChanged();
+                            maybeMarkOpenThreadRead();
                         }
                         if (m_inspectorMode == QLatin1String("info")) {
                             refreshSharedContentCounts();
@@ -323,8 +324,11 @@ AlkemioController::AlkemioController(std::unique_ptr<AlkemioBackend> backend,
                 [this](bool authenticated) {
                     if (authenticated) {
                         ++m_sessionGen;
+                        ++m_threadOpenGen;
                         m_markReadInFlightByRoom.clear();
                         m_lastMarkedReadEventByRoom.clear();
+                        m_lastMarkedThreadReadByKey.clear();
+                        m_threadReadInFlightByKey.clear();
                         m_pendingAuthorizeUrl.clear();
                         m_pendingLoginState.clear();
                         setAuthState(QStringLiteral("ready"));
@@ -340,8 +344,11 @@ AlkemioController::AlkemioController(std::unique_ptr<AlkemioBackend> backend,
                         m_lastSeenMessageByRoom.clear();
                         m_lastSeenUnreadByRoom.clear();
                         m_lastSeenHighlightByRoom.clear();
+                        ++m_threadOpenGen;
                         m_markReadInFlightByRoom.clear();
                         m_lastMarkedReadEventByRoom.clear();
+                        m_lastMarkedThreadReadByKey.clear();
+                        m_threadReadInFlightByKey.clear();
                         if (!m_timelineAtBottom) {
                             m_timelineAtBottom = true;
                             emit timelineAtBottomChanged();
@@ -561,6 +568,7 @@ void AlkemioController::setActiveNavSection(const QString &section) {
         }
     } else if (m_activeNavSection == QLatin1String("chats")) {
         maybeMarkActiveRoomRead();
+        maybeMarkOpenThreadRead();
     }
 }
 
@@ -572,6 +580,7 @@ void AlkemioController::setWindowActive(bool active) {
     emit windowActiveChanged();
     if (m_windowActive) {
         maybeMarkActiveRoomRead();
+        maybeMarkOpenThreadRead();
     }
 }
 
@@ -657,6 +666,62 @@ void AlkemioController::maybeMarkActiveRoomRead() {
             self->maybeMarkActiveRoomRead();
         }
     });
+}
+
+void AlkemioController::maybeMarkOpenThreadRead() {
+    if (!m_backend || m_authState != QLatin1String("ready")) {
+        return;
+    }
+    if (!m_windowActive || m_activeNavSection != QLatin1String("chats")) {
+        return;
+    }
+    if (m_callSession.active && m_callSession.surfaceMode == CallSurfaceMode::Stage) {
+        return;
+    }
+    if (m_selectedRoomId.isEmpty() || m_activeThreadMessageId.isEmpty() ||
+        m_inspectorMode != QLatin1String("thread")) {
+        return;
+    }
+
+    const QString roomId = m_selectedRoomId;
+    const QString rootId = m_activeThreadMessageId;
+    const QString latestReplyId = m_threadReplies.latestSentMessageId(rootId);
+    if (latestReplyId.isEmpty()) {
+        return;
+    }
+
+    const QString key = roomId + QLatin1Char('|') + rootId;
+    if (m_threadReadInFlightByKey.contains(key)) {
+        return;
+    }
+    if (m_lastMarkedThreadReadByKey.value(key) == latestReplyId) {
+        return;
+    }
+
+    m_threadReadInFlightByKey.insert(key);
+    const std::uint64_t sessionGen = m_sessionGen;
+    const std::uint64_t threadGen = m_threadOpenGen;
+    QPointer<AlkemioController> self(this);
+    m_backend->markRead(
+        roomId,
+        latestReplyId,
+        /*isPrivate=*/false,
+        std::optional<QString>(rootId),
+        [self, sessionGen, threadGen, roomId, rootId, key, latestReplyId](BackendResult<Unit> result) {
+            if (!self || sessionGen != self->m_sessionGen || threadGen != self->m_threadOpenGen) {
+                return;
+            }
+            self->m_threadReadInFlightByKey.remove(key);
+            if (!result.isOk()) {
+                // Silent failure; cleared in-flight so next refresh/activation retries cleanly.
+                return;
+            }
+            if (self->m_selectedRoomId == roomId && self->m_activeThreadMessageId == rootId) {
+                self->m_lastMarkedThreadReadByKey.insert(key, latestReplyId);
+                // If a newer sent reply arrived while this receipt was in flight, flush it now.
+                self->maybeMarkOpenThreadRead();
+            }
+        });
 }
 
 void AlkemioController::setActivityDwellMsForTest(int ms) {
@@ -972,8 +1037,13 @@ void AlkemioController::setInspectorMode(const QString &mode) {
     if (m_inspectorMode == QLatin1String("info")) {
         refreshSelectedContactProfile();
         refreshSharedContentCounts();
+    } else if (m_inspectorMode == QLatin1String("thread")) {
+        maybeMarkOpenThreadRead();
     } else if (m_inspectorMode.isEmpty()) {
         closeSharedContentTab();
+        ++m_threadOpenGen;
+        m_lastMarkedThreadReadByKey.clear();
+        m_threadReadInFlightByKey.clear();
         if (!m_activeThreadMessageId.isEmpty()) {
             m_activeThreadMessageId.clear();
             m_activeThreadRoot.clear();
@@ -1166,6 +1236,9 @@ void AlkemioController::selectRoom(const QString &roomId) {
         emit sharedContentTabChanged();
     }
     m_sharedContent.clear();
+    ++m_threadOpenGen;
+    m_lastMarkedThreadReadByKey.clear();
+    m_threadReadInFlightByKey.clear();
     if (!m_activeThreadMessageId.isEmpty()) {
         m_activeThreadMessageId.clear();
         m_activeThreadRoot.clear();
@@ -2912,6 +2985,10 @@ void AlkemioController::openThread(const QString &rootMessageId) {
     }
     const QString roomId = m_selectedRoomId;
     const std::uint64_t sessionGen = m_sessionGen;
+    if (m_activeThreadMessageId != rootMessageId) {
+        ++m_threadOpenGen;
+        m_threadReadInFlightByKey.clear();
+    }
     m_activeThreadMessageId = rootMessageId;
     m_activeThreadRoot = m_timeline.messageInfo(rootMessageId);
     m_threadReplies.setItems(m_backend->cachedThreadReplies(roomId, rootMessageId));
@@ -2936,11 +3013,15 @@ void AlkemioController::openThread(const QString &rootMessageId) {
                 self->m_threadReplies.setItems(std::move(merged));
                 self->m_activeThreadRoot = self->m_timeline.messageInfo(rootMessageId);
                 emit self->activeThreadChanged();
+                self->maybeMarkOpenThreadRead();
             }
         });
 }
 
 void AlkemioController::closeThread() {
+    ++m_threadOpenGen;
+    m_lastMarkedThreadReadByKey.clear();
+    m_threadReadInFlightByKey.clear();
     if (!m_activeThreadMessageId.isEmpty()) {
         m_activeThreadMessageId.clear();
         m_activeThreadRoot.clear();
@@ -3399,6 +3480,7 @@ void AlkemioController::leaveCall() {
     emit callElapsedChanged();
     if (m_authState == QLatin1String("ready")) {
         maybeMarkActiveRoomRead();
+        maybeMarkOpenThreadRead();
     }
 }
 
@@ -3409,7 +3491,10 @@ void AlkemioController::minimizeCallStage() {
     m_callSession.stageExpanded = false;
     m_callSession.surfaceMode = RustCoreHelpers::resolveCallSurface(true, false);
     emit callStateChanged();
-    maybeMarkActiveRoomRead();
+    if (m_authState == QLatin1String("ready")) {
+        maybeMarkActiveRoomRead();
+        maybeMarkOpenThreadRead();
+    }
 }
 
 void AlkemioController::expandCallStage() {
