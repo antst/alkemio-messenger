@@ -3637,4 +3637,103 @@ class AlkemioStoreTest {
         assertEquals(listOf("demo-sofia"), gateway.refreshPresenceCalls)
         assertNull(store.uiState.value.rooms.first { it.id == "room-ai" }.peerPresence)
     }
+
+    @Test
+    fun unresolvedColdStartPeerAndVirtualContributorsKeepNullPresenceAndRoomInfoSkipsSelfAndVc() =
+        runTest(testDispatcher) {
+            val myId = DemoFixtureFactory.myProfile().id
+            val baseDm = DemoFixtureFactory.rooms().first { it.id == "room-sofia" }
+            val unresolvedDm = baseDm.copy(
+                id = "room-cold-start",
+                title = "New Peer",
+                directPeerId = "peer-unresolved",
+                peerPresence = null,
+                isVirtualContributor = false,
+            )
+            val fallbackDmNoDirectPeer = baseDm.copy(
+                id = "room-fallback-vc-and-self",
+                title = "Fallback DM",
+                directPeerId = null,
+                peerPresence = null,
+                isVirtualContributor = false,
+            )
+            val vcDm = baseDm.copy(
+                id = "room-vc",
+                title = "Alkemio AI",
+                directPeerId = "actor-vc",
+                peerPresence = null,
+                isVirtualContributor = true,
+            )
+            val groupRoom = DemoFixtureFactory.rooms().first { it.id == "room-design" }
+            val gateway = FakeGateway(restoreResult = true).apply {
+                roomsOverride = listOf(unresolvedDm, fallbackDmNoDirectPeer, vcDm, groupRoom)
+                cachedPresenceEntries = listOf(
+                    FfiActorPresence("demo-marcus", FfiPresenceState.ONLINE),
+                )
+                roomMembersOverride = listOf(
+                    FfiRoomMember(
+                        actorId = myId,
+                        matrixUserId = "@elena:example.org",
+                        displayName = "Elena Vance",
+                        avatarMxc = null,
+                        avatarMonogram = "EV",
+                        avatarColorIndex = 0u,
+                        role = uniffi.alkemio_ffi.FfiMemberRole.ADMIN,
+                        presence = FfiPresenceState.ONLINE,
+                        isVirtualContributor = false,
+                    ),
+                    FfiRoomMember(
+                        actorId = "actor-vc",
+                        matrixUserId = "@ai:example.org",
+                        displayName = "Alkemio AI",
+                        avatarMxc = null,
+                        avatarMonogram = "AI",
+                        avatarColorIndex = 3u,
+                        role = uniffi.alkemio_ffi.FfiMemberRole.MEMBER,
+                        presence = FfiPresenceState.OFFLINE,
+                        isVirtualContributor = true,
+                    ),
+                )
+            }
+            val store = AlkemioStore(
+                dataDir = "/tmp/test-data",
+                secureStore = FakeSecureStore(),
+                oauthAuthorizer = FakeOAuthAuthorizer(),
+                localPrefs = InMemoryLocalPreferencesStore(),
+                clientFactory = { _, _ -> gateway },
+                ioDispatcher = testDispatcher,
+                appShutdownScope = this,
+            )
+            store.bootstrap()
+            advanceUntilIdle()
+
+            // Unresolved cold-start DM peer keeps peerPresence == null (never coerced to OFFLINE)
+            assertNull(resolveDirectPeerPresence(unresolvedDm, store.uiState.value.actorPresenceById))
+            assertNull(store.uiState.value.rooms.first { it.id == "room-cold-start" }.peerPresence)
+
+            // Virtual contributor DM keeps null even if an entry somehow exists in map
+            assertNull(
+                resolveDirectPeerPresence(
+                    vcDm,
+                    store.uiState.value.actorPresenceById + ("actor-vc" to FfiPresenceState.ONLINE),
+                ),
+            )
+            // Group room never resolves a DM peer presence dot
+            assertNull(resolveDirectPeerPresence(groupRoom, store.uiState.value.actorPresenceById))
+
+            // PresenceUpdated keeps unresolved peer as null (never coerces missing actor to OFFLINE)
+            gateway.listener!!.onEvent(FfiCoreEvent.PresenceUpdated)
+            advanceUntilIdle()
+            assertNull(store.uiState.value.rooms.first { it.id == "room-cold-start" }.peerPresence)
+
+            // Opening RoomInfo on a DM whose only members are self + VC must skip both self and VC
+            store.selectRoom("room-fallback-vc-and-self")
+            advanceUntilIdle()
+            store.setInspectorMode(InspectorMode.RoomInfo)
+            advanceUntilIdle()
+            assertTrue(
+                "RoomInfo must never call refreshActorPresence for self or virtual contributors",
+                gateway.refreshPresenceCalls.isEmpty(),
+            )
+        }
 }

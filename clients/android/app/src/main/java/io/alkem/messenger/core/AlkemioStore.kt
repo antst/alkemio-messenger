@@ -471,6 +471,20 @@ object ActiveAlkemioStoreHolder {
     }
 }
 
+/**
+ * Resolves the authoritative presence dot for a direct room peer.
+ * Returns `null` for groups, virtual contributors, and unresolved cold-start peers
+ * (never synthesizes an `OFFLINE` dot when Rust has not confirmed a human actor).
+ */
+fun resolveDirectPeerPresence(
+    room: FfiRoomSummary,
+    actorPresenceById: Map<String, FfiPresenceState>,
+): FfiPresenceState? {
+    if (room.kind != FfiRoomKind.DIRECT || room.isVirtualContributor) return null
+    val peerId = room.directPeerId
+    return (if (peerId != null) actorPresenceById[peerId] else null) ?: room.peerPresence
+}
+
 data class AlkemioUiState(
     val sessionState: SessionState = SessionState.Restoring,
     val canCancelSignIn: Boolean = false,
@@ -1205,10 +1219,12 @@ class AlkemioStore(
             loadRoomInspectorData(roomId)
             val room = _uiState.value.selectedRoom
             val peerId = room?.directPeerId
+            val myId = _uiState.value.myProfile?.id
             if (room != null &&
                 room.kind == FfiRoomKind.DIRECT &&
                 !room.isVirtualContributor &&
-                !peerId.isNullOrBlank()
+                !peerId.isNullOrBlank() &&
+                peerId != myId
             ) {
                 refreshActorPresence(peerId)
             }
@@ -1589,8 +1605,12 @@ class AlkemioStore(
             if (sessionEpoch.get() != epoch || _uiState.value.selectedRoomId != roomId) return@launch
             val currentPresence = _uiState.value.actorPresenceById
             val hydratedMembers = result.members.map { member ->
-                val cached = currentPresence[member.actorId]
-                if (cached != null && cached != member.presence) member.copy(presence = cached) else member
+                if (member.isVirtualContributor) {
+                    member
+                } else {
+                    val cached = currentPresence[member.actorId]
+                    if (cached != null && cached != member.presence) member.copy(presence = cached) else member
+                }
             }
             callRoomMembersByRoomId[roomId] = hydratedMembers
             _uiState.update { st ->
@@ -1626,9 +1646,13 @@ class AlkemioStore(
                 _uiState.value.inspectorMode is InspectorMode.RoomInfo
             ) {
                 val myId = _uiState.value.myProfile?.id
-                val peerId = hydratedMembers.firstOrNull { it.actorId != myId }?.actorId
-                if (!peerId.isNullOrBlank()) {
-                    refreshActorPresence(peerId)
+                if (!myId.isNullOrBlank()) {
+                    val peerId = hydratedMembers
+                        .firstOrNull { !it.isVirtualContributor && it.actorId != myId }
+                        ?.actorId
+                    if (!peerId.isNullOrBlank()) {
+                        refreshActorPresence(peerId)
+                    }
                 }
             }
         }
@@ -1667,21 +1691,35 @@ class AlkemioStore(
     ) {
         callRoomMembersByRoomId.replaceAll { _, members ->
             members.map { member ->
-                val next = updates[member.actorId]
-                if (next != null && next != member.presence) member.copy(presence = next) else member
+                if (member.isVirtualContributor) {
+                    member
+                } else {
+                    val next = updates[member.actorId]
+                    if (next != null && next != member.presence) member.copy(presence = next) else member
+                }
             }
         }
         _uiState.update { st ->
             val nextPresenceById = if (replaceAll) updates else st.actorPresenceById + updates
             val updatedMembers = st.roomMembers.map { member ->
-                val next = nextPresenceById[member.actorId]
-                if (next != null && next != member.presence) member.copy(presence = next) else member
+                if (member.isVirtualContributor) {
+                    member
+                } else {
+                    val next = nextPresenceById[member.actorId]
+                    if (next != null && next != member.presence) member.copy(presence = next) else member
+                }
             }
             fun updateRoomList(list: List<FfiRoomSummary>): List<FfiRoomSummary> = list.map { room ->
                 if (room.kind == FfiRoomKind.DIRECT && !room.isVirtualContributor) {
                     val peerId = room.directPeerId
                     val next = if (peerId != null) nextPresenceById[peerId] else null
-                    if (next != null && next != room.peerPresence) room.copy(peerPresence = next) else room
+                    if (replaceAll) {
+                        if (next != room.peerPresence) room.copy(peerPresence = next) else room
+                    } else if (next != null && next != room.peerPresence) {
+                        room.copy(peerPresence = next)
+                    } else {
+                        room
+                    }
                 } else {
                     room
                 }
