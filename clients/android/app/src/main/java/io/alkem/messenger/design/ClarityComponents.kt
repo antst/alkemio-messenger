@@ -91,13 +91,19 @@ fun ClarityAvatar(
             }
         }
 
-        if (presence != null && presence != FfiPresenceState.OFFLINE) {
-            val dotColor = if (presence == FfiPresenceState.ONLINE) {
-                ClarityTheme.colors.success
-            } else {
-                ClarityTheme.colors.warning
+        if (presence != null) {
+            val colors = ClarityTheme.colors
+            val dotColor = when (presence) {
+                FfiPresenceState.ONLINE -> colors.success
+                FfiPresenceState.UNAVAILABLE -> colors.warning
+                FfiPresenceState.OFFLINE -> colors.textTertiary.copy(alpha = 0.55f)
             }
-            val dotSize = if (size >= 48.dp) 13.dp else 11.dp
+            val dotSize = when {
+                size >= 48.dp -> 13.dp
+                size >= 34.dp -> 11.dp
+                else -> 9.dp
+            }
+            val borderWidth = if (size >= 34.dp) 2.dp else 1.5.dp
             Box(
                 modifier = Modifier
                     .align(Alignment.BottomEnd)
@@ -105,7 +111,7 @@ fun ClarityAvatar(
                     .size(dotSize)
                     .clip(CircleShape)
                     .background(dotColor)
-                    .border(2.dp, presenceBorderColor, CircleShape),
+                    .border(borderWidth, presenceBorderColor, CircleShape),
             )
         }
     }

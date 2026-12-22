@@ -70,6 +70,7 @@ import io.alkem.messenger.ui.ClarityBreakpoint
 import uniffi.alkemio_ffi.FfiChatFolder
 import uniffi.alkemio_ffi.FfiChatFolderKind
 import uniffi.alkemio_ffi.FfiChatFolderSummary
+import uniffi.alkemio_ffi.FfiPresenceState
 import uniffi.alkemio_ffi.FfiRoomKind
 import uniffi.alkemio_ffi.FfiRoomSummary
 
@@ -274,12 +275,20 @@ fun ChatListPane(
                     }
 
                     val isSelected = !breakpoint.isCompact && uiState.selectedRoomId == room.id
+                    val dmPresence = if (room.kind == FfiRoomKind.DIRECT && !room.isVirtualContributor) {
+                        room.directPeerId?.let { uiState.actorPresenceById[it] }
+                            ?: room.peerPresence
+                            ?: FfiPresenceState.OFFLINE
+                    } else {
+                        null
+                    }
                     SwipeableChatRow(
                         room = room,
                         breakpoint = breakpoint,
                         isSelected = isSelected,
                         rowBgColor = bgColor,
                         avatarPath = room.avatarMxc?.let { uiState.mediaPathCache[it] },
+                        peerPresence = dmPresence,
                         onClick = { onSelectRoom(room.id) },
                         onLongClick = {
                             haptic.performHapticFeedback(HapticFeedbackType.LongPress)
@@ -583,6 +592,7 @@ private fun SwipeableChatRow(
     isSelected: Boolean,
     rowBgColor: androidx.compose.ui.graphics.Color,
     avatarPath: String?,
+    peerPresence: FfiPresenceState?,
     onClick: () -> Unit,
     onLongClick: () -> Unit,
     onSwipeReadToggle: () -> Unit,
@@ -646,6 +656,7 @@ private fun SwipeableChatRow(
                 isSelected = isSelected,
                 baseBgColor = rowBgColor,
                 avatarPath = avatarPath,
+                peerPresence = peerPresence,
                 onClick = onClick,
                 onLongClick = onLongClick,
             )
@@ -661,6 +672,7 @@ private fun ChatRowContent(
     isSelected: Boolean,
     baseBgColor: androidx.compose.ui.graphics.Color,
     avatarPath: String?,
+    peerPresence: FfiPresenceState?,
     onClick: () -> Unit,
     onLongClick: () -> Unit,
 ) {
@@ -684,7 +696,7 @@ private fun ChatRowContent(
             colorIndex = room.avatarColorIndex,
             size = breakpoint.chatRowAvatarSize,
             localImagePath = avatarPath,
-            presence = if (room.kind == FfiRoomKind.DIRECT) room.peerPresence else null,
+            presence = peerPresence,
             presenceBorderColor = effectiveBg,
         )
 
