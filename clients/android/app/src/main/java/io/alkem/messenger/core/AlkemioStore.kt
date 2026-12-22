@@ -788,6 +788,10 @@ class AlkemioStore(
     private var inFlightReadMarkerKey: Pair<String, String>? = null
     private var lastSentReadMarkerKey: Pair<String, String>? = null
     private var suppressedAutoReadKey: Pair<String, String>? = null
+    private var threadRefreshJob: Job? = null
+    private val lastMarkedThreadReadByKey = mutableMapOf<String, String>()
+    private val inFlightThreadReadKeys = mutableSetOf<String>()
+    private val threadReadMarkerJobs = mutableMapOf<String, Job>()
 
     private val callRoomMembersByRoomId = java.util.concurrent.ConcurrentHashMap<String, List<FfiRoomMember>>()
     private val callMemberFetchInFlight = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
@@ -933,6 +937,9 @@ class AlkemioStore(
         inFlightReadMarkerKey = null
         lastSentReadMarkerKey = null
         suppressedAutoReadKey = null
+        threadRefreshJob?.cancel()
+        threadRefreshJob = null
+        cancelInFlightThreadReadMarkers(clearLastMarked = true)
         isTimelineAtBottom = true
         notificationDwellJob?.cancel()
         notificationDwellJob = null
@@ -1042,6 +1049,9 @@ class AlkemioStore(
         inFlightReadMarkerKey = null
         lastSentReadMarkerKey = null
         suppressedAutoReadKey = null
+        threadRefreshJob?.cancel()
+        threadRefreshJob = null
+        cancelInFlightThreadReadMarkers(clearLastMarked = true)
         isTimelineAtBottom = true
         notificationDwellJob?.cancel()
         callServiceController.stopCallService()
@@ -1097,6 +1107,7 @@ class AlkemioStore(
         _uiState.update { it.copy(activeCompactTab = tab) }
         if (tab == MobileRootTab.Chats) {
             maybeMarkSelectedRoomRead()
+            maybeMarkOpenThreadRead()
         } else if (tab == MobileRootTab.Activity &&
             _uiState.value.alkemioNotifications.isEmpty() &&
             !_uiState.value.isLoadingAlkemioNotifications
@@ -1117,6 +1128,7 @@ class AlkemioStore(
         _uiState.update { it.copy(showTabletActivityFeed = visible) }
         if (!visible) {
             maybeMarkSelectedRoomRead()
+            maybeMarkOpenThreadRead()
         } else if (
             _uiState.value.alkemioNotifications.isEmpty() &&
             !_uiState.value.isLoadingAlkemioNotifications
@@ -1159,7 +1171,28 @@ class AlkemioStore(
     }
 
     fun setInspectorMode(mode: InspectorMode) {
-        _uiState.update { it.copy(inspectorMode = mode) }
+        val prevState = _uiState.value
+        val leavingThread = prevState.inspectorMode is InspectorMode.Thread && mode !is InspectorMode.Thread
+        if (leavingThread) {
+            threadRefreshJob?.cancel()
+            threadRefreshJob = null
+            prevState.activeThreadRoot?.let { root ->
+                clearThreadReadTrackingFor(root.roomId, root.id)
+            }
+        }
+        _uiState.update {
+            if (leavingThread) {
+                it.copy(
+                    inspectorMode = mode,
+                    activeThreadRoot = null,
+                    threadReplies = emptyList(),
+                    threadComposerText = "",
+                    isLoadingThread = false,
+                )
+            } else {
+                it.copy(inspectorMode = mode)
+            }
+        }
         val roomId = _uiState.value.selectedRoomId ?: return
         if (mode is InspectorMode.RoomInfo) {
             loadRoomInspectorData(roomId)
@@ -1379,6 +1412,9 @@ class AlkemioStore(
             inFlightReadMarkerKey = null
             lastSentReadMarkerKey = null
             suppressedAutoReadKey = null
+            threadRefreshJob?.cancel()
+            threadRefreshJob = null
+            cancelInFlightThreadReadMarkers(clearLastMarked = true)
             isTimelineAtBottom = true
             activeTimelineLimit = DEFAULT_TIMELINE_LIMIT
             roomSearchSeq.incrementAndGet()
@@ -1386,6 +1422,11 @@ class AlkemioStore(
             // Re-selecting the same room clears any prior manual "Mark Unread" suppression
             lastSentReadMarkerKey = null
             suppressedAutoReadKey = null
+            currentState.activeThreadRoot?.let { prevRoot ->
+                threadRefreshJob?.cancel()
+                threadRefreshJob = null
+                clearThreadReadTrackingFor(prevRoot.roomId, prevRoot.id)
+            }
         }
 
         val targetRoom = currentState.rooms.firstOrNull { it.id == roomId }
@@ -1480,6 +1521,9 @@ class AlkemioStore(
         inFlightReadMarkerKey = null
         lastSentReadMarkerKey = null
         suppressedAutoReadKey = null
+        threadRefreshJob?.cancel()
+        threadRefreshJob = null
+        cancelInFlightThreadReadMarkers(clearLastMarked = true)
         isTimelineAtBottom = true
         activeTimelineLimit = DEFAULT_TIMELINE_LIMIT
         roomSearchSeq.incrementAndGet()
@@ -2059,6 +2103,12 @@ class AlkemioStore(
     // MARK: - Threads
 
     fun openThread(rootItem: FfiTimelineItem) {
+        val previousRoot = _uiState.value.activeThreadRoot
+        if (previousRoot != null && (previousRoot.roomId != rootItem.roomId || previousRoot.id != rootItem.id)) {
+            threadRefreshJob?.cancel()
+            threadRefreshJob = null
+            clearThreadReadTrackingFor(previousRoot.roomId, previousRoot.id)
+        }
         _uiState.update {
             it.copy(
                 activeThreadRoot = rootItem,
@@ -2086,6 +2136,7 @@ class AlkemioStore(
             }
             if (sessionEpoch.get() != epoch ||
                 _uiState.value.selectedRoomId != targetRoomId ||
+                _uiState.value.inspectorMode !is InspectorMode.Thread ||
                 _uiState.value.activeThreadRoot?.id != targetRootId
             ) {
                 return@launch
@@ -2096,6 +2147,7 @@ class AlkemioStore(
                     threadReplies = cached.second,
                 )
             }
+            maybeMarkOpenThreadRead()
             runCatching {
                 withContext(ioDispatcher) { gw.fetchThreadReplies(targetRoomId, targetRootId, null, 60u) }
             }
@@ -2104,11 +2156,13 @@ class AlkemioStore(
             }
             if (sessionEpoch.get() != epoch ||
                 _uiState.value.selectedRoomId != targetRoomId ||
+                _uiState.value.inspectorMode !is InspectorMode.Thread ||
                 _uiState.value.activeThreadRoot?.id != targetRootId
             ) {
                 return@launch
             }
             _uiState.update { it.copy(threadReplies = fresh, isLoadingThread = false) }
+            maybeMarkOpenThreadRead()
         }
     }
 
@@ -2206,6 +2260,7 @@ class AlkemioStore(
                             threadReplies = fresh,
                         )
                     }
+                    maybeMarkOpenThreadRead()
                 }
                 refreshTimelineFromCache(targetRoomId)
             } finally {
@@ -3242,6 +3297,7 @@ class AlkemioStore(
         callServiceController.stopCallService()
         _uiState.update { it.copy(activeCall = null) }
         maybeMarkSelectedRoomRead()
+        maybeMarkOpenThreadRead()
 
         if (_uiState.value.isDemoMode) return
         val gw = currentClient()
@@ -3261,6 +3317,7 @@ class AlkemioStore(
         }
         if (!expanded) {
             maybeMarkSelectedRoomRead()
+            maybeMarkOpenThreadRead()
         }
     }
 
@@ -3445,6 +3502,7 @@ class AlkemioStore(
                 callServiceController.stopCallService()
                 _uiState.update { it.copy(activeCall = null) }
                 maybeMarkSelectedRoomRead()
+                maybeMarkOpenThreadRead()
                 val gw = currentClient()
                 if (gw != null && active.joinToken != null) {
                     viewModelScope.launch {
@@ -3678,6 +3736,7 @@ class AlkemioStore(
         val gw = currentClient() ?: return
         if (_uiState.value.sessionState != SessionState.SignedIn || _uiState.value.isDemoMode) return
         maybeMarkSelectedRoomRead()
+        maybeMarkOpenThreadRead()
         viewModelScope.launch {
             withContext(ioDispatcher) {
                 pushTokenRegistrar.syncCurrentToken(gw)
@@ -3691,6 +3750,7 @@ class AlkemioStore(
         readMarkerJob?.cancel()
         readMarkerJob = null
         inFlightReadMarkerKey = null
+        cancelInFlightThreadReadMarkers(clearLastMarked = false)
     }
 
     fun setTimelineAtBottom(roomId: String, atBottom: Boolean) {
@@ -3759,6 +3819,122 @@ class AlkemioStore(
                     inFlightReadMarkerKey = null
                 }
             }
+        }
+    }
+
+    private fun cancelInFlightThreadReadMarkers(clearLastMarked: Boolean) {
+        threadReadMarkerJobs.values.forEach { it.cancel() }
+        threadReadMarkerJobs.clear()
+        inFlightThreadReadKeys.clear()
+        if (clearLastMarked) {
+            lastMarkedThreadReadByKey.clear()
+        }
+    }
+
+    private fun clearThreadReadTrackingFor(roomId: String, rootId: String) {
+        val key = "$roomId|$rootId"
+        threadReadMarkerJobs.remove(key)?.cancel()
+        inFlightThreadReadKeys.remove(key)
+        lastMarkedThreadReadByKey.remove(key)
+    }
+
+    private fun refreshOpenThreadFromCache(roomId: String, rootId: String) {
+        val gw = currentClient() ?: return
+        val epoch = sessionEpoch.get()
+        threadRefreshJob?.cancel()
+        threadRefreshJob = viewModelScope.launch {
+            val items = withContext(ioDispatcher) {
+                runCatching { gw.cachedThread(roomId, rootId, 60u) }.getOrNull()
+            } ?: return@launch
+            val state = _uiState.value
+            if (sessionEpoch.get() == epoch &&
+                state.selectedRoomId == roomId &&
+                state.inspectorMode is InspectorMode.Thread &&
+                state.activeThreadRoot?.id == rootId
+            ) {
+                _uiState.update { it.copy(threadReplies = items) }
+                maybeMarkOpenThreadRead()
+            }
+        }
+    }
+
+    /**
+     * Foreground- and active-thread-gated thread-scoped read receipt sender (R1):
+     * - Sends `markRead(roomId, latestReply.id, isPrivate = false, threadRootUuid = root.id)`
+     *   when the app is in foreground, the thread pane is actively visible, and the thread has
+     *   at least one `.SENT` reply (`id != root.id`).
+     * - Deduplicates per `"$roomId|$rootId"` against both last-marked event ID and in-flight requests.
+     */
+    private fun maybeMarkOpenThreadRead() {
+        val state = _uiState.value
+        if (state.isDemoMode || state.sessionState != SessionState.SignedIn) return
+        if (!isAppForeground) return
+        if (state.showTabletActivityFeed ||
+            state.activeCompactTab != MobileRootTab.Chats ||
+            state.callSurfaceMode == FfiCallSurfaceMode.STAGE ||
+            state.activePhoneMemoId != null ||
+            state.activePhoneBoardId != null
+        ) {
+            return
+        }
+        val threadMode = state.inspectorMode as? InspectorMode.Thread ?: return
+        val root = state.activeThreadRoot ?: return
+        val roomId = state.selectedRoomId ?: return
+        if (root.roomId != roomId || threadMode.rootMessageId != root.id) return
+        val latestReply = state.threadReplies.lastOrNull {
+            it.sendState == FfiSendState.SENT && it.id != root.id
+        } ?: return
+        val gw = currentClient() ?: return
+        val key = "$roomId|${root.id}"
+        if (lastMarkedThreadReadByKey[key] == latestReply.id || key in inFlightThreadReadKeys) return
+        val epoch = sessionEpoch.get()
+        inFlightThreadReadKeys.add(key)
+        var currentJob: Job? = null
+        currentJob = viewModelScope.launch {
+            var succeeded = false
+            try {
+                withContext(ioDispatcher) {
+                    gw.markRead(
+                        roomUuid = roomId,
+                        eventUuid = latestReply.id,
+                        isPrivate = false,
+                        threadRootUuid = root.id,
+                    )
+                }
+                succeeded = true
+                if (sessionEpoch.get() == epoch &&
+                    _uiState.value.selectedRoomId == roomId &&
+                    _uiState.value.activeThreadRoot?.id == root.id
+                ) {
+                    lastMarkedThreadReadByKey[key] = latestReply.id
+                    refreshRoomsFromCache()
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                // Leave lastMarkedThreadReadByKey unchanged so subsequent triggers retry cleanly.
+            } finally {
+                inFlightThreadReadKeys.remove(key)
+                if (threadReadMarkerJobs[key] === currentJob) {
+                    threadReadMarkerJobs.remove(key)
+                }
+            }
+            if (succeeded &&
+                sessionEpoch.get() == epoch &&
+                _uiState.value.selectedRoomId == roomId &&
+                _uiState.value.inspectorMode is InspectorMode.Thread &&
+                _uiState.value.activeThreadRoot?.id == root.id
+            ) {
+                val newestSent = _uiState.value.threadReplies.lastOrNull {
+                    it.sendState == FfiSendState.SENT && it.id != root.id
+                }
+                if (newestSent != null && newestSent.id != lastMarkedThreadReadByKey[key]) {
+                    maybeMarkOpenThreadRead()
+                }
+            }
+        }
+        if (currentJob.isActive) {
+            threadReadMarkerJobs[key] = currentJob
         }
     }
 
@@ -3923,6 +4099,13 @@ class AlkemioStore(
                 }
                 if (targetRoomId != null && targetRoomId == _uiState.value.selectedRoomId) {
                     refreshTimelineFromCache(targetRoomId)
+                    val activeRoot = _uiState.value.activeThreadRoot
+                    if (_uiState.value.inspectorMode is InspectorMode.Thread &&
+                        activeRoot != null &&
+                        activeRoot.roomId == targetRoomId
+                    ) {
+                        refreshOpenThreadFromCache(targetRoomId, activeRoot.id)
+                    }
                 }
                 refreshRoomsFromCache()
             }
@@ -5009,6 +5192,7 @@ class AlkemioStore(
             )
         }
         maybeMarkSelectedRoomRead()
+        maybeMarkOpenThreadRead()
         if (session != null) {
             appShutdownScope.launch {
                 runCatching { session.persist() }
@@ -6018,6 +6202,7 @@ class AlkemioStore(
             )
         }
         maybeMarkSelectedRoomRead()
+        maybeMarkOpenThreadRead()
         if (session != null) {
             appShutdownScope.launch(ioDispatcher) {
                 if (worker != null) {
