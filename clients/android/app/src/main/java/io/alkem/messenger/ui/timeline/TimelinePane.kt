@@ -15,6 +15,7 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.relocation.BringIntoViewRequester
 import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.foundation.layout.Arrangement
@@ -65,6 +66,7 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -77,17 +79,26 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.scale
 import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
+import androidx.compose.ui.input.nestedscroll.NestedScrollSource
+import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChange
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.LocalViewConfiguration
+import androidx.compose.ui.unit.Velocity
 import androidx.compose.ui.semantics.CustomAccessibilityAction
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.customActions
@@ -292,6 +303,117 @@ internal fun shouldAutoScrollTimelineToBottom(
     !hasJumpTarget &&
     (roomChanged || ownMessageSent || wasPinnedToBottom)
 
+internal const val TIMELINE_KEYBOARD_DISMISS_DISTANCE_DP = 64f
+internal const val TIMELINE_KEYBOARD_DISMISS_VELOCITY_DP_PER_SEC = 600f
+
+/**
+ * Pure viewport-resize scroll planner for top-down (`reverseLayout = false`) chat timelines:
+ * - When the viewport SHRINKS (`previousHeightPx > currentHeightPx`, e.g. IME keyboard opening or
+ *   multiline composer / reply / attachments growing), returns positive `deltaPx` so `scrollBy(deltaPx)`
+ *   shifts messages upward in lockstep — keeping the bottom-visible message right above the composer.
+ * - When the viewport GROWS (`currentHeightPx > previousHeightPx`, e.g. keyboard closing), returns `0f`
+ *   so scrolled-up reading position at the top of the screen never jumps (caller re-pins if pinned).
+ * - Never interferes during active user scrolling or jump-to-message navigation.
+ */
+internal fun computeTimelineViewportResizeScrollDeltaPx(
+    previousHeightPx: Int,
+    currentHeightPx: Int,
+    wasPinnedToBottom: Boolean,
+    isUserScrolling: Boolean,
+    isJumpingToMessage: Boolean,
+): Float {
+    if (previousHeightPx <= 0 || currentHeightPx <= 0) return 0f
+    if (isUserScrolling || isJumpingToMessage) return 0f
+    val deltaPx = previousHeightPx - currentHeightPx
+    return if (deltaPx > 0) {
+        // Both pinned-to-bottom and scrolled-partway-up shift upward in lockstep with rising IME/composer
+        deltaPx.toFloat()
+    } else if (wasPinnedToBottom) {
+        0f
+    } else {
+        0f
+    }
+}
+
+/**
+ * Pure Telegram-style scroll-up keyboard dismiss predicate:
+ * - In a top-down `LazyColumn(reverseLayout = false)`, dragging finger DOWN (scrolling UP into
+ *   older messages) produces positive `available.y > 0` and positive `velocity.y > 0`.
+ * - Dismisses once per gesture when upward travel >= `64 dp` OR fast upward fling >= `600 dp/s`.
+ */
+internal fun shouldDismissKeyboardOnUpwardScroll(
+    accumulatedUpwardScrollPx: Float,
+    flingVelocityDownwardPxPerSec: Float?,
+    distanceThresholdPx: Float,
+    velocityThresholdPxPerSec: Float,
+    alreadyDismissedForGesture: Boolean,
+): Boolean {
+    if (alreadyDismissedForGesture) return false
+    if (accumulatedUpwardScrollPx >= distanceThresholdPx) return true
+    if (flingVelocityDownwardPxPerSec != null &&
+        flingVelocityDownwardPxPerSec >= velocityThresholdPxPerSec
+    ) {
+        return true
+    }
+    return false
+}
+
+internal class TimelineUpwardScrollDismissState(
+    private val distanceThresholdPx: Float,
+    private val velocityThresholdPxPerSec: Float,
+) {
+    var accumulatedUpwardPx: Float = 0f
+        private set
+    var dismissedForGesture: Boolean = false
+        private set
+
+    fun onUserScrollDelta(availableY: Float): Boolean {
+        if (availableY < 0f) {
+            accumulatedUpwardPx = 0f
+            return false
+        }
+        if (availableY > 0f) {
+            accumulatedUpwardPx += availableY
+            if (shouldDismissKeyboardOnUpwardScroll(
+                    accumulatedUpwardScrollPx = accumulatedUpwardPx,
+                    flingVelocityDownwardPxPerSec = null,
+                    distanceThresholdPx = distanceThresholdPx,
+                    velocityThresholdPxPerSec = velocityThresholdPxPerSec,
+                    alreadyDismissedForGesture = dismissedForGesture,
+                )
+            ) {
+                dismissedForGesture = true
+                return true
+            }
+        }
+        return false
+    }
+
+    fun onUserPreFling(velocityY: Float): Boolean {
+        if (velocityY <= 0f) {
+            accumulatedUpwardPx = 0f
+            return false
+        }
+        if (shouldDismissKeyboardOnUpwardScroll(
+                accumulatedUpwardScrollPx = accumulatedUpwardPx,
+                flingVelocityDownwardPxPerSec = velocityY,
+                distanceThresholdPx = distanceThresholdPx,
+                velocityThresholdPxPerSec = velocityThresholdPxPerSec,
+                alreadyDismissedForGesture = dismissedForGesture,
+            )
+        ) {
+            dismissedForGesture = true
+            return true
+        }
+        return false
+    }
+
+    fun resetGesture() {
+        accumulatedUpwardPx = 0f
+        dismissedForGesture = false
+    }
+}
+
 private fun firstHttpUrlInItem(item: FfiTimelineItem): String? {
     val blocks = item.displayRichBlocks.ifEmpty { item.richBlocks }
     for (block in blocks) {
@@ -454,7 +576,53 @@ fun TimelinePane(
     var lastScrolledRoomId by remember { mutableStateOf<String?>(null) }
     var lastHandledSendNonce by remember { mutableLongStateOf(uiState.ownSendNonce) }
     var wasPinnedToBottom by remember(uiState.selectedRoomId) { mutableStateOf(true) }
+    var isProgrammaticScroll by remember(uiState.selectedRoomId) { mutableStateOf(false) }
+    var timelineViewportHeightPx by remember(uiState.selectedRoomId) { mutableIntStateOf(0) }
+    var lastViewportHeightPx by remember(uiState.selectedRoomId) { mutableIntStateOf(0) }
+    var isComposerFocused by remember(uiState.selectedRoomId) { mutableStateOf(false) }
     val latestOnTimelineAtBottomChanged by rememberUpdatedState(onTimelineAtBottomChanged)
+
+    val density = LocalDensity.current
+    val focusManager = LocalFocusManager.current
+    val keyboardController = LocalSoftwareKeyboardController.current
+    val imeBottomPx = WindowInsets.ime.getBottom(density)
+    val latestKeyboardOrComposerActive by rememberUpdatedState(imeBottomPx > 0 || isComposerFocused)
+
+    val keyboardDismissState = remember(density) {
+        TimelineUpwardScrollDismissState(
+            distanceThresholdPx = with(density) { TIMELINE_KEYBOARD_DISMISS_DISTANCE_DP.dp.toPx() },
+            velocityThresholdPxPerSec = with(density) { TIMELINE_KEYBOARD_DISMISS_VELOCITY_DP_PER_SEC.dp.toPx() },
+        )
+    }
+    val keyboardDismissConnection = remember(keyboardDismissState, focusManager, keyboardController) {
+        object : NestedScrollConnection {
+            override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
+                if (source == NestedScrollSource.UserInput &&
+                    latestKeyboardOrComposerActive &&
+                    keyboardDismissState.onUserScrollDelta(available.y)
+                ) {
+                    focusManager.clearFocus()
+                    keyboardController?.hide()
+                }
+                return Offset.Zero
+            }
+
+            override suspend fun onPreFling(available: Velocity): Velocity {
+                if (latestKeyboardOrComposerActive &&
+                    keyboardDismissState.onUserPreFling(available.y)
+                ) {
+                    focusManager.clearFocus()
+                    keyboardController?.hide()
+                }
+                return Velocity.Zero
+            }
+
+            override suspend fun onPostFling(consumed: Velocity, available: Velocity): Velocity {
+                keyboardDismissState.resetGesture()
+                return Velocity.Zero
+            }
+        }
+    }
 
     // Jump to searched/replied message: immediately unpin from bottom while loading/jumping so
     // paginating older turns (which changes turns.size) never cancels the jump and pulls back to bottom!
@@ -487,14 +655,53 @@ fun TimelinePane(
     }
 
     // Track user-initiated scroll changes so explicit scroll-up unpins from bottom while
-    // gap-fill hydration (which grows turns.size before the anchor without user scroll) stays pinned.
+    // IME viewport shrink & gap-fill hydration (which occur without user scroll) stay pinned.
     LaunchedEffect(listState, uiState.selectedRoomId) {
         snapshotFlow { listState.isScrollInProgress to isAtBottom }
             .collect { (scrolling, atBottom) ->
-                if (scrolling || atBottom) {
+                if (!scrolling) {
+                    keyboardDismissState.resetGesture()
+                }
+                if (!isProgrammaticScroll && (scrolling || atBottom)) {
                     wasPinnedToBottom = atBottom
                 }
             }
+    }
+
+    // Shift timeline in lockstep whenever viewport height shrinks (keyboard expanding or composer growing)
+    // and keep pinned cleanly at bottom when viewport grows back while pinned.
+    LaunchedEffect(uiState.selectedRoomId, timelineViewportHeightPx) {
+        val prev = lastViewportHeightPx
+        val cur = timelineViewportHeightPx
+        lastViewportHeightPx = cur
+        if (turns.isEmpty() || prev <= 0 || cur <= 0 || prev == cur) return@LaunchedEffect
+        val isJumping = uiState.isJumpingToMessage || uiState.jumpToMessageId != null
+        val isUserScrolling = listState.isScrollInProgress && !isProgrammaticScroll
+        val deltaPx = computeTimelineViewportResizeScrollDeltaPx(
+            previousHeightPx = prev,
+            currentHeightPx = cur,
+            wasPinnedToBottom = wasPinnedToBottom,
+            isUserScrolling = isUserScrolling,
+            isJumpingToMessage = isJumping,
+        )
+        if (deltaPx > 0f) {
+            isProgrammaticScroll = true
+            try {
+                listState.scrollBy(deltaPx)
+                if (wasPinnedToBottom && !isAtBottom) {
+                    listState.scrollToItem(turns.size)
+                }
+            } finally {
+                isProgrammaticScroll = false
+            }
+        } else if (cur > prev && wasPinnedToBottom && !isUserScrolling && !isJumping && !isAtBottom) {
+            isProgrammaticScroll = true
+            try {
+                listState.scrollToItem(turns.size)
+            } finally {
+                isProgrammaticScroll = false
+            }
+        }
     }
 
     LaunchedEffect(uiState.selectedRoomId, isAtBottom) {
@@ -543,8 +750,13 @@ fun TimelinePane(
                 hasJumpTarget = uiState.jumpToMessageId != null,
             )
         ) {
-            listState.scrollToItem(turns.size)
-            wasPinnedToBottom = true
+            isProgrammaticScroll = true
+            try {
+                listState.scrollToItem(turns.size)
+                wasPinnedToBottom = true
+            } finally {
+                isProgrammaticScroll = false
+            }
         }
         lastScrolledRoomId = uiState.selectedRoomId
         lastHandledSendNonce = uiState.ownSendNonce
@@ -654,7 +866,8 @@ fun TimelinePane(
                     Box(
                         modifier = Modifier
                             .weight(1f)
-                            .fillMaxWidth(),
+                            .fillMaxWidth()
+                            .onSizeChanged { timelineViewportHeightPx = it.height },
                     ) {
                         LazyColumn(
                             state = listState,
@@ -662,6 +875,7 @@ fun TimelinePane(
                             verticalArrangement = Arrangement.spacedBy(breakpoint.timelineTurnGap),
                             modifier = Modifier
                                 .fillMaxSize()
+                                .nestedScroll(keyboardDismissConnection)
                                 .semantics { contentDescription = ClarityStrings.a11yMessageTimeline },
                         ) {
                             items(items = turns, key = { it.id }) { turn ->
@@ -707,7 +921,7 @@ fun TimelinePane(
                             }
                         }
 
-                        if (!isAtBottom && !uiState.scrollToTopForPreview) {
+                        if (!isAtBottom && !wasPinnedToBottom && !uiState.scrollToTopForPreview) {
                             Box(
                                 contentAlignment = Alignment.Center,
                                 modifier = Modifier
@@ -746,6 +960,7 @@ fun TimelinePane(
                     roomMembers = uiState.roomMembers,
                     isRecordingVoiceNote = uiState.isRecordingVoiceNote,
                     onTextChanged = onComposerTextChanged,
+                    onComposerFocusChanged = { isComposerFocused = it },
                     onClearMode = onClearComposerMode,
                     onInsertMention = onInsertMention,
                     onRemoveAttachment = onRemoveStagedAttachment,
@@ -2218,6 +2433,7 @@ private fun ComposerBar(
     roomMembers: List<FfiRoomMember>,
     isRecordingVoiceNote: Boolean,
     onTextChanged: (String) -> Unit,
+    onComposerFocusChanged: (Boolean) -> Unit,
     onClearMode: () -> Unit,
     onInsertMention: (actorId: String?, displayName: String) -> Unit,
     onRemoveAttachment: (String) -> Unit,
@@ -2501,7 +2717,9 @@ private fun ComposerBar(
                         maxLines = 5,
                         textStyle = type.body.copy(color = colors.textPrimary),
                         cursorBrush = SolidColor(colors.accent),
-                        modifier = Modifier.fillMaxWidth(),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .onFocusChanged { onComposerFocusChanged(it.isFocused) },
                     )
                 }
 
