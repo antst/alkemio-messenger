@@ -248,7 +248,6 @@ public:
     bool selectedRoomIsOnline() const;
     QString selectedRoomPresence() const;
     QString selectedRoomPresenceLabel() const;
-    Q_INVOKABLE QString actorPresence(const QString &actorId) const;
     const QHash<QString, PresenceState> &actorPresenceMap() const { return m_actorPresenceById; }
     bool selectedRoomIsAi() const;
     bool selectedRoomIsMuted() const;
@@ -477,7 +476,6 @@ signals:
     void sharedContentCountsChanged();
     void sharedContentTabChanged();
     void selectedRoomChanged();
-    void actorPresenceChanged();
     void selectedFolderChanged();
     void composerTextChanged();
     void composerActionChanged();
@@ -502,7 +500,6 @@ private:
     void maybeMarkOpenThreadRead();
     void refreshCachedActorPresence();
     void requestActorPresenceRefresh(const QString &actorId);
-    PresenceState effectiveRoomPeerPresence(const RoomSummaryDto &room) const;
     void refreshRoomsAndSelection();
     void refreshFoldersAndBadges();
     void persistLastSelectedFolderId(const QString &folderId);

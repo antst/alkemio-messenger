@@ -870,13 +870,15 @@ void MockAlkemioBackend::seedDemoData() {
 
     m_actorPresence.clear();
     for (const auto &room : m_rooms) {
-        if (room.kind == RoomKind::Direct && !room.isAiAssistant && !room.directPeerId.isEmpty()) {
-            m_actorPresence.insert(room.directPeerId, room.peerPresence);
+        if (room.kind == RoomKind::Direct && !room.isAiAssistant && !room.directPeerId.isEmpty() &&
+            room.peerPresence.has_value()) {
+            m_actorPresence.insert(room.directPeerId, *room.peerPresence);
         }
     }
     for (auto it = m_members.cbegin(); it != m_members.cend(); ++it) {
         for (const auto &member : it.value()) {
-            if (!member.actorId.isEmpty() && !m_actorPresence.contains(member.actorId)) {
+            if (!member.isVirtualContributor && !member.actorId.isEmpty() &&
+                !m_actorPresence.contains(member.actorId)) {
                 m_actorPresence.insert(member.actorId, member.presence);
             }
         }

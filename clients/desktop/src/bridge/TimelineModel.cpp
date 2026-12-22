@@ -33,14 +33,16 @@ QVariant TimelineModel::data(const QModelIndex &index, int role) const {
     case SenderAvatarMxcRole: return item.senderAvatarMxc;
     case SenderAvatarMonogramRole: return item.senderAvatarMonogram;
     case SenderAvatarColorIndexRole: return static_cast<int>(item.senderAvatarColorIndex);
-    case SenderPresenceRole:
-        if (item.senderId.isEmpty()) {
+    case SenderPresenceRole: {
+        if (item.senderIsVirtualContributor || item.senderId.isEmpty()) {
             return QString();
         }
-        return presenceStateToString(m_senderPresenceById.value(item.senderId, PresenceState::Offline));
-    case SenderIsOnlineRole:
-        return !item.senderId.isEmpty() &&
-               m_senderPresenceById.value(item.senderId, PresenceState::Offline) == PresenceState::Online;
+        const auto it = m_senderPresenceById.constFind(item.senderId);
+        if (it == m_senderPresenceById.cend()) {
+            return QString();
+        }
+        return presenceStateToString(it.value());
+    }
     case IsSelfRole: return item.isSelf;
     case TimestampMsRole: return static_cast<qint64>(item.timestampMs);
     case TimeTextRole: return formatTimeText(item.timestampMs);
@@ -112,7 +114,6 @@ QHash<int, QByteArray> TimelineModel::roleNames() const {
         {SenderAvatarMonogramRole, "senderAvatarMonogram"},
         {SenderAvatarColorIndexRole, "senderAvatarColorIndex"},
         {SenderPresenceRole, "senderPresence"},
-        {SenderIsOnlineRole, "senderIsOnline"},
         {IsSelfRole, "isSelf"},
         {TimestampMsRole, "timestampMs"},
         {TimeTextRole, "timeText"},
@@ -161,15 +162,19 @@ void TimelineModel::updateSenderPresence(const QHash<QString, PresenceState> &pr
     const QHash<QString, PresenceState> previous = m_senderPresenceById;
     m_senderPresenceById = presenceByActor;
     for (int i = 0; i < m_items.size(); ++i) {
-        const QString &senderId = m_items.at(i).senderId;
-        if (senderId.isEmpty()) {
+        const auto &item = m_items.at(i);
+        if (item.senderIsVirtualContributor || item.senderId.isEmpty()) {
             continue;
         }
-        const PresenceState oldState = previous.value(senderId, PresenceState::Offline);
-        const PresenceState newState = m_senderPresenceById.value(senderId, PresenceState::Offline);
+        const auto prevIt = previous.constFind(item.senderId);
+        const auto nextIt = m_senderPresenceById.constFind(item.senderId);
+        const std::optional<PresenceState> oldState =
+            (prevIt != previous.cend()) ? std::optional<PresenceState>(prevIt.value()) : std::nullopt;
+        const std::optional<PresenceState> newState =
+            (nextIt != m_senderPresenceById.cend()) ? std::optional<PresenceState>(nextIt.value()) : std::nullopt;
         if (oldState != newState) {
             const QModelIndex idx = index(i, 0);
-            emit dataChanged(idx, idx, {SenderPresenceRole, SenderIsOnlineRole});
+            emit dataChanged(idx, idx, {SenderPresenceRole});
         }
     }
 }

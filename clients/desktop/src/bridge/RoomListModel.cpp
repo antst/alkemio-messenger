@@ -45,12 +45,13 @@ QVariant RoomListModel::data(const QModelIndex &index, int role) const {
         return !r.typingActorIds.isEmpty() ? QStringLiteral("typing…") : QString();
     }
     case IsOnlineRole:
-        return r.kind == RoomKind::Direct && !r.isAiAssistant && r.peerPresence == PresenceState::Online;
+        return r.kind == RoomKind::Direct && !r.isAiAssistant && r.peerPresence.has_value() &&
+               *r.peerPresence == PresenceState::Online;
     case PresenceRole:
-        if (r.kind != RoomKind::Direct || r.isAiAssistant) {
+        if (r.kind != RoomKind::Direct || r.isAiAssistant || !r.peerPresence.has_value()) {
             return QString();
         }
-        return presenceStateToString(r.peerPresence);
+        return presenceStateToString(*r.peerPresence);
     case IsAiAssistantRole: return r.isAiAssistant;
     case HasActiveCallRole: return !r.activeCallParticipants.isEmpty();
     case ActiveCallParticipantsRole: return r.activeCallParticipants;
@@ -97,6 +98,8 @@ void RoomListModel::setRooms(const QVector<RoomSummaryDto> &rooms) {
 }
 
 void RoomListModel::updatePresence(const QHash<QString, PresenceState> &presenceByActor) {
+    // Only update DMs whose directPeerId IS present in `presenceByActor`; never coerce
+    // unresolved cold-start peers or non-human actors to Offline.
     for (auto &r : m_allRooms) {
         if (r.kind == RoomKind::Direct && !r.isAiAssistant && !r.directPeerId.isEmpty()) {
             const auto it = presenceByActor.constFind(r.directPeerId);

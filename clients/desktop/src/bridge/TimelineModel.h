@@ -29,7 +29,6 @@ public:
         SenderAvatarMonogramRole,
         SenderAvatarColorIndexRole,
         SenderPresenceRole,
-        SenderIsOnlineRole,
         IsSelfRole,
         TimestampMsRole,
         TimeTextRole,

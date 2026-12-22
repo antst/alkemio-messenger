@@ -132,7 +132,7 @@ struct RoomSummaryDto {
     bool isMarkedUnread = false;
     QString draftText;
     QString directPeerId;
-    PresenceState peerPresence = PresenceState::Offline;
+    std::optional<PresenceState> peerPresence;
     bool isAiAssistant = false;
     QString activeCallId;
     QStringList activeCallParticipants;
@@ -152,6 +152,7 @@ struct TimelineItemDto {
     QString senderAvatarMxc;
     QString senderAvatarMonogram;
     std::uint8_t senderAvatarColorIndex = 0;
+    bool senderIsVirtualContributor = false;
     bool isSelf = false;
     std::int64_t timestampMs = 0;
     QString bodyPlain;
@@ -191,6 +192,7 @@ struct RoomMemberDto {
     std::uint8_t avatarColorIndex = 0;
     MemberRole role = MemberRole::Member;
     PresenceState presence = PresenceState::Offline;
+    bool isVirtualContributor = false;
 };
 
 struct MessageReaderDto {

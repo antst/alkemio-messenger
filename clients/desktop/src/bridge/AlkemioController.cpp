@@ -286,9 +286,6 @@ AlkemioController::AlkemioController(std::unique_ptr<AlkemioBackend> backend,
                 [this](const QString &roomId) {
                     if (roomId == m_selectedRoomId) {
                         m_members.setMembers(m_backend->cachedMembers(roomId));
-                        if (!m_actorPresenceById.isEmpty()) {
-                            m_members.updatePresence(m_actorPresenceById);
-                        }
                         emit selectedRoomChanged();
                     }
                 });
@@ -335,6 +332,7 @@ AlkemioController::AlkemioController(std::unique_ptr<AlkemioBackend> backend,
                         m_lastMarkedThreadReadByKey.clear();
                         m_threadReadInFlightByKey.clear();
                         m_actorPresenceById.clear();
+                        m_members.updatePresence({});
                         m_timeline.updateSenderPresence({});
                         m_pendingAuthorizeUrl.clear();
                         m_pendingLoginState.clear();
@@ -356,10 +354,8 @@ AlkemioController::AlkemioController(std::unique_ptr<AlkemioBackend> backend,
                         m_lastMarkedReadEventByRoom.clear();
                         m_lastMarkedThreadReadByKey.clear();
                         m_threadReadInFlightByKey.clear();
-                        if (!m_actorPresenceById.isEmpty()) {
-                            m_actorPresenceById.clear();
-                            emit actorPresenceChanged();
-                        }
+                        m_actorPresenceById.clear();
+                        m_members.updatePresence({});
                         m_timeline.updateSenderPresence({});
                         if (!m_timelineAtBottom) {
                             m_timelineAtBottom = true;
@@ -922,11 +918,10 @@ QString AlkemioController::selectedRoomSubtitle() const {
     if (room->isAiAssistant) {
         return QStringLiteral("AI assistant");
     }
-    const PresenceState peerState = effectiveRoomPeerPresence(*room);
-    if (peerState == PresenceState::Online) {
+    if (room->peerPresence == PresenceState::Online) {
         return QStringLiteral("Online");
     }
-    if (peerState == PresenceState::Unavailable) {
+    if (room->peerPresence == PresenceState::Unavailable) {
         return QStringLiteral("Away");
     }
     return QString();
@@ -951,28 +946,19 @@ bool AlkemioController::selectedRoomIsGroup() const {
     return room.has_value() && room->kind == RoomKind::Group;
 }
 
-PresenceState AlkemioController::effectiveRoomPeerPresence(const RoomSummaryDto &room) const {
-    if (!room.directPeerId.isEmpty()) {
-        const auto it = m_actorPresenceById.constFind(room.directPeerId);
-        if (it != m_actorPresenceById.cend()) {
-            return it.value();
-        }
-    }
-    return room.peerPresence;
-}
-
 bool AlkemioController::selectedRoomIsOnline() const {
     const auto room = m_rooms.roomById(m_selectedRoomId);
     return room.has_value() && room->kind == RoomKind::Direct && !room->isAiAssistant &&
-           effectiveRoomPeerPresence(*room) == PresenceState::Online;
+           room->peerPresence.has_value() && *room->peerPresence == PresenceState::Online;
 }
 
 QString AlkemioController::selectedRoomPresence() const {
     const auto room = m_rooms.roomById(m_selectedRoomId);
-    if (!room || room->kind != RoomKind::Direct || room->isAiAssistant) {
+    if (!room || room->kind != RoomKind::Direct || room->isAiAssistant ||
+        !room->peerPresence.has_value()) {
         return {};
     }
-    return presenceStateToString(effectiveRoomPeerPresence(*room));
+    return presenceStateToString(*room->peerPresence);
 }
 
 QString AlkemioController::selectedRoomPresenceLabel() const {
@@ -983,19 +969,15 @@ QString AlkemioController::selectedRoomPresenceLabel() const {
     if (room->isAiAssistant) {
         return QStringLiteral("AI assistant");
     }
-    switch (effectiveRoomPeerPresence(*room)) {
+    if (!room->peerPresence.has_value()) {
+        return {};
+    }
+    switch (*room->peerPresence) {
     case PresenceState::Online: return QStringLiteral("Online");
     case PresenceState::Unavailable: return QStringLiteral("Away");
     case PresenceState::Offline: return QStringLiteral("Offline");
     }
-    return QStringLiteral("Offline");
-}
-
-QString AlkemioController::actorPresence(const QString &actorId) const {
-    if (actorId.isEmpty()) {
-        return {};
-    }
-    return presenceStateToString(m_actorPresenceById.value(actorId, PresenceState::Offline));
+    return {};
 }
 
 void AlkemioController::refreshCachedActorPresence() {
@@ -1006,7 +988,6 @@ void AlkemioController::refreshCachedActorPresence() {
     m_rooms.updatePresence(m_actorPresenceById);
     m_members.updatePresence(m_actorPresenceById);
     m_timeline.updateSenderPresence(m_actorPresenceById);
-    emit actorPresenceChanged();
     emit selectedRoomChanged();
 }
 
@@ -1034,7 +1015,6 @@ void AlkemioController::requestActorPresenceRefresh(const QString &actorId) {
             self->m_rooms.updatePresence(self->m_actorPresenceById);
             self->m_members.updatePresence(self->m_actorPresenceById);
             self->m_timeline.updateSenderPresence(self->m_actorPresenceById);
-            emit self->actorPresenceChanged();
             emit self->selectedRoomChanged();
         });
 }
@@ -1294,9 +1274,6 @@ void AlkemioController::selectRoom(const QString &roomId) {
     if (m_backend) {
         m_timeline.setItems(m_backend->cachedTimeline(roomId));
         m_members.setMembers(m_backend->cachedMembers(roomId));
-        if (!m_actorPresenceById.isEmpty()) {
-            m_members.updatePresence(m_actorPresenceById);
-        }
         m_backend->refreshMembers(roomId);
     }
     if (m_platform && m_platform->notifier) {
@@ -1626,9 +1603,6 @@ void AlkemioController::toggleInspector(const QString &mode) {
         setInspectorMode(QString());
     } else {
         setInspectorMode(mode);
-        if (mode == QLatin1String("info")) {
-            refreshSelectedContactProfile();
-        }
     }
 }
 
@@ -2419,10 +2393,9 @@ void AlkemioController::refreshRoomsAndSelection() {
     m_actorPresenceById = m_backend->cachedActorPresence();
     if (!m_actorPresenceById.isEmpty()) {
         m_rooms.updatePresence(m_actorPresenceById);
-        m_members.updatePresence(m_actorPresenceById);
     }
+    m_members.updatePresence(m_actorPresenceById);
     m_timeline.updateSenderPresence(m_actorPresenceById);
-    emit actorPresenceChanged();
     refreshFoldersAndBadges();
     refreshTopReactionEmojis();
     refreshMyProfile();
