@@ -343,9 +343,27 @@ public final class MessengerStore {
 
     public var hierarchyScope: FfiHierarchyScope?
     public var activeCallRoomIds: Set<String> = []
-    public var activeCall: ActiveCallSession?
+    public var activeCall: ActiveCallSession? {
+        didSet {
+            if callSurfaceMode != .stage,
+               let roomId = selectedRoomId,
+               case .thread(let rootId) = inspectorMode
+            {
+                maybeMarkOpenThreadRead(roomId: roomId, rootId: rootId)
+            }
+        }
+    }
     public var incomingCall: IncomingCallRing?
-    public var showCallStage: Bool = false
+    public var showCallStage: Bool = false {
+        didSet {
+            if callSurfaceMode != .stage,
+               let roomId = selectedRoomId,
+               case .thread(let rootId) = inspectorMode
+            {
+                maybeMarkOpenThreadRead(roomId: roomId, rootId: rootId)
+            }
+        }
+    }
     public var callLayoutMode: FfiCallLayoutMode = .grid
     public var showScreenSharePicker: Bool = false
 
@@ -4360,9 +4378,12 @@ public final class MessengerStore {
     }
 
     /// Posts a thread-scoped read receipt (`m.read` with `thread_id`) for the newest `.sent` reply
-    /// in the currently open thread when the app is foreground-active.
+    /// in the currently open thread when the app is foreground-active, in Chats (not Activity),
+    /// and not covered by the full-screen Call Stage.
     public func maybeMarkOpenThreadRead(roomId: String, rootId: String) {
         guard isForegroundActive,
+              !isActivitySectionActive,
+              callSurfaceMode != .stage,
               let client,
               selectedRoomId == roomId,
               case .thread(let activeRoot) = inspectorMode,
@@ -4382,7 +4403,7 @@ public final class MessengerStore {
         inFlightThreadReadKeys.insert(key)
         let capturedEpoch = sessionEpoch
         let capturedSelection = roomSelectionEpoch
-        let targetEventId = latestReply.id
+        var targetEventId = latestReply.id
 
         Task { [weak self] in
             guard let self else { return }
@@ -4391,29 +4412,34 @@ public final class MessengerStore {
                     self.inFlightThreadReadKeys.remove(key)
                 }
             }
-            do {
-                try await client.markRead(
-                    roomUuid: roomId,
-                    eventUuid: targetEventId,
-                    private: false,
-                    threadRootUuid: rootId
-                )
-                guard self.sessionEpoch == capturedEpoch else { return }
-                self.lastMarkedThreadReadByKey[key] = targetEventId
-                if self.roomSelectionEpoch == capturedSelection,
-                   self.selectedRoomId == roomId,
-                   case .thread(let currentRoot) = self.inspectorMode,
-                   currentRoot == rootId,
-                   let newerReply = self.threadItems.last(where: {
-                       $0.roomId == roomId && $0.sendState == .sent && $0.id != rootId
-                   }),
-                   newerReply.id != targetEventId
-                {
-                    self.inFlightThreadReadKeys.remove(key)
-                    self.maybeMarkOpenThreadRead(roomId: roomId, rootId: rootId)
+            while true {
+                do {
+                    try await client.markRead(
+                        roomUuid: roomId,
+                        eventUuid: targetEventId,
+                        private: false,
+                        threadRootUuid: rootId
+                    )
+                    guard self.sessionEpoch == capturedEpoch else { return }
+                    self.lastMarkedThreadReadByKey[key] = targetEventId
+                    guard self.isForegroundActive,
+                          !self.isActivitySectionActive,
+                          self.callSurfaceMode != .stage,
+                          self.roomSelectionEpoch == capturedSelection,
+                          self.selectedRoomId == roomId,
+                          case .thread(let currentRoot) = self.inspectorMode,
+                          currentRoot == rootId,
+                          let newerReply = self.threadItems.last(where: {
+                              $0.roomId == roomId && $0.sendState == .sent && $0.id != rootId
+                          }),
+                          newerReply.id != targetEventId,
+                          self.lastMarkedThreadReadByKey[key] != newerReply.id
+                    else { return }
+                    targetEventId = newerReply.id
+                } catch {
+                    // Non-fatal: `defer` clears `inFlightThreadReadKeys` so the next update/foreground retries.
+                    return
                 }
-            } catch {
-                // Non-fatal: `defer` clears `inFlightThreadReadKeys` so the next update/foreground retries.
             }
         }
     }
@@ -7246,6 +7272,11 @@ public final class MessengerStore {
             if let currentId = selectedNotificationId {
                 selectNotification(currentId, startDwellTimer: true)
             }
+        } else if section == .chats,
+                  let roomId = selectedRoomId,
+                  case .thread(let rootId) = inspectorMode
+        {
+            maybeMarkOpenThreadRead(roomId: roomId, rootId: rootId)
         }
     }
 

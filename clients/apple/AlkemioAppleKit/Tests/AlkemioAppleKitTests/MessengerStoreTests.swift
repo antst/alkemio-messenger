@@ -16061,6 +16061,164 @@ final class MessengerStoreTests: XCTestCase {
         XCTAssertEqual(threadCalls4.first?.1, "reply-3")
         XCTAssertEqual(threadCalls4.first?.2 ?? nil, root2.id)
 
+        // 5. Activity section & full-screen Call Stage suppress thread markRead until returning to Chats / leaving stage.
+        let reply4 = FfiTimelineItem(
+            id: "reply-4",
+            matrixEventId: "$reply-4",
+            roomId: room.id,
+            senderId: "actor-peer",
+            senderName: "Peer",
+            timestampMs: 6000,
+            bodyPlain: "While in Activity",
+            bodyHtml: nil,
+            richBlocks: [],
+            mediaMxcUri: nil,
+            mediaMimeType: nil,
+            mediaFilename: nil,
+            isVoiceNote: false,
+            isRedacted: false,
+            isEdited: false,
+            replyToId: root2.id,
+            threadRootId: root2.id,
+            threadReplyCount: 0,
+            reactions: [],
+            sendState: .sent
+        )
+        store.selectNavSection(.activity)
+        mock.threads[root2.id] = [root2, reply3, reply4]
+        store.refreshCachedThread(roomId: room.id, rootId: root2.id)
+        try await Task.sleep(nanoseconds: 80_000_000)
+        XCTAssertEqual(
+            mock.markedReadCalls.filter({ $0.2 == root2.id }).count,
+            1,
+            "Activity section must suppress thread markRead"
+        )
+        store.selectNavSection(.chats)
+        let deadline5 = Date().addingTimeInterval(1.5)
+        while mock.markedReadCalls.filter({ $0.2 == root2.id }).count < 2 && Date() < deadline5 {
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+        XCTAssertEqual(mock.markedReadCalls.filter({ $0.2 == root2.id }).last?.1, "reply-4")
+
+        let reply5 = FfiTimelineItem(
+            id: "reply-5",
+            matrixEventId: "$reply-5",
+            roomId: room.id,
+            senderId: "actor-peer",
+            senderName: "Peer",
+            timestampMs: 7000,
+            bodyPlain: "While in Call Stage",
+            bodyHtml: nil,
+            richBlocks: [],
+            mediaMxcUri: nil,
+            mediaMimeType: nil,
+            mediaFilename: nil,
+            isVoiceNote: false,
+            isRedacted: false,
+            isEdited: false,
+            replyToId: root2.id,
+            threadRootId: root2.id,
+            threadReplyCount: 0,
+            reactions: [],
+            sendState: .sent
+        )
+        store.activeCall = ActiveCallSession(
+            roomId: room.id,
+            roomTitle: room.title,
+            callId: "call-1",
+            joinToken: "tok",
+            isVideoInitial: false
+        )
+        store.showCallStage = true
+        XCTAssertEqual(store.callSurfaceMode, .stage)
+        mock.threads[root2.id] = [root2, reply3, reply4, reply5]
+        store.refreshCachedThread(roomId: room.id, rootId: root2.id)
+        try await Task.sleep(nanoseconds: 80_000_000)
+        XCTAssertEqual(
+            mock.markedReadCalls.filter({ $0.2 == root2.id }).count,
+            2,
+            "Full-screen Call Stage must suppress thread markRead"
+        )
+        store.showCallStage = false
+        let deadline6 = Date().addingTimeInterval(1.5)
+        while mock.markedReadCalls.filter({ $0.2 == root2.id }).count < 3 && Date() < deadline6 {
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+        XCTAssertEqual(mock.markedReadCalls.filter({ $0.2 == root2.id }).last?.1, "reply-5")
+        store.activeCall = nil
+
+        // 6. Follow-up reply arriving while an earlier thread markRead is in flight stays coalesced (no concurrent duplicate).
+        let reply6 = FfiTimelineItem(
+            id: "reply-6",
+            matrixEventId: "$reply-6",
+            roomId: room.id,
+            senderId: "actor-peer",
+            senderName: "Peer",
+            timestampMs: 8000,
+            bodyPlain: "In-flight first",
+            bodyHtml: nil,
+            richBlocks: [],
+            mediaMxcUri: nil,
+            mediaMimeType: nil,
+            mediaFilename: nil,
+            isVoiceNote: false,
+            isRedacted: false,
+            isEdited: false,
+            replyToId: root2.id,
+            threadRootId: root2.id,
+            threadReplyCount: 0,
+            reactions: [],
+            sendState: .sent
+        )
+        let reply7 = FfiTimelineItem(
+            id: "reply-7",
+            matrixEventId: "$reply-7",
+            roomId: room.id,
+            senderId: "actor-peer",
+            senderName: "Peer",
+            timestampMs: 9000,
+            bodyPlain: "In-flight follow-up",
+            bodyHtml: nil,
+            richBlocks: [],
+            mediaMxcUri: nil,
+            mediaMimeType: nil,
+            mediaFilename: nil,
+            isVoiceNote: false,
+            isRedacted: false,
+            isEdited: false,
+            replyToId: root2.id,
+            threadRootId: root2.id,
+            threadReplyCount: 0,
+            reactions: [],
+            sendState: .sent
+        )
+        let gate6 = AsyncGate()
+        let gate7 = AsyncGate()
+        mock.markReadGatesByEventId["reply-6"] = gate6
+        mock.markReadGatesByEventId["reply-7"] = gate7
+
+        mock.threads[root2.id] = [root2, reply3, reply4, reply5, reply6]
+        store.refreshCachedThread(roomId: room.id, rootId: root2.id)
+        await gate6.waitUntilEntered()
+
+        // While reply-6 is in flight, reply-7 arrives; releasing reply-6 advances inside the SAME in-flight loop.
+        mock.threads[root2.id] = [root2, reply3, reply4, reply5, reply6, reply7]
+        store.refreshCachedThread(roomId: room.id, rootId: root2.id)
+        await gate6.release()
+        await gate7.waitUntilEntered()
+
+        // Calling refresh again while reply-7 is in flight MUST be coalesced (not spawn a second reply-7 call).
+        store.refreshCachedThread(roomId: room.id, rootId: root2.id)
+        await gate7.release()
+
+        let deadline7 = Date().addingTimeInterval(1.5)
+        while mock.markedReadCalls.filter({ $0.2 == root2.id }).count < 5 && Date() < deadline7 {
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+        try await Task.sleep(nanoseconds: 60_000_000)
+        let reply7Calls = mock.markedReadCalls.filter { $0.1 == "reply-7" && $0.2 == root2.id }
+        XCTAssertEqual(reply7Calls.count, 1, "Follow-up send must remain protected in inFlightThreadReadKeys")
+
         await store.signOut()
     }
 }
