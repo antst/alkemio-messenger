@@ -1431,6 +1431,7 @@ object DemoFixtureFactory {
             selectedRoomId = selectedRoomId,
             timeline = tl,
             roomMembers = roomMembers(),
+            actorPresenceById = roomMembers().associate { it.actorId to it.presence },
             sharedContentCounts = sharedContentCounts(),
             sharedMediaItems = sharedContent("room-design", FfiSharedContentKind.MEDIA),
             sharedFileItems = sharedContent("room-design", FfiSharedContentKind.FILES),

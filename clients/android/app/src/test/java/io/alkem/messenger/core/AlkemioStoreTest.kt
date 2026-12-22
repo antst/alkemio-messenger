@@ -39,6 +39,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
 import uniffi.alkemio_ffi.FfiAccountPrivacySettings
+import uniffi.alkemio_ffi.FfiActorPresence
 import uniffi.alkemio_ffi.FfiActorProfile
 import uniffi.alkemio_ffi.FfiAlkemioNotificationsPage
 import uniffi.alkemio_ffi.FfiAppPreferences
@@ -59,6 +60,7 @@ import uniffi.alkemio_ffi.FfiLoginRequest
 import uniffi.alkemio_ffi.FfiMentionSpan
 import uniffi.alkemio_ffi.FfiMessageReader
 import uniffi.alkemio_ffi.FfiOutboxReceipt
+import uniffi.alkemio_ffi.FfiPresenceState
 import uniffi.alkemio_ffi.FfiPushTransport
 import uniffi.alkemio_ffi.FfiQuickSwitcherItem
 import uniffi.alkemio_ffi.FfiReactionSender
@@ -144,6 +146,12 @@ class AlkemioStoreTest {
         val markReadCalls: MutableList<MarkReadCall> = mutableListOf()
         var failNextMarkRead: Boolean = false
         var markReadGate: CompletableDeferred<Unit>? = null
+        var cachedPresenceEntries: List<FfiActorPresence> = emptyList()
+        val refreshPresenceResponses: MutableMap<String, FfiPresenceState> = mutableMapOf()
+        val refreshPresenceCalls: MutableList<String> = mutableListOf()
+        var listMembersCalls: Int = 0
+        var roomsOverride: List<FfiRoomSummary>? = null
+        var roomMembersOverride: List<FfiRoomMember>? = null
         var joinCallGate: CompletableDeferred<Unit>? = null
         var joinCallTokenSeq: Int = 0
         val joinCallRooms: MutableList<String> = mutableListOf()
@@ -188,7 +196,7 @@ class AlkemioStoreTest {
 
         override fun cachedConversations(filter: FfiChatFilter, includeArchived: Boolean): List<FfiRoomSummary> {
             requestedFilters.add(filter)
-            return rooms
+            return roomsOverride ?: rooms
         }
 
         override fun badgeSummary(): FfiBadgeSummary = FfiBadgeSummary(2u, 6u, 1u)
@@ -281,6 +289,11 @@ class AlkemioStoreTest {
         override fun listMessageReaders(roomUuid: String, messageUuid: String): List<FfiMessageReader> =
             DemoFixtureFactory.sampleReaders()
         override suspend fun fetchUrlPreview(url: String): FfiUrlPreview? = DemoFixtureFactory.urlPreviews()[url]
+        override fun cachedActorPresence(): List<FfiActorPresence> = cachedPresenceEntries
+        override suspend fun refreshActorPresence(actorUuid: String): FfiPresenceState? {
+            refreshPresenceCalls.add(actorUuid)
+            return refreshPresenceResponses[actorUuid]
+        }
 
         override suspend fun markRead(
             roomUuid: String,
@@ -323,7 +336,10 @@ class AlkemioStoreTest {
         override suspend fun openOrCreateDirect(peerActorUuid: String): String = "room-sofia"
         override suspend fun createGroup(name: String?, topic: String?, inviteeUuids: List<String>, avatarMxc: String?): String =
             "room-design"
-        override suspend fun listMembers(roomUuid: String): List<FfiRoomMember> = DemoFixtureFactory.roomMembers()
+        override suspend fun listMembers(roomUuid: String): List<FfiRoomMember> {
+            listMembersCalls += 1
+            return roomMembersOverride ?: DemoFixtureFactory.roomMembers()
+        }
         override fun roomSharedContentCounts(roomUuid: String): FfiSharedContentCounts =
             DemoFixtureFactory.sharedContentCounts()
         override fun listRoomSharedContent(roomUuid: String, kind: FfiSharedContentKind, beforeTsMs: Long?, limit: UInt): List<FfiSharedContentItem> =
@@ -3474,5 +3490,151 @@ class AlkemioStoreTest {
             ),
             gateway.markReadCalls,
         )
+    }
+
+    @Test
+    fun presenceUpdatedHydratesActorsAndUpdatesRoomMembersInPlaceAndClearsOnSignOut() = runTest(testDispatcher) {
+        val gateway = FakeGateway(restoreResult = true).apply {
+            cachedPresenceEntries = listOf(
+                FfiActorPresence("demo-marcus", FfiPresenceState.ONLINE),
+                FfiActorPresence("demo-priya", FfiPresenceState.OFFLINE),
+            )
+            roomsOverride = DemoFixtureFactory.rooms().map { room ->
+                when (room.id) {
+                    "room-sofia" -> room.copy(directPeerId = "demo-sofia", peerPresence = FfiPresenceState.OFFLINE)
+                    "room-ai" -> room.copy(
+                        directPeerId = "demo-ai",
+                        isVirtualContributor = true,
+                        peerPresence = null,
+                    )
+                    else -> room
+                }
+            }
+            roomMembersOverride = DemoFixtureFactory.roomMembers().map { member ->
+                when (member.actorId) {
+                    "demo-marcus" -> member.copy(presence = FfiPresenceState.OFFLINE)
+                    "demo-priya" -> member.copy(presence = FfiPresenceState.OFFLINE)
+                    else -> member
+                }
+            }
+        }
+        val store = AlkemioStore(
+            dataDir = "/tmp/test-data",
+            secureStore = FakeSecureStore(),
+            oauthAuthorizer = FakeOAuthAuthorizer(),
+            localPrefs = InMemoryLocalPreferencesStore(),
+            clientFactory = { _, _ -> gateway },
+            ioDispatcher = testDispatcher,
+            appShutdownScope = this,
+        )
+        store.bootstrap()
+        advanceUntilIdle()
+
+        // 1. Session ready hydrates actorPresenceById from cachedActorPresence()
+        assertEquals(
+            mapOf(
+                "demo-marcus" to FfiPresenceState.ONLINE,
+                "demo-priya" to FfiPresenceState.OFFLINE,
+            ),
+            store.uiState.value.actorPresenceById,
+        )
+
+        // 2. Selecting a group room loads roomMembers once and hydrates against actorPresenceById
+        store.selectRoom("room-design")
+        advanceUntilIdle()
+        assertEquals(1, gateway.listMembersCalls)
+        assertEquals(
+            FfiPresenceState.ONLINE,
+            store.uiState.value.roomMembers.first { it.actorId == "demo-marcus" }.presence,
+        )
+        assertEquals(
+            FfiPresenceState.OFFLINE,
+            store.uiState.value.roomMembers.first { it.actorId == "demo-priya" }.presence,
+        )
+
+        // 3. FfiCoreEvent.PresenceUpdated updates actorPresenceById AND roomMembers in place
+        //    WITHOUT re-calling listMembers, and updates DM peerPresence while ignoring virtual contributors
+        gateway.cachedPresenceEntries = listOf(
+            FfiActorPresence("demo-marcus", FfiPresenceState.UNAVAILABLE),
+            FfiActorPresence("demo-priya", FfiPresenceState.ONLINE),
+            FfiActorPresence("demo-sofia", FfiPresenceState.ONLINE),
+            FfiActorPresence("demo-ai", FfiPresenceState.ONLINE),
+        )
+        gateway.listener!!.onEvent(FfiCoreEvent.PresenceUpdated)
+        advanceUntilIdle()
+
+        assertEquals(1, gateway.listMembersCalls)
+        assertEquals(FfiPresenceState.UNAVAILABLE, store.uiState.value.actorPresenceById["demo-marcus"])
+        assertEquals(FfiPresenceState.ONLINE, store.uiState.value.actorPresenceById["demo-priya"])
+        assertEquals(
+            FfiPresenceState.UNAVAILABLE,
+            store.uiState.value.roomMembers.first { it.actorId == "demo-marcus" }.presence,
+        )
+        assertEquals(
+            FfiPresenceState.ONLINE,
+            store.uiState.value.roomMembers.first { it.actorId == "demo-priya" }.presence,
+        )
+        assertEquals(
+            FfiPresenceState.ONLINE,
+            store.uiState.value.rooms.first { it.id == "room-sofia" }.peerPresence,
+        )
+        assertNull(store.uiState.value.rooms.first { it.id == "room-ai" }.peerPresence)
+
+        // 4. signOut clears actorPresenceById cleanly
+        store.signOut()
+        advanceUntilIdle()
+        assertTrue(store.uiState.value.actorPresenceById.isEmpty())
+    }
+
+    @Test
+    fun openingDirectInspectorRefreshesPeerPresenceAndSkipsVirtualContributors() = runTest(testDispatcher) {
+        val gateway = FakeGateway(restoreResult = true).apply {
+            roomsOverride = DemoFixtureFactory.rooms().map { room ->
+                when (room.id) {
+                    "room-sofia" -> room.copy(directPeerId = "demo-sofia", peerPresence = FfiPresenceState.OFFLINE)
+                    "room-ai" -> room.copy(
+                        directPeerId = "demo-ai",
+                        isVirtualContributor = true,
+                        peerPresence = null,
+                    )
+                    else -> room
+                }
+            }
+            refreshPresenceResponses["demo-sofia"] = FfiPresenceState.ONLINE
+            refreshPresenceResponses["demo-ai"] = FfiPresenceState.ONLINE
+        }
+        val store = AlkemioStore(
+            dataDir = "/tmp/test-data",
+            secureStore = FakeSecureStore(),
+            oauthAuthorizer = FakeOAuthAuthorizer(),
+            localPrefs = InMemoryLocalPreferencesStore(),
+            clientFactory = { _, _ -> gateway },
+            ioDispatcher = testDispatcher,
+            appShutdownScope = this,
+        )
+        store.bootstrap()
+        advanceUntilIdle()
+
+        // Opening DM RoomInfo inspector best-effort refreshes peer presence
+        store.selectRoom("room-sofia")
+        advanceUntilIdle()
+        store.setInspectorMode(InspectorMode.RoomInfo)
+        advanceUntilIdle()
+
+        assertEquals(listOf("demo-sofia"), gateway.refreshPresenceCalls)
+        assertEquals(FfiPresenceState.ONLINE, store.uiState.value.actorPresenceById["demo-sofia"])
+        assertEquals(
+            FfiPresenceState.ONLINE,
+            store.uiState.value.rooms.first { it.id == "room-sofia" }.peerPresence,
+        )
+
+        // Opening virtual contributor RoomInfo inspector must NOT refresh presence
+        store.selectRoom("room-ai")
+        advanceUntilIdle()
+        store.setInspectorMode(InspectorMode.RoomInfo)
+        advanceUntilIdle()
+
+        assertEquals(listOf("demo-sofia"), gateway.refreshPresenceCalls)
+        assertNull(store.uiState.value.rooms.first { it.id == "room-ai" }.peerPresence)
     }
 }

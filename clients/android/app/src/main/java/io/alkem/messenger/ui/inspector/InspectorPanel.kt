@@ -78,6 +78,7 @@ import io.alkem.messenger.ui.timeline.TIMELINE_KEYBOARD_DISMISS_VELOCITY_DP_PER_
 import io.alkem.messenger.ui.timeline.TimelineUpwardScrollDismissState
 import io.alkem.messenger.ui.timeline.computeTimelineViewportResizeScrollDeltaPx
 import io.alkem.messenger.ui.timeline.openSafeBrowserUrl
+import uniffi.alkemio_ffi.FfiPresenceState
 import uniffi.alkemio_ffi.FfiRoomKind
 import uniffi.alkemio_ffi.FfiRoomSummary
 import uniffi.alkemio_ffi.FfiSharedContentKind
@@ -207,12 +208,19 @@ private fun RoomInfoInspector(
                 verticalArrangement = Arrangement.spacedBy(8.dp),
                 modifier = Modifier.fillMaxWidth(),
             ) {
+                val identityPresence = if (room.kind == FfiRoomKind.DIRECT && !room.isVirtualContributor) {
+                    room.directPeerId?.let { uiState.actorPresenceById[it] }
+                        ?: room.peerPresence
+                        ?: FfiPresenceState.OFFLINE
+                } else {
+                    null
+                }
                 ClarityAvatar(
                     monogram = room.avatarMonogram,
                     colorIndex = room.avatarColorIndex,
                     size = 72.dp,
                     localImagePath = room.avatarMxc?.let { uiState.mediaPathCache[it] },
-                    presence = if (room.kind == FfiRoomKind.DIRECT) room.peerPresence else null,
+                    presence = identityPresence,
                     presenceBorderColor = colors.surfaceSidebar,
                 )
                 Text(
@@ -281,12 +289,20 @@ private fun RoomInfoInspector(
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
                     modifier = Modifier.fillMaxWidth(),
                 ) {
+                    val memberPresence = if (room.kind == FfiRoomKind.DIRECT &&
+                        room.isVirtualContributor &&
+                        member.actorId != uiState.myProfile?.id
+                    ) {
+                        null
+                    } else {
+                        uiState.actorPresenceById[member.actorId] ?: member.presence
+                    }
                     ClarityAvatar(
                         monogram = member.avatarMonogram,
                         colorIndex = member.avatarColorIndex,
                         size = 34.dp,
                         localImagePath = member.avatarMxc?.let { uiState.mediaPathCache[it] },
-                        presence = member.presence,
+                        presence = memberPresence,
                         presenceBorderColor = colors.surfaceSidebar,
                     )
                     Column(modifier = Modifier.weight(1f)) {
@@ -509,10 +525,18 @@ private fun ThreadInspector(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
+                    val isGroupRoom = uiState.selectedRoom?.kind == FfiRoomKind.GROUP
+                    val rootPresence = if (isGroupRoom && root.senderId != uiState.myProfile?.id) {
+                        uiState.actorPresenceById[root.senderId] ?: FfiPresenceState.OFFLINE
+                    } else {
+                        null
+                    }
                     ClarityAvatar(
                         monogram = root.senderAvatarMonogram,
                         colorIndex = root.senderAvatarColorIndex,
                         size = 26.dp,
+                        localImagePath = root.senderAvatarMxc?.let { uiState.mediaPathCache[it] },
+                        presence = rootPresence,
                         presenceBorderColor = colors.surfaceRaised,
                     )
                     Text(
@@ -648,11 +672,18 @@ private fun ThreadInspector(
                         horizontalArrangement = Arrangement.spacedBy(10.dp),
                         modifier = Modifier.fillMaxWidth(),
                     ) {
+                        val isGroupRoom = uiState.selectedRoom?.kind == FfiRoomKind.GROUP
+                        val replyPresence = if (isGroupRoom && reply.senderId != uiState.myProfile?.id) {
+                            uiState.actorPresenceById[reply.senderId] ?: FfiPresenceState.OFFLINE
+                        } else {
+                            null
+                        }
                         ClarityAvatar(
                             monogram = reply.senderAvatarMonogram,
                             colorIndex = reply.senderAvatarColorIndex,
                             size = 30.dp,
                             localImagePath = reply.senderAvatarMxc?.let { uiState.mediaPathCache[it] },
+                            presence = replyPresence,
                             presenceBorderColor = colors.surfaceSidebar,
                         )
                         Column(verticalArrangement = Arrangement.spacedBy(2.dp), modifier = Modifier.weight(1f)) {

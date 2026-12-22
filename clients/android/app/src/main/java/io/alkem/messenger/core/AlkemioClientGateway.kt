@@ -17,6 +17,7 @@ import uniffi.alkemio_ffi.CollabIdentity
 import uniffi.alkemio_ffi.CollabStatus
 import uniffi.alkemio_ffi.DocumentIntent
 import uniffi.alkemio_ffi.FfiAccountPrivacySettings
+import uniffi.alkemio_ffi.FfiActorPresence
 import uniffi.alkemio_ffi.FfiActorProfile
 import uniffi.alkemio_ffi.FfiAlkemioNotificationsPage
 import uniffi.alkemio_ffi.FfiAppPreferences
@@ -36,6 +37,7 @@ import uniffi.alkemio_ffi.FfiMemoSession
 import uniffi.alkemio_ffi.FfiMentionSpan
 import uniffi.alkemio_ffi.FfiMessageReader
 import uniffi.alkemio_ffi.FfiOutboxReceipt
+import uniffi.alkemio_ffi.FfiPresenceState
 import uniffi.alkemio_ffi.FfiPushTransport
 import uniffi.alkemio_ffi.FfiQuickSwitcherItem
 import uniffi.alkemio_ffi.FfiReactionSender
@@ -250,6 +252,8 @@ interface AlkemioClientGateway {
     suspend fun listMessageReactions(roomUuid: String, targetUuid: String): List<FfiReactionSender>
     fun listMessageReaders(roomUuid: String, messageUuid: String): List<FfiMessageReader>
     suspend fun fetchUrlPreview(url: String): FfiUrlPreview?
+    fun cachedActorPresence(): List<FfiActorPresence>
+    suspend fun refreshActorPresence(actorUuid: String): FfiPresenceState?
 
     suspend fun markRead(
         roomUuid: String,
@@ -481,6 +485,9 @@ class RealAlkemioClientGateway(
     override fun listMessageReaders(roomUuid: String, messageUuid: String): List<FfiMessageReader> =
         client.listMessageReaders(roomUuid, messageUuid)
     override suspend fun fetchUrlPreview(url: String): FfiUrlPreview? = client.fetchUrlPreview(url)
+    override fun cachedActorPresence(): List<FfiActorPresence> = client.cachedActorPresence()
+    override suspend fun refreshActorPresence(actorUuid: String): FfiPresenceState? =
+        client.refreshActorPresence(actorUuid)
 
     override suspend fun markRead(
         roomUuid: String,

@@ -151,6 +151,7 @@ import kotlinx.coroutines.launch
 import uniffi.alkemio_ffi.FfiInlineSpan
 import uniffi.alkemio_ffi.FfiMediaKind
 import uniffi.alkemio_ffi.FfiMessageReader
+import uniffi.alkemio_ffi.FfiPresenceState
 import uniffi.alkemio_ffi.FfiReactionSender
 import uniffi.alkemio_ffi.FfiRichBlock
 import uniffi.alkemio_ffi.FfiRoomKind
@@ -800,9 +801,17 @@ fun TimelinePane(
                     .fillMaxSize()
                     .then(insetsModifier),
             ) {
+                val headerPeerPresence = if (room.kind == FfiRoomKind.DIRECT && !room.isVirtualContributor) {
+                    room.directPeerId?.let { uiState.actorPresenceById[it] }
+                        ?: room.peerPresence
+                        ?: FfiPresenceState.OFFLINE
+                } else {
+                    null
+                }
                 TimelineHeader(
                     room = room,
                     avatarPath = room.avatarMxc?.let { uiState.mediaPathCache[it] },
+                    peerPresence = headerPeerPresence,
                     isCompact = breakpoint.isCompact,
                     showBackButton = onBack != null,
                     isInfoOpen = uiState.inspectorMode is InspectorMode.RoomInfo,
@@ -885,6 +894,7 @@ fun TimelinePane(
                                     room = room,
                                     breakpoint = breakpoint,
                                     highlightedMessageId = uiState.highlightedMessageId,
+                                    actorPresenceById = uiState.actorPresenceById,
                                     mediaPathCache = uiState.mediaPathCache,
                                     mediaTransfers = uiState.mediaTransfers,
                                     urlPreviews = uiState.urlPreviews,
@@ -1222,6 +1232,7 @@ fun TimelinePane(
 private fun TimelineHeader(
     room: FfiRoomSummary,
     avatarPath: String?,
+    peerPresence: FfiPresenceState?,
     isCompact: Boolean,
     showBackButton: Boolean,
     isInfoOpen: Boolean,
@@ -1276,7 +1287,7 @@ private fun TimelineHeader(
                 colorIndex = room.avatarColorIndex,
                 size = 34.dp,
                 localImagePath = avatarPath,
-                presence = if (room.kind == FfiRoomKind.DIRECT) room.peerPresence else null,
+                presence = peerPresence,
                 presenceBorderColor = colors.surfaceCanvas,
             )
             Column(modifier = Modifier.weight(1f)) {
@@ -1450,6 +1461,7 @@ private fun TimelineTurnBlock(
     room: FfiRoomSummary,
     breakpoint: ClarityBreakpoint,
     highlightedMessageId: String?,
+    actorPresenceById: Map<String, FfiPresenceState>,
     mediaPathCache: Map<String, String>,
     mediaTransfers: Map<String, MediaTransferState>,
     urlPreviews: Map<String, FfiUrlPreview>,
@@ -1556,11 +1568,17 @@ private fun TimelineTurnBlock(
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
                 modifier = Modifier.fillMaxWidth(),
             ) {
+                val senderPresence = if (room.kind == FfiRoomKind.GROUP && !turn.isOwn) {
+                    actorPresenceById[first.senderId] ?: FfiPresenceState.OFFLINE
+                } else {
+                    null
+                }
                 ClarityAvatar(
                     monogram = first.senderAvatarMonogram,
                     colorIndex = first.senderAvatarColorIndex,
                     size = 36.dp,
                     localImagePath = first.senderAvatarMxc?.let { mediaPathCache[it] },
+                    presence = senderPresence,
                     presenceBorderColor = if (turn.isOwn) colors.surfaceOwn else colors.surfaceCanvas,
                 )
                 Column(

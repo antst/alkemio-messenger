@@ -80,6 +80,7 @@ import uniffi.alkemio_ffi.FfiInlineSpan
 import uniffi.alkemio_ffi.FfiMediaKind
 import uniffi.alkemio_ffi.FfiMessageReader
 import uniffi.alkemio_ffi.FfiNotificationDocumentTarget
+import uniffi.alkemio_ffi.FfiPresenceState
 import uniffi.alkemio_ffi.FfiQuickSwitcherItem
 import uniffi.alkemio_ffi.FfiReactionGroup
 import uniffi.alkemio_ffi.FfiReactionSender
@@ -497,6 +498,7 @@ data class AlkemioUiState(
     val topReactionEmojis: List<String> = DEFAULT_QUICK_REACTIONS,
     val chatListSearchQuery: String = "",
     val roomMembers: List<FfiRoomMember> = emptyList(),
+    val actorPresenceById: Map<String, FfiPresenceState> = emptyMap(),
     val sharedContentCounts: FfiSharedContentCounts = FfiSharedContentCounts(0u, 0u, 0u),
     val sharedMediaItems: List<FfiSharedContentItem> = emptyList(),
     val sharedFileItems: List<FfiSharedContentItem> = emptyList(),
@@ -789,6 +791,7 @@ class AlkemioStore(
     private var lastSentReadMarkerKey: Pair<String, String>? = null
     private var suppressedAutoReadKey: Pair<String, String>? = null
     private var threadRefreshJob: Job? = null
+    private var presenceRefreshJob: Job? = null
     private val lastMarkedThreadReadByKey = mutableMapOf<String, String>()
     private val inFlightThreadReadKeys = mutableSetOf<String>()
     private val threadReadMarkerJobs = mutableMapOf<String, Job>()
@@ -939,6 +942,8 @@ class AlkemioStore(
         suppressedAutoReadKey = null
         threadRefreshJob?.cancel()
         threadRefreshJob = null
+        presenceRefreshJob?.cancel()
+        presenceRefreshJob = null
         cancelInFlightThreadReadMarkers(clearLastMarked = true)
         isTimelineAtBottom = true
         notificationDwellJob?.cancel()
@@ -1051,6 +1056,8 @@ class AlkemioStore(
         suppressedAutoReadKey = null
         threadRefreshJob?.cancel()
         threadRefreshJob = null
+        presenceRefreshJob?.cancel()
+        presenceRefreshJob = null
         cancelInFlightThreadReadMarkers(clearLastMarked = true)
         isTimelineAtBottom = true
         notificationDwellJob?.cancel()
@@ -1196,6 +1203,15 @@ class AlkemioStore(
         val roomId = _uiState.value.selectedRoomId ?: return
         if (mode is InspectorMode.RoomInfo) {
             loadRoomInspectorData(roomId)
+            val room = _uiState.value.selectedRoom
+            val peerId = room?.directPeerId
+            if (room != null &&
+                room.kind == FfiRoomKind.DIRECT &&
+                !room.isVirtualContributor &&
+                !peerId.isNullOrBlank()
+            ) {
+                refreshActorPresence(peerId)
+            }
         }
     }
 
@@ -1571,13 +1587,18 @@ class AlkemioStore(
                 }.getOrNull()
             } ?: return@launch
             if (sessionEpoch.get() != epoch || _uiState.value.selectedRoomId != roomId) return@launch
-            callRoomMembersByRoomId[roomId] = result.members
+            val currentPresence = _uiState.value.actorPresenceById
+            val hydratedMembers = result.members.map { member ->
+                val cached = currentPresence[member.actorId]
+                if (cached != null && cached != member.presence) member.copy(presence = cached) else member
+            }
+            callRoomMembersByRoomId[roomId] = hydratedMembers
             _uiState.update { st ->
                 val updatedCall = st.activeCall?.takeIf { it.roomId == roomId }?.let { call ->
                     val resolved = resolveCallParticipants(
                         participants = call.participants,
                         roomId = call.roomId,
-                        state = st.copy(roomMembers = result.members),
+                        state = st.copy(roomMembers = hydratedMembers),
                     )
                     val sharer = resolved.firstOrNull { it.hasScreenShare }
                     call.copy(
@@ -1588,7 +1609,7 @@ class AlkemioStore(
                     )
                 }
                 st.copy(
-                    roomMembers = result.members,
+                    roomMembers = hydratedMembers,
                     sharedContentCounts = result.counts,
                     sharedMediaItems = result.media,
                     sharedFileItems = result.files,
@@ -1596,6 +1617,81 @@ class AlkemioStore(
                     activeCall = updatedCall ?: st.activeCall,
                 )
             }
+            val currentRoom = _uiState.value.selectedRoom
+            if (currentRoom != null &&
+                currentRoom.id == roomId &&
+                currentRoom.kind == FfiRoomKind.DIRECT &&
+                !currentRoom.isVirtualContributor &&
+                currentRoom.directPeerId.isNullOrBlank() &&
+                _uiState.value.inspectorMode is InspectorMode.RoomInfo
+            ) {
+                val myId = _uiState.value.myProfile?.id
+                val peerId = hydratedMembers.firstOrNull { it.actorId != myId }?.actorId
+                if (!peerId.isNullOrBlank()) {
+                    refreshActorPresence(peerId)
+                }
+            }
+        }
+    }
+
+    fun refreshActorPresence(actorId: String) {
+        if (_uiState.value.isDemoMode || actorId.isBlank()) return
+        val gw = currentClient() ?: return
+        val epoch = sessionEpoch.get()
+        viewModelScope.launch {
+            val presence = withContext(ioDispatcher) {
+                runCatching { gw.refreshActorPresence(actorId) }.getOrNull()
+            } ?: return@launch
+            if (sessionEpoch.get() != epoch) return@launch
+            applyPresenceUpdates(mapOf(actorId to presence), replaceAll = false)
+        }
+    }
+
+    private fun refreshActorPresenceFromCache() {
+        val gw = currentClient() ?: return
+        val epoch = sessionEpoch.get()
+        presenceRefreshJob?.cancel()
+        presenceRefreshJob = viewModelScope.launch {
+            val entries = withContext(ioDispatcher) {
+                runCatching { gw.cachedActorPresence() }.getOrNull()
+            } ?: return@launch
+            if (sessionEpoch.get() != epoch) return@launch
+            val presenceMap = entries.associate { it.actorId to it.presence }
+            applyPresenceUpdates(presenceMap, replaceAll = true)
+        }
+    }
+
+    private fun applyPresenceUpdates(
+        updates: Map<String, FfiPresenceState>,
+        replaceAll: Boolean,
+    ) {
+        callRoomMembersByRoomId.replaceAll { _, members ->
+            members.map { member ->
+                val next = updates[member.actorId]
+                if (next != null && next != member.presence) member.copy(presence = next) else member
+            }
+        }
+        _uiState.update { st ->
+            val nextPresenceById = if (replaceAll) updates else st.actorPresenceById + updates
+            val updatedMembers = st.roomMembers.map { member ->
+                val next = nextPresenceById[member.actorId]
+                if (next != null && next != member.presence) member.copy(presence = next) else member
+            }
+            fun updateRoomList(list: List<FfiRoomSummary>): List<FfiRoomSummary> = list.map { room ->
+                if (room.kind == FfiRoomKind.DIRECT && !room.isVirtualContributor) {
+                    val peerId = room.directPeerId
+                    val next = if (peerId != null) nextPresenceById[peerId] else null
+                    if (next != null && next != room.peerPresence) room.copy(peerPresence = next) else room
+                } else {
+                    room
+                }
+            }
+            st.copy(
+                actorPresenceById = nextPresenceById,
+                roomMembers = updatedMembers,
+                rooms = updateRoomList(st.rooms),
+                allNonArchivedRooms = updateRoomList(st.allNonArchivedRooms),
+            )
         }
     }
 
@@ -4019,6 +4115,9 @@ class AlkemioStore(
         val topEmojis = withContext(ioDispatcher) {
             runCatching { gw.topReactionEmojis(6u) }.getOrDefault(emptyList())
         }.ifEmpty { AlkemioUiState.DEFAULT_QUICK_REACTIONS }
+        val initialPresence = withContext(ioDispatcher) {
+            runCatching { gw.cachedActorPresence() }.getOrDefault(emptyList())
+        }.associate { it.actorId to it.presence }
 
         if (sessionEpoch.get() != epoch) return
         _uiState.update {
@@ -4027,6 +4126,7 @@ class AlkemioStore(
                 canCancelSignIn = false,
                 appPreferences = prefs,
                 topReactionEmojis = topEmojis,
+                actorPresenceById = initialPresence,
                 errorBanner = null,
             )
         }
@@ -4085,6 +4185,9 @@ class AlkemioStore(
             is FfiCoreEvent.ChatFoldersChanged -> {
                 refreshFoldersFromCache()
                 refreshRoomsFromCache()
+            }
+            is FfiCoreEvent.PresenceUpdated -> {
+                refreshActorPresenceFromCache()
             }
             is FfiCoreEvent.AppPreferencesChanged -> {
                 _uiState.update { it.copy(appPreferences = event.preferences) }
