@@ -38,6 +38,7 @@ public enum MobileRootTab: String, CaseIterable, Identifiable, Sendable {
 /// - **Expanded (`840–1099 pt`) & Wide (`>= 1100 pt`, iPad full / Stage Manager)**: `64 pt` rail +
 ///   `320 pt` list + timeline (+ persistent 3rd-column Inspector at `>= 1100 pt`).
 public struct AdaptiveMessengerShellView: View {
+    @Environment(\.scenePhase) private var scenePhase
     @Bindable var store: MessengerStore
     private let overrideWidth: CGFloat?
     private let initialLongPressItemId: String?
@@ -112,6 +113,9 @@ public struct AdaptiveMessengerShellView: View {
                 }
                 reportActiveFocusedRoom(for: breakpoint)
             }
+        }
+        .onChange(of: scenePhase, initial: true) { _, newPhase in
+            store.setForegroundActive(newPhase == .active)
         }
         .onAppear {
             if let initialLongPressItemId,

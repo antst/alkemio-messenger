@@ -14,6 +14,7 @@ public struct MessengerShellView: View {
     @Bindable var store: MessengerStore
 
     @Environment(\.openURL) private var openURL
+    @Environment(\.scenePhase) private var scenePhase
     @AppStorage("alkemio.clarity.sidebarWidth")
     private var persistedSidebarWidth: Double = Double(ClarityTokens.Layout.sidebarDefaultWidth)
     @State private var sidebarWidth: CGFloat = ClarityTokens.Layout.sidebarDefaultWidth
@@ -58,6 +59,9 @@ public struct MessengerShellView: View {
             if Double(clamped) != persistedSidebarWidth {
                 persistedSidebarWidth = Double(clamped)
             }
+        }
+        .onChange(of: scenePhase, initial: true) { _, newPhase in
+            store.setForegroundActive(newPhase == .active)
         }
         .onChange(of: sidebarWidth) { _, newValue in
             let clamped = Self.clampedSidebarWidth(newValue)

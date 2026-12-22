@@ -15881,6 +15881,188 @@ final class MessengerStoreTests: XCTestCase {
 
         await store.signOut()
     }
+
+    func testR1ThreadReadReceiptsDedupLiveAdvanceRootOnlyAndBackgroundGating() async throws {
+        let mock = MockAlkemioClient()
+        mock.restoreResult = true
+        let room = FfiRoomSummary(
+            id: "room-thread-r1",
+            matrixRoomId: "!room-thread-r1:alkem.io",
+            kind: .group,
+            title: "Thread Room",
+            topic: nil,
+            avatarMxc: nil,
+            unreadCount: 2,
+            highlightCount: 0,
+            lastMessagePreview: nil,
+            lastMessageTsMs: nil,
+            isPinned: false,
+            isMuted: false,
+            isArchived: false,
+            draftText: nil
+        )
+        let rootItem = makeMessage(id: "root-1", roomId: room.id, ts: 1000, body: "Thread root")
+        let reply1 = FfiTimelineItem(
+            id: "reply-1",
+            matrixEventId: "$reply-1",
+            roomId: room.id,
+            senderId: "actor-peer",
+            senderName: "Peer",
+            timestampMs: 2000,
+            bodyPlain: "First reply",
+            bodyHtml: nil,
+            richBlocks: [],
+            mediaMxcUri: nil,
+            mediaMimeType: nil,
+            mediaFilename: nil,
+            isVoiceNote: false,
+            isRedacted: false,
+            isEdited: false,
+            replyToId: rootItem.id,
+            threadRootId: rootItem.id,
+            threadReplyCount: 0,
+            reactions: [],
+            sendState: .sent
+        )
+        let reply2 = FfiTimelineItem(
+            id: "reply-2",
+            matrixEventId: "$reply-2",
+            roomId: room.id,
+            senderId: "actor-peer",
+            senderName: "Peer",
+            timestampMs: 3000,
+            bodyPlain: "Second reply",
+            bodyHtml: nil,
+            richBlocks: [],
+            mediaMxcUri: nil,
+            mediaMimeType: nil,
+            mediaFilename: nil,
+            isVoiceNote: false,
+            isRedacted: false,
+            isEdited: false,
+            replyToId: rootItem.id,
+            threadRootId: rootItem.id,
+            threadReplyCount: 0,
+            reactions: [],
+            sendState: .sent
+        )
+        let pendingEcho = FfiTimelineItem(
+            id: "local-echo-reply",
+            matrixEventId: "",
+            roomId: room.id,
+            senderId: "actor-me",
+            senderName: "Me",
+            timestampMs: 2500,
+            bodyPlain: "Sending...",
+            bodyHtml: nil,
+            richBlocks: [],
+            mediaMxcUri: nil,
+            mediaMimeType: nil,
+            mediaFilename: nil,
+            isVoiceNote: false,
+            isRedacted: false,
+            isEdited: false,
+            replyToId: rootItem.id,
+            threadRootId: rootItem.id,
+            threadReplyCount: 0,
+            reactions: [],
+            sendState: .localEcho
+        )
+        mock.rooms = [room]
+        mock.timelines[room.id] = [rootItem]
+        mock.threads[rootItem.id] = [rootItem, reply1]
+
+        let store = MessengerStore(
+            dataDir: "/tmp/alkemio-r1-thread-read-test-\(UUID().uuidString)",
+            clientFactory: { _, _ in mock }
+        )
+        await store.bootstrap()
+        store.selectRoom(room.id)
+        store.setForegroundActive(true)
+
+        // 1. Opening a thread with `.sent` replies sends markRead(roomUuid, latestReplyId, threadRootUuid: rootId) once.
+        store.openThread(rootMessageId: rootItem.id)
+        let deadline1 = Date().addingTimeInterval(1.5)
+        while mock.markedReadCalls.filter({ $0.2 == rootItem.id }).isEmpty && Date() < deadline1 {
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+        let threadCalls1 = mock.markedReadCalls.filter { $0.2 == rootItem.id }
+        XCTAssertEqual(threadCalls1.count, 1)
+        XCTAssertEqual(threadCalls1.first?.0, room.id)
+        XCTAssertEqual(threadCalls1.first?.1, "reply-1")
+        XCTAssertEqual(threadCalls1.first?.2 ?? nil, rootItem.id)
+
+        // Repeat refresh on the same latest reply is deduped.
+        store.refreshCachedThread(roomId: room.id, rootId: rootItem.id)
+        try await Task.sleep(nanoseconds: 60_000_000)
+        XCTAssertEqual(mock.markedReadCalls.filter({ $0.2 == rootItem.id }).count, 1)
+
+        // 2. Live incoming `.sent` reply while open & foreground sends markRead for the new reply.
+        mock.threads[rootItem.id] = [rootItem, reply1, reply2]
+        store.refreshCachedThread(roomId: room.id, rootId: rootItem.id)
+        let deadline2 = Date().addingTimeInterval(1.5)
+        while mock.markedReadCalls.filter({ $0.2 == rootItem.id }).count < 2 && Date() < deadline2 {
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+        let threadCalls2 = mock.markedReadCalls.filter { $0.2 == rootItem.id }
+        XCTAssertEqual(threadCalls2.count, 2)
+        XCTAssertEqual(threadCalls2.last?.1, "reply-2")
+        XCTAssertEqual(threadCalls2.last?.2 ?? nil, rootItem.id)
+
+        // 3. Root-only thread or only `.localEcho` reply does NOT send thread markRead.
+        store.closeThread()
+        let root2 = makeMessage(id: "root-2", roomId: room.id, ts: 4000, body: "Root only")
+        mock.timelines[room.id] = [rootItem, root2]
+        mock.threads[root2.id] = [root2, pendingEcho]
+        store.openThread(rootMessageId: root2.id)
+        try await Task.sleep(nanoseconds: 80_000_000)
+        XCTAssertTrue(mock.markedReadCalls.filter({ $0.2 == root2.id }).isEmpty)
+
+        // 4. Backgrounded state suppresses thread markRead until foregrounded.
+        store.closeThread()
+        store.setForegroundActive(false)
+        let reply3 = FfiTimelineItem(
+            id: "reply-3",
+            matrixEventId: "$reply-3",
+            roomId: room.id,
+            senderId: "actor-peer",
+            senderName: "Peer",
+            timestampMs: 5000,
+            bodyPlain: "While backgrounded",
+            bodyHtml: nil,
+            richBlocks: [],
+            mediaMxcUri: nil,
+            mediaMimeType: nil,
+            mediaFilename: nil,
+            isVoiceNote: false,
+            isRedacted: false,
+            isEdited: false,
+            replyToId: root2.id,
+            threadRootId: root2.id,
+            threadReplyCount: 0,
+            reactions: [],
+            sendState: .sent
+        )
+        mock.threads[root2.id] = [root2, reply3]
+        store.openThread(rootMessageId: root2.id)
+        try await Task.sleep(nanoseconds: 80_000_000)
+        XCTAssertTrue(
+            mock.markedReadCalls.filter({ $0.2 == root2.id }).isEmpty,
+            "Backgrounded app must NOT send thread markRead"
+        )
+
+        store.setForegroundActive(true)
+        let deadline4 = Date().addingTimeInterval(1.5)
+        while mock.markedReadCalls.filter({ $0.2 == root2.id }).isEmpty && Date() < deadline4 {
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+        let threadCalls4 = mock.markedReadCalls.filter { $0.2 == root2.id }
+        XCTAssertEqual(threadCalls4.count, 1)
+        XCTAssertEqual(threadCalls4.first?.1, "reply-3")
+        XCTAssertEqual(threadCalls4.first?.2 ?? nil, root2.id)
+
+        await store.signOut()
+    }
 }
 
 @MainActor

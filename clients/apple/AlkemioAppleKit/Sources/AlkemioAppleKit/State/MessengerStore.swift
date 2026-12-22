@@ -308,6 +308,11 @@ public final class MessengerStore {
 
     public var rooms: [FfiRoomSummary] = []
     public var selectedRoomId: String?
+    /// Whether the app/window is currently foreground-active (updated from `scenePhase`).
+    /// Used to suppress thread-scoped read receipts while backgrounded.
+    public var isForegroundActive: Bool = true
+    private var lastMarkedThreadReadByKey: [String: String] = [:]
+    private var inFlightThreadReadKeys: Set<String> = []
     public var timeline: [FfiTimelineItem] = []
     public var historyNextBatch: String?
     public var isLoadingHistory: Bool = false
@@ -1561,6 +1566,8 @@ public final class MessengerStore {
         cachedMembersByRoom.removeAll()
         pendingMentionsByScope.removeAll()
         inspectorMode = .none
+        lastMarkedThreadReadByKey.removeAll()
+        inFlightThreadReadKeys.removeAll()
         composerText = ""
         composerMode = .normal
         clearAllStagedAttachments()
@@ -2332,6 +2339,8 @@ public final class MessengerStore {
         unreadDividerBeforeEventId = nil
         pendingUnreadOpenState = nil
         inspectorMode = .none
+        lastMarkedThreadReadByKey.removeAll()
+        inFlightThreadReadKeys.removeAll()
         threadItems = []
         threadComposerText = ""
         composerText = ""
@@ -2568,6 +2577,8 @@ public final class MessengerStore {
             threadItems = []
             threadComposerText = ""
         }
+        lastMarkedThreadReadByKey.removeAll()
+        inFlightThreadReadKeys.removeAll()
 
         let initialRoom = rooms.first(where: { $0.id == roomId })
             ?? allNonArchivedRooms.first(where: { $0.id == roomId })
@@ -4319,10 +4330,101 @@ public final class MessengerStore {
         }
     }
 
+    private func threadReadKey(roomId: String, rootId: String) -> String {
+        "\(roomId)|\(rootId)"
+    }
+
+    public func setForegroundActive(_ active: Bool) {
+        isForegroundActive = active
+        if active,
+           let roomId = selectedRoomId,
+           case .thread(let rootId) = inspectorMode
+        {
+            maybeMarkOpenThreadRead(roomId: roomId, rootId: rootId)
+        }
+    }
+
+    public func closeThread() {
+        if let roomId = selectedRoomId, case .thread(let prevRoot) = inspectorMode {
+            saveThreadDraft(roomId: roomId, rootId: prevRoot, text: threadComposerText, immediate: true)
+            let key = threadReadKey(roomId: roomId, rootId: prevRoot)
+            lastMarkedThreadReadByKey.removeValue(forKey: key)
+            inFlightThreadReadKeys.remove(key)
+        }
+        flushPendingThreadDraftNow()
+        if case .thread = inspectorMode {
+            inspectorMode = .none
+        }
+        threadItems = []
+        threadComposerText = ""
+    }
+
+    /// Posts a thread-scoped read receipt (`m.read` with `thread_id`) for the newest `.sent` reply
+    /// in the currently open thread when the app is foreground-active.
+    public func maybeMarkOpenThreadRead(roomId: String, rootId: String) {
+        guard isForegroundActive,
+              let client,
+              selectedRoomId == roomId,
+              case .thread(let activeRoot) = inspectorMode,
+              activeRoot == rootId,
+              (roomLifecycleInFlightCountByRoom[roomId] ?? 0) == 0
+        else { return }
+
+        guard let latestReply = threadItems.last(where: {
+            $0.roomId == roomId && $0.sendState == .sent && $0.id != rootId
+        }) else { return }
+
+        let key = threadReadKey(roomId: roomId, rootId: rootId)
+        guard lastMarkedThreadReadByKey[key] != latestReply.id,
+              !inFlightThreadReadKeys.contains(key)
+        else { return }
+
+        inFlightThreadReadKeys.insert(key)
+        let capturedEpoch = sessionEpoch
+        let capturedSelection = roomSelectionEpoch
+        let targetEventId = latestReply.id
+
+        Task { [weak self] in
+            guard let self else { return }
+            defer {
+                if self.sessionEpoch == capturedEpoch {
+                    self.inFlightThreadReadKeys.remove(key)
+                }
+            }
+            do {
+                try await client.markRead(
+                    roomUuid: roomId,
+                    eventUuid: targetEventId,
+                    private: false,
+                    threadRootUuid: rootId
+                )
+                guard self.sessionEpoch == capturedEpoch else { return }
+                self.lastMarkedThreadReadByKey[key] = targetEventId
+                if self.roomSelectionEpoch == capturedSelection,
+                   self.selectedRoomId == roomId,
+                   case .thread(let currentRoot) = self.inspectorMode,
+                   currentRoot == rootId,
+                   let newerReply = self.threadItems.last(where: {
+                       $0.roomId == roomId && $0.sendState == .sent && $0.id != rootId
+                   }),
+                   newerReply.id != targetEventId
+                {
+                    self.inFlightThreadReadKeys.remove(key)
+                    self.maybeMarkOpenThreadRead(roomId: roomId, rootId: rootId)
+                }
+            } catch {
+                // Non-fatal: `defer` clears `inFlightThreadReadKeys` so the next update/foreground retries.
+            }
+        }
+    }
+
     public func openThread(rootMessageId: String) {
         guard let roomId = selectedRoomId else { return }
         if case .thread(let prevRoot) = inspectorMode, prevRoot != rootMessageId {
             saveThreadDraft(roomId: roomId, rootId: prevRoot, text: threadComposerText, immediate: true)
+            let prevKey = threadReadKey(roomId: roomId, rootId: prevRoot)
+            lastMarkedThreadReadByKey.removeValue(forKey: prevKey)
+            inFlightThreadReadKeys.remove(prevKey)
         }
         flushPendingThreadDraftNow()
         inspectorMode = .thread(rootMessageId: rootMessageId)
@@ -4336,6 +4438,11 @@ public final class MessengerStore {
     public func toggleInspector(_ mode: InspectorMode) {
         if let roomId = selectedRoomId, case .thread(let prevRoot) = inspectorMode {
             saveThreadDraft(roomId: roomId, rootId: prevRoot, text: threadComposerText, immediate: true)
+            if inspectorMode == mode || mode != .thread(rootMessageId: prevRoot) {
+                let key = threadReadKey(roomId: roomId, rootId: prevRoot)
+                lastMarkedThreadReadByKey.removeValue(forKey: key)
+                inFlightThreadReadKeys.remove(key)
+            }
         }
         flushPendingThreadDraftNow()
         if inspectorMode == mode {
@@ -4372,6 +4479,7 @@ public final class MessengerStore {
                 threadRootUuid: rootId,
                 limit: 200
             )
+            maybeMarkOpenThreadRead(roomId: roomId, rootId: rootId)
         } catch {
             errorBanner = describeError(error)
         }
