@@ -3093,4 +3093,90 @@ class AlkemioStoreTest {
             ),
         )
     }
+
+    @Test
+    fun timelineViewportResizeShiftAndUpwardScrollKeyboardDismissPlannersWork() {
+        // 1. Viewport shrink (keyboard opening / composer growing) shifts upward by exact deltaPx
+        assertEquals(
+            320f,
+            io.alkem.messenger.ui.timeline.computeTimelineViewportResizeScrollDeltaPx(
+                previousHeightPx = 1000,
+                currentHeightPx = 680,
+                wasPinnedToBottom = true,
+                isUserScrolling = false,
+                isJumpingToMessage = false,
+            ),
+            1e-4f,
+        )
+        // Shrink while scrolled partway up also shifts by deltaPx so bottom-visible message stays uncovered
+        assertEquals(
+            240f,
+            io.alkem.messenger.ui.timeline.computeTimelineViewportResizeScrollDeltaPx(
+                previousHeightPx = 1000,
+                currentHeightPx = 760,
+                wasPinnedToBottom = false,
+                isUserScrolling = false,
+                isJumpingToMessage = false,
+            ),
+            1e-4f,
+        )
+        // 2. Viewport grow (keyboard closing) while scrolled up returns 0f so top reading position never jumps
+        assertEquals(
+            0f,
+            io.alkem.messenger.ui.timeline.computeTimelineViewportResizeScrollDeltaPx(
+                previousHeightPx = 680,
+                currentHeightPx = 1000,
+                wasPinnedToBottom = false,
+                isUserScrolling = false,
+                isJumpingToMessage = false,
+            ),
+            1e-4f,
+        )
+        // 3. Shrink during active user scroll or message jump returns 0f
+        assertEquals(
+            0f,
+            io.alkem.messenger.ui.timeline.computeTimelineViewportResizeScrollDeltaPx(
+                previousHeightPx = 1000,
+                currentHeightPx = 680,
+                wasPinnedToBottom = true,
+                isUserScrolling = true,
+                isJumpingToMessage = false,
+            ),
+            1e-4f,
+        )
+        assertEquals(
+            0f,
+            io.alkem.messenger.ui.timeline.computeTimelineViewportResizeScrollDeltaPx(
+                previousHeightPx = 1000,
+                currentHeightPx = 680,
+                wasPinnedToBottom = true,
+                isUserScrolling = false,
+                isJumpingToMessage = true,
+            ),
+            1e-4f,
+        )
+
+        // 4. Upward scroll distance >= 64dp (128px @ 2x) dismisses once; latch blocks repeats in same gesture
+        val dismiss = io.alkem.messenger.ui.timeline.TimelineUpwardScrollDismissState(
+            distanceThresholdPx = 128f,
+            velocityThresholdPxPerSec = 1200f,
+        )
+        // Small nudge (< 64dp) does NOT dismiss
+        assertFalse(dismiss.onUserScrollDelta(50f))
+        // Downward scroll toward newer messages (negative availableY) does NOT dismiss and resets accumulator
+        assertFalse(dismiss.onUserScrollDelta(-20f))
+        assertEquals(0f, dismiss.accumulatedUpwardPx, 1e-4f)
+        // Upward drag crossing 64dp threshold dismisses exactly once
+        assertFalse(dismiss.onUserScrollDelta(80f))
+        assertTrue(dismiss.onUserScrollDelta(50f))
+        assertFalse(dismiss.onUserScrollDelta(100f)) // latched for gesture!
+        assertFalse(dismiss.onUserPreFling(2000f)) // still latched!
+
+        // 5. Resetting gesture enables fast upward fling (>= 600dp/s = 1200px/s) to dismiss cleanly
+        dismiss.resetGesture()
+        assertFalse(dismiss.onUserPreFling(-1500f)) // fast downward fling toward newer messages must NOT dismiss
+        assertFalse(dismiss.onUserPreFling(500f)) // slow fling below velocity threshold must NOT dismiss
+        assertTrue(dismiss.onUserPreFling(1400f)) // fast upward fling dismisses!
+        assertFalse(dismiss.onUserPreFling(1400f)) // latched!
+    }
 }

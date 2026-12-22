@@ -3,20 +3,25 @@ package io.alkem.messenger.ui.inspector
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.ime
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
@@ -27,18 +32,33 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
+import androidx.compose.ui.input.nestedscroll.NestedScrollSource
+import androidx.compose.ui.input.nestedscroll.nestedScroll
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Velocity
 import androidx.compose.ui.unit.dp
 import io.alkem.messenger.core.AlkemioUiState
 import io.alkem.messenger.core.InspectorMode
@@ -53,6 +73,10 @@ import io.alkem.messenger.design.ClarityTheme
 import io.alkem.messenger.design.formatCompactTimestamp
 import io.alkem.messenger.design.formatMessageTime
 import io.alkem.messenger.platform.MediaFileHelper
+import io.alkem.messenger.ui.timeline.TIMELINE_KEYBOARD_DISMISS_DISTANCE_DP
+import io.alkem.messenger.ui.timeline.TIMELINE_KEYBOARD_DISMISS_VELOCITY_DP_PER_SEC
+import io.alkem.messenger.ui.timeline.TimelineUpwardScrollDismissState
+import io.alkem.messenger.ui.timeline.computeTimelineViewportResizeScrollDeltaPx
 import io.alkem.messenger.ui.timeline.openSafeBrowserUrl
 import uniffi.alkemio_ffi.FfiRoomKind
 import uniffi.alkemio_ffi.FfiRoomSummary
@@ -507,6 +531,8 @@ private fun ThreadInspector(
             HorizontalDivider(color = colors.separator)
         }
 
+        var threadComposerFocused by remember(root?.id) { mutableStateOf(false) }
+
         if (uiState.isLoadingThread && uiState.threadReplies.isEmpty()) {
             Box(contentAlignment = Alignment.Center, modifier = Modifier.weight(1f).fillMaxWidth()) {
                 CircularProgressIndicator(color = colors.accent, strokeWidth = 2.dp, modifier = Modifier.size(22.dp))
@@ -516,10 +542,100 @@ private fun ThreadInspector(
                 Text(text = ClarityStrings.inspectorNoReplies, style = type.secondary, color = colors.textSecondary)
             }
         } else {
+            val threadListState = rememberLazyListState()
+            val density = LocalDensity.current
+            val focusManager = LocalFocusManager.current
+            val keyboardController = LocalSoftwareKeyboardController.current
+            val imeBottomPx = WindowInsets.ime.getBottom(density)
+            var threadViewportHeightPx by remember(root?.id) { mutableIntStateOf(0) }
+            var lastThreadViewportHeightPx by remember(root?.id) { mutableIntStateOf(0) }
+            var threadPinnedToBottom by remember(root?.id) { mutableStateOf(true) }
+            var threadProgrammaticScroll by remember(root?.id) { mutableStateOf(false) }
+            val latestThreadImeActive by rememberUpdatedState(imeBottomPx > 0 || threadComposerFocused)
+
+            val threadAtBottom by remember {
+                derivedStateOf {
+                    val info = threadListState.layoutInfo
+                    val total = info.totalItemsCount
+                    total <= 1 || (info.visibleItemsInfo.lastOrNull()?.index ?: 0) >= total - 2
+                }
+            }
+            val threadDismissState = remember(density) {
+                TimelineUpwardScrollDismissState(
+                    distanceThresholdPx = with(density) { TIMELINE_KEYBOARD_DISMISS_DISTANCE_DP.dp.toPx() },
+                    velocityThresholdPxPerSec = with(density) { TIMELINE_KEYBOARD_DISMISS_VELOCITY_DP_PER_SEC.dp.toPx() },
+                )
+            }
+            val threadDismissConnection = remember(threadDismissState, focusManager, keyboardController) {
+                object : NestedScrollConnection {
+                    override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
+                        if (source == NestedScrollSource.UserInput &&
+                            latestThreadImeActive &&
+                            threadDismissState.onUserScrollDelta(available.y)
+                        ) {
+                            focusManager.clearFocus()
+                            keyboardController?.hide()
+                        }
+                        return Offset.Zero
+                    }
+
+                    override suspend fun onPreFling(available: Velocity): Velocity {
+                        if (latestThreadImeActive && threadDismissState.onUserPreFling(available.y)) {
+                            focusManager.clearFocus()
+                            keyboardController?.hide()
+                        }
+                        return Velocity.Zero
+                    }
+
+                    override suspend fun onPostFling(consumed: Velocity, available: Velocity): Velocity {
+                        threadDismissState.resetGesture()
+                        return Velocity.Zero
+                    }
+                }
+            }
+
+            LaunchedEffect(threadListState, root?.id) {
+                snapshotFlow { threadListState.isScrollInProgress to threadAtBottom }
+                    .collect { (scrolling, atBottom) ->
+                        if (!scrolling) threadDismissState.resetGesture()
+                        if (!threadProgrammaticScroll && (scrolling || atBottom)) {
+                            threadPinnedToBottom = atBottom
+                        }
+                    }
+            }
+
+            LaunchedEffect(root?.id, threadViewportHeightPx) {
+                val prev = lastThreadViewportHeightPx
+                val cur = threadViewportHeightPx
+                lastThreadViewportHeightPx = cur
+                if (uiState.threadReplies.isEmpty() || prev <= 0 || cur <= 0 || prev == cur) return@LaunchedEffect
+                val isUserScrolling = threadListState.isScrollInProgress && !threadProgrammaticScroll
+                val deltaPx = computeTimelineViewportResizeScrollDeltaPx(
+                    previousHeightPx = prev,
+                    currentHeightPx = cur,
+                    wasPinnedToBottom = threadPinnedToBottom,
+                    isUserScrolling = isUserScrolling,
+                    isJumpingToMessage = false,
+                )
+                if (deltaPx > 0f) {
+                    threadProgrammaticScroll = true
+                    try {
+                        threadListState.scrollBy(deltaPx)
+                    } finally {
+                        threadProgrammaticScroll = false
+                    }
+                }
+            }
+
             LazyColumn(
+                state = threadListState,
                 contentPadding = PaddingValues(ClaritySpace.s16.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp),
-                modifier = Modifier.weight(1f).fillMaxWidth(),
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth()
+                    .onSizeChanged { threadViewportHeightPx = it.height }
+                    .nestedScroll(threadDismissConnection),
             ) {
                 items(uiState.threadReplies, key = { it.id }) { reply ->
                     Row(
@@ -561,6 +677,7 @@ private fun ThreadInspector(
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             modifier = Modifier
                 .fillMaxWidth()
+                .imePadding()
                 .padding(12.dp),
         ) {
             Box(
@@ -584,7 +701,9 @@ private fun ThreadInspector(
                     maxLines = 4,
                     textStyle = type.bodySmall.copy(color = colors.textPrimary),
                     cursorBrush = SolidColor(colors.accent),
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .onFocusChanged { threadComposerFocused = it.isFocused },
                 )
             }
             val canSend = uiState.threadComposerText.isNotBlank() && !uiState.isSendingCurrentThread
