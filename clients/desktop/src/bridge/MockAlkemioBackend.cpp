@@ -1442,6 +1442,22 @@ void MockAlkemioBackend::markRoomRead(const QString &roomId,
     cb(BackendResult<bool>::ok(found));
 }
 
+void MockAlkemioBackend::markRead(const QString &roomId,
+                                  const QString &eventId,
+                                  bool isPrivate,
+                                  const std::optional<QString> &threadRootId,
+                                  std::function<void(BackendResult<Unit>)> cb) {
+    if (m_nextError) {
+        const auto err = *m_nextError;
+        m_nextError.reset();
+        cb(BackendResult<Unit>::err(err));
+        return;
+    }
+    m_recordedMarkReadCalls.append(
+        RecordedMarkReadCall{roomId, eventId, isPrivate, threadRootId});
+    cb(BackendResult<Unit>::ok(Unit{}));
+}
+
 void MockAlkemioBackend::setRoomMuted(const QString &roomId,
                                       bool muted,
                                       std::function<void(BackendResult<Unit>)> cb) {

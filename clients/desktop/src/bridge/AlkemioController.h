@@ -20,6 +20,7 @@
 #include <QHash>
 #include <QMutex>
 #include <QObject>
+#include <QSet>
 #include <QThreadPool>
 #include <QTimer>
 #include <QUrl>
@@ -493,6 +494,7 @@ signals:
 private:
     void setAuthState(const QString &state);
     void maybeMarkActiveRoomRead();
+    void maybeMarkOpenThreadRead();
     void refreshRoomsAndSelection();
     void refreshFoldersAndBadges();
     void persistLastSelectedFolderId(const QString &folderId);
@@ -557,6 +559,9 @@ private:
     bool m_timelineAtBottom = true;
     QHash<QString, QString> m_markReadInFlightByRoom;
     QHash<QString, QString> m_lastMarkedReadEventByRoom;
+    QHash<QString, QString> m_lastMarkedThreadReadByKey;
+    QSet<QString> m_threadReadInFlightByKey;
+    std::uint64_t m_threadOpenGen = 0;
     QString m_selectedNotificationId;
     QString m_dwellNotificationId;
     QTimer m_activityDwellTimer;

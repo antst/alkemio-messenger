@@ -113,6 +113,7 @@ public:
     void toggleReaction(const QString &r, const QString &m, const QString &e, std::function<void(BackendResult<Unit>)> cb) override { m_inner.toggleReaction(r, m, e, std::move(cb)); }
     void fetchOlderHistory(const QString &r, std::function<void(BackendResult<QVector<TimelineItemDto>>)> cb) override { m_inner.fetchOlderHistory(r, std::move(cb)); }
     void markRoomRead(const QString &r, std::function<void(BackendResult<bool>)> cb) override { m_inner.markRoomRead(r, std::move(cb)); }
+    void markRead(const QString &r, const QString &e, bool priv, const std::optional<QString> &tr, std::function<void(BackendResult<Unit>)> cb) override { m_inner.markRead(r, e, priv, tr, std::move(cb)); }
     void setRoomMuted(const QString &r, bool m, std::function<void(BackendResult<Unit>)> cb) override { m_inner.setRoomMuted(r, m, std::move(cb)); }
     void setRoomPinned(const QString &r, bool p, std::function<void(BackendResult<Unit>)> cb) override { m_inner.setRoomPinned(r, p, std::move(cb)); }
     void openOrCreateDirect(const QString &p, std::function<void(BackendResult<QString>)> cb) override { m_inner.openOrCreateDirect(p, std::move(cb)); }
@@ -261,6 +262,9 @@ public:
             clearRoomUnreadAndEmit(r);
         }
         cb(BackendResult<bool>::ok(true));
+    }
+    void markRead(const QString &r, const QString &e, bool priv, const std::optional<QString> &tr, std::function<void(BackendResult<Unit>)> cb) override {
+        m_inner.markRead(r, e, priv, tr, std::move(cb));
     }
     void setRoomMuted(const QString &r, bool m, std::function<void(BackendResult<Unit>)> cb) override { m_inner.setRoomMuted(r, m, std::move(cb)); }
     void setRoomPinned(const QString &r, bool p, std::function<void(BackendResult<Unit>)> cb) override { m_inner.setRoomPinned(r, p, std::move(cb)); }
@@ -4110,6 +4114,189 @@ private slots:
         QCOMPARE(controller.authState(), QStringLiteral("signed_out"));
         spy->flushNextMarkRead(/*ok=*/true, /*alsoEmitClearedRooms=*/false, /*markedValue=*/true);
         QCOMPARE(spy->markRoomReadCalls.size(), 10);
+    }
+
+    void threadReadReceiptsR1DedupLiveArrivalRootOnlyAndWindowFocus() {
+        class ThreadReadSpyBackend final : public MockAlkemioBackend {
+        public:
+            explicit ThreadReadSpyBackend() : MockAlkemioBackend(true) {}
+
+            bool deferMarkRead = false;
+            struct PendingCall {
+                MockAlkemioBackend::RecordedMarkReadCall req;
+                std::function<void(BackendResult<Unit>)> cb;
+            };
+            QVector<PendingCall> pendingCalls;
+            QHash<QString, QVector<TimelineItemDto>> customThreads;
+
+            QVector<TimelineItemDto> cachedThreadReplies(const QString &roomId,
+                                                         const QString &rootId) const override {
+                const QString k = roomId + QLatin1Char('|') + rootId;
+                if (customThreads.contains(k)) {
+                    return customThreads.value(k);
+                }
+                return MockAlkemioBackend::cachedThreadReplies(roomId, rootId);
+            }
+
+            void setThreadReplies(const QString &roomId,
+                                  const QString &rootId,
+                                  const QVector<TimelineItemDto> &replies,
+                                  bool emitUpdate = false) {
+                customThreads.insert(roomId + QLatin1Char('|') + rootId, replies);
+                if (emitUpdate) {
+                    emit timelineUpdated(roomId);
+                }
+            }
+
+            void emitTimeline(const QString &roomId) { emit timelineUpdated(roomId); }
+
+            void markRead(const QString &roomId,
+                          const QString &eventId,
+                          bool isPrivate,
+                          const std::optional<QString> &threadRootId,
+                          std::function<void(BackendResult<Unit>)> cb) override {
+                if (deferMarkRead) {
+                    pendingCalls.append(PendingCall{
+                        MockAlkemioBackend::RecordedMarkReadCall{roomId, eventId, isPrivate, threadRootId},
+                        std::move(cb),
+                    });
+                    return;
+                }
+                MockAlkemioBackend::markRead(roomId, eventId, isPrivate, threadRootId, std::move(cb));
+            }
+
+            void flushNext(bool ok) {
+                if (pendingCalls.isEmpty()) return;
+                auto p = pendingCalls.takeFirst();
+                if (ok) {
+                    MockAlkemioBackend::markRead(
+                        p.req.roomId, p.req.eventId, p.req.isPrivate, p.req.threadRootId, std::move(p.cb));
+                } else {
+                    p.cb(BackendResult<Unit>::err(BackendError{ErrorKind::Network, QStringLiteral("offline"), 0}));
+                }
+            }
+        };
+
+        auto makeItem = [](const QString &roomId,
+                           const QString &id,
+                           const QString &rootId,
+                           SendState state) {
+            TimelineItemDto item;
+            item.id = id;
+            item.roomId = roomId;
+            item.senderId = QStringLiteral("actor-maya");
+            item.senderName = QStringLiteral("Maya Lin");
+            item.timestampMs = 1'766'300'000'000LL;
+            item.bodyPlain = QStringLiteral("Thread body ") + id;
+            item.threadRootId = rootId;
+            item.sendState = state;
+            return item;
+        };
+
+        auto backend = std::make_unique<ThreadReadSpyBackend>();
+        auto *spy = backend.get();
+        auto platform = std::make_unique<StubPlatformShim>();
+
+        AlkemioController controller(std::move(backend), std::move(platform));
+        controller.setPersistLayoutEnabled(false);
+        controller.bootstrap();
+
+        const QString roomId = controller.selectedRoomId();
+        QVERIFY(!roomId.isEmpty());
+        const QString rootA = QStringLiteral("root-thread-a");
+        const QString rootEmpty = QStringLiteral("root-thread-empty");
+        const QString rootPending = QStringLiteral("root-thread-pending");
+
+        // Seed thread A with two sent replies
+        spy->setThreadReplies(roomId, rootA, {
+            makeItem(roomId, QStringLiteral("reply-1"), rootA, SendState::Sent),
+            makeItem(roomId, QStringLiteral("reply-2"), rootA, SendState::Sent),
+        });
+        // Seed root-only thread (contains only root item itself with id == rootEmpty)
+        spy->setThreadReplies(roomId, rootEmpty, {
+            makeItem(roomId, rootEmpty, QString(), SendState::Sent),
+        });
+        // Seed thread with only pending/failed replies
+        spy->setThreadReplies(roomId, rootPending, {
+            makeItem(roomId, QStringLiteral("local-1"), rootPending, SendState::LocalEcho),
+            makeItem(roomId, QStringLiteral("failed-1"), rootPending, SendState::Failed),
+        });
+
+        // 1. Inactive window suppresses thread markRead until setWindowActive(true)
+        QCOMPARE(controller.windowActive(), false);
+        controller.openThread(rootA);
+        QCOMPARE(spy->recordedMarkReadCalls().size(), 0);
+
+        controller.setWindowActive(true);
+        QCOMPARE(spy->recordedMarkReadCalls().size(), 1);
+        QCOMPARE(spy->recordedMarkReadCalls().at(0).roomId, roomId);
+        QCOMPARE(spy->recordedMarkReadCalls().at(0).eventId, QStringLiteral("reply-2"));
+        QCOMPARE(spy->recordedMarkReadCalls().at(0).isPrivate, false);
+        QCOMPARE(spy->recordedMarkReadCalls().at(0).threadRootId, std::optional<QString>(rootA));
+
+        // 2. Repeat timelineUpdated refresh for same latest reply is deduped (still 1 call)
+        spy->emitTimeline(roomId);
+        QCOMPARE(spy->recordedMarkReadCalls().size(), 1);
+
+        // 3. Live incoming "sent" reply while thread is open & window active posts markRead for new reply
+        spy->setThreadReplies(roomId, rootA, {
+            makeItem(roomId, QStringLiteral("reply-1"), rootA, SendState::Sent),
+            makeItem(roomId, QStringLiteral("reply-2"), rootA, SendState::Sent),
+            makeItem(roomId, QStringLiteral("reply-3"), rootA, SendState::Sent),
+        }, /*emitUpdate=*/true);
+        QCOMPARE(spy->recordedMarkReadCalls().size(), 2);
+        QCOMPARE(spy->recordedMarkReadCalls().at(1).eventId, QStringLiteral("reply-3"));
+        QCOMPARE(spy->recordedMarkReadCalls().at(1).threadRootId, std::optional<QString>(rootA));
+
+        // 4. Root-only thread does NOT send thread markRead
+        controller.closeThread();
+        spy->clearRecordedMarkReadCalls();
+        controller.openThread(rootEmpty);
+        QCOMPARE(spy->recordedMarkReadCalls().size(), 0);
+
+        // 5. Pending/failed-only thread does NOT send thread markRead
+        controller.closeThread();
+        controller.openThread(rootPending);
+        QCOMPARE(spy->recordedMarkReadCalls().size(), 0);
+
+        // 6. Close & re-open thread A -> cleared dedup allows fresh sync; test in-flight dedup,
+        //    error retry, newer reply follow-up flush, and signOut generation fencing
+        controller.closeThread();
+        spy->deferMarkRead = true;
+        controller.openThread(rootA);
+        QCOMPARE(spy->pendingCalls.size(), 1);
+        QCOMPARE(spy->pendingCalls.at(0).req.eventId, QStringLiteral("reply-3"));
+
+        // Duplicate refresh while in flight MUST NOT spawn second concurrent call
+        spy->emitTimeline(roomId);
+        QCOMPARE(spy->pendingCalls.size(), 1);
+
+        // Error clears in-flight without recording dedup, so next refresh retries cleanly
+        spy->flushNext(/*ok=*/false);
+        QCOMPARE(spy->recordedMarkReadCalls().size(), 0);
+        spy->emitTimeline(roomId);
+        QCOMPARE(spy->pendingCalls.size(), 1);
+
+        // Newer reply arrives while reply-3 is in flight -> still 1 concurrent call; once reply-3
+        // succeeds, reply-4 is immediately flushed!
+        spy->setThreadReplies(roomId, rootA, {
+            makeItem(roomId, QStringLiteral("reply-1"), rootA, SendState::Sent),
+            makeItem(roomId, QStringLiteral("reply-2"), rootA, SendState::Sent),
+            makeItem(roomId, QStringLiteral("reply-3"), rootA, SendState::Sent),
+            makeItem(roomId, QStringLiteral("reply-4"), rootA, SendState::Sent),
+        }, /*emitUpdate=*/true);
+        QCOMPARE(spy->pendingCalls.size(), 1);
+        spy->flushNext(/*ok=*/true);
+        QCOMPARE(spy->recordedMarkReadCalls().size(), 1);
+        QCOMPARE(spy->recordedMarkReadCalls().at(0).eventId, QStringLiteral("reply-3"));
+        QCOMPARE(spy->pendingCalls.size(), 1);
+        QCOMPARE(spy->pendingCalls.at(0).req.eventId, QStringLiteral("reply-4"));
+
+        // Sign out while reply-4 is in flight -> fenced completion is safely dropped
+        controller.signOut();
+        QCOMPARE(controller.authState(), QStringLiteral("signed_out"));
+        spy->flushNext(/*ok=*/true);
+        QCOMPARE(spy->pendingCalls.size(), 0);
     }
 };
 

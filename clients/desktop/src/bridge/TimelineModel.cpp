@@ -218,9 +218,9 @@ QVariantMap TimelineModel::messageInfo(const QString &messageId) const {
     };
 }
 
-QString TimelineModel::latestSentMessageId() const {
+QString TimelineModel::latestSentMessageId(const QString &excludedId) const {
     for (auto it = m_items.crbegin(); it != m_items.crend(); ++it) {
-        if (it->sendState == SendState::Sent && !it->id.isEmpty()) {
+        if (it->sendState == SendState::Sent && !it->id.isEmpty() && it->id != excludedId) {
             return it->id;
         }
     }

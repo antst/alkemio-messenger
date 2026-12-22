@@ -107,6 +107,11 @@ public:
                            std::function<void(BackendResult<QVector<TimelineItemDto>>)> cb) override;
     void markRoomRead(const QString &roomId,
                       std::function<void(BackendResult<bool>)> cb) override;
+    void markRead(const QString &roomId,
+                  const QString &eventId,
+                  bool isPrivate,
+                  const std::optional<QString> &threadRootId,
+                  std::function<void(BackendResult<Unit>)> cb) override;
     void setRoomMuted(const QString &roomId,
                       bool muted,
                       std::function<void(BackendResult<Unit>)> cb) override;
