@@ -2497,3 +2497,513 @@ async fn sliding_sync_exits_session_expired_on_unauthenticated_token() {
         Some(&alkemio_domain::SyncStatus::Disconnected)
     );
 }
+
+#[tokio::test]
+async fn room_mute_push_rule_put_delete_and_fetch_contract() {
+    let me = ActorId(Uuid::new_v4());
+    let room_a = RoomId(Uuid::new_v4());
+    let room_b = RoomId(Uuid::new_v4());
+    let room_c = RoomId(Uuid::new_v4());
+    let room_d = RoomId(Uuid::new_v4());
+    let codec = MatrixIdCodec::new("alkem.io").unwrap();
+    let room_a_wire = codec.format_room(room_a);
+    let room_b_wire = codec.format_room(room_b);
+    let room_c_wire = codec.format_room(room_c);
+    let room_d_wire = codec.format_room(room_d);
+    let delete_calls = Arc::new(AtomicUsize::new(0));
+    let delete_calls_srv = delete_calls.clone();
+
+    let push_rules_payload = json!({
+        "global": {
+            "override": [
+                {
+                    "rule_id": ".m.rule.master",
+                    "default": true,
+                    "enabled": false,
+                    "actions": [],
+                    "conditions": []
+                },
+                {
+                    "rule_id": room_a_wire,
+                    "default": false,
+                    "enabled": true,
+                    "actions": [],
+                    "conditions": [{
+                        "kind": "event_match",
+                        "key": "room_id",
+                        "pattern": room_a_wire
+                    }]
+                },
+                {
+                    "rule_id": room_b_wire,
+                    "default": false,
+                    "enabled": true,
+                    "actions": ["dont_notify"],
+                    "conditions": [{
+                        "kind": "event_match",
+                        "key": "room_id",
+                        "pattern": room_b_wire
+                    }]
+                },
+                {
+                    "rule_id": room_c_wire,
+                    "default": false,
+                    "enabled": false,
+                    "actions": [],
+                    "conditions": [{
+                        "kind": "event_match",
+                        "key": "room_id",
+                        "pattern": room_c_wire
+                    }]
+                },
+                {
+                    "rule_id": room_d_wire,
+                    "default": false,
+                    "enabled": true,
+                    "actions": ["notify"],
+                    "conditions": [{
+                        "kind": "event_match",
+                        "key": "room_id",
+                        "pattern": room_d_wire
+                    }]
+                }
+            ],
+            "room": []
+        }
+    });
+    let push_rules_bytes = serde_json::to_vec(&push_rules_payload).unwrap();
+
+    let (base, recorded) =
+        spawn_mock_server(move |req| match (req.method.as_str(), req.path.as_str()) {
+            ("GET", "/_matrix/client/v3/pushrules/") => {
+                (200, "application/json", push_rules_bytes.clone())
+            }
+            ("DELETE", p) if p.starts_with("/_matrix/client/v3/pushrules/global/override/") => {
+                let n = delete_calls_srv.fetch_add(1, Ordering::SeqCst);
+                if n == 1 {
+                    (
+                        404,
+                        "application/json",
+                        br#"{"errcode":"M_NOT_FOUND","error":"Push rule not found"}"#.to_vec(),
+                    )
+                } else {
+                    (200, "application/json", b"{}".to_vec())
+                }
+            }
+            _ => (200, "application/json", b"{}".to_vec()),
+        })
+        .await;
+
+    let http = MatrixHttp::new(
+        reqwest::Client::new(),
+        base,
+        Arc::new(StaticToken("tok-mute".into())),
+    );
+    let ops = RoomOps {
+        http: &http,
+        codec: &codec,
+        my_actor_id: me,
+    };
+
+    // 1. Mute -> PUT /_matrix/client/v3/pushrules/global/override/{encodedRoomId} with strict JSON
+    ops.set_room_muted(room_a, true).await.unwrap();
+    // 2. Unmute -> DELETE (200) and idempotent second DELETE (404 -> Ok)
+    ops.set_room_muted(room_a, false).await.unwrap();
+    ops.set_room_muted(room_a, false).await.unwrap();
+    // 3. GET /_matrix/client/v3/pushrules/ parses both `actions: []` and `actions: ["dont_notify"]`,
+    //    ignoring disabled rules, notify rules, and default rules.
+    let muted = ops.fetch_muted_rooms().await.unwrap();
+    assert_eq!(muted, HashSet::from([room_a, room_b]));
+
+    let reqs = recorded.lock().unwrap();
+    assert_eq!(reqs.len(), 4);
+    assert_eq!(reqs[0].method, "PUT");
+    let expected_suffix = format!(
+        "/_matrix/client/v3/pushrules/global/override/{}",
+        url::form_urlencoded::byte_serialize(room_a_wire.as_bytes()).collect::<String>()
+    );
+    assert_eq!(reqs[0].path, expected_suffix);
+    assert_eq!(reqs[0].auth.as_deref(), Some("Bearer tok-mute"));
+    let put_body: Value = serde_json::from_str(&reqs[0].body).unwrap();
+    let put_obj = put_body.as_object().unwrap();
+    assert_eq!(
+        put_obj.len(),
+        2,
+        "DecodeStrictJSON allows ONLY actions & conditions: {put_body}"
+    );
+    assert_eq!(put_body["actions"], json!([]));
+    assert_eq!(
+        put_body["conditions"],
+        json!([{
+            "kind": "event_match",
+            "key": "room_id",
+            "pattern": room_a_wire,
+        }])
+    );
+
+    assert_eq!(reqs[1].method, "DELETE");
+    assert_eq!(reqs[1].path, expected_suffix);
+    assert_eq!(reqs[1].auth.as_deref(), Some("Bearer tok-mute"));
+    assert_eq!(reqs[2].method, "DELETE");
+    assert_eq!(reqs[2].path, expected_suffix);
+    assert_eq!(reqs[3].method, "GET");
+    assert_eq!(reqs[3].path, "/_matrix/client/v3/pushrules/");
+    assert_eq!(reqs[3].auth.as_deref(), Some("Bearer tok-mute"));
+}
+
+#[tokio::test]
+async fn sliding_sync_m_push_rules_updates_muted_rooms_and_fences_in_flight_toggles() {
+    let dir = tempfile::tempdir().unwrap();
+    let me = ActorId(Uuid::new_v4());
+    let room_a = RoomId(Uuid::new_v4());
+    let room_b = RoomId(Uuid::new_v4());
+    let codec = MatrixIdCodec::new("alkem.io").unwrap();
+    let room_a_wire = codec.format_room(room_a);
+    let room_b_wire = codec.format_room(room_b);
+    let tick = Arc::new(AtomicUsize::new(0));
+    let tick_srv = tick.clone();
+
+    let (base, _recorded) = spawn_mock_server(move |req| {
+        if req.path == "/_matrix/client/versions" {
+            return (
+                200,
+                "application/json",
+                br#"{"versions":["v1.11"],"unstable_features":{"org.matrix.simplified_msc3575":true}}"#
+                    .to_vec(),
+            );
+        }
+        if req.path.starts_with("/_matrix/client/unstable/org.matrix.simplified_msc3575/sync") {
+            let n = tick_srv.fetch_add(1, Ordering::SeqCst);
+            let resp = if n == 0 {
+                json!({
+                    "pos": "p1",
+                    "lists": {
+                        "direct_messages": { "count": 2, "ops": [] },
+                        "group_conversations": { "count": 0, "ops": [] }
+                    },
+                    "rooms": {
+                        room_a_wire.clone(): {
+                            "name": "Alpha",
+                            "initial": true,
+                            "timeline": [],
+                            "required_state": [
+                                { "type": "m.room.create", "state_key": "", "sender": "@a:alkem.io", "origin_server_ts": 1, "event_id": "$c1", "content": { "room_version": "11" } }
+                            ]
+                        },
+                        room_b_wire.clone(): {
+                            "name": "Beta",
+                            "initial": true,
+                            "timeline": [],
+                            "required_state": [
+                                { "type": "m.room.create", "state_key": "", "sender": "@a:alkem.io", "origin_server_ts": 1, "event_id": "$c2", "content": { "room_version": "11" } }
+                            ]
+                        }
+                    },
+                    "extensions": {
+                        "account_data": {
+                            "global": [{
+                                "type": "m.push_rules",
+                                "content": {
+                                    "global": {
+                                        "override": [{
+                                            "rule_id": room_a_wire.clone(),
+                                            "default": false,
+                                            "enabled": true,
+                                            "actions": [],
+                                            "conditions": [{
+                                                "kind": "event_match",
+                                                "key": "room_id",
+                                                "pattern": room_a_wire.clone()
+                                            }]
+                                        }]
+                                    }
+                                }
+                            }]
+                        }
+                    }
+                })
+            } else {
+                // Tick 2: remote client (e.g. client-web) unmuted room_a and muted room_b.
+                json!({
+                    "pos": "p2",
+                    "lists": {},
+                    "rooms": {},
+                    "extensions": {
+                        "account_data": {
+                            "global": [{
+                                "type": "m.push_rules",
+                                "content": {
+                                    "global": {
+                                        "override": [{
+                                            "rule_id": room_b_wire.clone(),
+                                            "default": false,
+                                            "enabled": true,
+                                            "actions": [],
+                                            "conditions": [{
+                                                "kind": "event_match",
+                                                "key": "room_id",
+                                                "pattern": room_b_wire.clone()
+                                            }]
+                                        }]
+                                    }
+                                }
+                            }]
+                        }
+                    }
+                })
+            };
+            return (200, "application/json", serde_json::to_vec(&resp).unwrap());
+        }
+        (200, "application/json", b"{}".to_vec())
+    })
+    .await;
+
+    let session = AuthSession {
+        homeserver_url: base.clone(),
+        graphql_url: base.join("/graphql").unwrap(),
+        server_name: "alkem.io".into(),
+        actor_id: me,
+        matrix_user_id: codec.format_user(me),
+        device_id: DeviceId("dev-mute-sync".into()),
+        access_token: "tok-sync".into(),
+        refresh_token: None,
+        expires_at_unix_secs: None,
+    };
+    let adapter = MatrixAdapter::connect(
+        &session,
+        dir.path(),
+        reqwest::Client::new(),
+        Arc::new(StaticToken("tok-sync".into())),
+    )
+    .await
+    .unwrap();
+
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let batches = Arc::new(Mutex::new(Vec::new()));
+    let batches_cb = batches.clone();
+    let stop_tx_cb = stop_tx.clone();
+    let exit = adapter
+        .run_sliding_sync_loop(
+            stop_rx,
+            |_| {},
+            move |batch| {
+                let batches_cb = batches_cb.clone();
+                let stop_tx_cb = stop_tx_cb.clone();
+                async move {
+                    let mut guard = batches_cb.lock().unwrap();
+                    guard.push(batch);
+                    if guard.len() >= 2 {
+                        let _ = stop_tx_cb.send(true);
+                    }
+                }
+            },
+        )
+        .await;
+    assert_eq!(exit, alkemio_matrix::SlidingSyncExit::Shutdown);
+
+    let captured = batches.lock().unwrap();
+    assert_eq!(captured.len(), 2);
+    assert_eq!(captured[0].muted_rooms, Some(HashSet::from([room_a])));
+    assert!(
+        captured[0]
+            .rooms
+            .iter()
+            .find(|r| r.id == room_a)
+            .unwrap()
+            .is_muted
+    );
+    assert!(
+        !captured[0]
+            .rooms
+            .iter()
+            .find(|r| r.id == room_b)
+            .unwrap()
+            .is_muted
+    );
+
+    assert_eq!(captured[1].muted_rooms, Some(HashSet::from([room_b])));
+    assert!(
+        !captured[1]
+            .rooms
+            .iter()
+            .find(|r| r.id == room_a)
+            .unwrap()
+            .is_muted
+    );
+    assert!(
+        captured[1]
+            .rooms
+            .iter()
+            .find(|r| r.id == room_b)
+            .unwrap()
+            .is_muted
+    );
+}
+
+#[tokio::test]
+async fn room_marked_unread_put_get_404_fallback_and_sliding_sync_contract() {
+    let dir = tempfile::tempdir().unwrap();
+    let me = ActorId(Uuid::new_v4());
+    let room_a = RoomId(Uuid::new_v4());
+    let codec = MatrixIdCodec::new("alkem.io").unwrap();
+    let user_wire = codec.format_user(me);
+    let room_a_wire = codec.format_room(room_a);
+    let room_a_wire_srv = room_a_wire.clone();
+    let put_calls = Arc::new(AtomicUsize::new(0));
+    let put_calls_srv = put_calls.clone();
+    let tick = Arc::new(AtomicUsize::new(0));
+    let tick_srv = tick.clone();
+
+    let (base, recorded) = spawn_mock_server(move |req| {
+        if req.path == "/_matrix/client/versions" {
+            return (
+                200,
+                "application/json",
+                br#"{"versions":["v1.12"],"unstable_features":{"org.matrix.simplified_msc3575":true}}"#
+                    .to_vec(),
+            );
+        }
+        if req.method == "PUT" && req.path.ends_with("/account_data/m.marked_unread") {
+            let n = put_calls_srv.fetch_add(1, Ordering::SeqCst);
+            if n == 1 {
+                return (
+                    404,
+                    "application/json",
+                    br#"{"errcode":"M_NOT_FOUND","error":"unknown account data type"}"#.to_vec(),
+                );
+            }
+            return (200, "application/json", b"{}".to_vec());
+        }
+        if req.method == "GET" && req.path.ends_with("/account_data/m.marked_unread") {
+            return (200, "application/json", br#"{"unread":true}"#.to_vec());
+        }
+        if req.path.starts_with("/_matrix/client/unstable/org.matrix.simplified_msc3575/sync") {
+            let n = tick_srv.fetch_add(1, Ordering::SeqCst);
+            let unread_flag = n == 0;
+            let resp = json!({
+                "pos": format!("p{}", n + 1),
+                "lists": {
+                    "direct_messages": { "count": 1, "ops": [] },
+                    "group_conversations": { "count": 0, "ops": [] }
+                },
+                "rooms": if n == 0 {
+                    json!({
+                        room_a_wire_srv.clone(): {
+                            "name": "Alpha",
+                            "initial": true,
+                            "timeline": [],
+                            "required_state": [
+                                { "type": "m.room.create", "state_key": "", "sender": "@a:alkem.io", "origin_server_ts": 1, "event_id": "$c1", "content": { "room_version": "11" } }
+                            ]
+                        }
+                    })
+                } else {
+                    json!({})
+                },
+                "extensions": {
+                    "account_data": {
+                        "rooms": {
+                            room_a_wire_srv.clone(): [{
+                                "type": "m.marked_unread",
+                                "content": { "unread": unread_flag }
+                            }]
+                        }
+                    }
+                }
+            });
+            return (200, "application/json", serde_json::to_vec(&resp).unwrap());
+        }
+        (200, "application/json", b"{}".to_vec())
+    })
+    .await;
+
+    let http = MatrixHttp::new(
+        reqwest::Client::new(),
+        base.clone(),
+        Arc::new(StaticToken("tok-mu".into())),
+    );
+    let ops = RoomOps {
+        http: &http,
+        codec: &codec,
+        my_actor_id: me,
+    };
+
+    assert!(ops.set_room_marked_unread(room_a, true).await.unwrap());
+    // Pre-R3 server returning 404 degrades gracefully to Ok(false).
+    assert!(!ops.set_room_marked_unread(room_a, false).await.unwrap());
+    assert_eq!(
+        ops.get_room_marked_unread(room_a).await.unwrap(),
+        Some(true)
+    );
+
+    {
+        let reqs = recorded.lock().unwrap();
+        let expected_path = format!(
+            "/_matrix/client/v3/user/{}/rooms/{}/account_data/m.marked_unread",
+            url::form_urlencoded::byte_serialize(user_wire.as_bytes()).collect::<String>(),
+            url::form_urlencoded::byte_serialize(room_a_wire.as_bytes()).collect::<String>()
+        );
+        assert_eq!(reqs[0].method, "PUT");
+        assert_eq!(reqs[0].path, expected_path);
+        assert_eq!(reqs[0].auth.as_deref(), Some("Bearer tok-mu"));
+        assert_eq!(
+            serde_json::from_str::<Value>(&reqs[0].body).unwrap(),
+            json!({ "unread": true })
+        );
+        assert_eq!(reqs[1].method, "PUT");
+        assert_eq!(
+            serde_json::from_str::<Value>(&reqs[1].body).unwrap(),
+            json!({ "unread": false })
+        );
+        assert_eq!(reqs[2].method, "GET");
+        assert_eq!(reqs[2].path, expected_path);
+    }
+
+    // Verify Sliding Sync room account_data `m.marked_unread` true -> false delivery.
+    let session = AuthSession {
+        homeserver_url: base.clone(),
+        graphql_url: base.join("/graphql").unwrap(),
+        server_name: "alkem.io".into(),
+        actor_id: me,
+        matrix_user_id: user_wire,
+        device_id: DeviceId("dev-mu-sync".into()),
+        access_token: "tok-mu".into(),
+        refresh_token: None,
+        expires_at_unix_secs: None,
+    };
+    let adapter = MatrixAdapter::connect(
+        &session,
+        dir.path(),
+        reqwest::Client::new(),
+        Arc::new(StaticToken("tok-mu".into())),
+    )
+    .await
+    .unwrap();
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let batches = Arc::new(Mutex::new(Vec::new()));
+    let batches_cb = batches.clone();
+    let stop_tx_cb = stop_tx.clone();
+    let exit = adapter
+        .run_sliding_sync_loop(
+            stop_rx,
+            |_| {},
+            move |batch| {
+                let batches_cb = batches_cb.clone();
+                let stop_tx_cb = stop_tx_cb.clone();
+                async move {
+                    let mut guard = batches_cb.lock().unwrap();
+                    guard.push(batch);
+                    if guard.len() >= 2 {
+                        let _ = stop_tx_cb.send(true);
+                    }
+                }
+            },
+        )
+        .await;
+    assert_eq!(exit, alkemio_matrix::SlidingSyncExit::Shutdown);
+    let captured = batches.lock().unwrap();
+    assert_eq!(captured[0].marked_unread_updates.get(&room_a), Some(&true));
+    assert!(captured[0].rooms[0].is_marked_unread);
+    assert_eq!(captured[1].marked_unread_updates.get(&room_a), Some(&false));
+    assert!(!captured[1].rooms[0].is_marked_unread);
+}

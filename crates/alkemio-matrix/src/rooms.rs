@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use alkemio_domain::{
     ActorId, DomainError, DomainResult, MatrixIdCodec, PresenceState, RoomId, RoomMember,
@@ -446,6 +446,88 @@ impl<'a> RoomOps<'a> {
         Ok(())
     }
 
+    /// Writes or removes the standard Matrix per-room override push rule
+    /// (`PUT`/`DELETE /_matrix/client/v3/pushrules/global/override/{roomId}`) so room mute
+    /// stays consistent across `amsg`, `client-web`, and Element (`server-go` `push_rules.go`).
+    ///
+    /// Matches `server-go`'s strict JSON decoder (`actions` and `conditions` only) when muting,
+    /// and treats `404 M_NOT_FOUND` on `DELETE` as idempotent success across homeservers.
+    pub async fn set_room_muted(&self, room_id: RoomId, muted: bool) -> DomainResult<()> {
+        let room = self.codec.format_room(room_id);
+        let path = format!(
+            "/_matrix/client/v3/pushrules/global/override/{}",
+            encode_seg(&room)
+        );
+        if muted {
+            let body = json!({
+                "actions": [],
+                "conditions": [{
+                    "kind": "event_match",
+                    "key": "room_id",
+                    "pattern": room,
+                }],
+            });
+            let _: Value = self.http.put_json(&path, &body).await?;
+            Ok(())
+        } else {
+            match self.http.delete_json::<Value>(&path).await {
+                Ok(_) | Err(DomainError::NotFound(_)) => Ok(()),
+                Err(err) => Err(err),
+            }
+        }
+    }
+
+    /// Fetches the user's current push rules (`GET /_matrix/client/v3/pushrules/`) and returns
+    /// the set of muted room IDs.
+    pub async fn fetch_muted_rooms(&self) -> DomainResult<HashSet<RoomId>> {
+        let raw: Value = self.http.get_json("/_matrix/client/v3/pushrules/").await?;
+        Ok(extract_muted_rooms_from_push_rules(self.codec, &raw))
+    }
+
+    /// Writes standard Matrix v1.12 `m.marked_unread` room account data
+    /// (`PUT /_matrix/client/v3/user/{userId}/rooms/{roomId}/account_data/m.marked_unread`).
+    ///
+    /// Returns `Ok(true)` when persisted on the server, or `Ok(false)` on HTTP `404` so
+    /// older servers that do not yet serve room account data cleanly fall back to local SQLite.
+    pub async fn set_room_marked_unread(
+        &self,
+        room_id: RoomId,
+        unread: bool,
+    ) -> DomainResult<bool> {
+        let user = self.codec.format_user(self.my_actor_id);
+        let room = self.codec.format_room(room_id);
+        let path = format!(
+            "/_matrix/client/v3/user/{}/rooms/{}/account_data/m.marked_unread",
+            encode_seg(&user),
+            encode_seg(&room)
+        );
+        match self
+            .http
+            .put_json::<_, Value>(&path, &json!({ "unread": unread }))
+            .await
+        {
+            Ok(_) => Ok(true),
+            Err(DomainError::NotFound(_)) => Ok(false),
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Reads standard Matrix v1.12 `m.marked_unread` room account data, returning `Ok(None)` on 404.
+    pub async fn get_room_marked_unread(&self, room_id: RoomId) -> DomainResult<Option<bool>> {
+        let user = self.codec.format_user(self.my_actor_id);
+        let room = self.codec.format_room(room_id);
+        let path = format!(
+            "/_matrix/client/v3/user/{}/rooms/{}/account_data/m.marked_unread",
+            encode_seg(&user),
+            encode_seg(&room)
+        );
+        match self.http.get_json::<Value>(&path).await {
+            Ok(v) => Ok(v.get("unread").and_then(Value::as_bool)),
+            Err(DomainError::NotFound(_)) => Ok(None),
+            Err(err) => Err(err),
+        }
+    }
+
     /// Reads a user-level Matrix account data document (`GET /_matrix/client/v3/user/{userId}/account_data/{eventType}`).
     /// Returns `Ok(None)` cleanly on HTTP 404 (not set or not yet supported by server).
     pub async fn get_user_account_data(&self, event_type: &str) -> DomainResult<Option<Value>> {
@@ -515,4 +597,81 @@ impl<'a> RoomOps<'a> {
         let _: Value = self.http.post_json(&path, &body).await?;
         Ok(())
     }
+}
+
+/// Extracts muted room IDs from Matrix `m.push_rules` content (or `GET /_matrix/client/v3/pushrules/`).
+///
+/// Honors standard per-room override mute rules (`global.override`: non-default, `enabled: true`,
+/// `rule_id == "!room:server"`, single `event_match` condition on `key: "room_id"` matching
+/// `rule_id`, and no `"notify"` action — matching Matrix v1.12, Element X, and `server-go`'s
+/// `push_rules.go`) as well as non-default `global.room` mute rules (`rule_id == "!room:server"`,
+/// `enabled: true`, no `"notify"` action).
+pub fn extract_muted_rooms_from_push_rules(
+    codec: &MatrixIdCodec,
+    content: &Value,
+) -> HashSet<RoomId> {
+    let mut muted = HashSet::new();
+    let Some(global) = content.get("global").and_then(Value::as_object) else {
+        return muted;
+    };
+
+    let has_no_notify_action = |rule: &serde_json::Map<String, Value>| -> bool {
+        let Some(actions) = rule.get("actions").and_then(Value::as_array) else {
+            return false;
+        };
+        !actions.iter().any(|a| a.as_str() == Some("notify"))
+    };
+
+    if let Some(overrides) = global.get("override").and_then(Value::as_array) {
+        for rule in overrides.iter().filter_map(Value::as_object) {
+            if rule.get("enabled").and_then(Value::as_bool) != Some(true)
+                || rule.get("default").and_then(Value::as_bool) == Some(true)
+            {
+                continue;
+            }
+            let Some(rule_id) = rule.get("rule_id").and_then(Value::as_str) else {
+                continue;
+            };
+            if !rule_id.starts_with('!') {
+                continue;
+            }
+            let Ok(room_id) = codec.parse_room(rule_id) else {
+                continue;
+            };
+            let Some(conditions) = rule.get("conditions").and_then(Value::as_array) else {
+                continue;
+            };
+            let matches_room = conditions.len() == 1
+                && conditions[0].get("kind").and_then(Value::as_str) == Some("event_match")
+                && conditions[0].get("key").and_then(Value::as_str) == Some("room_id")
+                && conditions[0].get("pattern").and_then(Value::as_str) == Some(rule_id);
+            if matches_room && has_no_notify_action(rule) {
+                muted.insert(room_id);
+            }
+        }
+    }
+
+    if let Some(room_rules) = global.get("room").and_then(Value::as_array) {
+        for rule in room_rules.iter().filter_map(Value::as_object) {
+            if rule.get("enabled").and_then(Value::as_bool) != Some(true)
+                || rule.get("default").and_then(Value::as_bool) == Some(true)
+            {
+                continue;
+            }
+            let Some(rule_id) = rule.get("rule_id").and_then(Value::as_str) else {
+                continue;
+            };
+            if !rule_id.starts_with('!') {
+                continue;
+            }
+            let Ok(room_id) = codec.parse_room(rule_id) else {
+                continue;
+            };
+            if has_no_notify_action(rule) {
+                muted.insert(room_id);
+            }
+        }
+    }
+
+    muted
 }

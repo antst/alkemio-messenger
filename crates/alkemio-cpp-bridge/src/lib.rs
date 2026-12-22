@@ -2133,6 +2133,13 @@ pub mod ffi {
             limit: u32,
         ) -> CppHistoryPageResult;
         fn mark_room_as_read(self: &CppAlkemioClient, room_id: &str) -> CppBoolResult;
+        fn mark_read(
+            self: &CppAlkemioClient,
+            room_id: &str,
+            event_id: &str,
+            is_private: bool,
+            thread_root_id: CppOptionalString,
+        ) -> CppUnitResult;
         fn set_room_muted(self: &CppAlkemioClient, room_id: &str, muted: bool) -> CppUnitResult;
         fn set_room_pinned(self: &CppAlkemioClient, room_id: &str, pinned: bool) -> CppUnitResult;
         fn set_room_archived(
@@ -4794,6 +4801,54 @@ impl CppAlkemioClient {
             },
             Err(err) => ffi::CppBoolResult {
                 value: false,
+                error: map_error(err),
+            },
+        }
+    }
+
+    pub fn mark_read(
+        &self,
+        room_id: &str,
+        event_id: &str,
+        is_private: bool,
+        thread_root_id: ffi::CppOptionalString,
+    ) -> ffi::CppUnitResult {
+        let room_uuid = match parse_uuid(room_id, "room_id") {
+            Ok(u) => RoomId(u),
+            Err(err) => {
+                return ffi::CppUnitResult {
+                    error: map_error(err),
+                };
+            }
+        };
+        let event_uuid = match parse_uuid(event_id, "event_id") {
+            Ok(u) => MessageId(u),
+            Err(err) => {
+                return ffi::CppUnitResult {
+                    error: map_error(err),
+                };
+            }
+        };
+        let thread_root = if thread_root_id.has_value && !thread_root_id.value.is_empty() {
+            match parse_uuid(&thread_root_id.value, "thread_root_id") {
+                Ok(u) => Some(MessageId(u)),
+                Err(err) => {
+                    return ffi::CppUnitResult {
+                        error: map_error(err),
+                    };
+                }
+            }
+        } else {
+            None
+        };
+        match self.rt.block_on(self.engine.mark_read(
+            room_uuid,
+            event_uuid,
+            is_private,
+            thread_root,
+        )) {
+            Ok(()) => ffi::CppUnitResult { error: no_error() },
+            Err(err) => ffi::CppUnitResult {
                 error: map_error(err),
             },
         }

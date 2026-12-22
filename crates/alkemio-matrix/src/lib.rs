@@ -2,6 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use alkemio_auth::TokenProvider;
@@ -16,6 +17,7 @@ use alkemio_domain::{
 use futures_util::{StreamExt, pin_mut};
 use matrix_sdk::authentication::matrix::MatrixSession;
 use matrix_sdk::ruma::events::fully_read::{FullyReadEvent, FullyReadEventContent};
+use matrix_sdk::ruma::events::marked_unread::{MarkedUnreadEvent, MarkedUnreadEventContent};
 use matrix_sdk::ruma::events::receipt::{ReceiptThread, ReceiptType, SyncReceiptEvent};
 use matrix_sdk::ruma::events::typing::SyncTypingEvent;
 use matrix_sdk::ruma::events::{AnyGlobalAccountDataEvent, AnySyncTimelineEvent, StateEventType};
@@ -40,6 +42,7 @@ pub use calls::PreparedCallJoin;
 pub use events::FetchedEventInfo;
 pub use http::{WhoAmI, fetch_whoami};
 pub use messaging::{MessagesBackfillPage, RawReactionEvent, SendMediaRequest};
+pub use rooms::extract_muted_rooms_from_push_rules;
 
 pub type RoomRelationLink = (RoomId, MessageId, MessageId, bool);
 pub type CallDeclineSignal = (RoomId, ActorId, Option<MessageId>, String);
@@ -78,6 +81,12 @@ pub struct SyncUpdateBatch {
     /// Latest global `io.alkemio.chat_folders` user account data content (`server-go#348`)
     /// delivered over Sliding Sync `extensions.account_data` during this tick, if any.
     pub chat_folders_account_data: Option<Value>,
+    /// Authoritative set of muted room IDs extracted from global `m.push_rules` account data
+    /// delivered over Sliding Sync `extensions.account_data` during this tick, if any.
+    pub muted_rooms: Option<HashSet<RoomId>>,
+    /// Per-room `m.marked_unread` room account data updates (Matrix v1.12) delivered over
+    /// Sliding Sync `extensions.account_data.rooms` during this tick.
+    pub marked_unread_updates: HashMap<RoomId, bool>,
 }
 
 const ROOM_CONTEXT_STATE_TYPE: &str = "io.alkemio.room_context";
@@ -158,6 +167,21 @@ pub struct MatrixAdapter {
     /// Latest global `io.alkemio.chat_folders` user account data content delivered via Sliding
     /// Sync `extensions.account_data`, drained once per tick into `SyncUpdateBatch`.
     pending_chat_folders_account_data: Arc<AsyncMutex<Option<Value>>>,
+    /// Authoritative muted room set from `m.push_rules` delivered via Sliding Sync
+    /// `extensions.account_data`, drained once per tick into `SyncUpdateBatch`.
+    pending_muted_rooms_account_data: Arc<AsyncMutex<Option<HashSet<RoomId>>>>,
+    /// Most recent effective muted room set so rooms discovered in later growing-list batches
+    /// (when `m.push_rules` is not repeated) immediately inherit their authoritative `is_muted` bit.
+    latest_muted_rooms: Arc<RwLock<Option<HashSet<RoomId>>>>,
+    /// Monotonic sequence bumped whenever a local `set_room_muted` HTTP write succeeds, fencing
+    /// pre-mutation in-flight Sliding Sync `m.push_rules` snapshots from reverting a newer toggle.
+    mute_mutation_seq: Arc<AtomicU64>,
+    recent_confirmed_mutes: Arc<AsyncMutex<HashMap<RoomId, (bool, u64)>>>,
+    /// Per-room `m.marked_unread` updates delivered via Sliding Sync `extensions.account_data.rooms`.
+    pending_marked_unread_updates: Arc<AsyncMutex<HashMap<RoomId, bool>>>,
+    latest_marked_unread_by_room: Arc<RwLock<HashMap<RoomId, bool>>>,
+    marked_unread_mutation_seq: Arc<AtomicU64>,
+    recent_confirmed_marked_unread: Arc<AsyncMutex<HashMap<RoomId, (bool, u64)>>>,
 }
 
 /// Terminal exit reason of [`MatrixAdapter::run_sliding_sync_loop`].
@@ -254,6 +278,14 @@ impl MatrixAdapter {
             room_reset_epochs: Arc::new(RwLock::new(HashMap::new())),
             active_call_focus_by_room: Arc::new(RwLock::new(HashMap::new())),
             pending_chat_folders_account_data: Arc::new(AsyncMutex::new(None)),
+            pending_muted_rooms_account_data: Arc::new(AsyncMutex::new(None)),
+            latest_muted_rooms: Arc::new(RwLock::new(None)),
+            mute_mutation_seq: Arc::new(AtomicU64::new(0)),
+            recent_confirmed_mutes: Arc::new(AsyncMutex::new(HashMap::new())),
+            pending_marked_unread_updates: Arc::new(AsyncMutex::new(HashMap::new())),
+            latest_marked_unread_by_room: Arc::new(RwLock::new(HashMap::new())),
+            marked_unread_mutation_seq: Arc::new(AtomicU64::new(0)),
+            recent_confirmed_marked_unread: Arc::new(AsyncMutex::new(HashMap::new())),
         }
     }
 
@@ -404,18 +436,48 @@ impl MatrixAdapter {
             }
         });
 
+        let account_data_dirty_mu = self.account_data_dirty_rooms.clone();
+        let pending_marked_unread = self.pending_marked_unread_updates.clone();
+        let codec_mu = self.codec.clone();
+        client.add_event_handler(move |ev: MarkedUnreadEvent, room: Room| {
+            let account_data_dirty = account_data_dirty_mu.clone();
+            let pending_marked_unread = pending_marked_unread.clone();
+            let codec = codec_mu.clone();
+            async move {
+                if let Ok(room_id) = codec.parse_room(room.room_id().as_str()) {
+                    pending_marked_unread
+                        .lock()
+                        .await
+                        .insert(room_id, ev.content.unread);
+                    account_data_dirty.lock().await.insert(room_id);
+                }
+            }
+        });
+
         let pending_chat_folders = self.pending_chat_folders_account_data.clone();
+        let pending_muted_rooms = self.pending_muted_rooms_account_data.clone();
+        let codec_global_ad = self.codec.clone();
         client.add_event_handler(move |raw: Raw<AnyGlobalAccountDataEvent>| {
             let pending_chat_folders = pending_chat_folders.clone();
+            let pending_muted_rooms = pending_muted_rooms.clone();
+            let codec = codec_global_ad.clone();
             async move {
                 let Ok(val) = serde_json::from_str::<Value>(raw.json().get()) else {
                     return;
                 };
-                if val.get("type").and_then(Value::as_str)
-                    == Some(MATRIX_CHAT_FOLDERS_ACCOUNT_DATA_TYPE)
-                    && let Some(content) = val.get("content").cloned()
-                {
-                    *pending_chat_folders.lock().await = Some(content);
+                match val.get("type").and_then(Value::as_str) {
+                    Some(MATRIX_CHAT_FOLDERS_ACCOUNT_DATA_TYPE) => {
+                        if let Some(content) = val.get("content").cloned() {
+                            *pending_chat_folders.lock().await = Some(content);
+                        }
+                    }
+                    Some("m.push_rules") => {
+                        if let Some(content) = val.get("content") {
+                            let muted = extract_muted_rooms_from_push_rules(&codec, content);
+                            *pending_muted_rooms.lock().await = Some(muted);
+                        }
+                    }
+                    _ => {}
                 }
             }
         });
@@ -923,6 +985,9 @@ impl MatrixAdapter {
 
                 loop {
                     let wait_started = std::time::Instant::now();
+                    let pre_tick_mute_seq = self.mute_mutation_seq.load(Ordering::Acquire);
+                    let pre_tick_marked_unread_seq =
+                        self.marked_unread_mutation_seq.load(Ordering::Acquire);
                     let pre_tick_reset_epochs = self.room_reset_epochs.read().await.clone();
                     for (&rid, &cur) in &pre_tick_reset_epochs {
                         if last_evicted_reset_epochs.get(&rid).copied().unwrap_or(0) != cur {
@@ -965,6 +1030,74 @@ impl MatrixAdapter {
                                         guard.drain().collect()
                                     };
                                     dirty_projection.extend(receipt_dirty.iter().copied());
+                                    let muted_rooms = {
+                                        let incoming = self
+                                            .pending_muted_rooms_account_data
+                                            .lock()
+                                            .await
+                                            .take();
+                                        if let Some(mut effective) = incoming {
+                                            {
+                                                let mut recent =
+                                                    self.recent_confirmed_mutes.lock().await;
+                                                recent.retain(|_, (_, seq)| *seq > pre_tick_mute_seq);
+                                                for (&rid, &(is_muted, _)) in recent.iter() {
+                                                    if is_muted {
+                                                        effective.insert(rid);
+                                                    } else {
+                                                        effective.remove(&rid);
+                                                    }
+                                                }
+                                            }
+                                            for (&rid, cached_opt) in &projected_cache {
+                                                if let Some(summary) = cached_opt
+                                                    && summary.is_muted != effective.contains(&rid)
+                                                {
+                                                    dirty_projection.insert(rid);
+                                                }
+                                            }
+                                            *self.latest_muted_rooms.write().await =
+                                                Some(effective.clone());
+                                            Some(effective)
+                                        } else {
+                                            None
+                                        }
+                                    };
+                                    let marked_unread_updates = {
+                                        let mut incoming: HashMap<RoomId, bool> = {
+                                            let mut guard =
+                                                self.pending_marked_unread_updates.lock().await;
+                                            std::mem::take(&mut *guard)
+                                        };
+                                        if !incoming.is_empty() {
+                                            {
+                                                let mut recent =
+                                                    self.recent_confirmed_marked_unread.lock().await;
+                                                for (rid, unread) in incoming.iter_mut() {
+                                                    if let Some(&(confirmed, seq)) = recent.get(rid)
+                                                    {
+                                                        if seq > pre_tick_marked_unread_seq {
+                                                            *unread = confirmed;
+                                                        } else {
+                                                            recent.remove(rid);
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            let mut latest =
+                                                self.latest_marked_unread_by_room.write().await;
+                                            for (&rid, &unread) in &incoming {
+                                                latest.insert(rid, unread);
+                                                if let Some(Some(summary)) =
+                                                    projected_cache.get(&rid)
+                                                    && summary.is_marked_unread != unread
+                                                {
+                                                    dirty_projection.insert(rid);
+                                                }
+                                            }
+                                        }
+                                        incoming
+                                    };
                                     // If a room was reset while `stream.next()` was in flight,
                                     // the SDK timeline handler for that pre-reset response may
                                     // have reseeded `latest_preview_by_room`. Clear BOTH
@@ -1144,6 +1277,8 @@ impl MatrixAdapter {
                                         call_declines,
                                         pre_tick_reset_epochs,
                                         chat_folders_account_data,
+                                        muted_rooms,
+                                        marked_unread_updates,
                                     })
                                     .await;
                                     if *shutdown.borrow() {
@@ -1410,6 +1545,25 @@ impl MatrixAdapter {
         folder_ids.sort();
         folder_ids.dedup();
 
+        let is_muted = self
+            .latest_muted_rooms
+            .read()
+            .await
+            .as_ref()
+            .is_some_and(|set| set.contains(&id));
+
+        let is_marked_unread =
+            if let Some(&v) = self.latest_marked_unread_by_room.read().await.get(&id) {
+                v
+            } else {
+                room.account_data_static::<MarkedUnreadEventContent>()
+                    .await
+                    .ok()
+                    .flatten()
+                    .and_then(|raw| raw.deserialize().ok())
+                    .is_some_and(|ev| ev.content.unread)
+            };
+
         Some((
             RoomSummary {
                 id,
@@ -1428,9 +1582,9 @@ impl MatrixAdapter {
                 typing_actors,
                 typing_names: Vec::new(),
                 is_pinned: room.is_favourite(),
-                is_muted: false,
+                is_muted,
                 is_archived: room.is_low_priority(),
-                is_marked_unread: false,
+                is_marked_unread,
                 draft_text: None,
                 peer_presence: None,
                 fully_read_event_id,
@@ -1936,6 +2090,62 @@ impl MatrixAdapter {
         } else {
             self.rooms().delete_room_tag(room_id, "m.lowpriority").await
         }
+    }
+
+    pub async fn set_room_muted(&self, room_id: RoomId, muted: bool) -> DomainResult<()> {
+        self.rooms().set_room_muted(room_id, muted).await
+    }
+
+    /// Records a server-confirmed local mute toggle so an in-flight Sliding Sync `m.push_rules`
+    /// snapshot captured before the write completed cannot transiently revert it, and newly
+    /// projected rooms inherit the confirmed mute state immediately.
+    pub async fn record_confirmed_room_mute(&self, room_id: RoomId, muted: bool) {
+        let seq = self.mute_mutation_seq.fetch_add(1, Ordering::AcqRel) + 1;
+        {
+            let mut recent = self.recent_confirmed_mutes.lock().await;
+            recent.insert(room_id, (muted, seq));
+        }
+        let mut latest = self.latest_muted_rooms.write().await;
+        if let Some(ref mut set) = *latest {
+            if muted {
+                set.insert(room_id);
+            } else {
+                set.remove(&room_id);
+            }
+        }
+    }
+
+    pub async fn fetch_muted_rooms(&self) -> DomainResult<HashSet<RoomId>> {
+        self.rooms().fetch_muted_rooms().await
+    }
+
+    pub async fn set_room_marked_unread(
+        &self,
+        room_id: RoomId,
+        unread: bool,
+    ) -> DomainResult<bool> {
+        self.rooms().set_room_marked_unread(room_id, unread).await
+    }
+
+    /// Records a server-confirmed local `m.marked_unread` toggle so an in-flight Sliding Sync
+    /// snapshot captured before the write completed cannot transiently revert it.
+    pub async fn record_confirmed_room_marked_unread(&self, room_id: RoomId, unread: bool) {
+        let seq = self
+            .marked_unread_mutation_seq
+            .fetch_add(1, Ordering::AcqRel)
+            + 1;
+        {
+            let mut recent = self.recent_confirmed_marked_unread.lock().await;
+            recent.insert(room_id, (unread, seq));
+        }
+        self.latest_marked_unread_by_room
+            .write()
+            .await
+            .insert(room_id, unread);
+    }
+
+    pub async fn get_room_marked_unread(&self, room_id: RoomId) -> DomainResult<Option<bool>> {
+        self.rooms().get_room_marked_unread(room_id).await
     }
 
     pub async fn set_room_folder_tag(

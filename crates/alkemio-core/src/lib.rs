@@ -1024,6 +1024,12 @@ struct ActiveRuntime {
     /// `open_or_create_direct`'s best-effort unarchive so Matrix `PUT`/`DELETE .../tags/m.lowpriority`
     /// and `POST .../leave` requests for the same room never race on the server.
     archive_op_locks: Arc<StdMutex<HashMap<RoomId, Arc<Mutex<()>>>>>,
+    /// Per-room lock serializing `set_room_muted` `PUT`/`DELETE /pushrules/global/override/{roomId}`
+    /// requests so rapid toggles on the same room cannot reorder on the server.
+    mute_op_locks: Arc<StdMutex<HashMap<RoomId, Arc<Mutex<()>>>>>,
+    /// Per-room lock serializing `set_room_marked_unread` `PUT .../account_data/m.marked_unread`
+    /// requests so rapid toggles on the same room cannot reorder on the server.
+    marked_unread_op_locks: Arc<StdMutex<HashMap<RoomId, Arc<Mutex<()>>>>>,
     #[cfg(test)]
     archive_lock_wait_notify: Arc<StdMutex<Option<Arc<tokio::sync::Notify>>>>,
 }
@@ -1032,6 +1038,23 @@ impl ActiveRuntime {
     fn archive_op_lock(&self, room_id: RoomId) -> Arc<Mutex<()>> {
         let mut map = self
             .archive_op_locks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        map.entry(room_id)
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone()
+    }
+
+    fn mute_op_lock(&self, room_id: RoomId) -> Arc<Mutex<()>> {
+        let mut map = self.mute_op_locks.lock().unwrap_or_else(|e| e.into_inner());
+        map.entry(room_id)
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone()
+    }
+
+    fn marked_unread_op_lock(&self, room_id: RoomId) -> Arc<Mutex<()>> {
+        let mut map = self
+            .marked_unread_op_locks
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         map.entry(room_id)
@@ -2800,6 +2823,8 @@ impl MessengerEngine {
                 active_transfers: Arc::new(StdMutex::new(HashMap::new())),
                 next_transfer_attempt: Arc::new(AtomicU64::new(1)),
                 archive_op_locks: Arc::new(StdMutex::new(HashMap::new())),
+                mute_op_locks: Arc::new(StdMutex::new(HashMap::new())),
+                marked_unread_op_locks: Arc::new(StdMutex::new(HashMap::new())),
                 #[cfg(test)]
                 archive_lock_wait_notify: Arc::new(StdMutex::new(None)),
             });
@@ -3338,6 +3363,24 @@ impl MessengerEngine {
                                 ) {
                                     warn!(error = %err, "failed to reconcile synced rooms");
                                 }
+                            }
+                            if let Some(ref muted_rooms) = batch.muted_rooms
+                                && let Err(err) =
+                                    store_inner.apply_muted_rooms_from_push_rules(muted_rooms)
+                            {
+                                warn!(
+                                    error = %err,
+                                    "failed to apply m.push_rules muted rooms from Sliding Sync"
+                                );
+                            }
+                            if !batch.marked_unread_updates.is_empty()
+                                && let Err(err) = store_inner
+                                    .apply_marked_unread_from_sync(&batch.marked_unread_updates)
+                            {
+                                warn!(
+                                    error = %err,
+                                    "failed to apply m.marked_unread updates from Sliding Sync"
+                                );
                             }
                             if let Err(err) =
                                 store_inner.upsert_actor_profiles(&batch.observed_profiles)
@@ -5648,6 +5691,7 @@ impl MessengerEngine {
         };
 
         if thread_root.is_none() {
+            let was_marked_unread = rt.store.is_room_marked_unread(room_id).unwrap_or(false);
             if *rt_cancel.borrow() || *engine_cancel.borrow() || rt.store.is_retired() {
                 return Ok(());
             }
@@ -5728,6 +5772,24 @@ impl MessengerEngine {
                 cached
             };
             if let Some((store_reset_epoch, cached)) = cached_for_broadcast {
+                if was_marked_unread
+                    && !*rt_cancel.borrow()
+                    && !*engine_cancel.borrow()
+                    && !rt.store.is_retired()
+                {
+                    let clear_res = tokio::select! {
+                        biased;
+                        _ = rt_cancel.changed() => None,
+                        _ = engine_cancel.changed() => None,
+                        _ = room_reset_rx.changed() => None,
+                        res = rt.matrix.set_room_marked_unread(room_id, false) => Some(res),
+                    };
+                    if let Some(Ok(true)) = clear_res {
+                        rt.matrix
+                            .record_confirmed_room_marked_unread(room_id, false)
+                            .await;
+                    }
+                }
                 let _ = self.events.send_rooms_snapshot_with_room_reset(
                     rt.session_epoch,
                     &rt.store,
@@ -5744,41 +5806,71 @@ impl MessengerEngine {
         Ok(())
     }
 
-    /// Toggles local per-room mute state (persisted in SQLite and preserved across Sliding Sync
-    /// ticks; server-side push mute awaits server-go room notification preferences).
+    /// Toggles cross-device per-room mute state via standard Matrix override push rules
+    /// (`PUT`/`DELETE /_matrix/client/v3/pushrules/global/override/{roomId}`, matching
+    /// `server-go` `push_rules.go`, `client-web`, and Element X) and persists locally in SQLite.
     pub async fn set_room_muted(&self, room_id: RoomId, muted: bool) -> DomainResult<()> {
         let rt = self.require_runtime().await?;
-        if rt.store.set_room_muted(room_id, muted)?.is_some()
-            && !rt.store.is_retired()
-            && let Ok((reset_epoch, cached)) =
-                rt.store.list_conversations_fenced(&ChatFilter::All, false)
-        {
-            let _ =
-                self.events
-                    .send_rooms_snapshot(rt.session_epoch, &rt.store, reset_epoch, cached);
+        let mute_lock = rt.mute_op_lock(room_id);
+        let _mute_guard = mute_lock.lock().await;
+        self.ensure_same_runtime(&rt).await?;
+        rt.matrix.set_room_muted(room_id, muted).await?;
+        if self.ensure_same_runtime(&rt).await.is_ok() && !rt.store.is_retired() {
+            rt.matrix.record_confirmed_room_mute(room_id, muted).await;
+            if rt.store.set_room_muted(room_id, muted)?.is_some()
+                && !rt.store.is_retired()
+                && let Ok((reset_epoch, cached)) =
+                    rt.store.list_conversations_fenced(&ChatFilter::All, false)
+            {
+                let _ = self.events.send_rooms_snapshot(
+                    rt.session_epoch,
+                    &rt.store,
+                    reset_epoch,
+                    cached,
+                );
+            }
         }
         Ok(())
     }
 
-    /// Toggles local per-room "Mark as Unread" state (persisted in SQLite and preserved across
-    /// Sliding Sync ticks until `server-go` supports room-scoped `m.marked_unread` account data).
+    /// Toggles cross-device per-room "Mark as Unread" state via standard Matrix v1.12
+    /// `m.marked_unread` room account data (`PUT .../rooms/{roomId}/account_data/m.marked_unread`),
+    /// falling back cleanly to local SQLite on HTTP `404` for older servers that do not yet
+    /// serve room account data.
     pub async fn set_room_marked_unread(
         &self,
         room_id: RoomId,
         marked_unread: bool,
     ) -> DomainResult<()> {
         let rt = self.require_runtime().await?;
-        if rt
-            .store
-            .set_room_marked_unread(room_id, marked_unread)?
-            .is_some()
-            && !rt.store.is_retired()
-            && let Ok((reset_epoch, cached)) =
-                rt.store.list_conversations_fenced(&ChatFilter::All, false)
-        {
-            let _ =
-                self.events
-                    .send_rooms_snapshot(rt.session_epoch, &rt.store, reset_epoch, cached);
+        let mu_lock = rt.marked_unread_op_lock(room_id);
+        let _mu_guard = mu_lock.lock().await;
+        self.ensure_same_runtime(&rt).await?;
+        let synced_to_server = rt
+            .matrix
+            .set_room_marked_unread(room_id, marked_unread)
+            .await?;
+        if self.ensure_same_runtime(&rt).await.is_ok() && !rt.store.is_retired() {
+            if synced_to_server {
+                rt.matrix
+                    .record_confirmed_room_marked_unread(room_id, marked_unread)
+                    .await;
+            }
+            if rt
+                .store
+                .set_room_marked_unread(room_id, marked_unread)?
+                .is_some()
+                && !rt.store.is_retired()
+                && let Ok((reset_epoch, cached)) =
+                    rt.store.list_conversations_fenced(&ChatFilter::All, false)
+            {
+                let _ = self.events.send_rooms_snapshot(
+                    rt.session_epoch,
+                    &rt.store,
+                    reset_epoch,
+                    cached,
+                );
+            }
         }
         Ok(())
     }
@@ -5819,6 +5911,7 @@ impl MessengerEngine {
         let Some(fence) = rt.store.room_marked_unread_fence(room_id)? else {
             return Ok(false);
         };
+        let was_marked_unread = rt.store.is_room_marked_unread(room_id).unwrap_or(false);
         let Some((captured_reset_seq, reset_counters, mut room_reset_rx)) =
             rt.capture_room_reset_token(room_id)
         else {
@@ -6049,6 +6142,25 @@ impl MessengerEngine {
 
         // Confirm against the current room state (only returning `true` when this call's fenced
         // write was accepted AND the room is now both `unread_count == 0` and `!is_marked_unread`).
+        if updated.is_some()
+            && was_marked_unread
+            && !*rt_cancel.borrow()
+            && !*engine_cancel.borrow()
+            && !rt.store.is_retired()
+        {
+            let clear_res = tokio::select! {
+                biased;
+                _ = rt_cancel.changed() => None,
+                _ = engine_cancel.changed() => None,
+                _ = room_reset_rx.changed() => None,
+                res = rt.matrix.set_room_marked_unread(room_id, false) => Some(res),
+            };
+            if let Some(Ok(true)) = clear_res {
+                rt.matrix
+                    .record_confirmed_room_marked_unread(room_id, false)
+                    .await;
+            }
+        }
         Ok(updated.is_some_and(|r| r.unread_count == 0 && !r.is_marked_unread))
     }
 
@@ -15695,6 +15807,465 @@ mod tests {
             engine.runtime.read().await.is_none(),
             "expired session must clear active runtime"
         );
+        engine.force_shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn set_room_muted_writes_push_rule_and_syncs_m_push_rules_from_server() {
+        let dir = tempfile::tempdir().unwrap();
+        let me = ActorId(Uuid::new_v4());
+        let room_a = RoomId(Uuid::new_v4());
+        let room_b = RoomId(Uuid::new_v4());
+        let codec = MatrixIdCodec::new("alkem.io").unwrap();
+        let room_a_wire = codec.format_room(room_a);
+        let room_b_wire = codec.format_room(room_b);
+        let fail_next_put = Arc::new(AtomicBool::new(true));
+        let fail_next_put_srv = fail_next_put.clone();
+        let seen_requests = Arc::new(StdMutex::new(Vec::<(String, String, String)>::new()));
+        let seen_requests_srv = seen_requests.clone();
+        let sync_tick = Arc::new(AtomicU64::new(0));
+        let sync_tick_srv = sync_tick.clone();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base = Url::parse(&format!("http://{addr}")).unwrap();
+        tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let fail_next_put_srv = fail_next_put_srv.clone();
+                let seen_requests_srv = seen_requests_srv.clone();
+                let sync_tick_srv = sync_tick_srv.clone();
+                let room_a_wire = room_a_wire.clone();
+                let room_b_wire = room_b_wire.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 64 * 1024];
+                    let Ok(n) = socket.read(&mut buf).await else {
+                        return;
+                    };
+                    let raw = String::from_utf8_lossy(&buf[..n]);
+                    let Some((head, body_part)) = raw.split_once("\r\n\r\n") else {
+                        return;
+                    };
+                    let mut lines = head.lines();
+                    let req_line = lines.next().unwrap_or("");
+                    let mut parts = req_line.split_whitespace();
+                    let method = parts.next().unwrap_or("").to_string();
+                    let path = parts.next().unwrap_or("").to_string();
+                    let mut content_len: usize = 0;
+                    for line in lines {
+                        if let Some((k, v)) = line.split_once(':')
+                            && k.eq_ignore_ascii_case("content-length")
+                        {
+                            content_len = v.trim().parse().unwrap_or(0);
+                        }
+                    }
+                    let mut body = body_part.to_string();
+                    while body.len() < content_len {
+                        let Ok(more) = socket.read(&mut buf).await else {
+                            break;
+                        };
+                        if more == 0 {
+                            break;
+                        }
+                        body.push_str(&String::from_utf8_lossy(&buf[..more]));
+                    }
+                    if path.starts_with("/_matrix/client/v3/pushrules/") {
+                        seen_requests_srv.lock().unwrap().push((
+                            method.clone(),
+                            path.clone(),
+                            body.clone(),
+                        ));
+                    }
+                    let (status, resp_body) = if path == "/_matrix/client/versions" {
+                        (
+                            200,
+                            br#"{"versions":["v1.11"],"unstable_features":{"org.matrix.simplified_msc3575":true}}"#
+                                .to_vec(),
+                        )
+                    } else if method == "PUT"
+                        && path.starts_with("/_matrix/client/v3/pushrules/global/override/")
+                    {
+                        if fail_next_put_srv.swap(false, Ordering::SeqCst) {
+                            (
+                                500,
+                                br#"{"errcode":"M_UNKNOWN","error":"temporary failure"}"#.to_vec(),
+                            )
+                        } else {
+                            (200, b"{}".to_vec())
+                        }
+                    } else if path
+                        .starts_with("/_matrix/client/unstable/org.matrix.simplified_msc3575/sync")
+                    {
+                        let n = sync_tick_srv.fetch_add(1, Ordering::SeqCst);
+                        if n == 0 {
+                            let payload = serde_json::json!({
+                                "pos": "p1",
+                                "lists": {
+                                    "direct_messages": { "count": 2, "ops": [] },
+                                    "group_conversations": { "count": 0, "ops": [] }
+                                },
+                                "rooms": {
+                                    room_a_wire.clone(): {
+                                        "name": "Alpha",
+                                        "initial": true,
+                                        "timeline": [],
+                                        "required_state": [
+                                            { "type": "m.room.create", "state_key": "", "sender": "@a:alkem.io", "origin_server_ts": 1, "event_id": "$c1", "content": { "room_version": "11" } }
+                                        ]
+                                    },
+                                    room_b_wire.clone(): {
+                                        "name": "Beta",
+                                        "initial": true,
+                                        "timeline": [],
+                                        "required_state": [
+                                            { "type": "m.room.create", "state_key": "", "sender": "@a:alkem.io", "origin_server_ts": 1, "event_id": "$c2", "content": { "room_version": "11" } }
+                                        ]
+                                    }
+                                },
+                                "extensions": {
+                                    "account_data": {
+                                        "global": [{
+                                            "type": "m.push_rules",
+                                            "content": {
+                                                "global": {
+                                                    "override": [{
+                                                        "rule_id": room_b_wire.clone(),
+                                                        "default": false,
+                                                        "enabled": true,
+                                                        "actions": [],
+                                                        "conditions": [{
+                                                            "kind": "event_match",
+                                                            "key": "room_id",
+                                                            "pattern": room_b_wire.clone()
+                                                        }]
+                                                    }]
+                                                }
+                                            }
+                                        }]
+                                    }
+                                }
+                            });
+                            (200, serde_json::to_vec(&payload).unwrap())
+                        } else {
+                            tokio::time::sleep(Duration::from_secs(30)).await;
+                            return;
+                        }
+                    } else {
+                        (200, b"{}".to_vec())
+                    };
+                    let header = format!(
+                        "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        resp_body.len()
+                    );
+                    let _ = socket.write_all(header.as_bytes()).await;
+                    let _ = socket.write_all(&resp_body).await;
+                });
+            }
+        });
+
+        let engine = MessengerEngine::new(
+            EngineConfig::new(
+                base.clone(),
+                base.join("/graphql").unwrap(),
+                "alkem.io",
+                dir.path().to_path_buf(),
+                OidcConfig::default(),
+            ),
+            Arc::new(alkemio_auth::InMemorySecureStore::default()),
+        )
+        .unwrap();
+        let mut rx = engine.subscribe();
+        engine
+            .login_with_session(AuthSession {
+                homeserver_url: base.clone(),
+                graphql_url: base.join("/graphql").unwrap(),
+                server_name: "alkem.io".into(),
+                actor_id: me,
+                matrix_user_id: codec.format_user(me),
+                device_id: DeviceId("dev-mute-core".into()),
+                access_token: "tok-core-mute".into(),
+                refresh_token: None,
+                expires_at_unix_secs: None,
+            })
+            .await
+            .unwrap();
+
+        // 1. Live Sliding Sync `m.push_rules` marks room_b muted from server (e.g. client-web).
+        engine.start_sync().await.unwrap();
+        let synced_remote_mute = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Ok(CoreEvent::RoomsUpdated(rooms)) = rx.recv().await
+                    && rooms.iter().any(|r| r.id == room_a && !r.is_muted)
+                    && rooms.iter().any(|r| r.id == room_b && r.is_muted)
+                {
+                    return true;
+                }
+            }
+        })
+        .await
+        .expect("timed out waiting for Sliding Sync m.push_rules mute state");
+        assert!(synced_remote_mute);
+
+        // 2. Failed PUT must return Err and leave SQLite unchanged.
+        assert!(engine.set_room_muted(room_a, true).await.is_err());
+        let rooms = engine
+            .cached_conversations(&ChatFilter::All, false)
+            .unwrap();
+        assert!(!rooms.iter().find(|r| r.id == room_a).unwrap().is_muted);
+
+        // 3. Successful PUT mutes room_a via override push rule and updates SQLite.
+        engine.set_room_muted(room_a, true).await.unwrap();
+        let rooms = engine
+            .cached_conversations(&ChatFilter::All, false)
+            .unwrap();
+        assert!(rooms.iter().find(|r| r.id == room_a).unwrap().is_muted);
+
+        // 4. Unmute sends DELETE and clears SQLite.
+        engine.set_room_muted(room_a, false).await.unwrap();
+        let rooms = engine
+            .cached_conversations(&ChatFilter::All, false)
+            .unwrap();
+        assert!(!rooms.iter().find(|r| r.id == room_a).unwrap().is_muted);
+
+        let reqs = seen_requests.lock().unwrap().clone();
+        assert_eq!(reqs.len(), 3);
+        assert_eq!(reqs[0].0, "PUT");
+        assert_eq!(reqs[1].0, "PUT");
+        assert_eq!(reqs[2].0, "DELETE");
+
+        engine.force_shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn set_room_marked_unread_and_thread_read_receipt_contract() {
+        let dir = tempfile::tempdir().unwrap();
+        let me = ActorId(Uuid::new_v4());
+        let room_a = RoomId(Uuid::new_v4());
+        let main_ev = MessageId(Uuid::new_v4());
+        let thread_reply_ev = MessageId(Uuid::new_v4());
+        let codec = MatrixIdCodec::new("alkem.io").unwrap();
+        let seen = Arc::new(StdMutex::new(Vec::<(String, String, String)>::new()));
+        let seen_srv = seen.clone();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base = Url::parse(&format!("http://{addr}")).unwrap();
+        tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let seen_srv = seen_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 64 * 1024];
+                    let Ok(n) = socket.read(&mut buf).await else {
+                        return;
+                    };
+                    let raw = String::from_utf8_lossy(&buf[..n]);
+                    let Some((head, body_part)) = raw.split_once("\r\n\r\n") else {
+                        return;
+                    };
+                    let mut lines = head.lines();
+                    let req_line = lines.next().unwrap_or("");
+                    let mut parts = req_line.split_whitespace();
+                    let method = parts.next().unwrap_or("").to_string();
+                    let path = parts.next().unwrap_or("").to_string();
+                    let mut content_len: usize = 0;
+                    for line in lines {
+                        if let Some((k, v)) = line.split_once(':')
+                            && k.eq_ignore_ascii_case("content-length")
+                        {
+                            content_len = v.trim().parse().unwrap_or(0);
+                        }
+                    }
+                    let mut body = body_part.to_string();
+                    while body.len() < content_len {
+                        let Ok(more) = socket.read(&mut buf).await else {
+                            break;
+                        };
+                        if more == 0 {
+                            break;
+                        }
+                        body.push_str(&String::from_utf8_lossy(&buf[..more]));
+                    }
+                    seen_srv
+                        .lock()
+                        .unwrap()
+                        .push((method.clone(), path.clone(), body.clone()));
+                    let resp_body = b"{}".to_vec();
+                    let header = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        resp_body.len()
+                    );
+                    let _ = socket.write_all(header.as_bytes()).await;
+                    let _ = socket.write_all(&resp_body).await;
+                });
+            }
+        });
+
+        let engine = MessengerEngine::new(
+            EngineConfig::new(
+                base.clone(),
+                base.join("/graphql").unwrap(),
+                "alkem.io",
+                dir.path().to_path_buf(),
+                OidcConfig::default(),
+            ),
+            Arc::new(alkemio_auth::InMemorySecureStore::default()),
+        )
+        .unwrap();
+        engine
+            .login_with_session(AuthSession {
+                homeserver_url: base.clone(),
+                graphql_url: base.join("/graphql").unwrap(),
+                server_name: "alkem.io".into(),
+                actor_id: me,
+                matrix_user_id: codec.format_user(me),
+                device_id: DeviceId("dev-r1r3".into()),
+                access_token: "tok-r1r3".into(),
+                refresh_token: None,
+                expires_at_unix_secs: None,
+            })
+            .await
+            .unwrap();
+
+        let store = engine.require_store().unwrap();
+        store
+            .upsert_room(&RoomSummary {
+                id: room_a,
+                matrix_room_id: codec.format_room(room_a),
+                kind: RoomKind::Direct,
+                title: "Peer".into(),
+                topic: None,
+                avatar_mxc: None,
+                avatar_monogram: "P".into(),
+                avatar_color_index: 0,
+                unread_count: 1,
+                highlight_count: 0,
+                last_message_id: Some(thread_reply_ev),
+                last_message_preview: Some("thread reply".into()),
+                last_message_ts_ms: Some(2_000),
+                typing_actors: vec![],
+                typing_names: vec![],
+                is_pinned: false,
+                is_muted: false,
+                is_archived: false,
+                is_marked_unread: false,
+                draft_text: None,
+                peer_presence: None,
+                fully_read_event_id: None,
+                fully_read_up_to_ts_ms: None,
+                peer_read_event_id: None,
+                peer_read_up_to_ts_ms: None,
+                direct_peer_id: None,
+                is_virtual_contributor: false,
+                active_call_id: None,
+                active_call_participants: vec![],
+                active_call_memberships: vec![],
+                folder_ids: vec![],
+                context: None,
+                capabilities: alkemio_domain::RoomCapabilities::default(),
+            })
+            .unwrap();
+        store
+            .upsert_messages_batch(&[
+                TimelineItem {
+                    id: main_ev,
+                    matrix_event_id: codec.format_event(main_ev),
+                    room_id: room_a,
+                    sender_id: ActorId(Uuid::new_v4()),
+                    sender_name: Some("Peer".into()),
+                    sender_avatar_mxc: None,
+                    sender_avatar_monogram: String::new(),
+                    sender_avatar_color_index: 0,
+                    timestamp_ms: 1_000,
+                    content: MessageContent::Text(MessageBody::plain("root")),
+                    is_edited: false,
+                    reply_to: None,
+                    thread_root_id: None,
+                    thread_summary: None,
+                    reactions: vec![],
+                    send_state: SendState::Sent,
+                    local_echo_id: None,
+                    server_ts_observed: true,
+                },
+                TimelineItem {
+                    id: thread_reply_ev,
+                    matrix_event_id: codec.format_event(thread_reply_ev),
+                    room_id: room_a,
+                    sender_id: ActorId(Uuid::new_v4()),
+                    sender_name: Some("Peer".into()),
+                    sender_avatar_mxc: None,
+                    sender_avatar_monogram: String::new(),
+                    sender_avatar_color_index: 0,
+                    timestamp_ms: 2_000,
+                    content: MessageContent::Text(MessageBody::plain("newer thread reply")),
+                    is_edited: false,
+                    reply_to: None,
+                    thread_root_id: Some(main_ev),
+                    thread_summary: None,
+                    reactions: vec![],
+                    send_state: SendState::Sent,
+                    local_echo_id: None,
+                    server_ts_observed: true,
+                },
+            ])
+            .unwrap();
+
+        // R1: thread-scoped receipt posts `{"thread_id": "$main_ev"}` to `/receipt/m.read/$thread_reply_ev`.
+        engine
+            .mark_read(room_a, thread_reply_ev, false, Some(main_ev))
+            .await
+            .unwrap();
+
+        // R3: set_room_marked_unread writes `m.marked_unread` `{"unread": true}` and updates SQLite.
+        engine.set_room_marked_unread(room_a, true).await.unwrap();
+        assert!(store.is_room_marked_unread(room_a).unwrap());
+
+        // R1 + R3: mark_room_as_read selects the newer thread reply (`thread_reply_ev`) for
+        // unthreaded `/read_markers` AND clears `m.marked_unread` (`{"unread": false}`) on server.
+        assert!(engine.mark_room_as_read(room_a).await.unwrap());
+        assert!(!store.is_room_marked_unread(room_a).unwrap());
+
+        let reqs = seen.lock().unwrap().clone();
+        assert!(
+            reqs.iter().any(|(m, p, b)| m == "POST"
+                && p.contains("/receipt/m.read/")
+                && serde_json::from_str::<serde_json::Value>(b)
+                    .ok()
+                    .and_then(|v| v
+                        .get("thread_id")
+                        .and_then(|s| s.as_str())
+                        .map(String::from))
+                    == Some(codec.format_event(main_ev))),
+            "expected thread-scoped receipt: {reqs:?}"
+        );
+        assert!(
+            reqs.iter().any(|(m, p, b)| m == "POST"
+                && p.ends_with("/read_markers")
+                && serde_json::from_str::<serde_json::Value>(b)
+                    .ok()
+                    .and_then(|v| v.get("m.read").and_then(|s| s.as_str()).map(String::from))
+                    == Some(codec.format_event(thread_reply_ev))),
+            "expected mark_room_as_read to advance unthreaded receipt past newer thread reply: {reqs:?}"
+        );
+        assert!(
+            reqs.iter().any(|(m, p, b)| m == "PUT"
+                && p.ends_with("/account_data/m.marked_unread")
+                && b.contains("\"unread\":true")),
+            "expected PUT m.marked_unread true: {reqs:?}"
+        );
+        assert!(
+            reqs.iter().any(|(m, p, b)| m == "PUT"
+                && p.ends_with("/account_data/m.marked_unread")
+                && b.contains("\"unread\":false")),
+            "expected mark_room_as_read to clear m.marked_unread false: {reqs:?}"
+        );
+
         engine.force_shutdown().await;
     }
 }

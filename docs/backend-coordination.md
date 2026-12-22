@@ -24,7 +24,7 @@
   1. Support an `amsg` APNs transport (e.g., `transport.apns_amsg` or an app-scoped topic config) bound to `amsg`'s Apple bundle ID (`io.alkem.messenger`) so both the main Alkemio app and `amsg` can receive APNs pushes concurrently.
   2. Include structured `room_id` and `event_id` fields in APNs/FCM push data payloads for conversation notifications so tapping a push opens the exact room/message without parsing web URLs.
   3. Confirm Matrix room mute rules (`m.push_rules` / per-room notification settings) suppress `user_conversation_message_direct` / `user_conversation_message_group` push deliveries.
-- **Behavior in `alkemio` until merged:** `/_matrix/client/v3/pushrules/` is currently a stub (`{"global": {}}`) in `server-go` (`internal/adapter/matrixclient/protocol.go:45`), so `alkemio` persists per-room mute locally in `alkemio-store` (`rooms.is_muted`, preserved across Sliding Sync ticks) to suppress local desktop notifications and Dock badge count contribution while remote APNs/FCM mute suppression awaits `#264`.
+- **Behavior in `alkemio`:** Per-room mute syncs cross-device with `client-web` and Element via standard Matrix override push rules (`PUT`/`DELETE /_matrix/client/v3/pushrules/global/override/{roomId}` + `m.push_rules` global account data delivered in Sliding Sync, supported on `server-go` `push_rules.go`). `#264` remains open specifically for multi-app APNs topics, structured push payloads, and remote APNs/FCM mute suppression.
 
 ## 3. Incoming Call Push (`VoIP` APNs + High-Priority FCM) (Needed for M3/M4/M5)
 
@@ -73,9 +73,9 @@
 
 ## 8. Room-Scoped `m.marked_unread` Account Data & Cross-Room Media Reuse (WP-M3b Notes)
 
-- **Room-scoped `m.marked_unread` (MSC2867):**
-  - **Verified against `server-go`:** `internal/adapter/matrixclient/send_account_data.go:89` currently rejects all room-scoped account data (`PathParam(r, "roomId") != ""`) with HTTP `404` (`unknown account data type`), so cross-device `m.marked_unread` sync is not yet supported server-side.
-  - **Behavior in `alkemio` today:** `alkemio-store` persists `rooms.is_marked_unread` locally (preserved across Sliding Sync ticks, included in `ChatFilter::Unread`, and auto-cleared on `mark_read` and conversation reset), mirroring local `rooms.is_muted`. If cross-device mark-unread sync is later desired, a small `server-go` addition supporting `m.marked_unread` room account data can upgrade `set_room_marked_unread` cleanly with zero FFI change.
+- **Room-scoped `m.marked_unread` (Matrix v1.12 / MSC2867):**
+  - **Server status:** Planned in `server-go`'s upcoming read-state PR (`R3`, after performance PRs). Until merged, `internal/adapter/matrixclient/send_account_data.go:89` returns HTTP `404` for room account data.
+  - **Behavior in `alkemio`:** `set_room_marked_unread` issues `PUT /_matrix/client/v3/user/{userId}/rooms/{roomId}/account_data/m.marked_unread` (`{"unread": true|false}`) and Sliding Sync ingests `m.marked_unread` room account data (`extensions.account_data.rooms`) across devices; HTTP `404` falls back cleanly to local SQLite persistence (`rooms.is_marked_unread`) so `amsg` works seamlessly on both current prod and upcoming R3 servers. Reading a manually marked-unread room also clears `m.marked_unread` (`{"unread": false}`).
 - **Cross-room media forwarding (`forward_message`):**
   - **Verified against `server-go`:** `internal/adapter/postgres/matrix_media.go:40-85` (`MatrixMediaForSend`) enforces uploader/room media access checks on send rather than allowing arbitrary cross-room `mxc://` references.
   - **Behavior in `alkemio` today:** `forward_message` for media resolves the attachment from the local LRU `media_cache` (or downloads via authenticated Matrix media fetch if uncached) and stages it through the standard `enqueue_media_message` outbox pipeline (re-uploading cleanly for the target room with full optimistic echo, progress, cancellation, and offline retry).

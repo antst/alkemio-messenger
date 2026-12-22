@@ -1350,9 +1350,11 @@ impl LocalStore {
                         (None, Some(b)) => Some(b),
                         (None, None) => None,
                     };
-                // Local per-room mute and mark-as-unread are owned by `alkemio-store` until
-                // `server-go` supports room-scoped notification/unread account data; preserve them
-                // across Sliding Sync ticks (clearing `is_marked_unread` on reset-fenced ticks).
+                // Preserve `is_muted` when a Sliding Sync tick carries no `m.push_rules` update
+                // (authoritative `m.push_rules` updates reconcile all rooms via
+                // `apply_muted_rooms_from_push_rules`); preserve local `is_marked_unread`
+                // across ticks (clearing it on reset-fenced ticks or cross-device `m.fully_read`
+                // advance below).
                 merged.is_muted = prev.is_muted;
                 merged.is_marked_unread = if is_reset_fenced {
                     false
@@ -3705,8 +3707,8 @@ impl LocalStore {
         Ok(staged_paths)
     }
 
-    /// Updates local per-room mute state atomically across both the `is_muted` column and
-    /// `summary_json` (preserved across Sliding Sync ticks until server-side push rules exist).
+    /// Updates per-room mute state atomically across both the `is_muted` column and
+    /// `summary_json` (synchronized with Matrix `m.push_rules` per-room override rules).
     pub fn set_room_muted(
         &self,
         room_id: RoomId,
@@ -3736,6 +3738,104 @@ impl LocalStore {
         .map_err(sql_err)?;
         tx.commit().map_err(sql_err)?;
         Ok(Some(room))
+    }
+
+    /// Reconciles every cached room's `is_muted` flag against an authoritative `m.push_rules`
+    /// muted-room set delivered over Sliding Sync. Returns `true` if any room changed.
+    pub fn apply_muted_rooms_from_push_rules(
+        &self,
+        muted_rooms: &HashSet<RoomId>,
+    ) -> DomainResult<bool> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction().map_err(sql_err)?;
+        let rows: Vec<(String, String)> = {
+            let mut stmt = tx
+                .prepare("SELECT id, summary_json FROM rooms")
+                .map_err(sql_err)?;
+            let mapped = stmt
+                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+                .map_err(sql_err)?;
+            mapped.collect::<Result<Vec<_>, _>>().map_err(sql_err)?
+        };
+        let ts = now_ms();
+        let mut changed = false;
+        for (room_key, raw) in rows {
+            let Ok(mut room) = serde_json::from_str::<RoomSummary>(&raw) else {
+                continue;
+            };
+            let desired = muted_rooms.contains(&room.id);
+            if room.is_muted != desired {
+                room.is_muted = desired;
+                let updated_json = serde_json::to_string(&room).map_err(ser_err)?;
+                tx.execute(
+                    "UPDATE rooms SET is_muted = ?1, summary_json = ?2, updated_at_ms = ?3 WHERE id = ?4",
+                    params![desired as i64, updated_json, ts, room_key],
+                )
+                .map_err(sql_err)?;
+                changed = true;
+            }
+        }
+        tx.commit().map_err(sql_err)?;
+        Ok(changed)
+    }
+
+    /// Reconciles cached rooms' `is_marked_unread` flags against authoritative Matrix v1.12
+    /// `m.marked_unread` room account data delivered over Sliding Sync. Returns `true` if any
+    /// room changed.
+    pub fn apply_marked_unread_from_sync(
+        &self,
+        updates: &HashMap<RoomId, bool>,
+    ) -> DomainResult<bool> {
+        if updates.is_empty() {
+            return Ok(false);
+        }
+        let mut conn = self.lock()?;
+        let tx = conn.transaction().map_err(sql_err)?;
+        let ts = now_ms();
+        let mut changed = false;
+        for (&room_id, &desired) in updates {
+            let room_key = room_id.0.to_string();
+            let Some(raw) = tx
+                .query_row(
+                    "SELECT summary_json FROM rooms WHERE id = ?1",
+                    params![room_key],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()
+                .map_err(sql_err)?
+            else {
+                continue;
+            };
+            let Ok(mut room) = serde_json::from_str::<RoomSummary>(&raw) else {
+                continue;
+            };
+            if room.is_marked_unread != desired {
+                room.is_marked_unread = desired;
+                let updated_json = serde_json::to_string(&room).map_err(ser_err)?;
+                tx.execute(
+                    "UPDATE rooms SET is_marked_unread = ?1, marked_unread_rev = marked_unread_rev + 1, summary_json = ?2, updated_at_ms = ?3 WHERE id = ?4",
+                    params![desired as i64, updated_json, ts, room_key],
+                )
+                .map_err(sql_err)?;
+                changed = true;
+            }
+        }
+        tx.commit().map_err(sql_err)?;
+        Ok(changed)
+    }
+
+    /// Returns whether `room_id` currently has `is_marked_unread == 1` in SQLite.
+    pub fn is_room_marked_unread(&self, room_id: RoomId) -> DomainResult<bool> {
+        let conn = self.lock_read()?;
+        let flag: Option<i64> = conn
+            .query_row(
+                "SELECT is_marked_unread FROM rooms WHERE id = ?1",
+                params![room_id.0.to_string()],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(sql_err)?;
+        Ok(flag.unwrap_or(0) != 0)
     }
 
     /// Atomically updates `is_pinned` inside a single SQLite transaction without overwriting
@@ -17591,5 +17691,73 @@ mod tests {
             !after_deferred.is_marked_unread,
             "deferred cross-device m.fully_read resolution must clear local is_marked_unread"
         );
+    }
+
+    #[test]
+    fn apply_muted_rooms_from_push_rules_reconciles_all_rooms_and_badge_summary() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = LocalStore::open(dir.path(), 1024 * 1024).unwrap();
+        let room_a = RoomId(Uuid::new_v4());
+        let room_b = RoomId(Uuid::new_v4());
+
+        let summary_a = sample_room(room_a.0, RoomKind::Direct, false, 1_000, 3);
+        let summary_b = sample_room(room_b.0, RoomKind::Group, false, 2_000, 2);
+        store.sync_rooms(&[summary_a, summary_b]).unwrap();
+        assert_eq!(store.badge_summary().unwrap().unread_messages, 5);
+
+        // Remote mute of room_a updates SQLite & excludes room_a from badge_summary.
+        assert!(
+            store
+                .apply_muted_rooms_from_push_rules(&HashSet::from([room_a]))
+                .unwrap()
+        );
+        assert!(
+            !store
+                .apply_muted_rooms_from_push_rules(&HashSet::from([room_a]))
+                .unwrap()
+        );
+        let rooms = store.list_conversations(&ChatFilter::All, false).unwrap();
+        assert!(rooms.iter().find(|r| r.id == room_a).unwrap().is_muted);
+        assert!(!rooms.iter().find(|r| r.id == room_b).unwrap().is_muted);
+        assert_eq!(store.badge_summary().unwrap().unread_messages, 2);
+
+        // Remote unmute of all rooms (empty set) clears is_muted & restores badge_summary.
+        assert!(
+            store
+                .apply_muted_rooms_from_push_rules(&HashSet::new())
+                .unwrap()
+        );
+        let rooms_after = store.list_conversations(&ChatFilter::All, false).unwrap();
+        assert!(!rooms_after.iter().any(|r| r.is_muted));
+        assert_eq!(store.badge_summary().unwrap().unread_messages, 5);
+    }
+
+    #[test]
+    fn apply_marked_unread_from_sync_updates_rooms_and_badge_summary() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = LocalStore::open(dir.path(), 1024 * 1024).unwrap();
+        let room_a = RoomId(Uuid::new_v4());
+        let room_b = RoomId(Uuid::new_v4());
+
+        store
+            .sync_rooms(&[
+                sample_room(room_a.0, RoomKind::Direct, false, 1_000, 0),
+                sample_room(room_b.0, RoomKind::Group, false, 2_000, 0),
+            ])
+            .unwrap();
+        assert_eq!(store.badge_summary().unwrap().unread_chats, 0);
+
+        let mut updates = HashMap::new();
+        updates.insert(room_a, true);
+        assert!(store.apply_marked_unread_from_sync(&updates).unwrap());
+        assert!(!store.apply_marked_unread_from_sync(&updates).unwrap());
+        assert!(store.is_room_marked_unread(room_a).unwrap());
+        assert!(!store.is_room_marked_unread(room_b).unwrap());
+        assert_eq!(store.badge_summary().unwrap().unread_chats, 1);
+
+        updates.insert(room_a, false);
+        assert!(store.apply_marked_unread_from_sync(&updates).unwrap());
+        assert!(!store.is_room_marked_unread(room_a).unwrap());
+        assert_eq!(store.badge_summary().unwrap().unread_chats, 0);
     }
 }
