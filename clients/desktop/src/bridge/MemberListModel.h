@@ -3,6 +3,7 @@
 #include "bridge/BackendTypes.h"
 
 #include <QAbstractListModel>
+#include <QHash>
 #include <QVector>
 
 namespace alkemio::bridge {
@@ -20,6 +21,7 @@ public:
         AvatarColorIndexRole,
         RoleLabelRole,
         IsOnlineRole,
+        PresenceRole,
     };
 
     explicit MemberListModel(QObject *parent = nullptr);
@@ -29,6 +31,7 @@ public:
     QHash<int, QByteArray> roleNames() const override;
 
     void setMembers(const QVector<RoomMemberDto> &members);
+    void updatePresence(const QHash<QString, PresenceState> &presenceByActor);
 
 signals:
     void countChanged();

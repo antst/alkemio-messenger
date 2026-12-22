@@ -81,6 +81,15 @@ enum class PresenceState {
     Offline,
 };
 
+inline QString presenceStateToString(PresenceState state) {
+    switch (state) {
+    case PresenceState::Online: return QStringLiteral("online");
+    case PresenceState::Unavailable: return QStringLiteral("unavailable");
+    case PresenceState::Offline: return QStringLiteral("offline");
+    }
+    return QStringLiteral("offline");
+}
+
 enum class SendState {
     LocalEcho,
     Sent,

@@ -96,6 +96,7 @@ class AlkemioController final : public QObject {
     Q_PROPERTY(int selectedRoomColorIndex READ selectedRoomColorIndex NOTIFY selectedRoomChanged)
     Q_PROPERTY(bool selectedRoomIsGroup READ selectedRoomIsGroup NOTIFY selectedRoomChanged)
     Q_PROPERTY(bool selectedRoomIsOnline READ selectedRoomIsOnline NOTIFY selectedRoomChanged)
+    Q_PROPERTY(QString selectedRoomPresence READ selectedRoomPresence NOTIFY selectedRoomChanged)
     Q_PROPERTY(QString selectedRoomPresenceLabel READ selectedRoomPresenceLabel NOTIFY selectedRoomChanged)
     Q_PROPERTY(bool selectedRoomIsAi READ selectedRoomIsAi NOTIFY selectedRoomChanged)
     Q_PROPERTY(bool selectedRoomIsMuted READ selectedRoomIsMuted NOTIFY selectedRoomChanged)
@@ -245,7 +246,10 @@ public:
     int selectedRoomColorIndex() const;
     bool selectedRoomIsGroup() const;
     bool selectedRoomIsOnline() const;
+    QString selectedRoomPresence() const;
     QString selectedRoomPresenceLabel() const;
+    Q_INVOKABLE QString actorPresence(const QString &actorId) const;
+    const QHash<QString, PresenceState> &actorPresenceMap() const { return m_actorPresenceById; }
     bool selectedRoomIsAi() const;
     bool selectedRoomIsMuted() const;
     bool selectedRoomIsPinned() const;
@@ -473,6 +477,7 @@ signals:
     void sharedContentCountsChanged();
     void sharedContentTabChanged();
     void selectedRoomChanged();
+    void actorPresenceChanged();
     void selectedFolderChanged();
     void composerTextChanged();
     void composerActionChanged();
@@ -495,6 +500,9 @@ private:
     void setAuthState(const QString &state);
     void maybeMarkActiveRoomRead();
     void maybeMarkOpenThreadRead();
+    void refreshCachedActorPresence();
+    void requestActorPresenceRefresh(const QString &actorId);
+    PresenceState effectiveRoomPeerPresence(const RoomSummaryDto &room) const;
     void refreshRoomsAndSelection();
     void refreshFoldersAndBadges();
     void persistLastSelectedFolderId(const QString &folderId);
@@ -562,6 +570,7 @@ private:
     QHash<QString, QString> m_lastMarkedThreadReadByKey;
     QSet<QString> m_threadReadInFlightByKey;
     std::uint64_t m_threadOpenGen = 0;
+    QHash<QString, PresenceState> m_actorPresenceById;
     QString m_selectedNotificationId;
     QString m_dwellNotificationId;
     QTimer m_activityDwellTimer;

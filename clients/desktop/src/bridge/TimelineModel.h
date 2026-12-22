@@ -3,6 +3,7 @@
 #include "bridge/BackendTypes.h"
 
 #include <QAbstractListModel>
+#include <QHash>
 #include <QVector>
 
 namespace alkemio::bridge {
@@ -27,6 +28,8 @@ public:
         SenderAvatarMxcRole,
         SenderAvatarMonogramRole,
         SenderAvatarColorIndexRole,
+        SenderPresenceRole,
+        SenderIsOnlineRole,
         IsSelfRole,
         TimestampMsRole,
         TimeTextRole,
@@ -67,6 +70,7 @@ public:
     QHash<int, QByteArray> roleNames() const override;
 
     void setItems(const QVector<TimelineItemDto> &items, const QString &unreadMarkerMessageId = QString());
+    void updateSenderPresence(const QHash<QString, PresenceState> &presenceByActor);
 
     /// Prepends older history rows while keeping existing rows intact; returns the count inserted.
     int prependItems(const QVector<TimelineItemDto> &olderItems);
@@ -101,6 +105,7 @@ private:
     QString m_unreadMarkerMessageId;
     QVector<TimelineItemDto> m_items;
     QVector<PresentationFlags> m_flags;
+    QHash<QString, PresenceState> m_senderPresenceById;
 };
 
 } // namespace alkemio::bridge

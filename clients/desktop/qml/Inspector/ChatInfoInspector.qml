@@ -613,7 +613,11 @@ Rectangle {
                         monogram: root.appController ? root.appController.selectedRoomMonogram : ""
                         colorIndex: root.appController ? root.appController.selectedRoomColorIndex : 0
                         size: ClarityTokens.avatar_info
-                        online: !root.isGroup && root.appController && root.appController.selectedRoomIsOnline
+                        presence: (!root.isGroup && !root.isAi && root.appController)
+                                  ? (root.appController.selectedRoomPresence !== undefined
+                                     ? root.appController.selectedRoomPresence
+                                     : (root.appController.selectedRoomIsOnline ? "online" : ""))
+                                  : ""
                         ringColor: ClarityTokens.surfaceSidebar
                     }
 
@@ -1020,11 +1024,13 @@ Rectangle {
                         model: root.appController ? root.appController.members : null
 
                         Item {
+                            id: memberRowDelegate
                             required property string displayName
                             required property string avatarMonogram
                             required property int avatarColorIndex
                             required property string roleLabel
                             required property bool isOnline
+                            required property string presence
 
                             Layout.fillWidth: true
                             Layout.preferredHeight: 40
@@ -1034,10 +1040,10 @@ Rectangle {
                                 spacing: ClarityTokens.space_s8
 
                                 ClarityAvatar {
-                                    monogram: avatarMonogram
-                                    colorIndex: avatarColorIndex
+                                    monogram: memberRowDelegate.avatarMonogram
+                                    colorIndex: memberRowDelegate.avatarColorIndex
                                     size: ClarityTokens.avatar_compact
-                                    online: isOnline
+                                    presence: memberRowDelegate.presence
                                     ringColor: ClarityTokens.surfaceSidebar
                                 }
 

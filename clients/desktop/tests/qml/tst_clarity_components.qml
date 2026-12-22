@@ -24,6 +24,7 @@ Item {
         property bool selectedRoomIsGroup: false
         property bool selectedRoomIsAi: false
         property bool selectedRoomIsOnline: true
+        property string selectedRoomPresence: "online"
         property bool selectedRoomIsMuted: false
         property bool selectedRoomIsPinned: false
         property bool selectedRoomIsArchived: false
@@ -109,8 +110,8 @@ Item {
         }
         property bool isConnected: true
         property var members: [
-            { displayName: "Alex Mercer", avatarMonogram: "AM", avatarColorIndex: 0, roleLabel: "Admin", isOnline: true },
-            { displayName: "Maya Lin", avatarMonogram: "ML", avatarColorIndex: 1, roleLabel: "", isOnline: true }
+            { displayName: "Alex Mercer", avatarMonogram: "AM", avatarColorIndex: 0, roleLabel: "Admin", isOnline: true, presence: "online" },
+            { displayName: "Maya Lin", avatarMonogram: "ML", avatarColorIndex: 1, roleLabel: "", isOnline: false, presence: "unavailable" }
         ]
         property QtObject notifications: QtObject {
             property string filter: "all"
@@ -888,6 +889,30 @@ Item {
             avatarSecurityProbe.mxcUri = "mxc://alkem.io/avatar-123"
             compare(avatarSecurityProbe.resolvedSource,
                     "image://alkemio-media/mxc%3A%2F%2Falkem.io%2Favatar-123")
+
+            // Presence dot states: hidden by default, backward-compatible `online: true`,
+            // and full tri-state `"online"` (success), `"unavailable"` (warning), `"offline"` (muted).
+            const dot = findChild(avatarSecurityProbe, "clarityAvatarPresenceDot")
+            verify(dot !== null)
+            avatarSecurityProbe.online = false
+            avatarSecurityProbe.presence = ""
+            compare(dot.visible, false)
+
+            avatarSecurityProbe.online = true
+            compare(dot.visible, true)
+            compare(dot.color.toString(), ClarityTokens.success.toString())
+
+            avatarSecurityProbe.online = false
+            avatarSecurityProbe.presence = "unavailable"
+            compare(dot.visible, true)
+            compare(dot.color.toString(), ClarityTokens.warning.toString())
+
+            avatarSecurityProbe.presence = "offline"
+            compare(dot.visible, true)
+            verify(dot.color.a > 0.4 && dot.color.a < 0.7)
+
+            avatarSecurityProbe.presence = ""
+            compare(dot.visible, false)
         }
 
         function test_slice6_calls_stage_minimized_incoming_and_thread_inspector() {

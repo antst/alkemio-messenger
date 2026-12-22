@@ -190,6 +190,12 @@ public:
     }
     virtual QVector<RoomMemberDto> cachedMembers(const QString &roomId) const = 0;
     virtual void refreshMembers(const QString & /*roomId*/) {}
+    virtual QHash<QString, PresenceState> cachedActorPresence() const { return {}; }
+    virtual void refreshActorPresence(
+        const QString & /*actorId*/,
+        std::function<void(BackendResult<std::optional<PresenceState>>)> cb) {
+        cb(BackendResult<std::optional<PresenceState>>::ok(std::nullopt));
+    }
 
     virtual void createChatFolder(const QString & /*title*/,
                                   const QString & /*iconEmoji*/,
@@ -494,6 +500,7 @@ signals:
     void appPreferencesChanged(const alkemio::bridge::AppPreferencesDto &prefs);
     void timelineUpdated(const QString &roomId);
     void membersUpdated(const QString &roomId);
+    void presenceUpdated();
     void sessionChanged(bool authenticated);
     void loginFailed(BackendError error);
     void callStateChanged(const QString &roomId, bool callActive);

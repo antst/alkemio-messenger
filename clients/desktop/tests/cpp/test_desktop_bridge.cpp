@@ -4298,6 +4298,110 @@ private slots:
         spy->flushNext(/*ok=*/true);
         QCOMPARE(spy->pendingCalls.size(), 0);
     }
+
+    void livePresenceUpdatesActorMapMembersTimelineRoomsAndClearsOnSignOut() {
+        auto backend = std::make_unique<MockAlkemioBackend>(true);
+        auto *mock = backend.get();
+        auto platform = std::make_unique<StubPlatformShim>();
+
+        AlkemioController controller(std::move(backend), std::move(platform));
+        controller.setPersistLayoutEnabled(false);
+        controller.bootstrap();
+
+        // 1. Hydrated on bootstrap from cachedActorPresence()
+        QVERIFY(!controller.actorPresenceMap().isEmpty());
+        QCOMPARE(controller.actorPresence(QStringLiteral("actor-maya")), QStringLiteral("online"));
+
+        // Select group chat containing Maya Lin as both member and message sender
+        controller.selectRoom(QStringLiteral("room-core-team"));
+        QVERIFY(controller.selectedRoomIsGroup());
+        QCOMPARE(controller.selectedRoomPresence(), QString());
+
+        auto findMemberRow = [&](const QString &actorId) {
+            for (int i = 0; i < controller.members()->rowCount(); ++i) {
+                const QModelIndex idx = controller.members()->index(i, 0);
+                if (controller.members()->data(idx, MemberListModel::ActorIdRole).toString() == actorId) {
+                    return i;
+                }
+            }
+            return -1;
+        };
+        auto findTimelineRowForSender = [&](const QString &senderId) {
+            for (int i = 0; i < controller.timeline()->rowCount(); ++i) {
+                const QModelIndex idx = controller.timeline()->index(i, 0);
+                if (controller.timeline()->data(idx, TimelineModel::SenderIdRole).toString() == senderId) {
+                    return i;
+                }
+            }
+            return -1;
+        };
+
+        const int mayaMemberRow = findMemberRow(QStringLiteral("actor-maya"));
+        const int mayaTimelineRow = findTimelineRowForSender(QStringLiteral("actor-maya"));
+        QVERIFY(mayaMemberRow >= 0);
+        QVERIFY(mayaTimelineRow >= 0);
+        QCOMPARE(controller.members()->data(controller.members()->index(mayaMemberRow, 0),
+                                            MemberListModel::PresenceRole).toString(),
+                 QStringLiteral("online"));
+        QCOMPARE(controller.timeline()->data(controller.timeline()->index(mayaTimelineRow, 0),
+                                             TimelineModel::SenderPresenceRole).toString(),
+                 QStringLiteral("online"));
+
+        // 2. Live presenceUpdated flips actor-maya -> Unavailable (Away) in place across
+        //    m_actorPresenceById, MemberListModel (without model reset), TimelineModel, and RoomListModel!
+        QSignalSpy memberResetSpy(controller.members(), &QAbstractItemModel::modelReset);
+        QSignalSpy memberDataSpy(controller.members(), &QAbstractItemModel::dataChanged);
+        QSignalSpy timelineDataSpy(controller.timeline(), &QAbstractItemModel::dataChanged);
+        QSignalSpy presenceSignalSpy(&controller, &AlkemioController::actorPresenceChanged);
+
+        mock->setActorPresenceForTest(QStringLiteral("actor-maya"), PresenceState::Unavailable, /*emitSignal=*/true);
+
+        QCOMPARE(presenceSignalSpy.count(), 1);
+        QCOMPARE(memberResetSpy.count(), 0);
+        QVERIFY(memberDataSpy.count() >= 1);
+        QVERIFY(timelineDataSpy.count() >= 1);
+        QCOMPARE(controller.actorPresence(QStringLiteral("actor-maya")), QStringLiteral("unavailable"));
+        QCOMPARE(controller.members()->data(controller.members()->index(mayaMemberRow, 0),
+                                            MemberListModel::PresenceRole).toString(),
+                 QStringLiteral("unavailable"));
+        QCOMPARE(controller.members()->data(controller.members()->index(mayaMemberRow, 0),
+                                            MemberListModel::IsOnlineRole).toBool(),
+                 false);
+        QCOMPARE(controller.timeline()->data(controller.timeline()->index(mayaTimelineRow, 0),
+                                             TimelineModel::SenderPresenceRole).toString(),
+                 QStringLiteral("unavailable"));
+
+        const int mayaRoomRow = controller.rooms()->indexOfRoom(QStringLiteral("room-maya"));
+        QVERIFY(mayaRoomRow >= 0);
+        QCOMPARE(controller.rooms()->data(controller.rooms()->index(mayaRoomRow, 0),
+                                          RoomListModel::PresenceRole).toString(),
+                 QStringLiteral("unavailable"));
+
+        // 3. Selecting DM room & opening DM inspector calls best-effort refreshActorPresence(actor-maya)
+        //    and reflects Away label + presence string; virtual contributor skips presence dot & refresh.
+        mock->clearRefreshedPresenceActorIds();
+        controller.selectRoom(QStringLiteral("room-maya"));
+        QCOMPARE(controller.selectedRoomPresence(), QStringLiteral("unavailable"));
+        QCOMPARE(controller.selectedRoomPresenceLabel(), QStringLiteral("Away"));
+        controller.setInspectorMode(QStringLiteral("info"));
+        QVERIFY(mock->refreshedPresenceActorIds().contains(QStringLiteral("actor-maya")));
+
+        const int aiRoomRow = controller.rooms()->indexOfRoom(QStringLiteral("room-ai"));
+        if (aiRoomRow >= 0) {
+            QCOMPARE(controller.rooms()->data(controller.rooms()->index(aiRoomRow, 0),
+                                              RoomListModel::PresenceRole).toString(),
+                     QString());
+            QCOMPARE(controller.rooms()->data(controller.rooms()->index(aiRoomRow, 0),
+                                              RoomListModel::IsOnlineRole).toBool(),
+                     false);
+        }
+
+        // 4. Sign out clears m_actorPresenceById and resets TimelineModel sender presence cleanly.
+        controller.signOut();
+        QCOMPARE(controller.authState(), QStringLiteral("signed_out"));
+        QVERIFY(controller.actorPresenceMap().isEmpty());
+        QCOMPARE(controller.actorPresence(QStringLiteral("actor-maya")), QStringLiteral("offline"));
+    }
 };
 
 QTEST_MAIN(DesktopBridgeTest)

@@ -29,6 +29,7 @@ QVariant MemberListModel::data(const QModelIndex &index, int role) const {
         }
         return {};
     case IsOnlineRole: return m.presence == PresenceState::Online;
+    case PresenceRole: return presenceStateToString(m.presence);
     default: return {};
     }
 }
@@ -42,6 +43,7 @@ QHash<int, QByteArray> MemberListModel::roleNames() const {
         {AvatarColorIndexRole, "avatarColorIndex"},
         {RoleLabelRole, "roleLabel"},
         {IsOnlineRole, "isOnline"},
+        {PresenceRole, "presence"},
     };
 }
 
@@ -50,6 +52,18 @@ void MemberListModel::setMembers(const QVector<RoomMemberDto> &members) {
     m_members = members;
     endResetModel();
     emit countChanged();
+}
+
+void MemberListModel::updatePresence(const QHash<QString, PresenceState> &presenceByActor) {
+    for (int i = 0; i < m_members.size(); ++i) {
+        auto &m = m_members[i];
+        const auto it = presenceByActor.constFind(m.actorId);
+        if (it != presenceByActor.cend() && m.presence != it.value()) {
+            m.presence = it.value();
+            const QModelIndex idx = index(i, 0);
+            emit dataChanged(idx, idx, {IsOnlineRole, PresenceRole});
+        }
+    }
 }
 
 } // namespace alkemio::bridge

@@ -845,6 +845,9 @@ void LiveAlkemioBackend::dispatchCoreEvent(const std::shared_ptr<ClientInstance>
     case cb::CppCoreEventKind::ChatFoldersChanged:
         emit chatFoldersChanged();
         break;
+    case cb::CppCoreEventKind::PresenceUpdated:
+        emit presenceUpdated();
+        break;
     case cb::CppCoreEventKind::AppPreferencesChanged:
         emit appPreferencesChanged(mapPreferences(ev.preferences));
         break;
@@ -1617,6 +1620,65 @@ void LiveAlkemioBackend::refreshMembers(const QString &roomId) {
         QMetaObject::invokeMethod(
             self, [self, roomId]() {
                 if (self) emit self->membersUpdated(roomId);
+            },
+            Qt::QueuedConnection);
+    });
+}
+
+QHash<QString, PresenceState> LiveAlkemioBackend::cachedActorPresence() const {
+    std::shared_ptr<ClientInstance> inst;
+    {
+        QMutexLocker locker(&m_clientMutex);
+        inst = m_client;
+    }
+    if (!inst) {
+        return {};
+    }
+    const auto res = inst->client->cached_actor_presence();
+    if (res.error.has_error) {
+        return {};
+    }
+    QHash<QString, PresenceState> out;
+    out.reserve(static_cast<qsizetype>(res.entries.size()));
+    for (const auto &entry : res.entries) {
+        out.insert(toQString(entry.actor_id), mapPresence(entry.presence));
+    }
+    return out;
+}
+
+void LiveAlkemioBackend::refreshActorPresence(
+    const QString &actorId,
+    std::function<void(BackendResult<std::optional<PresenceState>>)> cbFn) {
+    std::shared_ptr<ClientInstance> inst;
+    {
+        QMutexLocker locker(&m_clientMutex);
+        inst = m_client;
+    }
+    if (!inst || actorId.isEmpty()) {
+        cbFn(BackendResult<std::optional<PresenceState>>::ok(std::nullopt));
+        return;
+    }
+    QPointer<LiveAlkemioBackend> self(this);
+    m_workerPool.start([self, inst, actorId, cbFn = std::move(cbFn)]() mutable {
+        const auto res = inst->client->refresh_actor_presence(actorId.toStdString());
+        if (res.error.has_error) {
+            const auto err = mapError(res.error);
+            QMetaObject::invokeMethod(
+                self,
+                [cbFn = std::move(cbFn), err]() {
+                    cbFn(BackendResult<std::optional<PresenceState>>::err(err));
+                },
+                Qt::QueuedConnection);
+            return;
+        }
+        std::optional<PresenceState> state;
+        if (res.has_value) {
+            state = mapPresence(res.value);
+        }
+        QMetaObject::invokeMethod(
+            self,
+            [cbFn = std::move(cbFn), state]() {
+                cbFn(BackendResult<std::optional<PresenceState>>::ok(state));
             },
             Qt::QueuedConnection);
     });

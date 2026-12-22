@@ -44,7 +44,13 @@ QVariant RoomListModel::data(const QModelIndex &index, int role) const {
         }
         return !r.typingActorIds.isEmpty() ? QStringLiteral("typing…") : QString();
     }
-    case IsOnlineRole: return r.kind == RoomKind::Direct && r.peerPresence == PresenceState::Online;
+    case IsOnlineRole:
+        return r.kind == RoomKind::Direct && !r.isAiAssistant && r.peerPresence == PresenceState::Online;
+    case PresenceRole:
+        if (r.kind != RoomKind::Direct || r.isAiAssistant) {
+            return QString();
+        }
+        return presenceStateToString(r.peerPresence);
     case IsAiAssistantRole: return r.isAiAssistant;
     case HasActiveCallRole: return !r.activeCallParticipants.isEmpty();
     case ActiveCallParticipantsRole: return r.activeCallParticipants;
@@ -74,6 +80,7 @@ QHash<int, QByteArray> RoomListModel::roleNames() const {
         {IsTypingRole, "isTyping"},
         {TypingTextRole, "typingText"},
         {IsOnlineRole, "isOnline"},
+        {PresenceRole, "presence"},
         {IsAiAssistantRole, "isAiAssistant"},
         {HasActiveCallRole, "hasActiveCall"},
         {ActiveCallParticipantsRole, "activeCallParticipants"},
@@ -87,6 +94,28 @@ void RoomListModel::setRooms(const QVector<RoomSummaryDto> &rooms) {
         recomputeBadgeSummary();
     }
     rebuildVisible();
+}
+
+void RoomListModel::updatePresence(const QHash<QString, PresenceState> &presenceByActor) {
+    for (auto &r : m_allRooms) {
+        if (r.kind == RoomKind::Direct && !r.isAiAssistant && !r.directPeerId.isEmpty()) {
+            const auto it = presenceByActor.constFind(r.directPeerId);
+            if (it != presenceByActor.cend()) {
+                r.peerPresence = it.value();
+            }
+        }
+    }
+    for (int i = 0; i < m_visibleRooms.size(); ++i) {
+        auto &r = m_visibleRooms[i];
+        if (r.kind == RoomKind::Direct && !r.isAiAssistant && !r.directPeerId.isEmpty()) {
+            const auto it = presenceByActor.constFind(r.directPeerId);
+            if (it != presenceByActor.cend() && r.peerPresence != it.value()) {
+                r.peerPresence = it.value();
+                const QModelIndex idx = index(i, 0);
+                emit dataChanged(idx, idx, {IsOnlineRole, PresenceRole});
+            }
+        }
+    }
 }
 
 void RoomListModel::setAuthoritativeBadgeSummary(BadgeSummary summary) {
