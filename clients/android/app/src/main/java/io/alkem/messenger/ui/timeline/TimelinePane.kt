@@ -129,6 +129,7 @@ import io.alkem.messenger.core.MediaTransferState
 import io.alkem.messenger.core.StagedAttachment
 import io.alkem.messenger.core.displayBodyPlain
 import io.alkem.messenger.core.extractTrailingMentionQuery
+import io.alkem.messenger.core.resolveDirectPeerPresence
 import io.alkem.messenger.design.ClarityAvatar
 import io.alkem.messenger.design.ClarityIcon
 import io.alkem.messenger.design.ClarityIconView
@@ -801,13 +802,7 @@ fun TimelinePane(
                     .fillMaxSize()
                     .then(insetsModifier),
             ) {
-                val headerPeerPresence = if (room.kind == FfiRoomKind.DIRECT && !room.isVirtualContributor) {
-                    room.directPeerId?.let { uiState.actorPresenceById[it] }
-                        ?: room.peerPresence
-                        ?: FfiPresenceState.OFFLINE
-                } else {
-                    null
-                }
+                val headerPeerPresence = resolveDirectPeerPresence(room, uiState.actorPresenceById)
                 TimelineHeader(
                     room = room,
                     avatarPath = room.avatarMxc?.let { uiState.mediaPathCache[it] },
@@ -1568,8 +1563,11 @@ private fun TimelineTurnBlock(
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
                 modifier = Modifier.fillMaxWidth(),
             ) {
-                val senderPresence = if (room.kind == FfiRoomKind.GROUP && !turn.isOwn) {
-                    actorPresenceById[first.senderId] ?: FfiPresenceState.OFFLINE
+                val senderPresence = if (room.kind == FfiRoomKind.GROUP &&
+                    !turn.isOwn &&
+                    !first.senderIsVirtualContributor
+                ) {
+                    actorPresenceById[first.senderId]
                 } else {
                     null
                 }

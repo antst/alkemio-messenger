@@ -63,6 +63,7 @@ import androidx.compose.ui.unit.dp
 import io.alkem.messenger.core.AlkemioUiState
 import io.alkem.messenger.core.InspectorMode
 import io.alkem.messenger.core.displayBodyPlain
+import io.alkem.messenger.core.resolveDirectPeerPresence
 import io.alkem.messenger.design.ClarityAvatar
 import io.alkem.messenger.design.ClarityIcon
 import io.alkem.messenger.design.ClarityIconView
@@ -78,7 +79,6 @@ import io.alkem.messenger.ui.timeline.TIMELINE_KEYBOARD_DISMISS_VELOCITY_DP_PER_
 import io.alkem.messenger.ui.timeline.TimelineUpwardScrollDismissState
 import io.alkem.messenger.ui.timeline.computeTimelineViewportResizeScrollDeltaPx
 import io.alkem.messenger.ui.timeline.openSafeBrowserUrl
-import uniffi.alkemio_ffi.FfiPresenceState
 import uniffi.alkemio_ffi.FfiRoomKind
 import uniffi.alkemio_ffi.FfiRoomSummary
 import uniffi.alkemio_ffi.FfiSharedContentKind
@@ -208,13 +208,7 @@ private fun RoomInfoInspector(
                 verticalArrangement = Arrangement.spacedBy(8.dp),
                 modifier = Modifier.fillMaxWidth(),
             ) {
-                val identityPresence = if (room.kind == FfiRoomKind.DIRECT && !room.isVirtualContributor) {
-                    room.directPeerId?.let { uiState.actorPresenceById[it] }
-                        ?: room.peerPresence
-                        ?: FfiPresenceState.OFFLINE
-                } else {
-                    null
-                }
+                val identityPresence = resolveDirectPeerPresence(room, uiState.actorPresenceById)
                 ClarityAvatar(
                     monogram = room.avatarMonogram,
                     colorIndex = room.avatarColorIndex,
@@ -289,13 +283,10 @@ private fun RoomInfoInspector(
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
                     modifier = Modifier.fillMaxWidth(),
                 ) {
-                    val memberPresence = if (room.kind == FfiRoomKind.DIRECT &&
-                        room.isVirtualContributor &&
-                        member.actorId != uiState.myProfile?.id
-                    ) {
+                    val memberPresence = if (member.isVirtualContributor) {
                         null
                     } else {
-                        uiState.actorPresenceById[member.actorId] ?: member.presence
+                        uiState.actorPresenceById[member.actorId]
                     }
                     ClarityAvatar(
                         monogram = member.avatarMonogram,
@@ -526,8 +517,11 @@ private fun ThreadInspector(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     val isGroupRoom = uiState.selectedRoom?.kind == FfiRoomKind.GROUP
-                    val rootPresence = if (isGroupRoom && root.senderId != uiState.myProfile?.id) {
-                        uiState.actorPresenceById[root.senderId] ?: FfiPresenceState.OFFLINE
+                    val rootPresence = if (isGroupRoom &&
+                        root.senderId != uiState.myProfile?.id &&
+                        !root.senderIsVirtualContributor
+                    ) {
+                        uiState.actorPresenceById[root.senderId]
                     } else {
                         null
                     }
@@ -673,8 +667,11 @@ private fun ThreadInspector(
                         modifier = Modifier.fillMaxWidth(),
                     ) {
                         val isGroupRoom = uiState.selectedRoom?.kind == FfiRoomKind.GROUP
-                        val replyPresence = if (isGroupRoom && reply.senderId != uiState.myProfile?.id) {
-                            uiState.actorPresenceById[reply.senderId] ?: FfiPresenceState.OFFLINE
+                        val replyPresence = if (isGroupRoom &&
+                            reply.senderId != uiState.myProfile?.id &&
+                            !reply.senderIsVirtualContributor
+                        ) {
+                            uiState.actorPresenceById[reply.senderId]
                         } else {
                             null
                         }

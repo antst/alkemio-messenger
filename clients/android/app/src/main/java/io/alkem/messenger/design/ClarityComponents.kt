@@ -18,6 +18,8 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
@@ -98,6 +100,11 @@ fun ClarityAvatar(
                 FfiPresenceState.UNAVAILABLE -> colors.warning
                 FfiPresenceState.OFFLINE -> colors.textTertiary.copy(alpha = 0.55f)
             }
+            val presenceLabel = when (presence) {
+                FfiPresenceState.ONLINE -> ClarityStrings.headerOnline
+                FfiPresenceState.UNAVAILABLE -> ClarityStrings.headerAway
+                FfiPresenceState.OFFLINE -> ClarityStrings.headerOffline
+            }
             val dotSize = when {
                 size >= 48.dp -> 13.dp
                 size >= 34.dp -> 11.dp
@@ -111,7 +118,8 @@ fun ClarityAvatar(
                     .size(dotSize)
                     .clip(CircleShape)
                     .background(dotColor)
-                    .border(borderWidth, presenceBorderColor, CircleShape),
+                    .border(borderWidth, presenceBorderColor, CircleShape)
+                    .semantics { contentDescription = presenceLabel },
             )
         }
     }

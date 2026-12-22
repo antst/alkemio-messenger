@@ -56,6 +56,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import io.alkem.messenger.core.AlkemioUiState
 import io.alkem.messenger.core.FolderEditorTarget
+import io.alkem.messenger.core.resolveDirectPeerPresence
 import io.alkem.messenger.design.ClarityAvatar
 import io.alkem.messenger.design.ClarityColors
 import io.alkem.messenger.design.ClarityCountBadge
@@ -275,13 +276,7 @@ fun ChatListPane(
                     }
 
                     val isSelected = !breakpoint.isCompact && uiState.selectedRoomId == room.id
-                    val dmPresence = if (room.kind == FfiRoomKind.DIRECT && !room.isVirtualContributor) {
-                        room.directPeerId?.let { uiState.actorPresenceById[it] }
-                            ?: room.peerPresence
-                            ?: FfiPresenceState.OFFLINE
-                    } else {
-                        null
-                    }
+                    val dmPresence = resolveDirectPeerPresence(room, uiState.actorPresenceById)
                     SwipeableChatRow(
                         room = room,
                         breakpoint = breakpoint,
