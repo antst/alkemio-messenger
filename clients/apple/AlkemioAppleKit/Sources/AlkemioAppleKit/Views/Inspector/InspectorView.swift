@@ -553,7 +553,7 @@ public struct InspectorView: View {
             : nil
         let displayName = nonEmpty(profile?.displayName) ?? room.title
         let handle = nonEmpty(profile?.handle)
-        let presenceColor = presenceDotColor(for: room.peerPresence)
+        let peerPresence = store.resolvedPeerPresence(for: room)
 
         // Rich Person Hero
         VStack(spacing: ClarityTokens.Space.s8) {
@@ -565,14 +565,13 @@ public struct InspectorView: View {
                     size: ClarityTokens.Avatar.info,
                     store: store
                 )
-                if let presenceColor {
-                    Circle()
-                        .fill(presenceColor)
-                        .frame(width: 14, height: 14)
-                        .overlay(
-                            Circle()
-                                .stroke(ClarityTokens.Colors.surfaceSidebar, lineWidth: 2.5)
-                        )
+                if let peerPresence {
+                    PresenceDotView(
+                        presence: peerPresence,
+                        size: 14,
+                        strokeColor: ClarityTokens.Colors.surfaceSidebar,
+                        strokeWidth: 2.5
+                    )
                 }
             }
 
@@ -593,21 +592,24 @@ public struct InspectorView: View {
                         .foregroundStyle(ClarityTokens.Colors.textSecondary)
                 }
 
-                HStack(spacing: 5) {
-                    if let presenceColor {
-                        Circle()
-                            .fill(presenceColor)
-                            .frame(width: 7, height: 7)
-                    }
-                    Text(presenceStatusLabel(for: room.peerPresence))
-                        .font(ClarityTokens.Typography.caption.font)
-                        .foregroundStyle(
-                            room.peerPresence == .online
-                                ? ClarityTokens.Colors.success
-                                : ClarityTokens.Colors.textSecondary
+                if let peerPresence {
+                    HStack(spacing: 5) {
+                        PresenceDotView(
+                            presence: peerPresence,
+                            size: 7,
+                            strokeColor: .clear,
+                            strokeWidth: 0
                         )
+                        Text(presenceStatusLabel(for: peerPresence))
+                            .font(ClarityTokens.Typography.caption.font)
+                            .foregroundStyle(
+                                peerPresence == .online
+                                    ? ClarityTokens.Colors.success
+                                    : ClarityTokens.Colors.textSecondary
+                            )
+                    }
+                    .padding(.top, 1)
                 }
-                .padding(.top, 1)
             }
         }
         .frame(maxWidth: .infinity)
@@ -990,7 +992,7 @@ public struct InspectorView: View {
         let canModerateThisMember = !isSelf
             && room.kind == .group
             && (room.canManageRoles || (room.canKickBan && member.role != .admin))
-        let dotColor = presenceDotColor(for: member.presence)
+        let memberPresence = store.presence(for: member.actorId) ?? member.presence
 
         return HStack(spacing: ClarityTokens.Space.s8) {
             Button {
@@ -1005,15 +1007,13 @@ public struct InspectorView: View {
                             size: 32,
                             store: store
                         )
-                        if let dotColor {
-                            Circle()
-                                .fill(dotColor)
-                                .frame(width: 9, height: 9)
-                                .overlay(
-                                    Circle()
-                                        .stroke(ClarityTokens.Colors.surfaceSidebar, lineWidth: 1.5)
-                                )
-                        }
+                        PresenceDotView(
+                            presence: memberPresence,
+                            size: 9,
+                            strokeColor: ClarityTokens.Colors.surfaceSidebar,
+                            strokeWidth: 1.5
+                        )
+                        .offset(x: 1, y: 1)
                     }
 
                     Text(member.displayName ?? member.actorId)
@@ -2212,14 +2212,6 @@ public struct InspectorView: View {
             return nil
         }
         return trimmed
-    }
-
-    private func presenceDotColor(for presence: FfiPresenceState?) -> Color? {
-        switch presence {
-        case .online: return ClarityTokens.Colors.success
-        case .unavailable: return ClarityTokens.Colors.warning
-        case .offline, .none: return nil
-        }
     }
 
     private func presenceStatusLabel(for presence: FfiPresenceState?) -> String {

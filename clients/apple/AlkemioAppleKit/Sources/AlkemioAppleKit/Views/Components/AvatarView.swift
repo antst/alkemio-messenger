@@ -103,6 +103,63 @@ public struct AvatarView: View {
     }
 }
 
+/// Unified Clarity presence indicator dot for human DMs, group timeline sender avatars,
+/// and group member lists:
+/// - `.online`: solid `success` green dot with surface cutout stroke
+/// - `.unavailable`: solid `warning` amber dot with surface cutout stroke
+/// - `.offline` / `nil`: subtle low-emphasis muted dot with surface cutout stroke
+/// Callers MUST omit this view for AI virtual contributors (`isVirtualContributor == true`).
+public struct PresenceDotView: View {
+    public let presence: FfiPresenceState?
+    public let size: CGFloat
+    public let strokeColor: Color
+    public let strokeWidth: CGFloat
+
+    public init(
+        presence: FfiPresenceState?,
+        size: CGFloat = 10,
+        strokeColor: Color = ClarityTokens.Colors.surfaceCanvas,
+        strokeWidth: CGFloat = 2
+    ) {
+        self.presence = presence
+        self.size = size
+        self.strokeColor = strokeColor
+        self.strokeWidth = strokeWidth
+    }
+
+    private var fillColor: Color {
+        switch presence {
+        case .online:
+            return ClarityTokens.Colors.success
+        case .unavailable:
+            return ClarityTokens.Colors.warning
+        case .offline, nil:
+            return ClarityTokens.Colors.textTertiary.opacity(0.65)
+        }
+    }
+
+    private var accessibilityText: String {
+        switch presence {
+        case .online: return ClarityStrings.headerOnline
+        case .unavailable: return ClarityStrings.headerAway
+        case .offline, nil: return ClarityStrings.headerOffline
+        }
+    }
+
+    public var body: some View {
+        Circle()
+            .fill(fillColor)
+            .frame(width: size, height: size)
+            .overlay {
+                if strokeWidth > 0 {
+                    Circle()
+                        .strokeBorder(strokeColor, lineWidth: strokeWidth)
+                }
+            }
+            .accessibilityLabel(accessibilityText)
+    }
+}
+
 /// Authenticated `mxc://` media image backed by Rust's Bearer download + LRU disk cache.
 public struct CachedMediaImageView: View {
     public let mxcUri: String

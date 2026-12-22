@@ -672,6 +672,21 @@ private final class MockAlkemioClient: AlkemioClientProtocol, @unchecked Sendabl
         }
         return reactionSenders
     }
+    var cachedPresenceEntries: [FfiActorPresence] = []
+    var refreshedPresenceByActorId: [String: FfiPresenceState] = [:]
+    var refreshPresenceCalls: [String] = []
+
+    func cachedActorPresence() throws -> [FfiActorPresence] {
+        stateLock.withLock { cachedPresenceEntries }
+    }
+
+    func refreshActorPresence(actorUuid: String) async throws -> FfiPresenceState? {
+        stateLock.withLock {
+            refreshPresenceCalls.append(actorUuid)
+            return refreshedPresenceByActorId[actorUuid]
+        }
+    }
+
     func loadHierarchyScope(scopeUuid: String?) throws -> FfiHierarchyScope {
         FfiHierarchyScope(current: nil, breadcrumb: [], directRooms: [], childSubspaces: [], childForums: [])
     }
@@ -16220,6 +16235,133 @@ final class MessengerStoreTests: XCTestCase {
         XCTAssertEqual(reply7Calls.count, 1, "Follow-up send must remain protected in inFlightThreadReadKeys")
 
         await store.signOut()
+    }
+
+    func testLivePresenceUpdatedHydratesActorMapUpdatesRoomMembersWithoutClobberingAndClearsOnSignOut() async throws {
+        let mock = MockAlkemioClient()
+        mock.restoreResult = true
+        var dmRoom = FfiRoomSummary(
+            id: "room-dm-presence",
+            matrixRoomId: "!dm-p:alkem.io",
+            kind: .direct,
+            title: "Elena Vance",
+            topic: nil,
+            avatarMxc: nil,
+            unreadCount: 0,
+            highlightCount: 0,
+            lastMessagePreview: nil,
+            lastMessageTsMs: nil,
+            isPinned: false,
+            isMuted: false,
+            isArchived: false,
+            draftText: nil
+        )
+        dmRoom.directPeerId = "actor-elena"
+        var aiRoom = FfiRoomSummary(
+            id: "room-ai-presence",
+            matrixRoomId: "!ai-p:alkem.io",
+            kind: .direct,
+            title: "Alkemio Assistant",
+            topic: nil,
+            avatarMxc: nil,
+            unreadCount: 0,
+            highlightCount: 0,
+            lastMessagePreview: nil,
+            lastMessageTsMs: nil,
+            isPinned: false,
+            isMuted: false,
+            isArchived: false,
+            draftText: nil
+        )
+        aiRoom.directPeerId = "actor-ai"
+        aiRoom.isVirtualContributor = true
+        let groupRoom = FfiRoomSummary(
+            id: "room-group-presence",
+            matrixRoomId: "!grp-p:alkem.io",
+            kind: .group,
+            title: "Core Team",
+            topic: nil,
+            avatarMxc: nil,
+            unreadCount: 0,
+            highlightCount: 0,
+            lastMessagePreview: nil,
+            lastMessageTsMs: nil,
+            isPinned: false,
+            isMuted: false,
+            isArchived: false,
+            draftText: nil
+        )
+        mock.rooms = [dmRoom, aiRoom, groupRoom]
+        mock.members = [
+            FfiRoomMember(
+                actorId: "actor-elena",
+                matrixUserId: "@actor-elena:alkem.io",
+                displayName: "Elena Vance",
+                avatarMxc: nil,
+                avatarMonogram: "EV",
+                avatarColorIndex: 1,
+                role: .member,
+                presence: .offline
+            ),
+            FfiRoomMember(
+                actorId: "actor-marcus",
+                matrixUserId: "@actor-marcus:alkem.io",
+                displayName: "Marcus Chen",
+                avatarMxc: nil,
+                avatarMonogram: "MC",
+                avatarColorIndex: 2,
+                role: .member,
+                presence: .online
+            ),
+        ]
+        mock.cachedPresenceEntries = [
+            FfiActorPresence(actorId: "actor-elena", presence: .unavailable)
+        ]
+
+        let store = MessengerStore(
+            dataDir: "/tmp/alkemio-live-presence-test-\(UUID().uuidString)",
+            clientFactory: { _, _ in mock }
+        )
+        await store.bootstrap()
+
+        // 1. Initial session hydration populates `actorPresenceById` and resolves human DM vs AI DM.
+        XCTAssertEqual(store.actorPresenceById["actor-elena"], .unavailable)
+        XCTAssertEqual(store.resolvedPeerPresence(for: dmRoom), .unavailable)
+        XCTAssertNil(store.resolvedPeerPresence(for: aiRoom), "AI virtual contributors must never show a presence dot")
+
+        // 2. Load group members: Marcus is `.online` from listMembers, Elena is `.offline`.
+        store.selectRoom(groupRoom.id)
+        await store.loadMembers(for: groupRoom.id)
+        XCTAssertEqual(store.roomMembers.first(where: { $0.actorId == "actor-marcus" })?.presence, .online)
+
+        // 3. `.presenceUpdated` updates Elena to `.online` in `actorPresenceById` AND in open `roomMembers`,
+        //    WITHOUT clobbering Marcus's existing `.online` state to `.offline`.
+        mock.cachedPresenceEntries = [
+            FfiActorPresence(actorId: "actor-elena", presence: .online)
+        ]
+        mock.listener?.onEvent(event: .presenceUpdated)
+        let deadline = Date().addingTimeInterval(1.5)
+        while store.actorPresenceById["actor-elena"] != .online && Date() < deadline {
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+        XCTAssertEqual(store.actorPresenceById["actor-elena"], .online)
+        XCTAssertEqual(store.resolvedPeerPresence(for: dmRoom), .online)
+        XCTAssertEqual(store.roomMembers.first(where: { $0.actorId == "actor-elena" })?.presence, .online)
+        XCTAssertEqual(
+            store.roomMembers.first(where: { $0.actorId == "actor-marcus" })?.presence,
+            .online,
+            "Members absent from cachedActorPresence must NOT be clobbered from .online to .offline"
+        )
+
+        // 4. Single-actor refresh updates presence cleanly.
+        mock.refreshedPresenceByActorId["actor-elena"] = .offline
+        await store.refreshActorPresence(actorId: "actor-elena")
+        XCTAssertEqual(store.actorPresenceById["actor-elena"], .offline)
+        XCTAssertEqual(store.roomMembers.first(where: { $0.actorId == "actor-elena" })?.presence, .offline)
+
+        // 5. Sign out clears `actorPresenceById`.
+        await store.signOut()
+        XCTAssertTrue(store.actorPresenceById.isEmpty)
     }
 }
 

@@ -516,14 +516,14 @@ public struct AdaptiveMessengerShellView: View {
                     size: 52,
                     store: store
                 )
-                if room.kind == .direct, let presence = room.peerPresence, presence != .offline {
-                    Circle()
-                        .fill(presence == .online ? ClarityTokens.Colors.success : ClarityTokens.Colors.warning)
-                        .frame(width: 12, height: 12)
-                        .overlay(
-                            Circle().strokeBorder(ClarityTokens.Colors.surfaceCanvas, lineWidth: 2)
-                        )
-                        .offset(x: 1, y: 1)
+                if let presence = store.resolvedPeerPresence(for: room) {
+                    PresenceDotView(
+                        presence: presence,
+                        size: 12,
+                        strokeColor: ClarityTokens.Colors.surfaceCanvas,
+                        strokeWidth: 2
+                    )
+                    .offset(x: 1, y: 1)
                 }
             }
 
