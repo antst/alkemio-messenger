@@ -4892,11 +4892,35 @@ impl LocalStore {
         Ok(out)
     }
 
+    /// Returns live presence exclusively for actors with a known human `actor_kind`
+    /// (`actor_kind IS NOT NULL` and neither `"virtual_contributor"` nor `"agent"`).
+    /// Known human actors without an active `actor_presence` row default to `Offline`;
+    /// virtual contributors, agents, and unresolved actors are intentionally absent so
+    /// native clients never render premature or spurious presence dots.
     pub fn list_all_actor_presence(&self) -> DomainResult<HashMap<ActorId, PresenceState>> {
         let conn = self.lock_read()?;
-        let all = load_actor_presence_map_on(&conn)?;
-        let mut out = HashMap::with_capacity(all.len());
-        for (raw, state) in all {
+        let mut stmt = conn
+            .prepare_cached(
+                r#"
+                SELECT ap.actor_id, COALESCE(p.presence, 'offline')
+                FROM actor_profiles ap
+                LEFT JOIN actor_presence p ON p.actor_id = ap.actor_id
+                WHERE ap.actor_kind IS NOT NULL
+                  AND LOWER(ap.actor_kind) NOT IN ('virtual_contributor', 'agent')
+                "#,
+            )
+            .map_err(sql_err)?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    presence_from_db(&r.get::<_, String>(1)?),
+                ))
+            })
+            .map_err(sql_err)?;
+        let mut out = HashMap::new();
+        for row in rows {
+            let (raw, state) = row.map_err(sql_err)?;
             if let Ok(uuid) = Uuid::parse_str(&raw) {
                 out.insert(ActorId(uuid), state);
             }
@@ -6661,6 +6685,60 @@ impl LocalStore {
         )
         .map_err(sql_err)?;
         Ok(true)
+    }
+
+    /// Persists a batch of GraphQL `actor_kind` strings in a single SQLite transaction
+    /// while preserving cached `display_name` and `avatar_mxc`. Returns `Ok(true)` iff
+    /// at least one actor's stored `actor_kind` changed.
+    pub fn upsert_actor_kinds(&self, kinds: &HashMap<ActorId, String>) -> DomainResult<bool> {
+        if kinds.is_empty() {
+            return Ok(false);
+        }
+        let mut conn = self.lock()?;
+        let tx = conn.transaction().map_err(sql_err)?;
+        let now = now_ms();
+        let mut changed = false;
+        for (&actor_id, raw_kind) in kinds {
+            let norm = raw_kind.trim();
+            if norm.is_empty() {
+                continue;
+            }
+            let key = actor_id.0.to_string();
+            let existing: Option<Option<String>> = tx
+                .query_row(
+                    "SELECT actor_kind FROM actor_profiles WHERE actor_id = ?1",
+                    params![key],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(sql_err)?;
+            if matches!(existing.as_ref().and_then(|o| o.as_deref()), Some(prev) if prev == norm) {
+                continue;
+            }
+            tx.execute(
+                r#"
+                INSERT INTO actor_profiles (actor_id, display_name, avatar_mxc, actor_kind, updated_at_ms)
+                VALUES (?1, NULL, NULL, ?2, ?3)
+                ON CONFLICT(actor_id) DO UPDATE SET
+                    actor_kind = excluded.actor_kind,
+                    updated_at_ms = excluded.updated_at_ms
+                "#,
+                params![key, norm, now],
+            )
+            .map_err(sql_err)?;
+            changed = true;
+        }
+        tx.commit().map_err(sql_err)?;
+        Ok(changed)
+    }
+
+    /// Returns cached non-NULL GraphQL `actor_kind` values for the requested `actor_ids`.
+    pub fn get_actor_kinds(&self, actor_ids: &[ActorId]) -> DomainResult<HashMap<ActorId, String>> {
+        if actor_ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let conn = self.lock_read()?;
+        load_actor_kinds_for_ids_on(&conn, actor_ids)
     }
 
     /// Returns the cached GraphQL `actor_kind` for `actor_id`, if already resolved.
@@ -8829,16 +8907,60 @@ fn load_actor_presence_map_on(conn: &Connection) -> DomainResult<HashMap<String,
     rows.collect::<Result<HashMap<_, _>, _>>().map_err(sql_err)
 }
 
-fn load_virtual_contributor_ids_on(conn: &Connection) -> DomainResult<HashSet<String>> {
+/// Returns `true` for actor kinds that represent non-human AI / bot accounts whose
+/// presence dots must never be displayed in the UI.
+pub fn is_non_human_actor_kind(kind: &str) -> bool {
+    kind.eq_ignore_ascii_case("virtual_contributor") || kind.eq_ignore_ascii_case("agent")
+}
+
+fn load_actor_kinds_map_on(conn: &Connection) -> DomainResult<HashMap<String, String>> {
     let mut stmt = conn
         .prepare_cached(
-            "SELECT actor_id FROM actor_profiles WHERE actor_kind = 'virtual_contributor'",
+            "SELECT actor_id, actor_kind FROM actor_profiles WHERE actor_kind IS NOT NULL",
         )
         .map_err(sql_err)?;
     let rows = stmt
-        .query_map([], |r| r.get::<_, String>(0))
+        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
         .map_err(sql_err)?;
-    rows.collect::<Result<HashSet<_>, _>>().map_err(sql_err)
+    rows.collect::<Result<HashMap<_, _>, _>>().map_err(sql_err)
+}
+
+fn load_actor_kinds_for_ids_on(
+    conn: &Connection,
+    actor_ids: &[ActorId],
+) -> DomainResult<HashMap<ActorId, String>> {
+    let mut map = HashMap::new();
+    if actor_ids.is_empty() {
+        return Ok(map);
+    }
+    let mut unique_ids: Vec<(ActorId, String)> = Vec::with_capacity(actor_ids.len());
+    let mut seen = HashSet::with_capacity(actor_ids.len());
+    for &actor_id in actor_ids {
+        if seen.insert(actor_id) {
+            unique_ids.push((actor_id, actor_id.0.to_string()));
+        }
+    }
+    for chunk in unique_ids.chunks(200) {
+        let placeholders = vec!["?"; chunk.len()].join(", ");
+        let sql = format!(
+            "SELECT actor_id, actor_kind FROM actor_profiles \
+             WHERE actor_kind IS NOT NULL AND actor_id IN ({placeholders})"
+        );
+        let mut stmt = conn.prepare(&sql).map_err(sql_err)?;
+        let rows = stmt
+            .query_map(
+                rusqlite::params_from_iter(chunk.iter().map(|(_, s)| s.as_str())),
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+            )
+            .map_err(sql_err)?;
+        for row in rows {
+            let (id_str, kind) = row.map_err(sql_err)?;
+            if let Ok(uuid) = Uuid::parse_str(&id_str) {
+                map.insert(ActorId(uuid), kind);
+            }
+        }
+    }
+    Ok(map)
 }
 
 fn load_actor_display_names_for_ids_on(
@@ -8876,7 +8998,7 @@ fn hydrate_room_row_on(
     draft_json: Option<String>,
     folder_map: &HashMap<String, Vec<ChatFolderId>>,
     presence_map: &HashMap<String, PresenceState>,
-    vc_actor_ids: &HashSet<String>,
+    actor_kinds: &HashMap<String, String>,
     actor_names: &HashMap<String, String>,
 ) -> DomainResult<()> {
     if room.avatar_monogram.is_empty() {
@@ -8892,24 +9014,34 @@ fn hydrate_room_row_on(
     }
     if room.kind == RoomKind::Direct {
         if let Some(peer_id) = room.direct_peer_id {
-            let is_vc = vc_actor_ids.contains(&peer_id.0.to_string());
+            let peer_key = peer_id.0.to_string();
+            let peer_kind = actor_kinds.get(&peer_key).map(String::as_str);
+            let is_vc = peer_kind.is_some_and(|k| k.eq_ignore_ascii_case("virtual_contributor"));
             room.is_virtual_contributor = is_vc;
             room.capabilities.can_reset_conversation = is_vc;
+            room.peer_presence = match peer_kind {
+                Some(kind) if !is_non_human_actor_kind(kind) => Some(
+                    presence_map
+                        .get(&peer_key)
+                        .copied()
+                        .unwrap_or(PresenceState::Offline),
+                ),
+                // Virtual contributors, agents, and unresolved actors suppress presence dots
+                // until a human kind is known (eliminating cold-start grey dots on AI DMs).
+                _ => None,
+            };
+        } else {
+            room.is_virtual_contributor = false;
+            room.capabilities.can_reset_conversation = false;
+            room.peer_presence = None;
         }
     } else {
         room.is_virtual_contributor = false;
         room.capabilities.can_reset_conversation = false;
+        room.peer_presence = None;
     }
     let room_key = room.id.0.to_string();
     room.folder_ids = folder_map.get(&room_key).cloned().unwrap_or_default();
-    if room.kind == RoomKind::Direct
-        && let Some(peer_id) = room.direct_peer_id
-    {
-        room.peer_presence = presence_map
-            .get(&peer_id.0.to_string())
-            .copied()
-            .or(room.peer_presence);
-    }
     room.typing_names = room
         .typing_actors
         .iter()
@@ -8921,7 +9053,7 @@ fn hydrate_room_row_on(
 fn load_non_conversation_folder_rooms_on(conn: &Connection) -> DomainResult<Vec<RoomSummary>> {
     let folder_map = load_room_folder_memberships_map_on(conn)?;
     let presence_map = load_actor_presence_map_on(conn)?;
-    let vc_actor_ids = load_virtual_contributor_ids_on(conn)?;
+    let actor_kinds = load_actor_kinds_map_on(conn)?;
     let mut stmt = conn
         .prepare_cached(
             r#"
@@ -8960,7 +9092,7 @@ fn load_non_conversation_folder_rooms_on(conn: &Connection) -> DomainResult<Vec<
             draft_json,
             &folder_map,
             &presence_map,
-            &vc_actor_ids,
+            &actor_kinds,
             &actor_names,
         )?;
         out.push(room);
@@ -8980,7 +9112,7 @@ fn list_conversations_on(
 
     let folder_map = load_room_folder_memberships_map_on(conn)?;
     let presence_map = load_actor_presence_map_on(conn)?;
-    let vc_actor_ids = load_virtual_contributor_ids_on(conn)?;
+    let actor_kinds = load_actor_kinds_map_on(conn)?;
 
     let sql = if custom_folder_id.is_some() {
         // Custom folders lift the `direct`/`group` restriction so Space rooms can be pinned into
@@ -9045,7 +9177,7 @@ fn list_conversations_on(
             draft_json,
             &folder_map,
             &presence_map,
-            &vc_actor_ids,
+            &actor_kinds,
             &actor_names,
         )?;
         let keep = match filter {
@@ -11171,22 +11303,49 @@ fn apply_direct_peer_kind_on(conn: &Connection, room: &mut RoomSummary) -> Domai
     if room.kind != RoomKind::Direct {
         room.is_virtual_contributor = false;
         room.capabilities.can_reset_conversation = false;
+        room.peer_presence = None;
         return Ok(());
     }
     let Some(peer_id) = room.direct_peer_id else {
+        room.is_virtual_contributor = false;
+        room.capabilities.can_reset_conversation = false;
+        room.peer_presence = None;
         return Ok(());
     };
+    let peer_key = peer_id.0.to_string();
     let kind: Option<Option<String>> = conn
         .query_row(
             "SELECT actor_kind FROM actor_profiles WHERE actor_id = ?1",
-            params![peer_id.0.to_string()],
+            params![&peer_key],
             |r| r.get(0),
         )
         .optional()
         .map_err(sql_err)?;
-    let is_vc = matches!(kind.flatten().as_deref(), Some("virtual_contributor"));
+    let peer_kind = kind.flatten();
+    let is_vc = peer_kind
+        .as_deref()
+        .is_some_and(|k| k.eq_ignore_ascii_case("virtual_contributor"));
     room.is_virtual_contributor = is_vc;
     room.capabilities.can_reset_conversation = is_vc;
+    room.peer_presence = match peer_kind.as_deref() {
+        Some(k) if !is_non_human_actor_kind(k) => {
+            let raw_presence: Option<String> = conn
+                .query_row(
+                    "SELECT presence FROM actor_presence WHERE actor_id = ?1",
+                    params![&peer_key],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(sql_err)?;
+            Some(
+                raw_presence
+                    .as_deref()
+                    .map(presence_from_db)
+                    .unwrap_or(PresenceState::Offline),
+            )
+        }
+        _ => None,
+    };
     Ok(())
 }
 
@@ -11432,6 +11591,7 @@ fn hydrate_timeline_items_on(conn: &Connection, items: &mut [TimelineItem]) -> D
         }
     }
     let profiles = load_actor_profiles_on(conn, &actor_ids)?;
+    let actor_kinds = load_actor_kinds_for_ids_on(conn, &actor_ids)?;
 
     for item in items.iter_mut() {
         if let Some(profile) = profiles.get(&item.sender_id) {
@@ -11442,6 +11602,9 @@ fn hydrate_timeline_items_on(conn: &Connection, items: &mut [TimelineItem]) -> D
                 item.sender_avatar_mxc = profile.avatar_mxc.clone();
             }
         }
+        item.sender_is_virtual_contributor = actor_kinds
+            .get(&item.sender_id)
+            .is_some_and(|k| k.eq_ignore_ascii_case("virtual_contributor"));
         let sender_seed = item.sender_id.0.to_string();
         let label = item
             .sender_name
@@ -11604,6 +11767,7 @@ mod tests {
             sender_avatar_mxc: None,
             sender_avatar_monogram: String::new(),
             sender_avatar_color_index: 0,
+            sender_is_virtual_contributor: false,
             timestamp_ms: 1000,
             content: MessageContent::Text(MessageBody {
                 plain: text.into(),
@@ -12077,6 +12241,7 @@ mod tests {
                     sender_avatar_mxc: None,
                     sender_avatar_monogram: String::new(),
                     sender_avatar_color_index: 0,
+                    sender_is_virtual_contributor: false,
                     timestamp_ms: 1000,
                     content: MessageContent::Text(alkemio_domain::MessageBody {
                         plain: "reacted".into(),
@@ -12128,6 +12293,7 @@ mod tests {
                         sender_avatar_mxc: None,
                         sender_avatar_monogram: String::new(),
                         sender_avatar_color_index: 0,
+                        sender_is_virtual_contributor: false,
                         timestamp_ms: 1000,
                         content: MessageContent::Text(alkemio_domain::MessageBody {
                             plain: "reacted 1".into(),
@@ -12461,6 +12627,7 @@ mod tests {
             sender_avatar_mxc: None,
             sender_avatar_monogram: String::new(),
             sender_avatar_color_index: 0,
+            sender_is_virtual_contributor: false,
             timestamp_ms: 1000,
             content: MessageContent::Redacted,
             is_edited: false,
@@ -12568,6 +12735,7 @@ mod tests {
             sender_avatar_mxc: None,
             sender_avatar_monogram: String::new(),
             sender_avatar_color_index: 0,
+            sender_is_virtual_contributor: false,
             timestamp_ms: 5000,
             content: MessageContent::Redacted,
             is_edited: false,
@@ -12665,6 +12833,7 @@ mod tests {
             sender_avatar_mxc: None,
             sender_avatar_monogram: String::new(),
             sender_avatar_color_index: 0,
+            sender_is_virtual_contributor: false,
             timestamp_ms: 3000,
             content: MessageContent::Redacted,
             is_edited: false,
@@ -17938,6 +18107,69 @@ mod tests {
         assert_eq!(fetched.get(&stale_peer), Some(&PresenceState::Offline));
         assert_eq!(fetched.get(&peer_a), Some(&PresenceState::Online));
         assert_eq!(fetched.get(&peer_b), Some(&PresenceState::Unavailable));
-        assert_eq!(store.list_all_actor_presence().unwrap(), fetched);
+        // Unresolved actors (`actor_kind IS NULL`) are excluded from `list_all_actor_presence`
+        // so cold start never flashes premature offline dots on AI virtual contributors.
+        assert!(store.list_all_actor_presence().unwrap().is_empty());
+
+        // Once actor kinds are persisted, known humans appear (including Offline) while
+        // virtual contributors and agents are excluded even if `actor_presence` has Online.
+        let vc_actor = ActorId(Uuid::new_v4());
+        let human_offline = ActorId(Uuid::new_v4());
+        store
+            .upsert_actor_presence(&[(vc_actor, PresenceState::Online)])
+            .unwrap();
+        let mut kinds = HashMap::new();
+        kinds.insert(stale_peer, "user".to_string());
+        kinds.insert(peer_a, "user".to_string());
+        kinds.insert(peer_b, "organization".to_string());
+        kinds.insert(human_offline, "user".to_string());
+        kinds.insert(vc_actor, "virtual_contributor".to_string());
+        assert!(store.upsert_actor_kinds(&kinds).unwrap());
+        assert!(!store.upsert_actor_kinds(&kinds).unwrap());
+
+        let visible = store.list_all_actor_presence().unwrap();
+        assert_eq!(visible.get(&stale_peer), Some(&PresenceState::Offline));
+        assert_eq!(visible.get(&peer_a), Some(&PresenceState::Online));
+        assert_eq!(visible.get(&peer_b), Some(&PresenceState::Unavailable));
+        assert_eq!(visible.get(&human_offline), Some(&PresenceState::Offline));
+        assert!(!visible.contains_key(&vc_actor));
+
+        // Timeline hydration sets `sender_is_virtual_contributor` from `actor_profiles.actor_kind`.
+        let group_id = RoomId(Uuid::new_v4());
+        let mut vc_msg = sample_sent(group_id, MessageId(Uuid::new_v4()), "AI answer");
+        vc_msg.sender_id = vc_actor;
+        let mut human_msg = sample_sent(group_id, MessageId(Uuid::new_v4()), "Human hi");
+        human_msg.sender_id = peer_a;
+        let mut items = vec![vc_msg, human_msg];
+        store.hydrate_timeline_items(&mut items).unwrap();
+        assert!(items[0].sender_is_virtual_contributor);
+        assert!(!items[1].sender_is_virtual_contributor);
+
+        // DM hydration: unknown -> None, VC -> None (even when Online), human -> Some(state).
+        let dm_unknown = RoomId(Uuid::new_v4());
+        let dm_vc = RoomId(Uuid::new_v4());
+        let dm_human = RoomId(Uuid::new_v4());
+        let unknown_peer = ActorId(Uuid::new_v4());
+        let mk_dm = |id: RoomId, peer: ActorId| {
+            let mut r = sample_room(id.0, RoomKind::Direct, false, 1_000, 0);
+            r.direct_peer_id = Some(peer);
+            r.peer_presence = Some(PresenceState::Online);
+            r
+        };
+        store
+            .sync_rooms(&[
+                mk_dm(dm_unknown, unknown_peer),
+                mk_dm(dm_vc, vc_actor),
+                mk_dm(dm_human, peer_a),
+            ])
+            .unwrap();
+        let listed = store.list_conversations(&ChatFilter::All, false).unwrap();
+        let by_id: HashMap<RoomId, RoomSummary> = listed.into_iter().map(|r| (r.id, r)).collect();
+        assert_eq!(by_id[&dm_unknown].peer_presence, None);
+        assert!(!by_id[&dm_unknown].is_virtual_contributor);
+        assert_eq!(by_id[&dm_vc].peer_presence, None);
+        assert!(by_id[&dm_vc].is_virtual_contributor);
+        assert_eq!(by_id[&dm_human].peer_presence, Some(PresenceState::Online));
+        assert!(!by_id[&dm_human].is_virtual_contributor);
     }
 }

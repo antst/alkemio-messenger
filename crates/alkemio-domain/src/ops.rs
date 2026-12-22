@@ -116,6 +116,8 @@ pub struct RoomMember {
     pub avatar_color_index: u8,
     pub role: RoomMemberRole,
     pub presence: crate::PresenceState,
+    #[serde(default)]
+    pub is_virtual_contributor: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

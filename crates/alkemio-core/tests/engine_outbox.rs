@@ -1325,6 +1325,7 @@ async fn reconcile_tracks_backfill_mutations_cascades_redacted_reactions_and_his
             sender_avatar_mxc: None,
             sender_avatar_monogram: String::new(),
             sender_avatar_color_index: 0,
+            sender_is_virtual_contributor: false,
             timestamp_ms: 1000,
             content: MessageContent::Text(MessageBody {
                 plain: "was reacted".into(),
@@ -1357,6 +1358,7 @@ async fn reconcile_tracks_backfill_mutations_cascades_redacted_reactions_and_his
             sender_avatar_mxc: None,
             sender_avatar_monogram: String::new(),
             sender_avatar_color_index: 0,
+            sender_is_virtual_contributor: false,
             timestamp_ms: 1200,
             content: MessageContent::Text(MessageBody {
                 plain: "other user reacted".into(),
@@ -1389,6 +1391,7 @@ async fn reconcile_tracks_backfill_mutations_cascades_redacted_reactions_and_his
             sender_avatar_mxc: None,
             sender_avatar_monogram: String::new(),
             sender_avatar_color_index: 0,
+            sender_is_virtual_contributor: false,
             timestamp_ms: 1500,
             content: MessageContent::Text(MessageBody {
                 plain: "original".into(),
@@ -10628,6 +10631,7 @@ async fn redaction_tombstones_govern_upsert_room_history_apis_and_timeline_event
             sender_avatar_mxc: None,
             sender_avatar_monogram: String::new(),
             sender_avatar_color_index: 0,
+            sender_is_virtual_contributor: false,
             timestamp_ms: 1000,
             content: alkemio_domain::MessageContent::Text(alkemio_domain::MessageBody {
                 plain: "classified".into(),
@@ -10891,6 +10895,7 @@ async fn history_first_redaction_clears_preview_and_preserves_thread_root() {
             sender_avatar_mxc: None,
             sender_avatar_monogram: String::new(),
             sender_avatar_color_index: 0,
+            sender_is_virtual_contributor: false,
             timestamp_ms: 1000,
             content: alkemio_domain::MessageContent::Text(alkemio_domain::MessageBody {
                 plain: "root message".into(),
@@ -10917,6 +10922,7 @@ async fn history_first_redaction_clears_preview_and_preserves_thread_root() {
             sender_avatar_mxc: None,
             sender_avatar_monogram: String::new(),
             sender_avatar_color_index: 0,
+            sender_is_virtual_contributor: false,
             timestamp_ms: 2000,
             content: alkemio_domain::MessageContent::Text(alkemio_domain::MessageBody {
                 plain: "thread reply".into(),
@@ -11186,6 +11192,7 @@ async fn toggle_reaction_works_against_server_go_key_count_aggregates_and_cross_
             sender_avatar_mxc: None,
             sender_avatar_monogram: String::new(),
             sender_avatar_color_index: 0,
+            sender_is_virtual_contributor: false,
             timestamp_ms: 1000,
             content: alkemio_domain::MessageContent::Text(alkemio_domain::MessageBody {
                 plain: "react to me".into(),
@@ -11593,6 +11600,7 @@ async fn catchup_messages_redacted_reaction_clears_my_reaction_ownership_when_ot
             sender_avatar_mxc: None,
             sender_avatar_monogram: String::new(),
             sender_avatar_color_index: 0,
+            sender_is_virtual_contributor: false,
             timestamp_ms: 1000,
             content: alkemio_domain::MessageContent::Text(alkemio_domain::MessageBody {
                 plain: "two people reacted".into(),
@@ -11645,6 +11653,7 @@ async fn catchup_messages_redacted_reaction_clears_my_reaction_ownership_when_ot
             sender_avatar_mxc: None,
             sender_avatar_monogram: String::new(),
             sender_avatar_color_index: 0,
+            sender_is_virtual_contributor: false,
             timestamp_ms: 1000,
             content: alkemio_domain::MessageContent::Text(alkemio_domain::MessageBody {
                 plain: "two people reacted".into(),
@@ -12568,6 +12577,7 @@ async fn cancelled_reaction_toggle_keeps_target_dirty_past_stale_in_flight_recon
             sender_avatar_mxc: None,
             sender_avatar_monogram: String::new(),
             sender_avatar_color_index: 0,
+            sender_is_virtual_contributor: false,
             timestamp_ms: 1000,
             content: alkemio_domain::MessageContent::Text(alkemio_domain::MessageBody {
                 plain: "cancel toggle test".into(),
@@ -12739,6 +12749,7 @@ async fn room_mute_optimistic_mark_read_and_url_preview_ssrf_guard() {
                 sender_avatar_mxc: None,
                 sender_avatar_monogram: String::new(),
                 sender_avatar_color_index: 0,
+                sender_is_virtual_contributor: false,
                 timestamp_ms: 1000,
                 content: alkemio_domain::MessageContent::Text(alkemio_domain::MessageBody {
                     plain: "older msg".into(),
@@ -12763,6 +12774,7 @@ async fn room_mute_optimistic_mark_read_and_url_preview_ssrf_guard() {
                 sender_avatar_mxc: None,
                 sender_avatar_monogram: String::new(),
                 sender_avatar_color_index: 0,
+                sender_is_virtual_contributor: false,
                 timestamp_ms: 2000,
                 content: alkemio_domain::MessageContent::Text(alkemio_domain::MessageBody {
                     plain: "unread msg".into(),
@@ -13263,6 +13275,7 @@ async fn reconcile_causally_resolves_b_to_c_sync_skipping_http_installed_404_mar
                 sender_avatar_mxc: None,
                 sender_avatar_monogram: String::new(),
                 sender_avatar_color_index: 0,
+                sender_is_virtual_contributor: false,
                 timestamp_ms: 2000,
                 content: alkemio_domain::MessageContent::Text(alkemio_domain::MessageBody {
                     plain: "B".into(),
@@ -13287,6 +13300,7 @@ async fn reconcile_causally_resolves_b_to_c_sync_skipping_http_installed_404_mar
                 sender_avatar_mxc: None,
                 sender_avatar_monogram: String::new(),
                 sender_avatar_color_index: 0,
+                sender_is_virtual_contributor: false,
                 timestamp_ms: 6000,
                 content: alkemio_domain::MessageContent::Text(alkemio_domain::MessageBody {
                     plain: "C".into(),
@@ -14476,6 +14490,7 @@ async fn reconcile_applies_messages_redaction_immediately_even_when_event_lookup
         sender_avatar_mxc: None,
         sender_avatar_monogram: String::new(),
         sender_avatar_color_index: 0,
+        sender_is_virtual_contributor: false,
         timestamp_ms: 2000,
         content: alkemio_domain::MessageContent::Text(alkemio_domain::MessageBody {
             plain: "SECRET EDITED BODY".into(),
@@ -14723,6 +14738,7 @@ async fn reconcile_merges_fresh_reactions_and_thread_summary_onto_cached_edited_
         sender_avatar_mxc: None,
         sender_avatar_monogram: String::new(),
         sender_avatar_color_index: 0,
+        sender_is_virtual_contributor: false,
         timestamp_ms: ts,
         content: alkemio_domain::MessageContent::Text(alkemio_domain::MessageBody {
             plain: text.into(),
@@ -17121,6 +17137,7 @@ async fn edit_message_updates_cache_and_list_message_reactions_hydrates_profiles
             sender_avatar_mxc: None,
             sender_avatar_monogram: String::new(),
             sender_avatar_color_index: 0,
+            sender_is_virtual_contributor: false,
             timestamp_ms: 1000,
             content: MessageContent::Text(MessageBody {
                 plain: "original text".into(),
@@ -17981,6 +17998,7 @@ async fn wp_m3_moderation_vc_reset_and_leave_room_update_local_state_and_events(
             sender_avatar_mxc: None,
             sender_avatar_monogram: "AG".into(),
             sender_avatar_color_index: 2,
+            sender_is_virtual_contributor: false,
             timestamp_ms: 2000,
             content: MessageContent::Text(MessageBody {
                 plain: "Ask me anything".into(),
@@ -19055,6 +19073,7 @@ async fn wp_m3b_forward_message_thread_drafts_and_mark_unread() {
             sender_avatar_mxc: None,
             sender_avatar_monogram: "A".into(),
             sender_avatar_color_index: 1,
+            sender_is_virtual_contributor: false,
             timestamp_ms: ts,
             content,
             is_edited: false,
@@ -19416,6 +19435,7 @@ async fn wp_m3b_round1_forward_redacted_mid_download_fenced_mark_read_and_thread
             sender_avatar_mxc: None,
             sender_avatar_monogram: "P".into(),
             sender_avatar_color_index: 0,
+            sender_is_virtual_contributor: false,
             timestamp_ms: 1_000,
             content: alkemio_domain::MessageContent::Image {
                 caption: Some(MessageBody {
@@ -19616,6 +19636,7 @@ async fn wp_m3b_round1_forward_redacted_mid_download_fenced_mark_read_and_thread
             sender_avatar_mxc: None,
             sender_avatar_monogram: "P".into(),
             sender_avatar_color_index: 0,
+            sender_is_virtual_contributor: false,
             timestamp_ms: 2_500,
             content: alkemio_domain::MessageContent::Image {
                 caption: Some(MessageBody {
@@ -19678,6 +19699,7 @@ async fn wp_m3b_round1_forward_redacted_mid_download_fenced_mark_read_and_thread
             sender_avatar_mxc: None,
             sender_avatar_monogram: "P".into(),
             sender_avatar_color_index: 0,
+            sender_is_virtual_contributor: false,
             timestamp_ms: 2_600,
             content: alkemio_domain::MessageContent::Image {
                 caption: None,
@@ -19941,6 +19963,7 @@ async fn wp_m3b_round6_batch_gen_fence_and_authoritative_mark_room_as_read() {
                 sender_avatar_mxc: None,
                 sender_avatar_monogram: "P".into(),
                 sender_avatar_color_index: 0,
+                sender_is_virtual_contributor: false,
                 timestamp_ms: ts,
                 content: alkemio_domain::MessageContent::Text(MessageBody {
                     plain: text.into(),
@@ -20377,6 +20400,7 @@ async fn wp_m3b_round7_mark_room_as_read_clock_skew_pagination_cold_cache_and_re
             sender_avatar_mxc: None,
             sender_avatar_monogram: "P".into(),
             sender_avatar_color_index: 0,
+            sender_is_virtual_contributor: false,
             timestamp_ms: 1_000,
             content: alkemio_domain::MessageContent::Text(MessageBody {
                 plain: "old server msg".into(),
@@ -20422,6 +20446,7 @@ async fn wp_m3b_round7_mark_room_as_read_clock_skew_pagination_cold_cache_and_re
         sender_avatar_mxc: None,
         sender_avatar_monogram: "M".into(),
         sender_avatar_color_index: 0,
+        sender_is_virtual_contributor: false,
         timestamp_ms: 99_999,
         content: alkemio_domain::MessageContent::Text(MessageBody {
             plain: "my outbox msg".into(),
@@ -21139,6 +21164,7 @@ async fn wp_m3b_round9_mark_room_as_read_reset_before_post_and_cancel_during_rea
             sender_avatar_mxc: None,
             sender_avatar_monogram: "P".into(),
             sender_avatar_color_index: 0,
+            sender_is_virtual_contributor: false,
             timestamp_ms: 5_000,
             content: alkemio_domain::MessageContent::Text(MessageBody {
                 plain: "cached server msg".into(),
@@ -22068,6 +22094,7 @@ async fn slice4_send_read_receipts_false_uses_private_read_markers_for_mark_room
         sender_avatar_mxc: None,
         sender_avatar_monogram: "PE".into(),
         sender_avatar_color_index: 0,
+        sender_is_virtual_contributor: false,
         timestamp_ms: 1_000,
         content: MessageContent::Text(MessageBody::plain("hello")),
         is_edited: false,

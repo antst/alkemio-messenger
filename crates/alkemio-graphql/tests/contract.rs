@@ -1353,3 +1353,74 @@ async fn board_image_uses_authenticated_file_route_and_exact_size_tiers() {
     ));
     server.await.unwrap();
 }
+
+#[tokio::test]
+async fn resolve_actor_kinds_batches_users_agents_and_partial_nulls() {
+    let user_id = ActorId(Uuid::new_v4());
+    let vc_id = ActorId(Uuid::new_v4());
+    let assistant_id = ActorId(Uuid::new_v4());
+    let org_id = ActorId(Uuid::new_v4());
+    let missing_id = ActorId(Uuid::new_v4());
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = Url::parse(&format!(
+        "http://{}/graphql",
+        listener.local_addr().unwrap()
+    ))
+    .unwrap();
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut buf = vec![0u8; 16 * 1024];
+        let n = socket.read(&mut buf).await.unwrap();
+        let req = String::from_utf8_lossy(&buf[..n]);
+        let (_, body) = req.split_once("\r\n\r\n").unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(body).unwrap();
+        let query = parsed["query"].as_str().unwrap();
+        assert!(query.contains("AlkemioResolveActorKinds"));
+        assert!(query.contains("... on Actor { actorType }"));
+        assert!(query.contains("... on Agent { kind }"));
+
+        let resp = serde_json::json!({
+            "data": {
+                "n0": { "__typename": "User", "actorType": "user" },
+                "n1": { "__typename": "Agent", "actorType": "agent", "kind": "VC" },
+                "n2": { "__typename": "Agent", "actorType": "agent", "kind": "ASSISTANT" },
+                "n3": { "__typename": "Organization", "actorType": "organization" },
+                "n4": null
+            },
+            "errors": [{ "message": "not found", "path": ["n4"] }]
+        });
+        let body_bytes = serde_json::to_vec(&resp).unwrap();
+        let header = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body_bytes.len()
+        );
+        socket.write_all(header.as_bytes()).await.unwrap();
+        socket.write_all(&body_bytes).await.unwrap();
+    });
+
+    let client = AlkemioGraphqlClient::new(
+        reqwest::Client::new(),
+        url,
+        Arc::new(StaticToken("fixture-token".into())),
+    );
+    let resolved = client
+        .resolve_actor_kinds(&[user_id, vc_id, assistant_id, org_id, missing_id, user_id])
+        .await
+        .unwrap();
+    assert_eq!(resolved.get(&user_id).map(String::as_str), Some("user"));
+    assert_eq!(
+        resolved.get(&vc_id).map(String::as_str),
+        Some("virtual_contributor")
+    );
+    assert_eq!(
+        resolved.get(&assistant_id).map(String::as_str),
+        Some("agent")
+    );
+    assert_eq!(
+        resolved.get(&org_id).map(String::as_str),
+        Some("organization")
+    );
+    assert!(!resolved.contains_key(&missing_id));
+    server.await.unwrap();
+}

@@ -265,6 +265,7 @@ pub mod ffi {
         pub sender_avatar_mxc: String,
         pub sender_avatar_monogram: String,
         pub sender_avatar_color_index: u8,
+        pub sender_is_virtual_contributor: bool,
         pub timestamp_ms: i64,
         pub body_plain: String,
         pub display_body_plain: String,
@@ -360,6 +361,7 @@ pub mod ffi {
         pub avatar_color_index: u8,
         pub role: CppMemberRole,
         pub presence: CppPresenceState,
+        pub is_virtual_contributor: bool,
     }
 
     #[derive(Debug, Clone)]
@@ -2976,6 +2978,7 @@ fn map_timeline_item(t: TimelineItem) -> ffi::CppTimelineItem {
         sender_avatar_mxc: t.sender_avatar_mxc.unwrap_or_default(),
         sender_avatar_monogram: t.sender_avatar_monogram,
         sender_avatar_color_index: t.sender_avatar_color_index,
+        sender_is_virtual_contributor: t.sender_is_virtual_contributor,
         timestamp_ms: t.timestamp_ms,
         body_plain,
         display_body_plain,
@@ -3059,6 +3062,7 @@ fn map_room_member(m: RoomMember) -> ffi::CppRoomMember {
         avatar_color_index: m.avatar_color_index,
         role: map_member_role(m.role),
         presence: map_presence(m.presence),
+        is_virtual_contributor: m.is_virtual_contributor,
     }
 }
 
@@ -3569,6 +3573,7 @@ pub fn rank_mention_candidates(
                     ffi::CppPresenceState::Unavailable => PresenceState::Unavailable,
                     _ => PresenceState::Offline,
                 },
+                is_virtual_contributor: m.is_virtual_contributor,
             }
         })
         .collect();

@@ -208,6 +208,8 @@ pub struct TimelineItem {
     pub sender_avatar_monogram: String,
     #[serde(default)]
     pub sender_avatar_color_index: u8,
+    #[serde(default)]
+    pub sender_is_virtual_contributor: bool,
     pub timestamp_ms: i64,
     pub content: MessageContent,
     pub is_edited: bool,

@@ -183,6 +183,7 @@ mod tests {
             avatar_color_index: 1,
             role: RoomMemberRole::Member,
             presence: PresenceState::Offline,
+            is_virtual_contributor: false,
         }
     }
 

@@ -243,6 +243,10 @@ pub struct MatrixAdapter {
     /// `set_presence(Unavailable | Offline)` is not silently overwritten back to `online`
     /// on the next poll (per `server-go` `syncPresenceMode` default `"online"`).
     desired_presence: Arc<RwLock<PresenceState>>,
+    /// Cached result of the `GET /_matrix/client/versions` MSC4559 probe once an HTTP 200
+    /// response has been observed, avoiding an extra round trip on every reconnect while
+    /// retrying automatically if an earlier probe hit a transient network failure.
+    cached_presence_ext_key: Arc<RwLock<Option<Option<&'static str>>>>,
 }
 
 /// Terminal exit reason of [`MatrixAdapter::run_sliding_sync_loop`].
@@ -348,6 +352,7 @@ impl MatrixAdapter {
             marked_unread_mutation_seq: Arc::new(AtomicU64::new(0)),
             recent_confirmed_marked_unread: Arc::new(AsyncMutex::new(HashMap::new())),
             desired_presence: Arc::new(RwLock::new(PresenceState::Online)),
+            cached_presence_ext_key: Arc::new(RwLock::new(None)),
         }
     }
 
@@ -423,37 +428,46 @@ impl MatrixAdapter {
     }
 
     async fn detect_msc4559_presence_extension(&self) -> Option<&'static str> {
+        if let Some(cached) = *self.cached_presence_ext_key.read().await {
+            return cached;
+        }
         let Ok(url) = self.homeserver_url.join("/_matrix/client/versions") else {
             return None;
         };
-        let resp = self
+        let Ok(resp) = self
             .http
             .client()
             .get(url)
             .timeout(Duration::from_secs(10))
             .send()
             .await
-            .ok()?;
+        else {
+            return None;
+        };
         if !resp.status().is_success() {
             return None;
         }
-        let body: Value = resp.json().await.ok()?;
+        let Ok(body) = resp.json::<Value>().await else {
+            return None;
+        };
         let unstable = body.get("unstable_features").and_then(Value::as_object);
-        if unstable
+        let detected = if unstable
             .and_then(|u| u.get(MSC4559_UNSTABLE_FEATURE))
             .and_then(Value::as_bool)
             == Some(true)
         {
-            return Some(MSC4559_UNSTABLE_EXTENSION);
-        }
-        if unstable
+            Some(MSC4559_UNSTABLE_EXTENSION)
+        } else if unstable
             .and_then(|u| u.get("org.matrix.msc4559"))
             .and_then(Value::as_bool)
             == Some(true)
         {
-            return Some(MSC4559_STABLE_EXTENSION);
-        }
-        None
+            Some(MSC4559_STABLE_EXTENSION)
+        } else {
+            None
+        };
+        *self.cached_presence_ext_key.write().await = Some(detected);
+        detected
     }
 
     async fn ingest_receipt_event(

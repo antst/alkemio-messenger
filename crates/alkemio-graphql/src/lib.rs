@@ -513,6 +513,68 @@ impl AlkemioGraphqlClient {
         node.into_domain(actor_id)
     }
 
+    /// Resolves canonical `actor_kind` strings (`"user"`, `"organization"`,
+    /// `"virtual_contributor"`, `"agent"`, or fallback `actorType`) for up to many actors
+    /// in batched GraphQL alias queries (40 per request), allowing partial errors so one
+    /// missing or inaccessible actor never fails the batch.
+    pub async fn resolve_actor_kinds(
+        &self,
+        actor_ids: &[ActorId],
+    ) -> DomainResult<HashMap<ActorId, String>> {
+        if actor_ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let mut unique: Vec<ActorId> = Vec::with_capacity(actor_ids.len());
+        let mut seen: std::collections::HashSet<ActorId> = std::collections::HashSet::new();
+        for &id in actor_ids {
+            if seen.insert(id) {
+                unique.push(id);
+            }
+        }
+
+        let mut out: HashMap<ActorId, String> = HashMap::with_capacity(unique.len());
+        for chunk in unique.chunks(40) {
+            let mut query = String::from("query AlkemioResolveActorKinds(");
+            for idx in 0..chunk.len() {
+                if idx > 0 {
+                    query.push_str(", ");
+                }
+                query.push_str(&format!("$n{idx}: UUID!"));
+            }
+            query.push_str(") {");
+            for idx in 0..chunk.len() {
+                query.push_str(&format!(
+                    " n{idx}: node(id: $n{idx}) {{ __typename ... on Actor {{ actorType }} ... on Agent {{ kind }} }}"
+                ));
+            }
+            query.push_str(" }");
+
+            let mut vars = serde_json::Map::new();
+            for (idx, id) in chunk.iter().enumerate() {
+                vars.insert(format!("n{idx}"), json!(id.0.to_string()));
+            }
+
+            let data: serde_json::Value = self
+                .execute_allow_partial_errors(&query, serde_json::Value::Object(vars))
+                .await?;
+
+            for (idx, &actor_id) in chunk.iter().enumerate() {
+                let key = format!("n{idx}");
+                let Some(node) = data.get(&key).filter(|v| v.is_object()) else {
+                    continue;
+                };
+                let typename = node.get("__typename").and_then(|v| v.as_str());
+                let actor_type = node.get("actorType").and_then(|v| v.as_str());
+                let agent_kind = node.get("kind").and_then(|v| v.as_str());
+                let canonical = classify_wire_actor_kind(typename, actor_type, agent_kind);
+                if !canonical.is_empty() {
+                    out.insert(actor_id, canonical);
+                }
+            }
+        }
+        Ok(out)
+    }
+
     /// Updates an actor profile via `Mutation.updateActor` (ADR-0007) and returns the
     /// refreshed [`ActorProfile`]. Only non-`None` fields in `input` are transmitted.
     pub async fn update_actor_profile(
@@ -1734,4 +1796,34 @@ pub fn build_user_settings_object(
         json!(settings.show_contribution_roles_publicly),
     );
     serde_json::Value::Object(out)
+}
+
+fn classify_wire_actor_kind(
+    typename: Option<&str>,
+    actor_type: Option<&str>,
+    agent_kind: Option<&str>,
+) -> String {
+    let normalized_type = actor_type
+        .or(typename)
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    match typename {
+        Some("User") => "user".to_string(),
+        Some("Organization") => "organization".to_string(),
+        Some("Agent") => match agent_kind {
+            Some("VC") => "virtual_contributor".to_string(),
+            _ => "agent".to_string(),
+        },
+        _ => match normalized_type.as_str() {
+            "user" => "user".to_string(),
+            "organization" => "organization".to_string(),
+            "virtual_contributor" => "virtual_contributor".to_string(),
+            "agent" => match agent_kind {
+                Some("VC") => "virtual_contributor".to_string(),
+                _ => "agent".to_string(),
+            },
+            other => other.to_string(),
+        },
+    }
 }

@@ -128,6 +128,7 @@ pub fn decode_timeline_event(
         sender_avatar_mxc: None,
         sender_avatar_monogram: compute_avatar_monogram(&sender_seed),
         sender_avatar_color_index: compute_avatar_color_index(&sender_seed),
+        sender_is_virtual_contributor: false,
         timestamp_ms: ts_ms,
         content,
         is_edited,

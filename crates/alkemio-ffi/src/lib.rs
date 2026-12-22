@@ -900,6 +900,7 @@ pub fn rank_mention_candidates(
                     FfiPresenceState::Unavailable => PresenceState::Unavailable,
                     FfiPresenceState::Offline => PresenceState::Offline,
                 },
+                is_virtual_contributor: m.is_virtual_contributor,
             }
         })
         .collect();
@@ -1949,6 +1950,8 @@ pub struct FfiTimelineItem {
     pub sender_avatar_mxc: Option<String>,
     pub sender_avatar_monogram: String,
     pub sender_avatar_color_index: u8,
+    #[uniffi(default = false)]
+    pub sender_is_virtual_contributor: bool,
     pub timestamp_ms: i64,
     pub body_plain: String,
     pub body_html: Option<String>,
@@ -2192,6 +2195,7 @@ impl From<TimelineItem> for FfiTimelineItem {
             sender_avatar_mxc: t.sender_avatar_mxc,
             sender_avatar_monogram: t.sender_avatar_monogram,
             sender_avatar_color_index: t.sender_avatar_color_index,
+            sender_is_virtual_contributor: t.sender_is_virtual_contributor,
             timestamp_ms: t.timestamp_ms,
             body_plain,
             body_html,
@@ -2488,6 +2492,8 @@ pub struct FfiRoomMember {
     pub avatar_color_index: u8,
     pub role: FfiMemberRole,
     pub presence: FfiPresenceState,
+    #[uniffi(default = false)]
+    pub is_virtual_contributor: bool,
 }
 
 impl From<RoomMember> for FfiRoomMember {
@@ -2501,6 +2507,7 @@ impl From<RoomMember> for FfiRoomMember {
             avatar_color_index: m.avatar_color_index,
             role: m.role.into(),
             presence: m.presence.into(),
+            is_virtual_contributor: m.is_virtual_contributor,
         }
     }
 }
@@ -4040,6 +4047,7 @@ mod tests {
                 sender_avatar_mxc: None,
                 sender_avatar_monogram: "A".into(),
                 sender_avatar_color_index: 0,
+                sender_is_virtual_contributor: false,
                 timestamp_ms: 1_000,
                 content: MessageContent::Call(CallSummary {
                     call_id: "550e8400-e29b-41d4-a716-446655440000".into(),

@@ -230,6 +230,7 @@ impl<'a> RoomOps<'a> {
                     avatar_color_index,
                     role: RoomMemberRole::from_power_level(level),
                     presence: PresenceState::Offline,
+                    is_virtual_contributor: false,
                 })
             })
             .collect();

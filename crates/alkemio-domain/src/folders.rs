@@ -481,6 +481,7 @@ mod tests {
             sender_avatar_mxc: None,
             sender_avatar_monogram: "A".into(),
             sender_avatar_color_index: 0,
+            sender_is_virtual_contributor: false,
             timestamp_ms: ts,
             content: MessageContent::Text(MessageBody::plain("hi")),
             is_edited: false,

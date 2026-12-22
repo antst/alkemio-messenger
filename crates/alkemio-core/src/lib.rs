@@ -194,6 +194,86 @@ fn canonical_actor_kind(profile: &ActorProfile) -> &str {
     }
 }
 
+/// Resolves unknown GraphQL `actor_kind` values in the background (deduplicated per session
+/// and cancelable by session switch or shutdown) so DM rooms, group member lists, and group
+/// timelines learn which actors are human vs. AI virtual contributors without blocking sync
+/// or flashing premature offline dots on cold start.
+fn spawn_actor_kind_resolution(
+    rt: Arc<ActiveRuntime>,
+    events: CoreEventBus,
+    mut shutdown_rx: watch::Receiver<bool>,
+    actor_ids: Vec<ActorId>,
+    affected_rooms: Vec<RoomId>,
+) {
+    if actor_ids.is_empty() || *rt.cancel_tx.borrow() || *shutdown_rx.borrow() {
+        return;
+    }
+    let mut unique = Vec::with_capacity(actor_ids.len());
+    let mut seen = HashSet::with_capacity(actor_ids.len());
+    for id in actor_ids {
+        if seen.insert(id) {
+            unique.push(id);
+        }
+    }
+    let known = rt.store.get_actor_kinds(&unique).unwrap_or_default();
+    let missing: Vec<ActorId> = {
+        let mut inflight = rt
+            .in_flight_actor_kinds
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut out = Vec::new();
+        for id in unique {
+            if !known.contains_key(&id) && inflight.insert(id) {
+                out.push(id);
+            }
+        }
+        out
+    };
+    if missing.is_empty() {
+        return;
+    }
+
+    tokio::spawn(async move {
+        let mut rt_cancel = rt.cancel_tx.subscribe();
+        let res = tokio::select! {
+            res = rt.graphql.resolve_actor_kinds(&missing) => Some(res),
+            _ = rt_cancel.wait_for(|&c| c) => None,
+            _ = shutdown_rx.wait_for(|&c| c) => None,
+        };
+        {
+            let mut inflight = rt
+                .in_flight_actor_kinds
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            for id in &missing {
+                inflight.remove(id);
+            }
+        }
+        let Some(Ok(resolved)) = res else {
+            return;
+        };
+        if resolved.is_empty() || *rt_cancel.borrow() || *shutdown_rx.borrow() {
+            return;
+        }
+        if rt.store.upsert_actor_kinds(&resolved).unwrap_or(false)
+            && !*rt_cancel.borrow()
+            && !*shutdown_rx.borrow()
+        {
+            if let Ok((reset_epoch, cached)) =
+                rt.store.list_conversations_fenced(&ChatFilter::All, false)
+            {
+                let _ =
+                    events.send_rooms_snapshot(rt.session_epoch, &rt.store, reset_epoch, cached);
+            }
+            let _ = events.send_for_session(rt.session_epoch, CoreEvent::PresenceUpdated);
+            for room_id in affected_rooms {
+                let _ = events
+                    .send_for_session(rt.session_epoch, CoreEvent::TimelineUpdated { room_id });
+            }
+        }
+    });
+}
+
 /// Canonical deployment identity key (`homeserver_url\0graphql_url\0server_name`)
 /// binding account storage and automatic legacy migration to the exact target deployment.
 pub fn deployment_key(homeserver_url: &Url, graphql_url: &Url, server_name: &str) -> String {
@@ -1031,6 +1111,13 @@ struct ActiveRuntime {
     /// Per-room lock serializing `set_room_marked_unread` `PUT .../account_data/m.marked_unread`
     /// requests so rapid toggles on the same room cannot reorder on the server.
     marked_unread_op_locks: Arc<StdMutex<HashMap<RoomId, Arc<Mutex<()>>>>>,
+    /// Monotonic counter bumped whenever Sliding Sync ingests a presence snapshot or delta,
+    /// fencing `refresh_actor_presence` so an older `GET /v3/presence` response never
+    /// overwrites a newer Sliding Sync update.
+    presence_sync_epoch: Arc<AtomicU64>,
+    /// Actors whose GraphQL `actor_kind` lookup is currently in flight for this session,
+    /// preventing duplicate concurrent `resolve_actor_kinds` batches.
+    in_flight_actor_kinds: Arc<StdMutex<HashSet<ActorId>>>,
     #[cfg(test)]
     archive_lock_wait_notify: Arc<StdMutex<Option<Arc<tokio::sync::Notify>>>>,
 }
@@ -2826,6 +2913,8 @@ impl MessengerEngine {
                 archive_op_locks: Arc::new(StdMutex::new(HashMap::new())),
                 mute_op_locks: Arc::new(StdMutex::new(HashMap::new())),
                 marked_unread_op_locks: Arc::new(StdMutex::new(HashMap::new())),
+                presence_sync_epoch: Arc::new(AtomicU64::new(0)),
+                in_flight_actor_kinds: Arc::new(StdMutex::new(HashSet::new())),
                 #[cfg(test)]
                 archive_lock_wait_notify: Arc::new(StdMutex::new(None)),
             });
@@ -3059,6 +3148,8 @@ impl MessengerEngine {
         let store = rt.store.clone();
         let room_reset_lock = rt.room_reset_lock.clone();
         let room_reset_state = rt.room_reset_state.clone();
+        let rt_sync = rt.clone();
+        let shutdown_rx_sync = self.shutdown_tx.subscribe();
         let session_epoch = rt.session_epoch;
         let token_generation = rt.token_generation;
         let reconcile_lock = self.reconcile_lock.clone();
@@ -3315,6 +3406,8 @@ impl MessengerEngine {
             let matrix_cb = matrix.clone();
             let room_reset_lock_cb = room_reset_lock.clone();
             let room_reset_state_cb = room_reset_state.clone();
+            let rt_cb = rt_sync.clone();
+            let shutdown_rx_cb = shutdown_rx_sync.clone();
             let sync_exit = matrix
                 .run_sliding_sync_loop(
                     stop_rx,
@@ -3331,6 +3424,8 @@ impl MessengerEngine {
                         let matrix_inner = matrix_cb.clone();
                         let room_reset_lock_inner = room_reset_lock_cb.clone();
                         let room_reset_state_inner = room_reset_state_cb.clone();
+                        let rt_inner = rt_cb.clone();
+                        let shutdown_rx_inner = shutdown_rx_cb.clone();
                         async move {
                             let chat_folders_changed = if let Some(ref doc) =
                                 batch.chat_folders_account_data
@@ -3489,6 +3584,9 @@ impl MessengerEngine {
                                 }
                             }
                             let presence_changed = if batch.initial_presence_snapshot {
+                                rt_inner
+                                    .presence_sync_epoch
+                                    .fetch_add(1, Ordering::Release);
                                 match store_inner
                                     .reconcile_initial_actor_presence(&batch.presence_updates)
                                 {
@@ -3502,6 +3600,9 @@ impl MessengerEngine {
                                     }
                                 }
                             } else if !batch.presence_updates.is_empty() {
+                                rt_inner
+                                    .presence_sync_epoch
+                                    .fetch_add(1, Ordering::Release);
                                 match store_inner.upsert_actor_presence(&batch.presence_updates) {
                                     Ok(changed) => changed,
                                     Err(err) => {
@@ -3515,6 +3616,19 @@ impl MessengerEngine {
                             } else {
                                 false
                             };
+                            let mut kind_candidates: Vec<ActorId> = batch
+                                .rooms
+                                .iter()
+                                .filter_map(|r| r.direct_peer_id)
+                                .collect();
+                            kind_candidates.push(rt_inner.actor_id);
+                            spawn_actor_kind_resolution(
+                                rt_inner.clone(),
+                                events_inner.clone(),
+                                shutdown_rx_inner.clone(),
+                                kind_candidates,
+                                Vec::new(),
+                            );
                             if let Err(err) =
                                 store_inner.upsert_actor_profiles(&batch.observed_profiles)
                             {
@@ -4697,6 +4811,7 @@ impl MessengerEngine {
             sender_avatar_mxc: None,
             sender_avatar_monogram: compute_avatar_monogram(&sender_seed),
             sender_avatar_color_index: compute_avatar_color_index(&sender_seed),
+            sender_is_virtual_contributor: false,
             timestamp_ms: now,
             content: MessageContent::Text(body.clone()),
             is_edited: false,
@@ -4846,6 +4961,7 @@ impl MessengerEngine {
                     sender_avatar_mxc: None,
                     sender_avatar_monogram: compute_avatar_monogram(&sender_seed),
                     sender_avatar_color_index: compute_avatar_color_index(&sender_seed),
+                    sender_is_virtual_contributor: false,
                     timestamp_ms: now,
                     content: echo_content,
                     is_edited: false,
@@ -5669,6 +5785,14 @@ impl MessengerEngine {
         let _ = self
             .events
             .send_for_session(rt.session_epoch, CoreEvent::TimelineUpdated { room_id });
+        let sender_ids: Vec<ActorId> = page.items.iter().map(|item| item.sender_id).collect();
+        spawn_actor_kind_resolution(
+            rt,
+            self.events.clone(),
+            self.shutdown_tx.subscribe(),
+            sender_ids,
+            vec![room_id],
+        );
         Ok(page)
     }
 
@@ -6472,8 +6596,15 @@ impl MessengerEngine {
         actor_id: ActorId,
     ) -> DomainResult<Option<PresenceState>> {
         let rt = self.require_runtime().await?;
+        if let Some(kind) = rt.store.actor_kind(actor_id)?
+            && alkemio_store::is_non_human_actor_kind(&kind)
+        {
+            return Ok(None);
+        }
+        let before_epoch = rt.presence_sync_epoch.load(Ordering::Acquire);
         let state = rt.matrix.get_presence(actor_id).await?;
         if let Some(presence) = state
+            && rt.presence_sync_epoch.load(Ordering::Acquire) == before_epoch
             && rt
                 .store
                 .upsert_actor_presence(&[(actor_id, presence)])
@@ -6957,11 +7088,16 @@ impl MessengerEngine {
         let rt = self.require_runtime().await?;
         let mut members = rt.matrix.list_members(room_id).await?;
         let actor_ids: Vec<ActorId> = members.iter().map(|m| m.actor_id).collect();
-        if let Ok(presence_map) = rt.store.get_actor_presence(&actor_ids) {
-            for member in &mut members {
-                if let Some(&state) = presence_map.get(&member.actor_id) {
-                    member.presence = state;
-                }
+        let actor_kinds = rt.store.get_actor_kinds(&actor_ids).unwrap_or_default();
+        let presence_map = rt.store.get_actor_presence(&actor_ids).unwrap_or_default();
+        for member in &mut members {
+            let kind = actor_kinds.get(&member.actor_id).map(String::as_str);
+            member.is_virtual_contributor =
+                kind.is_some_and(|k| k.eq_ignore_ascii_case("virtual_contributor"));
+            if kind.is_some_and(|k| !alkemio_store::is_non_human_actor_kind(k))
+                && let Some(&state) = presence_map.get(&member.actor_id)
+            {
+                member.presence = state;
             }
         }
         let observed: Vec<ObservedActorProfile> = members
@@ -6979,6 +7115,13 @@ impl MessengerEngine {
                 .events
                 .send_for_session(rt.session_epoch, CoreEvent::TimelineUpdated { room_id });
         }
+        spawn_actor_kind_resolution(
+            rt,
+            self.events.clone(),
+            self.shutdown_tx.subscribe(),
+            actor_ids,
+            vec![room_id],
+        );
         Ok(members)
     }
 
@@ -7693,12 +7836,17 @@ impl MessengerEngine {
             .upsert_actor_kind(profile.id, kind_str)
             .unwrap_or(false)
             && self.ensure_same_runtime(&rt).await.is_ok()
-            && let Ok((reset_epoch, all)) =
-                rt.store.list_conversations_fenced(&ChatFilter::All, false)
         {
+            if let Ok((reset_epoch, all)) =
+                rt.store.list_conversations_fenced(&ChatFilter::All, false)
+            {
+                let _ =
+                    self.events
+                        .send_rooms_snapshot(rt.session_epoch, &rt.store, reset_epoch, all);
+            }
             let _ = self
                 .events
-                .send_rooms_snapshot(rt.session_epoch, &rt.store, reset_epoch, all);
+                .send_for_session(rt.session_epoch, CoreEvent::PresenceUpdated);
         }
         Ok(profile)
     }
@@ -9920,6 +10068,7 @@ async fn drain_outbox_once(
                         sender_avatar_mxc: None,
                         sender_avatar_monogram: compute_avatar_monogram(&sender_seed),
                         sender_avatar_color_index: compute_avatar_color_index(&sender_seed),
+                        sender_is_virtual_contributor: false,
                         timestamp_ms: now_ms(),
                         content,
                         is_edited: false,
@@ -11996,6 +12145,7 @@ mod tests {
             sender_avatar_mxc: None,
             sender_avatar_monogram: String::new(),
             sender_avatar_color_index: 0,
+            sender_is_virtual_contributor: false,
             timestamp_ms: 1_000,
             content: MessageContent::Redacted,
             is_edited: false,
@@ -12549,6 +12699,7 @@ mod tests {
                     sender_avatar_mxc: None,
                     sender_avatar_monogram: String::new(),
                     sender_avatar_color_index: 0,
+                    sender_is_virtual_contributor: false,
                     timestamp_ms: 1000 + i,
                     content: MessageContent::Text(MessageBody {
                         plain: format!("reply {i}"),
@@ -13221,6 +13372,7 @@ mod tests {
                 sender_avatar_mxc: None,
                 sender_avatar_monogram: "P".into(),
                 sender_avatar_color_index: 0,
+                sender_is_virtual_contributor: false,
                 timestamp_ms: 5_000,
                 content: MessageContent::Text(MessageBody {
                     plain: "cached".into(),
@@ -13502,6 +13654,7 @@ mod tests {
                     sender_avatar_mxc: None,
                     sender_avatar_monogram: "VC".into(),
                     sender_avatar_color_index: 0,
+                    sender_is_virtual_contributor: false,
                     timestamp_ms: 1_000,
                     content: MessageContent::Text(MessageBody {
                         plain: "hello".into(),
@@ -15048,6 +15201,7 @@ mod tests {
             sender_avatar_mxc: None,
             sender_avatar_monogram: "P".into(),
             sender_avatar_color_index: 1,
+            sender_is_virtual_contributor: false,
             timestamp_ms: ts,
             content: MessageContent::Image {
                 caption: None,
@@ -16638,6 +16792,7 @@ mod tests {
                     sender_avatar_mxc: None,
                     sender_avatar_monogram: String::new(),
                     sender_avatar_color_index: 0,
+                    sender_is_virtual_contributor: false,
                     timestamp_ms: 1_000,
                     content: MessageContent::Text(MessageBody::plain("root")),
                     is_edited: false,
@@ -16658,6 +16813,7 @@ mod tests {
                     sender_avatar_mxc: None,
                     sender_avatar_monogram: String::new(),
                     sender_avatar_color_index: 0,
+                    sender_is_virtual_contributor: false,
                     timestamp_ms: 2_000,
                     content: MessageContent::Text(MessageBody::plain("newer thread reply")),
                     is_edited: false,
@@ -16731,13 +16887,19 @@ mod tests {
         let me = ActorId(Uuid::new_v4());
         let peer_a = ActorId(Uuid::new_v4());
         let peer_b = ActorId(Uuid::new_v4());
+        let vc_actor = ActorId(Uuid::new_v4());
         let room_dm = RoomId(Uuid::new_v4());
+        let room_vc_dm = RoomId(Uuid::new_v4());
         let codec = MatrixIdCodec::new("alkem.io").unwrap();
         let me_wire = codec.format_user(me);
         let peer_a_wire = codec.format_user(peer_a);
+        let vc_wire = codec.format_user(vc_actor);
         let room_dm_wire = codec.format_room(room_dm);
+        let room_vc_dm_wire = codec.format_room(room_vc_dm);
         let sync_tick = Arc::new(AtomicU64::new(0));
         let sync_tick_srv = sync_tick.clone();
+        let vc_presence_fetches = Arc::new(AtomicU64::new(0));
+        let vc_presence_fetches_srv = vc_presence_fetches.clone();
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -16749,23 +16911,55 @@ mod tests {
                     break;
                 };
                 let sync_tick_srv = sync_tick_srv.clone();
+                let vc_presence_fetches_srv = vc_presence_fetches_srv.clone();
                 let me_wire = me_wire.clone();
                 let peer_a_wire = peer_a_wire.clone();
+                let vc_wire = vc_wire.clone();
                 let room_dm_wire = room_dm_wire.clone();
+                let room_vc_dm_wire = room_vc_dm_wire.clone();
                 tokio::spawn(async move {
                     let mut buf = vec![0u8; 64 * 1024];
                     let Ok(n) = socket.read(&mut buf).await else {
                         return;
                     };
                     let raw = String::from_utf8_lossy(&buf[..n]);
-                    let Some((head, _)) = raw.split_once("\r\n\r\n") else {
+                    let Some((head, body)) = raw.split_once("\r\n\r\n") else {
                         return;
                     };
                     let req_line = head.lines().next().unwrap_or("");
                     let mut parts = req_line.split_whitespace();
                     let method = parts.next().unwrap_or("").to_string();
                     let path = parts.next().unwrap_or("").to_string();
-                    let (status, resp_body) = if path == "/_matrix/client/versions" {
+                    let (status, resp_body) = if path == "/graphql" {
+                        let parsed: serde_json::Value =
+                            serde_json::from_str(body).unwrap_or_default();
+                        let vars = parsed
+                            .get("variables")
+                            .and_then(|v| v.as_object())
+                            .cloned()
+                            .unwrap_or_default();
+                        let mut data = serde_json::Map::new();
+                        for (k, v) in vars {
+                            let id_str = v.as_str().unwrap_or("");
+                            let node = if id_str == vc_actor.0.to_string() {
+                                serde_json::json!({
+                                    "__typename": "Agent",
+                                    "actorType": "agent",
+                                    "kind": "VC"
+                                })
+                            } else {
+                                serde_json::json!({
+                                    "__typename": "User",
+                                    "actorType": "user"
+                                })
+                            };
+                            data.insert(k, node);
+                        }
+                        (
+                            200,
+                            serde_json::to_vec(&serde_json::json!({ "data": data })).unwrap(),
+                        )
+                    } else if path == "/_matrix/client/versions" {
                         (
                             200,
                             br#"{"versions":["v1.11"],"unstable_features":{"org.matrix.simplified_msc3575":true,"org.continuwuity.presence_v2.msc4559":true}}"#
@@ -16779,7 +16973,7 @@ mod tests {
                             let payload = serde_json::json!({
                                 "pos": "p1",
                                 "lists": {
-                                    "direct_messages": { "count": 1, "ops": [] },
+                                    "direct_messages": { "count": 2, "ops": [] },
                                     "group_conversations": { "count": 0, "ops": [] }
                                 },
                                 "rooms": {
@@ -16793,6 +16987,17 @@ mod tests {
                                         "required_state": [
                                             { "type": "m.room.create", "state_key": "", "sender": me_wire.clone(), "origin_server_ts": 1, "event_id": "$c1", "content": { "room_version": "11" } }
                                         ]
+                                    },
+                                    room_vc_dm_wire.clone(): {
+                                        "name": "AI Helper",
+                                        "initial": true,
+                                        "heroes": [
+                                            { "user_id": vc_wire.clone(), "name": "AI Helper" }
+                                        ],
+                                        "timeline": [],
+                                        "required_state": [
+                                            { "type": "m.room.create", "state_key": "", "sender": me_wire.clone(), "origin_server_ts": 2, "event_id": "$c2", "content": { "room_version": "11" } }
+                                        ]
                                     }
                                 },
                                 "extensions": {
@@ -16801,14 +17006,16 @@ mod tests {
                                             {
                                                 "type": "m.direct",
                                                 "content": {
-                                                    peer_a_wire.clone(): [room_dm_wire.clone()]
+                                                    peer_a_wire.clone(): [room_dm_wire.clone()],
+                                                    vc_wire.clone(): [room_vc_dm_wire.clone()]
                                                 }
                                             }
                                         ]
                                     },
                                     "org.continuwuity.presence_v2.msc4559.presence": {
                                         "user_ids": {
-                                            peer_a_wire.clone(): { "presence": "online" }
+                                            peer_a_wire.clone(): { "presence": "online" },
+                                            vc_wire.clone(): { "presence": "online" }
                                         }
                                     }
                                 }
@@ -16822,7 +17029,8 @@ mod tests {
                         let payload = serde_json::json!({
                             "joined": {
                                 me_wire.clone(): { "display_name": "Me" },
-                                peer_a_wire.clone(): { "display_name": "Alice" }
+                                peer_a_wire.clone(): { "display_name": "Alice" },
+                                vc_wire.clone(): { "display_name": "AI Helper" }
                             }
                         });
                         (200, serde_json::to_vec(&payload).unwrap())
@@ -16833,6 +17041,12 @@ mod tests {
                         && path.contains(&peer_b.0.to_string())
                     {
                         (200, br#"{"presence":"unavailable"}"#.to_vec())
+                    } else if method == "GET"
+                        && path.contains("/_matrix/client/v3/presence/")
+                        && path.contains(&vc_actor.0.to_string())
+                    {
+                        vc_presence_fetches_srv.fetch_add(1, Ordering::SeqCst);
+                        (200, br#"{"presence":"online"}"#.to_vec())
                     } else {
                         (200, b"{}".to_vec())
                     };
@@ -16875,15 +17089,23 @@ mod tests {
 
         engine.start_sync().await.unwrap();
         let mut saw_room_online = false;
+        let mut saw_vc_classified = false;
         let mut saw_presence_event = false;
         tokio::time::timeout(Duration::from_secs(5), async {
-            while !(saw_room_online && saw_presence_event) {
+            while !(saw_room_online && saw_vc_classified && saw_presence_event) {
                 match rx.recv().await {
                     Ok(CoreEvent::RoomsUpdated(rooms)) => {
                         if rooms.iter().any(|r| {
                             r.id == room_dm && r.peer_presence == Some(PresenceState::Online)
                         }) {
                             saw_room_online = true;
+                        }
+                        if rooms.iter().any(|r| {
+                            r.id == room_vc_dm
+                                && r.is_virtual_contributor
+                                && r.peer_presence.is_none()
+                        }) {
+                            saw_vc_classified = true;
                         }
                     }
                     Ok(CoreEvent::PresenceUpdated) => {
@@ -16894,19 +17116,32 @@ mod tests {
             }
         })
         .await
-        .expect("timed out waiting for MSC4559 presence hydration");
+        .expect("timed out waiting for MSC4559 presence + actor_kind hydration");
 
-        // `list_members` must hydrate `peer_a` as Online from `actor_presence` and NEVER
-        // clobber `actor_presence` back to Offline.
+        // `list_members` must hydrate human `peer_a` as Online (never clobbering back to
+        // Offline) and mark `vc_actor` as `is_virtual_contributor == true` with Offline
+        // presence, while `cached_actor_presence` excludes `vc_actor` completely.
         let members = engine.list_members(room_dm).await.unwrap();
         let alice = members.iter().find(|m| m.actor_id == peer_a).unwrap();
         assert_eq!(alice.presence, PresenceState::Online);
-        assert_eq!(
-            engine.cached_actor_presence().unwrap().get(&peer_a),
-            Some(&PresenceState::Online)
-        );
+        assert!(!alice.is_virtual_contributor);
+        let vc_member = members.iter().find(|m| m.actor_id == vc_actor).unwrap();
+        assert!(vc_member.is_virtual_contributor);
+        assert_eq!(vc_member.presence, PresenceState::Offline);
 
-        // On-demand `refresh_actor_presence` uses GET /v3/presence/{userId}/status.
+        let cached = engine.cached_actor_presence().unwrap();
+        assert_eq!(cached.get(&peer_a), Some(&PresenceState::Online));
+        assert!(!cached.contains_key(&vc_actor));
+
+        // `refresh_actor_presence` short-circuits for virtual contributors (zero HTTP fetch).
+        assert_eq!(engine.refresh_actor_presence(vc_actor).await.unwrap(), None);
+        assert_eq!(vc_presence_fetches.load(Ordering::SeqCst), 0);
+
+        // On-demand `refresh_actor_presence` uses GET /v3/presence/{userId}/status for humans.
+        {
+            let rt = engine.require_runtime().await.unwrap();
+            rt.store.upsert_actor_kind(peer_b, "user").unwrap();
+        }
         assert_eq!(
             engine.refresh_actor_presence(peer_b).await.unwrap(),
             Some(PresenceState::Unavailable)
