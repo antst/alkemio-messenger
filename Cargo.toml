@@ -36,8 +36,10 @@ base64 = "0.22"
 cxx = "1.0"
 cxx-build = "1.0"
 futures-util = "0.3"
+http = "1"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 matrix-sdk = { version = "0.18.0", default-features = false, features = ["bundled-sqlite", "markdown"] }
+matrix-sdk-base = { version = "0.18.0", default-features = false }
 rand = "0.9"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
 rusqlite = { version = "0.37", features = ["bundled", "hooks"] }

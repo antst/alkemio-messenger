@@ -212,6 +212,7 @@ pub enum FfiCoreEvent {
         rooms: Vec<FfiRoomSummary>,
     },
     ChatFoldersChanged,
+    PresenceUpdated,
     AppPreferencesChanged {
         preferences: FfiAppPreferences,
     },
@@ -1305,6 +1306,12 @@ pub enum FfiPresenceState {
     Online,
     Unavailable,
     Offline,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiActorPresence {
+    pub actor_id: String,
+    pub presence: FfiPresenceState,
 }
 
 impl From<FfiPresenceState> for PresenceState {
@@ -3382,6 +3389,32 @@ impl AlkemioClient {
         Ok(preview.map(Into::into))
     }
 
+    pub fn cached_actor_presence(&self) -> Result<Vec<FfiActorPresence>, FfiError> {
+        let mut entries: Vec<FfiActorPresence> = self
+            .engine
+            .cached_actor_presence()?
+            .into_iter()
+            .map(|(actor_id, presence)| FfiActorPresence {
+                actor_id: actor_id.0.to_string(),
+                presence: presence.into(),
+            })
+            .collect();
+        entries.sort_by(|a, b| a.actor_id.cmp(&b.actor_id));
+        Ok(entries)
+    }
+
+    pub async fn refresh_actor_presence(
+        &self,
+        actor_uuid: String,
+    ) -> Result<Option<FfiPresenceState>, FfiError> {
+        let actor_id = ActorId(parse_uuid(&actor_uuid, "actor_uuid")?);
+        Ok(self
+            .engine
+            .refresh_actor_presence(actor_id)
+            .await?
+            .map(Into::into))
+    }
+
     pub async fn set_presence(
         &self,
         presence: FfiPresenceState,
@@ -3875,6 +3908,7 @@ fn map_core_event(ev: CoreEvent) -> Option<FfiCoreEvent> {
             rooms: rooms.into_iter().map(Into::into).collect(),
         }),
         CoreEvent::ChatFoldersChanged => Some(FfiCoreEvent::ChatFoldersChanged),
+        CoreEvent::PresenceUpdated => Some(FfiCoreEvent::PresenceUpdated),
         CoreEvent::AppPreferencesChanged(prefs) => Some(FfiCoreEvent::AppPreferencesChanged {
             preferences: prefs.into(),
         }),

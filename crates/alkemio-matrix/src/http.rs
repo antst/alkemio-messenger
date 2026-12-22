@@ -75,6 +75,10 @@ pub async fn fetch_whoami(
 }
 
 impl MatrixHttp {
+    pub fn client(&self) -> &reqwest::Client {
+        &self.http
+    }
+
     pub fn new(http: reqwest::Client, base_url: Url, tokens: Arc<dyn TokenProvider>) -> Self {
         Self {
             http,

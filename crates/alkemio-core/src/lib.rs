@@ -71,6 +71,7 @@ pub enum CoreEvent {
     SyncStatusChanged(SyncStatus),
     RoomsUpdated(Vec<RoomSummary>),
     ChatFoldersChanged,
+    PresenceUpdated,
     DocumentChanged {
         session_id: Uuid,
     },
@@ -3487,6 +3488,33 @@ impl MessengerEngine {
                                     }
                                 }
                             }
+                            let presence_changed = if batch.initial_presence_snapshot {
+                                match store_inner
+                                    .reconcile_initial_actor_presence(&batch.presence_updates)
+                                {
+                                    Ok(changed) => changed,
+                                    Err(err) => {
+                                        warn!(
+                                            error = %err,
+                                            "failed to reconcile initial MSC4559 presence snapshot"
+                                        );
+                                        false
+                                    }
+                                }
+                            } else if !batch.presence_updates.is_empty() {
+                                match store_inner.upsert_actor_presence(&batch.presence_updates) {
+                                    Ok(changed) => changed,
+                                    Err(err) => {
+                                        warn!(
+                                            error = %err,
+                                            "failed to upsert MSC4559 presence updates"
+                                        );
+                                        false
+                                    }
+                                }
+                            } else {
+                                false
+                            };
                             if let Err(err) =
                                 store_inner.upsert_actor_profiles(&batch.observed_profiles)
                             {
@@ -3591,6 +3619,12 @@ impl MessengerEngine {
                                 let _ = events_inner.send_for_session(
                                     session_epoch,
                                     CoreEvent::ChatFoldersChanged,
+                                );
+                            }
+                            if presence_changed {
+                                let _ = events_inner.send_for_session(
+                                    session_epoch,
+                                    CoreEvent::PresenceUpdated,
                                 );
                             }
                             for mut call in batch.incoming_calls {
@@ -6429,13 +6463,58 @@ impl MessengerEngine {
         }
     }
 
+    pub fn cached_actor_presence(&self) -> DomainResult<HashMap<ActorId, PresenceState>> {
+        self.require_store()?.list_all_actor_presence()
+    }
+
+    pub async fn refresh_actor_presence(
+        &self,
+        actor_id: ActorId,
+    ) -> DomainResult<Option<PresenceState>> {
+        let rt = self.require_runtime().await?;
+        let state = rt.matrix.get_presence(actor_id).await?;
+        if let Some(presence) = state
+            && rt
+                .store
+                .upsert_actor_presence(&[(actor_id, presence)])
+                .unwrap_or(false)
+            && self.ensure_same_runtime(&rt).await.is_ok()
+        {
+            if let Ok((reset_epoch, cached)) =
+                rt.store.list_conversations_fenced(&ChatFilter::All, false)
+            {
+                let _ = self.events.send_rooms_snapshot(
+                    rt.session_epoch,
+                    &rt.store,
+                    reset_epoch,
+                    cached,
+                );
+            }
+            let _ = self
+                .events
+                .send_for_session(rt.session_epoch, CoreEvent::PresenceUpdated);
+        }
+        Ok(state)
+    }
+
     pub async fn set_presence(
         &self,
         presence: PresenceState,
         status_msg: Option<&str>,
     ) -> DomainResult<()> {
         let rt = self.require_runtime().await?;
-        rt.matrix.set_presence(presence, status_msg).await
+        rt.matrix.set_presence(presence, status_msg).await?;
+        if rt
+            .store
+            .upsert_actor_presence(&[(rt.matrix.my_actor_id(), presence)])
+            .unwrap_or(false)
+            && self.ensure_same_runtime(&rt).await.is_ok()
+        {
+            let _ = self
+                .events
+                .send_for_session(rt.session_epoch, CoreEvent::PresenceUpdated);
+        }
+        Ok(())
     }
 
     pub async fn search_messages(
@@ -6876,7 +6955,15 @@ impl MessengerEngine {
 
     pub async fn list_members(&self, room_id: RoomId) -> DomainResult<Vec<RoomMember>> {
         let rt = self.require_runtime().await?;
-        let members = rt.matrix.list_members(room_id).await?;
+        let mut members = rt.matrix.list_members(room_id).await?;
+        let actor_ids: Vec<ActorId> = members.iter().map(|m| m.actor_id).collect();
+        if let Ok(presence_map) = rt.store.get_actor_presence(&actor_ids) {
+            for member in &mut members {
+                if let Some(&state) = presence_map.get(&member.actor_id) {
+                    member.presence = state;
+                }
+            }
+        }
         let observed: Vec<ObservedActorProfile> = members
             .iter()
             .map(|m| ObservedActorProfile {
@@ -6885,9 +6972,6 @@ impl MessengerEngine {
                 avatar_mxc: m.avatar_mxc.clone(),
             })
             .collect();
-        let presences: Vec<(ActorId, PresenceState)> =
-            members.iter().map(|m| (m.actor_id, m.presence)).collect();
-        let _ = rt.store.upsert_actor_presence(&presences);
         if rt.store.upsert_actor_profiles(&observed).unwrap_or(false)
             && self.ensure_same_runtime(&rt).await.is_ok()
         {
@@ -16636,6 +16720,200 @@ mod tests {
                 && p.ends_with("/account_data/m.marked_unread")
                 && b.contains("\"unread\":false")),
             "expected mark_room_as_read to clear m.marked_unread false: {reqs:?}"
+        );
+
+        engine.force_shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn msc4559_presence_hydrates_dm_and_members_without_clobbering_offline() {
+        let dir = tempfile::tempdir().unwrap();
+        let me = ActorId(Uuid::new_v4());
+        let peer_a = ActorId(Uuid::new_v4());
+        let peer_b = ActorId(Uuid::new_v4());
+        let room_dm = RoomId(Uuid::new_v4());
+        let codec = MatrixIdCodec::new("alkem.io").unwrap();
+        let me_wire = codec.format_user(me);
+        let peer_a_wire = codec.format_user(peer_a);
+        let room_dm_wire = codec.format_room(room_dm);
+        let sync_tick = Arc::new(AtomicU64::new(0));
+        let sync_tick_srv = sync_tick.clone();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base = Url::parse(&format!("http://{addr}")).unwrap();
+        tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let sync_tick_srv = sync_tick_srv.clone();
+                let me_wire = me_wire.clone();
+                let peer_a_wire = peer_a_wire.clone();
+                let room_dm_wire = room_dm_wire.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 64 * 1024];
+                    let Ok(n) = socket.read(&mut buf).await else {
+                        return;
+                    };
+                    let raw = String::from_utf8_lossy(&buf[..n]);
+                    let Some((head, _)) = raw.split_once("\r\n\r\n") else {
+                        return;
+                    };
+                    let req_line = head.lines().next().unwrap_or("");
+                    let mut parts = req_line.split_whitespace();
+                    let method = parts.next().unwrap_or("").to_string();
+                    let path = parts.next().unwrap_or("").to_string();
+                    let (status, resp_body) = if path == "/_matrix/client/versions" {
+                        (
+                            200,
+                            br#"{"versions":["v1.11"],"unstable_features":{"org.matrix.simplified_msc3575":true,"org.continuwuity.presence_v2.msc4559":true}}"#
+                                .to_vec(),
+                        )
+                    } else if path
+                        .starts_with("/_matrix/client/unstable/org.matrix.simplified_msc3575/sync")
+                    {
+                        let n = sync_tick_srv.fetch_add(1, Ordering::SeqCst);
+                        if n == 0 {
+                            let payload = serde_json::json!({
+                                "pos": "p1",
+                                "lists": {
+                                    "direct_messages": { "count": 1, "ops": [] },
+                                    "group_conversations": { "count": 0, "ops": [] }
+                                },
+                                "rooms": {
+                                    room_dm_wire.clone(): {
+                                        "name": "Alice",
+                                        "initial": true,
+                                        "heroes": [
+                                            { "user_id": peer_a_wire.clone(), "name": "Alice" }
+                                        ],
+                                        "timeline": [],
+                                        "required_state": [
+                                            { "type": "m.room.create", "state_key": "", "sender": me_wire.clone(), "origin_server_ts": 1, "event_id": "$c1", "content": { "room_version": "11" } }
+                                        ]
+                                    }
+                                },
+                                "extensions": {
+                                    "account_data": {
+                                        "global": [
+                                            {
+                                                "type": "m.direct",
+                                                "content": {
+                                                    peer_a_wire.clone(): [room_dm_wire.clone()]
+                                                }
+                                            }
+                                        ]
+                                    },
+                                    "org.continuwuity.presence_v2.msc4559.presence": {
+                                        "user_ids": {
+                                            peer_a_wire.clone(): { "presence": "online" }
+                                        }
+                                    }
+                                }
+                            });
+                            (200, serde_json::to_vec(&payload).unwrap())
+                        } else {
+                            tokio::time::sleep(Duration::from_secs(30)).await;
+                            return;
+                        }
+                    } else if method == "GET" && path.ends_with("/joined_members") {
+                        let payload = serde_json::json!({
+                            "joined": {
+                                me_wire.clone(): { "display_name": "Me" },
+                                peer_a_wire.clone(): { "display_name": "Alice" }
+                            }
+                        });
+                        (200, serde_json::to_vec(&payload).unwrap())
+                    } else if method == "GET" && path.ends_with("/state/m.room.power_levels") {
+                        (200, br#"{"users":{},"users_default":0}"#.to_vec())
+                    } else if method == "GET"
+                        && path.contains("/_matrix/client/v3/presence/")
+                        && path.contains(&peer_b.0.to_string())
+                    {
+                        (200, br#"{"presence":"unavailable"}"#.to_vec())
+                    } else {
+                        (200, b"{}".to_vec())
+                    };
+                    let header = format!(
+                        "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        resp_body.len()
+                    );
+                    let _ = socket.write_all(header.as_bytes()).await;
+                    let _ = socket.write_all(&resp_body).await;
+                });
+            }
+        });
+
+        let engine = MessengerEngine::new(
+            EngineConfig::new(
+                base.clone(),
+                base.join("/graphql").unwrap(),
+                "alkem.io",
+                dir.path().to_path_buf(),
+                OidcConfig::default(),
+            ),
+            Arc::new(alkemio_auth::InMemorySecureStore::default()),
+        )
+        .unwrap();
+        let mut rx = engine.subscribe();
+        engine
+            .login_with_session(AuthSession {
+                homeserver_url: base.clone(),
+                graphql_url: base.join("/graphql").unwrap(),
+                server_name: "alkem.io".into(),
+                actor_id: me,
+                matrix_user_id: codec.format_user(me),
+                device_id: DeviceId("dev-pres-core".into()),
+                access_token: "tok-core-pres".into(),
+                refresh_token: None,
+                expires_at_unix_secs: None,
+            })
+            .await
+            .unwrap();
+
+        engine.start_sync().await.unwrap();
+        let mut saw_room_online = false;
+        let mut saw_presence_event = false;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !(saw_room_online && saw_presence_event) {
+                match rx.recv().await {
+                    Ok(CoreEvent::RoomsUpdated(rooms)) => {
+                        if rooms.iter().any(|r| {
+                            r.id == room_dm && r.peer_presence == Some(PresenceState::Online)
+                        }) {
+                            saw_room_online = true;
+                        }
+                    }
+                    Ok(CoreEvent::PresenceUpdated) => {
+                        saw_presence_event = true;
+                    }
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("timed out waiting for MSC4559 presence hydration");
+
+        // `list_members` must hydrate `peer_a` as Online from `actor_presence` and NEVER
+        // clobber `actor_presence` back to Offline.
+        let members = engine.list_members(room_dm).await.unwrap();
+        let alice = members.iter().find(|m| m.actor_id == peer_a).unwrap();
+        assert_eq!(alice.presence, PresenceState::Online);
+        assert_eq!(
+            engine.cached_actor_presence().unwrap().get(&peer_a),
+            Some(&PresenceState::Online)
+        );
+
+        // On-demand `refresh_actor_presence` uses GET /v3/presence/{userId}/status.
+        assert_eq!(
+            engine.refresh_actor_presence(peer_b).await.unwrap(),
+            Some(PresenceState::Unavailable)
+        );
+        assert_eq!(
+            engine.cached_actor_presence().unwrap().get(&peer_b),
+            Some(&PresenceState::Unavailable)
         );
 
         engine.force_shutdown().await;

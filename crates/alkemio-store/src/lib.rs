@@ -4785,14 +4785,31 @@ impl LocalStore {
 
     // ---- Presence, Badge Summary & Custom Chat Folders ----
 
-    pub fn upsert_actor_presence(&self, updates: &[(ActorId, PresenceState)]) -> DomainResult<()> {
+    pub fn upsert_actor_presence(
+        &self,
+        updates: &[(ActorId, PresenceState)],
+    ) -> DomainResult<bool> {
         if updates.is_empty() {
-            return Ok(());
+            return Ok(false);
         }
         let mut conn = self.lock()?;
         let tx = conn.transaction().map_err(sql_err)?;
         let now = now_ms();
+        let mut changed = false;
         for (actor_id, presence) in updates {
+            let key = actor_id.0.to_string();
+            let desired = presence_to_db(*presence);
+            let existing: Option<String> = tx
+                .query_row(
+                    "SELECT presence FROM actor_presence WHERE actor_id = ?1",
+                    params![key],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(sql_err)?;
+            if existing.as_deref() != Some(desired) {
+                changed = true;
+            }
             tx.execute(
                 r#"
                 INSERT INTO actor_presence (actor_id, presence, updated_at_ms)
@@ -4801,12 +4818,90 @@ impl LocalStore {
                     presence = excluded.presence,
                     updated_at_ms = excluded.updated_at_ms
                 "#,
-                params![actor_id.0.to_string(), presence_to_db(*presence), now],
+                params![key, desired, now],
             )
             .map_err(sql_err)?;
         }
         tx.commit().map_err(sql_err)?;
-        Ok(())
+        Ok(changed)
+    }
+
+    /// Reconciles cached presence against an initial MSC4559 Sliding Sync snapshot (which omits
+    /// offline peers without status): marks any previously non-offline cached actor absent from
+    /// `updates` as `Offline` and applies all incoming states. Returns `true` iff any actor's
+    /// stored presence changed.
+    pub fn reconcile_initial_actor_presence(
+        &self,
+        updates: &[(ActorId, PresenceState)],
+    ) -> DomainResult<bool> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction().map_err(sql_err)?;
+        let now = now_ms();
+        let existing = load_actor_presence_map_on(&tx)?;
+        let incoming: HashMap<String, PresenceState> = updates
+            .iter()
+            .map(|(id, p)| (id.0.to_string(), *p))
+            .collect();
+        let mut changed = false;
+        for (actor_key, prev) in &existing {
+            if !incoming.contains_key(actor_key) && *prev != PresenceState::Offline {
+                tx.execute(
+                    "UPDATE actor_presence SET presence = 'offline', updated_at_ms = ?1 WHERE actor_id = ?2",
+                    params![now, actor_key],
+                )
+                .map_err(sql_err)?;
+                changed = true;
+            }
+        }
+        for (actor_key, presence) in &incoming {
+            let desired = presence_to_db(*presence);
+            if existing.get(actor_key).copied() != Some(*presence) {
+                changed = true;
+            }
+            tx.execute(
+                r#"
+                INSERT INTO actor_presence (actor_id, presence, updated_at_ms)
+                VALUES (?1, ?2, ?3)
+                ON CONFLICT(actor_id) DO UPDATE SET
+                    presence = excluded.presence,
+                    updated_at_ms = excluded.updated_at_ms
+                "#,
+                params![actor_key, desired, now],
+            )
+            .map_err(sql_err)?;
+        }
+        tx.commit().map_err(sql_err)?;
+        Ok(changed)
+    }
+
+    pub fn get_actor_presence(
+        &self,
+        actor_ids: &[ActorId],
+    ) -> DomainResult<HashMap<ActorId, PresenceState>> {
+        if actor_ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let conn = self.lock_read()?;
+        let all = load_actor_presence_map_on(&conn)?;
+        let mut out = HashMap::with_capacity(actor_ids.len());
+        for &id in actor_ids {
+            if let Some(&state) = all.get(&id.0.to_string()) {
+                out.insert(id, state);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn list_all_actor_presence(&self) -> DomainResult<HashMap<ActorId, PresenceState>> {
+        let conn = self.lock_read()?;
+        let all = load_actor_presence_map_on(&conn)?;
+        let mut out = HashMap::with_capacity(all.len());
+        for (raw, state) in all {
+            if let Ok(uuid) = Uuid::parse_str(&raw) {
+                out.insert(ActorId(uuid), state);
+            }
+        }
+        Ok(out)
     }
 
     pub fn badge_summary(&self) -> DomainResult<BadgeSummary> {
@@ -17805,5 +17900,44 @@ mod tests {
         assert!(store.apply_marked_unread_from_sync(&updates).unwrap());
         assert!(!store.is_room_marked_unread(room_a).unwrap());
         assert_eq!(store.badge_summary().unwrap().unread_chats, 0);
+    }
+
+    #[test]
+    fn reconcile_initial_actor_presence_clears_stale_online_and_tracks_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = LocalStore::open(dir.path(), 1024 * 1024).unwrap();
+        let stale_peer = ActorId(Uuid::new_v4());
+        let peer_a = ActorId(Uuid::new_v4());
+        let peer_b = ActorId(Uuid::new_v4());
+
+        assert!(
+            store
+                .upsert_actor_presence(&[(stale_peer, PresenceState::Online)])
+                .unwrap()
+        );
+        // Repeating the identical presence reports no change.
+        assert!(
+            !store
+                .upsert_actor_presence(&[(stale_peer, PresenceState::Online)])
+                .unwrap()
+        );
+
+        // Initial MSC4559 snapshot omits `stale_peer` (now offline) and reports `peer_a` online,
+        // `peer_b` unavailable.
+        assert!(
+            store
+                .reconcile_initial_actor_presence(&[
+                    (peer_a, PresenceState::Online),
+                    (peer_b, PresenceState::Unavailable),
+                ])
+                .unwrap()
+        );
+        let fetched = store
+            .get_actor_presence(&[stale_peer, peer_a, peer_b])
+            .unwrap();
+        assert_eq!(fetched.get(&stale_peer), Some(&PresenceState::Offline));
+        assert_eq!(fetched.get(&peer_a), Some(&PresenceState::Online));
+        assert_eq!(fetched.get(&peer_b), Some(&PresenceState::Unavailable));
+        assert_eq!(store.list_all_actor_presence().unwrap(), fetched);
     }
 }

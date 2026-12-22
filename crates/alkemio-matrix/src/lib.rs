@@ -14,17 +14,22 @@ use alkemio_domain::{
     SearchResults, SyncStatus, TimelineItem, TimelinePage, UserDirectoryEntry,
     compute_avatar_color_index, compute_avatar_monogram, compute_group_avatar_monogram,
 };
-use futures_util::{StreamExt, pin_mut};
 use matrix_sdk::authentication::matrix::MatrixSession;
-use matrix_sdk::ruma::events::fully_read::{FullyReadEvent, FullyReadEventContent};
-use matrix_sdk::ruma::events::marked_unread::{MarkedUnreadEvent, MarkedUnreadEventContent};
-use matrix_sdk::ruma::events::receipt::{ReceiptThread, ReceiptType, SyncReceiptEvent};
-use matrix_sdk::ruma::events::typing::SyncTypingEvent;
-use matrix_sdk::ruma::events::{AnyGlobalAccountDataEvent, AnySyncTimelineEvent, StateEventType};
-use matrix_sdk::ruma::serde::Raw;
+use matrix_sdk::ruma::api::{IncomingResponse, MatrixVersion};
+use matrix_sdk::ruma::events::AnySyncEphemeralRoomEvent;
+use matrix_sdk::ruma::events::StateEventType;
+use matrix_sdk::ruma::events::fully_read::FullyReadEventContent;
+use matrix_sdk::ruma::events::marked_unread::MarkedUnreadEventContent;
+use matrix_sdk::ruma::events::receipt::{ReceiptThread, ReceiptType};
 use matrix_sdk::ruma::{DeviceId as RumaDeviceId, OwnedUserId};
-use matrix_sdk::{Client, Room, RoomDisplayName, RoomState, SessionMeta, SessionTokens};
-use serde_json::Value;
+use matrix_sdk::{
+    Client, Room, RoomDisplayName, RoomState, SessionMeta, SessionTokens, SqliteEventCacheStore,
+    SqliteMediaStore, SqliteStateStore, SqliteStoreConfig, ThreadingSupport,
+};
+use matrix_sdk_base::cross_process_lock::CrossProcessLockConfig;
+use matrix_sdk_base::sync::SyncResponse;
+use matrix_sdk_base::{BaseClient, DmRoomDefinition, RequestedRequiredStates};
+use serde_json::{Value, json};
 use tokio::sync::{Mutex as AsyncMutex, RwLock, watch};
 use tracing::{debug, info, warn};
 use url::Url;
@@ -41,7 +46,9 @@ pub mod search;
 pub use calls::PreparedCallJoin;
 pub use events::FetchedEventInfo;
 pub use http::{WhoAmI, fetch_whoami};
-pub use messaging::{MessagesBackfillPage, RawReactionEvent, SendMediaRequest};
+pub use messaging::{
+    MessagesBackfillPage, RawReactionEvent, SendMediaRequest, parse_presence_wire,
+};
 pub use rooms::extract_muted_rooms_from_push_rules;
 
 pub type RoomRelationLink = (RoomId, MessageId, MessageId, bool);
@@ -95,13 +102,55 @@ pub struct SyncUpdateBatch {
     /// Rooms whose `m.marked_unread` update was overridden by the local in-flight fence and
     /// should be reconciled once with `GET .../account_data/m.marked_unread`.
     pub reconcile_marked_unread_rooms: Vec<RoomId>,
+    /// Live actor presence updates observed from MSC4559 Sliding Sync presence extension
+    /// (`alkem-io/server-go#362`).
+    pub presence_updates: Vec<(ActorId, PresenceState)>,
+    /// True on the initial sync tick of a connection when MSC4559 presence is active, so
+    /// `alkemio-store` can reconcile stale cached `Online`/`Unavailable` actors to `Offline`.
+    pub initial_presence_snapshot: bool,
 }
 
 const ROOM_CONTEXT_STATE_TYPE: &str = "io.alkemio.room_context";
 const SLIDING_SYNC_BATCH_SIZE: u32 = 50;
+const SLIDING_SYNC_POLL_TIMEOUT_MS: u64 = 30_000;
+const SLIDING_SYNC_NETWORK_TIMEOUT_MS: u64 = 30_000;
+const SLIDING_SYNC_PATH: &str = "/_matrix/client/unstable/org.matrix.simplified_msc3575/sync";
+const MSC4559_UNSTABLE_FEATURE: &str = "org.continuwuity.presence_v2.msc4559";
+const MSC4559_UNSTABLE_EXTENSION: &str = "org.continuwuity.presence_v2.msc4559.presence";
+const MSC4559_STABLE_EXTENSION: &str = "presence";
 const INCOMING_CALL_DEFAULT_LIFETIME_MS: i64 = 60_000;
 const INCOMING_CALL_MAX_LIFETIME_MS: i64 = 300_000;
 const INCOMING_CALL_MAX_FUTURE_MS: i64 = 60_000;
+
+/// Extracts `(extension_present, updates)` from a raw Sliding Sync JSON response carrying the
+/// MSC4559 presence extension (`alkem-io/server-go#362` unstable key or future stable `presence`).
+pub fn extract_msc4559_presence_updates(
+    codec: &MatrixIdCodec,
+    raw_response: &Value,
+) -> (bool, Vec<(ActorId, PresenceState)>) {
+    let Some(ext) = raw_response.get("extensions").and_then(Value::as_object) else {
+        return (false, Vec::new());
+    };
+    let presence_obj = ext
+        .get(MSC4559_UNSTABLE_EXTENSION)
+        .or_else(|| ext.get(MSC4559_STABLE_EXTENSION))
+        .and_then(Value::as_object);
+    let Some(presence_obj) = presence_obj else {
+        return (false, Vec::new());
+    };
+    let Some(user_ids) = presence_obj.get("user_ids").and_then(Value::as_object) else {
+        return (true, Vec::new());
+    };
+    let mut updates = Vec::with_capacity(user_ids.len());
+    for (raw_user_id, entry) in user_ids {
+        let Ok(actor_id) = codec.parse_user(raw_user_id) else {
+            continue;
+        };
+        let state = parse_presence_wire(entry.get("presence").and_then(Value::as_str));
+        updates.push((actor_id, state));
+    }
+    (true, updates)
+}
 
 #[derive(Debug, Clone)]
 struct LatestPreview {
@@ -313,10 +362,33 @@ impl MatrixAdapter {
         ))
     }
 
-    async fn build_sdk_client(&self, access_token: &str) -> DomainResult<Client> {
+    async fn build_sdk_client(&self, access_token: &str) -> DomainResult<(Client, BaseClient)> {
+        let sqlite_cfg = SqliteStoreConfig::new(&self.store_dir);
+        let state_store = SqliteStateStore::open_with_config(&sqlite_cfg)
+            .await
+            .map_err(|e| DomainError::Storage(format!("open matrix state store: {e}")))?;
+        let event_cache_store = SqliteEventCacheStore::open_with_config(&sqlite_cfg)
+            .await
+            .map_err(|e| DomainError::Storage(format!("open matrix event cache store: {e}")))?;
+        let media_store = SqliteMediaStore::open_with_config(&sqlite_cfg)
+            .await
+            .map_err(|e| DomainError::Storage(format!("open matrix media store: {e}")))?;
+
+        let store_config =
+            matrix_sdk::config::StoreConfig::new(CrossProcessLockConfig::SingleProcess)
+                .state_store(state_store)
+                .event_cache_store(event_cache_store)
+                .media_store(media_store);
+        let base_client = BaseClient::new(
+            store_config,
+            ThreadingSupport::Disabled,
+            DmRoomDefinition::default(),
+        );
+
         let client = Client::builder()
             .homeserver_url(self.homeserver_url.as_str())
-            .sqlite_store(&self.store_dir, None)
+            .server_versions([MatrixVersion::V1_11])
+            .base_client(base_client.clone())
             .build()
             .await
             .map_err(|e| DomainError::Protocol(format!("matrix client build failed: {e}")))?;
@@ -342,405 +414,411 @@ impl MatrixAdapter {
             .await
             .map_err(|e| DomainError::Storage(format!("restore matrix session: {e}")))?;
 
-        let typing_map = self.typing_by_room.clone();
-        let typing_dirty = self.typing_dirty_rooms.clone();
-        let codec = self.codec.clone();
-        let my_typing_actor_id = self.my_actor_id;
-        client.add_event_handler(move |ev: SyncTypingEvent, room: Room| {
-            let typing_map = typing_map.clone();
-            let typing_dirty = typing_dirty.clone();
-            let codec = codec.clone();
-            async move {
-                let Ok(room_id) = codec.parse_room(room.room_id().as_str()) else {
-                    return;
-                };
-                let actors: Vec<ActorId> = ev
-                    .content
-                    .user_ids
-                    .iter()
-                    .filter_map(|u| codec.parse_user(u.as_str()).ok())
-                    .filter(|&actor_id| actor_id != my_typing_actor_id)
-                    .collect();
-                typing_map.write().await.insert(room_id, actors);
-                typing_dirty.lock().await.insert(room_id);
-            }
-        });
+        Ok((client, base_client))
+    }
 
-        let peer_reads = self.peer_read_by_room.clone();
-        let peer_read_deltas = self.pending_peer_read_deltas.clone();
-        let receipt_dirty = self.receipt_dirty_rooms.clone();
-        let codec_receipts = self.codec.clone();
-        let my_user_id = self.matrix_user_id.clone();
-        client.add_event_handler(move |ev: SyncReceiptEvent, room: Room| {
-            let peer_reads = peer_reads.clone();
-            let peer_read_deltas = peer_read_deltas.clone();
-            let receipt_dirty = receipt_dirty.clone();
-            let codec = codec_receipts.clone();
-            let my_user_id = my_user_id.clone();
-            async move {
-                let Ok(room_id) = codec.parse_room(room.room_id().as_str()) else {
-                    return;
-                };
-                let mut updates: Vec<PeerReadUpdate> = Vec::new();
-                for (event_id, receipts_by_type) in &ev.content.0 {
-                    let Ok(msg_id) = codec.parse_event(event_id.as_str()) else {
+    async fn detect_msc4559_presence_extension(&self) -> Option<&'static str> {
+        let Ok(url) = self.homeserver_url.join("/_matrix/client/versions") else {
+            return None;
+        };
+        let resp = self
+            .http
+            .client()
+            .get(url)
+            .timeout(Duration::from_secs(10))
+            .send()
+            .await
+            .ok()?;
+        if !resp.status().is_success() {
+            return None;
+        }
+        let body: Value = resp.json().await.ok()?;
+        let unstable = body.get("unstable_features").and_then(Value::as_object);
+        if unstable
+            .and_then(|u| u.get(MSC4559_UNSTABLE_FEATURE))
+            .and_then(Value::as_bool)
+            == Some(true)
+        {
+            return Some(MSC4559_UNSTABLE_EXTENSION);
+        }
+        if unstable
+            .and_then(|u| u.get("org.matrix.msc4559"))
+            .and_then(Value::as_bool)
+            == Some(true)
+        {
+            return Some(MSC4559_STABLE_EXTENSION);
+        }
+        None
+    }
+
+    async fn ingest_receipt_event(
+        &self,
+        room_id: RoomId,
+        ev: &matrix_sdk::ruma::events::receipt::SyncReceiptEvent,
+    ) {
+        let mut updates: Vec<PeerReadUpdate> = Vec::new();
+        for (event_id, receipts_by_type) in &ev.content.0 {
+            let Ok(msg_id) = self.codec.parse_event(event_id.as_str()) else {
+                continue;
+            };
+            if let Some(users) = receipts_by_type.get(&ReceiptType::Read) {
+                for (user_id, receipt) in users {
+                    if user_id.as_str() == self.matrix_user_id {
                         continue;
+                    }
+                    let is_main = match receipt.thread {
+                        ReceiptThread::Unthreaded => Some(false),
+                        ReceiptThread::Main => Some(true),
+                        _ => None,
                     };
-                    if let Some(users) = receipts_by_type.get(&ReceiptType::Read) {
-                        for (user_id, receipt) in users {
-                            if user_id.as_str() == my_user_id {
-                                continue;
-                            }
-                            let is_main = match receipt.thread {
-                                ReceiptThread::Unthreaded => Some(false),
-                                ReceiptThread::Main => Some(true),
-                                _ => None,
-                            };
-                            if let Some(is_main) = is_main {
-                                let actor_id = codec.parse_user(user_id.as_str()).ok();
-                                let read_at_ms = receipt.ts.map(|ts| i64::from(ts.0));
-                                updates.push((
-                                    (user_id.as_str().to_string(), is_main),
-                                    (actor_id, msg_id, read_at_ms),
-                                ));
-                            }
-                        }
-                    }
-                }
-                if !updates.is_empty() {
-                    let mut changed_deltas: Vec<(Option<ActorId>, MessageId, Option<i64>)> =
-                        Vec::new();
-                    let mut guard = peer_reads.write().await;
-                    let by_user = guard.entry(room_id).or_default();
-                    for (key, value) in updates {
-                        if by_user.get(&key) != Some(&value) {
-                            by_user.insert(key, value);
-                            changed_deltas.push(value);
-                        }
-                    }
-                    drop(guard);
-                    if !changed_deltas.is_empty() {
-                        peer_read_deltas
-                            .lock()
-                            .await
-                            .entry(room_id)
-                            .or_default()
-                            .extend(changed_deltas);
-                        receipt_dirty.lock().await.insert(room_id);
+                    if let Some(is_main) = is_main {
+                        let actor_id = self.codec.parse_user(user_id.as_str()).ok();
+                        let read_at_ms = receipt.ts.map(|ts| i64::from(ts.0));
+                        updates.push((
+                            (user_id.as_str().to_string(), is_main),
+                            (actor_id, msg_id, read_at_ms),
+                        ));
                     }
                 }
             }
-        });
-
-        let account_data_dirty = self.account_data_dirty_rooms.clone();
-        let codec_fr = self.codec.clone();
-        client.add_event_handler(move |_ev: FullyReadEvent, room: Room| {
-            let account_data_dirty = account_data_dirty.clone();
-            let codec = codec_fr.clone();
-            async move {
-                if let Ok(room_id) = codec.parse_room(room.room_id().as_str()) {
-                    account_data_dirty.lock().await.insert(room_id);
+        }
+        if !updates.is_empty() {
+            let mut changed_deltas: Vec<(Option<ActorId>, MessageId, Option<i64>)> = Vec::new();
+            let mut guard = self.peer_read_by_room.write().await;
+            let by_user = guard.entry(room_id).or_default();
+            for (key, value) in updates {
+                if by_user.get(&key) != Some(&value) {
+                    by_user.insert(key, value);
+                    changed_deltas.push(value);
                 }
             }
-        });
+            drop(guard);
+            if !changed_deltas.is_empty() {
+                self.pending_peer_read_deltas
+                    .lock()
+                    .await
+                    .entry(room_id)
+                    .or_default()
+                    .extend(changed_deltas);
+                self.receipt_dirty_rooms.lock().await.insert(room_id);
+            }
+        }
+    }
 
-        let account_data_dirty_mu = self.account_data_dirty_rooms.clone();
-        let pending_marked_unread = self.pending_marked_unread_updates.clone();
-        let codec_mu = self.codec.clone();
-        client.add_event_handler(move |ev: MarkedUnreadEvent, room: Room| {
-            let account_data_dirty = account_data_dirty_mu.clone();
-            let pending_marked_unread = pending_marked_unread.clone();
-            let codec = codec_mu.clone();
-            async move {
-                if let Ok(room_id) = codec.parse_room(room.room_id().as_str()) {
-                    pending_marked_unread
-                        .lock()
-                        .await
-                        .insert(room_id, ev.content.unread);
-                    account_data_dirty.lock().await.insert(room_id);
+    async fn ingest_sync_response(
+        &self,
+        sync_response: &SyncResponse,
+        receipts_ext: &matrix_sdk::ruma::api::client::sync::sync_events::v5::response::Receipts,
+    ) {
+        for (raw_room_id, raw_receipt) in &receipts_ext.rooms {
+            let Ok(room_id) = self.codec.parse_room(raw_room_id.as_str()) else {
+                continue;
+            };
+            if let Ok(ev) = raw_receipt.deserialize() {
+                self.ingest_receipt_event(room_id, &ev).await;
+            }
+        }
+
+        for raw in &sync_response.account_data {
+            let Ok(val) = serde_json::from_str::<Value>(raw.json().get()) else {
+                continue;
+            };
+            match val.get("type").and_then(Value::as_str) {
+                Some(MATRIX_CHAT_FOLDERS_ACCOUNT_DATA_TYPE) => {
+                    if let Some(content) = val.get("content").cloned() {
+                        *self.pending_chat_folders_account_data.lock().await = Some(content);
+                    }
+                }
+                Some("m.push_rules") => {
+                    if let Some(content) = val.get("content") {
+                        let muted = extract_muted_rooms_from_push_rules(&self.codec, content);
+                        *self.pending_muted_rooms_account_data.lock().await = Some(muted);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        for (raw_room_id, joined) in &sync_response.rooms.joined {
+            let Ok(room_id) = self.codec.parse_room(raw_room_id.as_str()) else {
+                continue;
+            };
+
+            for raw_ephemeral in &joined.ephemeral {
+                let Ok(ev) = raw_ephemeral.deserialize() else {
+                    continue;
+                };
+                match ev {
+                    AnySyncEphemeralRoomEvent::Typing(ev) => {
+                        let actors: Vec<ActorId> = ev
+                            .content
+                            .user_ids
+                            .iter()
+                            .filter_map(|u| self.codec.parse_user(u.as_str()).ok())
+                            .filter(|&actor_id| actor_id != self.my_actor_id)
+                            .collect();
+                        self.typing_by_room.write().await.insert(room_id, actors);
+                        self.typing_dirty_rooms.lock().await.insert(room_id);
+                    }
+                    AnySyncEphemeralRoomEvent::Receipt(ev) => {
+                        self.ingest_receipt_event(room_id, &ev).await;
+                    }
+                    _ => {}
                 }
             }
-        });
 
-        let pending_chat_folders = self.pending_chat_folders_account_data.clone();
-        let pending_muted_rooms = self.pending_muted_rooms_account_data.clone();
-        let codec_global_ad = self.codec.clone();
-        client.add_event_handler(move |raw: Raw<AnyGlobalAccountDataEvent>| {
-            let pending_chat_folders = pending_chat_folders.clone();
-            let pending_muted_rooms = pending_muted_rooms.clone();
-            let codec = codec_global_ad.clone();
-            async move {
-                let Ok(val) = serde_json::from_str::<Value>(raw.json().get()) else {
-                    return;
+            for raw_ad in &joined.account_data {
+                let Ok(val) = serde_json::from_str::<Value>(raw_ad.json().get()) else {
+                    continue;
                 };
                 match val.get("type").and_then(Value::as_str) {
-                    Some(MATRIX_CHAT_FOLDERS_ACCOUNT_DATA_TYPE) => {
-                        if let Some(content) = val.get("content").cloned() {
-                            *pending_chat_folders.lock().await = Some(content);
-                        }
+                    Some("m.fully_read") => {
+                        self.account_data_dirty_rooms.lock().await.insert(room_id);
                     }
-                    Some("m.push_rules") => {
-                        if let Some(content) = val.get("content") {
-                            let muted = extract_muted_rooms_from_push_rules(&codec, content);
-                            *pending_muted_rooms.lock().await = Some(muted);
+                    Some("m.marked_unread") => {
+                        if let Some(unread) = val
+                            .get("content")
+                            .and_then(|c| c.get("unread"))
+                            .and_then(Value::as_bool)
+                        {
+                            self.pending_marked_unread_updates
+                                .lock()
+                                .await
+                                .insert(room_id, unread);
+                            self.account_data_dirty_rooms.lock().await.insert(room_id);
                         }
                     }
                     _ => {}
                 }
             }
-        });
 
-        let target_refreshes = self.pending_target_refreshes.clone();
-        let relation_links = self.pending_relation_links.clone();
-        let pending_redactions = self.pending_redactions.clone();
-        let pending_redacted_reactions = self.pending_redacted_reactions.clone();
-        let pending_observed_profiles = self.pending_observed_profiles.clone();
-        let pending_observed_reactions = self.pending_observed_reactions.clone();
-        let pending_incoming_calls = self.pending_incoming_calls.clone();
-        let pending_call_declines = self.pending_call_declines.clone();
-        let seen_call_notify_events = self.seen_call_notify_events.clone();
-        let latest_previews = self.latest_preview_by_room.clone();
-        let codec_targets = self.codec.clone();
-        let my_actor_id = self.my_actor_id;
-        client.add_event_handler(move |raw: Raw<AnySyncTimelineEvent>, room: Room| {
-            let target_refreshes = target_refreshes.clone();
-            let relation_links = relation_links.clone();
-            let pending_redactions = pending_redactions.clone();
-            let pending_redacted_reactions = pending_redacted_reactions.clone();
-            let pending_observed_profiles = pending_observed_profiles.clone();
-            let pending_observed_reactions = pending_observed_reactions.clone();
-            let pending_incoming_calls = pending_incoming_calls.clone();
-            let pending_call_declines = pending_call_declines.clone();
-            let seen_call_notify_events = seen_call_notify_events.clone();
-            let latest_previews = latest_previews.clone();
-            let codec = codec_targets.clone();
-            async move {
-                let Ok(room_id) = codec.parse_room(room.room_id().as_str()) else {
-                    return;
+            for tl_ev in &joined.timeline.events {
+                let Ok(val) = serde_json::from_str::<Value>(tl_ev.raw().json().get()) else {
+                    continue;
                 };
-                let Ok(val) = serde_json::from_str::<Value>(raw.json().get()) else {
-                    return;
-                };
-                if val.get("type").and_then(Value::as_str) == Some("m.room.member")
-                    && val
-                        .get("unsigned")
-                        .and_then(|u| u.get("redacted_because"))
-                        .is_none()
-                    && let Some(state_key) = val.get("state_key").and_then(Value::as_str)
-                    && let Ok(actor_id) = codec.parse_user(state_key)
-                    && let Some(content) = val.get("content")
-                    && content.get("membership").and_then(Value::as_str) == Some("join")
-                {
-                    let display_name = content
-                        .get("displayname")
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(ToOwned::to_owned);
-                    let avatar_mxc = content
-                        .get("avatar_url")
-                        .and_then(Value::as_str)
-                        .and_then(sanitize_mxc_uri);
-                    if display_name.is_some() || avatar_mxc.is_some() {
-                        pending_observed_profiles
-                            .lock()
-                            .await
-                            .push(ObservedActorProfile {
-                                actor_id,
-                                display_name,
-                                avatar_mxc,
-                            });
-                    }
+                self.ingest_timeline_value(room_id, &val).await;
+            }
+        }
+    }
+
+    async fn ingest_timeline_value(&self, room_id: RoomId, val: &Value) {
+        if val.get("type").and_then(Value::as_str) == Some("m.room.member")
+            && val
+                .get("unsigned")
+                .and_then(|u| u.get("redacted_because"))
+                .is_none()
+            && let Some(state_key) = val.get("state_key").and_then(Value::as_str)
+            && let Ok(actor_id) = self.codec.parse_user(state_key)
+            && let Some(content) = val.get("content")
+            && content.get("membership").and_then(Value::as_str) == Some("join")
+        {
+            let display_name = content
+                .get("displayname")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned);
+            let avatar_mxc = content
+                .get("avatar_url")
+                .and_then(Value::as_str)
+                .and_then(sanitize_mxc_uri);
+            if display_name.is_some() || avatar_mxc.is_some() {
+                self.pending_observed_profiles
+                    .lock()
+                    .await
+                    .push(ObservedActorProfile {
+                        actor_id,
+                        display_name,
+                        avatar_mxc,
+                    });
+            }
+        }
+        if let Some((rel_id, target_id, is_reaction)) =
+            events::extract_relation_link(&self.codec, val)
+        {
+            self.pending_relation_links.lock().await.push((
+                room_id,
+                rel_id,
+                target_id,
+                is_reaction,
+            ));
+        }
+        let event_type = val.get("type").and_then(Value::as_str);
+        if let Some(ev_type) = event_type
+            && matches!(
+                ev_type,
+                calls::RTC_NOTIFICATION_EVENT | "org.matrix.msc4075.call.notify" | "m.call.notify"
+            )
+            && val
+                .get("unsigned")
+                .and_then(|u| u.get("redacted_because"))
+                .is_none()
+            && let Some(ev_id_str) = val.get("event_id").and_then(Value::as_str)
+            && let Ok(event_id) = self.codec.parse_event(ev_id_str)
+            && let Some(sender_str) = val.get("sender").and_then(Value::as_str)
+            && let Ok(caller_id) = self.codec.parse_user(sender_str)
+            && caller_id != self.my_actor_id
+            && let Some(origin_ts_ms) = val.get("origin_server_ts").and_then(Value::as_i64)
+            && let Some(content) = val.get("content")
+            && let Some(incoming) = parse_incoming_call_ring(
+                room_id,
+                caller_id,
+                event_id,
+                ev_type,
+                origin_ts_ms,
+                content,
+                unix_now_ms(),
+            )
+        {
+            let mut seen = self.seen_call_notify_events.lock().await;
+            if seen.len() > 512 {
+                seen.clear();
+            }
+            if seen.insert(event_id) {
+                drop(seen);
+                self.pending_incoming_calls.lock().await.push(incoming);
+            }
+        }
+        if event_type == Some(calls::RTC_DECLINE_EVENT)
+            && val
+                .get("unsigned")
+                .and_then(|u| u.get("redacted_because"))
+                .is_none()
+            && let Some(sender_str) = val.get("sender").and_then(Value::as_str)
+            && let Ok(decliner_id) = self.codec.parse_user(sender_str)
+        {
+            let content = val.get("content");
+            let notification_event_id = content
+                .and_then(|c| c.get("m.relates_to"))
+                .filter(|r| r.get("rel_type").and_then(Value::as_str) == Some("m.reference"))
+                .and_then(|r| r.get("event_id"))
+                .and_then(Value::as_str)
+                .and_then(|raw| self.codec.parse_event(raw).ok());
+            let call_id = content
+                .and_then(|c| c.get("call_id"))
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            self.pending_call_declines.lock().await.push((
+                room_id,
+                decliner_id,
+                notification_event_id,
+                call_id,
+            ));
+        }
+        if events::is_redacted_reaction_event(val)
+            && let Some(ev_id) = val
+                .get("event_id")
+                .and_then(Value::as_str)
+                .and_then(|s| self.codec.parse_event(s).ok())
+        {
+            self.pending_redacted_reactions
+                .lock()
+                .await
+                .push((room_id, ev_id));
+        } else if event_type == Some("m.reaction")
+            && let Some(rel) = val.get("content").and_then(|c| c.get("m.relates_to"))
+            && rel.get("rel_type").and_then(Value::as_str) == Some("m.annotation")
+            && let Some(emoji_key) = rel
+                .get("key")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            && let Some(target_event_id) = rel
+                .get("event_id")
+                .and_then(Value::as_str)
+                .and_then(|s| self.codec.parse_event(s).ok())
+            && let Some(reaction_event_id) = val
+                .get("event_id")
+                .and_then(Value::as_str)
+                .and_then(|s| self.codec.parse_event(s).ok())
+            && let Some(sender_id) = val
+                .get("sender")
+                .and_then(Value::as_str)
+                .and_then(|s| self.codec.parse_user(s).ok())
+        {
+            let timestamp_ms = val
+                .get("origin_server_ts")
+                .and_then(Value::as_i64)
+                .unwrap_or(0);
+            self.pending_observed_reactions
+                .lock()
+                .await
+                .push(ObservedReactionSender {
+                    room_id,
+                    target_event_id,
+                    emoji_key: emoji_key.to_string(),
+                    reaction_event_id,
+                    sender_id,
+                    timestamp_ms,
+                });
+        }
+        if event_type == Some("m.room.message")
+            && (val
+                .get("unsigned")
+                .and_then(|u| u.get("redacted_because"))
+                .is_some()
+                || val
+                    .get("content")
+                    .and_then(Value::as_object)
+                    .is_some_and(|m| m.is_empty()))
+            && let Some(ev_id) = val
+                .get("event_id")
+                .and_then(Value::as_str)
+                .and_then(|s| self.codec.parse_event(s).ok())
+        {
+            self.pending_redactions.lock().await.push((room_id, ev_id));
+            let mut guard = self.latest_preview_by_room.write().await;
+            if guard.get(&room_id).is_some_and(|cur| cur.id == ev_id) {
+                guard.remove(&room_id);
+            }
+        }
+        if let Some(target_id) = events::extract_mutated_target_event(&self.codec, val) {
+            self.pending_target_refreshes
+                .lock()
+                .await
+                .insert((room_id, target_id));
+            if event_type == Some("m.room.redaction") {
+                self.pending_redactions
+                    .lock()
+                    .await
+                    .push((room_id, target_id));
+                let mut guard = self.latest_preview_by_room.write().await;
+                if guard.get(&room_id).is_some_and(|cur| cur.id == target_id) {
+                    guard.remove(&room_id);
                 }
-                if let Some((rel_id, target_id, is_reaction)) =
-                    events::extract_relation_link(&codec, &val)
+            } else if event_type == Some("m.room.message")
+                && val
+                    .get("content")
+                    .and_then(|c| c.get("m.relates_to"))
+                    .and_then(|r| r.get("rel_type"))
+                    .and_then(Value::as_str)
+                    == Some("m.replace")
+            {
+                let mut guard = self.latest_preview_by_room.write().await;
+                if let Some(cur) = guard.get_mut(&room_id)
+                    && cur.id == target_id
                 {
-                    relation_links
-                        .lock()
-                        .await
-                        .push((room_id, rel_id, target_id, is_reaction));
-                }
-                let event_type = val.get("type").and_then(Value::as_str);
-                if let Some(ev_type) = event_type
-                    && matches!(
-                        ev_type,
-                        calls::RTC_NOTIFICATION_EVENT
-                            | "org.matrix.msc4075.call.notify"
-                            | "m.call.notify"
-                    )
-                    && val
-                        .get("unsigned")
-                        .and_then(|u| u.get("redacted_because"))
-                        .is_none()
-                    && let Some(ev_id_str) = val.get("event_id").and_then(Value::as_str)
-                    && let Ok(event_id) = codec.parse_event(ev_id_str)
-                    && let Some(sender_str) = val.get("sender").and_then(Value::as_str)
-                    && let Ok(caller_id) = codec.parse_user(sender_str)
-                    && caller_id != my_actor_id
-                    && let Some(origin_ts_ms) = val.get("origin_server_ts").and_then(Value::as_i64)
-                    && let Some(content) = val.get("content")
-                    && let Some(incoming) = parse_incoming_call_ring(
-                        room_id,
-                        caller_id,
-                        event_id,
-                        ev_type,
-                        origin_ts_ms,
-                        content,
-                        unix_now_ms(),
-                    )
-                {
-                    let mut seen = seen_call_notify_events.lock().await;
-                    if seen.len() > 512 {
-                        seen.clear();
-                    }
-                    if seen.insert(event_id) {
-                        drop(seen);
-                        pending_incoming_calls.lock().await.push(incoming);
-                    }
-                }
-                if event_type == Some(calls::RTC_DECLINE_EVENT)
-                    && val
-                        .get("unsigned")
-                        .and_then(|u| u.get("redacted_because"))
-                        .is_none()
-                    && let Some(sender_str) = val.get("sender").and_then(Value::as_str)
-                    && let Ok(decliner_id) = codec.parse_user(sender_str)
-                {
-                    let content = val.get("content");
-                    let notification_event_id = content
-                        .and_then(|c| c.get("m.relates_to"))
-                        .filter(|r| {
-                            r.get("rel_type").and_then(Value::as_str) == Some("m.reference")
-                        })
-                        .and_then(|r| r.get("event_id"))
-                        .and_then(Value::as_str)
-                        .and_then(|raw| codec.parse_event(raw).ok());
-                    let call_id = content
-                        .and_then(|c| c.get("call_id"))
-                        .and_then(Value::as_str)
-                        .unwrap_or_default()
-                        .to_string();
-                    pending_call_declines.lock().await.push((
-                        room_id,
-                        decliner_id,
-                        notification_event_id,
-                        call_id,
-                    ));
-                }
-                if events::is_redacted_reaction_event(&val)
-                    && let Some(ev_id) = val
-                        .get("event_id")
-                        .and_then(Value::as_str)
-                        .and_then(|s| codec.parse_event(s).ok())
-                {
-                    pending_redacted_reactions
-                        .lock()
-                        .await
-                        .push((room_id, ev_id));
-                } else if event_type == Some("m.reaction")
-                    && let Some(rel) = val.get("content").and_then(|c| c.get("m.relates_to"))
-                    && rel.get("rel_type").and_then(Value::as_str) == Some("m.annotation")
-                    && let Some(emoji_key) = rel
-                        .get("key")
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                    && let Some(target_event_id) = rel
-                        .get("event_id")
-                        .and_then(Value::as_str)
-                        .and_then(|s| codec.parse_event(s).ok())
-                    && let Some(reaction_event_id) = val
-                        .get("event_id")
-                        .and_then(Value::as_str)
-                        .and_then(|s| codec.parse_event(s).ok())
-                    && let Some(sender_id) = val
-                        .get("sender")
-                        .and_then(Value::as_str)
-                        .and_then(|s| codec.parse_user(s).ok())
-                {
-                    let timestamp_ms = val
-                        .get("origin_server_ts")
-                        .and_then(Value::as_i64)
-                        .unwrap_or(0);
-                    pending_observed_reactions
-                        .lock()
-                        .await
-                        .push(ObservedReactionSender {
-                            room_id,
-                            target_event_id,
-                            emoji_key: emoji_key.to_string(),
-                            reaction_event_id,
-                            sender_id,
-                            timestamp_ms,
-                        });
-                }
-                if event_type == Some("m.room.message")
-                    && (val
-                        .get("unsigned")
-                        .and_then(|u| u.get("redacted_because"))
-                        .is_some()
-                        || val
-                            .get("content")
-                            .and_then(Value::as_object)
-                            .is_some_and(|m| m.is_empty()))
-                    && let Some(ev_id) = val
-                        .get("event_id")
-                        .and_then(Value::as_str)
-                        .and_then(|s| codec.parse_event(s).ok())
-                {
-                    pending_redactions.lock().await.push((room_id, ev_id));
-                    let mut guard = latest_previews.write().await;
-                    if guard.get(&room_id).is_some_and(|cur| cur.id == ev_id) {
+                    if let Some(new_content) =
+                        val.get("content").and_then(|c| c.get("m.new_content"))
+                        && let Some(updated) = extract_preview_from_content(new_content)
+                    {
+                        cur.preview = updated;
+                    } else {
                         guard.remove(&room_id);
                     }
                 }
-                if let Some(target_id) = events::extract_mutated_target_event(&codec, &val) {
-                    target_refreshes.lock().await.insert((room_id, target_id));
-                    // Keep in-memory latest preview consistent when the latest message is
-                    // edited or redacted so subsequent Sliding Sync ticks cannot re-inject stale
-                    // pre-edit or redacted text before/after reconciliation.
-                    if event_type == Some("m.room.redaction") {
-                        pending_redactions.lock().await.push((room_id, target_id));
-                        let mut guard = latest_previews.write().await;
-                        if guard.get(&room_id).is_some_and(|cur| cur.id == target_id) {
-                            guard.remove(&room_id);
-                        }
-                    } else if event_type == Some("m.room.message")
-                        && val
-                            .get("content")
-                            .and_then(|c| c.get("m.relates_to"))
-                            .and_then(|r| r.get("rel_type"))
-                            .and_then(Value::as_str)
-                            == Some("m.replace")
-                    {
-                        let mut guard = latest_previews.write().await;
-                        if let Some(cur) = guard.get_mut(&room_id)
-                            && cur.id == target_id
-                        {
-                            if let Some(new_content) =
-                                val.get("content").and_then(|c| c.get("m.new_content"))
-                                && let Some(updated) = extract_preview_from_content(new_content)
-                            {
-                                cur.preview = updated;
-                            } else {
-                                guard.remove(&room_id);
-                            }
-                        }
-                    }
-                }
-                if let Some(preview) = extract_latest_preview(&codec, &val) {
-                    let mut guard = latest_previews.write().await;
-                    let should_update = guard
-                        .get(&room_id)
-                        .is_none_or(|cur| preview.ts_ms >= cur.ts_ms);
-                    if should_update {
-                        guard.insert(room_id, preview);
-                    }
-                }
             }
-        });
-
-        Ok(client)
+        }
+        if let Some(preview) = extract_latest_preview(&self.codec, val) {
+            let mut guard = self.latest_preview_by_room.write().await;
+            let should_update = guard
+                .get(&room_id)
+                .is_none_or(|cur| preview.ts_ms >= cur.ts_ms);
+            if should_update {
+                guard.insert(room_id, preview);
+            }
+        }
     }
 
     pub fn codec(&self) -> &MatrixIdCodec {
@@ -791,84 +869,77 @@ impl MatrixAdapter {
         }
     }
 
-    async fn build_sliding_sync(
-        client: &Client,
-        id: &str,
-    ) -> DomainResult<matrix_sdk::SlidingSync> {
-        use matrix_sdk::{
-            SlidingSyncList, SlidingSyncMode,
-            ruma::{
-                api::client::sync::sync_events::v5::request::ListFilters,
-                directory::RoomTypeFilter, room::RoomType,
-            },
-        };
-
-        // Split into priority `direct_messages` (`is_dm: true`) and `group_conversations`
-        // (`is_dm: false`), both excluding `m.space` on the wire (ADR-0009), so DMs always
-        // arrive on Request #1 without being queued behind non-excluded space content rooms.
-        // Non-conversation rooms carrying `io.alkemio.room_context` are additionally filtered
-        // out in `snapshot_rooms_incremental` until user opt-in (`server-go#283`).
-        let required_state = vec![
-            (StateEventType::RoomCreate, "".into()),
-            (StateEventType::RoomMember, "$ME".into()),
-            (StateEventType::RoomName, "".into()),
-            (StateEventType::RoomAvatar, "".into()),
-            (StateEventType::RoomTopic, "".into()),
-            (StateEventType::RoomPowerLevels, "".into()),
-            (StateEventType::RoomEncryption, "".into()),
-            (StateEventType::from(ROOM_CONTEXT_STATE_TYPE), "".into()),
-            (StateEventType::from(calls::CALL_MEMBER_EVENT), "*".into()),
-        ];
-
-        let mut dm_filters = ListFilters::default();
-        dm_filters.is_dm = Some(true);
-        dm_filters.not_room_types = vec![RoomTypeFilter::from(Some(RoomType::Space))];
-
-        let direct_messages = SlidingSyncList::builder("direct_messages")
-            .sync_mode(SlidingSyncMode::new_growing(SLIDING_SYNC_BATCH_SIZE))
-            .filters(Some(dm_filters))
-            .timeline_limit(1)
-            .required_state(required_state.clone());
-
-        let mut group_filters = ListFilters::default();
-        group_filters.is_dm = Some(false);
-        group_filters.not_room_types = vec![RoomTypeFilter::from(Some(RoomType::Space))];
-
-        let group_conversations = SlidingSyncList::builder("group_conversations")
-            .sync_mode(SlidingSyncMode::new_growing(SLIDING_SYNC_BATCH_SIZE))
-            .filters(Some(group_filters))
-            .timeline_limit(1)
-            .required_state(required_state);
-
-        let mut account_data =
-            matrix_sdk::ruma::api::client::sync::sync_events::v5::request::AccountData::default();
-        account_data.enabled = Some(true);
-
-        let mut receipts =
-            matrix_sdk::ruma::api::client::sync::sync_events::v5::request::Receipts::default();
-        receipts.enabled = Some(true);
-
-        let mut typing =
-            matrix_sdk::ruma::api::client::sync::sync_events::v5::request::Typing::default();
-        typing.enabled = Some(true);
-
-        client
-            .sliding_sync(id)
-            .map_err(|e| DomainError::Protocol(format!("sliding sync init failed: {e}")))?
-            .add_list(direct_messages)
-            .add_list(group_conversations)
-            .with_account_data_extension(account_data)
-            .with_receipt_extension(receipts)
-            .with_typing_extension(typing)
-            .build()
-            .await
-            .map_err(|e| DomainError::Protocol(format!("sliding sync build failed: {e}")))
+    fn sliding_sync_required_state() -> Vec<(StateEventType, String)> {
+        vec![
+            (StateEventType::RoomCreate, String::new()),
+            (StateEventType::RoomMember, "$ME".to_string()),
+            (StateEventType::RoomName, String::new()),
+            (StateEventType::RoomAvatar, String::new()),
+            (StateEventType::RoomTopic, String::new()),
+            (StateEventType::RoomPowerLevels, String::new()),
+            (StateEventType::RoomEncryption, String::new()),
+            (StateEventType::from(ROOM_CONTEXT_STATE_TYPE), String::new()),
+            (
+                StateEventType::from(calls::CALL_MEMBER_EVENT),
+                "*".to_string(),
+            ),
+        ]
     }
 
-    /// Drives Simplified Sliding Sync (`MSC3575`) continuously with `TokenProvider` as the
-    /// single renewal authority. On any error/reconnect, acquires the latest (or freshly
-    /// rotated) bearer from `TokenProvider` and rebuilds the SDK client so token renewal
-    /// never stalls sync.
+    fn build_sliding_sync_body(
+        conn_id: &str,
+        dm_end: u32,
+        group_end: u32,
+        presence_ext_key: Option<&str>,
+    ) -> Value {
+        let required_state = json!([
+            ["m.room.create", ""],
+            ["m.room.member", "$ME"],
+            ["m.room.name", ""],
+            ["m.room.avatar", ""],
+            ["m.room.topic", ""],
+            ["m.room.power_levels", ""],
+            ["m.room.encryption", ""],
+            [ROOM_CONTEXT_STATE_TYPE, ""],
+            [calls::CALL_MEMBER_EVENT, "*"],
+        ]);
+        let mut extensions = serde_json::Map::new();
+        extensions.insert("account_data".into(), json!({ "enabled": true }));
+        extensions.insert("receipts".into(), json!({ "enabled": true }));
+        extensions.insert("typing".into(), json!({ "enabled": true }));
+        if let Some(key) = presence_ext_key {
+            extensions.insert(key.into(), json!({ "enabled": true }));
+        }
+        json!({
+            "conn_id": conn_id,
+            "lists": {
+                "direct_messages": {
+                    "ranges": [[0, dm_end]],
+                    "filters": {
+                        "is_dm": true,
+                        "not_room_types": ["m.space"]
+                    },
+                    "timeline_limit": 1,
+                    "required_state": required_state
+                },
+                "group_conversations": {
+                    "ranges": [[0, group_end]],
+                    "filters": {
+                        "is_dm": false,
+                        "not_room_types": ["m.space"]
+                    },
+                    "timeline_limit": 1,
+                    "required_state": required_state
+                }
+            },
+            "extensions": Value::Object(extensions)
+        })
+    }
+
+    /// Drives Simplified Sliding Sync (`MSC3575` + `MSC4559` presence when advertised) over a
+    /// single HTTP long-poll connection with `TokenProvider` as the single renewal authority.
+    /// On any error/reconnect, acquires the latest (or freshly rotated) bearer from
+    /// `TokenProvider` and rebuilds the SDK state client so token renewal never stalls sync.
     pub async fn run_sliding_sync_loop<FStatus, FUpdate, Fut>(
         &self,
         mut shutdown: watch::Receiver<bool>,
@@ -881,6 +952,8 @@ impl MatrixAdapter {
         Fut: Future<Output = ()> + Send,
     {
         let mut backoff_ms: u64 = 1_000;
+        let requested_required_states =
+            RequestedRequiredStates::new(Self::sliding_sync_required_state(), HashMap::new());
 
         loop {
             if *shutdown.borrow() {
@@ -920,9 +993,9 @@ impl MatrixAdapter {
             };
 
             let client_started = std::time::Instant::now();
-            let client = tokio::select! {
+            let (client, base_client) = tokio::select! {
                 res = self.build_sdk_client(&active_token) => match res {
-                    Ok(c) => c,
+                    Ok(pair) => pair,
                     Err(err) => {
                         warn!(error = %err, backoff_ms, "sliding sync client init failed");
                         on_status(SyncStatus::Backoff {
@@ -946,44 +1019,30 @@ impl MatrixAdapter {
             };
             let client_init_ms = client_started.elapsed().as_millis();
 
-            let sync_build_started = std::time::Instant::now();
-            let sync = tokio::select! {
-                res = Self::build_sliding_sync(&client, "alkemio-main") => match res {
-                    Ok(s) => s,
-                    Err(err) => {
-                        warn!(error = %err, backoff_ms, "failed to build sliding sync");
-                        drop(client);
-                        on_status(SyncStatus::Backoff {
-                            retry_in_ms: backoff_ms,
-                        });
-                        if wait_or_shutdown(&mut shutdown, backoff_ms).await {
-                            on_status(SyncStatus::Disconnected);
-                            return SlidingSyncExit::Shutdown;
-                        }
-                        backoff_ms = (backoff_ms * 2).min(30_000);
-                        continue;
-                    }
-                },
+            let presence_ext_key = tokio::select! {
+                key = self.detect_msc4559_presence_extension() => key,
                 changed = shutdown.changed() => {
                     if changed.is_err() || *shutdown.borrow() {
                         drop(client);
                         on_status(SyncStatus::Disconnected);
                         return SlidingSyncExit::Shutdown;
                     }
-                    drop(client);
-                    continue;
+                    None
                 }
             };
             info!(
                 client_init_ms,
-                sync_build_ms = sync_build_started.elapsed().as_millis(),
+                presence_ext = ?presence_ext_key,
                 "sliding sync initialized"
             );
 
             let mut needs_token_refresh = false;
             {
-                let stream = sync.sync();
-                pin_mut!(stream);
+                let mut pos: Option<String> = None;
+                let mut dm_end: u32 = SLIDING_SYNC_BATCH_SIZE - 1;
+                let mut group_end: u32 = SLIDING_SYNC_BATCH_SIZE - 1;
+                let mut dm_needs_grow = false;
+                let mut group_needs_grow = false;
                 // Per-connection incremental projection cache so each sync tick only re-projects
                 // newly joined or changed rooms (`O(delta)` instead of re-querying SQLite state
                 // for every room on every growing batch or live message).
@@ -1004,324 +1063,444 @@ impl MatrixAdapter {
                             last_evicted_reset_epochs.insert(rid, cur);
                         }
                     }
-                    tokio::select! {
+
+                    let was_initial_pos = pos.is_none();
+                    let timeout_ms = if was_initial_pos || dm_needs_grow || group_needs_grow {
+                        0
+                    } else {
+                        SLIDING_SYNC_POLL_TIMEOUT_MS
+                    };
+                    let Ok(mut sync_url) = self.homeserver_url.join(SLIDING_SYNC_PATH) else {
+                        warn!("invalid sliding sync URL");
+                        break;
+                    };
+                    {
+                        let mut qp = sync_url.query_pairs_mut();
+                        qp.append_pair("timeout", &timeout_ms.to_string());
+                        if let Some(ref cur_pos) = pos {
+                            qp.append_pair("pos", cur_pos);
+                        }
+                    }
+                    let req_body = Self::build_sliding_sync_body(
+                        "alkemio-main",
+                        dm_end,
+                        group_end,
+                        presence_ext_key,
+                    );
+                    let req_fut = self
+                        .http
+                        .client()
+                        .post(sync_url)
+                        .bearer_auth(&active_token)
+                        .timeout(Duration::from_millis(
+                            timeout_ms + SLIDING_SYNC_NETWORK_TIMEOUT_MS,
+                        ))
+                        .json(&req_body)
+                        .send();
+
+                    let http_resp = tokio::select! {
                         changed = shutdown.changed() => {
                             if changed.is_err() || *shutdown.borrow() {
                                 on_status(SyncStatus::Disconnected);
                                 return SlidingSyncExit::Shutdown;
                             }
+                            continue;
                         }
-                        next = stream.next() => {
-                            match next {
-                                Some(Ok(summary)) => {
-                                    tick_index += 1;
-                                    let sync_wait_ms = wait_started.elapsed().as_millis();
-                                    backoff_ms = 1_000;
-                                    on_status(SyncStatus::Syncing);
-                                    let snap_started = std::time::Instant::now();
-                                    let mut dirty_projection: HashSet<RoomId> = summary
-                                        .rooms
-                                        .iter()
-                                        .filter_map(|r| self.codec.parse_room(r.as_str()).ok())
-                                        .collect();
-                                    {
-                                        let mut typing_dirty = self.typing_dirty_rooms.lock().await;
-                                        dirty_projection.extend(typing_dirty.drain());
-                                    }
-                                    {
-                                        let mut account_dirty =
-                                            self.account_data_dirty_rooms.lock().await;
-                                        dirty_projection.extend(account_dirty.drain());
-                                    }
-                                    let receipt_dirty: Vec<RoomId> = {
-                                        let mut guard = self.receipt_dirty_rooms.lock().await;
-                                        guard.drain().collect()
-                                    };
-                                    dirty_projection.extend(receipt_dirty.iter().copied());
-                                    let mut reconcile_muted_rooms = false;
-                                    let muted_rooms = {
-                                        let incoming = self
-                                            .pending_muted_rooms_account_data
-                                            .lock()
-                                            .await
-                                            .take();
-                                        if let Some(mut effective) = incoming {
-                                            {
-                                                let mut recent =
-                                                    self.recent_confirmed_mutes.lock().await;
-                                                recent.retain(|_, (_, seq)| *seq > pre_tick_mute_seq);
-                                                for (&rid, &(is_muted, _)) in recent.iter() {
-                                                    if effective.contains(&rid) != is_muted {
-                                                        reconcile_muted_rooms = true;
-                                                    }
-                                                    if is_muted {
-                                                        effective.insert(rid);
-                                                    } else {
-                                                        effective.remove(&rid);
-                                                    }
-                                                }
-                                            }
-                                            for (&rid, cached_opt) in &projected_cache {
-                                                if let Some(summary) = cached_opt
-                                                    && summary.is_muted != effective.contains(&rid)
-                                                {
-                                                    dirty_projection.insert(rid);
-                                                }
-                                            }
-                                            *self.latest_muted_rooms.write().await =
-                                                Some(effective.clone());
-                                            Some(effective)
-                                        } else {
-                                            None
-                                        }
-                                    };
-                                    let mut reconcile_marked_unread_rooms = Vec::new();
-                                    let marked_unread_updates = {
-                                        let mut incoming: HashMap<RoomId, bool> = {
-                                            let mut guard =
-                                                self.pending_marked_unread_updates.lock().await;
-                                            std::mem::take(&mut *guard)
-                                        };
-                                        if !incoming.is_empty() {
-                                            {
-                                                let mut recent =
-                                                    self.recent_confirmed_marked_unread.lock().await;
-                                                for (rid, unread) in incoming.iter_mut() {
-                                                    if let Some(&(confirmed, seq)) = recent.get(rid)
-                                                    {
-                                                        if seq > pre_tick_marked_unread_seq {
-                                                            if *unread != confirmed {
-                                                                reconcile_marked_unread_rooms
-                                                                    .push(*rid);
-                                                            }
-                                                            *unread = confirmed;
-                                                        } else {
-                                                            recent.remove(rid);
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                            let mut latest =
-                                                self.latest_marked_unread_by_room.write().await;
-                                            for (&rid, &unread) in &incoming {
-                                                latest.insert(rid, unread);
-                                                if let Some(Some(summary)) =
-                                                    projected_cache.get(&rid)
-                                                    && summary.is_marked_unread != unread
-                                                {
-                                                    dirty_projection.insert(rid);
-                                                }
-                                            }
-                                        }
-                                        incoming
-                                    };
-                                    // If a room was reset while `stream.next()` was in flight,
-                                    // the SDK timeline handler for that pre-reset response may
-                                    // have reseeded `latest_preview_by_room`. Clear BOTH
-                                    // `latest_preview_by_room` and `projected_cache` BEFORE
-                                    // projecting so no deleted preview can leak into this tick
-                                    // or the next empty tick.
-                                    {
-                                        let cur_epochs = self.room_reset_epochs.read().await;
-                                        let mut previews =
-                                            self.latest_preview_by_room.write().await;
-                                        for (&rid, &cur) in cur_epochs.iter() {
-                                            if pre_tick_reset_epochs.get(&rid).copied().unwrap_or(0)
-                                                != cur
-                                            {
-                                                previews.remove(&rid);
-                                                projected_cache.remove(&rid);
-                                                dirty_projection.insert(rid);
-                                                last_evicted_reset_epochs.insert(rid, cur);
-                                            }
-                                        }
-                                    }
-                                    let (rooms, sdk_rooms_count, mut observed_profiles) = self
-                                        .snapshot_rooms_incremental(
-                                            &client,
-                                            &mut projected_cache,
-                                            &dirty_projection,
-                                            false,
-                                        )
-                                        .await;
-                                    {
-                                        let mut guard = self.pending_observed_profiles.lock().await;
-                                        observed_profiles.extend(guard.drain(..));
-                                    }
-                                    let snapshot_ms = snap_started.elapsed().as_millis();
-                                    let joined_set: HashSet<RoomId> =
-                                        rooms.iter().map(|r| r.id).collect();
-                                    let (peer_read_events_by_room, peer_reads_by_room): (
-                                        HashMap<RoomId, Vec<MessageId>>,
-                                        HashMap<RoomId, Vec<ObservedPeerRead>>,
-                                    ) = {
-                                        let mut deltas = self.pending_peer_read_deltas.lock().await;
-                                        let mut event_map = HashMap::new();
-                                        let mut detail_map = HashMap::new();
-                                        for (rid, entries) in deltas.drain() {
-                                            if !joined_set.contains(&rid) || entries.is_empty() {
-                                                continue;
-                                            }
-                                            let mut ids: Vec<MessageId> = entries
-                                                .iter()
-                                                .map(|(_, msg_id, _)| *msg_id)
-                                                .collect();
-                                            ids.sort_by_key(|m| m.0);
-                                            ids.dedup();
-                                            event_map.insert(rid, ids);
+                        res = req_fut => match res {
+                            Ok(r) => r,
+                            Err(err) => {
+                                warn!(error = %err, backoff_ms, "sliding sync network error; reconnecting");
+                                break;
+                            }
+                        }
+                    };
 
-                                            let mut details: Vec<ObservedPeerRead> = entries
-                                                .into_iter()
-                                                .filter_map(|(actor_opt, event_id, read_at_ms)| {
-                                                    actor_opt.map(|actor_id| ObservedPeerRead {
-                                                        actor_id,
-                                                        event_id,
-                                                        read_at_ms,
-                                                    })
-                                                })
-                                                .collect();
-                                            if !details.is_empty() {
-                                                details.sort_by_key(|r| (r.actor_id.0, r.event_id.0));
-                                                details.dedup();
-                                                detail_map.insert(rid, details);
-                                            }
-                                        }
-                                        (event_map, detail_map)
-                                    };
-                                    // Filter changed rooms to joined conversations so leaves/kicks
-                                    // and content rooms never enqueue unnecessary reconciliation.
-                                    let changed_ids: Vec<RoomId> = summary
-                                        .rooms
-                                        .iter()
-                                        .filter_map(|r| self.codec.parse_room(r.as_str()).ok())
-                                        .filter(|rid| joined_set.contains(rid))
-                                        .collect();
-                                    let dirty_targets: Vec<(RoomId, MessageId)> = {
-                                        let mut guard = self.pending_target_refreshes.lock().await;
-                                        guard
-                                            .drain()
-                                            .filter(|(rid, _)| joined_set.contains(rid))
-                                            .collect()
-                                    };
-                                    let relation_links: Vec<RoomRelationLink> = {
-                                        let mut guard = self.pending_relation_links.lock().await;
-                                        guard
-                                            .drain(..)
-                                            .filter(|(rid, _, _, _)| joined_set.contains(rid))
-                                            .collect()
-                                    };
-                                    let redacted_events: Vec<(RoomId, MessageId)> = {
-                                        let mut guard = self.pending_redactions.lock().await;
-                                        guard
-                                            .drain(..)
-                                            .filter(|(rid, _)| joined_set.contains(rid))
-                                            .collect()
-                                    };
-                                    let redacted_reactions: Vec<(RoomId, MessageId)> = {
-                                        let mut guard =
-                                            self.pending_redacted_reactions.lock().await;
-                                        guard
-                                            .drain(..)
-                                            .filter(|(rid, _)| joined_set.contains(rid))
-                                            .collect()
-                                    };
-                                    let observed_reactions: Vec<ObservedReactionSender> = {
-                                        let mut guard =
-                                            self.pending_observed_reactions.lock().await;
-                                        guard
-                                            .drain(..)
-                                            .filter(|obs| joined_set.contains(&obs.room_id))
-                                            .collect()
-                                    };
-                                    let incoming_calls: Vec<IncomingCall> = {
-                                        let mut guard = self.pending_incoming_calls.lock().await;
-                                        guard
-                                            .drain(..)
-                                            .filter(|c| joined_set.contains(&c.room_id))
-                                            .collect()
-                                    };
-                                    let call_declines: Vec<CallDeclineSignal> = {
-                                        let mut guard = self.pending_call_declines.lock().await;
-                                        guard
-                                            .drain(..)
-                                            .filter(|(rid, _, _, _)| joined_set.contains(rid))
-                                            .collect()
-                                    };
-                                    // Evict any room whose reset epoch advanced during projection
-                                    // from both `projected_cache` and `latest_preview_by_room`.
-                                    {
-                                        let cur_epochs = self.room_reset_epochs.read().await;
-                                        let mut previews =
-                                            self.latest_preview_by_room.write().await;
-                                        for (&rid, &cur) in cur_epochs.iter() {
-                                            if last_evicted_reset_epochs
-                                                .get(&rid)
-                                                .copied()
-                                                .unwrap_or(0)
-                                                != cur
-                                            {
-                                                previews.remove(&rid);
-                                                projected_cache.remove(&rid);
-                                                last_evicted_reset_epochs.insert(rid, cur);
-                                            }
-                                        }
+                    let status = http_resp.status();
+                    let body_bytes = tokio::select! {
+                        changed = shutdown.changed() => {
+                            if changed.is_err() || *shutdown.borrow() {
+                                on_status(SyncStatus::Disconnected);
+                                return SlidingSyncExit::Shutdown;
+                            }
+                            continue;
+                        }
+                        res = http_resp.bytes() => match res {
+                            Ok(b) => b,
+                            Err(err) => {
+                                warn!(error = %err, backoff_ms, "sliding sync body read error; reconnecting");
+                                break;
+                            }
+                        }
+                    };
+
+                    if status == reqwest::StatusCode::UNAUTHORIZED {
+                        warn!("sliding sync returned 401; refreshing token");
+                        needs_token_refresh = true;
+                        break;
+                    }
+                    if !status.is_success() {
+                        let body_text = String::from_utf8_lossy(&body_bytes);
+                        if status == reqwest::StatusCode::BAD_REQUEST
+                            && body_text.contains("M_UNKNOWN_POS")
+                        {
+                            warn!("sliding sync returned M_UNKNOWN_POS; resetting position");
+                            pos = None;
+                            dm_end = SLIDING_SYNC_BATCH_SIZE - 1;
+                            group_end = SLIDING_SYNC_BATCH_SIZE - 1;
+                            dm_needs_grow = false;
+                            group_needs_grow = false;
+                            continue;
+                        }
+                        warn!(
+                            status = %status,
+                            body = %body_text,
+                            backoff_ms,
+                            "sliding sync HTTP error; reconnecting"
+                        );
+                        break;
+                    }
+
+                    let raw_json: Value = match serde_json::from_slice(&body_bytes) {
+                        Ok(v) => v,
+                        Err(err) => {
+                            warn!(error = %err, "sliding sync JSON parse failed; reconnecting");
+                            break;
+                        }
+                    };
+                    let http_res = match ::http::Response::builder()
+                        .status(200)
+                        .header(::http::header::CONTENT_TYPE, "application/json")
+                        .body(body_bytes.to_vec())
+                    {
+                        Ok(r) => r,
+                        Err(err) => {
+                            warn!(error = %err, "sliding sync response wrapper failed");
+                            break;
+                        }
+                    };
+                    let v5_response = match matrix_sdk::ruma::api::client::sync::sync_events::v5::Response::try_from_http_response(http_res) {
+                        Ok(r) => r,
+                        Err(err) => {
+                            warn!(error = %err, "sliding sync v5 decode failed; reconnecting");
+                            break;
+                        }
+                    };
+
+                    let (_presence_ext_seen, presence_updates) =
+                        extract_msc4559_presence_updates(&self.codec, &raw_json);
+                    let initial_presence_snapshot = was_initial_pos && presence_ext_key.is_some();
+
+                    let sync_response = {
+                        let state_store_guard = base_client.state_store_lock().lock().await;
+                        match base_client
+                            .process_sliding_sync(
+                                &v5_response,
+                                &requested_required_states,
+                                &state_store_guard,
+                            )
+                            .await
+                        {
+                            Ok(sr) => sr,
+                            Err(err) => {
+                                warn!(error = %err, "base_client process_sliding_sync failed; reconnecting");
+                                break;
+                            }
+                        }
+                    };
+                    self.ingest_sync_response(&sync_response, &v5_response.extensions.receipts)
+                        .await;
+
+                    pos = Some(v5_response.pos.clone());
+                    let dm_count = v5_response
+                        .lists
+                        .get("direct_messages")
+                        .map(|l| u32::try_from(u64::from(l.count)).unwrap_or(u32::MAX))
+                        .unwrap_or(0);
+                    let group_count = v5_response
+                        .lists
+                        .get("group_conversations")
+                        .map(|l| u32::try_from(u64::from(l.count)).unwrap_or(u32::MAX))
+                        .unwrap_or(0);
+                    if dm_count > dm_end + 1 {
+                        dm_end = dm_end
+                            .saturating_add(SLIDING_SYNC_BATCH_SIZE)
+                            .min(dm_count - 1);
+                        dm_needs_grow = true;
+                    } else {
+                        dm_needs_grow = false;
+                    }
+                    if group_count > group_end + 1 {
+                        group_end = group_end
+                            .saturating_add(SLIDING_SYNC_BATCH_SIZE)
+                            .min(group_count - 1);
+                        group_needs_grow = true;
+                    } else {
+                        group_needs_grow = false;
+                    }
+
+                    tick_index += 1;
+                    let sync_wait_ms = wait_started.elapsed().as_millis();
+                    backoff_ms = 1_000;
+                    on_status(SyncStatus::Syncing);
+                    let snap_started = std::time::Instant::now();
+                    let summary_room_ids: Vec<RoomId> = v5_response
+                        .rooms
+                        .keys()
+                        .filter_map(|r| self.codec.parse_room(r.as_str()).ok())
+                        .collect();
+                    let mut dirty_projection: HashSet<RoomId> =
+                        summary_room_ids.iter().copied().collect();
+                    {
+                        let mut typing_dirty = self.typing_dirty_rooms.lock().await;
+                        dirty_projection.extend(typing_dirty.drain());
+                    }
+                    {
+                        let mut account_dirty = self.account_data_dirty_rooms.lock().await;
+                        dirty_projection.extend(account_dirty.drain());
+                    }
+                    let receipt_dirty: Vec<RoomId> = {
+                        let mut guard = self.receipt_dirty_rooms.lock().await;
+                        guard.drain().collect()
+                    };
+                    dirty_projection.extend(receipt_dirty.iter().copied());
+                    let mut reconcile_muted_rooms = false;
+                    let muted_rooms = {
+                        let incoming = self.pending_muted_rooms_account_data.lock().await.take();
+                        if let Some(mut effective) = incoming {
+                            {
+                                let mut recent = self.recent_confirmed_mutes.lock().await;
+                                recent.retain(|_, (_, seq)| *seq > pre_tick_mute_seq);
+                                for (&rid, &(is_muted, _)) in recent.iter() {
+                                    if effective.contains(&rid) != is_muted {
+                                        reconcile_muted_rooms = true;
                                     }
-                                    info!(
-                                        tick = tick_index,
-                                        sync_wait_ms,
-                                        snapshot_ms,
-                                        sdk_rooms = sdk_rooms_count,
-                                        summary_rooms = summary.rooms.len(),
-                                        conversations = rooms.len(),
-                                        changed_conversations = changed_ids.len(),
-                                        "sliding sync tick processed"
-                                    );
-                                    let chat_folders_account_data = {
-                                        self.pending_chat_folders_account_data.lock().await.take()
-                                    };
-                                    on_update(SyncUpdateBatch {
-                                        rooms,
-                                        changed_rooms: changed_ids,
-                                        dirty_targets,
-                                        relation_links,
-                                        redacted_events,
-                                        redacted_reactions,
-                                        peer_read_events_by_room,
-                                        peer_reads_by_room,
-                                        observed_profiles,
-                                        observed_reactions,
-                                        incoming_calls,
-                                        call_declines,
-                                        pre_tick_reset_epochs,
-                                        chat_folders_account_data,
-                                        muted_rooms,
-                                        reconcile_muted_rooms,
-                                        marked_unread_updates,
-                                        reconcile_marked_unread_rooms,
-                                    })
-                                    .await;
-                                    if *shutdown.borrow() {
-                                        on_status(SyncStatus::Disconnected);
-                                        return SlidingSyncExit::Shutdown;
+                                    if is_muted {
+                                        effective.insert(rid);
+                                    } else {
+                                        effective.remove(&rid);
                                     }
                                 }
-                                Some(Err(err)) => {
-                                    let msg = err.to_string();
-                                    warn!(error = %msg, backoff_ms, "sliding sync error; reconnecting");
-                                    if msg.contains("M_UNKNOWN_TOKEN") || msg.contains("401") {
-                                        needs_token_refresh = true;
-                                    }
-                                    break;
+                            }
+                            for (&rid, cached_opt) in &projected_cache {
+                                if let Some(summary) = cached_opt
+                                    && summary.is_muted != effective.contains(&rid)
+                                {
+                                    dirty_projection.insert(rid);
                                 }
-                                None => {
-                                    break;
+                            }
+                            *self.latest_muted_rooms.write().await = Some(effective.clone());
+                            Some(effective)
+                        } else {
+                            None
+                        }
+                    };
+                    let mut reconcile_marked_unread_rooms = Vec::new();
+                    let marked_unread_updates = {
+                        let mut incoming: HashMap<RoomId, bool> = {
+                            let mut guard = self.pending_marked_unread_updates.lock().await;
+                            std::mem::take(&mut *guard)
+                        };
+                        if !incoming.is_empty() {
+                            {
+                                let mut recent = self.recent_confirmed_marked_unread.lock().await;
+                                for (rid, unread) in incoming.iter_mut() {
+                                    if let Some(&(confirmed, seq)) = recent.get(rid) {
+                                        if seq > pre_tick_marked_unread_seq {
+                                            if *unread != confirmed {
+                                                reconcile_marked_unread_rooms.push(*rid);
+                                            }
+                                            *unread = confirmed;
+                                        } else {
+                                            recent.remove(rid);
+                                        }
+                                    }
+                                }
+                            }
+                            let mut latest = self.latest_marked_unread_by_room.write().await;
+                            for (&rid, &unread) in &incoming {
+                                latest.insert(rid, unread);
+                                if let Some(Some(summary)) = projected_cache.get(&rid)
+                                    && summary.is_marked_unread != unread
+                                {
+                                    dirty_projection.insert(rid);
                                 }
                             }
                         }
+                        incoming
+                    };
+                    // If a room was reset while the Sliding Sync poll was in flight,
+                    // clear BOTH `latest_preview_by_room` and `projected_cache` BEFORE
+                    // projecting so no deleted preview can leak into this tick or the next.
+                    {
+                        let cur_epochs = self.room_reset_epochs.read().await;
+                        let mut previews = self.latest_preview_by_room.write().await;
+                        for (&rid, &cur) in cur_epochs.iter() {
+                            if pre_tick_reset_epochs.get(&rid).copied().unwrap_or(0) != cur {
+                                previews.remove(&rid);
+                                projected_cache.remove(&rid);
+                                dirty_projection.insert(rid);
+                                last_evicted_reset_epochs.insert(rid, cur);
+                            }
+                        }
+                    }
+                    let (rooms, sdk_rooms_count, mut observed_profiles) = self
+                        .snapshot_rooms_incremental(
+                            &client,
+                            &mut projected_cache,
+                            &dirty_projection,
+                            false,
+                        )
+                        .await;
+                    {
+                        let mut guard = self.pending_observed_profiles.lock().await;
+                        observed_profiles.extend(guard.drain(..));
+                    }
+                    let snapshot_ms = snap_started.elapsed().as_millis();
+                    let joined_set: HashSet<RoomId> = rooms.iter().map(|r| r.id).collect();
+                    let (peer_read_events_by_room, peer_reads_by_room): (
+                        HashMap<RoomId, Vec<MessageId>>,
+                        HashMap<RoomId, Vec<ObservedPeerRead>>,
+                    ) = {
+                        let mut deltas = self.pending_peer_read_deltas.lock().await;
+                        let mut event_map = HashMap::new();
+                        let mut detail_map = HashMap::new();
+                        for (rid, entries) in deltas.drain() {
+                            if !joined_set.contains(&rid) || entries.is_empty() {
+                                continue;
+                            }
+                            let mut ids: Vec<MessageId> =
+                                entries.iter().map(|(_, msg_id, _)| *msg_id).collect();
+                            ids.sort_by_key(|m| m.0);
+                            ids.dedup();
+                            event_map.insert(rid, ids);
+
+                            let mut details: Vec<ObservedPeerRead> = entries
+                                .into_iter()
+                                .filter_map(|(actor_opt, event_id, read_at_ms)| {
+                                    actor_opt.map(|actor_id| ObservedPeerRead {
+                                        actor_id,
+                                        event_id,
+                                        read_at_ms,
+                                    })
+                                })
+                                .collect();
+                            if !details.is_empty() {
+                                details.sort_by_key(|r| (r.actor_id.0, r.event_id.0));
+                                details.dedup();
+                                detail_map.insert(rid, details);
+                            }
+                        }
+                        (event_map, detail_map)
+                    };
+                    let changed_ids: Vec<RoomId> = summary_room_ids
+                        .iter()
+                        .copied()
+                        .filter(|rid| joined_set.contains(rid))
+                        .collect();
+                    let dirty_targets: Vec<(RoomId, MessageId)> = {
+                        let mut guard = self.pending_target_refreshes.lock().await;
+                        guard
+                            .drain()
+                            .filter(|(rid, _)| joined_set.contains(rid))
+                            .collect()
+                    };
+                    let relation_links: Vec<RoomRelationLink> = {
+                        let mut guard = self.pending_relation_links.lock().await;
+                        guard
+                            .drain(..)
+                            .filter(|(rid, _, _, _)| joined_set.contains(rid))
+                            .collect()
+                    };
+                    let redacted_events: Vec<(RoomId, MessageId)> = {
+                        let mut guard = self.pending_redactions.lock().await;
+                        guard
+                            .drain(..)
+                            .filter(|(rid, _)| joined_set.contains(rid))
+                            .collect()
+                    };
+                    let redacted_reactions: Vec<(RoomId, MessageId)> = {
+                        let mut guard = self.pending_redacted_reactions.lock().await;
+                        guard
+                            .drain(..)
+                            .filter(|(rid, _)| joined_set.contains(rid))
+                            .collect()
+                    };
+                    let observed_reactions: Vec<ObservedReactionSender> = {
+                        let mut guard = self.pending_observed_reactions.lock().await;
+                        guard
+                            .drain(..)
+                            .filter(|obs| joined_set.contains(&obs.room_id))
+                            .collect()
+                    };
+                    let incoming_calls: Vec<IncomingCall> = {
+                        let mut guard = self.pending_incoming_calls.lock().await;
+                        guard
+                            .drain(..)
+                            .filter(|c| joined_set.contains(&c.room_id))
+                            .collect()
+                    };
+                    let call_declines: Vec<CallDeclineSignal> = {
+                        let mut guard = self.pending_call_declines.lock().await;
+                        guard
+                            .drain(..)
+                            .filter(|(rid, _, _, _)| joined_set.contains(rid))
+                            .collect()
+                    };
+                    // Evict any room whose reset epoch advanced during projection
+                    // from both `projected_cache` and `latest_preview_by_room`.
+                    {
+                        let cur_epochs = self.room_reset_epochs.read().await;
+                        let mut previews = self.latest_preview_by_room.write().await;
+                        for (&rid, &cur) in cur_epochs.iter() {
+                            if last_evicted_reset_epochs.get(&rid).copied().unwrap_or(0) != cur {
+                                previews.remove(&rid);
+                                projected_cache.remove(&rid);
+                                last_evicted_reset_epochs.insert(rid, cur);
+                            }
+                        }
+                    }
+                    info!(
+                        tick = tick_index,
+                        sync_wait_ms,
+                        snapshot_ms,
+                        sdk_rooms = sdk_rooms_count,
+                        summary_rooms = summary_room_ids.len(),
+                        conversations = rooms.len(),
+                        changed_conversations = changed_ids.len(),
+                        presence_updates = presence_updates.len(),
+                        "sliding sync tick processed"
+                    );
+                    let chat_folders_account_data =
+                        { self.pending_chat_folders_account_data.lock().await.take() };
+                    on_update(SyncUpdateBatch {
+                        rooms,
+                        changed_rooms: changed_ids,
+                        dirty_targets,
+                        relation_links,
+                        redacted_events,
+                        redacted_reactions,
+                        peer_read_events_by_room,
+                        peer_reads_by_room,
+                        observed_profiles,
+                        observed_reactions,
+                        incoming_calls,
+                        call_declines,
+                        pre_tick_reset_epochs,
+                        chat_folders_account_data,
+                        muted_rooms,
+                        reconcile_muted_rooms,
+                        marked_unread_updates,
+                        reconcile_marked_unread_rooms,
+                        presence_updates,
+                        initial_presence_snapshot,
+                    })
+                    .await;
+                    if *shutdown.borrow() {
+                        on_status(SyncStatus::Disconnected);
+                        return SlidingSyncExit::Shutdown;
                     }
                 }
             }
-            drop(sync);
             drop(client);
 
             if needs_token_refresh {
@@ -1984,6 +2163,10 @@ impl MatrixAdapter {
 
     pub async fn fetch_fully_read(&self, room_id: RoomId) -> DomainResult<Option<MessageId>> {
         self.messaging().fetch_fully_read(room_id).await
+    }
+
+    pub async fn get_presence(&self, actor_id: ActorId) -> DomainResult<Option<PresenceState>> {
+        self.messaging().get_presence(actor_id).await
     }
 
     pub async fn set_presence(

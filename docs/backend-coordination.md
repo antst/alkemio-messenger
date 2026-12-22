@@ -74,7 +74,7 @@
 ## 8. Room-Scoped `m.marked_unread` Account Data & Cross-Room Media Reuse (WP-M3b Notes)
 
 - **Room-scoped `m.marked_unread` (Matrix v1.12 / MSC2867):**
-  - **Server status:** Planned in `server-go`'s upcoming read-state PR (`R3`, after performance PRs). Until merged, `internal/adapter/matrixclient/send_account_data.go:89` returns HTTP `404` for room account data.
+  - **Tracking PR:** https://github.com/alkem-io/server-go/pull/385 (`R3`, scheduled after `#379`). Until merged, `internal/adapter/matrixclient/send_account_data.go:89` returns HTTP `404` for room account data.
   - **Behavior in `alkemio`:** `set_room_marked_unread` issues `PUT /_matrix/client/v3/user/{userId}/rooms/{roomId}/account_data/m.marked_unread` (`{"unread": true|false}`) and Sliding Sync ingests `m.marked_unread` room account data (`extensions.account_data.rooms`) across devices; HTTP `404` falls back cleanly to local SQLite persistence (`rooms.is_marked_unread`) so `amsg` works seamlessly on both current prod and upcoming R3 servers. Reading a manually marked-unread room also clears `m.marked_unread` (`{"unread": false}`).
 - **Cross-room media forwarding (`forward_message`):**
   - **Verified against `server-go`:** `internal/adapter/postgres/matrix_media.go:40-85` (`MatrixMediaForSend`) enforces uploader/room media access checks on send rather than allowing arbitrary cross-room `mxc://` references.
@@ -103,6 +103,17 @@ WP-COLLAB-1a targets `server-go` at `d455e66ee` and the Memo extensions and wire
 - **B1 · Phone Whiteboard viewer admission.** Tracked with `seed@yolo5`. The planned `?mode=view` admission parameter keeps the writer slot available when a read-only phone opens a board in a single-editor space. [Review finding D11](WORKPACKS.md#wp-collab-1a-review-follow-ups).
 - **Document links.** The client classifies public Whiteboard IDs and same-origin Memo, Whiteboard and callout document paths. It uses `node(id: UUID!)` for IDs and `resolve(url: String!)` for paths, including document content on a resolved post. The live resolver coverage for all three path families remains to be verified.
 - **Memo schema.** The web Memo stack at the audited revision excludes TipTap TaskList and TaskItem. Enabling native task-list authoring requires a compatible web schema and corresponding conformance fixtures.
+
+## 11. Live Presence (`alkem-io/server-go#362` — MSC4559 Sliding Sync & Status Read)
+
+- **Tracking PR:** https://github.com/alkem-io/server-go/pull/362 (**Merged** on `alkem-io/server-go develop`, fixing `#361`).
+- **Contract:**
+  - `/_matrix/client/versions` advertises `unstable_features["org.continuwuity.presence_v2.msc4559"] = true`.
+  - Simplified Sliding Sync (`POST /_matrix/client/unstable/org.matrix.simplified_msc3575/sync`) enables `"org.continuwuity.presence_v2.msc4559.presence": { "enabled": true }` inside the existing sync connection (zero extra connections or wake load) and parses `user_ids` (`online`, `unavailable`, or omitted/`offline`, plus MSC4532 aliases and future stable `presence` extension key).
+  - `GET /_matrix/client/v3/presence/{userId}/status` returns presence for self or any actor sharing a direct/group room, answering `403 M_FORBIDDEN` otherwise (`404` on pre-`#362` servers; both map cleanly to `Ok(None)`).
+- **Behavior in `alkemio`:**
+  - `alkemio-matrix` auto-detects MSC4559 from `/_matrix/client/versions` on connect, reconciles stale cached presence on the initial snapshot of each connection, and persists live deltas into `alkemio-store` (`actor_presence`), hydrating both DM `peer_presence` and `list_members` `RoomMember.presence` without overwriting live presence with `Offline`.
+  - Older servers without `#362` simply omit the extension and stay cleanly compatible.
 - **Remaining live checks.** Confirm relative `/api/files/{id}` image references render in Memo PDF, validate viewer and single-editor behavior on the target deployment, and verify PDF export against a saved native edit.
 
 ## 11. Peer Presence for Sliding Sync Clients (`alkem-io/server-go#361`)

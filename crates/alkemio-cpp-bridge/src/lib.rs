@@ -153,6 +153,25 @@ pub mod ffi {
         Offline,
     }
 
+    #[derive(Debug, Clone)]
+    pub struct CppActorPresence {
+        pub actor_id: String,
+        pub presence: CppPresenceState,
+    }
+
+    #[derive(Debug, Clone)]
+    pub struct CppActorPresenceListResult {
+        pub entries: Vec<CppActorPresence>,
+        pub error: CppError,
+    }
+
+    #[derive(Debug, Clone)]
+    pub struct CppOptionalPresenceResult {
+        pub has_value: bool,
+        pub value: CppPresenceState,
+        pub error: CppError,
+    }
+
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub enum CppSendState {
         LocalEcho,
@@ -508,6 +527,7 @@ pub mod ffi {
         SyncStatusChanged,
         RoomsUpdated,
         ChatFoldersChanged,
+        PresenceUpdated,
         AppPreferencesChanged,
         TimelineUpdated,
         OutboxUpdated,
@@ -2069,6 +2089,11 @@ pub mod ffi {
             is_member: bool,
         ) -> CppUnitResult;
         fn mark_folder_read(self: &CppAlkemioClient, folder_id: &str) -> CppU32Result;
+        fn cached_actor_presence(self: &CppAlkemioClient) -> CppActorPresenceListResult;
+        fn refresh_actor_presence(
+            self: &CppAlkemioClient,
+            actor_id: &str,
+        ) -> CppOptionalPresenceResult;
         fn set_presence(
             self: &CppAlkemioClient,
             state: CppPresenceState,
@@ -3698,6 +3723,10 @@ fn map_core_event(ev: CoreEvent) -> Option<ffi::CppCoreEvent> {
             kind: ffi::CppCoreEventKind::ChatFoldersChanged,
             ..base
         }),
+        CoreEvent::PresenceUpdated => Some(ffi::CppCoreEvent {
+            kind: ffi::CppCoreEventKind::PresenceUpdated,
+            ..base
+        }),
         CoreEvent::AppPreferencesChanged(prefs) => Some(ffi::CppCoreEvent {
             kind: ffi::CppCoreEventKind::AppPreferencesChanged,
             preferences: map_app_preferences(prefs),
@@ -4381,6 +4410,62 @@ impl CppAlkemioClient {
             },
             Err(err) => ffi::CppU32Result {
                 value: 0,
+                error: map_error(err),
+            },
+        }
+    }
+
+    pub fn cached_actor_presence(&self) -> ffi::CppActorPresenceListResult {
+        match self.engine.cached_actor_presence() {
+            Ok(map) => {
+                let mut entries: Vec<ffi::CppActorPresence> = map
+                    .into_iter()
+                    .map(|(actor_id, presence)| ffi::CppActorPresence {
+                        actor_id: actor_id.0.to_string(),
+                        presence: map_presence(presence),
+                    })
+                    .collect();
+                entries.sort_by(|a, b| a.actor_id.cmp(&b.actor_id));
+                ffi::CppActorPresenceListResult {
+                    entries,
+                    error: no_error(),
+                }
+            }
+            Err(err) => ffi::CppActorPresenceListResult {
+                entries: Vec::new(),
+                error: map_error(err),
+            },
+        }
+    }
+
+    pub fn refresh_actor_presence(&self, actor_id: &str) -> ffi::CppOptionalPresenceResult {
+        let actor_uuid = match parse_uuid(actor_id, "actor_id") {
+            Ok(u) => ActorId(u),
+            Err(err) => {
+                return ffi::CppOptionalPresenceResult {
+                    has_value: false,
+                    value: ffi::CppPresenceState::Offline,
+                    error: map_error(err),
+                };
+            }
+        };
+        match self
+            .rt
+            .block_on(self.engine.refresh_actor_presence(actor_uuid))
+        {
+            Ok(Some(state)) => ffi::CppOptionalPresenceResult {
+                has_value: true,
+                value: map_presence(state),
+                error: no_error(),
+            },
+            Ok(None) => ffi::CppOptionalPresenceResult {
+                has_value: false,
+                value: ffi::CppPresenceState::Offline,
+                error: no_error(),
+            },
+            Err(err) => ffi::CppOptionalPresenceResult {
+                has_value: false,
+                value: ffi::CppPresenceState::Offline,
                 error: map_error(err),
             },
         }

@@ -653,6 +653,18 @@ impl<'a> MessagingOps<'a> {
         }
     }
 
+    pub async fn get_presence(&self, actor_id: ActorId) -> DomainResult<Option<PresenceState>> {
+        let user = self.codec.format_user(actor_id);
+        let path = format!("/_matrix/client/v3/presence/{}/status", encode_seg(&user));
+        match self.http.get_json::<Value>(&path).await {
+            Ok(resp) => Ok(Some(parse_presence_wire(
+                resp.get("presence").and_then(Value::as_str),
+            ))),
+            Err(DomainError::Forbidden(_) | DomainError::NotFound(_)) => Ok(None),
+            Err(err) => Err(err),
+        }
+    }
+
     pub async fn set_presence(
         &self,
         presence: PresenceState,
@@ -759,6 +771,21 @@ fn attach_relations(
             });
         }
         (None, None) => {}
+    }
+}
+
+/// Maps a Matrix presence wire value (spec `online` / `unavailable` / `offline`, MSC4532
+/// `org.continuwuity.presence_v2.msc4532.{active,idle,busy}`, or omitted per MSC4559) into
+/// `PresenceState`.
+pub fn parse_presence_wire(raw: Option<&str>) -> PresenceState {
+    match raw {
+        Some("online" | "org.continuwuity.presence_v2.msc4532.active") => PresenceState::Online,
+        Some(
+            "unavailable"
+            | "org.continuwuity.presence_v2.msc4532.idle"
+            | "org.continuwuity.presence_v2.msc4532.busy",
+        ) => PresenceState::Unavailable,
+        _ => PresenceState::Offline,
     }
 }
 

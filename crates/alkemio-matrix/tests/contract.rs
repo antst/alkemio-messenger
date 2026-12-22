@@ -1,11 +1,11 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use alkemio_auth::TokenProvider;
 use alkemio_domain::{
     ActorId, AuthSession, DeviceId, DomainError, DomainResult, MatrixIdCodec, MediaAttachment,
-    MediaVariant, Mentions, MessageBody, MessageId, RoomId, SyncStatus,
+    MediaVariant, Mentions, MessageBody, MessageId, PresenceState, RoomId, SyncStatus,
 };
 use alkemio_matrix::MatrixAdapter;
 use alkemio_matrix::calls::CallOps;
@@ -3036,4 +3036,256 @@ async fn room_marked_unread_put_get_404_fallback_and_sliding_sync_contract() {
     assert!(captured[0].rooms[0].is_marked_unread);
     assert_eq!(captured[1].marked_unread_updates.get(&room_a), Some(&false));
     assert!(!captured[1].rooms[0].is_marked_unread);
+}
+
+#[tokio::test]
+async fn get_presence_parses_spec_msc4532_and_handles_403_404_contract() {
+    let me = ActorId(Uuid::new_v4());
+    let online_peer = ActorId(Uuid::new_v4());
+    let idle_peer = ActorId(Uuid::new_v4());
+    let offline_peer = ActorId(Uuid::new_v4());
+    let forbidden_peer = ActorId(Uuid::new_v4());
+    let missing_peer = ActorId(Uuid::new_v4());
+    let codec = MatrixIdCodec::new("alkem.io").unwrap();
+
+    let p_online = format!(
+        "/_matrix/client/v3/presence/{}/status",
+        url::form_urlencoded::byte_serialize(codec.format_user(online_peer).as_bytes())
+            .collect::<String>()
+    );
+    let p_idle = format!(
+        "/_matrix/client/v3/presence/{}/status",
+        url::form_urlencoded::byte_serialize(codec.format_user(idle_peer).as_bytes())
+            .collect::<String>()
+    );
+    let p_offline = format!(
+        "/_matrix/client/v3/presence/{}/status",
+        url::form_urlencoded::byte_serialize(codec.format_user(offline_peer).as_bytes())
+            .collect::<String>()
+    );
+    let p_forbidden = format!(
+        "/_matrix/client/v3/presence/{}/status",
+        url::form_urlencoded::byte_serialize(codec.format_user(forbidden_peer).as_bytes())
+            .collect::<String>()
+    );
+    let p_missing = format!(
+        "/_matrix/client/v3/presence/{}/status",
+        url::form_urlencoded::byte_serialize(codec.format_user(missing_peer).as_bytes())
+            .collect::<String>()
+    );
+
+    let (base, recorded) = spawn_mock_server(move |req| {
+        if req.path == p_online {
+            (
+                200,
+                "application/json",
+                br#"{"presence":"online","currently_active":true,"last_active_ago":120}"#.to_vec(),
+            )
+        } else if req.path == p_idle {
+            (
+                200,
+                "application/json",
+                br#"{"presence":"org.continuwuity.presence_v2.msc4532.idle"}"#.to_vec(),
+            )
+        } else if req.path == p_offline {
+            (
+                200,
+                "application/json",
+                br#"{"presence":"offline"}"#.to_vec(),
+            )
+        } else if req.path == p_forbidden {
+            (
+                403,
+                "application/json",
+                br#"{"errcode":"M_FORBIDDEN","error":"You are not allowed to see their presence."}"#
+                    .to_vec(),
+            )
+        } else if req.path == p_missing {
+            (
+                404,
+                "application/json",
+                br#"{"errcode":"M_UNRECOGNIZED","error":"Unrecognized request"}"#.to_vec(),
+            )
+        } else {
+            (404, "application/json", b"{}".to_vec())
+        }
+    })
+    .await;
+
+    let http = MatrixHttp::new(
+        reqwest::Client::new(),
+        base,
+        Arc::new(StaticToken("tok-pres".into())),
+    );
+    let ops = MessagingOps {
+        http: &http,
+        codec: &codec,
+        my_actor_id: me,
+    };
+
+    assert_eq!(
+        ops.get_presence(online_peer).await.unwrap(),
+        Some(PresenceState::Online)
+    );
+    assert_eq!(
+        ops.get_presence(idle_peer).await.unwrap(),
+        Some(PresenceState::Unavailable)
+    );
+    assert_eq!(
+        ops.get_presence(offline_peer).await.unwrap(),
+        Some(PresenceState::Offline)
+    );
+    assert_eq!(ops.get_presence(forbidden_peer).await.unwrap(), None);
+    assert_eq!(ops.get_presence(missing_peer).await.unwrap(), None);
+
+    let reqs = recorded.lock().unwrap();
+    assert_eq!(reqs.len(), 5);
+    for req in reqs.iter() {
+        assert_eq!(req.method, "GET");
+        assert_eq!(req.auth.as_deref(), Some("Bearer tok-pres"));
+    }
+}
+
+#[tokio::test]
+async fn sliding_sync_msc4559_presence_extension_contract() {
+    let dir = tempfile::tempdir().unwrap();
+    let me = ActorId(Uuid::new_v4());
+    let peer_a = ActorId(Uuid::new_v4());
+    let peer_b = ActorId(Uuid::new_v4());
+    let room_a = RoomId(Uuid::new_v4());
+    let codec = MatrixIdCodec::new("alkem.io").unwrap();
+    let me_wire = codec.format_user(me);
+    let peer_a_wire = codec.format_user(peer_a);
+    let peer_b_wire = codec.format_user(peer_b);
+    let room_a_wire = codec.format_room(room_a);
+    let tick = Arc::new(AtomicUsize::new(0));
+    let tick_srv = tick.clone();
+    let sync_bodies = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let sync_bodies_srv = sync_bodies.clone();
+
+    let (base, _recorded) = spawn_mock_server(move |req| {
+        if req.path == "/_matrix/client/versions" {
+            return (
+                200,
+                "application/json",
+                br#"{"versions":["v1.11"],"unstable_features":{"org.matrix.simplified_msc3575":true,"org.continuwuity.presence_v2.msc4559":true}}"#
+                    .to_vec(),
+            );
+        }
+        if req.path.starts_with("/_matrix/client/unstable/org.matrix.simplified_msc3575/sync") {
+            if let Ok(v) = serde_json::from_str::<Value>(&req.body) {
+                sync_bodies_srv.lock().unwrap().push(v);
+            }
+            let n = tick_srv.fetch_add(1, Ordering::SeqCst);
+            let resp = if n == 0 {
+                json!({
+                    "pos": "p1",
+                    "lists": {
+                        "direct_messages": { "count": 1, "ops": [] },
+                        "group_conversations": { "count": 0, "ops": [] }
+                    },
+                    "rooms": {
+                        room_a_wire.clone(): {
+                            "name": "Peer A",
+                            "initial": true,
+                            "timeline": [],
+                            "required_state": [
+                                { "type": "m.room.create", "state_key": "", "sender": me_wire.clone(), "origin_server_ts": 1, "event_id": "$c1", "content": { "room_version": "11" } }
+                            ]
+                        }
+                    },
+                    "extensions": {
+                        "org.continuwuity.presence_v2.msc4559.presence": {
+                            "user_ids": {
+                                peer_a_wire.clone(): { "presence": "online", "status": { "msg": "Active" } },
+                                peer_b_wire.clone(): { "presence": "unavailable" }
+                            }
+                        }
+                    }
+                })
+            } else {
+                // Omitting `presence` inside a user_ids entry means Offline per MSC4559.
+                json!({
+                    "pos": "p2",
+                    "lists": {
+                        "direct_messages": { "count": 1, "ops": [] },
+                        "group_conversations": { "count": 0, "ops": [] }
+                    },
+                    "rooms": {},
+                    "extensions": {
+                        "org.continuwuity.presence_v2.msc4559.presence": {
+                            "user_ids": {
+                                peer_a_wire.clone(): {}
+                            }
+                        }
+                    }
+                })
+            };
+            return (200, "application/json", serde_json::to_vec(&resp).unwrap());
+        }
+        (200, "application/json", b"{}".to_vec())
+    })
+    .await;
+
+    let session = AuthSession {
+        homeserver_url: base.clone(),
+        graphql_url: base.join("/graphql").unwrap(),
+        server_name: "alkem.io".into(),
+        actor_id: me,
+        matrix_user_id: codec.format_user(me),
+        device_id: DeviceId("dev-msc4559".into()),
+        access_token: "tok-4559".into(),
+        refresh_token: None,
+        expires_at_unix_secs: None,
+    };
+    let adapter = MatrixAdapter::connect(
+        &session,
+        dir.path(),
+        reqwest::Client::new(),
+        Arc::new(StaticToken("tok-4559".into())),
+    )
+    .await
+    .unwrap();
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let batches = Arc::new(Mutex::new(Vec::new()));
+    let batches_cb = batches.clone();
+    let stop_tx_cb = stop_tx.clone();
+    let exit = adapter
+        .run_sliding_sync_loop(
+            stop_rx,
+            |_| {},
+            move |batch| {
+                let batches_cb = batches_cb.clone();
+                let stop_tx_cb = stop_tx_cb.clone();
+                async move {
+                    let mut guard = batches_cb.lock().unwrap();
+                    guard.push(batch);
+                    if guard.len() >= 2 {
+                        let _ = stop_tx_cb.send(true);
+                    }
+                }
+            },
+        )
+        .await;
+    assert_eq!(exit, alkemio_matrix::SlidingSyncExit::Shutdown);
+
+    let bodies = sync_bodies.lock().unwrap();
+    assert!(bodies.len() >= 2);
+    assert_eq!(
+        bodies[0].pointer("/extensions/org.continuwuity.presence_v2.msc4559.presence/enabled"),
+        Some(&json!(true))
+    );
+
+    let captured = batches.lock().unwrap();
+    assert_eq!(captured.len(), 2);
+    assert!(captured[0].initial_presence_snapshot);
+    let tick0: HashMap<ActorId, PresenceState> =
+        captured[0].presence_updates.iter().copied().collect();
+    assert_eq!(tick0.get(&peer_a), Some(&PresenceState::Online));
+    assert_eq!(tick0.get(&peer_b), Some(&PresenceState::Unavailable));
+
+    assert!(!captured[1].initial_presence_snapshot);
+    let tick1: HashMap<ActorId, PresenceState> =
+        captured[1].presence_updates.iter().copied().collect();
+    assert_eq!(tick1.get(&peer_a), Some(&PresenceState::Offline));
 }
