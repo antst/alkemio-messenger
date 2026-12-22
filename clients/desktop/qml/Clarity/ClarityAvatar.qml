@@ -100,6 +100,13 @@ Item {
     Rectangle {
         objectName: "clarityAvatarPresenceDot"
         visible: root.effectivePresence.length > 0
+        Accessible.role: Accessible.Indicator
+        Accessible.name: {
+            if (root.effectivePresence === "online") return "Online"
+            if (root.effectivePresence === "unavailable") return "Away"
+            if (root.effectivePresence === "offline") return "Offline"
+            return ""
+        }
         width: Math.max(8, Math.round(root.size * 0.27))
         height: width
         radius: width / 2

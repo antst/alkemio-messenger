@@ -164,7 +164,20 @@ MemberRole mapMemberRole(cb::CppMemberRole r) {
     return MemberRole::Member;
 }
 
-RoomSummaryDto mapRoomSummary(const cb::CppRoomSummary &r) {
+QHash<QString, PresenceState> mapActorPresenceList(const cb::CppActorPresenceListResult &res) {
+    QHash<QString, PresenceState> out;
+    if (res.error.has_error) {
+        return out;
+    }
+    out.reserve(static_cast<qsizetype>(res.entries.size()));
+    for (const auto &entry : res.entries) {
+        out.insert(toQString(entry.actor_id), mapPresence(entry.presence));
+    }
+    return out;
+}
+
+RoomSummaryDto mapRoomSummary(const cb::CppRoomSummary &r,
+                              const QHash<QString, PresenceState> &knownHumanPresence) {
     RoomSummaryDto out;
     out.id = toQString(r.id);
     out.kind = mapRoomKind(r.kind);
@@ -188,8 +201,15 @@ RoomSummaryDto mapRoomSummary(const cb::CppRoomSummary &r) {
     out.isMarkedUnread = r.is_marked_unread;
     out.draftText = toQString(r.draft_text);
     out.directPeerId = toQString(r.direct_peer_id);
-    out.peerPresence = mapPresence(r.peer_presence);
     out.isAiAssistant = r.is_virtual_contributor;
+    // Derive optional DM peer presence authoritatively from Rust's known-human presence map
+    // (omits groups, virtual contributors, agents, and unresolved cold-start peers).
+    if (out.kind == RoomKind::Direct && !out.isAiAssistant && !out.directPeerId.isEmpty()) {
+        const auto it = knownHumanPresence.constFind(out.directPeerId);
+        if (it != knownHumanPresence.cend()) {
+            out.peerPresence = it.value();
+        }
+    }
     out.activeCallId = toQString(r.active_call_id);
     out.activeCallParticipants = toQStringList(r.active_call_participants);
     out.folderIds = toQStringList(r.folder_ids);
@@ -201,11 +221,12 @@ RoomSummaryDto mapRoomSummary(const cb::CppRoomSummary &r) {
     return out;
 }
 
-QVector<RoomSummaryDto> mapRooms(const rust::Vec<cb::CppRoomSummary> &rooms) {
+QVector<RoomSummaryDto> mapRooms(const rust::Vec<cb::CppRoomSummary> &rooms,
+                                 const QHash<QString, PresenceState> &knownHumanPresence) {
     QVector<RoomSummaryDto> out;
     out.reserve(static_cast<qsizetype>(rooms.size()));
     for (const auto &r : rooms) {
-        out.append(mapRoomSummary(r));
+        out.append(mapRoomSummary(r, knownHumanPresence));
     }
     return out;
 }
@@ -219,6 +240,7 @@ TimelineItemDto mapTimelineItem(const cb::CppTimelineItem &t) {
     out.senderAvatarMxc = toQString(t.sender_avatar_mxc);
     out.senderAvatarMonogram = toQString(t.sender_avatar_monogram);
     out.senderAvatarColorIndex = t.sender_avatar_color_index;
+    out.senderIsVirtualContributor = t.sender_is_virtual_contributor;
     out.timestampMs = t.timestamp_ms;
     out.bodyPlain = toQString(t.body_plain);
     out.displayBodyPlain = toQString(t.display_body_plain);
@@ -318,6 +340,7 @@ RoomMemberDto mapRoomMember(const cb::CppRoomMember &m) {
         .avatarColorIndex = m.avatar_color_index,
         .role = mapMemberRole(m.role),
         .presence = mapPresence(m.presence),
+        .isVirtualContributor = m.is_virtual_contributor,
     };
 }
 
@@ -840,7 +863,7 @@ void LiveAlkemioBackend::dispatchCoreEvent(const std::shared_ptr<ClientInstance>
         emit syncStatusChanged(mapSyncStatus(ev.sync_status));
         break;
     case cb::CppCoreEventKind::RoomsUpdated:
-        emit roomsUpdated(mapRooms(ev.rooms));
+        emit roomsUpdated(mapRooms(ev.rooms, cachedActorPresence()));
         break;
     case cb::CppCoreEventKind::ChatFoldersChanged:
         emit chatFoldersChanged();
@@ -1023,7 +1046,8 @@ void LiveAlkemioBackend::beginLogin(const QString &serverUrl,
             if (!done.error.has_error) {
                 (void)inst->client->start_sync();
                 const auto rooms = inst->client->cached_conversations(cb::CppChatFilterKind::All, false);
-                QVector<RoomSummaryDto> mapped = rooms.error.has_error ? QVector<RoomSummaryDto>{} : mapRooms(rooms.rooms);
+                const auto knownPresence = mapActorPresenceList(inst->client->cached_actor_presence());
+                QVector<RoomSummaryDto> mapped = rooms.error.has_error ? QVector<RoomSummaryDto>{} : mapRooms(rooms.rooms, knownPresence);
                 QMetaObject::invokeMethod(
                     self,
                     [this, self, gen, mapped = std::move(mapped)]() {
@@ -1140,7 +1164,10 @@ QVector<RoomSummaryDto> LiveAlkemioBackend::cachedConversations() const {
         return {};
     }
     const auto res = inst->client->cached_conversations(cb::CppChatFilterKind::All, true);
-    return res.error.has_error ? QVector<RoomSummaryDto>{} : mapRooms(res.rooms);
+    if (res.error.has_error) {
+        return {};
+    }
+    return mapRooms(res.rooms, mapActorPresenceList(inst->client->cached_actor_presence()));
 }
 
 QVector<RoomSummaryDto> LiveAlkemioBackend::cachedConversationsInFolder(const QString &folderId,
@@ -1155,7 +1182,10 @@ QVector<RoomSummaryDto> LiveAlkemioBackend::cachedConversationsInFolder(const QS
     }
     const std::string fid = folderId.isEmpty() ? std::string("all") : folderId.toStdString();
     const auto res = inst->client->cached_conversations_in_folder(fid, includeArchived);
-    return res.error.has_error ? QVector<RoomSummaryDto>{} : mapRooms(res.rooms);
+    if (res.error.has_error) {
+        return {};
+    }
+    return mapRooms(res.rooms, mapActorPresenceList(inst->client->cached_actor_presence()));
 }
 
 BadgeSummary LiveAlkemioBackend::badgeSummary() const {
@@ -1634,16 +1664,7 @@ QHash<QString, PresenceState> LiveAlkemioBackend::cachedActorPresence() const {
     if (!inst) {
         return {};
     }
-    const auto res = inst->client->cached_actor_presence();
-    if (res.error.has_error) {
-        return {};
-    }
-    QHash<QString, PresenceState> out;
-    out.reserve(static_cast<qsizetype>(res.entries.size()));
-    for (const auto &entry : res.entries) {
-        out.insert(toQString(entry.actor_id), mapPresence(entry.presence));
-    }
-    return out;
+    return mapActorPresenceList(inst->client->cached_actor_presence());
 }
 
 void LiveAlkemioBackend::refreshActorPresence(

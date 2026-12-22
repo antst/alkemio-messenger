@@ -901,18 +901,22 @@ Item {
             avatarSecurityProbe.online = true
             compare(dot.visible, true)
             compare(dot.color.toString(), ClarityTokens.success.toString())
+            compare(dot.Accessible.name, "Online")
 
             avatarSecurityProbe.online = false
             avatarSecurityProbe.presence = "unavailable"
             compare(dot.visible, true)
             compare(dot.color.toString(), ClarityTokens.warning.toString())
+            compare(dot.Accessible.name, "Away")
 
             avatarSecurityProbe.presence = "offline"
             compare(dot.visible, true)
             verify(dot.color.a > 0.4 && dot.color.a < 0.7)
+            compare(dot.Accessible.name, "Offline")
 
             avatarSecurityProbe.presence = ""
             compare(dot.visible, false)
+            compare(dot.Accessible.name, "")
         }
 
         function test_slice6_calls_stage_minimized_incoming_and_thread_inspector() {

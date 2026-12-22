@@ -28,8 +28,24 @@ QVariant MemberListModel::data(const QModelIndex &index, int role) const {
         case MemberRole::ReadOnly: return QStringLiteral("Read-only");
         }
         return {};
-    case IsOnlineRole: return m.presence == PresenceState::Online;
-    case PresenceRole: return presenceStateToString(m.presence);
+    case IsOnlineRole: {
+        if (m.isVirtualContributor || m.actorId.isEmpty()) {
+            return false;
+        }
+        const auto it = m_presenceByActor.constFind(m.actorId);
+        return it != m_presenceByActor.cend() && it.value() == PresenceState::Online;
+    }
+    case PresenceRole: {
+        if (m.isVirtualContributor || m.actorId.isEmpty()) {
+            return QString();
+        }
+        const auto it = m_presenceByActor.constFind(m.actorId);
+        if (it == m_presenceByActor.cend()) {
+            return QString();
+        }
+        return presenceStateToString(it.value());
+    }
+    case IsVirtualContributorRole: return m.isVirtualContributor;
     default: return {};
     }
 }
@@ -44,6 +60,7 @@ QHash<int, QByteArray> MemberListModel::roleNames() const {
         {RoleLabelRole, "roleLabel"},
         {IsOnlineRole, "isOnline"},
         {PresenceRole, "presence"},
+        {IsVirtualContributorRole, "isVirtualContributor"},
     };
 }
 
@@ -55,11 +72,20 @@ void MemberListModel::setMembers(const QVector<RoomMemberDto> &members) {
 }
 
 void MemberListModel::updatePresence(const QHash<QString, PresenceState> &presenceByActor) {
+    const QHash<QString, PresenceState> previous = m_presenceByActor;
+    m_presenceByActor = presenceByActor;
     for (int i = 0; i < m_members.size(); ++i) {
-        auto &m = m_members[i];
-        const auto it = presenceByActor.constFind(m.actorId);
-        if (it != presenceByActor.cend() && m.presence != it.value()) {
-            m.presence = it.value();
+        const auto &m = m_members.at(i);
+        if (m.isVirtualContributor || m.actorId.isEmpty()) {
+            continue;
+        }
+        const auto prevIt = previous.constFind(m.actorId);
+        const auto nextIt = m_presenceByActor.constFind(m.actorId);
+        const std::optional<PresenceState> oldState =
+            (prevIt != previous.cend()) ? std::optional<PresenceState>(prevIt.value()) : std::nullopt;
+        const std::optional<PresenceState> newState =
+            (nextIt != m_presenceByActor.cend()) ? std::optional<PresenceState>(nextIt.value()) : std::nullopt;
+        if (oldState != newState) {
             const QModelIndex idx = index(i, 0);
             emit dataChanged(idx, idx, {IsOnlineRole, PresenceRole});
         }

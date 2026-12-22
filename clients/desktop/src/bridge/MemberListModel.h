@@ -22,6 +22,7 @@ public:
         RoleLabelRole,
         IsOnlineRole,
         PresenceRole,
+        IsVirtualContributorRole,
     };
 
     explicit MemberListModel(QObject *parent = nullptr);
@@ -38,6 +39,7 @@ signals:
 
 private:
     QVector<RoomMemberDto> m_members;
+    QHash<QString, PresenceState> m_presenceByActor;
 };
 
 } // namespace alkemio::bridge
