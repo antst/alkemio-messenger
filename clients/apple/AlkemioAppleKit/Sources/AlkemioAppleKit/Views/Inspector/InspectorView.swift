@@ -118,7 +118,11 @@ public struct InspectorView: View {
                 buttonSize: 28,
                 helpText: ClarityStrings.inspectorClose
             ) {
-                store.inspectorMode = .none
+                if case .thread = store.inspectorMode {
+                    store.closeThread()
+                } else {
+                    store.inspectorMode = .none
+                }
             }
             .accessibilityLabel(ClarityStrings.inspectorClose)
         }
