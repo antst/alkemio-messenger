@@ -239,6 +239,10 @@ pub struct MatrixAdapter {
     latest_marked_unread_by_room: Arc<RwLock<HashMap<RoomId, bool>>>,
     marked_unread_mutation_seq: Arc<AtomicU64>,
     recent_confirmed_marked_unread: Arc<AsyncMutex<HashMap<RoomId, (bool, u64)>>>,
+    /// Desired presence mode for subsequent Sliding Sync polls so an explicit
+    /// `set_presence(Unavailable | Offline)` is not silently overwritten back to `online`
+    /// on the next poll (per `server-go` `syncPresenceMode` default `"online"`).
+    desired_presence: Arc<RwLock<PresenceState>>,
 }
 
 /// Terminal exit reason of [`MatrixAdapter::run_sliding_sync_loop`].
@@ -343,6 +347,7 @@ impl MatrixAdapter {
             latest_marked_unread_by_room: Arc::new(RwLock::new(HashMap::new())),
             marked_unread_mutation_seq: Arc::new(AtomicU64::new(0)),
             recent_confirmed_marked_unread: Arc::new(AsyncMutex::new(HashMap::new())),
+            desired_presence: Arc::new(RwLock::new(PresenceState::Online)),
         }
     }
 
@@ -891,6 +896,7 @@ impl MatrixAdapter {
         dm_end: u32,
         group_end: u32,
         presence_ext_key: Option<&str>,
+        desired_presence: PresenceState,
     ) -> Value {
         let required_state = json!([
             ["m.room.create", ""],
@@ -910,7 +916,7 @@ impl MatrixAdapter {
         if let Some(key) = presence_ext_key {
             extensions.insert(key.into(), json!({ "enabled": true }));
         }
-        json!({
+        let mut body = json!({
             "conn_id": conn_id,
             "lists": {
                 "direct_messages": {
@@ -933,7 +939,19 @@ impl MatrixAdapter {
                 }
             },
             "extensions": Value::Object(extensions)
-        })
+        });
+        if let Some(obj) = body.as_object_mut() {
+            match desired_presence {
+                PresenceState::Online => {}
+                PresenceState::Unavailable => {
+                    obj.insert("set_presence".into(), Value::String("unavailable".into()));
+                }
+                PresenceState::Offline => {
+                    obj.insert("set_presence".into(), Value::String("offline".into()));
+                }
+            }
+        }
+        body
     }
 
     /// Drives Simplified Sliding Sync (`MSC3575` + `MSC4559` presence when advertised) over a
@@ -1081,11 +1099,13 @@ impl MatrixAdapter {
                             qp.append_pair("pos", cur_pos);
                         }
                     }
+                    let desired_presence = *self.desired_presence.read().await;
                     let req_body = Self::build_sliding_sync_body(
                         "alkemio-main",
                         dm_end,
                         group_end,
                         presence_ext_key,
+                        desired_presence,
                     );
                     let req_fut = self
                         .http
@@ -2174,7 +2194,9 @@ impl MatrixAdapter {
         presence: PresenceState,
         status_msg: Option<&str>,
     ) -> DomainResult<()> {
-        self.messaging().set_presence(presence, status_msg).await
+        self.messaging().set_presence(presence, status_msg).await?;
+        *self.desired_presence.write().await = presence;
+        Ok(())
     }
 
     pub async fn search_users(
@@ -2828,7 +2850,8 @@ pub(crate) fn sanitize_mxc_uri(raw: &str) -> Option<String> {
 
 #[cfg(test)]
 mod mxc_tests {
-    use super::sanitize_mxc_uri;
+    use super::{sanitize_mxc_uri, MatrixAdapter, MSC4559_UNSTABLE_EXTENSION_KEY};
+    use alkemio_domain::PresenceState;
 
     #[test]
     fn sanitize_mxc_uri_accepts_only_valid_mxc_locators() {
@@ -2843,5 +2866,42 @@ mod mxc_tests {
         assert_eq!(sanitize_mxc_uri("mxc:///abc"), None);
         assert_eq!(sanitize_mxc_uri("mxc://alkem.io/bad id"), None);
         assert_eq!(sanitize_mxc_uri(""), None);
+    }
+
+    #[test]
+    fn build_sliding_sync_body_encodes_sticky_set_presence_and_msc4559_extension() {
+        let online = MatrixAdapter::build_sliding_sync_body(
+            "alkemio-main",
+            19,
+            19,
+            Some(MSC4559_UNSTABLE_EXTENSION_KEY),
+            PresenceState::Online,
+        );
+        assert!(online.get("set_presence").is_none());
+        assert_eq!(
+            online["extensions"][MSC4559_UNSTABLE_EXTENSION_KEY]["enabled"],
+            serde_json::json!(true)
+        );
+
+        let away = MatrixAdapter::build_sliding_sync_body(
+            "alkemio-main",
+            19,
+            19,
+            None,
+            PresenceState::Unavailable,
+        );
+        assert_eq!(away["set_presence"], serde_json::json!("unavailable"));
+        assert!(away["extensions"]
+            .get(MSC4559_UNSTABLE_EXTENSION_KEY)
+            .is_none());
+
+        let offline = MatrixAdapter::build_sliding_sync_body(
+            "alkemio-main",
+            19,
+            19,
+            Some(MSC4559_UNSTABLE_EXTENSION_KEY),
+            PresenceState::Offline,
+        );
+        assert_eq!(offline["set_presence"], serde_json::json!("offline"));
     }
 }
