@@ -341,6 +341,7 @@ public final class MessengerStore {
     var cachedMembersByRoom: [String: [FfiRoomMember]] = [:]
     /// Live MSC4559 presence keyed by lowercase canonical actor UUID (`alkem-io/server-go#362`).
     public var actorPresenceById: [String: FfiPresenceState] = [:]
+    private var inFlightActorPresenceRefreshIds: Set<String> = []
     private var pendingMentionsByScope: [String: [SelectedMention]] = [:]
 
     public var hierarchyScope: FfiHierarchyScope?
@@ -1585,6 +1586,7 @@ public final class MessengerStore {
         roomMembersByActorId = [:]
         cachedMembersByRoom.removeAll()
         actorPresenceById.removeAll()
+        inFlightActorPresenceRefreshIds.removeAll()
         pendingMentionsByScope.removeAll()
         inspectorMode = .none
         lastMarkedThreadReadByKey.removeAll()
@@ -2175,10 +2177,28 @@ public final class MessengerStore {
         return actorPresenceById[actorId.lowercased()] ?? actorPresenceById[actorId]
     }
 
-    /// Resolves peer presence for a human 1:1 DM room (`nil` for groups and AI virtual contributors).
+    /// Resolves peer presence for a human 1:1 DM room (`nil` for groups, AI virtual contributors,
+    /// and unresolved cold-start peers — never falls back to `.offline`).
     public func resolvedPeerPresence(for room: FfiRoomSummary) -> FfiPresenceState? {
         guard room.kind == .direct, !room.isVirtualContributor else { return nil }
-        return presence(for: room.directPeerId) ?? room.peerPresence ?? .offline
+        if let cached = presence(for: room.directPeerId) {
+            return cached
+        }
+        return room.peerPresence
+    }
+
+    /// Resolves presence for a group timeline message sender (`nil` for virtual contributors
+    /// or actors not present in Rust's authoritative `cachedActorPresence` map).
+    public func resolvedGroupSenderPresence(for item: FfiTimelineItem) -> FfiPresenceState? {
+        guard !item.senderIsVirtualContributor else { return nil }
+        return presence(for: item.senderId)
+    }
+
+    /// Resolves presence for a group member row (`nil` for virtual contributors or actors
+    /// not present in Rust's authoritative `cachedActorPresence` map).
+    public func resolvedGroupMemberPresence(for member: FfiRoomMember) -> FfiPresenceState? {
+        guard !member.isVirtualContributor else { return nil }
+        return presence(for: member.actorId)
     }
 
     /// Hydrates `actorPresenceById` from Rust's cached MSC4559 presence table and immediately
@@ -2197,14 +2217,22 @@ public final class MessengerStore {
         applyActorPresenceToLoadedMembers(updated)
     }
 
-    /// Best-effort single-actor presence fetch via `GET /_matrix/client/v3/presence/{userId}/status`.
+    /// Best-effort single-actor presence fetch via `GET /_matrix/client/v3/presence/{userId}/status`,
+    /// coalesced per actor ID so concurrent inspector/profile opens never fire duplicate requests.
     public func refreshActorPresence(actorId: String) async {
         guard let client, !actorId.isEmpty else { return }
+        let key = actorId.lowercased()
+        guard !inFlightActorPresenceRefreshIds.contains(key) else { return }
+        inFlightActorPresenceRefreshIds.insert(key)
         let capturedEpoch = sessionEpoch
+        defer {
+            if sessionEpoch == capturedEpoch {
+                inFlightActorPresenceRefreshIds.remove(key)
+            }
+        }
         guard let fetched = try? await client.refreshActorPresence(actorUuid: actorId),
               sessionEpoch == capturedEpoch
         else { return }
-        let key = actorId.lowercased()
         actorPresenceById[key] = fetched
         applyActorPresenceToLoadedMembers([key: fetched])
     }
@@ -2214,7 +2242,8 @@ public final class MessengerStore {
         if !roomMembers.isEmpty {
             var changed = false
             let nextMembers = roomMembers.map { member -> FfiRoomMember in
-                guard let nextPresence = presenceMap[member.actorId.lowercased()],
+                guard !member.isVirtualContributor,
+                      let nextPresence = presenceMap[member.actorId.lowercased()],
                       nextPresence != member.presence
                 else { return member }
                 changed = true
@@ -2226,7 +2255,8 @@ public final class MessengerStore {
                     avatarMonogram: member.avatarMonogram,
                     avatarColorIndex: member.avatarColorIndex,
                     role: member.role,
-                    presence: nextPresence
+                    presence: nextPresence,
+                    isVirtualContributor: member.isVirtualContributor
                 )
             }
             if changed {
@@ -2241,7 +2271,8 @@ public final class MessengerStore {
             for (roomId, members) in cachedMembersByRoom {
                 var changed = false
                 let nextMembers = members.map { member -> FfiRoomMember in
-                    guard let nextPresence = presenceMap[member.actorId.lowercased()],
+                    guard !member.isVirtualContributor,
+                          let nextPresence = presenceMap[member.actorId.lowercased()],
                           nextPresence != member.presence
                     else { return member }
                     changed = true
@@ -2253,7 +2284,8 @@ public final class MessengerStore {
                         avatarMonogram: member.avatarMonogram,
                         avatarColorIndex: member.avatarColorIndex,
                         role: member.role,
-                        presence: nextPresence
+                        presence: nextPresence,
+                        isVirtualContributor: member.isVirtualContributor
                     )
                 }
                 if changed {
@@ -7019,16 +7051,15 @@ public final class MessengerStore {
             return
         }
 
-        if !room.isVirtualContributor {
-            Task { [weak self] in
-                await self?.refreshActorPresence(actorId: peerId)
-            }
-        }
-
         if !forceRefresh, let cached = inspectorDirectPeerProfileCache[peerId] {
             inspectorDirectPeerProfile = cached
             inspectorDirectPeerProfileRoomId = roomId
             isLoadingInspectorDirectPeerProfile = false
+            if !room.isVirtualContributor {
+                Task { [weak self] in
+                    await self?.refreshActorPresence(actorId: peerId)
+                }
+            }
             return
         }
 
@@ -7038,6 +7069,12 @@ public final class MessengerStore {
            inFlight.roomId == roomId && inFlight.peerId == peerId
         {
             return
+        }
+
+        if !room.isVirtualContributor {
+            Task { [weak self] in
+                await self?.refreshActorPresence(actorId: peerId)
+            }
         }
 
         inspectorDirectPeerProfileRequestEpoch &+= 1
@@ -8116,7 +8153,9 @@ public final class MessengerStore {
         // Note: intentionally do NOT clear `isSavingProfile` when opening/reopening the sheet
         // so an in-flight own-profile save stays serialized until it actually finishes.
         showActorProfileSheet = true
-        if myProfile?.id != actorId {
+        let isKnownVirtualContributor = roomMembersByActorId[actorId]?.isVirtualContributor == true
+            || allJoinedRoomsById.values.contains(where: { $0.directPeerId == actorId && $0.isVirtualContributor })
+        if myProfile?.id != actorId && !isKnownVirtualContributor {
             Task { [weak self] in
                 await self?.refreshActorPresence(actorId: actorId)
             }

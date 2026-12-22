@@ -16324,10 +16324,61 @@ final class MessengerStoreTests: XCTestCase {
         )
         await store.bootstrap()
 
-        // 1. Initial session hydration populates `actorPresenceById` and resolves human DM vs AI DM.
+        // 1. Initial session hydration populates `actorPresenceById` and resolves human DM vs AI DM vs unresolved DM.
         XCTAssertEqual(store.actorPresenceById["actor-elena"], .unavailable)
         XCTAssertEqual(store.resolvedPeerPresence(for: dmRoom), .unavailable)
         XCTAssertNil(store.resolvedPeerPresence(for: aiRoom), "AI virtual contributors must never show a presence dot")
+
+        var unresolvedDm = FfiRoomSummary(
+            id: "room-dm-unresolved",
+            matrixRoomId: "!dm-u:alkem.io",
+            kind: .direct,
+            title: "Cold Start Peer",
+            topic: nil,
+            avatarMxc: nil,
+            unreadCount: 0,
+            highlightCount: 0,
+            lastMessagePreview: nil,
+            lastMessageTsMs: nil,
+            isPinned: false,
+            isMuted: false,
+            isArchived: false,
+            draftText: nil
+        )
+        unresolvedDm.directPeerId = "actor-unknown-kind"
+        unresolvedDm.peerPresence = nil
+        XCTAssertNil(
+            store.resolvedPeerPresence(for: unresolvedDm),
+            "Unresolved cold-start DM peers must NOT fall back to a premature offline dot"
+        )
+
+        // Group VC members and VC timeline senders MUST suppress presence dots even if actorPresenceById has an entry.
+        let vcMember = FfiRoomMember(
+            actorId: "actor-elena",
+            matrixUserId: "@actor-elena:alkem.io",
+            displayName: "AI Helper",
+            avatarMxc: nil,
+            avatarMonogram: "AI",
+            avatarColorIndex: 0,
+            role: .member,
+            presence: .online,
+            isVirtualContributor: true
+        )
+        XCTAssertNil(
+            store.resolvedGroupMemberPresence(for: vcMember),
+            "Group virtual contributors must never show a presence dot"
+        )
+        var vcMessage = makeMessage(id: "vc-msg-1", roomId: groupRoom.id, ts: 1234, body: "Hello from AI")
+        vcMessage.senderId = "actor-elena"
+        vcMessage.senderIsVirtualContributor = true
+        XCTAssertNil(
+            store.resolvedGroupSenderPresence(for: vcMessage),
+            "Virtual contributor group timeline senders must never show a presence dot"
+        )
+        var humanMessage = makeMessage(id: "human-msg-1", roomId: groupRoom.id, ts: 1235, body: "Hello from Elena")
+        humanMessage.senderId = "actor-elena"
+        humanMessage.senderIsVirtualContributor = false
+        XCTAssertEqual(store.resolvedGroupSenderPresence(for: humanMessage), .unavailable)
 
         // 2. Load group members: Marcus is `.online` from listMembers, Elena is `.offline`.
         store.selectRoom(groupRoom.id)
