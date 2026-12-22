@@ -17382,6 +17382,7 @@ mod tests {
                 avatar_mxc: None,
             }])
             .unwrap();
+        store.upsert_actor_kind(peer_a, "user").unwrap();
         store
             .upsert_actor_presence(&[(peer_a, PresenceState::Online)])
             .unwrap();
