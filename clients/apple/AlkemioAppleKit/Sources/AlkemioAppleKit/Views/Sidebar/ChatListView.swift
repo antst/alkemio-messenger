@@ -281,15 +281,6 @@ public struct ChatListRowView: View {
         self.store = store
     }
 
-    private var presenceColor: Color? {
-        guard room.kind == .direct, !room.isVirtualContributor else { return nil }
-        switch room.peerPresence {
-        case .online: return ClarityTokens.Colors.success
-        case .unavailable: return ClarityTokens.Colors.warning
-        case .offline, nil: return nil
-        }
-    }
-
     public var body: some View {
         HStack(spacing: 11) {
             ZStack(alignment: .bottomTrailing) {
@@ -300,18 +291,16 @@ public struct ChatListRowView: View {
                     size: ClarityTokens.Avatar.list,
                     store: store
                 )
-                if let dotColor = presenceColor {
-                    Circle()
-                        .fill(dotColor)
-                        .frame(width: 10, height: 10)
-                        .overlay(
-                            Circle()
-                                .strokeBorder(
-                                    isSelected ? ClarityTokens.Colors.surfaceSelected : ClarityTokens.Colors.surfaceSidebar,
-                                    lineWidth: 2
-                                )
-                        )
-                        .offset(x: 1, y: 1)
+                if let presence = store.resolvedPeerPresence(for: room) {
+                    PresenceDotView(
+                        presence: presence,
+                        size: 10,
+                        strokeColor: isSelected
+                            ? ClarityTokens.Colors.surfaceSelected
+                            : ClarityTokens.Colors.surfaceSidebar,
+                        strokeWidth: 2
+                    )
+                    .offset(x: 1, y: 1)
                 }
             }
 

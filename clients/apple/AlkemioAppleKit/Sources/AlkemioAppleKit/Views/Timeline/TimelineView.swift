@@ -194,14 +194,7 @@ public struct TimelineView: View {
     }
 
     private func roomHeader(_ room: FfiRoomSummary) -> some View {
-        let presenceColor: Color? = {
-            guard room.kind == .direct, !room.isVirtualContributor else { return nil }
-            switch room.peerPresence {
-            case .online: return ClarityTokens.Colors.success
-            case .unavailable: return ClarityTokens.Colors.warning
-            case .offline, nil: return nil
-            }
-        }()
+        let peerPresence = store.resolvedPeerPresence(for: room)
 
         return HStack(spacing: 12) {
             ZStack(alignment: .bottomTrailing) {
@@ -212,15 +205,14 @@ public struct TimelineView: View {
                     size: 34,
                     store: store
                 )
-                if let dotColor = presenceColor {
-                    Circle()
-                        .fill(dotColor)
-                        .frame(width: 9, height: 9)
-                        .overlay(
-                            Circle()
-                                .strokeBorder(ClarityTokens.Colors.surfaceCanvas, lineWidth: 2)
-                        )
-                        .offset(x: 1, y: 1)
+                if let peerPresence {
+                    PresenceDotView(
+                        presence: peerPresence,
+                        size: 9,
+                        strokeColor: ClarityTokens.Colors.surfaceCanvas,
+                        strokeWidth: 2
+                    )
+                    .offset(x: 1, y: 1)
                 }
             }
 
@@ -247,7 +239,7 @@ public struct TimelineView: View {
                         .font(ClarityTokens.Typography.caption.font)
                         .foregroundStyle(ClarityTokens.Colors.accent)
                         .lineLimit(1)
-                } else if room.kind == .direct, !room.isVirtualContributor, let presence = room.peerPresence {
+                } else if let presence = peerPresence {
                     let presenceText: String = {
                         switch presence {
                         case .online: return ClarityStrings.headerOnline
@@ -1594,13 +1586,24 @@ struct MessageRowView: View {
                 Button {
                     Task { await store.openActorProfile(actorId: item.senderId) }
                 } label: {
-                    AvatarView(
-                        monogram: item.senderAvatarMonogram,
-                        colorIndex: item.senderAvatarColorIndex,
-                        avatarMxc: senderAvatarMxc,
-                        size: 32,
-                        store: store
-                    )
+                    ZStack(alignment: .bottomTrailing) {
+                        AvatarView(
+                            monogram: item.senderAvatarMonogram,
+                            colorIndex: item.senderAvatarColorIndex,
+                            avatarMxc: senderAvatarMxc,
+                            size: 32,
+                            store: store
+                        )
+                        if store.selectedRoom?.kind == .group && !isOutgoing {
+                            PresenceDotView(
+                                presence: store.presence(for: item.senderId) ?? .offline,
+                                size: 9,
+                                strokeColor: ClarityTokens.Colors.surfaceCanvas,
+                                strokeWidth: 1.5
+                            )
+                            .offset(x: 1, y: 1)
+                        }
+                    }
                 }
                 .buttonStyle(.plain)
             } else {

@@ -339,6 +339,8 @@ public final class MessengerStore {
     public var roomMembers: [FfiRoomMember] = []
     private var roomMembersByActorId: [String: FfiRoomMember] = [:]
     var cachedMembersByRoom: [String: [FfiRoomMember]] = [:]
+    /// Live MSC4559 presence keyed by lowercase canonical actor UUID (`alkem-io/server-go#362`).
+    public var actorPresenceById: [String: FfiPresenceState] = [:]
     private var pendingMentionsByScope: [String: [SelectedMention]] = [:]
 
     public var hierarchyScope: FfiHierarchyScope?
@@ -1582,6 +1584,7 @@ public final class MessengerStore {
         roomMembers = []
         roomMembersByActorId = [:]
         cachedMembersByRoom.removeAll()
+        actorPresenceById.removeAll()
         pendingMentionsByScope.removeAll()
         inspectorMode = .none
         lastMarkedThreadReadByKey.removeAll()
@@ -1687,6 +1690,9 @@ public final class MessengerStore {
         case .roomsUpdated:
             messageReadersCacheByKey.removeAll()
             refreshCachedRooms()
+        case .presenceUpdated:
+            refreshCachedActorPresence()
+            refreshCachedRooms(reconcileActiveRoomReadState: false)
         case .chatFoldersChanged:
             refreshChatFolders()
             refreshCachedRooms()
@@ -2161,6 +2167,100 @@ public final class MessengerStore {
     public func setPresence(_ presence: FfiPresenceState, statusMsg: String? = nil) async {
         guard let client else { return }
         _ = try? await client.setPresence(presence: presence, statusMsg: statusMsg)
+    }
+
+    /// Returns the latest known MSC4559 presence for `actorId`, if cached.
+    public func presence(for actorId: String?) -> FfiPresenceState? {
+        guard let actorId, !actorId.isEmpty else { return nil }
+        return actorPresenceById[actorId.lowercased()] ?? actorPresenceById[actorId]
+    }
+
+    /// Resolves peer presence for a human 1:1 DM room (`nil` for groups and AI virtual contributors).
+    public func resolvedPeerPresence(for room: FfiRoomSummary) -> FfiPresenceState? {
+        guard room.kind == .direct, !room.isVirtualContributor else { return nil }
+        return presence(for: room.directPeerId) ?? room.peerPresence ?? .offline
+    }
+
+    /// Hydrates `actorPresenceById` from Rust's cached MSC4559 presence table and immediately
+    /// updates open `roomMembers` / `cachedMembersByRoom` in place without re-calling `listMembers`.
+    /// Only updates members that have a known entry in `actorPresenceById` so an already-`.online`
+    /// member from `listMembers` is never clobbered to `.offline`.
+    public func refreshCachedActorPresence() {
+        guard let client else { return }
+        guard let entries = try? client.cachedActorPresence() else { return }
+        var updated: [String: FfiPresenceState] = [:]
+        updated.reserveCapacity(entries.count)
+        for entry in entries {
+            updated[entry.actorId.lowercased()] = entry.presence
+        }
+        actorPresenceById = updated
+        applyActorPresenceToLoadedMembers(updated)
+    }
+
+    /// Best-effort single-actor presence fetch via `GET /_matrix/client/v3/presence/{userId}/status`.
+    public func refreshActorPresence(actorId: String) async {
+        guard let client, !actorId.isEmpty else { return }
+        let capturedEpoch = sessionEpoch
+        guard let fetched = try? await client.refreshActorPresence(actorUuid: actorId),
+              sessionEpoch == capturedEpoch
+        else { return }
+        let key = actorId.lowercased()
+        actorPresenceById[key] = fetched
+        applyActorPresenceToLoadedMembers([key: fetched])
+    }
+
+    private func applyActorPresenceToLoadedMembers(_ presenceMap: [String: FfiPresenceState]) {
+        guard !presenceMap.isEmpty else { return }
+        if !roomMembers.isEmpty {
+            var changed = false
+            let nextMembers = roomMembers.map { member -> FfiRoomMember in
+                guard let nextPresence = presenceMap[member.actorId.lowercased()],
+                      nextPresence != member.presence
+                else { return member }
+                changed = true
+                return FfiRoomMember(
+                    actorId: member.actorId,
+                    matrixUserId: member.matrixUserId,
+                    displayName: member.displayName,
+                    avatarMxc: member.avatarMxc,
+                    avatarMonogram: member.avatarMonogram,
+                    avatarColorIndex: member.avatarColorIndex,
+                    role: member.role,
+                    presence: nextPresence
+                )
+            }
+            if changed {
+                roomMembers = nextMembers
+                roomMembersByActorId = Dictionary(
+                    nextMembers.map { ($0.actorId, $0) },
+                    uniquingKeysWith: { _, latest in latest }
+                )
+            }
+        }
+        if !cachedMembersByRoom.isEmpty {
+            for (roomId, members) in cachedMembersByRoom {
+                var changed = false
+                let nextMembers = members.map { member -> FfiRoomMember in
+                    guard let nextPresence = presenceMap[member.actorId.lowercased()],
+                          nextPresence != member.presence
+                    else { return member }
+                    changed = true
+                    return FfiRoomMember(
+                        actorId: member.actorId,
+                        matrixUserId: member.matrixUserId,
+                        displayName: member.displayName,
+                        avatarMxc: member.avatarMxc,
+                        avatarMonogram: member.avatarMonogram,
+                        avatarColorIndex: member.avatarColorIndex,
+                        role: member.role,
+                        presence: nextPresence
+                    )
+                }
+                if changed {
+                    cachedMembersByRoom[roomId] = nextMembers
+                }
+            }
+        }
     }
 
     public func refreshCachedRooms() {
@@ -6919,6 +7019,12 @@ public final class MessengerStore {
             return
         }
 
+        if !room.isVirtualContributor {
+            Task { [weak self] in
+                await self?.refreshActorPresence(actorId: peerId)
+            }
+        }
+
         if !forceRefresh, let cached = inspectorDirectPeerProfileCache[peerId] {
             inspectorDirectPeerProfile = cached
             inspectorDirectPeerProfileRoomId = roomId
@@ -8010,6 +8116,11 @@ public final class MessengerStore {
         // Note: intentionally do NOT clear `isSavingProfile` when opening/reopening the sheet
         // so an in-flight own-profile save stays serialized until it actually finishes.
         showActorProfileSheet = true
+        if myProfile?.id != actorId {
+            Task { [weak self] in
+                await self?.refreshActorPresence(actorId: actorId)
+            }
+        }
         do {
             guard var profile = try await clientBox.client?.getActorProfile(actorUuid: actorId) else {
                 return
@@ -8382,6 +8493,7 @@ public final class MessengerStore {
         }
         if authTransitionEpoch == expectedTransitionEpoch, sessionEpoch == expectedSessionEpoch {
             sessionState = .signedIn
+            refreshCachedActorPresence()
             publishDockBadgeIfChanged()
             restorePendingInitialSelectedRoomIfAvailable()
         }
