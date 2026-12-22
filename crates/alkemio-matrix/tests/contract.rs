@@ -2804,6 +2804,7 @@ async fn sliding_sync_m_push_rules_updates_muted_rooms_and_fences_in_flight_togg
     let captured = batches.lock().unwrap();
     assert_eq!(captured.len(), 2);
     assert_eq!(captured[0].muted_rooms, Some(HashSet::from([room_a])));
+    assert!(!captured[0].reconcile_muted_rooms);
     assert!(
         captured[0]
             .rooms
@@ -2822,6 +2823,7 @@ async fn sliding_sync_m_push_rules_updates_muted_rooms_and_fences_in_flight_togg
     );
 
     assert_eq!(captured[1].muted_rooms, Some(HashSet::from([room_b])));
+    assert!(!captured[1].reconcile_muted_rooms);
     assert!(
         !captured[1]
             .rooms
@@ -2837,6 +2839,25 @@ async fn sliding_sync_m_push_rules_updates_muted_rooms_and_fences_in_flight_togg
             .find(|r| r.id == room_b)
             .unwrap()
             .is_muted
+    );
+
+    // Verify `apply_reconciled_muted_rooms` honors monotonic `mute_mutation_seq` fencing.
+    adapter.record_confirmed_room_mute(room_a, true).await;
+    let seq_after_a = adapter.mute_mutation_seq();
+    adapter.record_confirmed_room_mute(room_a, false).await;
+    let seq_after_b = adapter.mute_mutation_seq();
+    assert!(seq_after_b > seq_after_a);
+    assert!(
+        !adapter
+            .apply_reconciled_muted_rooms(seq_after_a, &HashSet::from([room_a]))
+            .await,
+        "stale reconciliation seq_before must be rejected when a newer local toggle raced"
+    );
+    assert!(
+        adapter
+            .apply_reconciled_muted_rooms(seq_after_b, &HashSet::from([room_b]))
+            .await,
+        "current reconciliation seq_before must commit server-authoritative muted set"
     );
 }
 

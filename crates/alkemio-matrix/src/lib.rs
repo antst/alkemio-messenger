@@ -84,9 +84,17 @@ pub struct SyncUpdateBatch {
     /// Authoritative set of muted room IDs extracted from global `m.push_rules` account data
     /// delivered over Sliding Sync `extensions.account_data` during this tick, if any.
     pub muted_rooms: Option<HashSet<RoomId>>,
+    /// True when the local in-flight mute fence overrode a disagreeing `m.push_rules` update
+    /// in this tick (which can occur either on a stale pre-mutation tick OR on a rapid
+    /// A->B->A remote toggle whose `PreferencesHash` matched the prior sync cursor). Signals
+    /// `alkemio-core` to reconcile once with `GET /_matrix/client/v3/pushrules/`.
+    pub reconcile_muted_rooms: bool,
     /// Per-room `m.marked_unread` room account data updates (Matrix v1.12) delivered over
     /// Sliding Sync `extensions.account_data.rooms` during this tick.
     pub marked_unread_updates: HashMap<RoomId, bool>,
+    /// Rooms whose `m.marked_unread` update was overridden by the local in-flight fence and
+    /// should be reconciled once with `GET .../account_data/m.marked_unread`.
+    pub reconcile_marked_unread_rooms: Vec<RoomId>,
 }
 
 const ROOM_CONTEXT_STATE_TYPE: &str = "io.alkemio.room_context";
@@ -1030,6 +1038,7 @@ impl MatrixAdapter {
                                         guard.drain().collect()
                                     };
                                     dirty_projection.extend(receipt_dirty.iter().copied());
+                                    let mut reconcile_muted_rooms = false;
                                     let muted_rooms = {
                                         let incoming = self
                                             .pending_muted_rooms_account_data
@@ -1042,6 +1051,9 @@ impl MatrixAdapter {
                                                     self.recent_confirmed_mutes.lock().await;
                                                 recent.retain(|_, (_, seq)| *seq > pre_tick_mute_seq);
                                                 for (&rid, &(is_muted, _)) in recent.iter() {
+                                                    if effective.contains(&rid) != is_muted {
+                                                        reconcile_muted_rooms = true;
+                                                    }
                                                     if is_muted {
                                                         effective.insert(rid);
                                                     } else {
@@ -1063,6 +1075,7 @@ impl MatrixAdapter {
                                             None
                                         }
                                     };
+                                    let mut reconcile_marked_unread_rooms = Vec::new();
                                     let marked_unread_updates = {
                                         let mut incoming: HashMap<RoomId, bool> = {
                                             let mut guard =
@@ -1077,6 +1090,10 @@ impl MatrixAdapter {
                                                     if let Some(&(confirmed, seq)) = recent.get(rid)
                                                     {
                                                         if seq > pre_tick_marked_unread_seq {
+                                                            if *unread != confirmed {
+                                                                reconcile_marked_unread_rooms
+                                                                    .push(*rid);
+                                                            }
                                                             *unread = confirmed;
                                                         } else {
                                                             recent.remove(rid);
@@ -1278,7 +1295,9 @@ impl MatrixAdapter {
                                         pre_tick_reset_epochs,
                                         chat_folders_account_data,
                                         muted_rooms,
+                                        reconcile_muted_rooms,
                                         marked_unread_updates,
+                                        reconcile_marked_unread_rooms,
                                     })
                                     .await;
                                     if *shutdown.borrow() {
@@ -2117,6 +2136,52 @@ impl MatrixAdapter {
 
     pub async fn fetch_muted_rooms(&self) -> DomainResult<HashSet<RoomId>> {
         self.rooms().fetch_muted_rooms().await
+    }
+
+    pub fn mute_mutation_seq(&self) -> u64 {
+        self.mute_mutation_seq.load(Ordering::Acquire)
+    }
+
+    /// Commits a server-authoritative `GET /v3/pushrules/` reconciliation iff no newer local
+    /// mute toggle raced while the fetch was in flight.
+    pub async fn apply_reconciled_muted_rooms(
+        &self,
+        seq_before: u64,
+        muted_rooms: &HashSet<RoomId>,
+    ) -> bool {
+        let mut recent = self.recent_confirmed_mutes.lock().await;
+        if self.mute_mutation_seq.load(Ordering::Acquire) != seq_before {
+            return false;
+        }
+        recent.retain(|_, (_, seq)| *seq > seq_before);
+        *self.latest_muted_rooms.write().await = Some(muted_rooms.clone());
+        true
+    }
+
+    pub fn marked_unread_mutation_seq(&self) -> u64 {
+        self.marked_unread_mutation_seq.load(Ordering::Acquire)
+    }
+
+    /// Commits a server-authoritative `GET .../account_data/m.marked_unread` reconciliation iff
+    /// no newer local `marked_unread` write raced while the fetch was in flight.
+    pub async fn apply_reconciled_marked_unread(
+        &self,
+        room_id: RoomId,
+        seq_before: u64,
+        unread: bool,
+    ) -> bool {
+        let mut recent = self.recent_confirmed_marked_unread.lock().await;
+        if self.marked_unread_mutation_seq.load(Ordering::Acquire) != seq_before {
+            return false;
+        }
+        if recent.get(&room_id).is_some_and(|(_, seq)| *seq <= seq_before) {
+            recent.remove(&room_id);
+        }
+        self.latest_marked_unread_by_room
+            .write()
+            .await
+            .insert(room_id, unread);
+        true
     }
 
     pub async fn set_room_marked_unread(

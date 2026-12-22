@@ -3373,6 +3373,30 @@ impl MessengerEngine {
                                     "failed to apply m.push_rules muted rooms from Sliding Sync"
                                 );
                             }
+                            if batch.reconcile_muted_rooms {
+                                let seq_before = matrix_inner.mute_mutation_seq();
+                                match matrix_inner.fetch_muted_rooms().await {
+                                    Ok(server_muted) => {
+                                        if matrix_inner
+                                            .apply_reconciled_muted_rooms(seq_before, &server_muted)
+                                            .await
+                                            && let Err(err) = store_inner
+                                                .apply_muted_rooms_from_push_rules(&server_muted)
+                                        {
+                                            warn!(
+                                                error = %err,
+                                                "failed to apply reconciled muted rooms from /v3/pushrules/"
+                                            );
+                                        }
+                                    }
+                                    Err(err) => {
+                                        warn!(
+                                            error = %err,
+                                            "failed to reconcile muted rooms after in-flight fence conflict"
+                                        );
+                                    }
+                                }
+                            }
                             if !batch.marked_unread_updates.is_empty()
                                 && let Err(err) = store_inner
                                     .apply_marked_unread_from_sync(&batch.marked_unread_updates)
@@ -3381,6 +3405,41 @@ impl MessengerEngine {
                                     error = %err,
                                     "failed to apply m.marked_unread updates from Sliding Sync"
                                 );
+                            }
+                            for room_id in &batch.reconcile_marked_unread_rooms {
+                                let seq_before = matrix_inner.marked_unread_mutation_seq();
+                                match matrix_inner.get_room_marked_unread(*room_id).await {
+                                    Ok(Some(server_unread)) => {
+                                        if matrix_inner
+                                            .apply_reconciled_marked_unread(
+                                                *room_id,
+                                                seq_before,
+                                                server_unread,
+                                            )
+                                            .await
+                                        {
+                                            let update =
+                                                HashMap::from([(*room_id, server_unread)]);
+                                            if let Err(err) =
+                                                store_inner.apply_marked_unread_from_sync(&update)
+                                            {
+                                                warn!(
+                                                    error = %err,
+                                                    room = %room_id.0,
+                                                    "failed to apply reconciled m.marked_unread"
+                                                );
+                                            }
+                                        }
+                                    }
+                                    Ok(None) => {}
+                                    Err(err) => {
+                                        warn!(
+                                            error = %err,
+                                            room = %room_id.0,
+                                            "failed to reconcile m.marked_unread after in-flight fence conflict"
+                                        );
+                                    }
+                                }
                             }
                             if let Err(err) =
                                 store_inner.upsert_actor_profiles(&batch.observed_profiles)
