@@ -113,6 +113,13 @@ class AlkemioStoreTest {
         override fun cancelActiveSession() { cancelCalls += 1 }
     }
 
+    private data class MarkReadCall(
+        val roomUuid: String,
+        val eventUuid: String,
+        val isPrivate: Boolean,
+        val threadRootUuid: String?,
+    )
+
     private class FakeGateway(
         var restoreResult: Boolean = true,
     ) : AlkemioClientGateway {
@@ -132,6 +139,11 @@ class AlkemioStoreTest {
         var lastCachedTimelineLimit: UInt = 0u
         var cachedTimelineOverride: ((String, UInt) -> List<FfiTimelineItem>)? = null
         var fetchRoomHistoryOverride: ((String, String?) -> FfiTimelinePage)? = null
+        var cachedThreadOverride: ((String, String) -> List<FfiTimelineItem>)? = null
+        var fetchThreadRepliesOverride: ((String, String) -> FfiTimelinePage)? = null
+        val markReadCalls: MutableList<MarkReadCall> = mutableListOf()
+        var failNextMarkRead: Boolean = false
+        var markReadGate: CompletableDeferred<Unit>? = null
         var joinCallGate: CompletableDeferred<Unit>? = null
         var joinCallTokenSeq: Int = 0
         val joinCallRooms: MutableList<String> = mutableListOf()
@@ -210,14 +222,16 @@ class AlkemioStoreTest {
             return cachedTimelineOverride?.invoke(roomUuid, limit) ?: DemoFixtureFactory.timeline(roomUuid)
         }
         override fun cachedThread(roomUuid: String, threadRootUuid: String, limit: UInt): List<FfiTimelineItem> =
-            DemoFixtureFactory.threadReplies(roomUuid, threadRootUuid)
+            cachedThreadOverride?.invoke(roomUuid, threadRootUuid)
+                ?: DemoFixtureFactory.threadReplies(roomUuid, threadRootUuid)
         override suspend fun fetchRoomHistory(roomUuid: String, fromToken: String?, limit: UInt): FfiTimelinePage {
             fetchRoomHistoryCalls += 1
             return fetchRoomHistoryOverride?.invoke(roomUuid, fromToken)
                 ?: FfiTimelinePage(DemoFixtureFactory.timeline(roomUuid), null, emptyList())
         }
         override suspend fun fetchThreadReplies(roomUuid: String, rootUuid: String, fromToken: String?, limit: UInt): FfiTimelinePage =
-            FfiTimelinePage(DemoFixtureFactory.threadReplies(roomUuid, rootUuid), null, emptyList())
+            fetchThreadRepliesOverride?.invoke(roomUuid, rootUuid)
+                ?: FfiTimelinePage(DemoFixtureFactory.threadReplies(roomUuid, rootUuid), null, emptyList())
         override fun getThreadDraft(roomUuid: String, threadRootUuid: String): String? = threadDrafts[threadRootUuid]
         override fun saveThreadDraft(roomUuid: String, threadRootUuid: String, text: String): ULong {
             threadDrafts[threadRootUuid] = text
@@ -273,7 +287,21 @@ class AlkemioStoreTest {
             eventUuid: String,
             isPrivate: Boolean,
             threadRootUuid: String?,
-        ) {}
+        ) {
+            markReadGate?.await()
+            if (failNextMarkRead) {
+                failNextMarkRead = false
+                throw FfiException.Network("transient markRead error")
+            }
+            markReadCalls.add(
+                MarkReadCall(
+                    roomUuid = roomUuid,
+                    eventUuid = eventUuid,
+                    isPrivate = isPrivate,
+                    threadRootUuid = threadRootUuid,
+                ),
+            )
+        }
         override suspend fun markRoomAsRead(roomUuid: String): Boolean = true
         override suspend fun setRoomPinned(roomUuid: String, pinned: Boolean) {}
         override suspend fun setRoomMuted(roomUuid: String, muted: Boolean) {}
@@ -3178,5 +3206,273 @@ class AlkemioStoreTest {
         assertFalse(dismiss.onUserPreFling(500f)) // slow fling below velocity threshold must NOT dismiss
         assertTrue(dismiss.onUserPreFling(1400f)) // fast upward fling dismisses!
         assertFalse(dismiss.onUserPreFling(1400f)) // latched!
+    }
+
+    private fun makeThreadItem(
+        id: String,
+        roomId: String,
+        threadRootId: String?,
+        sendState: uniffi.alkemio_ffi.FfiSendState = uniffi.alkemio_ffi.FfiSendState.SENT,
+        body: String = "Thread reply $id",
+    ): FfiTimelineItem = DemoFixtureFactory.timeline(roomId).first().copy(
+        id = id,
+        matrixEventId = "\$$id",
+        roomId = roomId,
+        bodyPlain = body,
+        threadRootId = threadRootId,
+        sendState = sendState,
+    )
+
+    @Test
+    fun openThreadMarksLatestSentReplyReadOnceAndDeduplicatesRepeatRefresh() = runTest(testDispatcher) {
+        val roomId = "room-design"
+        val root = makeThreadItem(id = "root-1", roomId = roomId, threadRootId = null, body = "Root")
+        val reply1 = makeThreadItem(id = "reply-1", roomId = roomId, threadRootId = root.id)
+        val reply2 = makeThreadItem(id = "reply-2", roomId = roomId, threadRootId = root.id)
+        val replies = mutableListOf(reply1, reply2)
+        val gateway = FakeGateway(restoreResult = true).apply {
+            cachedTimelineOverride = { _, _ -> listOf(root) }
+            cachedThreadOverride = { _, _ -> replies.toList() }
+            fetchThreadRepliesOverride = { _, _ -> FfiTimelinePage(replies.toList(), null, emptyList()) }
+        }
+        val store = AlkemioStore(
+            dataDir = "/tmp/test-data",
+            secureStore = FakeSecureStore(),
+            oauthAuthorizer = FakeOAuthAuthorizer(),
+            localPrefs = InMemoryLocalPreferencesStore(),
+            clientFactory = { _, _ -> gateway },
+            ioDispatcher = testDispatcher,
+            appShutdownScope = this,
+        )
+        store.bootstrap()
+        advanceUntilIdle()
+        store.selectRoom(roomId)
+        advanceUntilIdle()
+
+        store.openThread(root)
+        advanceUntilIdle()
+
+        assertEquals(
+            listOf(MarkReadCall(roomId, "reply-2", isPrivate = false, threadRootUuid = root.id)),
+            gateway.markReadCalls,
+        )
+
+        // Repeat TimelineUpdated with the same latest reply must NOT duplicate markRead
+        gateway.listener!!.onEvent(FfiCoreEvent.TimelineUpdated(roomId))
+        advanceUntilIdle()
+        assertEquals(1, gateway.markReadCalls.size)
+    }
+
+    @Test
+    fun liveIncomingThreadReplyRefreshesOpenThreadAndMarksReadIncludingInFlightCoalescing() = runTest(testDispatcher) {
+        val roomId = "room-design"
+        val root = makeThreadItem(id = "root-1", roomId = roomId, threadRootId = null, body = "Root")
+        val reply1 = makeThreadItem(id = "reply-1", roomId = roomId, threadRootId = root.id)
+        val replies = mutableListOf(reply1)
+        val gateway = FakeGateway(restoreResult = true).apply {
+            cachedTimelineOverride = { _, _ -> listOf(root) }
+            cachedThreadOverride = { _, _ -> replies.toList() }
+            fetchThreadRepliesOverride = { _, _ -> FfiTimelinePage(replies.toList(), null, emptyList()) }
+        }
+        val store = AlkemioStore(
+            dataDir = "/tmp/test-data",
+            secureStore = FakeSecureStore(),
+            oauthAuthorizer = FakeOAuthAuthorizer(),
+            localPrefs = InMemoryLocalPreferencesStore(),
+            clientFactory = { _, _ -> gateway },
+            ioDispatcher = testDispatcher,
+            appShutdownScope = this,
+        )
+        store.bootstrap()
+        advanceUntilIdle()
+        store.selectRoom(roomId)
+        advanceUntilIdle()
+        store.openThread(root)
+        advanceUntilIdle()
+        assertEquals(listOf("reply-1"), gateway.markReadCalls.map { it.eventUuid })
+
+        // Hold reply-2 markRead in flight while reply-3 arrives -> reply-2 completes and reply-3 follows cleanly
+        val gate = CompletableDeferred<Unit>()
+        gateway.markReadGate = gate
+        replies.add(makeThreadItem(id = "reply-2", roomId = roomId, threadRootId = root.id))
+        gateway.listener!!.onEvent(FfiCoreEvent.TimelineUpdated(roomId))
+        runCurrent()
+
+        replies.add(makeThreadItem(id = "reply-3", roomId = roomId, threadRootId = root.id))
+        gateway.listener!!.onEvent(FfiCoreEvent.TimelineUpdated(roomId))
+        runCurrent()
+        assertEquals(listOf("reply-1", "reply-2", "reply-3"), store.uiState.value.threadReplies.map { it.id })
+
+        gateway.markReadGate = null
+        gate.complete(Unit)
+        advanceUntilIdle()
+
+        assertEquals(
+            listOf(
+                MarkReadCall(roomId, "reply-1", isPrivate = false, threadRootUuid = root.id),
+                MarkReadCall(roomId, "reply-2", isPrivate = false, threadRootUuid = root.id),
+                MarkReadCall(roomId, "reply-3", isPrivate = false, threadRootUuid = root.id),
+            ),
+            gateway.markReadCalls,
+        )
+    }
+
+    @Test
+    fun threadReadSkipsRootOnlyAndPendingOrFailedRepliesUntilSent() = runTest(testDispatcher) {
+        val roomId = "room-design"
+        val root = makeThreadItem(id = "root-1", roomId = roomId, threadRootId = null, body = "Root")
+        val replies = mutableListOf(
+            root,
+            makeThreadItem(
+                id = "echo-1",
+                roomId = roomId,
+                threadRootId = root.id,
+                sendState = uniffi.alkemio_ffi.FfiSendState.LOCAL_ECHO,
+            ),
+            makeThreadItem(
+                id = "failed-1",
+                roomId = roomId,
+                threadRootId = root.id,
+                sendState = uniffi.alkemio_ffi.FfiSendState.FAILED,
+            ),
+        )
+        val gateway = FakeGateway(restoreResult = true).apply {
+            cachedTimelineOverride = { _, _ -> listOf(root) }
+            cachedThreadOverride = { _, _ -> replies.toList() }
+            fetchThreadRepliesOverride = { _, _ -> FfiTimelinePage(replies.toList(), null, emptyList()) }
+        }
+        val store = AlkemioStore(
+            dataDir = "/tmp/test-data",
+            secureStore = FakeSecureStore(),
+            oauthAuthorizer = FakeOAuthAuthorizer(),
+            localPrefs = InMemoryLocalPreferencesStore(),
+            clientFactory = { _, _ -> gateway },
+            ioDispatcher = testDispatcher,
+            appShutdownScope = this,
+        )
+        store.bootstrap()
+        advanceUntilIdle()
+        store.selectRoom(roomId)
+        advanceUntilIdle()
+        store.openThread(root)
+        advanceUntilIdle()
+
+        assertTrue("Root-only / pending / failed replies must not send thread markRead", gateway.markReadCalls.isEmpty())
+
+        // Once a reply reaches SENT and OutboxUpdated arrives, markRead fires for it
+        replies.add(makeThreadItem(id = "sent-1", roomId = roomId, threadRootId = root.id))
+        gateway.listener!!.onEvent(FfiCoreEvent.OutboxUpdated(roomId))
+        advanceUntilIdle()
+
+        assertEquals(
+            listOf(MarkReadCall(roomId, "sent-1", isPrivate = false, threadRootUuid = root.id)),
+            gateway.markReadCalls,
+        )
+    }
+
+    @Test
+    fun threadReadSuppressedWhileAppPausedAndFiresOnResumeAndStopsOnClose() = runTest(testDispatcher) {
+        val roomId = "room-design"
+        val root = makeThreadItem(id = "root-1", roomId = roomId, threadRootId = null, body = "Root")
+        val replies = mutableListOf(makeThreadItem(id = "reply-1", roomId = roomId, threadRootId = root.id))
+        val gateway = FakeGateway(restoreResult = true).apply {
+            cachedTimelineOverride = { _, _ -> listOf(root) }
+            cachedThreadOverride = { _, _ -> replies.toList() }
+            fetchThreadRepliesOverride = { _, _ -> FfiTimelinePage(replies.toList(), null, emptyList()) }
+        }
+        val store = AlkemioStore(
+            dataDir = "/tmp/test-data",
+            secureStore = FakeSecureStore(),
+            oauthAuthorizer = FakeOAuthAuthorizer(),
+            localPrefs = InMemoryLocalPreferencesStore(),
+            clientFactory = { _, _ -> gateway },
+            ioDispatcher = testDispatcher,
+            appShutdownScope = this,
+        )
+        store.bootstrap()
+        advanceUntilIdle()
+        store.selectRoom(roomId)
+        advanceUntilIdle()
+
+        // Backgrounded before opening thread -> suppressed
+        store.onAppPaused()
+        store.openThread(root)
+        advanceUntilIdle()
+        assertTrue(gateway.markReadCalls.isEmpty())
+
+        // Incoming reply while paused -> still suppressed
+        replies.add(makeThreadItem(id = "reply-2", roomId = roomId, threadRootId = root.id))
+        gateway.listener!!.onEvent(FfiCoreEvent.TimelineUpdated(roomId))
+        advanceUntilIdle()
+        assertTrue(gateway.markReadCalls.isEmpty())
+
+        // Foreground resume -> marks latest reply read once
+        store.onAppResumed()
+        advanceUntilIdle()
+        assertEquals(
+            listOf(MarkReadCall(roomId, "reply-2", isPrivate = false, threadRootUuid = root.id)),
+            gateway.markReadCalls,
+        )
+
+        // Closing thread via setInspectorMode(None) clears active thread and suppresses future thread markRead
+        store.setInspectorMode(InspectorMode.None)
+        assertNull(store.uiState.value.activeThreadRoot)
+        replies.add(makeThreadItem(id = "reply-3", roomId = roomId, threadRootId = root.id))
+        gateway.listener!!.onEvent(FfiCoreEvent.TimelineUpdated(roomId))
+        advanceUntilIdle()
+        assertEquals(1, gateway.markReadCalls.size)
+    }
+
+    @Test
+    fun threadReadErrorClearsInFlightStateSoSubsequentRetrySucceeds() = runTest(testDispatcher) {
+        val roomId = "room-design"
+        val root = makeThreadItem(id = "root-1", roomId = roomId, threadRootId = null, body = "Root")
+        val replies = mutableListOf(makeThreadItem(id = "reply-1", roomId = roomId, threadRootId = root.id))
+        val gateway = FakeGateway(restoreResult = true).apply {
+            cachedTimelineOverride = { _, _ -> listOf(root) }
+            cachedThreadOverride = { _, _ -> replies.toList() }
+            fetchThreadRepliesOverride = { _, _ -> FfiTimelinePage(replies.toList(), null, emptyList()) }
+            failNextMarkRead = true
+        }
+        val store = AlkemioStore(
+            dataDir = "/tmp/test-data",
+            secureStore = FakeSecureStore(),
+            oauthAuthorizer = FakeOAuthAuthorizer(),
+            localPrefs = InMemoryLocalPreferencesStore(),
+            clientFactory = { _, _ -> gateway },
+            ioDispatcher = testDispatcher,
+            appShutdownScope = this,
+        )
+        store.bootstrap()
+        advanceUntilIdle()
+        store.selectRoom(roomId)
+        advanceUntilIdle()
+
+        // Note: openThread triggers cached load (fails) then fetchThreadReplies -> fresh load retries cleanly!
+        // To test an isolated failure followed by a manual retry trigger, fail once on TimelineUpdated too:
+        store.openThread(root)
+        advanceUntilIdle()
+        assertEquals(
+            listOf(MarkReadCall(roomId, "reply-1", isPrivate = false, threadRootUuid = root.id)),
+            gateway.markReadCalls,
+        )
+
+        // Now fail on a live incoming reply-2, verify it didn't stick in-flight, then retry on next event
+        gateway.failNextMarkRead = true
+        replies.add(makeThreadItem(id = "reply-2", roomId = roomId, threadRootId = root.id))
+        gateway.listener!!.onEvent(FfiCoreEvent.TimelineUpdated(roomId))
+        advanceUntilIdle()
+        assertEquals(1, gateway.markReadCalls.size)
+
+        // Retry via next TimelineUpdated succeeds cleanly
+        gateway.listener!!.onEvent(FfiCoreEvent.TimelineUpdated(roomId))
+        advanceUntilIdle()
+        assertEquals(
+            listOf(
+                MarkReadCall(roomId, "reply-1", isPrivate = false, threadRootUuid = root.id),
+                MarkReadCall(roomId, "reply-2", isPrivate = false, threadRootUuid = root.id),
+            ),
+            gateway.markReadCalls,
+        )
     }
 }
