@@ -14,7 +14,9 @@ public struct MessengerShellView: View {
     @Bindable var store: MessengerStore
 
     @Environment(\.openURL) private var openURL
+    #if !os(macOS)
     @Environment(\.scenePhase) private var scenePhase
+    #endif
     @AppStorage("alkemio.clarity.sidebarWidth")
     private var persistedSidebarWidth: Double = Double(ClarityTokens.Layout.sidebarDefaultWidth)
     @State private var sidebarWidth: CGFloat = ClarityTokens.Layout.sidebarDefaultWidth
@@ -31,6 +33,15 @@ public struct MessengerShellView: View {
     public init(store: MessengerStore) {
         self.store = store
     }
+
+    #if os(macOS)
+    private func syncMacForegroundActive() {
+        let isAppActive = NSApp?.isActive ?? false
+        let hasVisibleWindow = (NSApp?.keyWindow?.isVisible ?? false)
+            || (NSApp?.mainWindow?.isVisible ?? false)
+        store.setForegroundActive(isAppActive && hasVisibleWindow)
+    }
+    #endif
 
     public var body: some View {
         Group {
@@ -59,10 +70,28 @@ public struct MessengerShellView: View {
             if Double(clamped) != persistedSidebarWidth {
                 persistedSidebarWidth = Double(clamped)
             }
+            #if os(macOS)
+            syncMacForegroundActive()
+            #endif
         }
+        #if os(macOS)
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            syncMacForegroundActive()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didResignActiveNotification)) { _ in
+            store.setForegroundActive(false)
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification)) { _ in
+            syncMacForegroundActive()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didResignKeyNotification)) { _ in
+            syncMacForegroundActive()
+        }
+        #else
         .onChange(of: scenePhase, initial: true) { _, newPhase in
             store.setForegroundActive(newPhase == .active)
         }
+        #endif
         .onChange(of: sidebarWidth) { _, newValue in
             let clamped = Self.clampedSidebarWidth(newValue)
             if clamped != newValue {
