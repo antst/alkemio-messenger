@@ -992,7 +992,7 @@ public struct InspectorView: View {
         let canModerateThisMember = !isSelf
             && room.kind == .group
             && (room.canManageRoles || (room.canKickBan && member.role != .admin))
-        let memberPresence = store.presence(for: member.actorId) ?? member.presence
+        let memberPresence = store.resolvedGroupMemberPresence(for: member)
 
         return HStack(spacing: ClarityTokens.Space.s8) {
             Button {
@@ -1007,13 +1007,15 @@ public struct InspectorView: View {
                             size: 32,
                             store: store
                         )
-                        PresenceDotView(
-                            presence: memberPresence,
-                            size: 9,
-                            strokeColor: ClarityTokens.Colors.surfaceSidebar,
-                            strokeWidth: 1.5
-                        )
-                        .offset(x: 1, y: 1)
+                        if let memberPresence {
+                            PresenceDotView(
+                                presence: memberPresence,
+                                size: 9,
+                                strokeColor: ClarityTokens.Colors.surfaceSidebar,
+                                strokeWidth: 1.5
+                            )
+                            .offset(x: 1, y: 1)
+                        }
                     }
 
                     Text(member.displayName ?? member.actorId)
@@ -2216,9 +2218,9 @@ public struct InspectorView: View {
 
     private func presenceStatusLabel(for presence: FfiPresenceState?) -> String {
         switch presence {
-        case .online: return "Online"
-        case .unavailable: return "Away"
-        case .offline, .none: return "Offline"
+        case .online: return ClarityStrings.headerOnline
+        case .unavailable: return ClarityStrings.headerAway
+        case .offline, .none: return ClarityStrings.headerOffline
         }
     }
 

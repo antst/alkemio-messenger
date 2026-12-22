@@ -1594,9 +1594,12 @@ struct MessageRowView: View {
                             size: 32,
                             store: store
                         )
-                        if store.selectedRoom?.kind == .group && !isOutgoing {
+                        if store.selectedRoom?.kind == .group,
+                           !isOutgoing,
+                           let senderPresence = store.resolvedGroupSenderPresence(for: item)
+                        {
                             PresenceDotView(
-                                presence: store.presence(for: item.senderId) ?? .offline,
+                                presence: senderPresence,
                                 size: 9,
                                 strokeColor: ClarityTokens.Colors.surfaceCanvas,
                                 strokeWidth: 1.5
