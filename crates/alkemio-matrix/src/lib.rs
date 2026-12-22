@@ -2174,7 +2174,10 @@ impl MatrixAdapter {
         if self.marked_unread_mutation_seq.load(Ordering::Acquire) != seq_before {
             return false;
         }
-        if recent.get(&room_id).is_some_and(|(_, seq)| *seq <= seq_before) {
+        if recent
+            .get(&room_id)
+            .is_some_and(|(_, seq)| *seq <= seq_before)
+        {
             recent.remove(&room_id);
         }
         self.latest_marked_unread_by_room
