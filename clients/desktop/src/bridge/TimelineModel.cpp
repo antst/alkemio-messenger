@@ -33,6 +33,14 @@ QVariant TimelineModel::data(const QModelIndex &index, int role) const {
     case SenderAvatarMxcRole: return item.senderAvatarMxc;
     case SenderAvatarMonogramRole: return item.senderAvatarMonogram;
     case SenderAvatarColorIndexRole: return static_cast<int>(item.senderAvatarColorIndex);
+    case SenderPresenceRole:
+        if (item.senderId.isEmpty()) {
+            return QString();
+        }
+        return presenceStateToString(m_senderPresenceById.value(item.senderId, PresenceState::Offline));
+    case SenderIsOnlineRole:
+        return !item.senderId.isEmpty() &&
+               m_senderPresenceById.value(item.senderId, PresenceState::Offline) == PresenceState::Online;
     case IsSelfRole: return item.isSelf;
     case TimestampMsRole: return static_cast<qint64>(item.timestampMs);
     case TimeTextRole: return formatTimeText(item.timestampMs);
@@ -103,6 +111,8 @@ QHash<int, QByteArray> TimelineModel::roleNames() const {
         {SenderAvatarMxcRole, "senderAvatarMxc"},
         {SenderAvatarMonogramRole, "senderAvatarMonogram"},
         {SenderAvatarColorIndexRole, "senderAvatarColorIndex"},
+        {SenderPresenceRole, "senderPresence"},
+        {SenderIsOnlineRole, "senderIsOnline"},
         {IsSelfRole, "isSelf"},
         {TimestampMsRole, "timestampMs"},
         {TimeTextRole, "timeText"},
@@ -145,6 +155,23 @@ void TimelineModel::setItems(const QVector<TimelineItemDto> &items,
     recomputePresentation();
     endResetModel();
     emit countChanged();
+}
+
+void TimelineModel::updateSenderPresence(const QHash<QString, PresenceState> &presenceByActor) {
+    const QHash<QString, PresenceState> previous = m_senderPresenceById;
+    m_senderPresenceById = presenceByActor;
+    for (int i = 0; i < m_items.size(); ++i) {
+        const QString &senderId = m_items.at(i).senderId;
+        if (senderId.isEmpty()) {
+            continue;
+        }
+        const PresenceState oldState = previous.value(senderId, PresenceState::Offline);
+        const PresenceState newState = m_senderPresenceById.value(senderId, PresenceState::Offline);
+        if (oldState != newState) {
+            const QModelIndex idx = index(i, 0);
+            emit dataChanged(idx, idx, {SenderPresenceRole, SenderIsOnlineRole});
+        }
+    }
 }
 
 int TimelineModel::prependItems(const QVector<TimelineItemDto> &olderItems) {

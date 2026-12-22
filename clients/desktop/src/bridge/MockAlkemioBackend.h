@@ -38,6 +38,10 @@ public:
                          const QString &plainText,
                          std::function<void(BackendResult<TimelineItemDto>)> cb) override;
     QVector<RoomMemberDto> cachedMembers(const QString &roomId) const override;
+    QHash<QString, PresenceState> cachedActorPresence() const override;
+    void refreshActorPresence(
+        const QString &actorId,
+        std::function<void(BackendResult<std::optional<PresenceState>>)> cb) override;
 
     void createChatFolder(const QString &title,
                           const QString &iconEmoji,
@@ -182,6 +186,11 @@ public:
         return m_recordedMarkReadCalls;
     }
     void clearRecordedMarkReadCalls() { m_recordedMarkReadCalls.clear(); }
+    const QStringList &refreshedPresenceActorIds() const { return m_refreshedPresenceActorIds; }
+    void clearRefreshedPresenceActorIds() { m_refreshedPresenceActorIds.clear(); }
+    void setActorPresenceForTest(const QString &actorId,
+                                 PresenceState state,
+                                 bool emitSignal = true);
 
     void setNextError(std::optional<BackendError> error) { m_nextError = std::move(error); }
     void registerMediaFixture(const QString &mxcUri, const QString &localPath) {
@@ -203,6 +212,8 @@ private:
     QHash<QString, QVector<MessageReaderDto>> m_messageReaders;
     QHash<QString, QVector<TimelineItemDto>> m_threadReplies;
     QHash<QString, QVector<RoomMemberDto>> m_members;
+    QHash<QString, PresenceState> m_actorPresence;
+    QStringList m_refreshedPresenceActorIds;
     QHash<QString, QString> m_mediaPaths;
     AppPreferencesDto m_preferences;
     AccountPrivacySettingsDto m_accountPrivacy;

@@ -867,6 +867,20 @@ void MockAlkemioBackend::seedDemoData() {
                 .threadRootId = QStringLiteral("msg-core-2"),
             },
         });
+
+    m_actorPresence.clear();
+    for (const auto &room : m_rooms) {
+        if (room.kind == RoomKind::Direct && !room.isAiAssistant && !room.directPeerId.isEmpty()) {
+            m_actorPresence.insert(room.directPeerId, room.peerPresence);
+        }
+    }
+    for (auto it = m_members.cbegin(); it != m_members.cend(); ++it) {
+        for (const auto &member : it.value()) {
+            if (!member.actorId.isEmpty() && !m_actorPresence.contains(member.actorId)) {
+                m_actorPresence.insert(member.actorId, member.presence);
+            }
+        }
+    }
 }
 
 void MockAlkemioBackend::restoreSession(std::function<void(BackendResult<bool>)> cb) {
@@ -1456,6 +1470,41 @@ void MockAlkemioBackend::markRead(const QString &roomId,
     m_recordedMarkReadCalls.append(
         RecordedMarkReadCall{roomId, eventId, isPrivate, threadRootId});
     cb(BackendResult<Unit>::ok(Unit{}));
+}
+
+QHash<QString, PresenceState> MockAlkemioBackend::cachedActorPresence() const {
+    return m_actorPresence;
+}
+
+void MockAlkemioBackend::refreshActorPresence(
+    const QString &actorId,
+    std::function<void(BackendResult<std::optional<PresenceState>>)> cb) {
+    m_refreshedPresenceActorIds.append(actorId);
+    if (m_nextError) {
+        const auto err = *m_nextError;
+        m_nextError.reset();
+        cb(BackendResult<std::optional<PresenceState>>::err(err));
+        return;
+    }
+    if (m_actorPresence.contains(actorId)) {
+        cb(BackendResult<std::optional<PresenceState>>::ok(m_actorPresence.value(actorId)));
+    } else {
+        cb(BackendResult<std::optional<PresenceState>>::ok(std::nullopt));
+    }
+}
+
+void MockAlkemioBackend::setActorPresenceForTest(const QString &actorId,
+                                                 PresenceState state,
+                                                 bool emitSignal) {
+    m_actorPresence.insert(actorId, state);
+    for (auto &room : m_rooms) {
+        if (room.kind == RoomKind::Direct && !room.isAiAssistant && room.directPeerId == actorId) {
+            room.peerPresence = state;
+        }
+    }
+    if (emitSignal) {
+        emit presenceUpdated();
+    }
 }
 
 void MockAlkemioBackend::setRoomMuted(const QString &roomId,

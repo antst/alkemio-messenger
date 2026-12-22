@@ -39,6 +39,7 @@ public:
         IsTypingRole,
         TypingTextRole,
         IsOnlineRole,
+        PresenceRole,
         IsAiAssistantRole,
         HasActiveCallRole,
         ActiveCallParticipantsRole,
@@ -52,6 +53,7 @@ public:
     QHash<int, QByteArray> roleNames() const override;
 
     void setRooms(const QVector<RoomSummaryDto> &rooms);
+    void updatePresence(const QHash<QString, PresenceState> &presenceByActor);
     void setAuthoritativeBadgeSummary(BadgeSummary summary);
     std::optional<RoomSummaryDto> roomById(const QString &roomId) const;
     Q_INVOKABLE QString roomIdAt(int row) const;

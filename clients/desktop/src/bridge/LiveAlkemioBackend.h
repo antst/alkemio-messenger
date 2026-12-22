@@ -66,6 +66,10 @@ public:
                          std::function<void(BackendResult<TimelineItemDto>)> cb) override;
     QVector<RoomMemberDto> cachedMembers(const QString &roomId) const override;
     void refreshMembers(const QString &roomId) override;
+    QHash<QString, PresenceState> cachedActorPresence() const override;
+    void refreshActorPresence(
+        const QString &actorId,
+        std::function<void(BackendResult<std::optional<PresenceState>>)> cb) override;
 
     void createChatFolder(const QString &title,
                           const QString &iconEmoji,

@@ -10,7 +10,15 @@ Item {
     property int colorIndex: 0
     property int size: ClarityTokens.avatar_list
     property bool online: false
+    // Live presence state: "online" | "unavailable" | "offline" | "" (hidden).
+    // Backward-compatible with legacy `online: true` callers when `presence` is unset.
+    property string presence: ""
     property color ringColor: ClarityTokens.surfaceSidebar
+
+    readonly property string effectivePresence: {
+        if (presence.length > 0) return presence
+        return online ? "online" : ""
+    }
 
     // Security invariant: ONLY accept authenticated `mxc://` media URIs routed through
     // `image://alkemio-media/`. Reject http/https/file/qrc/image schemes so untrusted room or
@@ -90,13 +98,24 @@ Item {
     }
 
     Rectangle {
-        visible: root.online
+        objectName: "clarityAvatarPresenceDot"
+        visible: root.effectivePresence.length > 0
         width: Math.max(8, Math.round(root.size * 0.27))
         height: width
         radius: width / 2
         anchors.right: parent.right
         anchors.bottom: parent.bottom
-        color: ClarityTokens.success
+        color: {
+            if (root.effectivePresence === "online") return ClarityTokens.success
+            if (root.effectivePresence === "unavailable") return ClarityTokens.warning
+            if (root.effectivePresence === "offline") {
+                return Qt.rgba(ClarityTokens.textTertiary.r,
+                               ClarityTokens.textTertiary.g,
+                               ClarityTokens.textTertiary.b,
+                               0.55)
+            }
+            return "transparent"
+        }
         border.width: 2
         border.color: root.ringColor
     }

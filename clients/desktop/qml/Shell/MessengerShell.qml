@@ -648,6 +648,7 @@ Item {
                             required property bool isTyping
                             required property string typingText
                             required property bool isOnline
+                            required property string presence
                             required property bool hasActiveCall
                             required property var folderIds
 
@@ -678,7 +679,7 @@ Item {
                                         monogram: chatRowDelegate.avatarMonogram
                                         colorIndex: chatRowDelegate.avatarColorIndex
                                         size: ClarityTokens.avatar_list
-                                        online: chatRowDelegate.isOnline
+                                        presence: chatRowDelegate.presence
                                         ringColor: ClarityTokens.surfaceSidebar
                                     }
 
@@ -877,7 +878,7 @@ Item {
                                 monogram: root.appController ? root.appController.selectedRoomMonogram : ""
                                 colorIndex: root.appController ? root.appController.selectedRoomColorIndex : 0
                                 size: ClarityTokens.avatar_message
-                                online: root.appController ? root.appController.selectedRoomIsOnline : false
+                                presence: root.appController ? root.appController.selectedRoomPresence : ""
                                 ringColor: ClarityTokens.surfaceCanvas
                             }
 
@@ -1179,6 +1180,7 @@ Item {
                                 required property string senderAvatarMxc
                                 required property string senderAvatarMonogram
                                 required property int senderAvatarColorIndex
+                                required property string senderPresence
                                 required property bool isSelf
                                 required property string sendState
                                 required property bool isReadByPeer
@@ -1467,6 +1469,8 @@ Item {
                                                     monogram: msgDelegate.senderAvatarMonogram
                                                     colorIndex: msgDelegate.senderAvatarColorIndex
                                                     size: ClarityTokens.avatar_message
+                                                    presence: (root.appController && root.appController.selectedRoomIsGroup && !msgDelegate.isSelf)
+                                                              ? msgDelegate.senderPresence : ""
                                                     ringColor: msgDelegate.isSelf ? ClarityTokens.surfaceOwn : ClarityTokens.surfaceCanvas
                                                 }
 
