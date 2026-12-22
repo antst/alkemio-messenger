@@ -2850,7 +2850,7 @@ pub(crate) fn sanitize_mxc_uri(raw: &str) -> Option<String> {
 
 #[cfg(test)]
 mod mxc_tests {
-    use super::{sanitize_mxc_uri, MatrixAdapter, MSC4559_UNSTABLE_EXTENSION_KEY};
+    use super::{MSC4559_UNSTABLE_EXTENSION, MatrixAdapter, sanitize_mxc_uri};
     use alkemio_domain::PresenceState;
 
     #[test]
@@ -2874,12 +2874,12 @@ mod mxc_tests {
             "alkemio-main",
             19,
             19,
-            Some(MSC4559_UNSTABLE_EXTENSION_KEY),
+            Some(MSC4559_UNSTABLE_EXTENSION),
             PresenceState::Online,
         );
         assert!(online.get("set_presence").is_none());
         assert_eq!(
-            online["extensions"][MSC4559_UNSTABLE_EXTENSION_KEY]["enabled"],
+            online["extensions"][MSC4559_UNSTABLE_EXTENSION]["enabled"],
             serde_json::json!(true)
         );
 
@@ -2891,15 +2891,13 @@ mod mxc_tests {
             PresenceState::Unavailable,
         );
         assert_eq!(away["set_presence"], serde_json::json!("unavailable"));
-        assert!(away["extensions"]
-            .get(MSC4559_UNSTABLE_EXTENSION_KEY)
-            .is_none());
+        assert!(away["extensions"].get(MSC4559_UNSTABLE_EXTENSION).is_none());
 
         let offline = MatrixAdapter::build_sliding_sync_body(
             "alkemio-main",
             19,
             19,
-            Some(MSC4559_UNSTABLE_EXTENSION_KEY),
+            Some(MSC4559_UNSTABLE_EXTENSION),
             PresenceState::Offline,
         );
         assert_eq!(offline["set_presence"], serde_json::json!("offline"));
