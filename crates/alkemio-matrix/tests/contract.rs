@@ -2801,45 +2801,47 @@ async fn sliding_sync_m_push_rules_updates_muted_rooms_and_fences_in_flight_togg
         .await;
     assert_eq!(exit, alkemio_matrix::SlidingSyncExit::Shutdown);
 
-    let captured = batches.lock().unwrap();
-    assert_eq!(captured.len(), 2);
-    assert_eq!(captured[0].muted_rooms, Some(HashSet::from([room_a])));
-    assert!(!captured[0].reconcile_muted_rooms);
-    assert!(
-        captured[0]
-            .rooms
-            .iter()
-            .find(|r| r.id == room_a)
-            .unwrap()
-            .is_muted
-    );
-    assert!(
-        !captured[0]
-            .rooms
-            .iter()
-            .find(|r| r.id == room_b)
-            .unwrap()
-            .is_muted
-    );
+    {
+        let captured = batches.lock().unwrap();
+        assert_eq!(captured.len(), 2);
+        assert_eq!(captured[0].muted_rooms, Some(HashSet::from([room_a])));
+        assert!(!captured[0].reconcile_muted_rooms);
+        assert!(
+            captured[0]
+                .rooms
+                .iter()
+                .find(|r| r.id == room_a)
+                .unwrap()
+                .is_muted
+        );
+        assert!(
+            !captured[0]
+                .rooms
+                .iter()
+                .find(|r| r.id == room_b)
+                .unwrap()
+                .is_muted
+        );
 
-    assert_eq!(captured[1].muted_rooms, Some(HashSet::from([room_b])));
-    assert!(!captured[1].reconcile_muted_rooms);
-    assert!(
-        !captured[1]
-            .rooms
-            .iter()
-            .find(|r| r.id == room_a)
-            .unwrap()
-            .is_muted
-    );
-    assert!(
-        captured[1]
-            .rooms
-            .iter()
-            .find(|r| r.id == room_b)
-            .unwrap()
-            .is_muted
-    );
+        assert_eq!(captured[1].muted_rooms, Some(HashSet::from([room_b])));
+        assert!(!captured[1].reconcile_muted_rooms);
+        assert!(
+            !captured[1]
+                .rooms
+                .iter()
+                .find(|r| r.id == room_a)
+                .unwrap()
+                .is_muted
+        );
+        assert!(
+            captured[1]
+                .rooms
+                .iter()
+                .find(|r| r.id == room_b)
+                .unwrap()
+                .is_muted
+        );
+    }
 
     // Verify `apply_reconciled_muted_rooms` honors monotonic `mute_mutation_seq` fencing.
     adapter.record_confirmed_room_mute(room_a, true).await;
