@@ -217,13 +217,17 @@ fn spawn_actor_kind_resolution(
     }
     let known = rt.store.get_actor_kinds(&unique).unwrap_or_default();
     let missing: Vec<ActorId> = {
+        let unresolvable = rt
+            .unresolvable_actor_kinds
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let mut inflight = rt
             .in_flight_actor_kinds
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let mut out = Vec::new();
         for id in unique {
-            if !known.contains_key(&id) && inflight.insert(id) {
+            if !known.contains_key(&id) && !unresolvable.contains(&id) && inflight.insert(id) {
                 out.push(id);
             }
         }
@@ -252,6 +256,17 @@ fn spawn_actor_kind_resolution(
         let Some(Ok(resolved)) = res else {
             return;
         };
+        if !*rt_cancel.borrow() && !*shutdown_rx.borrow() {
+            let mut unresolvable = rt
+                .unresolvable_actor_kinds
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            for &id in &missing {
+                if !resolved.contains_key(&id) {
+                    unresolvable.insert(id);
+                }
+            }
+        }
         if resolved.is_empty() || *rt_cancel.borrow() || *shutdown_rx.borrow() {
             return;
         }
@@ -1118,6 +1133,9 @@ struct ActiveRuntime {
     /// Actors whose GraphQL `actor_kind` lookup is currently in flight for this session,
     /// preventing duplicate concurrent `resolve_actor_kinds` batches.
     in_flight_actor_kinds: Arc<StdMutex<HashSet<ActorId>>>,
+    /// Actors whose GraphQL `node(id)` returned null/unresolvable during this session,
+    /// avoiding repeated GraphQL queries on every sync tick for deleted/hidden actors.
+    unresolvable_actor_kinds: Arc<StdMutex<HashSet<ActorId>>>,
     #[cfg(test)]
     archive_lock_wait_notify: Arc<StdMutex<Option<Arc<tokio::sync::Notify>>>>,
 }
@@ -2915,6 +2933,7 @@ impl MessengerEngine {
                 marked_unread_op_locks: Arc::new(StdMutex::new(HashMap::new())),
                 presence_sync_epoch: Arc::new(AtomicU64::new(0)),
                 in_flight_actor_kinds: Arc::new(StdMutex::new(HashSet::new())),
+                unresolvable_actor_kinds: Arc::new(StdMutex::new(HashSet::new())),
                 #[cfg(test)]
                 archive_lock_wait_notify: Arc::new(StdMutex::new(None)),
             });
@@ -6596,10 +6615,19 @@ impl MessengerEngine {
         actor_id: ActorId,
     ) -> DomainResult<Option<PresenceState>> {
         let rt = self.require_runtime().await?;
-        if let Some(kind) = rt.store.actor_kind(actor_id)?
-            && alkemio_store::is_non_human_actor_kind(&kind)
-        {
-            return Ok(None);
+        match rt.store.actor_kind(actor_id)? {
+            Some(kind) if alkemio_store::is_non_human_actor_kind(&kind) => return Ok(None),
+            None => {
+                spawn_actor_kind_resolution(
+                    rt,
+                    self.events.clone(),
+                    self.shutdown_tx.subscribe(),
+                    vec![actor_id],
+                    Vec::new(),
+                );
+                return Ok(None);
+            }
+            Some(_) => {}
         }
         let before_epoch = rt.presence_sync_epoch.load(Ordering::Acquire);
         let state = rt.matrix.get_presence(actor_id).await?;
@@ -17136,6 +17164,14 @@ mod tests {
         // `refresh_actor_presence` short-circuits for virtual contributors (zero HTTP fetch).
         assert_eq!(engine.refresh_actor_presence(vc_actor).await.unwrap(), None);
         assert_eq!(vc_presence_fetches.load(Ordering::SeqCst), 0);
+
+        // Unresolved actors return `Ok(None)` from `refresh_actor_presence` (triggering
+        // background kind resolution instead of surfacing a premature dot).
+        let unknown_peer = ActorId(Uuid::new_v4());
+        assert_eq!(
+            engine.refresh_actor_presence(unknown_peer).await.unwrap(),
+            None
+        );
 
         // On-demand `refresh_actor_presence` uses GET /v3/presence/{userId}/status for humans.
         {
