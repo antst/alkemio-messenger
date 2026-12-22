@@ -546,12 +546,12 @@ private fun ThreadInspector(
             val density = LocalDensity.current
             val focusManager = LocalFocusManager.current
             val keyboardController = LocalSoftwareKeyboardController.current
-            val imeBottomPx = WindowInsets.ime.getBottom(density)
-            var threadViewportHeightPx by remember(root?.id) { mutableIntStateOf(0) }
-            var lastThreadViewportHeightPx by remember(root?.id) { mutableIntStateOf(0) }
+            val imeInsets = WindowInsets.ime
+            var threadViewportHeightPx by remember { mutableIntStateOf(0) }
             var threadPinnedToBottom by remember(root?.id) { mutableStateOf(true) }
             var threadProgrammaticScroll by remember(root?.id) { mutableStateOf(false) }
-            val latestThreadImeActive by rememberUpdatedState(imeBottomPx > 0 || threadComposerFocused)
+            val latestThreadComposerFocused by rememberUpdatedState(threadComposerFocused)
+            val latestThreadReplyCount by rememberUpdatedState(uiState.threadReplies.size)
 
             val threadAtBottom by remember {
                 derivedStateOf {
@@ -566,11 +566,14 @@ private fun ThreadInspector(
                     velocityThresholdPxPerSec = with(density) { TIMELINE_KEYBOARD_DISMISS_VELOCITY_DP_PER_SEC.dp.toPx() },
                 )
             }
-            val threadDismissConnection = remember(threadDismissState, focusManager, keyboardController) {
+            val threadDismissConnection = remember(threadDismissState, focusManager, keyboardController, imeInsets, density) {
                 object : NestedScrollConnection {
+                    private fun isThreadKeyboardOrComposerActive(): Boolean =
+                        imeInsets.getBottom(density) > 0 || latestThreadComposerFocused
+
                     override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
                         if (source == NestedScrollSource.UserInput &&
-                            latestThreadImeActive &&
+                            isThreadKeyboardOrComposerActive() &&
                             threadDismissState.onUserScrollDelta(available.y)
                         ) {
                             focusManager.clearFocus()
@@ -580,7 +583,7 @@ private fun ThreadInspector(
                     }
 
                     override suspend fun onPreFling(available: Velocity): Velocity {
-                        if (latestThreadImeActive && threadDismissState.onUserPreFling(available.y)) {
+                        if (isThreadKeyboardOrComposerActive() && threadDismissState.onUserPreFling(available.y)) {
                             focusManager.clearFocus()
                             keyboardController?.hide()
                         }
@@ -604,25 +607,27 @@ private fun ThreadInspector(
                     }
             }
 
-            LaunchedEffect(root?.id, threadViewportHeightPx) {
-                val prev = lastThreadViewportHeightPx
-                val cur = threadViewportHeightPx
-                lastThreadViewportHeightPx = cur
-                if (uiState.threadReplies.isEmpty() || prev <= 0 || cur <= 0 || prev == cur) return@LaunchedEffect
-                val isUserScrolling = threadListState.isScrollInProgress && !threadProgrammaticScroll
-                val deltaPx = computeTimelineViewportResizeScrollDeltaPx(
-                    previousHeightPx = prev,
-                    currentHeightPx = cur,
-                    wasPinnedToBottom = threadPinnedToBottom,
-                    isUserScrolling = isUserScrolling,
-                    isJumpingToMessage = false,
-                )
-                if (deltaPx > 0f) {
-                    threadProgrammaticScroll = true
-                    try {
-                        threadListState.scrollBy(deltaPx)
-                    } finally {
-                        threadProgrammaticScroll = false
+            LaunchedEffect(root?.id) {
+                var lastHeight = threadViewportHeightPx
+                snapshotFlow { threadViewportHeightPx }.collect { cur ->
+                    val prev = lastHeight
+                    lastHeight = cur
+                    if (latestThreadReplyCount == 0 || prev <= 0 || cur <= 0 || prev == cur) return@collect
+                    val isUserScrolling = threadListState.isScrollInProgress && !threadProgrammaticScroll
+                    val deltaPx = computeTimelineViewportResizeScrollDeltaPx(
+                        previousHeightPx = prev,
+                        currentHeightPx = cur,
+                        wasPinnedToBottom = threadPinnedToBottom,
+                        isUserScrolling = isUserScrolling,
+                        isJumpingToMessage = false,
+                    )
+                    if (deltaPx > 0f) {
+                        threadProgrammaticScroll = true
+                        try {
+                            threadListState.scrollBy(deltaPx)
+                        } finally {
+                            threadProgrammaticScroll = false
+                        }
                     }
                 }
             }

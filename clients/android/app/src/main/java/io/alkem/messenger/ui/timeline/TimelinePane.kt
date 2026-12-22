@@ -325,14 +325,7 @@ internal fun computeTimelineViewportResizeScrollDeltaPx(
     if (previousHeightPx <= 0 || currentHeightPx <= 0) return 0f
     if (isUserScrolling || isJumpingToMessage) return 0f
     val deltaPx = previousHeightPx - currentHeightPx
-    return if (deltaPx > 0) {
-        // Both pinned-to-bottom and scrolled-partway-up shift upward in lockstep with rising IME/composer
-        deltaPx.toFloat()
-    } else if (wasPinnedToBottom) {
-        0f
-    } else {
-        0f
-    }
+    return if (deltaPx > 0) deltaPx.toFloat() else 0f
 }
 
 /**
@@ -577,16 +570,15 @@ fun TimelinePane(
     var lastHandledSendNonce by remember { mutableLongStateOf(uiState.ownSendNonce) }
     var wasPinnedToBottom by remember(uiState.selectedRoomId) { mutableStateOf(true) }
     var isProgrammaticScroll by remember(uiState.selectedRoomId) { mutableStateOf(false) }
-    var timelineViewportHeightPx by remember(uiState.selectedRoomId) { mutableIntStateOf(0) }
-    var lastViewportHeightPx by remember(uiState.selectedRoomId) { mutableIntStateOf(0) }
+    var timelineViewportHeightPx by remember { mutableIntStateOf(0) }
     var isComposerFocused by remember(uiState.selectedRoomId) { mutableStateOf(false) }
     val latestOnTimelineAtBottomChanged by rememberUpdatedState(onTimelineAtBottomChanged)
 
     val density = LocalDensity.current
     val focusManager = LocalFocusManager.current
     val keyboardController = LocalSoftwareKeyboardController.current
-    val imeBottomPx = WindowInsets.ime.getBottom(density)
-    val latestKeyboardOrComposerActive by rememberUpdatedState(imeBottomPx > 0 || isComposerFocused)
+    val imeInsets = WindowInsets.ime
+    val latestComposerFocused by rememberUpdatedState(isComposerFocused)
 
     val keyboardDismissState = remember(density) {
         TimelineUpwardScrollDismissState(
@@ -594,11 +586,14 @@ fun TimelinePane(
             velocityThresholdPxPerSec = with(density) { TIMELINE_KEYBOARD_DISMISS_VELOCITY_DP_PER_SEC.dp.toPx() },
         )
     }
-    val keyboardDismissConnection = remember(keyboardDismissState, focusManager, keyboardController) {
+    val keyboardDismissConnection = remember(keyboardDismissState, focusManager, keyboardController, imeInsets, density) {
         object : NestedScrollConnection {
+            private fun isKeyboardOrComposerActive(): Boolean =
+                imeInsets.getBottom(density) > 0 || latestComposerFocused
+
             override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
                 if (source == NestedScrollSource.UserInput &&
-                    latestKeyboardOrComposerActive &&
+                    isKeyboardOrComposerActive() &&
                     keyboardDismissState.onUserScrollDelta(available.y)
                 ) {
                     focusManager.clearFocus()
@@ -608,7 +603,7 @@ fun TimelinePane(
             }
 
             override suspend fun onPreFling(available: Velocity): Velocity {
-                if (latestKeyboardOrComposerActive &&
+                if (isKeyboardOrComposerActive() &&
                     keyboardDismissState.onUserPreFling(available.y)
                 ) {
                     focusManager.clearFocus()
@@ -670,36 +665,42 @@ fun TimelinePane(
 
     // Shift timeline in lockstep whenever viewport height shrinks (keyboard expanding or composer growing)
     // and keep pinned cleanly at bottom when viewport grows back while pinned.
-    LaunchedEffect(uiState.selectedRoomId, timelineViewportHeightPx) {
-        val prev = lastViewportHeightPx
-        val cur = timelineViewportHeightPx
-        lastViewportHeightPx = cur
-        if (turns.isEmpty() || prev <= 0 || cur <= 0 || prev == cur) return@LaunchedEffect
-        val isJumping = uiState.isJumpingToMessage || uiState.jumpToMessageId != null
-        val isUserScrolling = listState.isScrollInProgress && !isProgrammaticScroll
-        val deltaPx = computeTimelineViewportResizeScrollDeltaPx(
-            previousHeightPx = prev,
-            currentHeightPx = cur,
-            wasPinnedToBottom = wasPinnedToBottom,
-            isUserScrolling = isUserScrolling,
-            isJumpingToMessage = isJumping,
-        )
-        if (deltaPx > 0f) {
-            isProgrammaticScroll = true
-            try {
-                listState.scrollBy(deltaPx)
-                if (wasPinnedToBottom && !isAtBottom) {
-                    listState.scrollToItem(turns.size)
+    // Uses sequential `snapshotFlow` seeded from current height so room switches never drop the first
+    // IME animation step and rapid 120 Hz frames never cancel an in-flight `scrollBy`.
+    val latestTurnsSize by rememberUpdatedState(turns.size)
+    val latestIsJumping by rememberUpdatedState(uiState.isJumpingToMessage || uiState.jumpToMessageId != null)
+    LaunchedEffect(uiState.selectedRoomId) {
+        var lastHeight = timelineViewportHeightPx
+        snapshotFlow { timelineViewportHeightPx }.collect { cur ->
+            val prev = lastHeight
+            lastHeight = cur
+            if (latestTurnsSize == 0 || prev <= 0 || cur <= 0 || prev == cur) return@collect
+            val isJumping = latestIsJumping
+            val isUserScrolling = listState.isScrollInProgress && !isProgrammaticScroll
+            val deltaPx = computeTimelineViewportResizeScrollDeltaPx(
+                previousHeightPx = prev,
+                currentHeightPx = cur,
+                wasPinnedToBottom = wasPinnedToBottom,
+                isUserScrolling = isUserScrolling,
+                isJumpingToMessage = isJumping,
+            )
+            if (deltaPx > 0f) {
+                isProgrammaticScroll = true
+                try {
+                    listState.scrollBy(deltaPx)
+                    if (wasPinnedToBottom && !isAtBottom) {
+                        listState.scrollToItem(latestTurnsSize)
+                    }
+                } finally {
+                    isProgrammaticScroll = false
                 }
-            } finally {
-                isProgrammaticScroll = false
-            }
-        } else if (cur > prev && wasPinnedToBottom && !isUserScrolling && !isJumping && !isAtBottom) {
-            isProgrammaticScroll = true
-            try {
-                listState.scrollToItem(turns.size)
-            } finally {
-                isProgrammaticScroll = false
+            } else if (cur > prev && wasPinnedToBottom && !isUserScrolling && !isJumping && !isAtBottom) {
+                isProgrammaticScroll = true
+                try {
+                    listState.scrollToItem(latestTurnsSize)
+                } finally {
+                    isProgrammaticScroll = false
+                }
             }
         }
     }
