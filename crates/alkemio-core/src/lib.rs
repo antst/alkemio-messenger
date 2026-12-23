@@ -6329,8 +6329,7 @@ impl MessengerEngine {
             // are no unread peer notifications to clear (matches `client-web#10960` /
             // `server-go#402`): `m.fully_read` still advances cross-device scroll position
             // without waking every other member of the room.
-            let include_read_receipt =
-                !(event_sender == Some(rt.actor_id) && !room_may_have_unread);
+            let include_read_receipt = event_sender != Some(rt.actor_id) || room_may_have_unread;
             tokio::select! {
                 biased;
                 _ = rt_cancel.changed() => return Err(cancelled_err()),
