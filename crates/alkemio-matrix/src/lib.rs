@@ -1323,8 +1323,9 @@ impl MatrixAdapter {
 
                     let (_presence_ext_seen, presence_updates) =
                         extract_msc4559_presence_updates(&self.codec, &raw_json);
-                    let tick_counts =
-                        summarize_sliding_sync_tick_counts(&raw_json, presence_updates.len());
+                    let tick_counts = tracing::enabled!(tracing::Level::DEBUG).then(|| {
+                        summarize_sliding_sync_tick_counts(&raw_json, presence_updates.len())
+                    });
                     let pos_reset = std::mem::take(&mut pos_reset_next);
                     let initial_presence_snapshot = was_initial_pos && presence_ext_key.is_some();
 
@@ -1597,29 +1598,31 @@ impl MatrixAdapter {
                             }
                         }
                     }
-                    info!(
-                        tick = tick_index,
-                        requested_timeout_ms = timeout_ms,
-                        pos_reset,
-                        sync_wait_ms,
-                        snapshot_ms,
-                        list_ops = tick_counts.list_ops,
-                        rooms = tick_counts.rooms,
-                        timeline_events = tick_counts.timeline_events,
-                        state_events = tick_counts.state_events,
-                        notif_rooms = tick_counts.notif_rooms,
-                        receipts_rooms = tick_counts.receipts_rooms,
-                        typing_rooms = tick_counts.typing_rooms,
-                        acct_global = tick_counts.acct_global,
-                        acct_rooms = tick_counts.acct_rooms,
-                        presence_users = tick_counts.presence_users,
-                        empty_delta = tick_counts.empty_delta,
-                        sdk_rooms = sdk_rooms_count,
-                        summary_rooms = summary_room_ids.len(),
-                        conversations = rooms.len(),
-                        changed_conversations = changed_ids.len(),
-                        "sliding sync tick processed"
-                    );
+                    if let Some(tick_counts) = tick_counts {
+                        debug!(
+                            tick = tick_index,
+                            requested_timeout_ms = timeout_ms,
+                            pos_reset,
+                            sync_wait_ms,
+                            snapshot_ms,
+                            list_ops = tick_counts.list_ops,
+                            rooms = tick_counts.rooms,
+                            timeline_events = tick_counts.timeline_events,
+                            state_events = tick_counts.state_events,
+                            notif_rooms = tick_counts.notif_rooms,
+                            receipts_rooms = tick_counts.receipts_rooms,
+                            typing_rooms = tick_counts.typing_rooms,
+                            acct_global = tick_counts.acct_global,
+                            acct_rooms = tick_counts.acct_rooms,
+                            presence_users = tick_counts.presence_users,
+                            empty_delta = tick_counts.empty_delta,
+                            sdk_rooms = sdk_rooms_count,
+                            summary_rooms = summary_room_ids.len(),
+                            conversations = rooms.len(),
+                            changed_conversations = changed_ids.len(),
+                            "sliding sync tick processed"
+                        );
+                    }
                     let chat_folders_account_data =
                         { self.pending_chat_folders_account_data.lock().await.take() };
                     on_update(SyncUpdateBatch {
