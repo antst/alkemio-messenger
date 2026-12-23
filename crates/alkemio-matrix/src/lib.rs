@@ -2308,9 +2308,15 @@ impl MatrixAdapter {
         room_id: RoomId,
         event_id: MessageId,
         private: bool,
+        include_read_receipt: bool,
     ) -> DomainResult<()> {
         self.messaging()
-            .set_read_markers_with_privacy(room_id, event_id, Some(event_id), private)
+            .set_read_markers_with_privacy(
+                room_id,
+                event_id,
+                include_read_receipt.then_some(event_id),
+                private,
+            )
             .await
     }
 

@@ -6209,75 +6209,93 @@ impl MessengerEngine {
         };
 
         let mut page_server_timestamps: Vec<(MessageId, i64)> = Vec::new();
-        let target_event: Option<(MessageId, Option<i64>)> =
-            match rt.store.resolve_latest_sent_receipt_target(room_id)? {
-                ReceiptTargetLookup::Resolved(id) => Some((id, None)),
-                ReceiptTargetLookup::NeedsServerTail(local_fallback) => {
-                    // Paginate `/messages` backwards until a decoded `.sent` timeline message is
-                    // found or history is genuinely exhausted (`next_batch == None`). A repeated
-                    // or empty continuation token fails instead of misclassifying the room as
-                    // empty, and session switch / shutdown / room reset aborts any in-flight fetch.
-                    let mut cursor: Option<String> = None;
-                    let mut seen_tokens: std::collections::HashSet<String> =
-                        std::collections::HashSet::new();
-                    let mut server_latest: Option<(MessageId, i64)> = None;
-                    loop {
-                        if *rt_cancel.borrow() || *engine_cancel.borrow() {
-                            return Err(cancelled_err());
-                        }
-                        if !rt.is_room_reset_unchanged(room_id, captured_reset_seq) {
-                            return Ok(false);
-                        }
-                        let page = tokio::select! {
-                            biased;
-                            _ = rt_cancel.changed() => return Err(cancelled_err()),
-                            _ = engine_cancel.changed() => return Err(cancelled_err()),
-                            _ = room_reset_rx.changed() => return Ok(false),
-                            res = rt.matrix.fetch_messages(room_id, cursor.as_deref(), 50) => res?,
-                        };
-                        if *rt_cancel.borrow() || *engine_cancel.borrow() {
-                            return Err(cancelled_err());
-                        }
-                        if !rt.is_room_reset_unchanged(room_id, captured_reset_seq) {
-                            return Ok(false);
-                        }
-                        let sent_items: Vec<(MessageId, i64)> = page
-                            .items
-                            .into_iter()
-                            .filter(|item| item.send_state == SendState::Sent)
-                            .map(|item| (item.id, item.timestamp_ms))
-                            .collect();
-                        if let Some(latest) = sent_items.iter().copied().max_by_key(|&(_, ts)| ts) {
-                            page_server_timestamps = sent_items;
-                            server_latest = Some(latest);
-                            break;
-                        }
-                        match page.next_batch {
-                            Some(next) if !next.is_empty() && seen_tokens.insert(next.clone()) => {
-                                cursor = Some(next);
-                            }
-                            Some(_) => {
-                                return Err(DomainError::Unavailable(
-                                    "history pagination stalled while resolving read target".into(),
-                                ));
-                            }
-                            None => break,
-                        }
+        let target_event: Option<(MessageId, Option<i64>, Option<ActorId>)> = match rt
+            .store
+            .resolve_latest_sent_receipt_target(room_id)?
+        {
+            ReceiptTargetLookup::Resolved(id) => {
+                let sender = rt
+                    .store
+                    .get_message(room_id, id)
+                    .ok()
+                    .flatten()
+                    .map(|m| m.sender_id);
+                Some((id, None, sender))
+            }
+            ReceiptTargetLookup::NeedsServerTail(local_fallback) => {
+                // Paginate `/messages` backwards until a decoded `.sent` timeline message is
+                // found or history is genuinely exhausted (`next_batch == None`). A repeated
+                // or empty continuation token fails instead of misclassifying the room as
+                // empty, and session switch / shutdown / room reset aborts any in-flight fetch.
+                let mut cursor: Option<String> = None;
+                let mut seen_tokens: std::collections::HashSet<String> =
+                    std::collections::HashSet::new();
+                let mut server_latest: Option<(MessageId, i64, ActorId)> = None;
+                loop {
+                    if *rt_cancel.borrow() || *engine_cancel.borrow() {
+                        return Err(cancelled_err());
                     }
-                    match (server_latest, local_fallback) {
-                        (Some((sid, sts)), Some((lid, lts))) => {
-                            if sts >= lts {
-                                Some((sid, Some(sts)))
-                            } else {
-                                Some((lid, Some(lts)))
-                            }
+                    if !rt.is_room_reset_unchanged(room_id, captured_reset_seq) {
+                        return Ok(false);
+                    }
+                    let page = tokio::select! {
+                        biased;
+                        _ = rt_cancel.changed() => return Err(cancelled_err()),
+                        _ = engine_cancel.changed() => return Err(cancelled_err()),
+                        _ = room_reset_rx.changed() => return Ok(false),
+                        res = rt.matrix.fetch_messages(room_id, cursor.as_deref(), 50) => res?,
+                    };
+                    if *rt_cancel.borrow() || *engine_cancel.borrow() {
+                        return Err(cancelled_err());
+                    }
+                    if !rt.is_room_reset_unchanged(room_id, captured_reset_seq) {
+                        return Ok(false);
+                    }
+                    let sent_items: Vec<(MessageId, i64, ActorId)> = page
+                        .items
+                        .into_iter()
+                        .filter(|item| item.send_state == SendState::Sent)
+                        .map(|item| (item.id, item.timestamp_ms, item.sender_id))
+                        .collect();
+                    if let Some(latest) = sent_items.iter().copied().max_by_key(|&(_, ts, _)| ts) {
+                        page_server_timestamps =
+                            sent_items.iter().map(|&(id, ts, _)| (id, ts)).collect();
+                        server_latest = Some(latest);
+                        break;
+                    }
+                    match page.next_batch {
+                        Some(next) if !next.is_empty() && seen_tokens.insert(next.clone()) => {
+                            cursor = Some(next);
                         }
-                        (Some((sid, sts)), None) => Some((sid, Some(sts))),
-                        (None, Some((lid, lts))) => Some((lid, Some(lts))),
-                        (None, None) => None,
+                        Some(_) => {
+                            return Err(DomainError::Unavailable(
+                                "history pagination stalled while resolving read target".into(),
+                            ));
+                        }
+                        None => break,
                     }
                 }
-            };
+                let local_sender = |lid: MessageId| {
+                    rt.store
+                        .get_message(room_id, lid)
+                        .ok()
+                        .flatten()
+                        .map(|m| m.sender_id)
+                };
+                match (server_latest, local_fallback) {
+                    (Some((sid, sts, ssender)), Some((lid, lts))) => {
+                        if sts >= lts {
+                            Some((sid, Some(sts), Some(ssender)))
+                        } else {
+                            Some((lid, Some(lts), local_sender(lid)))
+                        }
+                    }
+                    (Some((sid, sts, ssender)), None) => Some((sid, Some(sts), Some(ssender))),
+                    (None, Some((lid, lts))) => Some((lid, Some(lts), local_sender(lid))),
+                    (None, None) => None,
+                }
+            }
+        };
 
         if *rt_cancel.borrow() || *engine_cancel.borrow() {
             return Err(cancelled_err());
@@ -6297,13 +6315,33 @@ impl MessengerEngine {
             .get_app_preferences()
             .map(|p| p.send_read_receipts)
             .unwrap_or(true);
-        let commit_payload = if let Some((event_id, event_server_ts)) = target_event {
+        // A muted room always reports `unread_count == 0` under server-go#379/#402 even when
+        // older peer messages remain unread, so muted rooms must still advance `m.read` so
+        // unmuting later never resurrects stale unreads.
+        let room_may_have_unread = rt
+            .store
+            .get_room(room_id)
+            .ok()
+            .flatten()
+            .is_none_or(|r| r.unread_count > 0 || r.highlight_count > 0 || r.is_muted);
+        let commit_payload = if let Some((event_id, event_server_ts, event_sender)) = target_event {
+            // Avoid posting a wasted `m.read` receipt on our own newest message when there
+            // are no unread peer notifications to clear (matches `client-web#10960` /
+            // `server-go#402`): `m.fully_read` still advances cross-device scroll position
+            // without waking every other member of the room.
+            let include_read_receipt =
+                !(event_sender == Some(rt.actor_id) && !room_may_have_unread);
             tokio::select! {
                 biased;
                 _ = rt_cancel.changed() => return Err(cancelled_err()),
                 _ = engine_cancel.changed() => return Err(cancelled_err()),
                 _ = room_reset_rx.changed() => return Ok(false),
-                res = rt.matrix.mark_room_read_unthreaded(room_id, event_id, private_receipt) => res?,
+                res = rt.matrix.mark_room_read_unthreaded(
+                    room_id,
+                    event_id,
+                    private_receipt,
+                    include_read_receipt,
+                ) => res?,
             };
             if *rt_cancel.borrow() || *engine_cancel.borrow() {
                 return Err(cancelled_err());
@@ -16904,6 +16942,74 @@ mod tests {
                 && p.ends_with("/account_data/m.marked_unread")
                 && b.contains("\"unread\":false")),
             "expected mark_room_as_read to clear m.marked_unread false: {reqs:?}"
+        );
+
+        // Point 7 (server-go#402 / client-web#10960): when our own newest message arrives in an
+        // unmuted room with `unread_count == 0`, `mark_room_as_read` advances `m.fully_read` ONLY
+        // and omits `m.read`/`m.read.private` so we don't wake peers with a redundant receipt.
+        seen.lock().unwrap().clear();
+        let own_newest_ev = MessageId(Uuid::new_v4());
+        store
+            .upsert_messages_batch(&[TimelineItem {
+                id: own_newest_ev,
+                matrix_event_id: codec.format_event(own_newest_ev),
+                room_id: room_a,
+                sender_id: me,
+                sender_name: Some("Me".into()),
+                sender_avatar_mxc: None,
+                sender_avatar_monogram: String::new(),
+                sender_avatar_color_index: 0,
+                sender_is_virtual_contributor: false,
+                timestamp_ms: 3_000,
+                content: MessageContent::Text(MessageBody::plain("my own message")),
+                is_edited: false,
+                reply_to: None,
+                thread_root_id: None,
+                thread_summary: None,
+                reactions: vec![],
+                send_state: SendState::Sent,
+                local_echo_id: None,
+                server_ts_observed: true,
+            }])
+            .unwrap();
+        assert!(engine.mark_room_as_read(room_a).await.unwrap());
+        let own_reqs = seen.lock().unwrap().clone();
+        assert!(
+            own_reqs.iter().any(|(m, p, b)| {
+                if m != "POST" || !p.ends_with("/read_markers") {
+                    return false;
+                }
+                let Ok(v) = serde_json::from_str::<serde_json::Value>(b) else {
+                    return false;
+                };
+                v.get("m.fully_read").and_then(|s| s.as_str())
+                    == Some(codec.format_event(own_newest_ev).as_str())
+                    && v.get("m.read").is_none()
+                    && v.get("m.read.private").is_none()
+            }),
+            "expected own newest message with unread_count==0 to post m.fully_read only: {own_reqs:?}"
+        );
+
+        // Muted rooms always report `unread_count == 0` under server-go#379/#402 even when older
+        // peer messages remain unread, so muted rooms MUST still post `m.read` on own newest msg.
+        seen.lock().unwrap().clear();
+        store.set_room_muted(room_a, true).unwrap();
+        assert!(engine.mark_room_as_read(room_a).await.unwrap());
+        let muted_reqs = seen.lock().unwrap().clone();
+        assert!(
+            muted_reqs.iter().any(|(m, p, b)| {
+                if m != "POST" || !p.ends_with("/read_markers") {
+                    return false;
+                }
+                let Ok(v) = serde_json::from_str::<serde_json::Value>(b) else {
+                    return false;
+                };
+                v.get("m.fully_read").and_then(|s| s.as_str())
+                    == Some(codec.format_event(own_newest_ev).as_str())
+                    && v.get("m.read").and_then(|s| s.as_str())
+                        == Some(codec.format_event(own_newest_ev).as_str())
+            }),
+            "expected muted room with own newest message to still post m.read: {muted_reqs:?}"
         );
 
         engine.force_shutdown().await;
