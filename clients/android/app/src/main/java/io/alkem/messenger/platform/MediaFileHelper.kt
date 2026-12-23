@@ -16,6 +16,7 @@ import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.security.MessageDigest
 import java.util.UUID
 
 data class PickedLocalFile(
@@ -111,19 +112,19 @@ object MediaFileHelper {
             ?.lowercase()
             ?.takeIf { it.isNotBlank() && it.length <= 10 && it.all(Char::isLetterOrDigit) }
 
-        val normalizedMime = resolverMime
+        val rawMime = resolverMime
             ?.substringBefore(';')
             ?.trim()
             ?.lowercase()
             ?.takeIf { it.isNotBlank() && it != "application/octet-stream" && it != "*/*" }
 
-        val resolvedMime = normalizedMime
-            ?: existingExt?.let { ext ->
-                EXTENSION_TO_MIME[ext]
-                    ?: runCatching { MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext) }.getOrNull()
-                        ?.lowercase()
-            }
-            ?: "application/octet-stream"
+        val concreteResolverMime = rawMime?.takeUnless { it.endsWith("/*") }
+        val extMime = existingExt?.let { ext ->
+            EXTENSION_TO_MIME[ext]
+                ?: runCatching { MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext) }.getOrNull()
+                    ?.lowercase()
+        }
+        val resolvedMime = concreteResolverMime ?: extMime ?: rawMime ?: "application/octet-stream"
 
         val inferredExt = existingExt
             ?: MIME_TO_EXTENSION[resolvedMime]
@@ -253,16 +254,26 @@ object MediaFileHelper {
                 }
             }
             val uri = resolver.insert(collection, values) ?: return@withContext false
-            resolver.openOutputStream(uri)?.use { out ->
-                FileInputStream(localFile).use { input ->
-                    input.copyTo(out)
+            try {
+                val out = resolver.openOutputStream(uri)
+                if (out == null) {
+                    runCatching { resolver.delete(uri, null, null) }
+                    return@withContext false
                 }
+                out.use { stream ->
+                    FileInputStream(localFile).use { input ->
+                        input.copyTo(stream)
+                    }
+                }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    val done = ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) }
+                    resolver.update(uri, done, null, null)
+                }
+                true
+            } catch (_: Exception) {
+                runCatching { resolver.delete(uri, null, null) }
+                false
             }
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                val done = ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) }
-                resolver.update(uri, done, null, null)
-            }
-            true
         } catch (_: Exception) {
             false
         }
@@ -272,6 +283,9 @@ object MediaFileHelper {
      * Returns a readable local file with an accurate video file extension (e.g. `.mov`, `.mp4`)
      * so Android's `VideoView` / `MediaPlayer` and external video players recognize the container
      * even when the Rust LRU media cache stored the file under a hash without an extension.
+     *
+     * Uses a deterministic stable filename, prunes stale `play-*` entries on entry, and writes
+     * atomically via `.part` -> `renameTo` so concurrent readers never observe truncated files.
      */
     suspend fun preparePlayableVideoFile(
         context: Context,
@@ -284,6 +298,7 @@ object MediaFileHelper {
             displayName = filename,
             resolverMime = mimeType,
             fallbackPrefix = "video",
+            randomToken = "cached",
         )
         val expectedExt = resolved.filename.substringAfterLast('.', missingDelimiterValue = "").lowercase()
         val currentExt = source.extension.lowercase()
@@ -292,18 +307,50 @@ object MediaFileHelper {
         }
         runCatching {
             val exportDir = File(context.cacheDir, "shared_exports").apply { mkdirs() }
-            val safeName = resolved.filename.replace(Regex("[^A-Za-z0-9._-]"), "_")
-            val key = "${source.name.hashCode().toUInt().toString(16)}-${source.length()}"
-            val dest = File(exportDir, "play-$key-$safeName")
+            val extSuffix = if (expectedExt.isNotBlank()) ".$expectedExt" else ""
+            val digestInput = "${source.canonicalPath}:${source.length()}:${source.lastModified()}:$expectedExt"
+            val stableHash = MessageDigest.getInstance("SHA-256")
+                .digest(digestInput.toByteArray(Charsets.UTF_8))
+                .take(8)
+                .joinToString("") { "%02x".format(it) }
+            val dest = File(exportDir, "play-$stableHash$extSuffix")
+
+            // Prune stale play-* exports older than 1 hour (leaving current dest intact)
+            val cutoffMs = System.currentTimeMillis() - 3_600_000L
+            exportDir.listFiles()?.forEach { existing ->
+                if (existing.name.startsWith("play-") &&
+                    existing.name != dest.name &&
+                    existing.lastModified() < cutoffMs
+                ) {
+                    existing.delete()
+                }
+            }
+
             if (dest.exists() && dest.length() == source.length()) {
                 return@runCatching dest
             }
-            FileInputStream(source).use { input ->
-                FileOutputStream(dest).use { output ->
-                    input.copyTo(output)
+            val part = File(exportDir, "${dest.name}.${UUID.randomUUID().toString().take(8)}.part")
+            try {
+                FileInputStream(source).use { input ->
+                    FileOutputStream(part).use { output ->
+                        input.copyTo(output)
+                    }
                 }
+                if (part.renameTo(dest)) {
+                    dest
+                } else {
+                    dest.delete()
+                    if (part.renameTo(dest)) {
+                        dest
+                    } else {
+                        part.delete()
+                        source
+                    }
+                }
+            } catch (e: Exception) {
+                part.delete()
+                throw e
             }
-            dest
         }.getOrDefault(source)
     }
 

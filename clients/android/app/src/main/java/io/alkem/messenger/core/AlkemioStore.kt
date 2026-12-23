@@ -1078,6 +1078,10 @@ class AlkemioStore(
         presenceRefreshJob?.cancel()
         presenceRefreshJob = null
         cancelInFlightThreadReadMarkers(clearLastMarked = true)
+        synchronized(inFlightMedia) {
+            inFlightMedia.clear()
+            fullSizeMediaLoaded.clear()
+        }
         isTimelineAtBottom = true
         notificationDwellJob?.cancel()
         callServiceController.stopCallService()
@@ -2750,10 +2754,17 @@ class AlkemioStore(
                     }
                 }
                 if (sessionEpoch.get() == epoch) {
-                    if (fullSize) {
-                        synchronized(inFlightMedia) { fullSizeMediaLoaded.add(mxcUri) }
+                    val shouldUpdateCache = synchronized(inFlightMedia) {
+                        if (fullSize) {
+                            fullSizeMediaLoaded.add(mxcUri)
+                            true
+                        } else {
+                            !fullSizeMediaLoaded.contains(mxcUri)
+                        }
                     }
-                    _uiState.update { it.copy(mediaPathCache = it.mediaPathCache + (mxcUri to path)) }
+                    if (shouldUpdateCache) {
+                        _uiState.update { it.copy(mediaPathCache = it.mediaPathCache + (mxcUri to path)) }
+                    }
                 }
             } catch (_: Exception) {
                 // Keep placeholder cleanly

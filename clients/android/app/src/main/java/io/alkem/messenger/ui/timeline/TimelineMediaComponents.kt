@@ -1,9 +1,12 @@
 package io.alkem.messenger.ui.timeline
 
 import android.content.Intent
+import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.media.MediaMetadataRetriever
 import android.net.Uri
+import android.os.Build
+import android.util.LruCache
 import androidx.browser.customtabs.CustomTabsIntent
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -189,6 +192,43 @@ fun InlineImageCard(
     }
 }
 
+internal object VideoPosterCache {
+    const val MAX_POSTER_DIM_PX = 512
+    private const val MAX_CACHE_KIB = 8 * 1024 // 8 MiB bounded poster cache
+
+    private val cache = object : LruCache<String, Bitmap>(MAX_CACHE_KIB) {
+        override fun sizeOf(key: String, value: Bitmap): Int =
+            (value.allocationByteCount / 1024).coerceAtLeast(1)
+    }
+
+    fun get(path: String): Bitmap? = cache.get(path)?.takeUnless { it.isRecycled }
+
+    fun put(path: String, bitmap: Bitmap) {
+        if (!bitmap.isRecycled) {
+            cache.put(path, bitmap)
+        }
+    }
+
+    fun clear() {
+        cache.evictAll()
+    }
+}
+
+internal fun scalePosterBitmap(bitmap: Bitmap, maxDimPx: Int = VideoPosterCache.MAX_POSTER_DIM_PX): Bitmap {
+    if (maxDimPx <= 0) return bitmap
+    val w = bitmap.width
+    val h = bitmap.height
+    if (w <= maxDimPx && h <= maxDimPx) return bitmap
+    val scale = maxDimPx.toFloat() / maxOf(w, h).toFloat()
+    val targetW = (w * scale).toInt().coerceAtLeast(1)
+    val targetH = (h * scale).toInt().coerceAtLeast(1)
+    val scaled = Bitmap.createScaledBitmap(bitmap, targetW, targetH, true)
+    if (scaled !== bitmap) {
+        bitmap.recycle()
+    }
+    return scaled
+}
+
 @Composable
 fun InlineVideoCard(
     item: FfiTimelineItem,
@@ -204,22 +244,29 @@ fun InlineVideoCard(
     val shape = RoundedCornerShape(ClarityRadius.r10.dp)
     val cardBg = if (isInsideOwnPanel) colors.surfaceCanvas else colors.surfaceRaised
 
-    LaunchedEffect(item.mediaMxcUri) {
-        if (localPath == null && !item.mediaMxcUri.isNullOrBlank()) {
-            onRequestMedia()
-        }
+    // Tap-to-load: NEVER auto-download full videos while scrolling the timeline.
+    // Only extract & cache a bounded poster bitmap when a local file is already cached.
+    var posterBitmap by remember(localPath) {
+        mutableStateOf(localPath?.let { VideoPosterCache.get(it)?.asImageBitmap() })
     }
-
-    var posterBitmap by remember(localPath) { mutableStateOf<ImageBitmap?>(null) }
     LaunchedEffect(localPath) {
         posterBitmap = if (localPath.isNullOrBlank()) {
             null
         } else {
-            withContext(Dispatchers.IO) {
-                extractVideoThumbnail(localPath)?.asImageBitmap()
-            }
+            VideoPosterCache.get(localPath)?.asImageBitmap()
+                ?: withContext(Dispatchers.IO) {
+                    extractVideoPosterBitmap(localPath)?.asImageBitmap()
+                }
         }
     }
+
+    val durationLabel = item.mediaDurationMs?.takeIf { it > 0u }?.let { formatDurationMs(it.toLong()) }
+    val sizeLabel = item.mediaSizeBytes?.let { MediaFileHelper.formatFileSize(it.toLong()) }
+    val meta = listOfNotNull(durationLabel, sizeLabel).joinToString(" · ")
+    val metadataLine = listOfNotNull(
+        item.mediaFilename?.takeIf { it.isNotBlank() } ?: "Video",
+        meta.takeIf { it.isNotBlank() },
+    ).joinToString(" · ")
 
     Box(
         contentAlignment = Alignment.Center,
@@ -228,9 +275,14 @@ fun InlineVideoCard(
             .fillMaxWidth()
             .height(200.dp)
             .clip(shape)
-            .background(if (localPath != null) colors.surfaceStage else cardBg)
+            .background(if (localPath != null || posterBitmap != null) colors.surfaceStage else cardBg)
             .border(1.dp, colors.separator, shape)
-            .clickable(onClick = onOpenLightbox),
+            .clickable {
+                if (localPath == null && transfer == null && !item.mediaMxcUri.isNullOrBlank()) {
+                    onRequestMedia()
+                }
+                onOpenLightbox()
+            },
     ) {
         if (posterBitmap != null) {
             Image(
@@ -247,55 +299,7 @@ fun InlineVideoCard(
             )
         }
 
-        if (!localPath.isNullOrBlank()) {
-            // Centered play badge (cleanly visible both over extracted poster frames and dark fallback surface)
-            Box(
-                contentAlignment = Alignment.Center,
-                modifier = Modifier
-                    .size(52.dp)
-                    .clip(CircleShape)
-                    .background(Color.Black.copy(alpha = 0.62f))
-                    .border(1.dp, Color.White.copy(alpha = 0.35f), CircleShape),
-            ) {
-                ClarityIconView(
-                    icon = ClarityIcon.MediaPlay,
-                    size = 22.dp,
-                    tint = Color.White,
-                    contentDescription = "Play video",
-                )
-            }
-
-            // Bottom metadata pill (filename + optional duration / size)
-            val durationLabel = item.mediaDurationMs?.takeIf { it > 0u }?.let { formatDurationMs(it.toLong()) }
-            val sizeLabel = item.mediaSizeBytes?.let { MediaFileHelper.formatFileSize(it.toLong()) }
-            val meta = listOfNotNull(durationLabel, sizeLabel).joinToString(" · ")
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                modifier = Modifier
-                    .align(Alignment.BottomStart)
-                    .padding(8.dp)
-                    .clip(RoundedCornerShape(ClarityRadius.r6.dp))
-                    .background(Color.Black.copy(alpha = 0.65f))
-                    .padding(horizontal = 8.dp, vertical = 4.dp),
-            ) {
-                ClarityIconView(
-                    icon = ClarityIcon.ComposerVideo,
-                    size = 13.dp,
-                    tint = Color.White,
-                )
-                Text(
-                    text = listOfNotNull(
-                        item.mediaFilename?.takeIf { it.isNotBlank() } ?: "Video",
-                        meta.takeIf { it.isNotBlank() },
-                    ).joinToString(" · "),
-                    style = type.badge,
-                    color = Color.White,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
-        } else {
+        if (transfer != null && localPath == null) {
             Column(
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(8.dp),
@@ -313,45 +317,116 @@ fun InlineVideoCard(
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
-                if (transfer != null) {
-                    val frac = transfer.fraction
-                    if (frac != null) {
-                        LinearProgressIndicator(
-                            progress = { frac },
-                            color = colors.accent,
-                            modifier = Modifier.width(120.dp),
-                        )
-                    } else {
-                        CircularProgressIndicator(
-                            color = colors.accent,
-                            strokeWidth = 2.dp,
-                            modifier = Modifier.size(18.dp),
-                        )
-                    }
-                    Text(
-                        text = ClarityStrings.signinCancel,
-                        style = type.badge,
-                        color = colors.danger,
-                        modifier = Modifier.clickable { onCancelTransfer(transfer.transferId) },
+                val frac = transfer.fraction
+                if (frac != null) {
+                    LinearProgressIndicator(
+                        progress = { frac },
+                        color = colors.accent,
+                        modifier = Modifier.width(120.dp),
+                    )
+                } else {
+                    CircularProgressIndicator(
+                        color = colors.accent,
+                        strokeWidth = 2.dp,
+                        modifier = Modifier.size(18.dp),
                     )
                 }
+                Text(
+                    text = ClarityStrings.signinCancel,
+                    style = type.badge,
+                    color = colors.danger,
+                    modifier = Modifier.clickable { onCancelTransfer(transfer.transferId) },
+                )
+            }
+        } else {
+            val isDownloaded = !localPath.isNullOrBlank()
+            Box(
+                contentAlignment = Alignment.Center,
+                modifier = Modifier
+                    .size(52.dp)
+                    .clip(CircleShape)
+                    .background(
+                        if (isDownloaded || posterBitmap != null) {
+                            Color.Black.copy(alpha = 0.62f)
+                        } else {
+                            colors.accent.copy(alpha = 0.16f)
+                        },
+                    )
+                    .border(
+                        1.dp,
+                        if (isDownloaded || posterBitmap != null) {
+                            Color.White.copy(alpha = 0.35f)
+                        } else {
+                            colors.accent.copy(alpha = 0.45f)
+                        },
+                        CircleShape,
+                    ),
+            ) {
+                ClarityIconView(
+                    icon = if (isDownloaded) ClarityIcon.MediaPlay else ClarityIcon.MediaDownload,
+                    size = 22.dp,
+                    tint = if (isDownloaded || posterBitmap != null) Color.White else colors.accent,
+                    contentDescription = if (isDownloaded) "Play video" else "Download and play video",
+                )
+            }
+
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                modifier = Modifier
+                    .align(Alignment.BottomStart)
+                    .padding(8.dp)
+                    .clip(RoundedCornerShape(ClarityRadius.r6.dp))
+                    .background(Color.Black.copy(alpha = 0.65f))
+                    .padding(horizontal = 8.dp, vertical = 4.dp),
+            ) {
+                ClarityIconView(
+                    icon = ClarityIcon.ComposerVideo,
+                    size = 13.dp,
+                    tint = Color.White,
+                )
+                Text(
+                    text = metadataLine,
+                    style = type.badge,
+                    color = Color.White,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
             }
         }
     }
 }
 
-private fun extractVideoThumbnail(path: String): android.graphics.Bitmap? {
+internal fun extractVideoPosterBitmap(
+    path: String,
+    maxDimPx: Int = VideoPosterCache.MAX_POSTER_DIM_PX,
+): Bitmap? {
+    VideoPosterCache.get(path)?.let { return it }
     val file = File(path)
     if (!file.exists() || file.length() <= 0L) return null
     val retriever = MediaMetadataRetriever()
-    return try {
+    val decoded = try {
         retriever.setDataSource(path)
-        retriever.getFrameAtTime(0L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+        val raw = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+            retriever.getScaledFrameAtTime(
+                0L,
+                MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
+                maxDimPx,
+                maxDimPx,
+            )
+        } else {
+            retriever.getFrameAtTime(0L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+        }
+        raw?.let { scalePosterBitmap(it, maxDimPx) }
     } catch (_: Exception) {
         null
     } finally {
         runCatching { retriever.release() }
     }
+    if (decoded != null) {
+        VideoPosterCache.put(path, decoded)
+    }
+    return decoded
 }
 
 @Composable

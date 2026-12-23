@@ -1,10 +1,15 @@
 package io.alkem.messenger.platform
 
+import android.graphics.Bitmap
 import androidx.test.core.app.ApplicationProvider
+import io.alkem.messenger.ui.timeline.VideoPosterCache
+import io.alkem.messenger.ui.timeline.scalePosterBitmap
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -62,12 +67,31 @@ class MediaFileHelperTest {
             ResolvedAttachmentMetadata("screen.png", "image/png"),
             MediaFileHelper.resolveAttachmentMetadata("screen.png", "*/*"),
         )
+
+        // Wildcard video/* and image/* must NEVER override concrete extension-inferred MIME types
+        assertEquals(
+            ResolvedAttachmentMetadata("clip.mov", "video/quicktime"),
+            MediaFileHelper.resolveAttachmentMetadata("clip.mov", "video/*"),
+        )
+        assertEquals(
+            ResolvedAttachmentMetadata("photo.heic", "image/heic"),
+            MediaFileHelper.resolveAttachmentMetadata("photo.heic", "image/*"),
+        )
+        assertEquals(
+            ResolvedAttachmentMetadata("attachment-12345678", "video/*"),
+            MediaFileHelper.resolveAttachmentMetadata(null, "video/*", randomToken = "12345678"),
+        )
     }
 
     @Test
-    fun preparePlayableVideoFilePreservesExtensionOrStagesWithMovExtension() = runTest {
+    fun preparePlayableVideoFilePreservesExtensionOrStagesAtomicallyAndPrunesStale() = runTest {
         val context = ApplicationProvider.getApplicationContext<android.content.Context>()
         val payload = byteArrayOf(0x00, 0x00, 0x00, 0x14, 0x66, 0x74, 0x79, 0x70, 0x71, 0x74)
+        val exportDir = File(context.cacheDir, "shared_exports").apply { mkdirs() }
+        val staleFile = File(exportDir, "play-stale0000.mov").apply {
+            writeBytes(byteArrayOf(1, 2, 3))
+            setLastModified(System.currentTimeMillis() - 7_200_000L)
+        }
 
         // 1. Source already has .mov extension -> returned directly (zero copy)
         val alreadyMov = File(context.cacheDir, "clip-direct.mov").apply { writeBytes(payload) }
@@ -79,19 +103,24 @@ class MediaFileHelperTest {
         )
         assertEquals(alreadyMov.absolutePath, directResult?.absolutePath)
 
-        // 2. Hash-named cache file with no extension -> staged in shared_exports/ with .mov extension
+        // 2. Hash-named cache file with no extension -> atomically staged as deterministic play-<hash>.mov
         val hashed = File(context.cacheDir, "9f86d081884c7d659a2feaa0c55ad015").apply { writeBytes(payload) }
         val stagedFirst = MediaFileHelper.preparePlayableVideoFile(
             context = context,
             source = hashed,
             filename = "demo-clip.mov",
-            mimeType = "video/quicktime",
+            mimeType = "video/*",
         )
         assertNotNull(stagedFirst)
-        assertTrue("Staged playable file must end with .mov", stagedFirst!!.name.endsWith(".mov"))
+        assertTrue("Staged playable file must match play-<hex>.mov", stagedFirst!!.name.matches(Regex("play-[0-9a-f]{16}\\.mov")))
         assertArrayEquals(payload, stagedFirst.readBytes())
+        assertFalse("Stale play-* export older than 1 hour must be pruned", staleFile.exists())
+        assertTrue(
+            "No leftover .part files should remain after atomic rename",
+            exportDir.listFiles().orEmpty().none { it.name.endsWith(".part") },
+        )
 
-        // Repeat call reuses the same cached playable copy cleanly
+        // Repeat call reuses the exact deterministic file cleanly
         val stagedSecond = MediaFileHelper.preparePlayableVideoFile(
             context = context,
             source = hashed,
@@ -99,5 +128,19 @@ class MediaFileHelperTest {
             mimeType = "video/quicktime",
         )
         assertEquals(stagedFirst.absolutePath, stagedSecond?.absolutePath)
+    }
+
+    @Test
+    fun videoPosterScalingCapsLargeFramesAndCachesInBoundedLru() {
+        VideoPosterCache.clear()
+        val oversized = Bitmap.createBitmap(1920, 1080, Bitmap.Config.ARGB_8888)
+        val scaled = scalePosterBitmap(oversized, maxDimPx = 512)
+        assertTrue("Original oversized bitmap must be recycled after scaling", oversized.isRecycled)
+        assertEquals(512, scaled.width)
+        assertEquals(288, scaled.height)
+
+        VideoPosterCache.put("/tmp/video-1.mov", scaled)
+        assertSame(scaled, VideoPosterCache.get("/tmp/video-1.mov"))
+        VideoPosterCache.clear()
     }
 }

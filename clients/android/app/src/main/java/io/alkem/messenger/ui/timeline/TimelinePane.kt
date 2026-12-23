@@ -530,15 +530,23 @@ fun TimelinePane(
     var reactorsSheetList by remember(uiState.selectedRoomId) { mutableStateOf<List<FfiReactionSender>?>(null) }
     var emojiPickerTargetItem by remember(uiState.selectedRoomId) { mutableStateOf<FfiTimelineItem?>(null) }
     var showAttachPickerSheet by remember(uiState.selectedRoomId) { mutableStateOf(false) }
+    var pendingAttachRoomId by remember { mutableStateOf<String?>(null) }
+    val latestSelectedRoomId by rememberUpdatedState(uiState.selectedRoomId)
 
     val visualMediaLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.PickMultipleVisualMedia(),
     ) { uris ->
-        if (uris.isNotEmpty()) {
+        val targetRoomId = pendingAttachRoomId
+        pendingAttachRoomId = null
+        if (uris.isNotEmpty() && targetRoomId != null) {
             scope.launch {
                 for (uri in uris) {
-                    val picked = MediaFileHelper.copyUriToCache(context, uri)
-                    if (picked != null) onStagePickedFile(picked)
+                    val picked = MediaFileHelper.copyUriToCache(context, uri) ?: continue
+                    if (latestSelectedRoomId == targetRoomId) {
+                        onStagePickedFile(picked)
+                    } else {
+                        MediaFileHelper.deleteTempUploadFileIfOwned(picked.file.absolutePath)
+                    }
                 }
             }
         }
@@ -547,10 +555,16 @@ fun TimelinePane(
     val documentLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument(),
     ) { uri ->
-        if (uri != null) {
+        val targetRoomId = pendingAttachRoomId
+        pendingAttachRoomId = null
+        if (uri != null && targetRoomId != null) {
             scope.launch {
-                val picked = MediaFileHelper.copyUriToCache(context, uri)
-                if (picked != null) onStagePickedFile(picked)
+                val picked = MediaFileHelper.copyUriToCache(context, uri) ?: return@launch
+                if (latestSelectedRoomId == targetRoomId) {
+                    onStagePickedFile(picked)
+                } else {
+                    MediaFileHelper.deleteTempUploadFileIfOwned(picked.file.absolutePath)
+                }
             }
         }
     }
@@ -1089,6 +1103,7 @@ fun TimelinePane(
                     label = ClarityStrings.composerAttachPhotoVideo,
                 ) {
                     showAttachPickerSheet = false
+                    pendingAttachRoomId = uiState.selectedRoomId
                     visualMediaLauncher.launch(
                         PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo),
                     )
@@ -1099,6 +1114,7 @@ fun TimelinePane(
                     label = ClarityStrings.composerAttachFile,
                 ) {
                     showAttachPickerSheet = false
+                    pendingAttachRoomId = uiState.selectedRoomId
                     documentLauncher.launch(arrayOf("*/*"))
                 }
             }
