@@ -4,6 +4,7 @@ import UniformTypeIdentifiers
 #if os(macOS)
 import AppKit
 #else
+import PhotosUI
 import UIKit
 #endif
 
@@ -11,6 +12,10 @@ import UIKit
 public struct TimelineView: View {
     @Bindable var store: MessengerStore
     @State private var showFileImporter: Bool = false
+    #if os(iOS)
+    @State private var showPhotoPicker: Bool = false
+    @State private var selectedPhotoItems: [PhotosPickerItem] = []
+    #endif
     @State private var pendingPickerTarget: (roomId: String, sessionEpoch: UInt64)?
     @State private var isDropTargeted: Bool = false
     @State private var showComposerEmojiPicker: Bool = false
@@ -162,6 +167,33 @@ public struct TimelineView: View {
                     expectedSessionEpoch: target.sessionEpoch
                 )
             }
+            #if os(iOS)
+            .photosPicker(
+                isPresented: $showPhotoPicker,
+                selection: $selectedPhotoItems,
+                maxSelectionCount: 5,
+                matching: .any(of: [.images, .videos]),
+                preferredItemEncoding: .current
+            )
+            .onChange(of: selectedPhotoItems) { _, newItems in
+                guard !newItems.isEmpty else { return }
+                let items = newItems
+                selectedPhotoItems = []
+                let target = pendingPickerTarget ?? store.selectedRoomId.map {
+                    (roomId: $0, sessionEpoch: store.sessionEpoch)
+                }
+                pendingPickerTarget = nil
+                guard let target else { return }
+                Task {
+                    await importSelectedPhotosPickerItems(
+                        items,
+                        store: store,
+                        targetRoomId: target.roomId,
+                        expectedSessionEpoch: target.sessionEpoch
+                    )
+                }
+            }
+            #endif
             .sheet(
                 isPresented: Binding(
                     get: { store.forwardMessageTarget != nil },
@@ -822,6 +854,18 @@ public struct TimelineView: View {
                         showFileImporter = true
                     }
                 },
+                onAttachPhotoVideo: {
+                    #if os(iOS)
+                    return {
+                        if let roomId = store.selectedRoomId {
+                            pendingPickerTarget = (roomId: roomId, sessionEpoch: store.sessionEpoch)
+                            showPhotoPicker = true
+                        }
+                    }
+                    #else
+                    return nil
+                    #endif
+                }(),
                 onConsumeInsertion: { id in
                     if composerInsertion?.id == id {
                         composerInsertion = nil
@@ -1042,7 +1086,7 @@ struct StagedAttachmentChipView: View {
                         )
                 } else {
                     HStack(spacing: 6) {
-                        Image(systemName: "doc.fill")
+                        Image(systemName: attachment.mimeType.hasPrefix("video/") ? "film.fill" : "doc.fill")
                             .foregroundStyle(Color.accentColor)
                         Text(attachment.filename)
                             .font(.caption)

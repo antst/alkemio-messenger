@@ -18,6 +18,7 @@ public struct ComposerBar<EmojiPopoverContent: View>: View {
     public let insertionRequest: ComposerInsertionRequest?
     @Binding public var showEmojiPicker: Bool
     public let onAttach: (() -> Void)?
+    public let onAttachPhotoVideo: (() -> Void)?
     public let onConsumeInsertion: (UUID) -> Void
     public let isInsertionStillValid: (ComposerInsertionRequest, String) -> Bool
     public let onTextEdited: (String, TextEditRange?) -> Void
@@ -39,6 +40,7 @@ public struct ComposerBar<EmojiPopoverContent: View>: View {
         insertionRequest: ComposerInsertionRequest? = nil,
         showEmojiPicker: Binding<Bool>,
         onAttach: (() -> Void)? = nil,
+        onAttachPhotoVideo: (() -> Void)? = nil,
         onConsumeInsertion: @escaping (UUID) -> Void = { _ in },
         isInsertionStillValid: @escaping (ComposerInsertionRequest, String) -> Bool = { _, _ in false },
         onTextEdited: @escaping (String, TextEditRange?) -> Void = { _, _ in },
@@ -59,6 +61,7 @@ public struct ComposerBar<EmojiPopoverContent: View>: View {
         self.insertionRequest = insertionRequest
         self._showEmojiPicker = showEmojiPicker
         self.onAttach = onAttach
+        self.onAttachPhotoVideo = onAttachPhotoVideo
         self.onConsumeInsertion = onConsumeInsertion
         self.isInsertionStillValid = isInsertionStillValid
         self.onTextEdited = onTextEdited
@@ -70,22 +73,43 @@ public struct ComposerBar<EmojiPopoverContent: View>: View {
         self.emojiPopoverContent = emojiPopoverContent
     }
 
+    private var attachIconCircle: some View {
+        ClarityIconView(.composerAttach, size: 17, lineWidth: 1.75)
+            .foregroundStyle(ClarityTokens.Colors.textSecondary)
+            .frame(width: 34, height: 34)
+            .background(
+                ClarityTokens.Colors.surfaceRaised,
+                in: Circle()
+            )
+            .overlay(
+                Circle()
+                    .strokeBorder(ClarityTokens.Colors.separator, lineWidth: 1)
+            )
+            .contentShape(Circle())
+    }
+
     public var body: some View {
         HStack(alignment: .bottom, spacing: ClarityTokens.Space.s8) {
-            if let onAttach {
+            if let onAttach, let onAttachPhotoVideo {
+                Menu {
+                    Button(action: onAttachPhotoVideo) {
+                        Label(ClarityStrings.composerAttachPhotoVideo, systemImage: "photo.on.rectangle")
+                    }
+                    Button(action: onAttach) {
+                        Label(ClarityStrings.composerAttachFile, systemImage: "doc")
+                    }
+                } label: {
+                    attachIconCircle
+                }
+                #if os(macOS)
+                .menuStyle(.borderlessButton)
+                #endif
+                .help(ClarityStrings.a11yAttachFile)
+                .accessibilityLabel(ClarityStrings.a11yAttachFile)
+                .padding(.bottom, 3)
+            } else if let onAttach {
                 Button(action: onAttach) {
-                    ClarityIconView(.composerAttach, size: 17, lineWidth: 1.75)
-                        .foregroundStyle(ClarityTokens.Colors.textSecondary)
-                        .frame(width: 34, height: 34)
-                        .background(
-                            ClarityTokens.Colors.surfaceRaised,
-                            in: Circle()
-                        )
-                        .overlay(
-                            Circle()
-                                .strokeBorder(ClarityTokens.Colors.separator, lineWidth: 1)
-                        )
-                        .contentShape(Circle())
+                    attachIconCircle
                 }
                 .buttonStyle(.plain)
                 .help(ClarityStrings.a11yAttachFile)

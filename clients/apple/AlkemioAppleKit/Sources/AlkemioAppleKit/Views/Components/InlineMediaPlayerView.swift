@@ -6,7 +6,90 @@ import SwiftUI
 import UniformTypeIdentifiers
 #if os(macOS)
 import AppKit
+#elseif canImport(UIKit)
+import UIKit
 #endif
+
+/// Pure, unit-testable state machine for inline video playback controls (time, scrubbing,
+/// end-of-playback restart, and mute state).
+public struct InlineVideoPlaybackState: Equatable, Sendable {
+    public var currentTime: Double
+    public var duration: Double
+    public var isPlaying: Bool
+    public var isMuted: Bool
+    public var didReachEnd: Bool
+
+    public init(
+        currentTime: Double = 0,
+        duration: Double = 0,
+        isPlaying: Bool = false,
+        isMuted: Bool = false,
+        didReachEnd: Bool = false
+    ) {
+        self.currentTime = max(0, currentTime.isFinite ? currentTime : 0)
+        self.duration = max(0, duration.isFinite ? duration : 0)
+        self.isPlaying = isPlaying
+        self.isMuted = isMuted
+        self.didReachEnd = didReachEnd
+    }
+
+    public var progress: Double {
+        guard duration > 0 else { return 0 }
+        return min(max(currentTime / duration, 0), 1)
+    }
+
+    public mutating func updateTime(_ seconds: Double, duration newDuration: Double? = nil) {
+        if let newDuration, newDuration.isFinite && newDuration > 0 {
+            duration = newDuration
+        }
+        if seconds.isFinite && seconds >= 0 {
+            currentTime = duration > 0 ? min(seconds, duration) : seconds
+        }
+        if duration > 0 && currentTime < duration - 0.2 {
+            didReachEnd = false
+        }
+    }
+
+    public mutating func markReachedEnd() {
+        isPlaying = false
+        didReachEnd = true
+        if duration > 0 {
+            currentTime = duration
+        }
+    }
+
+    /// Returns the target seek time (in seconds) if playback should restart from the beginning
+    /// before resuming, or `nil` for an ordinary resume/pause toggle.
+    public mutating func togglePlayPause() -> Double? {
+        if isPlaying {
+            isPlaying = false
+            return nil
+        }
+        isPlaying = true
+        if didReachEnd || (duration > 0 && currentTime >= duration - 0.1) {
+            didReachEnd = false
+            currentTime = 0
+            return 0
+        }
+        return nil
+    }
+
+    public mutating func seek(toFraction fraction: Double) -> Double {
+        let clamped = min(max(fraction.isFinite ? fraction : 0, 0), 1)
+        let target = duration > 0 ? clamped * duration : 0
+        currentTime = target
+        didReachEnd = duration > 0 && target >= duration - 0.05
+        return target
+    }
+
+    public var formattedTimeLabel: String {
+        let cur = AVPlayableFileResolver.formatDuration(currentTime)
+        if duration > 0 {
+            return "\(cur) / \(AVPlayableFileResolver.formatDuration(duration))"
+        }
+        return cur
+    }
+}
 
 /// Ensures an `AVPlayer`-compatible file extension on Rust-cached media files (which may be stored
 /// by content hash without an extension) by symlinking into a dedicated temp directory.
@@ -142,6 +225,7 @@ public struct InlineVideoPlayerView: View {
     @State private var playbackId = UUID()
     @State private var player: AVPlayer?
     @State private var playbackStatusObserver: NSKeyValueObservation?
+    @State private var itemStatusObserver: NSKeyValueObservation?
     @State private var posterImage: Image?
     @State private var loadTask: Task<Void, Never>?
     @State private var loadGeneration: UInt64 = 0
@@ -195,18 +279,27 @@ public struct InlineVideoPlayerView: View {
         VStack(alignment: .leading, spacing: 5) {
             ZStack(alignment: .topTrailing) {
                 if let player {
+                    #if os(iOS)
+                    InlineIOSVideoPlayerView(
+                        player: player,
+                        durationMs: durationMs
+                    )
+                    .frame(maxWidth: 360)
+                    .frame(height: 210)
+                    .clipShape(RoundedRectangle(cornerRadius: ClarityTokens.Radius.r10, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: ClarityTokens.Radius.r10, style: .continuous)
+                            .stroke(ClarityTokens.Colors.separator, lineWidth: 1)
+                    )
+                    #else
                     VideoPlayer(player: player)
-                        #if os(iOS)
-                        .frame(maxWidth: 360)
-                        .frame(height: 210)
-                        #else
                         .frame(width: 360, height: 210)
-                        #endif
                         .clipShape(RoundedRectangle(cornerRadius: ClarityTokens.Radius.r10, style: .continuous))
                         .overlay(
                             RoundedRectangle(cornerRadius: ClarityTokens.Radius.r10, style: .continuous)
                                 .stroke(ClarityTokens.Colors.separator, lineWidth: 1)
                         )
+                    #endif
                 } else {
                     Button {
                         startLoadAndPlay()
@@ -380,8 +473,19 @@ public struct InlineVideoPlayerView: View {
                 filename: filename,
                 mimeType: mimeType
             )
-            let newPlayer = AVPlayer(url: playable)
+            let item = AVPlayerItem(url: playable)
+            let newPlayer = AVPlayer(playerItem: item)
             player = newPlayer
+            itemStatusObserver = item.observe(\.status, options: [.new]) { observedItem, _ in
+                if observedItem.status == .failed {
+                    Task { @MainActor in
+                        if player?.currentItem === observedItem {
+                            teardownPlayer()
+                            loadFailed = true
+                        }
+                    }
+                }
+            }
             playbackStatusObserver = MediaPlaybackCoordinator.shared.observe(
                 player: newPlayer,
                 id: playbackId
@@ -423,6 +527,8 @@ public struct InlineVideoPlayerView: View {
     }
 
     private func teardownPlayer() {
+        itemStatusObserver?.invalidate()
+        itemStatusObserver = nil
         playbackStatusObserver?.invalidate()
         playbackStatusObserver = nil
         MediaPlaybackCoordinator.shared.deactivate(id: playbackId)
@@ -435,6 +541,258 @@ public struct InlineVideoPlayerView: View {
         isLoading = false
     }
 }
+
+#if os(iOS)
+/// `AVPlayerLayer`-backed `UIView` safe to host inside `UIHostingConfiguration` /
+/// `UICollectionViewCell` (unlike `AVKit.VideoPlayer`, which is a `UIViewControllerRepresentable`
+/// and triggers SwiftUI's yellow/red prohibited placeholder inside collection cells).
+private final class AVPlayerLayerContainerView: UIView {
+    override class var layerClass: AnyClass { AVPlayerLayer.self }
+
+    var playerLayer: AVPlayerLayer {
+        // Safe because `layerClass` is `AVPlayerLayer.self`.
+        layer as! AVPlayerLayer
+    }
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        backgroundColor = .black
+        playerLayer.videoGravity = .resizeAspect
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+}
+
+private struct AVPlayerLayerRepresentable: UIViewRepresentable {
+    let player: AVPlayer
+
+    func makeUIView(context: Context) -> AVPlayerLayerContainerView {
+        let view = AVPlayerLayerContainerView()
+        view.playerLayer.player = player
+        return view
+    }
+
+    func updateUIView(_ uiView: AVPlayerLayerContainerView, context: Context) {
+        if uiView.playerLayer.player !== player {
+            uiView.playerLayer.player = player
+        }
+    }
+
+    static func dismantleUIView(_ uiView: AVPlayerLayerContainerView, coordinator: ()) {
+        uiView.playerLayer.player = nil
+    }
+}
+
+/// Native iOS inline video surface using `AVPlayerLayer` with crisp tap-to-toggle play/pause,
+/// mute, and scrub controls, and clean observer teardown on disappear / cell reuse.
+private struct InlineIOSVideoPlayerView: View {
+    let player: AVPlayer
+    let durationMs: UInt64?
+
+    @State private var playbackState: InlineVideoPlaybackState
+    @State private var showControls: Bool = true
+    @State private var isScrubbing: Bool = false
+    @State private var timeObserverToken: Any?
+    @State private var endObserver: NSObjectProtocol?
+    @State private var statusObserver: NSKeyValueObservation?
+    @State private var controlsHideTask: Task<Void, Never>?
+
+    init(player: AVPlayer, durationMs: UInt64?) {
+        self.player = player
+        self.durationMs = durationMs
+        let initialDuration = durationMs.map { Double($0) / 1000.0 } ?? 0
+        _playbackState = State(initialValue: InlineVideoPlaybackState(
+            currentTime: 0,
+            duration: initialDuration,
+            isPlaying: player.timeControlStatus == .playing || player.timeControlStatus == .waitingToPlayAtSpecifiedRate,
+            isMuted: player.isMuted
+        ))
+    }
+
+    var body: some View {
+        ZStack {
+            AVPlayerLayerRepresentable(player: player)
+                .contentShape(Rectangle())
+                .onTapGesture {
+                    withAnimation(.easeInOut(duration: 0.18)) {
+                        showControls.toggle()
+                    }
+                    if showControls && playbackState.isPlaying {
+                        scheduleControlsAutoHide()
+                    } else {
+                        controlsHideTask?.cancel()
+                    }
+                }
+
+            if showControls || !playbackState.isPlaying {
+                Color.black.opacity(0.22)
+                    .allowsHitTesting(false)
+
+                Button {
+                    togglePlayPause()
+                } label: {
+                    ZStack {
+                        Circle()
+                            .fill(Color.black.opacity(0.55))
+                            .frame(width: 48, height: 48)
+                        Image(systemName: playbackState.isPlaying ? "pause.fill" : "play.fill")
+                            .font(.system(size: 19, weight: .semibold))
+                            .foregroundStyle(.white)
+                            .offset(x: playbackState.isPlaying ? 0 : 1.5)
+                    }
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(playbackState.isPlaying ? "Pause video" : "Play video")
+
+                VStack {
+                    Spacer()
+                    HStack(spacing: 8) {
+                        Text(playbackState.formattedTimeLabel)
+                            .font(.system(size: 11, weight: .medium).monospacedDigit())
+                            .foregroundStyle(.white)
+                            .lineLimit(1)
+
+                        Slider(
+                            value: Binding(
+                                get: { playbackState.progress },
+                                set: { fraction in
+                                    let target = playbackState.seek(toFraction: fraction)
+                                    let cm = CMTime(seconds: target, preferredTimescale: 600)
+                                    player.seek(to: cm, toleranceBefore: .zero, toleranceAfter: .zero)
+                                }
+                            ),
+                            in: 0...1,
+                            onEditingChanged: { editing in
+                                isScrubbing = editing
+                                if editing {
+                                    controlsHideTask?.cancel()
+                                } else if playbackState.isPlaying {
+                                    scheduleControlsAutoHide()
+                                }
+                            }
+                        )
+                        .tint(.white)
+
+                        Button {
+                            playbackState.isMuted.toggle()
+                            player.isMuted = playbackState.isMuted
+                            if playbackState.isPlaying {
+                                scheduleControlsAutoHide()
+                            }
+                        } label: {
+                            Image(systemName: playbackState.isMuted ? "speaker.slash.fill" : "speaker.wave.2.fill")
+                                .font(.system(size: 13, weight: .semibold))
+                                .foregroundStyle(.white)
+                                .frame(width: 26, height: 26)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(playbackState.isMuted ? "Unmute video" : "Mute video")
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .background(
+                        LinearGradient(
+                            colors: [.clear, Color.black.opacity(0.68)],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        )
+                    )
+                }
+            }
+        }
+        .onAppear {
+            attachObservers()
+            if playbackState.isPlaying {
+                scheduleControlsAutoHide()
+            }
+        }
+        .onDisappear {
+            detachObservers()
+        }
+    }
+
+    private func togglePlayPause() {
+        let seekTarget = playbackState.togglePlayPause()
+        if let seekTarget {
+            let cm = CMTime(seconds: seekTarget, preferredTimescale: 600)
+            player.seek(to: cm, toleranceBefore: .zero, toleranceAfter: .zero)
+        }
+        if playbackState.isPlaying {
+            player.play()
+            scheduleControlsAutoHide()
+        } else {
+            controlsHideTask?.cancel()
+            player.pause()
+            showControls = true
+        }
+    }
+
+    private func scheduleControlsAutoHide() {
+        controlsHideTask?.cancel()
+        controlsHideTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 2_500_000_000)
+            guard !Task.isCancelled, playbackState.isPlaying, !isScrubbing else { return }
+            withAnimation(.easeInOut(duration: 0.2)) {
+                showControls = false
+            }
+        }
+    }
+
+    private func attachObservers() {
+        detachObservers()
+        let interval = CMTime(seconds: 0.25, preferredTimescale: 600)
+        timeObserverToken = player.addPeriodicTimeObserver(forInterval: interval, queue: .main) { time in
+            Task { @MainActor in
+                guard !isScrubbing else { return }
+                let secs = CMTimeGetSeconds(time)
+                let dur = player.currentItem.map { CMTimeGetSeconds($0.duration) }
+                let validDur = (dur != nil && dur!.isFinite && dur! > 0) ? dur : nil
+                playbackState.updateTime(secs, duration: validDur)
+            }
+        }
+        statusObserver = player.observe(\.timeControlStatus, options: [.initial, .new]) { observed, _ in
+            let playing = observed.timeControlStatus == .playing || observed.timeControlStatus == .waitingToPlayAtSpecifiedRate
+            Task { @MainActor in
+                playbackState.isPlaying = playing
+                if !playing {
+                    showControls = true
+                    controlsHideTask?.cancel()
+                }
+            }
+        }
+        if let item = player.currentItem {
+            endObserver = NotificationCenter.default.addObserver(
+                forName: .AVPlayerItemDidPlayToEndTime,
+                object: item,
+                queue: .main
+            ) { _ in
+                Task { @MainActor in
+                    playbackState.markReachedEnd()
+                    showControls = true
+                    controlsHideTask?.cancel()
+                }
+            }
+        }
+    }
+
+    private func detachObservers() {
+        controlsHideTask?.cancel()
+        controlsHideTask = nil
+        if let token = timeObserverToken {
+            player.removeTimeObserver(token)
+            timeObserverToken = nil
+        }
+        if let endObserver {
+            NotificationCenter.default.removeObserver(endObserver)
+            self.endObserver = nil
+        }
+        statusObserver?.invalidate()
+        statusObserver = nil
+    }
+}
+#endif
 
 /// Inline audio / voice-note player with Clarity styling, one-at-a-time playback, scrubber, and 1×/1.5×/2× speed toggle.
 public struct InlineAudioPlayerView: View {
