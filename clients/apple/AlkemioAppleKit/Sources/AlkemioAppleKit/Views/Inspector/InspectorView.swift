@@ -1,6 +1,9 @@
 import AlkemioFFI
 import SwiftUI
 import UniformTypeIdentifiers
+#if os(iOS)
+import PhotosUI
+#endif
 
 /// Resizable Right Inspector (`300–420 pt`, closed by default) per Alkemio Clarity.
 /// Hosts Threads, distinct Contact Info (Direct) vs Group Info (Group), Shared Media,
@@ -14,6 +17,10 @@ public struct InspectorView: View {
     @State private var selectedThreadMentionIndex: Int = 0
     @State private var dismissedThreadMentionQuery: String?
     @State private var showThreadFileImporter: Bool = false
+    #if os(iOS)
+    @State private var showThreadPhotoPicker: Bool = false
+    @State private var selectedThreadPhotoItems: [PhotosPickerItem] = []
+    #endif
     @State private var pendingThreadPickerTarget: (roomId: String, rootId: String, sessionEpoch: UInt64)?
     @State private var isEditingRoomName: Bool = false
     @State private var editedRoomName: String = ""
@@ -256,6 +263,22 @@ public struct InspectorView: View {
                         showThreadFileImporter = true
                     }
                 },
+                onAttachPhotoVideo: {
+                    #if os(iOS)
+                    return {
+                        if let roomId = store.selectedRoomId {
+                            pendingThreadPickerTarget = (
+                                roomId: roomId,
+                                rootId: rootId,
+                                sessionEpoch: store.sessionEpoch
+                            )
+                            showThreadPhotoPicker = true
+                        }
+                    }
+                    #else
+                    return nil
+                    #endif
+                }(),
                 onConsumeInsertion: { id in
                     if threadInsertion?.id == id {
                         threadInsertion = nil
@@ -370,6 +393,34 @@ public struct InspectorView: View {
                     threadRootId: target.rootId
                 )
             }
+            #if os(iOS)
+            .photosPicker(
+                isPresented: $showThreadPhotoPicker,
+                selection: $selectedThreadPhotoItems,
+                maxSelectionCount: 5,
+                matching: .any(of: [.images, .videos]),
+                preferredItemEncoding: .current
+            )
+            .onChange(of: selectedThreadPhotoItems) { _, newItems in
+                guard !newItems.isEmpty else { return }
+                let items = newItems
+                selectedThreadPhotoItems = []
+                let target = pendingThreadPickerTarget ?? store.selectedRoomId.map {
+                    (roomId: $0, rootId: rootId, sessionEpoch: store.sessionEpoch)
+                }
+                pendingThreadPickerTarget = nil
+                guard let target else { return }
+                Task {
+                    await importSelectedPhotosPickerItems(
+                        items,
+                        store: store,
+                        targetRoomId: target.roomId,
+                        expectedSessionEpoch: target.sessionEpoch,
+                        threadRootId: target.rootId
+                    )
+                }
+            }
+            #endif
         }
     }
 

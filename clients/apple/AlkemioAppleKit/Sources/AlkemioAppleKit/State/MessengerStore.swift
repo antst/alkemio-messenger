@@ -3615,6 +3615,39 @@ public final class MessengerStore {
         }
     }
 
+    /// Stages a temporary file that was already copied on disk (e.g., from iOS `PhotosPicker`'s
+    /// `FileRepresentation`), transferring temporary-file ownership to `MessengerStore`. If the
+    /// session epoch changed or no target room exists, removes the temporary file immediately so
+    /// nothing leaks in `tmp/alkemio-staged`.
+    public func stageAlreadyCopiedFile(
+        stagedURL: URL,
+        filename: String,
+        mimeType: String,
+        targetRoomId: String? = nil,
+        expectedSessionEpoch: UInt64? = nil,
+        threadRootId: String? = nil
+    ) {
+        if let expectedSessionEpoch, expectedSessionEpoch != sessionEpoch {
+            try? FileManager.default.removeItem(at: stagedURL)
+            return
+        }
+        guard let roomId = targetRoomId ?? selectedRoomId else {
+            try? FileManager.default.removeItem(at: stagedURL)
+            return
+        }
+        let scopeKey = stagingScopeKey(roomId: roomId, threadRootId: threadRootId)
+        var existing = stagedAttachmentsByRoom[scopeKey] ?? []
+        existing.append(
+            StagedAttachment(
+                fileURL: stagedURL,
+                filename: filename,
+                mimeType: mimeType,
+                isTemporaryClipboardFile: true
+            )
+        )
+        stagedAttachmentsByRoom[scopeKey] = existing
+    }
+
     public func removeStagedAttachment(
         id: UUID,
         targetRoomId: String? = nil,
