@@ -152,6 +152,105 @@ pub fn extract_msc4559_presence_updates(
     (true, updates)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SlidingSyncTickCounts {
+    list_ops: usize,
+    rooms: usize,
+    timeline_events: usize,
+    state_events: usize,
+    notif_rooms: usize,
+    receipts_rooms: usize,
+    typing_rooms: usize,
+    acct_global: usize,
+    acct_rooms: usize,
+    presence_users: usize,
+    empty_delta: bool,
+}
+
+/// Computes strictly counts-only per-section metrics from a raw Simplified Sliding Sync
+/// response JSON object (zero message content, actor names, or room/event IDs).
+fn summarize_sliding_sync_tick_counts(
+    raw_json: &Value,
+    presence_users: usize,
+) -> SlidingSyncTickCounts {
+    let list_ops = raw_json
+        .get("lists")
+        .and_then(Value::as_object)
+        .map(|lists| {
+            lists
+                .values()
+                .filter_map(|l| l.get("ops").and_then(Value::as_array))
+                .map(Vec::len)
+                .sum()
+        })
+        .unwrap_or(0);
+    let (rooms, timeline_events, state_events, notif_rooms) = raw_json
+        .get("rooms")
+        .and_then(Value::as_object)
+        .map(|rooms_map| {
+            let mut tl = 0usize;
+            let mut st = 0usize;
+            let mut notif = 0usize;
+            for room in rooms_map.values() {
+                tl += room
+                    .get("timeline")
+                    .and_then(Value::as_array)
+                    .map_or(0, Vec::len);
+                st += room
+                    .get("required_state")
+                    .and_then(Value::as_array)
+                    .map_or(0, Vec::len);
+                if room.get("notification_count").is_some_and(|v| !v.is_null())
+                    || room.get("highlight_count").is_some_and(|v| !v.is_null())
+                {
+                    notif += 1;
+                }
+            }
+            (rooms_map.len(), tl, st, notif)
+        })
+        .unwrap_or((0, 0, 0, 0));
+    let ext = raw_json.get("extensions").and_then(Value::as_object);
+    let receipts_rooms = ext
+        .and_then(|e| e.get("receipts"))
+        .and_then(|r| r.get("rooms"))
+        .and_then(Value::as_object)
+        .map_or(0, serde_json::Map::len);
+    let typing_rooms = ext
+        .and_then(|e| e.get("typing"))
+        .and_then(|t| t.get("rooms"))
+        .and_then(Value::as_object)
+        .map_or(0, serde_json::Map::len);
+    let acct_obj = ext.and_then(|e| e.get("account_data"));
+    let acct_global = acct_obj
+        .and_then(|a| a.get("global"))
+        .and_then(Value::as_array)
+        .map_or(0, Vec::len);
+    let acct_rooms = acct_obj
+        .and_then(|a| a.get("rooms"))
+        .and_then(Value::as_object)
+        .map_or(0, serde_json::Map::len);
+    let empty_delta = list_ops == 0
+        && rooms == 0
+        && receipts_rooms == 0
+        && typing_rooms == 0
+        && acct_global == 0
+        && acct_rooms == 0
+        && presence_users == 0;
+    SlidingSyncTickCounts {
+        list_ops,
+        rooms,
+        timeline_events,
+        state_events,
+        notif_rooms,
+        receipts_rooms,
+        typing_rooms,
+        acct_global,
+        acct_rooms,
+        presence_users,
+        empty_delta,
+    }
+}
+
 #[derive(Debug, Clone)]
 struct LatestPreview {
     id: MessageId,
@@ -1071,6 +1170,7 @@ impl MatrixAdapter {
             let mut needs_token_refresh = false;
             {
                 let mut pos: Option<String> = None;
+                let mut pos_reset_next = false;
                 let mut dm_end: u32 = SLIDING_SYNC_BATCH_SIZE - 1;
                 let mut group_end: u32 = SLIDING_SYNC_BATCH_SIZE - 1;
                 let mut dm_needs_grow = false;
@@ -1179,6 +1279,7 @@ impl MatrixAdapter {
                         {
                             warn!("sliding sync returned M_UNKNOWN_POS; resetting position");
                             pos = None;
+                            pos_reset_next = true;
                             dm_end = SLIDING_SYNC_BATCH_SIZE - 1;
                             group_end = SLIDING_SYNC_BATCH_SIZE - 1;
                             dm_needs_grow = false;
@@ -1222,6 +1323,9 @@ impl MatrixAdapter {
 
                     let (_presence_ext_seen, presence_updates) =
                         extract_msc4559_presence_updates(&self.codec, &raw_json);
+                    let tick_counts =
+                        summarize_sliding_sync_tick_counts(&raw_json, presence_updates.len());
+                    let pos_reset = std::mem::take(&mut pos_reset_next);
                     let initial_presence_snapshot = was_initial_pos && presence_ext_key.is_some();
 
                     let sync_response = {
@@ -1495,13 +1599,25 @@ impl MatrixAdapter {
                     }
                     info!(
                         tick = tick_index,
+                        requested_timeout_ms = timeout_ms,
+                        pos_reset,
                         sync_wait_ms,
                         snapshot_ms,
+                        list_ops = tick_counts.list_ops,
+                        rooms = tick_counts.rooms,
+                        timeline_events = tick_counts.timeline_events,
+                        state_events = tick_counts.state_events,
+                        notif_rooms = tick_counts.notif_rooms,
+                        receipts_rooms = tick_counts.receipts_rooms,
+                        typing_rooms = tick_counts.typing_rooms,
+                        acct_global = tick_counts.acct_global,
+                        acct_rooms = tick_counts.acct_rooms,
+                        presence_users = tick_counts.presence_users,
+                        empty_delta = tick_counts.empty_delta,
                         sdk_rooms = sdk_rooms_count,
                         summary_rooms = summary_room_ids.len(),
                         conversations = rooms.len(),
                         changed_conversations = changed_ids.len(),
-                        presence_updates = presence_updates.len(),
                         "sliding sync tick processed"
                     );
                     let chat_folders_account_data =
@@ -2864,8 +2980,80 @@ pub(crate) fn sanitize_mxc_uri(raw: &str) -> Option<String> {
 
 #[cfg(test)]
 mod mxc_tests {
-    use super::{MSC4559_UNSTABLE_EXTENSION, MatrixAdapter, sanitize_mxc_uri};
+    use super::{
+        MSC4559_UNSTABLE_EXTENSION, MatrixAdapter, SlidingSyncTickCounts, sanitize_mxc_uri,
+        summarize_sliding_sync_tick_counts,
+    };
     use alkemio_domain::PresenceState;
+
+    #[test]
+    fn summarize_sliding_sync_tick_counts_reports_empty_and_populated_deltas() {
+        let empty = serde_json::json!({
+            "pos": "p1",
+            "lists": { "direct_messages": { "count": 2, "ops": [] } },
+            "rooms": {},
+            "extensions": {}
+        });
+        assert_eq!(
+            summarize_sliding_sync_tick_counts(&empty, 0),
+            SlidingSyncTickCounts {
+                list_ops: 0,
+                rooms: 0,
+                timeline_events: 0,
+                state_events: 0,
+                notif_rooms: 0,
+                receipts_rooms: 0,
+                typing_rooms: 0,
+                acct_global: 0,
+                acct_rooms: 0,
+                presence_users: 0,
+                empty_delta: true,
+            }
+        );
+
+        let populated = serde_json::json!({
+            "pos": "p2",
+            "lists": {
+                "direct_messages": { "count": 2, "ops": [{ "op": "SYNC", "range": [0, 1], "room_ids": ["!a:x"] }] },
+                "group_conversations": { "count": 1, "ops": [] }
+            },
+            "rooms": {
+                "!a:x": {
+                    "timeline": [{ "type": "m.room.message" }, { "type": "m.room.message" }],
+                    "required_state": [{ "type": "m.room.name" }],
+                    "notification_count": 1
+                },
+                "!b:x": {
+                    "timeline": [],
+                    "required_state": []
+                }
+            },
+            "extensions": {
+                "receipts": { "rooms": { "!a:x": {} } },
+                "typing": { "rooms": { "!a:x": {}, "!b:x": {} } },
+                "account_data": {
+                    "global": [{ "type": "m.push_rules" }],
+                    "rooms": { "!a:x": [{ "type": "m.fully_read" }] }
+                }
+            }
+        });
+        assert_eq!(
+            summarize_sliding_sync_tick_counts(&populated, 3),
+            SlidingSyncTickCounts {
+                list_ops: 1,
+                rooms: 2,
+                timeline_events: 2,
+                state_events: 1,
+                notif_rooms: 1,
+                receipts_rooms: 1,
+                typing_rooms: 2,
+                acct_global: 1,
+                acct_rooms: 1,
+                presence_users: 3,
+                empty_delta: false,
+            }
+        );
+    }
 
     #[test]
     fn sanitize_mxc_uri_accepts_only_valid_mxc_locators() {
