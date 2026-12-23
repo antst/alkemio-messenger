@@ -532,12 +532,14 @@ fun TimelinePane(
     var showAttachPickerSheet by remember(uiState.selectedRoomId) { mutableStateOf(false) }
 
     val visualMediaLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.PickVisualMedia(),
-    ) { uri ->
-        if (uri != null) {
+        contract = ActivityResultContracts.PickMultipleVisualMedia(),
+    ) { uris ->
+        if (uris.isNotEmpty()) {
             scope.launch {
-                val picked = MediaFileHelper.copyUriToCache(context, uri)
-                if (picked != null) onStagePickedFile(picked)
+                for (uri in uris) {
+                    val picked = MediaFileHelper.copyUriToCache(context, uri)
+                    if (picked != null) onStagePickedFile(picked)
+                }
             }
         }
     }
@@ -1865,18 +1867,30 @@ private fun TimelineMessageRow(
             if (hasMedia) {
                 val effectiveKind = item.mediaKind ?: when {
                     item.isVoiceNote -> FfiMediaKind.VOICE_NOTE
-                    item.mediaMimeType?.startsWith("image/") == true -> FfiMediaKind.IMAGE
-                    item.mediaMimeType?.startsWith("audio/") == true -> FfiMediaKind.AUDIO
+                    item.mediaMimeType?.startsWith("image/", ignoreCase = true) == true -> FfiMediaKind.IMAGE
+                    item.mediaMimeType?.startsWith("video/", ignoreCase = true) == true -> FfiMediaKind.VIDEO
+                    item.mediaMimeType?.startsWith("audio/", ignoreCase = true) == true -> FfiMediaKind.AUDIO
                     else -> FfiMediaKind.FILE
                 }
                 when (effectiveKind) {
-                    FfiMediaKind.IMAGE, FfiMediaKind.VIDEO -> {
+                    FfiMediaKind.IMAGE -> {
                         InlineImageCard(
                             item = item,
                             localPath = localMediaPath,
                             transfer = mediaTransfer,
                             isInsideOwnPanel = isOwn,
                             onRequestMedia = { onRequestMedia(false) },
+                            onOpenLightbox = onOpenMediaLightbox,
+                            onCancelTransfer = onCancelMediaTransfer,
+                        )
+                    }
+                    FfiMediaKind.VIDEO -> {
+                        InlineVideoCard(
+                            item = item,
+                            localPath = localMediaPath,
+                            transfer = mediaTransfer,
+                            isInsideOwnPanel = isOwn,
+                            onRequestMedia = { onRequestMedia(true) },
                             onOpenLightbox = onOpenMediaLightbox,
                             onCancelTransfer = onCancelMediaTransfer,
                         )
@@ -2621,7 +2635,11 @@ private fun ComposerBar(
                             .padding(horizontal = 10.dp, vertical = 6.dp),
                     ) {
                         ClarityIconView(
-                            icon = if (att.mimeType.startsWith("image/")) ClarityIcon.ComposerImage else ClarityIcon.ComposerFile,
+                            icon = when {
+                                att.mimeType.startsWith("image/", ignoreCase = true) -> ClarityIcon.ComposerImage
+                                att.mimeType.startsWith("video/", ignoreCase = true) -> ClarityIcon.ComposerVideo
+                                else -> ClarityIcon.ComposerFile
+                            },
                             size = 16.dp,
                             tint = colors.accent,
                         )
