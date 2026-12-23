@@ -8,6 +8,7 @@ import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
 import android.provider.OpenableColumns
+import android.webkit.MimeTypeMap
 import androidx.core.content.FileProvider
 import io.alkem.messenger.design.ClarityStrings
 import kotlinx.coroutines.Dispatchers
@@ -22,6 +23,11 @@ data class PickedLocalFile(
     val filename: String,
     val mimeType: String,
     val sizeBytes: Long,
+)
+
+data class ResolvedAttachmentMetadata(
+    val filename: String,
+    val mimeType: String,
 )
 
 sealed class AvatarReadResult {
@@ -44,12 +50,102 @@ object MediaFileHelper {
 
     private val ALLOWED_AVATAR_MIMES = setOf("image/png", "image/jpeg", "image/webp")
 
+    private val EXTENSION_TO_MIME = mapOf(
+        "mov" to "video/quicktime",
+        "qt" to "video/quicktime",
+        "mp4" to "video/mp4",
+        "m4v" to "video/mp4",
+        "webm" to "video/webm",
+        "mkv" to "video/x-matroska",
+        "3gp" to "video/3gpp",
+        "avi" to "video/x-msvideo",
+        "heic" to "image/heic",
+        "heif" to "image/heif",
+        "jpg" to "image/jpeg",
+        "jpeg" to "image/jpeg",
+        "png" to "image/png",
+        "webp" to "image/webp",
+        "gif" to "image/gif",
+        "m4a" to "audio/mp4",
+        "mp3" to "audio/mpeg",
+        "ogg" to "audio/ogg",
+        "oga" to "audio/ogg",
+        "wav" to "audio/wav",
+        "pdf" to "application/pdf",
+    )
+
+    private val MIME_TO_EXTENSION = mapOf(
+        "video/quicktime" to "mov",
+        "video/mp4" to "mp4",
+        "video/webm" to "webm",
+        "video/x-matroska" to "mkv",
+        "video/3gpp" to "3gp",
+        "video/x-msvideo" to "avi",
+        "image/heic" to "heic",
+        "image/heif" to "heif",
+        "image/jpeg" to "jpg",
+        "image/png" to "png",
+        "image/webp" to "webp",
+        "image/gif" to "gif",
+        "audio/mp4" to "m4a",
+        "audio/mpeg" to "mp3",
+        "audio/ogg" to "ogg",
+        "audio/wav" to "wav",
+        "application/pdf" to "pdf",
+    )
+
+    /**
+     * Resolves an accurate filename (with extension) and MIME type for picked photos, videos
+     * (including `.mov` `video/quicktime` and `.mp4`), and files — compensating for Android
+     * Photo Picker / document providers that omit extensions or return `application/octet-stream`.
+     */
+    fun resolveAttachmentMetadata(
+        displayName: String?,
+        resolverMime: String?,
+        fallbackPrefix: String = "attachment",
+        randomToken: String = UUID.randomUUID().toString().take(8),
+    ): ResolvedAttachmentMetadata {
+        val cleanedName = displayName?.trim()?.substringAfterLast('/')?.takeIf { it.isNotBlank() }
+        val existingExt = cleanedName
+            ?.substringAfterLast('.', missingDelimiterValue = "")
+            ?.lowercase()
+            ?.takeIf { it.isNotBlank() && it.length <= 10 && it.all(Char::isLetterOrDigit) }
+
+        val normalizedMime = resolverMime
+            ?.substringBefore(';')
+            ?.trim()
+            ?.lowercase()
+            ?.takeIf { it.isNotBlank() && it != "application/octet-stream" && it != "*/*" }
+
+        val resolvedMime = normalizedMime
+            ?: existingExt?.let { ext ->
+                EXTENSION_TO_MIME[ext]
+                    ?: runCatching { MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext) }.getOrNull()
+                        ?.lowercase()
+            }
+            ?: "application/octet-stream"
+
+        val inferredExt = existingExt
+            ?: MIME_TO_EXTENSION[resolvedMime]
+            ?: runCatching { MimeTypeMap.getSingleton().getExtensionFromMimeType(resolvedMime) }.getOrNull()
+                ?.lowercase()
+                ?.takeIf { it.isNotBlank() }
+
+        val baseName = cleanedName ?: "$fallbackPrefix-$randomToken"
+        val finalName = if (existingExt != null || inferredExt == null) {
+            baseName
+        } else {
+            "${baseName.trimEnd('.')}.$inferredExt"
+        }
+        return ResolvedAttachmentMetadata(filename = finalName, mimeType = resolvedMime)
+    }
+
     suspend fun copyUriToCache(context: Context, uri: Uri): PickedLocalFile? = withContext(Dispatchers.IO) {
         val resolver = context.contentResolver
-        val rawMime = resolver.getType(uri) ?: "application/octet-stream"
-        val displayName = queryDisplayName(context, uri)
-            ?: "attachment-${UUID.randomUUID().toString().take(8)}"
-        val safeName = displayName.replace(Regex("[^A-Za-z0-9._-]"), "_")
+        val rawMime = resolver.getType(uri)
+        val rawDisplayName = queryDisplayName(context, uri)
+        val resolved = resolveAttachmentMetadata(displayName = rawDisplayName, resolverMime = rawMime)
+        val safeName = resolved.filename.replace(Regex("[^A-Za-z0-9._-]"), "_")
         val cacheDir = File(context.cacheDir, "staged_uploads").apply { mkdirs() }
         val destFile = File(cacheDir, "${UUID.randomUUID()}-$safeName")
         try {
@@ -60,8 +156,8 @@ object MediaFileHelper {
             } ?: return@withContext null
             PickedLocalFile(
                 file = destFile,
-                filename = displayName,
-                mimeType = rawMime,
+                filename = resolved.filename,
+                mimeType = resolved.mimeType,
                 sizeBytes = destFile.length(),
             )
         } catch (_: Exception) {
@@ -112,22 +208,49 @@ object MediaFileHelper {
         localFile: File,
         filename: String,
         mimeType: String,
+    ): Boolean = saveMediaToGallery(context, localFile, filename, mimeType)
+
+    suspend fun saveMediaToGallery(
+        context: Context,
+        localFile: File,
+        filename: String,
+        mimeType: String,
     ): Boolean = withContext(Dispatchers.IO) {
         if (!localFile.exists()) return@withContext false
         try {
+            val resolved = resolveAttachmentMetadata(
+                displayName = filename.ifBlank { null },
+                resolverMime = mimeType.ifBlank { null },
+                fallbackPrefix = "alkemio-media",
+            )
+            val isVideo = resolved.mimeType.startsWith("video/")
+            val effectiveMime = if (resolved.mimeType == "application/octet-stream") {
+                if (isVideo) "video/mp4" else "image/png"
+            } else {
+                resolved.mimeType
+            }
             val resolver = context.contentResolver
             val values = ContentValues().apply {
-                put(MediaStore.MediaColumns.DISPLAY_NAME, filename.ifBlank { "alkemio-image.png" })
-                put(MediaStore.MediaColumns.MIME_TYPE, mimeType.ifBlank { "image/png" })
+                put(MediaStore.MediaColumns.DISPLAY_NAME, resolved.filename)
+                put(MediaStore.MediaColumns.MIME_TYPE, effectiveMime)
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                    put(MediaStore.MediaColumns.RELATIVE_PATH, "${Environment.DIRECTORY_PICTURES}/Alkemio")
+                    val dir = if (isVideo) Environment.DIRECTORY_MOVIES else Environment.DIRECTORY_PICTURES
+                    put(MediaStore.MediaColumns.RELATIVE_PATH, "$dir/Alkemio")
                     put(MediaStore.MediaColumns.IS_PENDING, 1)
                 }
             }
-            val collection = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+            val collection = if (isVideo) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    MediaStore.Video.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+                } else {
+                    MediaStore.Video.Media.EXTERNAL_CONTENT_URI
+                }
             } else {
-                MediaStore.Images.Media.EXTERNAL_CONTENT_URI
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+                } else {
+                    MediaStore.Images.Media.EXTERNAL_CONTENT_URI
+                }
             }
             val uri = resolver.insert(collection, values) ?: return@withContext false
             resolver.openOutputStream(uri)?.use { out ->
@@ -146,15 +269,104 @@ object MediaFileHelper {
     }
 
     /**
+     * Returns a readable local file with an accurate video file extension (e.g. `.mov`, `.mp4`)
+     * so Android's `VideoView` / `MediaPlayer` and external video players recognize the container
+     * even when the Rust LRU media cache stored the file under a hash without an extension.
+     */
+    suspend fun preparePlayableVideoFile(
+        context: Context,
+        source: File,
+        filename: String?,
+        mimeType: String?,
+    ): File? = withContext(Dispatchers.IO) {
+        if (!source.exists() || source.length() <= 0L) return@withContext null
+        val resolved = resolveAttachmentMetadata(
+            displayName = filename,
+            resolverMime = mimeType,
+            fallbackPrefix = "video",
+        )
+        val expectedExt = resolved.filename.substringAfterLast('.', missingDelimiterValue = "").lowercase()
+        val currentExt = source.extension.lowercase()
+        if (expectedExt.isNotBlank() && currentExt == expectedExt) {
+            return@withContext source
+        }
+        runCatching {
+            val exportDir = File(context.cacheDir, "shared_exports").apply { mkdirs() }
+            val safeName = resolved.filename.replace(Regex("[^A-Za-z0-9._-]"), "_")
+            val key = "${source.name.hashCode().toUInt().toString(16)}-${source.length()}"
+            val dest = File(exportDir, "play-$key-$safeName")
+            if (dest.exists() && dest.length() == source.length()) {
+                return@runCatching dest
+            }
+            FileInputStream(source).use { input ->
+                FileOutputStream(dest).use { output ->
+                    input.copyTo(output)
+                }
+            }
+            dest
+        }.getOrDefault(source)
+    }
+
+    /**
+     * Opens a local file in an external system viewer (e.g. Google Photos / VLC for unsupported
+     * `.mov` codecs), gracefully falling back to [shareFile] if no `ACTION_VIEW` handler exists.
+     */
+    suspend fun openWithExternalViewer(
+        context: Context,
+        localFile: File,
+        mimeType: String,
+        preferredFilename: String? = null,
+    ): ShareFileResult {
+        val exists = withContext(Dispatchers.IO) { localFile.exists() }
+        if (!exists) return ShareFileResult.FileMissing
+        val resolved = resolveAttachmentMetadata(
+            displayName = preferredFilename ?: localFile.name,
+            resolverMime = mimeType,
+        )
+        val shareable = withContext(Dispatchers.IO) {
+            runCatching { ensureInShareableCacheDir(context, localFile, resolved.filename) }.getOrNull()
+        } ?: return ShareFileResult.Failed
+        val viewed = withContext(Dispatchers.Main) {
+            runCatching {
+                val contentUri = FileProvider.getUriForFile(
+                    context,
+                    "${context.packageName}.fileprovider",
+                    shareable,
+                )
+                val viewIntent = Intent(Intent.ACTION_VIEW).apply {
+                    setDataAndType(contentUri, resolved.mimeType)
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                }
+                context.startActivity(viewIntent)
+                true
+            }.getOrDefault(false)
+        }
+        return if (viewed) {
+            ShareFileResult.Launched
+        } else {
+            shareFile(context, shareable, resolved.mimeType, resolved.filename)
+        }
+    }
+
+    /**
      * Stages the file into `shared_exports/` on [Dispatchers.IO] when needed, then launches the
      * Android share sheet on [Dispatchers.Main]. Distinguishes missing files from chooser errors
      * so callers only re-download when [ShareFileResult.FileMissing] is returned.
      */
-    suspend fun shareFile(context: Context, localFile: File, mimeType: String): ShareFileResult {
+    suspend fun shareFile(
+        context: Context,
+        localFile: File,
+        mimeType: String,
+        preferredFilename: String? = null,
+    ): ShareFileResult {
         val exists = withContext(Dispatchers.IO) { localFile.exists() }
         if (!exists) return ShareFileResult.FileMissing
+        val resolved = resolveAttachmentMetadata(
+            displayName = preferredFilename ?: localFile.name,
+            resolverMime = mimeType,
+        )
         val shareable = withContext(Dispatchers.IO) {
-            runCatching { ensureInShareableCacheDir(context, localFile) }.getOrNull()
+            runCatching { ensureInShareableCacheDir(context, localFile, resolved.filename) }.getOrNull()
         } ?: return ShareFileResult.Failed
         return withContext(Dispatchers.Main) {
             runCatching {
@@ -164,7 +376,7 @@ object MediaFileHelper {
                     shareable,
                 )
                 val intent = Intent(Intent.ACTION_SEND).apply {
-                    type = mimeType.ifBlank { "*/*" }
+                    type = resolved.mimeType.ifBlank { "*/*" }
                     putExtra(Intent.EXTRA_STREAM, contentUri)
                     addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                 }
@@ -189,14 +401,24 @@ object MediaFileHelper {
         }
     }
 
-    private fun ensureInShareableCacheDir(context: Context, source: File): File {
+    private fun ensureInShareableCacheDir(
+        context: Context,
+        source: File,
+        preferredFilename: String? = null,
+    ): File {
         val canonicalSource = source.canonicalFile
         val allowedRoots = listOf(
             File(context.cacheDir, "staged_uploads"),
             File(context.cacheDir, "voice_notes"),
             File(context.cacheDir, "shared_exports"),
         ).map { it.canonicalPath + File.separator }
-        if (allowedRoots.any { canonicalSource.path.startsWith(it) }) {
+        val preferredExt = preferredFilename
+            ?.substringAfterLast('.', missingDelimiterValue = "")
+            ?.lowercase()
+            ?.takeIf { it.isNotBlank() }
+        if (allowedRoots.any { canonicalSource.path.startsWith(it) } &&
+            (preferredExt == null || canonicalSource.extension.lowercase() == preferredExt)
+        ) {
             return canonicalSource
         }
         val exportDir = File(context.cacheDir, "shared_exports").apply { mkdirs() }
@@ -205,7 +427,8 @@ object MediaFileHelper {
         exportDir.listFiles()?.forEach { existing ->
             if (existing.lastModified() < cutoffMs) existing.delete()
         }
-        val safeName = source.name.replace(Regex("[^A-Za-z0-9._-]"), "_").ifBlank { "media" }
+        val rawName = preferredFilename?.takeIf { it.isNotBlank() } ?: source.name
+        val safeName = rawName.replace(Regex("[^A-Za-z0-9._-]"), "_").ifBlank { "media" }
         val exported = File(exportDir, "${UUID.randomUUID().toString().take(8)}-$safeName")
         FileInputStream(source).use { input ->
             FileOutputStream(exported).use { output ->

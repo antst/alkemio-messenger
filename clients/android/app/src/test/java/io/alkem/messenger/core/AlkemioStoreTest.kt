@@ -3736,4 +3736,83 @@ class AlkemioStoreTest {
                 gateway.refreshPresenceCalls.isEmpty(),
             )
         }
+
+    @Test
+    fun openMediaLightboxIncludesMovVideosAndRequestMediaUpgradesThumbToFullSize() = runTest(testDispatcher) {
+        val roomId = "room-design"
+        val base = DemoFixtureFactory.timeline(roomId).first()
+        val imageItem = base.copy(
+            id = "img-1",
+            roomId = roomId,
+            mediaMxcUri = "mxc://alkem.io/img-1",
+            mediaMimeType = "image/jpeg",
+            mediaFilename = "photo.jpg",
+            mediaKind = uniffi.alkemio_ffi.FfiMediaKind.IMAGE,
+        )
+        val movItem = base.copy(
+            id = "vid-mov-1",
+            roomId = roomId,
+            mediaMxcUri = "mxc://alkem.io/vid-mov-1",
+            mediaMimeType = "video/quicktime",
+            mediaFilename = "clip.mov",
+            mediaKind = null, // verify MIME-based video detection even when mediaKind is null
+        )
+        val thumbRequests = mutableListOf<String>()
+        val fullRequests = mutableListOf<String>()
+        val baseGateway = FakeGateway(restoreResult = true).apply {
+            cachedTimelineOverride = { _, _ -> listOf(imageItem, movItem) }
+            fetchRoomHistoryOverride = { _, _ -> FfiTimelinePage(listOf(imageItem, movItem), null, emptyList()) }
+        }
+        val liveGateway = object : AlkemioClientGateway by baseGateway {
+            override suspend fun fetchMediaPath(mxcUri: String, thumbWidth: UInt?, thumbHeight: UInt?): String {
+                thumbRequests.add(mxcUri)
+                return "/tmp/thumb-${mxcUri.substringAfterLast('/')}.jpg"
+            }
+
+            override suspend fun fetchMediaPathTracked(
+                mxcUri: String,
+                thumbWidth: UInt?,
+                thumbHeight: UInt?,
+                transferId: String,
+                roomUuid: String?,
+            ): String {
+                fullRequests.add(mxcUri)
+                return "/tmp/full-${mxcUri.substringAfterLast('/')}"
+            }
+        }
+        val store = AlkemioStore(
+            dataDir = "/tmp/test-data",
+            secureStore = FakeSecureStore(),
+            oauthAuthorizer = FakeOAuthAuthorizer(),
+            localPrefs = InMemoryLocalPreferencesStore(),
+            clientFactory = { _, _ -> liveGateway },
+            ioDispatcher = testDispatcher,
+            appShutdownScope = this,
+        )
+        store.bootstrap()
+        advanceUntilIdle()
+        store.selectRoom(roomId)
+        advanceUntilIdle()
+
+        // Thumbnail request caches thumb path first
+        store.requestMedia(imageItem.mediaMxcUri, fullSize = false, roomId = roomId)
+        advanceUntilIdle()
+        assertEquals("/tmp/thumb-img-1.jpg", store.uiState.value.mediaPathCache[imageItem.mediaMxcUri])
+        assertEquals(listOf("mxc://alkem.io/img-1"), thumbRequests)
+
+        // Full-size request upgrades cached thumbnail to full-size path
+        store.requestMedia(imageItem.mediaMxcUri, fullSize = true, roomId = roomId)
+        advanceUntilIdle()
+        assertEquals("/tmp/full-img-1", store.uiState.value.mediaPathCache[imageItem.mediaMxcUri])
+        assertEquals(listOf("mxc://alkem.io/img-1"), fullRequests)
+
+        // Opening lightbox on .mov video includes both image and .mov video and triggers full-size fetch
+        store.openMediaLightbox(movItem)
+        advanceUntilIdle()
+        val lb = store.uiState.value.lightboxState
+        assertNotNull(lb)
+        assertEquals(listOf("img-1", "vid-mov-1"), lb!!.items.map { it.id })
+        assertEquals(1, lb.currentIndex)
+        assertEquals("/tmp/full-vid-mov-1", store.uiState.value.mediaPathCache[movItem.mediaMxcUri])
+    }
 }

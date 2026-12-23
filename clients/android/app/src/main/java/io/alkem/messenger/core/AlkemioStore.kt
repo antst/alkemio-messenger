@@ -797,6 +797,7 @@ class AlkemioStore(
     private val quickSwitcherSeq = AtomicLong(0L)
     private val directorySearchSeq = AtomicLong(0L)
     private val inFlightMedia = mutableSetOf<String>()
+    private val fullSizeMediaLoaded = mutableSetOf<String>()
     private val inFlightUrlPreviews = mutableSetOf<String>()
     private var isAppForeground: Boolean = true
     private var isTimelineAtBottom: Boolean = true
@@ -959,6 +960,10 @@ class AlkemioStore(
         presenceRefreshJob?.cancel()
         presenceRefreshJob = null
         cancelInFlightThreadReadMarkers(clearLastMarked = true)
+        synchronized(inFlightMedia) {
+            inFlightMedia.clear()
+            fullSizeMediaLoaded.clear()
+        }
         isTimelineAtBottom = true
         notificationDwellJob?.cancel()
         notificationDwellJob = null
@@ -2699,7 +2704,8 @@ class AlkemioStore(
         val mediaItems = _uiState.value.timeline.filter {
             it.mediaKind == FfiMediaKind.IMAGE ||
                 it.mediaKind == FfiMediaKind.VIDEO ||
-                it.mediaMimeType?.startsWith("image/") == true
+                it.mediaMimeType?.startsWith("image/", ignoreCase = true) == true ||
+                it.mediaMimeType?.startsWith("video/", ignoreCase = true) == true
         }.ifEmpty { listOf(clickedItem) }
         val index = mediaItems.indexOfFirst { it.id == clickedItem.id }.coerceAtLeast(0)
         _uiState.update { it.copy(lightboxState = MediaLightboxState(mediaItems, index)) }
@@ -2722,11 +2728,17 @@ class AlkemioStore(
 
     fun requestMedia(mxcUri: String?, fullSize: Boolean, roomId: String?) {
         if (mxcUri.isNullOrBlank() || _uiState.value.isDemoMode) return
-        if (_uiState.value.mediaPathCache.containsKey(mxcUri)) return
+        val inFlightKey = if (fullSize) "full:$mxcUri" else "thumb:$mxcUri"
+        val hasCached = _uiState.value.mediaPathCache.containsKey(mxcUri)
         synchronized(inFlightMedia) {
-            if (!inFlightMedia.add(mxcUri)) return
+            if (hasCached && (!fullSize || fullSizeMediaLoaded.contains(mxcUri))) return
+            if (!inFlightMedia.add(inFlightKey)) return
         }
-        val gw = currentClient() ?: return
+        val gw = currentClient() ?: run {
+            synchronized(inFlightMedia) { inFlightMedia.remove(inFlightKey) }
+            return
+        }
+        val epoch = sessionEpoch.get()
         val transferId = "dl-${UUID.randomUUID()}"
         viewModelScope.launch {
             try {
@@ -2737,11 +2749,16 @@ class AlkemioStore(
                         gw.fetchMediaPath(mxcUri, 256u, 256u)
                     }
                 }
-                _uiState.update { it.copy(mediaPathCache = it.mediaPathCache + (mxcUri to path)) }
+                if (sessionEpoch.get() == epoch) {
+                    if (fullSize) {
+                        synchronized(inFlightMedia) { fullSizeMediaLoaded.add(mxcUri) }
+                    }
+                    _uiState.update { it.copy(mediaPathCache = it.mediaPathCache + (mxcUri to path)) }
+                }
             } catch (_: Exception) {
                 // Keep placeholder cleanly
             } finally {
-                synchronized(inFlightMedia) { inFlightMedia.remove(mxcUri) }
+                synchronized(inFlightMedia) { inFlightMedia.remove(inFlightKey) }
             }
         }
     }
