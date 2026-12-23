@@ -3815,4 +3815,49 @@ class AlkemioStoreTest {
         assertEquals(1, lb.currentIndex)
         assertEquals("/tmp/full-vid-mov-1", store.uiState.value.mediaPathCache[movItem.mediaMxcUri])
     }
+
+    @Test
+    fun lateThumbnailFetchNeverClobbersLoadedFullSizeMedia() = runTest(testDispatcher) {
+        val roomId = "room-design"
+        val mxc = "mxc://alkem.io/race-photo"
+        val thumbGate = CompletableDeferred<Unit>()
+        val baseGateway = FakeGateway(restoreResult = true)
+        val liveGateway = object : AlkemioClientGateway by baseGateway {
+            override suspend fun fetchMediaPath(mxcUri: String, thumbWidth: UInt?, thumbHeight: UInt?): String {
+                thumbGate.await()
+                return "/tmp/late-thumb.jpg"
+            }
+
+            override suspend fun fetchMediaPathTracked(
+                mxcUri: String,
+                thumbWidth: UInt?,
+                thumbHeight: UInt?,
+                transferId: String,
+                roomUuid: String?,
+            ): String = "/tmp/full-res.jpg"
+        }
+        val store = AlkemioStore(
+            dataDir = "/tmp/test-data",
+            secureStore = FakeSecureStore(),
+            oauthAuthorizer = FakeOAuthAuthorizer(),
+            localPrefs = InMemoryLocalPreferencesStore(),
+            clientFactory = { _, _ -> liveGateway },
+            ioDispatcher = testDispatcher,
+            appShutdownScope = this,
+        )
+        store.bootstrap()
+        advanceUntilIdle()
+
+        // Start slow thumbnail fetch, then complete full-size fetch before thumbnail returns
+        store.requestMedia(mxc, fullSize = false, roomId = roomId)
+        runCurrent()
+        store.requestMedia(mxc, fullSize = true, roomId = roomId)
+        runCurrent()
+        assertEquals("/tmp/full-res.jpg", store.uiState.value.mediaPathCache[mxc])
+
+        // Release late thumbnail fetch -> full-size cache entry MUST NOT be overwritten
+        thumbGate.complete(Unit)
+        advanceUntilIdle()
+        assertEquals("/tmp/full-res.jpg", store.uiState.value.mediaPathCache[mxc])
+    }
 }

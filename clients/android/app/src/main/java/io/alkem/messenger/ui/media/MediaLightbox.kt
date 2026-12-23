@@ -374,13 +374,17 @@ fun MediaLightboxOverlay(
                             .clip(CircleShape)
                             .clickable {
                                 scope.launch {
+                                    val resolved = MediaFileHelper.resolveAttachmentMetadata(
+                                        displayName = currentMediaItem.mediaFilename,
+                                        resolverMime = currentMediaItem.mediaMimeType
+                                            ?: if (activeIsVideo) "video/*" else "image/*",
+                                        fallbackPrefix = if (activeIsVideo) "alkemio-video" else "alkemio-media",
+                                    )
                                     val saved = MediaFileHelper.saveMediaToGallery(
                                         context = context,
                                         localFile = File(activeLocalPath),
-                                        filename = currentMediaItem.mediaFilename
-                                            ?: if (activeIsVideo) "alkemio-video.mp4" else "alkemio-media.png",
-                                        mimeType = currentMediaItem.mediaMimeType
-                                            ?: if (activeIsVideo) "video/mp4" else "image/png",
+                                        filename = resolved.filename,
+                                        mimeType = resolved.mimeType,
                                     )
                                     Toast.makeText(
                                         context,
@@ -506,11 +510,15 @@ private fun LightboxVideoPlayer(
 
     var playableFile by remember(localPath) { mutableStateOf<File?>(null) }
     var isPreparing by remember(localPath) { mutableStateOf(true) }
+    var isPrepared by remember(localPath) { mutableStateOf(false) }
+    var hasAutoStartedForActive by remember(localPath) { mutableStateOf(false) }
     var playbackFailed by remember(localPath) { mutableStateOf(false) }
     var videoViewRef by remember(localPath) { mutableStateOf<VideoView?>(null) }
 
     LaunchedEffect(localPath, filename, mimeType) {
         isPreparing = true
+        isPrepared = false
+        hasAutoStartedForActive = false
         playbackFailed = false
         val prepared = MediaFileHelper.preparePlayableVideoFile(
             context = context,
@@ -522,6 +530,12 @@ private fun LightboxVideoPlayer(
         if (prepared == null) {
             isPreparing = false
             playbackFailed = true
+        }
+    }
+
+    LaunchedEffect(isActivePage) {
+        if (!isActivePage) {
+            hasAutoStartedForActive = false
         }
     }
 
@@ -634,13 +648,16 @@ private fun LightboxVideoPlayer(
                             setMediaController(controller)
                             setOnPreparedListener { mp ->
                                 isPreparing = false
+                                isPrepared = true
                                 mp.isLooping = false
-                                if (latestIsActivePage) {
+                                if (latestIsActivePage && !hasAutoStartedForActive) {
+                                    hasAutoStartedForActive = true
                                     start()
                                 }
                             }
                             setOnErrorListener { _, _, _ ->
                                 isPreparing = false
+                                isPrepared = false
                                 playbackFailed = true
                                 true
                             }
@@ -649,9 +666,17 @@ private fun LightboxVideoPlayer(
                         }
                     },
                     update = { view ->
-                        if (!latestIsActivePage && view.isPlaying) {
-                            view.pause()
+                        if (!latestIsActivePage) {
+                            if (view.isPlaying) {
+                                view.pause()
+                            }
+                        } else if (isPrepared && !playbackFailed && !hasAutoStartedForActive && !view.isPlaying) {
+                            hasAutoStartedForActive = true
+                            view.start()
                         }
+                    },
+                    onRelease = { view ->
+                        runCatching { view.stopPlayback() }
                     },
                     modifier = Modifier.fillMaxSize(),
                 )
