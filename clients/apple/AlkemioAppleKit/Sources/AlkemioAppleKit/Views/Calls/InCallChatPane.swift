@@ -329,13 +329,14 @@ private struct CallWindowWillCloseObserver: NSViewRepresentable {
             detach()
             AlkemioCallWindowRegistry.shared.window = window
             observedWindow = window
+            let closeHandler = onWillClose
             token = NotificationCenter.default.addObserver(
                 forName: NSWindow.willCloseNotification,
                 object: window,
                 queue: .main
-            ) { [weak self] _ in
-                Task { @MainActor [weak self] in
-                    self?.onWillClose()
+            ) { _ in
+                MainActor.assumeIsolated {
+                    closeHandler()
                 }
             }
         }

@@ -377,6 +377,7 @@ public final class MessengerStore {
     public var callRoomDraftText: String = ""
     public var callRoomUnreadCount: UInt32 = 0
     private var hasCallRoomTimelineBaseline: Bool = false
+    private var callRoomLatestSeenTsMs: Int64 = 0
     @ObservationIgnored public var onOpenCallWindow: (() -> Void)?
     @ObservationIgnored public var onCloseCallWindow: (() -> Void)?
     @ObservationIgnored public var onFocusCallWindow: (() -> Void)?
@@ -5937,11 +5938,23 @@ public final class MessengerStore {
         guard activeCall?.roomId == roomId else { return }
         guard let client, let cached = try? client.cachedTimeline(roomUuid: roomId, beforeTsMs: nil, limit: 100) else { return }
         let existingIds = Set(callRoomTimelineItems.map(\.id))
+        let floorTsMs = callRoomLatestSeenTsMs > 0
+            ? callRoomLatestSeenTsMs
+            : Int64((activeCall?.startedAt.timeIntervalSince1970 ?? 0) * 1000.0)
         if countUnreadDelta && !isCallChatActuallyOnScreen && hasCallRoomTimelineBaseline {
-            let newIncoming = cached.filter { $0.senderId != myActorId && !existingIds.contains($0.id) }.count
+            let newIncoming = cached.filter {
+                $0.senderId != myActorId
+                    && !existingIds.contains($0.id)
+                    && $0.timestampMs > floorTsMs
+            }.count
             if newIncoming > 0 {
                 callRoomUnreadCount &+= UInt32(newIncoming)
             }
+        }
+        if let maxTs = cached.map(\.timestampMs).max(), maxTs > callRoomLatestSeenTsMs {
+            callRoomLatestSeenTsMs = maxTs
+        } else if callRoomLatestSeenTsMs == 0, let startedAt = activeCall?.startedAt {
+            callRoomLatestSeenTsMs = Int64(startedAt.timeIntervalSince1970 * 1000.0)
         }
         hasCallRoomTimelineBaseline = true
         callRoomTimelineItems = cached
@@ -6280,6 +6293,7 @@ public final class MessengerStore {
         callRoomDraftText = ""
         callRoomUnreadCount = 0
         hasCallRoomTimelineBaseline = false
+        callRoomLatestSeenTsMs = 0
         activeScreenSharePresenterId = nil
         preShareCallLayoutMode = nil
         callLayoutMode = .grid

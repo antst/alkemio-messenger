@@ -577,6 +577,21 @@ final class MobileMediaTests: XCTestCase {
         XCTAssertFalse(videoB.release(isCallActive: false, currentCategoryRawValue: ambient, counter: counter))
         // Voice note A stops -> drops from 1 to 0 -> NOW deactivates!
         XCTAssertTrue(voiceNoteA.release(isCallActive: false, currentCategoryRawValue: ambient, counter: counter))
+        XCTAssertTrue(counter.shouldDeactivateNow())
+
+        // 3. A -> B handoff race: A releases (queues bg deactivate), B acquires before bg block runs
+        //    -> `shouldDeactivateNow()` MUST return false so bg block skips deactivating B's session!
+        var playerA = AudioSessionPlaybackLease()
+        var playerB = AudioSessionPlaybackLease()
+        XCTAssertTrue(playerA.acquire(isCallActive: false, currentCategoryRawValue: ambient, counter: counter))
+        XCTAssertTrue(playerA.release(isCallActive: false, currentCategoryRawValue: ambient, counter: counter))
+        // Before player A's queued deactivation executes on the serial queue, player B acquires:
+        XCTAssertTrue(playerB.acquire(isCallActive: false, currentCategoryRawValue: ambient, counter: counter))
+        XCTAssertFalse(counter.shouldDeactivateNow())
+        XCTAssertEqual(counter.currentActiveCount, 1)
+        // Only once player B releases does `shouldDeactivateNow()` become true:
+        XCTAssertTrue(playerB.release(isCallActive: false, currentCategoryRawValue: ambient, counter: counter))
+        XCTAssertTrue(counter.shouldDeactivateNow())
     }
 
     @MainActor

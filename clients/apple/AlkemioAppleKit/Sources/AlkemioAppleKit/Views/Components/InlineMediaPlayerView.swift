@@ -69,7 +69,27 @@ public final class PlaybackAudioSessionRefCounter: @unchecked Sendable {
         activeCount -= 1
         return activeCount == 0
     }
+
+    /// Re-checks whether no playback lease is currently held (used inside the serialized
+    /// audio-session queue before calling `setActive(false)` so an A->B handoff never deactivates
+    /// the session out from under player B).
+    public func shouldDeactivateNow() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return activeCount == 0
+    }
+
+    public var currentActiveCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return activeCount
+    }
 }
+
+private let playbackAudioSessionQueue = DispatchQueue(
+    label: "io.alkem.messenger.playback-audio-session",
+    qos: .userInitiated
+)
 
 /// Per-player balanced audio-session lease so pause/resume and scroll-away teardown can never
 /// leak a retain count or double-release another active player's playback session.
@@ -114,7 +134,8 @@ public struct AudioSessionPlaybackLease: Equatable, Sendable {
     }
 }
 
-/// Configures the iOS `AVAudioSession` for `.playback` using a balanced per-player lease.
+/// Configures the iOS `AVAudioSession` for `.playback` using a balanced per-player lease,
+/// serialized on `playbackAudioSessionQueue` so rapid A->B player handoffs never race.
 func acquireIOSPlaybackAudioSession(
     lease: inout AudioSessionPlaybackLease,
     isVideo: Bool,
@@ -126,29 +147,38 @@ func acquireIOSPlaybackAudioSession(
         isCallActive: isCallActive,
         currentCategoryRawValue: session.category.rawValue
     ) else { return }
-    do {
-        try session.setCategory(.playback, mode: isVideo ? .moviePlayback : .default)
-        try session.setActive(true)
-    } catch {
-        mediaPlaybackLogger.error("AVAudioSession playback activation failed: \(error.localizedDescription, privacy: .public)")
+    playbackAudioSessionQueue.async {
+        guard PlaybackAudioSessionRefCounter.shared.currentActiveCount > 0 else { return }
+        let bgSession = AVAudioSession.sharedInstance()
+        guard AudioSessionPlaybackPolicy.shouldConfigurePlaybackSession(
+            isCallActive: false,
+            currentCategoryRawValue: bgSession.category.rawValue
+        ) else { return }
+        do {
+            try bgSession.setCategory(.playback, mode: isVideo ? .moviePlayback : .default)
+            try bgSession.setActive(true)
+        } catch {
+            mediaPlaybackLogger.error("AVAudioSession playback activation failed: \(error.localizedDescription, privacy: .public)")
+        }
     }
     #endif
 }
 
-/// Releases the per-player playback lease and deactivates `AVAudioSession` off-main ONLY when the
-/// active count transitions to `0` and no call is active.
+/// Releases the per-player playback lease and deactivates `AVAudioSession` on the same serial queue
+/// ONLY if the count is STILL `0` when the block executes and no call is active.
 func releaseIOSPlaybackAudioSessionAsync(
     lease: inout AudioSessionPlaybackLease,
     isCallActive: Bool = false
 ) {
     #if os(iOS)
     let session = AVAudioSession.sharedInstance()
-    let shouldDeactivate = lease.release(
+    let droppedToZero = lease.release(
         isCallActive: isCallActive,
         currentCategoryRawValue: session.category.rawValue
     )
-    guard shouldDeactivate else { return }
-    DispatchQueue.global(qos: .utility).async {
+    guard droppedToZero else { return }
+    playbackAudioSessionQueue.async {
+        guard PlaybackAudioSessionRefCounter.shared.shouldDeactivateNow() else { return }
         let bgSession = AVAudioSession.sharedInstance()
         guard AudioSessionPlaybackPolicy.shouldDeactivatePlaybackSession(
             isCallActive: false,
