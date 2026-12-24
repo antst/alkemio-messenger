@@ -483,7 +483,7 @@ private fun DiscussionMessageCard(
             Text(
                 text = formatMessageTime(item.timestampMs),
                 style = type.badge,
-                color = if (isHighlighted) colors.textSecondary else colors.textSecondary,
+                color = colors.textSecondary,
             )
         }
 

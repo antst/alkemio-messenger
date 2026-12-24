@@ -75,10 +75,12 @@ import io.alkem.messenger.ui.spaces.DiscussionPanel
 import io.alkem.messenger.ui.spaces.PhoneDiscussionBottomSheet
 import io.alkem.messenger.ui.spaces.ReturnStrip
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -86,14 +88,16 @@ import uniffi.alkemio_ffi.FfiTimelineItem
 import java.io.Closeable
 import java.io.File
 import java.io.IOException
+import java.util.concurrent.atomic.AtomicReference
 
 private val pdfCloseScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
 /**
  * Production ALWAYS uses [android.graphics.pdf.PdfRenderer] via [NativePdfRendererHandle].
  * Headless Robolectric Visual-QA tests (where host JVM lacks native `libpdfium.so`) may
- * register a deterministic A4 PDF page bitmap fallback so screenshots still exercise the
- * real `Image(bitmap = ...)` viewer, Share/Save toolbar, and page controls.
+ * register a PDFium/Poppler (`pdftoppm`) rasterizer fallback so screenshots genuinely render
+ * the real `.pdf` bytes through the production `Image(bitmap = ...)` viewer, Share/Save
+ * toolbar, and page navigation controls.
  */
 object PdfRenderPolicy {
     @Volatile
@@ -106,38 +110,56 @@ private fun closeHandleOffMain(handle: NativePdfRendererHandle?) {
 }
 
 /**
- * Thread-safe closeable handle wrapping Android [PdfRenderer] + [ParcelFileDescriptor].
- * Guards every render & close with a synchronized [closed] flag so concurrent close/render
- * calls never touch a closed native renderer or leak file descriptors.
+ * Cancellation-safe off-main handle opener.
+ *
+ * Uses [AtomicReference] so if the caller coroutine is cancelled while [openHandle] is still
+ * running inside `withContext(NonCancellable + ioDispatcher)` (where Kotlin coroutines discards
+ * the block return value on dispatcher switch-back and throws [CancellationException]), the
+ * newly opened handle is STILL retrieved and closed immediately with zero FD leak.
  */
-internal class NativePdfRendererHandle private constructor(
-    private val descriptor: ParcelFileDescriptor,
-    private val renderer: PdfRenderer,
-) : Closeable {
-    val pageCount: Int = renderer.pageCount
+internal suspend fun <T> openPdfHandleSafely(
+    ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    openHandle: () -> T?,
+    closeHandle: (T?) -> Unit,
+): T? {
+    val holder = AtomicReference<T?>(null)
+    try {
+        withContext(NonCancellable + ioDispatcher) {
+            holder.set(openHandle())
+        }
+    } catch (ce: CancellationException) {
+        closeHandle(holder.getAndSet(null))
+        throw ce
+    }
+    val opened = holder.getAndSet(null)
+    if (!currentCoroutineContext().isActive) {
+        closeHandle(opened)
+        throw CancellationException("PDF viewer disposed during open")
+    }
+    return opened
+}
 
+/**
+ * Synchronized close-guard wrapper ensuring concurrent `renderPage` and `close` calls never
+ * invoke the underlying native renderer after close and `close()` is idempotent.
+ */
+internal class GuardedPdfRenderer<P>(
+    val pageCount: Int,
+    private val renderPageImpl: (Int) -> P?,
+    private val closeImpl: () -> Unit,
+) : Closeable {
     @Volatile
     private var closed: Boolean = false
 
     @Synchronized
-    fun renderPage(index: Int, maxWidthPx: Int = 1600): Bitmap? {
+    fun renderPage(index: Int): P? {
         if (closed || index !in 0 until pageCount) return null
-        var page: PdfRenderer.Page? = null
         return try {
-            page = renderer.openPage(index)
-            val scale = (maxWidthPx.toFloat() / page.width.coerceAtLeast(1)).coerceIn(1f, 3f)
-            val width = (page.width * scale).toInt().coerceIn(1, 2400)
-            val height = (page.height * scale).toInt().coerceIn(1, 3400)
-            val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
-            bitmap.eraseColor(AndroidColor.WHITE)
-            page.render(bitmap, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
-            bitmap
+            renderPageImpl(index)
         } catch (_: IllegalStateException) {
             null
         } catch (_: IOException) {
             null
-        } finally {
-            runCatching { page?.close() }
         }
     }
 
@@ -145,9 +167,46 @@ internal class NativePdfRendererHandle private constructor(
     override fun close() {
         if (closed) return
         closed = true
-        runCatching { renderer.close() }
-        runCatching { descriptor.close() }
+        closeImpl()
     }
+}
+
+/**
+ * Thread-safe closeable handle wrapping Android [PdfRenderer] + [ParcelFileDescriptor].
+ * Delegates synchronization & closed-state guarding to [GuardedPdfRenderer].
+ */
+internal class NativePdfRendererHandle private constructor(
+    private val descriptor: ParcelFileDescriptor,
+    private val renderer: PdfRenderer,
+) : Closeable {
+    val pageCount: Int = renderer.pageCount
+
+    private val guarded = GuardedPdfRenderer<Bitmap>(
+        pageCount = renderer.pageCount,
+        renderPageImpl = { index ->
+            var page: PdfRenderer.Page? = null
+            try {
+                page = renderer.openPage(index)
+                val scale = (1600f / page.width.coerceAtLeast(1)).coerceIn(1f, 3f)
+                val width = (page.width * scale).toInt().coerceIn(1, 2400)
+                val height = (page.height * scale).toInt().coerceIn(1, 3400)
+                val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+                bitmap.eraseColor(AndroidColor.WHITE)
+                page.render(bitmap, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+                bitmap
+            } finally {
+                runCatching { page?.close() }
+            }
+        },
+        closeImpl = {
+            runCatching { renderer.close() }
+            runCatching { descriptor.close() }
+        },
+    )
+
+    fun renderPage(index: Int): Bitmap? = guarded.renderPage(index)
+
+    override fun close() = guarded.close()
 
     companion object {
         fun open(localPath: String): NativePdfRendererHandle? = runCatching {
@@ -196,18 +255,16 @@ fun PdfDocumentScreen(
 
     val safeBrowserUrl = pdf.safeOpenInBrowserUrl
     val localPath = pdf.cached?.localPath
-    val hasLocalPdfFile = remember(localPath) {
-        !localPath.isNullOrBlank() && File(localPath).isFile
-    }
+    val hasLocalPath = !localPath.isNullOrBlank()
 
     var currentPageIndex by remember(pdf.documentId, localPath) { mutableIntStateOf(0) }
-    var totalPages by remember(pdf.documentId, localPath) { mutableIntStateOf(if (isDemoMode && !hasLocalPdfFile) 3 else 0) }
+    var totalPages by remember(pdf.documentId, localPath) { mutableIntStateOf(if (isDemoMode && !hasLocalPath) 3 else 0) }
     var renderedBitmap by remember(pdf.documentId, localPath) { mutableStateOf<Bitmap?>(null) }
     var renderError by remember(pdf.documentId, localPath) { mutableStateOf<String?>(null) }
     var zoomScale by remember(pdf.documentId) { mutableFloatStateOf(1f) }
     var panOffset by remember(pdf.documentId) { mutableStateOf(Offset.Zero) }
     var rendererHandle by remember(pdf.documentId) { mutableStateOf<NativePdfRendererHandle?>(null) }
-    var useDemoFallbackCanvas by remember(pdf.documentId, localPath) { mutableStateOf(isDemoMode && !hasLocalPdfFile) }
+    var useDemoFallbackCanvas by remember(pdf.documentId, localPath) { mutableStateOf(isDemoMode && !hasLocalPath) }
 
     // Save As (SAF CreateDocument)
     val savePdfLauncher = rememberLauncherForActivityResult(
@@ -227,16 +284,14 @@ fun PdfDocumentScreen(
         }
     }
 
-    // Open NativePdfRendererHandle cleanly on IO dispatcher with cancellation-safe FD cleanup
+    // Open NativePdfRendererHandle cleanly on IO dispatcher with cancellation-safe AtomicReference FD cleanup
     LaunchedEffect(pdf.documentId, localPath, isDemoMode) {
         if (localPath.isNullOrBlank()) return@LaunchedEffect
-        val opened = withContext(NonCancellable + Dispatchers.IO) {
-            NativePdfRendererHandle.open(localPath)
-        }
-        if (!isActive) {
-            closeHandleOffMain(opened)
-            throw CancellationException("PDF viewer disposed during open")
-        }
+        val opened = openPdfHandleSafely(
+            ioDispatcher = Dispatchers.IO,
+            openHandle = { NativePdfRendererHandle.open(localPath) },
+            closeHandle = { closeHandleOffMain(it) },
+        )
         if (opened == null || opened.pageCount <= 0) {
             closeHandleOffMain(opened)
             val fallback = PdfRenderPolicy.testFallbackRenderer?.let { renderFn ->
