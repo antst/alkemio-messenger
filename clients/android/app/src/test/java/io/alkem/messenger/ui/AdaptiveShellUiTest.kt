@@ -1,24 +1,44 @@
 package io.alkem.messenger.ui
 
+import android.app.Activity
+import android.content.ContentProvider
+import android.content.ContentValues
 import android.content.Intent
+import android.database.Cursor
+import android.database.MatrixCursor
 import android.net.Uri
 import android.os.Bundle
+import android.provider.OpenableColumns
+import androidx.activity.compose.LocalActivityResultRegistryOwner
 import androidx.activity.compose.LocalOnBackPressedDispatcherOwner
+import androidx.activity.result.ActivityResultRegistry
+import androidx.activity.result.ActivityResultRegistryOwner
+import androidx.activity.result.contract.ActivityResultContract
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithText
+import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.test.swipeLeft
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.width
+import androidx.core.app.ActivityOptionsCompat
+import androidx.test.core.app.ApplicationProvider
 import io.alkem.messenger.MainActivity
 import io.alkem.messenger.core.AlkemioStore
 import io.alkem.messenger.core.InMemoryLocalPreferencesStore
 import io.alkem.messenger.core.MobileRootTab
+import io.alkem.messenger.design.ClarityStrings
 import io.alkem.messenger.platform.OAuthAuthorizer
 import io.alkem.messenger.platform.OAuthCallbackBus
 import io.alkem.messenger.platform.OAuthCallbackPayload
@@ -26,6 +46,7 @@ import io.alkem.messenger.platform.OAuthError
 import io.alkem.messenger.ui.shell.AdaptiveMessengerShell
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Rule
@@ -33,8 +54,11 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.Shadows
 import org.robolectric.annotation.Config
+import org.robolectric.shadows.ShadowContentResolver
 import uniffi.alkemio_ffi.FfiSecureStore
+import java.io.ByteArrayInputStream
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34])
@@ -170,5 +194,84 @@ class AdaptiveShellUiTest {
         assertNull(activity.intent.data)
         assertFalse(OAuthCallbackBus.hasPendingAttempt())
         controller.pause().stop().destroy()
+    }
+
+    @Test
+    fun attachmentPickerLauncherSurvivesLayoutSwitchAcross600dpBreakpoint() {
+        val store = createDemoStore("phone-timeline")
+        var widthDp by mutableIntStateOf(412)
+        var launchedRequestCode: Int? = null
+        val testRegistry = object : ActivityResultRegistry() {
+            override fun <I : Any?, O : Any?> onLaunch(
+                requestCode: Int,
+                contract: ActivityResultContract<I, O>,
+                input: I,
+                options: ActivityOptionsCompat?,
+            ) {
+                launchedRequestCode = requestCode
+            }
+        }
+        val registryOwner = object : ActivityResultRegistryOwner {
+            override val activityResultRegistry: ActivityResultRegistry = testRegistry
+        }
+
+        val appContext = ApplicationProvider.getApplicationContext<android.content.Context>()
+        val fakeUri = Uri.parse("content://io.alkem.test/1000000042")
+        val displayNameProvider = object : ContentProvider() {
+            override fun onCreate(): Boolean = true
+            override fun query(
+                uri: Uri,
+                projection: Array<out String>?,
+                selection: String?,
+                selectionArgs: Array<out String>?,
+                sortOrder: String?,
+            ): Cursor = MatrixCursor(arrayOf(OpenableColumns.DISPLAY_NAME)).apply {
+                addRow(arrayOf("clip.mov"))
+            }
+            override fun getType(uri: Uri): String = "application/octet-stream"
+            override fun insert(uri: Uri, values: ContentValues?): Uri? = null
+            override fun delete(uri: Uri, selection: String?, selectionArgs: Array<out String>?): Int = 0
+            override fun update(uri: Uri, values: ContentValues?, selection: String?, selectionArgs: Array<out String>?): Int = 0
+        }
+        ShadowContentResolver.registerProviderInternal("io.alkem.test", displayNameProvider)
+        Shadows.shadowOf(appContext.contentResolver).registerInputStream(
+            fakeUri,
+            ByteArrayInputStream(byteArrayOf(0x00, 0x00, 0x00, 0x14, 0x66, 0x74, 0x79, 0x70)),
+        )
+
+        composeRule.setContent {
+            CompositionLocalProvider(LocalActivityResultRegistryOwner provides registryOwner) {
+                AdaptiveMessengerShell(store = store, overrideWidthDp = widthDp)
+            }
+        }
+        composeRule.waitForIdle()
+        assertEquals("room-design", store.uiState.value.selectedRoomId)
+
+        // 1. Open attach sheet in compact (< 600dp) branch and launch File picker
+        composeRule.onNodeWithContentDescription(ClarityStrings.a11yAttachFile).performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithText(ClarityStrings.composerAttachFile)
+            .performSemanticsAction(SemanticsActions.OnClick)
+        composeRule.waitForIdle()
+        val requestCode = launchedRequestCode
+        assertNotNull("File picker launcher must have fired", requestCode)
+
+        // 2. Rotate across the 600dp compact -> wide breakpoint BEFORE picker result arrives
+        widthDp = 900
+        composeRule.waitForIdle()
+
+        // 3. Deliver result to the hoisted launcher key -> attachment stages cleanly into room-design!
+        composeRule.runOnUiThread {
+            testRegistry.dispatchResult(
+                requestCode!!,
+                Activity.RESULT_OK,
+                Intent().setData(fakeUri),
+            )
+        }
+        composeRule.waitUntil(timeoutMillis = 5_000L) {
+            store.uiState.value.stagedAttachments.isNotEmpty()
+        }
+        assertEquals(1, store.uiState.value.stagedAttachments.size)
+        assertEquals("video/quicktime", store.uiState.value.stagedAttachments.first().mimeType)
     }
 }

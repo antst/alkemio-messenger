@@ -4,7 +4,6 @@ import android.Manifest
 import android.content.pm.PackageManager
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.animateFloatAsState
@@ -72,7 +71,6 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
-import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
@@ -145,7 +143,6 @@ import io.alkem.messenger.design.formatMessageTime
 import io.alkem.messenger.platform.AudioPlaybackManager
 import io.alkem.messenger.platform.AudioPlaybackState
 import io.alkem.messenger.platform.MediaFileHelper
-import io.alkem.messenger.platform.PickedLocalFile
 import io.alkem.messenger.platform.VoiceNoteRecorder
 import io.alkem.messenger.ui.ClarityBreakpoint
 import kotlinx.coroutines.delay
@@ -450,7 +447,8 @@ fun TimelinePane(
     onStartEditingMessage: (FfiTimelineItem) -> Unit,
     onClearComposerMode: () -> Unit,
     onInsertMention: (actorId: String?, displayName: String) -> Unit,
-    onStagePickedFile: (PickedLocalFile) -> Unit,
+    onLaunchPhotoVideoPicker: () -> Unit = {},
+    onLaunchFilePicker: () -> Unit = {},
     onRemoveStagedAttachment: (String) -> Unit,
     onSetRecordingVoiceNote: (Boolean) -> Unit,
     onSendVoiceNote: (localPath: String, mimeType: String, sizeBytes: Long) -> Unit,
@@ -531,44 +529,6 @@ fun TimelinePane(
     var reactorsSheetList by remember(uiState.selectedRoomId) { mutableStateOf<List<FfiReactionSender>?>(null) }
     var emojiPickerTargetItem by remember(uiState.selectedRoomId) { mutableStateOf<FfiTimelineItem?>(null) }
     var showAttachPickerSheet by remember(uiState.selectedRoomId) { mutableStateOf(false) }
-    var pendingAttachRoomId by rememberSaveable { mutableStateOf<String?>(null) }
-    val latestSelectedRoomId by rememberUpdatedState(uiState.selectedRoomId)
-
-    val visualMediaLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.PickMultipleVisualMedia(),
-    ) { uris ->
-        val targetRoomId = pendingAttachRoomId
-        pendingAttachRoomId = null
-        if (uris.isNotEmpty() && targetRoomId != null) {
-            scope.launch {
-                for (uri in uris) {
-                    val picked = MediaFileHelper.copyUriToCache(context, uri) ?: continue
-                    if (latestSelectedRoomId == targetRoomId) {
-                        onStagePickedFile(picked)
-                    } else {
-                        MediaFileHelper.deleteTempUploadFileIfOwned(picked.file.absolutePath)
-                    }
-                }
-            }
-        }
-    }
-
-    val documentLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.OpenDocument(),
-    ) { uri ->
-        val targetRoomId = pendingAttachRoomId
-        pendingAttachRoomId = null
-        if (uri != null && targetRoomId != null) {
-            scope.launch {
-                val picked = MediaFileHelper.copyUriToCache(context, uri) ?: return@launch
-                if (latestSelectedRoomId == targetRoomId) {
-                    onStagePickedFile(picked)
-                } else {
-                    MediaFileHelper.deleteTempUploadFileIfOwned(picked.file.absolutePath)
-                }
-            }
-        }
-    }
 
     val micPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission(),
@@ -1104,10 +1064,7 @@ fun TimelinePane(
                     label = ClarityStrings.composerAttachPhotoVideo,
                 ) {
                     showAttachPickerSheet = false
-                    pendingAttachRoomId = uiState.selectedRoomId
-                    visualMediaLauncher.launch(
-                        PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo),
-                    )
+                    onLaunchPhotoVideoPicker()
                 }
                 HorizontalDivider(color = colors.separator)
                 OverlayActionRow(
@@ -1115,8 +1072,7 @@ fun TimelinePane(
                     label = ClarityStrings.composerAttachFile,
                 ) {
                     showAttachPickerSheet = false
-                    pendingAttachRoomId = uiState.selectedRoomId
-                    documentLauncher.launch(arrayOf("*/*"))
+                    onLaunchFilePicker()
                 }
             }
         }

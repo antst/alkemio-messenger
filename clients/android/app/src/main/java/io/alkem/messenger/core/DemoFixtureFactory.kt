@@ -1353,7 +1353,7 @@ object DemoFixtureFactory {
                 availableAudioRoutes = listOf(CallAudioRoute.Speaker, CallAudioRoute.Earpiece, CallAudioRoute.Bluetooth),
                 activeAudioRoute = CallAudioRoute.Speaker,
             )
-            "call-stage-share" -> ActiveCallState(
+            "call-stage-share", "call-stage-share-chat" -> ActiveCallState(
                 roomId = "room-design",
                 roomTitle = "Product Design",
                 callId = "demo-call-share",
@@ -1366,6 +1366,21 @@ object DemoFixtureFactory {
                 isCameraEnabled = false,
                 sharingSourceTitle = "Marcus Chen's screen",
                 participants = callParticipants(includeScreenShare = true),
+                availableAudioRoutes = listOf(CallAudioRoute.Speaker, CallAudioRoute.Earpiece, CallAudioRoute.Bluetooth),
+                activeAudioRoute = CallAudioRoute.Speaker,
+            )
+            "call-stage-phone-chat" -> ActiveCallState(
+                roomId = "room-design",
+                roomTitle = "Product Design",
+                callId = "demo-call-chat",
+                joinToken = "demo-join",
+                connectionState = FfiCallConnectionState.CONNECTED,
+                stageExpanded = true,
+                layoutMode = FfiCallLayoutMode.GRID,
+                demoElapsedSecsOverride = 318L,
+                isMicEnabled = true,
+                isCameraEnabled = false,
+                participants = callParticipants(includeScreenShare = false),
                 availableAudioRoutes = listOf(CallAudioRoute.Speaker, CallAudioRoute.Earpiece, CallAudioRoute.Bluetooth),
                 activeAudioRoute = CallAudioRoute.Speaker,
             )
@@ -1472,6 +1487,9 @@ object DemoFixtureFactory {
             showTabletActivityFeed = showTabletActivity,
             inspectorMode = inspectorMode,
             activeCall = activeCall,
+            isCallChatVisible = scene == "call-stage-share-chat" || scene == "call-stage-phone-chat",
+            callRoomTimeline = if (activeCall != null) timeline(activeCall.roomId) else emptyList(),
+            callRoomUnreadCount = if (scene == "call-stage-share") 2 else 0,
             incomingCall = incomingCall,
             isDemoMode = true,
         )

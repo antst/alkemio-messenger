@@ -3,7 +3,6 @@ package io.alkem.messenger.ui.call
 import android.content.Context
 import android.view.accessibility.AccessibilityManager
 import androidx.activity.compose.BackHandler
-import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.background
@@ -19,26 +18,33 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Text
+import androidx.compose.material3.VerticalDivider
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -52,6 +58,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.contentDescription
@@ -64,14 +71,17 @@ import androidx.compose.ui.viewinterop.AndroidView
 import io.alkem.messenger.core.ActiveCallState
 import io.alkem.messenger.core.IncomingCallRing
 import io.alkem.messenger.core.UserFacingError
+import io.alkem.messenger.core.displayBodyPlain
 import io.alkem.messenger.design.ClarityAvatar
 import io.alkem.messenger.design.ClarityColors
+import io.alkem.messenger.design.ClarityCountBadge
 import io.alkem.messenger.design.ClarityIcon
 import io.alkem.messenger.design.ClarityIconView
 import io.alkem.messenger.design.ClarityRadius
 import io.alkem.messenger.design.ClaritySpace
 import io.alkem.messenger.design.ClarityStrings
 import io.alkem.messenger.design.ClarityTheme
+import io.alkem.messenger.design.formatMessageTime
 import io.alkem.messenger.platform.CallAudioRoute
 import io.alkem.messenger.platform.CallContractHelpers
 import io.alkem.messenger.platform.CallParticipantSnapshot
@@ -79,6 +89,7 @@ import io.livekit.android.renderer.SurfaceViewRenderer
 import kotlinx.coroutines.delay
 import uniffi.alkemio_ffi.FfiCallConnectionState
 import uniffi.alkemio_ffi.FfiCallLayoutMode
+import uniffi.alkemio_ffi.FfiTimelineItem
 
 /**
  * Floating Incoming Call ring card (Accept / Video / Decline).
@@ -314,6 +325,16 @@ fun CallStageScreen(
     call: ActiveCallState,
     isDemoMode: Boolean,
     mediaPathCache: Map<String, String>,
+    isWideTablet: Boolean = false,
+    isCallChatVisible: Boolean = false,
+    callRoomTimeline: List<FfiTimelineItem> = emptyList(),
+    callRoomUnreadCount: Int = 0,
+    callChatComposerText: String = "",
+    isSendingCallChatMessage: Boolean = false,
+    myActorId: String? = null,
+    onToggleCallChat: () -> Unit = {},
+    onCallChatComposerTextChanged: (String) -> Unit = {},
+    onSendCallChatMessage: () -> Unit = {},
     onMinimize: () -> Unit,
     onToggleMic: () -> Unit,
     onToggleCamera: () -> Unit,
@@ -327,7 +348,13 @@ fun CallStageScreen(
     onDetachAndReleaseVideoRenderer: (participantId: String, isScreenShare: Boolean, renderer: Any) -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    BackHandler(onBack = onMinimize)
+    BackHandler(onBack = {
+        if (isCallChatVisible) {
+            onToggleCallChat()
+        } else {
+            onMinimize()
+        }
+    })
 
     val colors = ClarityTheme.colors
     val type = ClarityTheme.typography
@@ -345,6 +372,7 @@ fun CallStageScreen(
 
     val keepHudPinned = touchExplorationActive ||
         showAudioRouteSheet ||
+        isCallChatVisible ||
         isDemoMode ||
         call.connectionState != FfiCallConnectionState.CONNECTED
 
@@ -356,104 +384,140 @@ fun CallStageScreen(
     }
 
     val activeSharer = call.participants.firstOrNull { it.hasScreenShare }
+    val activeShareTitle = call.sharingSourceTitle
+        ?: activeSharer?.let { sharer ->
+            if (sharer.isLocal) {
+                "Your screen"
+            } else {
+                ClarityStrings.callsScreenShareTile.replace("{name}", sharer.displayName)
+            }
+        }
     val effectiveLayout = if (activeSharer != null && call.layoutMode == FfiCallLayoutMode.SHARE_FOCUS) {
         FfiCallLayoutMode.SHARE_FOCUS
     } else {
         call.layoutMode
     }
 
-    Box(
+    Row(
         modifier = modifier
             .fillMaxSize()
-            .background(colors.surfaceStage)
-            .pointerInput(Unit) {
-                detectTapGestures(
-                    onTap = {
-                        hudVisible = !hudVisible
-                        hudInteractionNonce += 1L
-                    },
-                )
-            },
+            .background(colors.surfaceStage),
     ) {
-        // Primary Call Stage Canvas (Grid or Share Focus)
-        Column(
+        Box(
             modifier = Modifier
-                .fillMaxSize()
-                .statusBarsPadding()
-                .navigationBarsPadding()
-                .padding(
-                    top = 72.dp,
-                    bottom = 104.dp,
-                    start = ClaritySpace.s12.dp,
-                    end = ClaritySpace.s12.dp,
-                ),
+                .weight(1f)
+                .fillMaxHeight()
+                .pointerInput(Unit) {
+                    detectTapGestures(
+                        onTap = {
+                            hudVisible = !hudVisible
+                            hudInteractionNonce += 1L
+                        },
+                    )
+                },
         ) {
-            if (effectiveLayout == FfiCallLayoutMode.SHARE_FOCUS && activeSharer != null) {
-                ScreenShareHeroCanvas(
-                    sharer = activeSharer,
-                    shareTitle = call.sharingSourceTitle ?: "${activeSharer.displayName}'s screen",
-                    isDemoMode = isDemoMode,
-                    onAttachVideoRenderer = onAttachVideoRenderer,
-                    onDetachVideoRenderer = onDetachVideoRenderer,
-                    onDetachAndReleaseVideoRenderer = onDetachAndReleaseVideoRenderer,
-                    modifier = Modifier
-                        .weight(1f)
-                        .fillMaxWidth(),
-                )
-                Spacer(Modifier.height(10.dp))
-                LazyRow(
-                    horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(108.dp),
-                ) {
-                    items(call.participants, key = { it.id }) { participant ->
-                        ParticipantStageTile(
-                            participant = participant,
-                            avatarPath = participant.avatarMxc?.let { mediaPathCache[it] },
-                            isDemoMode = isDemoMode,
-                            compact = true,
-                            onAttachVideoRenderer = onAttachVideoRenderer,
-                            onDetachVideoRenderer = onDetachVideoRenderer,
-                            onDetachAndReleaseVideoRenderer = onDetachAndReleaseVideoRenderer,
-                            modifier = Modifier
-                                .width(136.dp)
-                                .height(108.dp),
-                        )
+            // Primary Call Stage Canvas (Grid or Share Focus)
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .statusBarsPadding()
+                    .navigationBarsPadding()
+                    .padding(
+                        top = 72.dp,
+                        bottom = 104.dp,
+                        start = ClaritySpace.s12.dp,
+                        end = ClaritySpace.s12.dp,
+                    ),
+            ) {
+                if (effectiveLayout == FfiCallLayoutMode.SHARE_FOCUS && activeSharer != null) {
+                    ScreenShareHeroCanvas(
+                        sharer = activeSharer,
+                        shareTitle = activeShareTitle ?: "${activeSharer.displayName}'s screen",
+                        isDemoMode = isDemoMode,
+                        onAttachVideoRenderer = onAttachVideoRenderer,
+                        onDetachVideoRenderer = onDetachVideoRenderer,
+                        onDetachAndReleaseVideoRenderer = onDetachAndReleaseVideoRenderer,
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxWidth(),
+                    )
+                    Spacer(Modifier.height(10.dp))
+                    LazyRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(108.dp),
+                    ) {
+                        items(call.participants, key = { it.id }) { participant ->
+                            ParticipantStageTile(
+                                participant = participant,
+                                avatarPath = participant.avatarMxc?.let { mediaPathCache[it] },
+                                isDemoMode = isDemoMode,
+                                compact = true,
+                                onAttachVideoRenderer = onAttachVideoRenderer,
+                                onDetachVideoRenderer = onDetachVideoRenderer,
+                                onDetachAndReleaseVideoRenderer = onDetachAndReleaseVideoRenderer,
+                                modifier = Modifier
+                                    .width(136.dp)
+                                    .height(108.dp),
+                            )
+                        }
                     }
-                }
-            } else {
-                val columns = CallContractHelpers.computeCallGridColumns(
-                    participantCount = call.participants.size.coerceAtLeast(1),
-                    layoutMode = effectiveLayout,
-                )
-                LazyVerticalGrid(
-                    columns = GridCells.Fixed(columns),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp, Alignment.CenterVertically),
-                    contentPadding = PaddingValues(vertical = 4.dp),
-                    modifier = Modifier.fillMaxSize(),
-                ) {
-                    items(call.participants, key = { it.id }) { participant ->
-                        ParticipantStageTile(
-                            participant = participant,
-                            avatarPath = participant.avatarMxc?.let { mediaPathCache[it] },
-                            isDemoMode = isDemoMode,
-                            compact = false,
-                            onAttachVideoRenderer = onAttachVideoRenderer,
-                            onDetachVideoRenderer = onDetachVideoRenderer,
-                            onDetachAndReleaseVideoRenderer = onDetachAndReleaseVideoRenderer,
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .aspectRatio(if (columns == 1) 0.85f else 0.92f),
-                        )
+                } else {
+                    val columns = CallContractHelpers.computeCallGridColumns(
+                        participantCount = call.participants.size.coerceAtLeast(1),
+                        layoutMode = effectiveLayout,
+                    )
+                    LazyVerticalGrid(
+                        columns = GridCells.Fixed(columns),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp, Alignment.CenterVertically),
+                        contentPadding = PaddingValues(vertical = 4.dp),
+                        modifier = Modifier.fillMaxSize(),
+                    ) {
+                        // Never hide an active remote or local screen share when user manually selects Grid mode
+                        if (activeSharer != null) {
+                            item(
+                                key = "screen-share-tile-${activeSharer.id}",
+                                span = { GridItemSpan(maxLineSpan) },
+                            ) {
+                                ScreenShareHeroCanvas(
+                                    sharer = activeSharer,
+                                    shareTitle = activeShareTitle ?: "${activeSharer.displayName}'s screen",
+                                    isDemoMode = isDemoMode,
+                                    onAttachVideoRenderer = onAttachVideoRenderer,
+                                    onDetachVideoRenderer = onDetachVideoRenderer,
+                                    onDetachAndReleaseVideoRenderer = onDetachAndReleaseVideoRenderer,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .aspectRatio(16f / 9f)
+                                        .clickable {
+                                            hudInteractionNonce += 1L
+                                            onSetLayoutMode(FfiCallLayoutMode.SHARE_FOCUS)
+                                        },
+                                )
+                            }
+                        }
+                        items(call.participants, key = { it.id }) { participant ->
+                            ParticipantStageTile(
+                                participant = participant,
+                                avatarPath = participant.avatarMxc?.let { mediaPathCache[it] },
+                                isDemoMode = isDemoMode,
+                                compact = false,
+                                onAttachVideoRenderer = onAttachVideoRenderer,
+                                onDetachVideoRenderer = onDetachVideoRenderer,
+                                onDetachAndReleaseVideoRenderer = onDetachAndReleaseVideoRenderer,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .aspectRatio(if (columns == 1) 0.85f else 0.92f),
+                            )
+                        }
                     }
                 }
             }
-        }
 
         // Top Translucent HUD Bar
-        AnimatedVisibility(
+        androidx.compose.animation.AnimatedVisibility(
             visible = hudVisible || keepHudPinned,
             enter = fadeIn(),
             exit = fadeOut(),
@@ -530,11 +594,47 @@ fun CallStageScreen(
                             .padding(horizontal = 12.dp, vertical = 8.dp),
                     )
                 }
+
+                // In-call Chat toggle button (opens right column on tablets, modal sheet on phones)
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    modifier = Modifier
+                        .clip(CircleShape)
+                        .background(if (isCallChatVisible) colors.accent else Color.White.copy(alpha = 0.14f))
+                        .clickable {
+                            hudInteractionNonce += 1L
+                            onToggleCallChat()
+                        }
+                        .semantics {
+                            contentDescription = if (isCallChatVisible) {
+                                ClarityStrings.callsHideChat
+                            } else {
+                                ClarityStrings.callsShowChat
+                            }
+                            selected = isCallChatVisible
+                        }
+                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                ) {
+                    ClarityIconView(
+                        icon = ClarityIcon.CallChat,
+                        size = 15.dp,
+                        tint = if (isCallChatVisible) colors.textOnAccent else Color.White,
+                    )
+                    Text(
+                        text = ClarityStrings.callsChat,
+                        style = type.caption.copy(fontWeight = FontWeight.SemiBold),
+                        color = if (isCallChatVisible) colors.textOnAccent else Color.White,
+                    )
+                    if (!isCallChatVisible && callRoomUnreadCount > 0) {
+                        ClarityCountBadge(count = callRoomUnreadCount)
+                    }
+                }
             }
         }
 
         // Bottom Translucent Control Dock
-        AnimatedVisibility(
+        androidx.compose.animation.AnimatedVisibility(
             visible = hudVisible || keepHudPinned,
             enter = fadeIn(),
             exit = fadeOut(),
@@ -630,6 +730,53 @@ fun CallStageScreen(
                 }
             }
         }
+        }
+
+        // Tablet (>= 600dp): docked live in-call chat column alongside Call Stage (zero reconnect)
+        if (isWideTablet && isCallChatVisible) {
+            VerticalDivider(color = colors.separator)
+            CallInCallChatPane(
+                roomTitle = call.roomTitle,
+                messages = callRoomTimeline,
+                composerText = callChatComposerText,
+                isSending = isSendingCallChatMessage,
+                myActorId = myActorId,
+                mediaPathCache = mediaPathCache,
+                onClose = onToggleCallChat,
+                onComposerTextChanged = onCallChatComposerTextChanged,
+                onSendMessage = onSendCallChatMessage,
+                modifier = Modifier
+                    .width(340.dp)
+                    .fillMaxHeight()
+                    .background(colors.surfaceSidebar)
+                    .statusBarsPadding()
+                    .navigationBarsPadding(),
+            )
+        }
+    }
+
+    // Phone (< 600dp): modal sheet over Call Stage with live timeline + IME-aware composer
+    if (!isWideTablet && isCallChatVisible) {
+        ModalBottomSheet(
+            onDismissRequest = onToggleCallChat,
+            sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+            containerColor = colors.surfaceOverlay,
+        ) {
+            CallInCallChatPane(
+                roomTitle = call.roomTitle,
+                messages = callRoomTimeline,
+                composerText = callChatComposerText,
+                isSending = isSendingCallChatMessage,
+                myActorId = myActorId,
+                mediaPathCache = mediaPathCache,
+                onClose = onToggleCallChat,
+                onComposerTextChanged = onCallChatComposerTextChanged,
+                onSendMessage = onSendCallChatMessage,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(520.dp),
+            )
+        }
     }
 
     if (showAudioRouteSheet) {
@@ -691,6 +838,207 @@ fun CallStageScreen(
                         HorizontalDivider(color = colors.separator)
                     }
                 }
+            }
+        }
+    }
+}
+
+@Composable
+private fun CallInCallChatPane(
+    roomTitle: String,
+    messages: List<FfiTimelineItem>,
+    composerText: String,
+    isSending: Boolean,
+    myActorId: String?,
+    mediaPathCache: Map<String, String>,
+    onClose: () -> Unit,
+    onComposerTextChanged: (String) -> Unit,
+    onSendMessage: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val colors = ClarityTheme.colors
+    val type = ClarityTheme.typography
+    val listState = rememberLazyListState()
+
+    LaunchedEffect(messages.size) {
+        if (messages.isNotEmpty()) {
+            listState.scrollToItem(messages.lastIndex)
+        }
+    }
+
+    Column(modifier = modifier) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = ClaritySpace.s16.dp, vertical = 12.dp),
+        ) {
+            ClarityIconView(
+                icon = ClarityIcon.CallChat,
+                size = 18.dp,
+                tint = colors.accent,
+            )
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = ClarityStrings.callsChat,
+                    style = type.rowTitle,
+                    color = colors.textPrimary,
+                    maxLines = 1,
+                )
+                Text(
+                    text = roomTitle,
+                    style = type.caption,
+                    color = colors.textSecondary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            Box(
+                contentAlignment = Alignment.Center,
+                modifier = Modifier
+                    .size(34.dp)
+                    .clip(CircleShape)
+                    .background(colors.surfaceRaised)
+                    .clickable(onClick = onClose)
+                    .semantics { contentDescription = ClarityStrings.callsHideChat },
+            ) {
+                ClarityIconView(
+                    icon = ClarityIcon.ActionClose,
+                    size = 16.dp,
+                    tint = colors.textSecondary,
+                )
+            }
+        }
+
+        HorizontalDivider(color = colors.separator)
+
+        if (messages.isEmpty()) {
+            Box(
+                contentAlignment = Alignment.Center,
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth()
+                    .padding(ClaritySpace.s20.dp),
+            ) {
+                Text(
+                    text = ClarityStrings.timelineSayHello,
+                    style = type.secondary,
+                    color = colors.textSecondary,
+                )
+            }
+        } else {
+            LazyColumn(
+                state = listState,
+                contentPadding = PaddingValues(ClaritySpace.s12.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth(),
+            ) {
+                items(messages, key = { it.id }) { msg ->
+                    val isOwn = myActorId != null && msg.senderId == myActorId
+                    val rowBg = if (isOwn) colors.surfaceOwn else Color.Transparent
+                    Row(
+                        verticalAlignment = Alignment.Top,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(ClarityRadius.r10.dp))
+                            .background(rowBg)
+                            .padding(horizontal = 8.dp, vertical = 6.dp),
+                    ) {
+                        ClarityAvatar(
+                            monogram = msg.senderAvatarMonogram,
+                            colorIndex = msg.senderAvatarColorIndex,
+                            size = 28.dp,
+                            localImagePath = msg.senderAvatarMxc?.let { mediaPathCache[it] },
+                            presenceBorderColor = if (isOwn) colors.surfaceOwn else colors.surfaceSidebar,
+                        )
+                        Column(
+                            verticalArrangement = Arrangement.spacedBy(2.dp),
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                Text(
+                                    text = msg.senderName?.takeIf { it.isNotBlank() } ?: ClarityStrings.headerUnknownPerson,
+                                    style = type.caption.copy(fontWeight = FontWeight.SemiBold),
+                                    color = if (isOwn) colors.accent else colors.textPrimary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f, fill = false),
+                                )
+                                Text(
+                                    text = formatMessageTime(msg.timestampMs),
+                                    style = type.badge,
+                                    color = colors.textSecondary,
+                                )
+                            }
+                            Text(
+                                text = msg.displayBodyPlain(),
+                                style = type.bodySmall,
+                                color = colors.textPrimary,
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        HorizontalDivider(color = colors.separator)
+
+        Row(
+            verticalAlignment = Alignment.Bottom,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .imePadding()
+                .padding(12.dp),
+        ) {
+            Box(
+                modifier = Modifier
+                    .weight(1f)
+                    .clip(RoundedCornerShape(ClarityRadius.r20.dp))
+                    .background(colors.surfaceRaised)
+                    .border(1.dp, colors.separator, RoundedCornerShape(ClarityRadius.r20.dp))
+                    .padding(horizontal = 12.dp, vertical = 9.dp),
+            ) {
+                if (composerText.isEmpty()) {
+                    Text(
+                        text = ClarityStrings.composerPlaceholderChat.replace("{name}", roomTitle),
+                        style = type.bodySmall,
+                        color = colors.textSecondary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                BasicTextField(
+                    value = composerText,
+                    onValueChange = onComposerTextChanged,
+                    maxLines = 4,
+                    textStyle = type.bodySmall.copy(color = colors.textPrimary),
+                    cursorBrush = SolidColor(colors.accent),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+            val canSend = composerText.isNotBlank() && !isSending
+            Box(
+                contentAlignment = Alignment.Center,
+                modifier = Modifier
+                    .size(40.dp)
+                    .clip(CircleShape)
+                    .background(if (canSend) colors.accent else colors.surfaceRaised)
+                    .clickable(enabled = canSend, onClick = onSendMessage),
+            ) {
+                ClarityIconView(
+                    icon = ClarityIcon.ComposerSend,
+                    size = 16.dp,
+                    tint = if (canSend) colors.textOnAccent else colors.textTertiary,
+                    contentDescription = ClarityStrings.a11ySendMessage,
+                )
             }
         }
     }

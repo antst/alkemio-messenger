@@ -21,6 +21,7 @@ import io.livekit.android.room.track.LocalVideoTrack
 import io.livekit.android.room.track.Track
 import io.livekit.android.room.track.VideoTrack
 import io.livekit.android.room.track.screencapture.ScreenCaptureParams
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -39,12 +40,13 @@ import java.util.concurrent.atomic.AtomicLong
  */
 class LiveKitCallTransport(
     private val appContext: Context,
+    audioDispatcher: CoroutineDispatcher = Dispatchers.IO,
 ) : CallTransport {
     override val supportsLiveCalls: Boolean = true
 
     private sealed interface AudioRouteOp {
-        data class ConfigureInitial(val epoch: Long, val preferSpeaker: Boolean) : AudioRouteOp
-        data class SelectRoute(val epoch: Long, val route: CallAudioRoute) : AudioRouteOp
+        data class ConfigureInitial(val epoch: Long, val seq: Long, val preferSpeaker: Boolean) : AudioRouteOp
+        data class SelectRoute(val epoch: Long, val seq: Long, val route: CallAudioRoute) : AudioRouteOp
         data class ReconcileDevices(val epoch: Long) : AudioRouteOp
         data object ReleaseFocus : AudioRouteOp
     }
@@ -54,15 +56,16 @@ class LiveKitCallTransport(
     override val events: SharedFlow<CallTransportEvent> = _events.asSharedFlow()
 
     private val audioSessionEpoch = AtomicLong(0L)
+    private val routeSelectionSeq = AtomicLong(0L)
     private val audioRouteOps = Channel<AudioRouteOp>(Channel.UNLIMITED)
 
     private var room: Room? = null
     private var eventCollectorJob: Job? = null
     private var audioFocusRequest: AudioFocusRequest? = null
     private var audioDeviceCallback: AudioDeviceCallback? = null
-    @Volatile
+    // Solely mutated inside the serialized audio worker (`processAudioRouteOp`) to prevent
+    // main-thread vs IO-worker races during initial route configuration or rapid taps.
     private var activeAudioRoute: CallAudioRoute = CallAudioRoute.Speaker
-    @Volatile
     private var userPinnedAudioRoute: CallAudioRoute? = null
     @Volatile
     private var lastKnownAvailableRoutes: List<CallAudioRoute> = listOf(
@@ -77,7 +80,7 @@ class LiveKitCallTransport(
     private val attachedTracks = java.util.IdentityHashMap<SurfaceViewRenderer, VideoTrack>()
 
     init {
-        scope.launch(Dispatchers.IO) {
+        scope.launch(audioDispatcher) {
             for (op in audioRouteOps) {
                 processAudioRouteOp(op)
             }
@@ -92,10 +95,15 @@ class LiveKitCallTransport(
     ) {
         disconnect()
         isFrontCamera = true
-        userPinnedAudioRoute = null
         val epoch = audioSessionEpoch.incrementAndGet()
-        activeAudioRoute = if (enableCamera) CallAudioRoute.Speaker else CallAudioRoute.Earpiece
-        audioRouteOps.trySend(AudioRouteOp.ConfigureInitial(epoch = epoch, preferSpeaker = enableCamera))
+        val seq = routeSelectionSeq.incrementAndGet()
+        audioRouteOps.trySend(
+            AudioRouteOp.ConfigureInitial(
+                epoch = epoch,
+                seq = seq,
+                preferSpeaker = enableCamera,
+            ),
+        )
         registerAudioDeviceCallback()
 
         val lkRoom = withContext(Dispatchers.Main) {
@@ -200,8 +208,8 @@ class LiveKitCallTransport(
     }
 
     override fun selectAudioRoute(route: CallAudioRoute) {
-        activeAudioRoute = route
-        userPinnedAudioRoute = route
+        val epoch = audioSessionEpoch.get()
+        val seq = routeSelectionSeq.incrementAndGet()
         // Optimistically update the UI immediately so Bluetooth/BLE routing never stalls the main thread.
         val optimisticAvailable = if (route in lastKnownAvailableRoutes) {
             lastKnownAvailableRoutes
@@ -214,7 +222,7 @@ class LiveKitCallTransport(
                 active = route,
             ),
         )
-        audioRouteOps.trySend(AudioRouteOp.SelectRoute(epoch = audioSessionEpoch.get(), route = route))
+        audioRouteOps.trySend(AudioRouteOp.SelectRoute(epoch = epoch, seq = seq, route = route))
     }
 
     override fun attachVideoRenderer(participantId: String, isScreenShare: Boolean, renderer: Any) {
@@ -246,8 +254,8 @@ class LiveKitCallTransport(
         eventCollectorJob?.cancel()
         eventCollectorJob = null
         audioSessionEpoch.incrementAndGet()
+        routeSelectionSeq.incrementAndGet()
         isFrontCamera = true
-        userPinnedAudioRoute = null
         unregisterAudioDeviceCallback()
         val current = room
         room = null
@@ -262,6 +270,10 @@ class LiveKitCallTransport(
             runCatching { current.release() }
         }
         audioRouteOps.trySend(AudioRouteOp.ReleaseFocus)
+    }
+
+    internal fun closeAudioWorkerForTest() {
+        audioRouteOps.close()
     }
 
     private fun rebindAllRenderers(lkRoom: Room) {
@@ -369,10 +381,13 @@ class LiveKitCallTransport(
             is AudioRouteOp.ConfigureInitial -> {
                 if (audioSessionEpoch.get() != op.epoch) return
                 requestCallAudioFocus(audioManager)
+                userPinnedAudioRoute = null
                 val available = discoverAvailableAudioRoutes(audioManager)
                 lastKnownAvailableRoutes = available
                 if (audioSessionEpoch.get() != op.epoch) return
-                val preferred = userPinnedAudioRoute?.takeIf { it in available } ?: when {
+                // If user already tapped a route while initial setup was queued, let SelectRoute apply it.
+                if (routeSelectionSeq.get() != op.seq) return
+                val preferred = when {
                     available.contains(CallAudioRoute.Bluetooth) -> CallAudioRoute.Bluetooth
                     available.contains(CallAudioRoute.WiredHeadset) -> CallAudioRoute.WiredHeadset
                     op.preferSpeaker -> CallAudioRoute.Speaker
@@ -380,19 +395,24 @@ class LiveKitCallTransport(
                 }
                 activeAudioRoute = preferred
                 applyAudioRoute(audioManager, preferred)
-                _events.tryEmit(CallTransportEvent.AudioRoutesChanged(available = available, active = preferred))
+                if (audioSessionEpoch.get() == op.epoch && routeSelectionSeq.get() == op.seq) {
+                    _events.tryEmit(CallTransportEvent.AudioRoutesChanged(available = available, active = preferred))
+                }
             }
             is AudioRouteOp.SelectRoute -> {
-                if (audioSessionEpoch.get() != op.epoch || activeAudioRoute != op.route) return
+                if (audioSessionEpoch.get() != op.epoch || routeSelectionSeq.get() != op.seq) return
                 val available = discoverAvailableAudioRoutes(audioManager)
                 lastKnownAvailableRoutes = available
-                if (audioSessionEpoch.get() != op.epoch || activeAudioRoute != op.route) return
+                if (audioSessionEpoch.get() != op.epoch || routeSelectionSeq.get() != op.seq) return
                 if (op.route !in available) {
+                    userPinnedAudioRoute = null
                     reconcileAndEmitAudioRoute(audioManager, op.epoch)
                     return
                 }
+                userPinnedAudioRoute = op.route
+                activeAudioRoute = op.route
                 applyAudioRoute(audioManager, op.route)
-                if (audioSessionEpoch.get() == op.epoch && activeAudioRoute == op.route) {
+                if (audioSessionEpoch.get() == op.epoch && routeSelectionSeq.get() == op.seq) {
                     _events.tryEmit(
                         CallTransportEvent.AudioRoutesChanged(
                             available = available,
@@ -406,6 +426,8 @@ class LiveKitCallTransport(
                 reconcileAndEmitAudioRoute(audioManager, op.epoch)
             }
             AudioRouteOp.ReleaseFocus -> {
+                userPinnedAudioRoute = null
+                activeAudioRoute = CallAudioRoute.Speaker
                 releaseCallAudioFocus(audioManager)
             }
         }

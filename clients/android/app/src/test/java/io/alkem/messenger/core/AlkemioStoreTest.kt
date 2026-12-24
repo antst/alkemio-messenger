@@ -133,6 +133,7 @@ class AlkemioStoreTest {
         var reorderedIds: List<String>? = null
         val requestedFilters: MutableList<FfiChatFilter> = mutableListOf()
         val sentMentionActorIds: MutableList<List<String>> = mutableListOf()
+        val sentTextMessages: MutableList<Pair<String, String>> = mutableListOf()
         var failNextSendText: Boolean = false
         var sendTextGate: CompletableDeferred<Unit>? = null
         var sendTextCalls: Int = 0
@@ -267,6 +268,7 @@ class AlkemioStoreTest {
                 throw FfiException.Network("offline")
             }
             sentMentionActorIds.add(mentionUserIds)
+            sentTextMessages.add(roomUuid to plain)
             return FfiOutboxReceipt("txn-1", "ev-1")
         }
         override suspend fun sendMediaFile(req: FfiSendMediaRequest): FfiOutboxReceipt = FfiOutboxReceipt("txn-m", "ev-m")
@@ -3860,4 +3862,407 @@ class AlkemioStoreTest {
         advanceUntilIdle()
         assertEquals("/tmp/full-res.jpg", store.uiState.value.mediaPathCache[mxc])
     }
+
+    @Test
+    fun remoteScreenShareReconcilesLayoutOnStartPresenterSwitchManualOverrideAndStop() = runTest(testDispatcher) {
+        val gateway = FakeGateway(restoreResult = true)
+        val transportEvents = MutableSharedFlow<CallTransportEvent>(extraBufferCapacity = 32)
+        val transport = object : CallTransport {
+            override val supportsLiveCalls: Boolean = true
+            override val events: SharedFlow<CallTransportEvent> = transportEvents.asSharedFlow()
+            override suspend fun connect(livekitUrl: String, jwt: String, enableMic: Boolean, enableCamera: Boolean) {
+                transportEvents.tryEmit(CallTransportEvent.Connected)
+            }
+            override suspend fun setMicEnabled(enabled: Boolean) {}
+            override suspend fun setCameraEnabled(enabled: Boolean) {}
+            override suspend fun flipCamera() {}
+            override suspend fun startScreenShare(mediaProjectionPermissionResultData: android.content.Intent) {}
+            override suspend fun stopScreenShare() {}
+            override fun selectAudioRoute(route: CallAudioRoute) {}
+            override fun attachVideoRenderer(participantId: String, isScreenShare: Boolean, renderer: Any) {}
+            override fun detachVideoRenderer(participantId: String, isScreenShare: Boolean, renderer: Any) {}
+            override fun detachAndReleaseVideoRenderer(participantId: String, isScreenShare: Boolean, renderer: Any) {}
+            override suspend fun disconnect() {}
+        }
+        val store = AlkemioStore(
+            dataDir = "/tmp/test-data",
+            secureStore = FakeSecureStore(),
+            oauthAuthorizer = FakeOAuthAuthorizer(),
+            localPrefs = InMemoryLocalPreferencesStore(),
+            clientFactory = { _, _ -> gateway },
+            callTransport = transport,
+            ioDispatcher = testDispatcher,
+            appShutdownScope = this,
+        )
+        store.bootstrap()
+        advanceUntilIdle()
+        store.startOrJoinCall("room-design", withVideo = false)
+        advanceUntilIdle()
+        assertEquals(FfiCallLayoutMode.GRID, store.uiState.value.activeCall?.layoutMode)
+
+        val local = CallParticipantSnapshot("demo-elena", "Elena Vance", isLocal = true)
+        val marcus = CallParticipantSnapshot("demo-marcus", "Marcus Chen", isLocal = false)
+        val sofia = CallParticipantSnapshot("demo-sofia", "Sofia Lind", isLocal = false)
+
+        // 1. Remote participant starts sharing -> auto-switches to SHARE_FOCUS
+        transportEvents.emit(
+            CallTransportEvent.ParticipantsChanged(
+                listOf(local, marcus.copy(hasScreenShare = true), sofia),
+            ),
+        )
+        advanceUntilIdle()
+        assertEquals(FfiCallLayoutMode.SHARE_FOCUS, store.uiState.value.activeCall?.layoutMode)
+        assertEquals("Marcus Chen's screen", store.uiState.value.activeCall?.sharingSourceTitle)
+
+        // 2. User manually selects GRID -> subsequent updates from the SAME presenter honor GRID
+        store.setCallLayoutMode(FfiCallLayoutMode.GRID)
+        transportEvents.emit(
+            CallTransportEvent.ParticipantsChanged(
+                listOf(local.copy(isSpeaking = true), marcus.copy(hasScreenShare = true), sofia),
+            ),
+        )
+        advanceUntilIdle()
+        assertEquals(FfiCallLayoutMode.GRID, store.uiState.value.activeCall?.layoutMode)
+        assertEquals("Marcus Chen's screen", store.uiState.value.activeCall?.sharingSourceTitle)
+
+        // 3. Different remote presenter starts sharing -> auto-switches back to SHARE_FOCUS
+        transportEvents.emit(
+            CallTransportEvent.ParticipantsChanged(
+                listOf(local, marcus, sofia.copy(hasScreenShare = true)),
+            ),
+        )
+        advanceUntilIdle()
+        assertEquals(FfiCallLayoutMode.SHARE_FOCUS, store.uiState.value.activeCall?.layoutMode)
+        assertEquals("Sofia Lind's screen", store.uiState.value.activeCall?.sharingSourceTitle)
+
+        // 4. Sharing stops -> restores pre-share GRID layout and clears sharingSourceTitle
+        transportEvents.emit(
+            CallTransportEvent.ParticipantsChanged(listOf(local, marcus, sofia)),
+        )
+        advanceUntilIdle()
+        assertEquals(FfiCallLayoutMode.GRID, store.uiState.value.activeCall?.layoutMode)
+        assertNull(store.uiState.value.activeCall?.sharingSourceTitle)
+    }
+
+    @Test
+    fun inCallChatHydratesIndependentlyTracksUnreadAndSendsToCallRoom() = runTest(testDispatcher) {
+        val designTimeline = DemoFixtureFactory.timeline("room-design").toMutableList()
+        val sofiaTimeline = DemoFixtureFactory.timeline("room-sofia").toMutableList()
+        val gateway = FakeGateway(restoreResult = true).apply {
+            cachedTimelineOverride = { roomUuid, _ ->
+                if (roomUuid == "room-design") designTimeline.toList() else sofiaTimeline.toList()
+            }
+            fetchRoomHistoryOverride = { roomUuid, _ ->
+                val list = if (roomUuid == "room-design") designTimeline.toList() else sofiaTimeline.toList()
+                FfiTimelinePage(list, null, emptyList())
+            }
+        }
+        val store = AlkemioStore(
+            dataDir = "/tmp/test-data",
+            secureStore = FakeSecureStore(),
+            oauthAuthorizer = FakeOAuthAuthorizer(),
+            localPrefs = InMemoryLocalPreferencesStore(),
+            clientFactory = { _, _ -> gateway },
+            ioDispatcher = testDispatcher,
+            appShutdownScope = this,
+        )
+        store.bootstrap()
+        advanceUntilIdle()
+
+        // Join call in room-design, then browse a completely different room (room-sofia)
+        store.startOrJoinCall("room-design", withVideo = false)
+        advanceUntilIdle()
+        store.selectRoom("room-sofia")
+        advanceUntilIdle()
+        assertEquals("room-sofia", store.uiState.value.selectedRoomId)
+        assertFalse(store.uiState.value.isCallChatVisible)
+        assertEquals(designTimeline.size, store.uiState.value.callRoomTimeline.size)
+        assertEquals(0, store.uiState.value.callRoomUnreadCount)
+
+        // Incoming message in call room while call chat is closed increments callRoomUnreadCount
+        val incoming = designTimeline.first().copy(
+            id = "call-live-1",
+            roomId = "room-design",
+            senderId = "demo-marcus",
+            senderName = "Marcus Chen",
+            bodyPlain = "Sharing the roadmap now",
+        )
+        designTimeline.add(incoming)
+        gateway.listener!!.onEvent(FfiCoreEvent.TimelineUpdated("room-design"))
+        advanceUntilIdle()
+        assertEquals(1, store.uiState.value.callRoomUnreadCount)
+        assertEquals("call-live-1", store.uiState.value.callRoomTimeline.last().id)
+
+        // Opening call chat clears unread count and fetches history for call room
+        store.toggleCallChat()
+        advanceUntilIdle()
+        assertTrue(store.uiState.value.isCallChatVisible)
+        assertEquals(0, store.uiState.value.callRoomUnreadCount)
+
+        // Sending in call chat routes strictly to call.roomId ("room-design"), NOT selectedRoomId ("room-sofia")
+        store.sendCallRoomMessage("Looks great!")
+        advanceUntilIdle()
+        assertEquals(listOf("room-design" to "Looks great!"), gateway.sentTextMessages)
+
+        // Leaving call resets call chat visibility, timeline, and unread count
+        store.leaveActiveCall()
+        advanceUntilIdle()
+        assertFalse(store.uiState.value.isCallChatVisible)
+        assertTrue(store.uiState.value.callRoomTimeline.isEmpty())
+        assertEquals(0, store.uiState.value.callRoomUnreadCount)
+    }
+
+    @Test
+    fun pendingAttachRoomIdSurvivesViewModelScopeAndRejectsWrongRoom() = runTest(testDispatcher) {
+        val gateway = FakeGateway(restoreResult = true)
+        val store = AlkemioStore(
+            dataDir = "/tmp/test-data",
+            secureStore = FakeSecureStore(),
+            oauthAuthorizer = FakeOAuthAuthorizer(),
+            localPrefs = InMemoryLocalPreferencesStore(),
+            clientFactory = { _, _ -> gateway },
+            ioDispatcher = testDispatcher,
+            appShutdownScope = this,
+        )
+        store.bootstrap()
+        advanceUntilIdle()
+        store.selectRoom("room-design")
+        advanceUntilIdle()
+
+        // Capture on AlkemioStore (survives Activity/layout-class recreation across 600dp rotation)
+        assertEquals("room-design", store.capturePendingAttachRoomId())
+        val targetRoomId = store.consumePendingAttachRoomId()
+        assertEquals("room-design", targetRoomId)
+        assertNull(store.consumePendingAttachRoomId())
+
+        val stagedDir = File(createTempDirectory("attach-room-test").toFile(), "staged_uploads").apply { mkdirs() }
+        val goodFile = File(stagedDir, "clip.mov").apply { writeBytes(byteArrayOf(1, 2, 3)) }
+        assertTrue(
+            store.stagePickedFileForRoom(
+                targetRoomId,
+                PickedLocalFile(goodFile, "clip.mov", "video/quicktime", 3L),
+            ),
+        )
+        assertEquals(1, store.uiState.value.stagedAttachments.size)
+
+        // Switching rooms rejects stale targetRoomId and deletes owned temp upload file
+        val staleFile = File(stagedDir, "stale.png").apply { writeBytes(byteArrayOf(4, 5, 6)) }
+        store.selectRoom("room-sofia")
+        advanceUntilIdle()
+        assertFalse(
+            store.stagePickedFileForRoom(
+                "room-design",
+                PickedLocalFile(staleFile, "stale.png", "image/png", 3L),
+            ),
+        )
+        advanceUntilIdle()
+        assertTrue(store.uiState.value.stagedAttachments.isEmpty())
+        assertFalse("Temp upload for wrong room must be deleted", staleFile.exists())
+    }
+
+    @Test
+    fun inCallChatPreservesComposerOnSendFailureCountsUnreadAcrossOutboxAndClearsOnJoinFailure() =
+        runTest(testDispatcher) {
+            val designTimeline = DemoFixtureFactory.timeline("room-design").toMutableList()
+            var failNextJoin = false
+            val baseGateway = FakeGateway(restoreResult = true).apply {
+                cachedTimelineOverride = { _, _ -> designTimeline.toList() }
+                fetchRoomHistoryOverride = { _, _ -> FfiTimelinePage(designTimeline.toList(), null, emptyList()) }
+            }
+            val liveGateway = object : AlkemioClientGateway by baseGateway {
+                override suspend fun joinCall(roomUuid: String, callId: String): FfiLiveKitJoin {
+                    if (failNextJoin) {
+                        failNextJoin = false
+                        throw FfiException.Network("join failed")
+                    }
+                    return baseGateway.joinCall(roomUuid, callId)
+                }
+            }
+            val store = AlkemioStore(
+                dataDir = "/tmp/test-data",
+                secureStore = FakeSecureStore(),
+                oauthAuthorizer = FakeOAuthAuthorizer(),
+                localPrefs = InMemoryLocalPreferencesStore(),
+                clientFactory = { _, _ -> liveGateway },
+                ioDispatcher = testDispatcher,
+                appShutdownScope = this,
+            )
+            store.bootstrap()
+            advanceUntilIdle()
+            store.startOrJoinCall("room-design", withVideo = false)
+            advanceUntilIdle()
+
+            // Opus #3: TimelineUpdated followed immediately by OutboxUpdated must NOT drop unread count
+            designTimeline.add(
+                designTimeline.first().copy(
+                    id = "call-race-1",
+                    roomId = "room-design",
+                    senderId = "demo-marcus",
+                    bodyPlain = "Message before outbox refresh",
+                ),
+            )
+            baseGateway.listener!!.onEvent(FfiCoreEvent.TimelineUpdated("room-design"))
+            baseGateway.listener!!.onEvent(FfiCoreEvent.OutboxUpdated("room-design"))
+            advanceUntilIdle()
+            assertEquals(1, store.uiState.value.callRoomUnreadCount)
+
+            // Opus #5: Failed sendCallRoomMessage preserves typed composer text; retry clears it
+            store.toggleCallChat()
+            advanceUntilIdle()
+            store.updateCallChatComposerText("Do not lose this message")
+            baseGateway.failNextSendText = true
+            store.sendCallRoomMessage()
+            advanceUntilIdle()
+            assertEquals("Do not lose this message", store.uiState.value.callChatComposerText)
+            assertNotNull(store.uiState.value.errorBanner)
+
+            store.sendCallRoomMessage()
+            advanceUntilIdle()
+            assertEquals("", store.uiState.value.callChatComposerText)
+
+            // Opus #4: Join failure clears activeCall, call chat visibility, timeline, unread, and composer text
+            store.leaveActiveCall()
+            advanceUntilIdle()
+            failNextJoin = true
+            store.startOrJoinCall("room-design", withVideo = false)
+            // Toggle chat open while CONNECTING before joinCall fails
+            store.setCallChatVisible(true)
+            store.updateCallChatComposerText("Draft before failure")
+            advanceUntilIdle()
+
+            assertNull(store.uiState.value.activeCall)
+            assertFalse(store.uiState.value.isCallChatVisible)
+            assertTrue(store.uiState.value.callRoomTimeline.isEmpty())
+            assertEquals(0, store.uiState.value.callRoomUnreadCount)
+            assertEquals("", store.uiState.value.callChatComposerText)
+        }
+
+    @Test
+    fun inCallChatHistoryBackfillDoesNotInflateUnreadOnlyNewTailMessagesCount() = runTest(testDispatcher) {
+        val template = DemoFixtureFactory.timeline("room-design").first()
+        val baselineMsg = template.copy(
+            id = "msg-baseline",
+            roomId = "room-design",
+            senderId = "demo-marcus",
+            timestampMs = 10_000L,
+            sendState = uniffi.alkemio_ffi.FfiSendState.SENT,
+        )
+        val roomTimeline = mutableListOf(baselineMsg)
+        val gateway = FakeGateway(restoreResult = true).apply {
+            cachedTimelineOverride = { _, _ -> roomTimeline.toList() }
+            fetchRoomHistoryOverride = { _, _ -> FfiTimelinePage(roomTimeline.toList(), null, emptyList()) }
+        }
+        val store = AlkemioStore(
+            dataDir = "/tmp/test-data",
+            secureStore = FakeSecureStore(),
+            oauthAuthorizer = FakeOAuthAuthorizer(),
+            localPrefs = InMemoryLocalPreferencesStore(),
+            clientFactory = { _, _ -> gateway },
+            ioDispatcher = testDispatcher,
+            appShutdownScope = this,
+        )
+        store.bootstrap()
+        advanceUntilIdle()
+        store.startOrJoinCall("room-design", withVideo = false)
+        advanceUntilIdle()
+        assertEquals(1, store.uiState.value.callRoomTimeline.size)
+        assertEquals(0, store.uiState.value.callRoomUnreadCount)
+
+        // Backfill 5 older history messages BEFORE the baseline message -> unread MUST stay 0!
+        val olderBackfill = (1..5).map { idx ->
+            template.copy(
+                id = "msg-older-$idx",
+                roomId = "room-design",
+                senderId = "demo-sofia",
+                timestampMs = 5_000L + idx * 100L,
+                sendState = uniffi.alkemio_ffi.FfiSendState.SENT,
+            )
+        }
+        roomTimeline.addAll(0, olderBackfill)
+        gateway.listener!!.onEvent(FfiCoreEvent.TimelineUpdated("room-design"))
+        advanceUntilIdle()
+        assertEquals(6, store.uiState.value.callRoomTimeline.size)
+        assertEquals(0, store.uiState.value.callRoomUnreadCount)
+
+        // 1 new live SENT message arrives AFTER the baseline message -> unread becomes 1
+        roomTimeline.add(
+            template.copy(
+                id = "msg-live-tail",
+                roomId = "room-design",
+                senderId = "demo-marcus",
+                timestampMs = 11_000L,
+                sendState = uniffi.alkemio_ffi.FfiSendState.SENT,
+            ),
+        )
+        gateway.listener!!.onEvent(FfiCoreEvent.TimelineUpdated("room-design"))
+        advanceUntilIdle()
+        assertEquals(1, store.uiState.value.callRoomUnreadCount)
+
+        // Repeated snapshot with no newer message keeps unread strictly at 1
+        gateway.listener!!.onEvent(FfiCoreEvent.TimelineUpdated("room-design"))
+        advanceUntilIdle()
+        assertEquals(1, store.uiState.value.callRoomUnreadCount)
+    }
+
+    @Test
+    fun inCallChatSendWhileConnectingClearsSendingStateAfterJoinCompletesAndEmptyBaselineIgnoresOlderBackfill() =
+        runTest(testDispatcher) {
+            val template = DemoFixtureFactory.timeline("room-design").first()
+            val roomTimeline = mutableListOf<FfiTimelineItem>()
+            val joinGate = CompletableDeferred<Unit>()
+            val sendGate = CompletableDeferred<Unit>()
+            val gateway = FakeGateway(restoreResult = true).apply {
+                cachedTimelineOverride = { _, _ -> roomTimeline.toList() }
+                fetchRoomHistoryOverride = { _, _ -> FfiTimelinePage(roomTimeline.toList(), null, emptyList()) }
+                joinCallGate = joinGate
+                sendTextGate = sendGate
+            }
+            val store = AlkemioStore(
+                dataDir = "/tmp/test-data",
+                secureStore = FakeSecureStore(),
+                oauthAuthorizer = FakeOAuthAuthorizer(),
+                localPrefs = InMemoryLocalPreferencesStore(),
+                clientFactory = { _, _ -> gateway },
+                ioDispatcher = testDispatcher,
+                appShutdownScope = this,
+            )
+            store.bootstrap()
+            advanceUntilIdle()
+
+            // Start call -> CONNECTING with empty cached baseline and joinCall held open
+            store.startOrJoinCall("room-design", withVideo = false)
+            runCurrent()
+            assertNull(store.uiState.value.activeCall?.joinToken)
+
+            // Backfilling older messages (timestampMs < startedAtMs) on an empty baseline must NOT inflate unread
+            roomTimeline.add(
+                template.copy(
+                    id = "msg-pre-call-history",
+                    roomId = "room-design",
+                    senderId = "demo-marcus",
+                    timestampMs = 1_000L,
+                    sendState = uniffi.alkemio_ffi.FfiSendState.SENT,
+                ),
+            )
+            gateway.listener!!.onEvent(FfiCoreEvent.TimelineUpdated("room-design"))
+            runCurrent()
+            assertEquals(0, store.uiState.value.callRoomUnreadCount)
+
+            // Send in-call chat while still CONNECTING (joinToken == null), complete joinCall mid-send,
+            // then complete sendTextMessage -> isSendingCallChatMessage MUST reset to false and clear composer!
+            store.setCallChatVisible(true)
+            store.updateCallChatComposerText("Hello while connecting")
+            store.sendCallRoomMessage()
+            runCurrent()
+            assertTrue(store.uiState.value.isSendingCallChatMessage)
+
+            joinGate.complete(Unit)
+            runCurrent()
+            assertNotNull(store.uiState.value.activeCall?.joinToken)
+
+            sendGate.complete(Unit)
+            advanceUntilIdle()
+            assertFalse(store.uiState.value.isSendingCallChatMessage)
+            assertEquals("", store.uiState.value.callChatComposerText)
+        }
 }
