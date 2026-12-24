@@ -582,7 +582,7 @@ public:
     Q_INVOKABLE void openSpaceOutline();
     Q_INVOKABLE void closeSpaceOutline();
     Q_INVOKABLE void dismissSpaceWelcome();
-    Q_INVOKABLE void selectSpacePost(const QString &postId);
+    Q_INVOKABLE void selectSpacePost(const QString &postId, bool userInitiated = true);
     Q_INVOKABLE void closeSpacePost();
     Q_INVOKABLE void enterReviewMode(const QString &postId);
     Q_INVOKABLE void exitReviewMode();
@@ -730,6 +730,9 @@ private:
     void loadSpaceLensState(const QString &spaceId);
     void persistSpaceLensState(std::optional<qint64> welcomedAtMs = std::nullopt);
     void rebindDiscussionForActiveResponse();
+    bool isSpaceKnownActiveMember(const QString &spaceId) const;
+    void settleInvitationsForKnownMemberSpaces();
+    void verifyOpenInvitationsAfterFeedLoad();
     void recordRecentWork(const QString &objectId,
                           const QString &kind,
                           const QString &title,
@@ -882,8 +885,6 @@ private:
     bool m_lensStateLoaded = false;
     bool m_lensStateLoadFailed = false;
     std::uint64_t m_lensStateGen = 0;
-    bool m_inDeepLinkActivation = false;
-    bool m_suppressAutoSelectForDeepLink = false;
     QString m_spaceScope = QStringLiteral("all");
     QString m_activeSpaceStageId;
     QVariantList m_spaceVisibleStages;

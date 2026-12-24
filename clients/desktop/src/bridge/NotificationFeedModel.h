@@ -72,7 +72,12 @@ public:
     static bool isActionableSpaceInvitation(const AlkemioNotificationItemDto &item);
     static QString classifyBucket(const AlkemioNotificationItemDto &item);
     static QVariantMap itemToVariantMap(const AlkemioNotificationItemDto &item);
+    bool isRequestSettled(const QString &requestId) const;
+    bool isItemActionableSpaceInvitation(const AlkemioNotificationItemDto &item) const;
+    QString classifyBucketForItem(const AlkemioNotificationItemDto &item) const;
+    QVariantMap itemToVariantMapForModel(const AlkemioNotificationItemDto &item) const;
     QString notificationIdForRequest(const QString &requestId) const;
+    const QVector<AlkemioNotificationItemDto> &allItems() const { return m_allItems; }
 
     void setLoading(bool loading, bool failed = false);
     void setPage(const AlkemioNotificationsPageDto &page, bool append);
@@ -80,6 +85,8 @@ public:
     void markIdsReadLocally(const QStringList &ids);
     void markIdsUnreadLocally(const QStringList &ids);
     void markRequestRespondedLocally(const QString &requestId);
+    void markRequestSettled(const QString &requestId);
+    void markRequestsSettled(const QStringList &requestIds);
     void clear();
     QStringList allUnreadIds() const;
 
@@ -109,6 +116,7 @@ private:
     QVariantList m_briefingEntries;
     QStringList m_needsYouIds;
     QSet<QString> m_respondedRequestIds;
+    QSet<QString> m_settledRequestIds;
     int m_unreadCount = 0;
     QString m_endCursor;
     bool m_hasNextPage = false;

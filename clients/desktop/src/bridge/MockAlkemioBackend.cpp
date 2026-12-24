@@ -960,6 +960,7 @@ void MockAlkemioBackend::seedDemoData() {
         {QStringLiteral("avatar_monogram"), QStringLiteral("HP")},
         {QStringLiteral("avatar_color_index"), 2},
         {QStringLiteral("is_pinned_local"), false},
+        {QStringLiteral("membership_status"), QStringLiteral("none")},
         {QStringLiteral("last_participated_at_ms"), now - 3 * hr},
     };
     const QVariantMap spaceMobility{
@@ -998,6 +999,7 @@ void MockAlkemioBackend::seedDemoData() {
         {QStringLiteral("avatar_monogram"), QStringLiteral("CE")},
         {QStringLiteral("avatar_color_index"), 4},
         {QStringLiteral("is_pinned_local"), false},
+        {QStringLiteral("membership_status"), QStringLiteral("invited")},
         {QStringLiteral("last_participated_at_ms"), now - 24 * hr},
     };
 
@@ -1493,7 +1495,15 @@ void MockAlkemioBackend::seedDemoData() {
             {QStringLiteral("created_at_ms"), now - 6 * hr},
             {QStringLiteral("updated_at_ms"), now - 1 * hr},
             {QStringLiteral("comments_enabled"), true},
-            {QStringLiteral("room"), postCallout.value(QStringLiteral("room"))},
+            {QStringLiteral("room"),
+             QVariantMap{
+                 {QStringLiteral("id"), QStringLiteral("room-resp-coastal-1-comments")},
+                 {QStringLiteral("kind"), QStringLiteral("comments")},
+                 {QStringLiteral("message_count"), 2},
+                 {QStringLiteral("last_message_at_ms"), now - 15 * min},
+                 {QStringLiteral("can_create_message"), true},
+                 {QStringLiteral("can_react"), true},
+             }},
         },
         QVariantMap{
             {QStringLiteral("id"), QStringLiteral("resp-coastal-2")},
@@ -1662,6 +1672,36 @@ void MockAlkemioBackend::seedDemoData() {
                 .isSelf = true,
                 .timestampMs = now - 6 * min,
                 .bodyPlain = QStringLiteral("Yes — the harbor guild included quarterly winter inspections in Annex B."),
+                .sendState = SendState::Sent,
+                .isReadByPeer = true,
+            },
+        });
+
+    m_timelines.insert(
+        QStringLiteral("room-resp-coastal-1-comments"),
+        QVector<TimelineItemDto>{
+            TimelineItemDto{
+                .id = QStringLiteral("msg-resp1-1"),
+                .roomId = QStringLiteral("room-resp-coastal-1-comments"),
+                .senderId = QStringLiteral("actor-maya"),
+                .senderName = QStringLiteral("Maya Lin"),
+                .senderAvatarMonogram = QStringLiteral("ML"),
+                .senderAvatarColorIndex = 1,
+                .isSelf = false,
+                .timestampMs = now - 40 * min,
+                .bodyPlain = QStringLiteral("> \"€40k pilot cap\"\n\nModular concrete blocks fit within the municipal €40k cap."),
+                .sendState = SendState::Sent,
+            },
+            TimelineItemDto{
+                .id = QStringLiteral("msg-resp1-2"),
+                .roomId = QStringLiteral("room-resp-coastal-1-comments"),
+                .senderId = QStringLiteral("actor-self"),
+                .senderName = QStringLiteral("Alex Mercer"),
+                .senderAvatarMonogram = QStringLiteral("AM"),
+                .senderAvatarColorIndex = 0,
+                .isSelf = true,
+                .timestampMs = now - 15 * min,
+                .bodyPlain = QStringLiteral("Confirmed — volunteer harbor guild maintenance agreement attached."),
                 .sendState = SendState::Sent,
                 .isReadByPeer = true,
             },
@@ -4835,15 +4875,18 @@ void MockAlkemioBackend::respondToMembershipRequest(
             mem.insert(QStringLiteral("request_available_events"), QStringList{});
             detail.insert(QStringLiteral("membership"), mem);
             it.value() = detail;
+            for (int i = 0; i < m_spaces.size(); ++i) {
+                QVariantMap sm = m_spaces.at(i).toMap();
+                if (sm.value(QStringLiteral("id")).toString() == it.key()) {
+                    sm.insert(QStringLiteral("membership_status"),
+                              accepted ? QStringLiteral("member") : QStringLiteral("none"));
+                    m_spaces[i] = sm;
+                }
+            }
         }
     }
-    for (auto &n : m_alkemioNotifications) {
-        if (n.targetRequestId == requestId) {
-            n.isRead = true;
-            n.targetRequestId.clear();
-            n.requestAvailableEvents.clear();
-        }
-    }
+    // Keep `targetRequestId` intact on stored notifications (matching real `server-go`!),
+    // so restart/reload verification via `getSpaceDetail` proves settled-invite detection.
     cb(BackendResult<Unit>::ok(Unit{}));
 }
 
@@ -4974,6 +5017,16 @@ void MockAlkemioBackend::seedActivityStillOpenItemForDemo() {
         }
     }
     const qint64 now = QDateTime::currentMSecsSinceEpoch();
+    if (m_spaceDetails.contains(QStringLiteral("space-coastal-harbor"))) {
+        QVariantMap detail = m_spaceDetails.value(QStringLiteral("space-coastal-harbor"));
+        QVariantMap mem = detail.value(QStringLiteral("membership")).toMap();
+        mem.insert(QStringLiteral("status"), QStringLiteral("invited"));
+        mem.insert(QStringLiteral("request_id"), QStringLiteral("req-harbor-still-open"));
+        mem.insert(QStringLiteral("request_available_events"),
+                   QStringList{QStringLiteral("ACCEPT"), QStringLiteral("REJECT")});
+        detail.insert(QStringLiteral("membership"), mem);
+        m_spaceDetails.insert(QStringLiteral("space-coastal-harbor"), detail);
+    }
     m_alkemioNotifications.append(AlkemioNotificationItemDto{
         .id = QStringLiteral("notif-still-open"),
         .category = QStringLiteral("space_member"),

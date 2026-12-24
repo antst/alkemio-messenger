@@ -41,7 +41,7 @@ QVariant NotificationFeedModel::data(const QModelIndex &index, int role) const {
     case TargetPostIdRole: return it.targetPostId;
     case TargetRequestIdRole: return it.targetRequestId;
     case RequestAvailableEventsRole: return it.requestAvailableEvents;
-    case SectionBucketRole: return classifyBucket(it);
+    case SectionBucketRole: return classifyBucketForItem(it);
     default: return {};
     }
 }
@@ -215,9 +215,42 @@ void NotificationFeedModel::markRequestRespondedLocally(const QString &requestId
     }
 }
 
+bool NotificationFeedModel::isRequestSettled(const QString &requestId) const {
+    const QString rid = requestId.trimmed();
+    if (rid.isEmpty()) {
+        return false;
+    }
+    return m_settledRequestIds.contains(rid) || m_respondedRequestIds.contains(rid);
+}
+
+void NotificationFeedModel::markRequestSettled(const QString &requestId) {
+    markRequestsSettled({requestId});
+}
+
+void NotificationFeedModel::markRequestsSettled(const QStringList &requestIds) {
+    bool changed = false;
+    for (const auto &raw : requestIds) {
+        const QString rid = raw.trimmed();
+        if (rid.isEmpty() || m_settledRequestIds.contains(rid)) {
+            continue;
+        }
+        m_settledRequestIds.insert(rid);
+        for (const auto &it : std::as_const(m_allItems)) {
+            if (it.targetRequestId == rid) {
+                changed = true;
+                break;
+            }
+        }
+    }
+    if (changed) {
+        rebuildVisible();
+    }
+}
+
 void NotificationFeedModel::clear() {
     m_allItems.clear();
     m_respondedRequestIds.clear();
+    m_settledRequestIds.clear();
     m_endCursor.clear();
     m_hasNextPage = false;
     if (m_unreadCount != 0) {
@@ -385,13 +418,47 @@ QVariantMap NotificationFeedModel::itemToVariantMap(const AlkemioNotificationIte
     };
 }
 
+bool NotificationFeedModel::isItemActionableSpaceInvitation(const AlkemioNotificationItemDto &item) const {
+    if (!item.targetRequestId.isEmpty() && isRequestSettled(item.targetRequestId)) {
+        return false;
+    }
+    return isActionableSpaceInvitation(item);
+}
+
+QString NotificationFeedModel::classifyBucketForItem(const AlkemioNotificationItemDto &item) const {
+    const bool isMention = item.kind.contains(QLatin1String("mention"), Qt::CaseInsensitive) ||
+                           item.category.contains(QLatin1String("mention"), Qt::CaseInsensitive);
+    const bool isReply = item.kind.contains(QLatin1String("reply"), Qt::CaseInsensitive) ||
+                         item.kind.contains(QLatin1String("comment"), Qt::CaseInsensitive);
+    const bool isOpenInvite = isItemActionableSpaceInvitation(item);
+    const bool isPoll = item.kind.contains(QLatin1String("poll"), Qt::CaseInsensitive) ||
+                        item.category.contains(QLatin1String("poll"), Qt::CaseInsensitive);
+    if (!item.isRead) {
+        if (isMention || isReply || isOpenInvite || isPoll) {
+            return QStringLiteral("needs_you");
+        }
+        return QStringLiteral("moved");
+    }
+    if (isOpenInvite || isPoll) {
+        return QStringLiteral("still_open");
+    }
+    return QStringLiteral("earlier");
+}
+
+QVariantMap NotificationFeedModel::itemToVariantMapForModel(const AlkemioNotificationItemDto &it) const {
+    QVariantMap out = itemToVariantMap(it);
+    out.insert(QStringLiteral("isActionableSpaceInvitation"), isItemActionableSpaceInvitation(it));
+    out.insert(QStringLiteral("sectionBucket"), classifyBucketForItem(it));
+    return out;
+}
+
 void NotificationFeedModel::rebuildBriefing() {
     QVector<AlkemioNotificationItemDto> needsYou;
     QVector<AlkemioNotificationItemDto> moved;
     QVector<AlkemioNotificationItemDto> stillOpen;
     QVector<AlkemioNotificationItemDto> earlier;
     for (const auto &it : m_visibleItems) {
-        const QString bucket = classifyBucket(it);
+        const QString bucket = classifyBucketForItem(it);
         if (bucket == QLatin1String("needs_you")) {
             needsYou.append(it);
         } else if (bucket == QLatin1String("moved")) {
@@ -410,7 +477,7 @@ void NotificationFeedModel::rebuildBriefing() {
     }
 
     QVariantList entries;
-    auto appendSection = [&entries](const QString &bucket, const QVector<AlkemioNotificationItemDto> &items) {
+    auto appendSection = [this, &entries](const QString &bucket, const QVector<AlkemioNotificationItemDto> &items) {
         if (items.isEmpty()) {
             return;
         }
@@ -420,7 +487,7 @@ void NotificationFeedModel::rebuildBriefing() {
             {QStringLiteral("count"), static_cast<int>(items.size())},
         });
         for (const auto &it : items) {
-            entries.append(itemToVariantMap(it));
+            entries.append(itemToVariantMapForModel(it));
         }
     };
 

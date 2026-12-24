@@ -846,7 +846,7 @@ QVariantMap AlkemioController::selectedNotificationMap() const {
     }
     const QString targetType = notificationTargetType(item->id);
     const bool isInvitation = NotificationFeedModel::isActionableSpaceInvitationKind(item->kind);
-    bool isActionableSpaceInvitation = NotificationFeedModel::isActionableSpaceInvitation(*item);
+    bool isActionableSpaceInvitation = m_notifications.isItemActionableSpaceInvitation(*item);
     QStringList effectiveRequestEvents = item->requestAvailableEvents;
     if (isActionableSpaceInvitation && !m_activeSpaceDetail.isEmpty()) {
         const QVariantMap mem = m_activeSpaceDetail.value(QStringLiteral("membership")).toMap();
@@ -904,7 +904,7 @@ QVariantMap AlkemioController::selectedNotificationMap() const {
         {QStringLiteral("targetRequestId"), item->targetRequestId},
         {QStringLiteral("requestAvailableEvents"), effectiveRequestEvents},
         {QStringLiteral("isActionableSpaceInvitation"), isActionableSpaceInvitation},
-        {QStringLiteral("sectionBucket"), NotificationFeedModel::classifyBucket(*item)},
+        {QStringLiteral("sectionBucket"), m_notifications.classifyBucketForItem(*item)},
         {QStringLiteral("effectiveUrl"), effectiveUrl},
         {QStringLiteral("hasCopyableLink"), hasCopyableLink},
         {QStringLiteral("hasChatTarget"), hasChatTarget},
@@ -1894,6 +1894,7 @@ void AlkemioController::refreshNotificationsFeed(bool loadMore) {
             return;
         }
         self->m_notifications.setPage(*res.value, loadMore);
+        self->verifyOpenInvitationsAfterFeedLoad();
         if (!self->m_selectedNotificationId.isEmpty()) {
             if (!self->m_notifications.notificationById(self->m_selectedNotificationId).has_value()) {
                 self->m_activityDwellTimer.stop();
@@ -5097,6 +5098,7 @@ void AlkemioController::refreshSpaces() {
             if (doc.isArray()) {
                 self->m_mySpaces = doc.array().toVariantList();
                 self->rebuildPinnedSpaces();
+                self->settleInvitationsForKnownMemberSpaces();
             }
         }
         emit self->spacesChanged();
@@ -5132,14 +5134,9 @@ void AlkemioController::activateSpaceLens(const QString &spaceId) {
         setActiveNavSection(QStringLiteral("spaces"));
     }
     const bool switchingSpace = (m_activeSpaceLensId != sid);
-    if (!m_inDeepLinkActivation) {
-        m_suppressAutoSelectForDeepLink = false;
-    }
     if (switchingSpace) {
         // Release any active Discussion / Updates leases from the previous Space cleanly!
-        if (!m_inDeepLinkActivation) {
-            closeSpaceDiscussion();
-        }
+        closeSpaceDiscussion();
         releaseSlotInterest(m_spaceUpdatesLease);
         m_spaceUpdatesRoomId.clear();
         m_spaceUpdatesTimeline.setItems({});
@@ -5193,8 +5190,6 @@ void AlkemioController::activateSpaceLens(const QString &spaceId) {
 }
 
 void AlkemioController::clearSpaceLens() {
-    m_inDeepLinkActivation = false;
-    m_suppressAutoSelectForDeepLink = false;
     closeSpaceDiscussion();
     releaseSlotInterest(m_spaceUpdatesLease);
     m_spaceUpdatesRoomId.clear();
@@ -5335,20 +5330,19 @@ void AlkemioController::dismissSpaceWelcome() {
     persistSpaceLensState(nowMs);
 }
 
-void AlkemioController::selectSpacePost(const QString &postId) {
+void AlkemioController::selectSpacePost(const QString &postId, bool userInitiated) {
     const QString pid = postId.trimmed();
     if (pid.isEmpty()) {
         closeSpacePost();
         return;
     }
+    // User-initiated post clicks ALWAYS close any open Discussion drawer;
+    // system auto-select (`userInitiated == false`) NEVER disturbs an open Discussion drawer!
+    if (userInitiated && m_spaceDiscussionVisible) {
+        closeSpaceDiscussion();
+    }
     if (m_spaceReviewMode) {
         exitReviewMode();
-    }
-    if (!m_inDeepLinkActivation) {
-        m_suppressAutoSelectForDeepLink = false;
-        if (m_spaceDiscussionVisible) {
-            closeSpaceDiscussion();
-        }
     }
     m_activePostId = pid;
     // Instant local preview from cached posts list while fetching full detail
@@ -5385,10 +5379,10 @@ void AlkemioController::selectSpacePost(const QString &postId) {
 }
 
 void AlkemioController::closeSpacePost() {
+    closeSpaceDiscussion();
     if (m_spaceReviewMode) {
         exitReviewMode();
     }
-    closeSpaceDiscussion();
     if (!m_activePostId.isEmpty() || !m_activePostDetail.isEmpty()) {
         m_activePostId.clear();
         m_activePostDetail.clear();
@@ -5464,6 +5458,10 @@ void AlkemioController::fetchPostResponses(const QString &postId, bool loadMore)
                 }
             }
             emit self->spaceReviewChanged();
+            // ui-qa R3 blocker: entering Review Mode while Discussion is open MUST rebind to Response 1!
+            if (!loadMore && self->m_spaceReviewMode && self->m_spaceDiscussionVisible) {
+                self->rebindDiscussionForActiveResponse();
+            }
         });
 }
 
@@ -5471,6 +5469,7 @@ void AlkemioController::exitReviewMode() {
     if (!m_spaceReviewMode && m_activePostResponses.isEmpty()) {
         return;
     }
+    const bool wasDiscussionOpen = m_spaceDiscussionVisible;
     m_spaceReviewMode = false;
     m_activePostResponses.clear();
     m_postResponsesEndCursor.clear();
@@ -5478,6 +5477,23 @@ void AlkemioController::exitReviewMode() {
     m_activeResponseId.clear();
     m_activeResponseDetail.clear();
     emit spaceReviewChanged();
+
+    // ui-qa R3 blocker: exiting Review Mode while Discussion is open MUST rebind back to parent post
+    // (or close cleanly if parent post has no discussion room), balancing RoomInterest leases!
+    if (wasDiscussionOpen) {
+        const QString parentRoomId = m_activePostDetail.value(QStringLiteral("room")).toMap()
+                                         .value(QStringLiteral("id")).toString().trimmed();
+        if (parentRoomId.isEmpty()) {
+            closeSpaceDiscussion();
+        } else {
+            const QString parentTitle = m_activePostDetail.value(QStringLiteral("title")).toString();
+            if (parentRoomId != m_spaceDiscussionRoomId || parentTitle != m_spaceDiscussionTitle) {
+                openSpaceDiscussion(parentRoomId,
+                                    parentTitle.isEmpty() ? QStringLiteral("Comments") : parentTitle,
+                                    QStringLiteral("comments"));
+            }
+        }
+    }
 }
 
 void AlkemioController::selectSpaceResponse(const QString &responseId) {
@@ -5526,6 +5542,129 @@ void AlkemioController::rebindDiscussionForActiveResponse() {
     if (nextRoomId != m_spaceDiscussionRoomId || nextTitle != m_spaceDiscussionTitle) {
         openSpaceDiscussion(nextRoomId, nextTitle.isEmpty() ? QStringLiteral("Comments") : nextTitle,
                             QStringLiteral("comments"));
+    }
+}
+
+bool AlkemioController::isSpaceKnownActiveMember(const QString &spaceId) const {
+    if (spaceId.isEmpty()) {
+        return false;
+    }
+    for (const auto &sv : std::as_const(m_mySpaces)) {
+        const QVariantMap sm = sv.toMap();
+        if (sm.value(QStringLiteral("id")).toString() != spaceId) {
+            continue;
+        }
+        const QString memStatus = sm.value(QStringLiteral("membership_status")).toString().trimmed().toLower();
+        const QString spaceStatus = sm.value(QStringLiteral("status")).toString().trimmed().toLower();
+        const bool activeMember = memStatus.isEmpty() || memStatus == QLatin1String("member");
+        const bool activeSpace = spaceStatus != QLatin1String("archived") &&
+                                 spaceStatus != QLatin1String("inactive");
+        return activeMember && activeSpace;
+    }
+    return false;
+}
+
+void AlkemioController::settleInvitationsForKnownMemberSpaces() {
+    QStringList toSettle;
+    for (const auto &it : m_notifications.allItems()) {
+        if (it.kind.trimmed().toLower() != QLatin1String("invitation_received")) {
+            continue;
+        }
+        if (it.targetSpaceId.isEmpty() || it.targetRequestId.isEmpty() ||
+            m_notifications.isRequestSettled(it.targetRequestId)) {
+            continue;
+        }
+        if (isSpaceKnownActiveMember(it.targetSpaceId)) {
+            toSettle.append(it.targetRequestId);
+        }
+    }
+    if (toSettle.isEmpty()) {
+        return;
+    }
+    m_notifications.markRequestsSettled(toSettle);
+    if (!m_selectedNotificationId.isEmpty()) {
+        emit selectedNotificationChanged();
+    }
+}
+
+void AlkemioController::verifyOpenInvitationsAfterFeedLoad() {
+    if (!m_backend) {
+        return;
+    }
+    QHash<QString, QStringList> pendingBySpace;
+    for (const auto &it : m_notifications.allItems()) {
+        // Strictly check `invitation_received`; leave `vc_invited` untouched.
+        if (it.kind.trimmed().toLower() != QLatin1String("invitation_received")) {
+            continue;
+        }
+        if (it.targetSpaceId.isEmpty() || it.targetRequestId.isEmpty() ||
+            m_notifications.isRequestSettled(it.targetRequestId)) {
+            continue;
+        }
+        pendingBySpace[it.targetSpaceId].append(it.targetRequestId);
+    }
+    if (pendingBySpace.isEmpty()) {
+        return;
+    }
+
+    QStringList immediateSettled;
+    QStringList spacesToFetch;
+    for (auto it = pendingBySpace.cbegin(); it != pendingBySpace.cend(); ++it) {
+        if (isSpaceKnownActiveMember(it.key())) {
+            immediateSettled.append(it.value());
+        } else {
+            spacesToFetch.append(it.key());
+        }
+    }
+    if (!immediateSettled.isEmpty()) {
+        m_notifications.markRequestsSettled(immediateSettled);
+        if (!m_selectedNotificationId.isEmpty()) {
+            emit selectedNotificationChanged();
+        }
+    }
+
+    const std::uint64_t sessionGen = m_sessionGen;
+    const std::uint64_t feedGen = m_feedRequestGen;
+    QPointer<AlkemioController> self(this);
+    for (const QString &spaceId : std::as_const(spacesToFetch)) {
+        m_backend->getSpaceDetailJson(
+            spaceId, [self, sessionGen, feedGen, spaceId](BackendResult<QString> res) {
+                if (!self || self->m_sessionGen != sessionGen || self->m_feedRequestGen != feedGen ||
+                    !res.isOk()) {
+                    return;
+                }
+                const QJsonDocument doc = QJsonDocument::fromJson(res.value->toUtf8());
+                if (!doc.isObject()) {
+                    return;
+                }
+                const QVariantMap mem = doc.object().toVariantMap().value(QStringLiteral("membership")).toMap();
+                const QString liveReqId = mem.value(QStringLiteral("request_id")).toString().trimmed();
+                const QStringList liveEvents = mem.value(QStringLiteral("request_available_events")).toStringList();
+                bool liveHasAcceptOrReject = false;
+                for (const auto &ev : liveEvents) {
+                    const QString lower = ev.trimmed().toLower();
+                    if (lower.contains(QLatin1String("accept")) || lower.contains(QLatin1String("reject"))) {
+                        liveHasAcceptOrReject = true;
+                        break;
+                    }
+                }
+                QStringList settled;
+                for (const auto &item : self->m_notifications.allItems()) {
+                    if (item.kind.trimmed().toLower() != QLatin1String("invitation_received") ||
+                        item.targetSpaceId != spaceId || item.targetRequestId.isEmpty()) {
+                        continue;
+                    }
+                    if (item.targetRequestId != liveReqId || !liveHasAcceptOrReject) {
+                        settled.append(item.targetRequestId);
+                    }
+                }
+                if (!settled.isEmpty()) {
+                    self->m_notifications.markRequestsSettled(settled);
+                    if (!self->m_selectedNotificationId.isEmpty()) {
+                        emit self->selectedNotificationChanged();
+                    }
+                }
+            });
     }
 }
 
@@ -5702,19 +5841,35 @@ void AlkemioController::openSpaceDocument(const QString &documentId,
         auto *disc = new DocumentDiscussionController(m_backend.get(), cleanRoom, docTitle, this);
         m_documentDiscussionControllers.insert(dId, disc);
     };
+    auto cleanupOrphanDocDiscussion = [this](const QString &dId, bool hadExistingDisc) {
+        if (hadExistingDisc) {
+            return;
+        }
+        m_documentDiscussionRoomIds.remove(dId);
+        if (auto *disc = m_documentDiscussionControllers.take(dId)) {
+            disc->close();
+            disc->deleteLater();
+        }
+    };
     if (type == QLatin1String("whiteboard")) {
         recordRecentWork(docId, QStringLiteral("whiteboard"), title, m_activeSpaceLensId, spaceTitle);
+        // Register DocumentDiscussionController BEFORE openDocument() so synchronous
+        // `documentWindowRequested` handlers see `documentDiscussionController(docId) != nullptr`!
+        const bool hadExistingDisc = m_documentDiscussionControllers.contains(docId);
+        ensureAttachedDocDiscussion(docId, discussionRoomId, title);
         openDocument(docId, QStringLiteral("whiteboard"), title, webUrl);
-        if (m_whiteboardControllers.contains(docId)) {
-            ensureAttachedDocDiscussion(docId, discussionRoomId, title);
+        if (!m_whiteboardControllers.contains(docId)) {
+            cleanupOrphanDocDiscussion(docId, hadExistingDisc);
         }
         return;
     }
     if (type == QLatin1String("memo")) {
         recordRecentWork(docId, QStringLiteral("memo"), title, m_activeSpaceLensId, spaceTitle);
+        const bool hadExistingDisc = m_documentDiscussionControllers.contains(docId);
+        ensureAttachedDocDiscussion(docId, discussionRoomId, title);
         openDocument(docId, QStringLiteral("memo"), title, webUrl);
-        if (m_documentControllers.contains(docId)) {
-            ensureAttachedDocDiscussion(docId, discussionRoomId, title);
+        if (!m_documentControllers.contains(docId)) {
+            cleanupOrphanDocDiscussion(docId, hadExistingDisc);
         }
         return;
     }
@@ -5788,7 +5943,6 @@ void AlkemioController::openSpaceDiscussion(const QString &roomId,
 
 void AlkemioController::closeSpaceDiscussion() {
     ++m_spaceContextGen;
-    m_suppressAutoSelectForDeepLink = false;
     releaseSlotInterest(m_spaceDiscussionLease);
     const bool hadState = m_spaceDiscussionVisible || !m_spaceDiscussionRoomId.isEmpty() ||
                           !m_spaceDiscussionHighlightedMessageId.isEmpty();
@@ -5916,18 +6070,14 @@ void AlkemioController::openCommentDeepLink(const QString &roomId,
         emit returnTargetChanged();
     }
 
-    // Scope deep-link guard strictly to this activation + its first async post page (Opus R3 #3)!
-    m_inDeepLinkActivation = true;
-    m_suppressAutoSelectForDeepLink = postId.trimmed().isEmpty();
     if (!spaceId.trimmed().isEmpty()) {
         activateSpaceLens(spaceId.trimmed());
     } else if (m_activeNavSection != QLatin1String("spaces")) {
         setActiveNavSection(QStringLiteral("spaces"));
     }
     if (!postId.trimmed().isEmpty()) {
-        selectSpacePost(postId.trimmed());
+        selectSpacePost(postId.trimmed(), /*userInitiated=*/false);
     }
-    m_inDeepLinkActivation = false;
 
     m_spaceDiscussionRoomId = rid;
     m_spaceDiscussionTitle = title.isEmpty() ? QStringLiteral("Comments") : title;
@@ -6251,17 +6401,12 @@ void AlkemioController::fetchActiveSpacePosts(bool loadMore) {
                 }
             }
             emit self->spacePostsChanged();
-            // Auto-select first post when none is selected AND no deep-link suppression is active.
-            // Always clear `m_suppressAutoSelectForDeepLink` after the first post page arrives (Opus R3 #3)!
-            const bool suppressAuto = self->m_suppressAutoSelectForDeepLink;
-            if (!loadMore && suppressAuto) {
-                self->m_suppressAutoSelectForDeepLink = false;
-            }
-            if (!loadMore && !suppressAuto && self->m_activePostId.isEmpty() &&
+            // System auto-select (`userInitiated = false`) NEVER closes an open Discussion drawer!
+            if (!loadMore && self->m_activePostId.isEmpty() &&
                 !self->m_spacePosts.isEmpty() && self->m_spaceScope != QLatin1String("updates")) {
                 const QString firstId = self->m_spacePosts.first().toMap().value(QStringLiteral("id")).toString();
                 if (!firstId.isEmpty()) {
-                    self->selectSpacePost(firstId);
+                    self->selectSpacePost(firstId, /*userInitiated=*/false);
                 }
             }
         });
@@ -6540,8 +6685,6 @@ void AlkemioController::resetSpacesState() {
     m_lensStateLoaded = false;
     m_lensStateLoadFailed = false;
     ++m_lensStateGen;
-    m_inDeepLinkActivation = false;
-    m_suppressAutoSelectForDeepLink = false;
     m_spaceScope = QStringLiteral("all");
     m_activeSpaceStageId.clear();
     m_spaceVisibleStages.clear();
