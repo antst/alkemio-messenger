@@ -11,6 +11,7 @@ import android.os.Build
 import android.provider.Settings
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -47,6 +48,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -88,7 +90,9 @@ import io.alkem.messenger.design.ClarityRadius
 import io.alkem.messenger.design.ClaritySpace
 import io.alkem.messenger.design.ClarityStrings
 import io.alkem.messenger.design.ClarityTheme
+import io.alkem.messenger.platform.MediaFileHelper
 import io.alkem.messenger.platform.NotificationCoordinator
+import kotlinx.coroutines.launch
 import io.alkem.messenger.ui.ClarityBreakpoint
 import io.alkem.messenger.ui.activity.ActivityDetailCanvas
 import io.alkem.messenger.ui.activity.ActivityFeedScreen
@@ -297,6 +301,36 @@ private fun SignedInAdaptiveWorkspace(
         }
     }
 
+    // Hoisted strictly above the 600dp compact/wide branch so rotating a phone across the
+    // breakpoint while the system Photo/Video or File picker is open preserves the exact
+    // ActivityResultRegistry launcher key and never drops the returned attachment.
+    val shellScope = rememberCoroutineScope()
+    val visualMediaPickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.PickMultipleVisualMedia(),
+    ) { uris ->
+        val targetRoomId = store.consumePendingAttachRoomId()
+        if (uris.isNotEmpty() && targetRoomId != null) {
+            shellScope.launch {
+                for (uri in uris) {
+                    val picked = MediaFileHelper.copyUriToCache(context, uri) ?: continue
+                    store.stagePickedFileForRoom(targetRoomId, picked)
+                }
+            }
+        }
+    }
+
+    val fileDocumentPickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument(),
+    ) { uri ->
+        val targetRoomId = store.consumePendingAttachRoomId()
+        if (uri != null && targetRoomId != null) {
+            shellScope.launch {
+                val picked = MediaFileHelper.copyUriToCache(context, uri) ?: return@launch
+                store.stagePickedFileForRoom(targetRoomId, picked)
+            }
+        }
+    }
+
     fun openDocumentTarget(target: FfiNotificationDocumentTarget) {
         val isWhiteboard = target.kind == DocumentKind.WHITEBOARD
         val boardIntent = if (isTabletDevice) {
@@ -458,11 +492,15 @@ private fun SignedInAdaptiveWorkspace(
                                         onStartEditingMessage = { store.startEditingMessage(it) },
                                         onClearComposerMode = { store.clearComposerMode() },
                                         onInsertMention = { actorId, name -> store.insertMention(actorId, name) },
-                                        onStagePickedFile = { store.stagePickedFile(it) },
-                                        onBeginAttachPicker = { store.capturePendingAttachRoomId() },
-                                        onConsumeAttachTargetRoom = { store.consumePendingAttachRoomId() },
-                                        onStagePickedFileForRoom = { targetRoomId, picked ->
-                                            store.stagePickedFileForRoom(targetRoomId, picked)
+                                        onLaunchPhotoVideoPicker = {
+                                            store.capturePendingAttachRoomId()
+                                            visualMediaPickerLauncher.launch(
+                                                PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo),
+                                            )
+                                        },
+                                        onLaunchFilePicker = {
+                                            store.capturePendingAttachRoomId()
+                                            fileDocumentPickerLauncher.launch(arrayOf("*/*"))
                                         },
                                         onRemoveStagedAttachment = { store.removeStagedAttachment(it) },
                                         onSetRecordingVoiceNote = { store.setRecordingVoiceNote(it) },
@@ -831,11 +869,15 @@ private fun SignedInAdaptiveWorkspace(
                                 onStartEditingMessage = { store.startEditingMessage(it) },
                                 onClearComposerMode = { store.clearComposerMode() },
                                 onInsertMention = { actorId, name -> store.insertMention(actorId, name) },
-                                onStagePickedFile = { store.stagePickedFile(it) },
-                                onBeginAttachPicker = { store.capturePendingAttachRoomId() },
-                                onConsumeAttachTargetRoom = { store.consumePendingAttachRoomId() },
-                                onStagePickedFileForRoom = { targetRoomId, picked ->
-                                    store.stagePickedFileForRoom(targetRoomId, picked)
+                                onLaunchPhotoVideoPicker = {
+                                    store.capturePendingAttachRoomId()
+                                    visualMediaPickerLauncher.launch(
+                                        PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo),
+                                    )
+                                },
+                                onLaunchFilePicker = {
+                                    store.capturePendingAttachRoomId()
+                                    fileDocumentPickerLauncher.launch(arrayOf("*/*"))
                                 },
                                 onRemoveStagedAttachment = { store.removeStagedAttachment(it) },
                                 onSetRecordingVoiceNote = { store.setRecordingVoiceNote(it) },
@@ -1099,9 +1141,12 @@ private fun SignedInAdaptiveWorkspace(
                 isCallChatVisible = uiState.isCallChatVisible,
                 callRoomTimeline = uiState.callRoomTimeline,
                 callRoomUnreadCount = uiState.callRoomUnreadCount,
+                callChatComposerText = uiState.callChatComposerText,
+                isSendingCallChatMessage = uiState.isSendingCallChatMessage,
                 myActorId = uiState.myProfile?.id,
                 onToggleCallChat = { store.toggleCallChat() },
-                onSendCallChatMessage = { store.sendCallRoomMessage(it) },
+                onCallChatComposerTextChanged = { store.updateCallChatComposerText(it) },
+                onSendCallChatMessage = { store.sendCallRoomMessage() },
                 onMinimize = { store.setCallStageExpanded(false) },
                 onToggleMic = { store.toggleCallMic() },
                 onToggleCamera = {

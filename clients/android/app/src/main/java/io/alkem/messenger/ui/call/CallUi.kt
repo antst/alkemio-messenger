@@ -329,9 +329,12 @@ fun CallStageScreen(
     isCallChatVisible: Boolean = false,
     callRoomTimeline: List<FfiTimelineItem> = emptyList(),
     callRoomUnreadCount: Int = 0,
+    callChatComposerText: String = "",
+    isSendingCallChatMessage: Boolean = false,
     myActorId: String? = null,
     onToggleCallChat: () -> Unit = {},
-    onSendCallChatMessage: (String) -> Unit = {},
+    onCallChatComposerTextChanged: (String) -> Unit = {},
+    onSendCallChatMessage: () -> Unit = {},
     onMinimize: () -> Unit,
     onToggleMic: () -> Unit,
     onToggleCamera: () -> Unit,
@@ -735,9 +738,12 @@ fun CallStageScreen(
             CallInCallChatPane(
                 roomTitle = call.roomTitle,
                 messages = callRoomTimeline,
+                composerText = callChatComposerText,
+                isSending = isSendingCallChatMessage,
                 myActorId = myActorId,
                 mediaPathCache = mediaPathCache,
                 onClose = onToggleCallChat,
+                onComposerTextChanged = onCallChatComposerTextChanged,
                 onSendMessage = onSendCallChatMessage,
                 modifier = Modifier
                     .width(340.dp)
@@ -759,9 +765,12 @@ fun CallStageScreen(
             CallInCallChatPane(
                 roomTitle = call.roomTitle,
                 messages = callRoomTimeline,
+                composerText = callChatComposerText,
+                isSending = isSendingCallChatMessage,
                 myActorId = myActorId,
                 mediaPathCache = mediaPathCache,
                 onClose = onToggleCallChat,
+                onComposerTextChanged = onCallChatComposerTextChanged,
                 onSendMessage = onSendCallChatMessage,
                 modifier = Modifier
                     .fillMaxWidth()
@@ -838,16 +847,18 @@ fun CallStageScreen(
 private fun CallInCallChatPane(
     roomTitle: String,
     messages: List<FfiTimelineItem>,
+    composerText: String,
+    isSending: Boolean,
     myActorId: String?,
     mediaPathCache: Map<String, String>,
     onClose: () -> Unit,
-    onSendMessage: (String) -> Unit,
+    onComposerTextChanged: (String) -> Unit,
+    onSendMessage: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val colors = ClarityTheme.colors
     val type = ClarityTheme.typography
     val listState = rememberLazyListState()
-    var composerText by remember { mutableStateOf("") }
 
     LaunchedEffect(messages.size) {
         if (messages.isNotEmpty()) {
@@ -1006,25 +1017,21 @@ private fun CallInCallChatPane(
                 }
                 BasicTextField(
                     value = composerText,
-                    onValueChange = { composerText = it },
+                    onValueChange = onComposerTextChanged,
                     maxLines = 4,
                     textStyle = type.bodySmall.copy(color = colors.textPrimary),
                     cursorBrush = SolidColor(colors.accent),
                     modifier = Modifier.fillMaxWidth(),
                 )
             }
-            val canSend = composerText.isNotBlank()
+            val canSend = composerText.isNotBlank() && !isSending
             Box(
                 contentAlignment = Alignment.Center,
                 modifier = Modifier
                     .size(40.dp)
                     .clip(CircleShape)
                     .background(if (canSend) colors.accent else colors.surfaceRaised)
-                    .clickable(enabled = canSend) {
-                        val toSend = composerText
-                        composerText = ""
-                        onSendMessage(toSend)
-                    },
+                    .clickable(enabled = canSend, onClick = onSendMessage),
             ) {
                 ClarityIconView(
                     icon = ClarityIcon.ComposerSend,

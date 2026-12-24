@@ -565,6 +565,8 @@ data class AlkemioUiState(
     val isCallChatVisible: Boolean = false,
     val callRoomTimeline: List<FfiTimelineItem> = emptyList(),
     val callRoomUnreadCount: Int = 0,
+    val callChatComposerText: String = "",
+    val isSendingCallChatMessage: Boolean = false,
     val incomingCall: IncomingCallRing? = null,
     val pendingExternalBrowserUrl: String? = null,
     val errorBanner: String? = null,
@@ -794,6 +796,8 @@ class AlkemioStore(
     private var activeScreenSharePresenterId: String? = null
     private var preShareCallLayoutMode: FfiCallLayoutMode? = null
     private var callRoomTimelineRefreshJob: Job? = null
+    private val seenCallRoomMessageIds = mutableSetOf<String>()
+    private var hasCallRoomTimelineBaseline: Boolean = false
     private var pendingAttachRoomId: String? = null
     private var pendingDeepLinkRoomId: String? = null
     private var pendingDeepLinkUrl: String? = null
@@ -973,10 +977,7 @@ class AlkemioStore(
         isTimelineAtBottom = true
         notificationDwellJob?.cancel()
         notificationDwellJob = null
-        activeScreenSharePresenterId = null
-        preShareCallLayoutMode = null
-        callRoomTimelineRefreshJob?.cancel()
-        callRoomTimelineRefreshJob = null
+        clearCallInternalTracking()
         pendingAttachRoomId = null
         pendingDeepLinkRoomId = null
         pendingDeepLinkUrl = null
@@ -1093,10 +1094,7 @@ class AlkemioStore(
             fullSizeMediaLoaded.clear()
         }
         isTimelineAtBottom = true
-        activeScreenSharePresenterId = null
-        preShareCallLayoutMode = null
-        callRoomTimelineRefreshJob?.cancel()
-        callRoomTimelineRefreshJob = null
+        clearCallInternalTracking()
         pendingAttachRoomId = null
         notificationDwellJob?.cancel()
         callServiceController.stopCallService()
@@ -3328,16 +3326,19 @@ class AlkemioStore(
         )
 
         if (_uiState.value.isDemoMode) {
-            activeScreenSharePresenterId = null
-            preShareCallLayoutMode = null
+            clearCallInternalTracking()
             val demoPeers = DemoFixtureFactory.callParticipants(includeScreenShare = false)
             val demoCallTimeline = demoTimelines[roomId]?.toList() ?: DemoFixtureFactory.timeline(roomId)
+            seenCallRoomMessageIds.addAll(demoCallTimeline.map { it.id })
+            hasCallRoomTimelineBaseline = true
             _uiState.update {
                 it.copy(
                     incomingCall = null,
                     isCallChatVisible = false,
                     callRoomTimeline = demoCallTimeline,
                     callRoomUnreadCount = 0,
+                    callChatComposerText = "",
+                    isSendingCallChatMessage = false,
                     activeCall = ActiveCallState(
                         roomId = roomId,
                         roomTitle = roomTitle,
@@ -3358,10 +3359,7 @@ class AlkemioStore(
         // Guard null client BEFORE mutating activeCall so a call can never stick in CONNECTING
         val gw = currentClient() ?: return
         val epoch = sessionEpoch.get()
-        activeScreenSharePresenterId = null
-        preShareCallLayoutMode = null
-        callRoomTimelineRefreshJob?.cancel()
-        callRoomTimelineRefreshJob = null
+        clearCallInternalTracking()
 
         // Initialize desired mic/camera UI state BEFORE joinCall so user toggles while connecting are preserved
         _uiState.update {
@@ -3370,6 +3368,8 @@ class AlkemioStore(
                 isCallChatVisible = false,
                 callRoomTimeline = emptyList(),
                 callRoomUnreadCount = 0,
+                callChatComposerText = "",
+                isSendingCallChatMessage = false,
                 activeCall = ActiveCallState(
                     roomId = roomId,
                     roomTitle = roomTitle,
@@ -3385,7 +3385,7 @@ class AlkemioStore(
             )
         }
         fetchCallRoomMembersIfNeeded(roomId)
-        hydrateCallRoomTimeline(roomId = roomId, fetchRemoteHistory = false, trackUnread = false)
+        hydrateCallRoomTimeline(roomId = roomId, fetchRemoteHistory = false)
 
         callJoinJob = viewModelScope.launch {
             // Tear down any previous call strictly via leaveCallAttempt(roomId, joinToken)
@@ -3412,12 +3412,7 @@ class AlkemioStore(
                 throw e
             } catch (e: Exception) {
                 if (sessionEpoch.get() == epoch && callAttemptSeq.get() == attemptId) {
-                    _uiState.update {
-                        it.copy(
-                            activeCall = null,
-                            errorBanner = UserFacingError.message(e),
-                        )
-                    }
+                    clearCallStateOnTeardown(errorBanner = UserFacingError.message(e))
                 }
                 return@launch
             }
@@ -3461,12 +3456,7 @@ class AlkemioStore(
                     runCatching { gw.leaveCallAttempt(roomId, join.joinToken) }
                 }
                 if (sessionEpoch.get() == epoch && callAttemptSeq.get() == attemptId) {
-                    _uiState.update {
-                        it.copy(
-                            activeCall = null,
-                            errorBanner = UserFacingError.message(e),
-                        )
-                    }
+                    clearCallStateOnTeardown(errorBanner = UserFacingError.message(e))
                 }
                 return@launch
             }
@@ -3507,19 +3497,8 @@ class AlkemioStore(
         callAttemptSeq.incrementAndGet()
         callJoinJob?.cancel()
         callJoinJob = null
-        activeScreenSharePresenterId = null
-        preShareCallLayoutMode = null
-        callRoomTimelineRefreshJob?.cancel()
-        callRoomTimelineRefreshJob = null
         callServiceController.stopCallService()
-        _uiState.update {
-            it.copy(
-                activeCall = null,
-                isCallChatVisible = false,
-                callRoomTimeline = emptyList(),
-                callRoomUnreadCount = 0,
-            )
-        }
+        clearCallStateOnTeardown()
         maybeMarkSelectedRoomRead()
         maybeMarkOpenThreadRead()
 
@@ -3704,6 +3683,30 @@ class AlkemioStore(
         }
     }
 
+    private fun clearCallInternalTracking() {
+        activeScreenSharePresenterId = null
+        preShareCallLayoutMode = null
+        callRoomTimelineRefreshJob?.cancel()
+        callRoomTimelineRefreshJob = null
+        seenCallRoomMessageIds.clear()
+        hasCallRoomTimelineBaseline = false
+    }
+
+    private fun clearCallStateOnTeardown(errorBanner: String? = null) {
+        clearCallInternalTracking()
+        _uiState.update {
+            it.copy(
+                activeCall = null,
+                isCallChatVisible = false,
+                callRoomTimeline = emptyList(),
+                callRoomUnreadCount = 0,
+                callChatComposerText = "",
+                isSendingCallChatMessage = false,
+                errorBanner = errorBanner ?: it.errorBanner,
+            )
+        }
+    }
+
     fun toggleCallChat() {
         setCallChatVisible(!_uiState.value.isCallChatVisible)
     }
@@ -3711,6 +3714,9 @@ class AlkemioStore(
     fun setCallChatVisible(visible: Boolean) {
         val call = _uiState.value.activeCall
         if (visible && call == null) return
+        if (visible) {
+            seenCallRoomMessageIds.addAll(_uiState.value.callRoomTimeline.map { it.id })
+        }
         _uiState.update { st ->
             st.copy(
                 isCallChatVisible = visible,
@@ -3718,13 +3724,18 @@ class AlkemioStore(
             )
         }
         if (visible && call != null) {
-            hydrateCallRoomTimeline(roomId = call.roomId, fetchRemoteHistory = true, trackUnread = false)
+            hydrateCallRoomTimeline(roomId = call.roomId, fetchRemoteHistory = true)
         }
     }
 
-    fun sendCallRoomMessage(text: String) {
+    fun updateCallChatComposerText(text: String) {
+        _uiState.update { it.copy(callChatComposerText = text) }
+    }
+
+    fun sendCallRoomMessage(text: String = _uiState.value.callChatComposerText) {
         val state = _uiState.value
         val call = state.activeCall ?: return
+        if (state.isSendingCallChatMessage) return
         val plain = text.trim()
         if (plain.isEmpty()) return
 
@@ -3766,8 +3777,10 @@ class AlkemioStore(
                 startsNewDayUtc = false,
             )
             list.add(newItem)
+            seenCallRoomMessageIds.add(newItem.id)
             _uiState.update { st ->
                 st.copy(
+                    callChatComposerText = if (st.callChatComposerText == text) "" else st.callChatComposerText,
                     callRoomTimeline = list.toList(),
                     timeline = if (st.selectedRoomId == call.roomId) list.toList() else st.timeline,
                 )
@@ -3778,35 +3791,50 @@ class AlkemioStore(
         val gw = currentClient() ?: return
         val epoch = sessionEpoch.get()
         val roomId = call.roomId
+        _uiState.update { it.copy(isSendingCallChatMessage = true) }
         viewModelScope.launch {
-            runCatching {
-                withContext(ioDispatcher) {
-                    gw.sendTextMessage(roomUuid = roomId, plain = plain)
+            try {
+                val result = runCatching {
+                    withContext(ioDispatcher) {
+                        gw.sendTextMessage(roomUuid = roomId, plain = plain)
+                    }
                 }
-            }.onFailure { err ->
+                if (result.isFailure) {
+                    if (sessionEpoch.get() == epoch) {
+                        // Preserve callChatComposerText cleanly so user can retry without re-typing
+                        _uiState.update {
+                            it.copy(errorBanner = UserFacingError.message(result.exceptionOrNull()!!))
+                        }
+                    }
+                    return@launch
+                }
                 if (sessionEpoch.get() == epoch) {
-                    _uiState.update { it.copy(errorBanner = UserFacingError.message(err)) }
+                    _uiState.update { st ->
+                        st.copy(
+                            callChatComposerText = if (st.callChatComposerText == text) "" else st.callChatComposerText,
+                        )
+                    }
                 }
-                return@launch
+                hydrateCallRoomTimeline(roomId = roomId, fetchRemoteHistory = false)
+                if (_uiState.value.selectedRoomId == roomId) {
+                    refreshTimelineFromCache(roomId)
+                }
+                refreshRoomsFromCache()
+            } finally {
+                if (sessionEpoch.get() == epoch) {
+                    _uiState.update { it.copy(isSendingCallChatMessage = false) }
+                }
             }
-            hydrateCallRoomTimeline(roomId = roomId, fetchRemoteHistory = false, trackUnread = false)
-            if (_uiState.value.selectedRoomId == roomId) {
-                refreshTimelineFromCache(roomId)
-            }
-            refreshRoomsFromCache()
         }
     }
 
     private fun hydrateCallRoomTimeline(
         roomId: String,
         fetchRemoteHistory: Boolean,
-        trackUnread: Boolean,
     ) {
         if (_uiState.value.isDemoMode) {
             val items = demoTimelines[roomId]?.toList() ?: DemoFixtureFactory.timeline(roomId)
-            _uiState.update { st ->
-                if (st.activeCall?.roomId != roomId) st else st.copy(callRoomTimeline = items)
-            }
+            applyCallRoomTimelineSnapshot(roomId = roomId, items = items)
             return
         }
         val gw = currentClient() ?: return
@@ -3817,7 +3845,7 @@ class AlkemioStore(
                 runCatching { gw.cachedTimeline(roomId, null, DEFAULT_TIMELINE_LIMIT) }.getOrNull()
             }
             if (cached != null && sessionEpoch.get() == epoch && _uiState.value.activeCall?.roomId == roomId) {
-                applyCallRoomTimelineSnapshot(roomId = roomId, items = cached, trackUnread = trackUnread)
+                applyCallRoomTimelineSnapshot(roomId = roomId, items = cached)
             }
             if (!fetchRemoteHistory) return@launch
             runCatching {
@@ -3828,7 +3856,7 @@ class AlkemioStore(
                 runCatching { gw.cachedTimeline(roomId, null, DEFAULT_TIMELINE_LIMIT) }.getOrNull()
             } ?: return@launch
             if (sessionEpoch.get() == epoch && _uiState.value.activeCall?.roomId == roomId) {
-                applyCallRoomTimelineSnapshot(roomId = roomId, items = fresh, trackUnread = false)
+                applyCallRoomTimelineSnapshot(roomId = roomId, items = fresh)
             }
         }
     }
@@ -3836,16 +3864,20 @@ class AlkemioStore(
     private fun applyCallRoomTimelineSnapshot(
         roomId: String,
         items: List<FfiTimelineItem>,
-        trackUnread: Boolean,
     ) {
         _uiState.update { st ->
             if (st.activeCall?.roomId != roomId) return@update st
-            val nextUnread = if (!trackUnread || st.isCallChatVisible) {
+            val nextUnread = if (!hasCallRoomTimelineBaseline) {
+                seenCallRoomMessageIds.addAll(items.map { it.id })
+                hasCallRoomTimelineBaseline = true
                 if (st.isCallChatVisible) 0 else st.callRoomUnreadCount
+            } else if (st.isCallChatVisible) {
+                seenCallRoomMessageIds.addAll(items.map { it.id })
+                0
             } else {
-                val prevIds = st.callRoomTimeline.mapTo(mutableSetOf()) { it.id }
                 val myId = st.myProfile?.id
-                val newlyArrived = items.count { it.id !in prevIds && it.senderId != myId }
+                val newlyArrived = items.count { it.id !in seenCallRoomMessageIds && it.senderId != myId }
+                seenCallRoomMessageIds.addAll(items.map { it.id })
                 st.callRoomUnreadCount + newlyArrived
             }
             st.copy(
@@ -3914,19 +3946,8 @@ class AlkemioStore(
             }
             is CallTransportEvent.Disconnected -> {
                 val active = _uiState.value.activeCall ?: return
-                activeScreenSharePresenterId = null
-                preShareCallLayoutMode = null
-                callRoomTimelineRefreshJob?.cancel()
-                callRoomTimelineRefreshJob = null
                 callServiceController.stopCallService()
-                _uiState.update {
-                    it.copy(
-                        activeCall = null,
-                        isCallChatVisible = false,
-                        callRoomTimeline = emptyList(),
-                        callRoomUnreadCount = 0,
-                    )
-                }
+                clearCallStateOnTeardown()
                 maybeMarkSelectedRoomRead()
                 maybeMarkOpenThreadRead()
                 val gw = currentClient()
@@ -4523,7 +4544,6 @@ class AlkemioStore(
                     hydrateCallRoomTimeline(
                         roomId = targetRoomId,
                         fetchRemoteHistory = false,
-                        trackUnread = event is FfiCoreEvent.TimelineUpdated,
                     )
                 }
                 refreshRoomsFromCache()

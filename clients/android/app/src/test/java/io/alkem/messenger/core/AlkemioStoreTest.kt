@@ -4059,4 +4059,81 @@ class AlkemioStoreTest {
         assertTrue(store.uiState.value.stagedAttachments.isEmpty())
         assertFalse("Temp upload for wrong room must be deleted", staleFile.exists())
     }
+
+    @Test
+    fun inCallChatPreservesComposerOnSendFailureCountsUnreadAcrossOutboxAndClearsOnJoinFailure() =
+        runTest(testDispatcher) {
+            val designTimeline = DemoFixtureFactory.timeline("room-design").toMutableList()
+            var failNextJoin = false
+            val baseGateway = FakeGateway(restoreResult = true).apply {
+                cachedTimelineOverride = { _, _ -> designTimeline.toList() }
+                fetchRoomHistoryOverride = { _, _ -> FfiTimelinePage(designTimeline.toList(), null, emptyList()) }
+            }
+            val liveGateway = object : AlkemioClientGateway by baseGateway {
+                override suspend fun joinCall(roomUuid: String, callId: String): FfiLiveKitJoin {
+                    if (failNextJoin) {
+                        failNextJoin = false
+                        throw FfiException.Network("join failed")
+                    }
+                    return baseGateway.joinCall(roomUuid, callId)
+                }
+            }
+            val store = AlkemioStore(
+                dataDir = "/tmp/test-data",
+                secureStore = FakeSecureStore(),
+                oauthAuthorizer = FakeOAuthAuthorizer(),
+                localPrefs = InMemoryLocalPreferencesStore(),
+                clientFactory = { _, _ -> liveGateway },
+                ioDispatcher = testDispatcher,
+                appShutdownScope = this,
+            )
+            store.bootstrap()
+            advanceUntilIdle()
+            store.startOrJoinCall("room-design", withVideo = false)
+            advanceUntilIdle()
+
+            // Opus #3: TimelineUpdated followed immediately by OutboxUpdated must NOT drop unread count
+            designTimeline.add(
+                designTimeline.first().copy(
+                    id = "call-race-1",
+                    roomId = "room-design",
+                    senderId = "demo-marcus",
+                    bodyPlain = "Message before outbox refresh",
+                ),
+            )
+            baseGateway.listener!!.onEvent(FfiCoreEvent.TimelineUpdated("room-design"))
+            baseGateway.listener!!.onEvent(FfiCoreEvent.OutboxUpdated("room-design"))
+            advanceUntilIdle()
+            assertEquals(1, store.uiState.value.callRoomUnreadCount)
+
+            // Opus #5: Failed sendCallRoomMessage preserves typed composer text; retry clears it
+            store.toggleCallChat()
+            advanceUntilIdle()
+            store.updateCallChatComposerText("Do not lose this message")
+            baseGateway.failNextSendText = true
+            store.sendCallRoomMessage()
+            advanceUntilIdle()
+            assertEquals("Do not lose this message", store.uiState.value.callChatComposerText)
+            assertNotNull(store.uiState.value.errorBanner)
+
+            store.sendCallRoomMessage()
+            advanceUntilIdle()
+            assertEquals("", store.uiState.value.callChatComposerText)
+
+            // Opus #4: Join failure clears activeCall, call chat visibility, timeline, unread, and composer text
+            store.leaveActiveCall()
+            advanceUntilIdle()
+            failNextJoin = true
+            store.startOrJoinCall("room-design", withVideo = false)
+            // Toggle chat open while CONNECTING before joinCall fails
+            store.setCallChatVisible(true)
+            store.updateCallChatComposerText("Draft before failure")
+            advanceUntilIdle()
+
+            assertNull(store.uiState.value.activeCall)
+            assertFalse(store.uiState.value.isCallChatVisible)
+            assertTrue(store.uiState.value.callRoomTimeline.isEmpty())
+            assertEquals(0, store.uiState.value.callRoomUnreadCount)
+            assertEquals("", store.uiState.value.callChatComposerText)
+        }
 }
