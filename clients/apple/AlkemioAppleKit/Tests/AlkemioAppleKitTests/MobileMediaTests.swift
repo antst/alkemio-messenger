@@ -99,7 +99,19 @@ final class MobileMediaTests: XCTestCase {
         try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: tmpDir) }
 
-        let store = MessengerStore(dataDir: tmpDir.path)
+        final class StaticQACallTransport: CallTransport {
+            var onSnapshotChanged: ((CallTransportSnapshot) -> Void)?
+            func connect(url: String, token: String, enableMic: Bool, enableVideo: Bool) async throws {}
+            func disconnect() async {}
+            func setMicrophone(enabled: Bool) async throws {}
+            func setCamera(enabled: Bool) async throws {}
+            func startScreenShare(source: ScreenShareSourceDescriptor?, options: ScreenShareOptions) async throws {}
+            func stopScreenShare() async throws {}
+            func selectAudioInput(deviceId: String) async {}
+            func selectAudioOutput(deviceId: String) async {}
+        }
+
+        let store = MessengerStore(dataDir: tmpDir.path, callTransport: StaticQACallTransport())
         let roomId = "!room:alkem.io"
         store.selectedRoomId = roomId
 
@@ -134,7 +146,19 @@ final class MobileMediaTests: XCTestCase {
         try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: tmpDir) }
 
-        let store = MessengerStore(dataDir: tmpDir.path)
+        final class StaticQACallTransport: CallTransport {
+            var onSnapshotChanged: ((CallTransportSnapshot) -> Void)?
+            func connect(url: String, token: String, enableMic: Bool, enableVideo: Bool) async throws {}
+            func disconnect() async {}
+            func setMicrophone(enabled: Bool) async throws {}
+            func setCamera(enabled: Bool) async throws {}
+            func startScreenShare(source: ScreenShareSourceDescriptor?, options: ScreenShareOptions) async throws {}
+            func stopScreenShare() async throws {}
+            func selectAudioInput(deviceId: String) async {}
+            func selectAudioOutput(deviceId: String) async {}
+        }
+
+        let store = MessengerStore(dataDir: tmpDir.path, callTransport: StaticQACallTransport())
         let roomId = "!room:alkem.io"
         store.selectedRoomId = roomId
 
@@ -375,7 +399,19 @@ final class MobileMediaTests: XCTestCase {
         try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: tmpDir) }
 
-        let store = MessengerStore(dataDir: tmpDir.path)
+        final class StaticQACallTransport: CallTransport {
+            var onSnapshotChanged: ((CallTransportSnapshot) -> Void)?
+            func connect(url: String, token: String, enableMic: Bool, enableVideo: Bool) async throws {}
+            func disconnect() async {}
+            func setMicrophone(enabled: Bool) async throws {}
+            func setCamera(enabled: Bool) async throws {}
+            func startScreenShare(source: ScreenShareSourceDescriptor?, options: ScreenShareOptions) async throws {}
+            func stopScreenShare() async throws {}
+            func selectAudioInput(deviceId: String) async {}
+            func selectAudioOutput(deviceId: String) async {}
+        }
+
+        let store = MessengerStore(dataDir: tmpDir.path, callTransport: StaticQACallTransport())
         store.callLayoutMode = .speaker
 
         // 1. Local/remote share starts -> auto-switches to .shareFocus and remembers .speaker
@@ -417,7 +453,19 @@ final class MobileMediaTests: XCTestCase {
         try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: tmpDir) }
 
-        let store = MessengerStore(dataDir: tmpDir.path)
+        final class StaticQACallTransport: CallTransport {
+            var onSnapshotChanged: ((CallTransportSnapshot) -> Void)?
+            func connect(url: String, token: String, enableMic: Bool, enableVideo: Bool) async throws {}
+            func disconnect() async {}
+            func setMicrophone(enabled: Bool) async throws {}
+            func setCamera(enabled: Bool) async throws {}
+            func startScreenShare(source: ScreenShareSourceDescriptor?, options: ScreenShareOptions) async throws {}
+            func stopScreenShare() async throws {}
+            func selectAudioInput(deviceId: String) async {}
+            func selectAudioOutput(deviceId: String) async {}
+        }
+
+        let store = MessengerStore(dataDir: tmpDir.path, callTransport: StaticQACallTransport())
         var openCount = 0
         var closeCount = 0
         var focusCount = 0
@@ -521,7 +569,19 @@ final class MobileMediaTests: XCTestCase {
         try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: tmpDir) }
 
-        let store = MessengerStore(dataDir: tmpDir.path)
+        final class StaticQACallTransport: CallTransport {
+            var onSnapshotChanged: ((CallTransportSnapshot) -> Void)?
+            func connect(url: String, token: String, enableMic: Bool, enableVideo: Bool) async throws {}
+            func disconnect() async {}
+            func setMicrophone(enabled: Bool) async throws {}
+            func setCamera(enabled: Bool) async throws {}
+            func startScreenShare(source: ScreenShareSourceDescriptor?, options: ScreenShareOptions) async throws {}
+            func stopScreenShare() async throws {}
+            func selectAudioInput(deviceId: String) async {}
+            func selectAudioOutput(deviceId: String) async {}
+        }
+
+        let store = MessengerStore(dataDir: tmpDir.path, callTransport: StaticQACallTransport())
         var closeCount = 0
         store.onCloseCallWindow = { closeCount += 1 }
 
@@ -615,7 +675,19 @@ final class MobileMediaTests: XCTestCase {
         try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: tmpDir) }
 
-        let store = MessengerStore(dataDir: tmpDir.path)
+        final class StaticQACallTransport: CallTransport {
+            var onSnapshotChanged: ((CallTransportSnapshot) -> Void)?
+            func connect(url: String, token: String, enableMic: Bool, enableVideo: Bool) async throws {}
+            func disconnect() async {}
+            func setMicrophone(enabled: Bool) async throws {}
+            func setCamera(enabled: Bool) async throws {}
+            func startScreenShare(source: ScreenShareSourceDescriptor?, options: ScreenShareOptions) async throws {}
+            func stopScreenShare() async throws {}
+            func selectAudioInput(deviceId: String) async {}
+            func selectAudioOutput(deviceId: String) async {}
+        }
+
+        let store = MessengerStore(dataDir: tmpDir.path, callTransport: StaticQACallTransport())
         store.sessionState = .signedIn
         let callRoomId = "design-sync"
         store.selectedRoomId = callRoomId
