@@ -691,6 +691,7 @@ pub mod ffi {
         pub editor_url: String,
         pub token: String,
         pub expires_at: String,
+        pub expires_at_ms: i64,
         pub edit_denied_reason: String,
         pub can_edit: bool,
     }
@@ -698,6 +699,15 @@ pub mod ffi {
     #[derive(Debug, Clone)]
     pub struct CppWopiDocumentSessionResult {
         pub session: CppWopiDocumentSession,
+        pub error: CppError,
+    }
+
+    #[derive(Debug, Clone)]
+    pub struct CppRoomMessageContextPageResult {
+        pub items: Vec<CppTimelineItem>,
+        pub target_event_found: bool,
+        pub start_token: String,
+        pub end_token: String,
         pub error: CppError,
     }
 
@@ -2298,7 +2308,7 @@ pub mod ffi {
             room_id: &str,
             event_id: &str,
             limit: u32,
-        ) -> CppTimelineResult;
+        ) -> CppRoomMessageContextPageResult;
         fn cached_spaces_json(self: &CppAlkemioClient) -> CppStringResult;
         fn list_my_spaces_json(self: &CppAlkemioClient) -> CppStringResult;
         fn get_space_detail_json(self: &CppAlkemioClient, space_id: &str) -> CppStringResult;
@@ -2802,23 +2812,28 @@ fn map_room_kind(kind: RoomKind) -> ffi::CppRoomKind {
     }
 }
 
-fn unmap_room_kind(kind: ffi::CppRoomKind) -> RoomKind {
+fn try_unmap_room_kind(kind: ffi::CppRoomKind) -> DomainResult<RoomKind> {
     match kind {
-        ffi::CppRoomKind::Direct => RoomKind::Direct,
-        ffi::CppRoomKind::Group => RoomKind::Group,
-        ffi::CppRoomKind::Updates => RoomKind::Updates,
-        ffi::CppRoomKind::Comments => RoomKind::Comments,
-        ffi::CppRoomKind::Discussion => RoomKind::Discussion,
-        _ => RoomKind::Discussion,
+        ffi::CppRoomKind::Direct => Ok(RoomKind::Direct),
+        ffi::CppRoomKind::Group => Ok(RoomKind::Group),
+        ffi::CppRoomKind::Updates => Ok(RoomKind::Updates),
+        ffi::CppRoomKind::Comments => Ok(RoomKind::Comments),
+        ffi::CppRoomKind::Discussion => Ok(RoomKind::Discussion),
+        _ => Err(DomainError::InvalidConfig(
+            "unknown room kind enum value".into(),
+        )),
     }
 }
 
-fn parse_post_order(raw: &str) -> PostOrder {
+fn try_parse_post_order(raw: &str) -> DomainResult<PostOrder> {
     match raw.trim().to_ascii_lowercase().as_str() {
-        "manual" => PostOrder::Manual,
-        "oldest" => PostOrder::Oldest,
-        "most_active" | "mostactive" => PostOrder::MostActive,
-        _ => PostOrder::Newest,
+        "" | "newest" => Ok(PostOrder::Newest),
+        "manual" => Ok(PostOrder::Manual),
+        "oldest" => Ok(PostOrder::Oldest),
+        "most_active" | "mostactive" => Ok(PostOrder::MostActive),
+        other => Err(DomainError::InvalidConfig(format!(
+            "invalid post order: {other}"
+        ))),
     }
 }
 
@@ -2844,6 +2859,7 @@ fn empty_wopi_session() -> ffi::CppWopiDocumentSession {
         editor_url: String::new(),
         token: String::new(),
         expires_at: String::new(),
+        expires_at_ms: 0,
         edit_denied_reason: String::new(),
         can_edit: false,
     }
@@ -2857,6 +2873,7 @@ fn map_wopi_session(s: WopiDocumentSession) -> ffi::CppWopiDocumentSession {
         editor_url: s.editor_url,
         token: s.token,
         expires_at: s.expires_at,
+        expires_at_ms: s.expires_at_ms,
         edit_denied_reason: s.edit_denied_reason.unwrap_or_default(),
         can_edit: s.can_edit,
     }
@@ -6139,10 +6156,19 @@ impl CppAlkemioClient {
                 };
             }
         };
-        match self.rt.block_on(
-            self.engine
-                .acquire_room_interest(rid, unmap_room_kind(kind)),
-        ) {
+        let domain_kind = match try_unmap_room_kind(kind) {
+            Ok(k) => k,
+            Err(err) => {
+                return ffi::CppU64Result {
+                    value: 0,
+                    error: map_error(err),
+                };
+            }
+        };
+        match self
+            .rt
+            .block_on(self.engine.acquire_room_interest(rid, domain_kind))
+        {
             Ok(lease) => ffi::CppU64Result {
                 value: lease,
                 error: no_error(),
@@ -6171,12 +6197,15 @@ impl CppAlkemioClient {
         room_id: &str,
         event_id: &str,
         limit: u32,
-    ) -> ffi::CppTimelineResult {
+    ) -> ffi::CppRoomMessageContextPageResult {
         let rid = match parse_uuid(room_id, "room_id") {
             Ok(u) => RoomId(u),
             Err(err) => {
-                return ffi::CppTimelineResult {
+                return ffi::CppRoomMessageContextPageResult {
                     items: Vec::new(),
+                    target_event_found: false,
+                    start_token: String::new(),
+                    end_token: String::new(),
                     error: map_error(err),
                 };
             }
@@ -6184,8 +6213,11 @@ impl CppAlkemioClient {
         let eid = match parse_uuid(event_id, "event_id") {
             Ok(u) => MessageId(u),
             Err(err) => {
-                return ffi::CppTimelineResult {
+                return ffi::CppRoomMessageContextPageResult {
                     items: Vec::new(),
+                    target_event_found: false,
+                    start_token: String::new(),
+                    end_token: String::new(),
                     error: map_error(err),
                 };
             }
@@ -6194,12 +6226,18 @@ impl CppAlkemioClient {
             .rt
             .block_on(self.engine.fetch_room_message_context(rid, eid, limit))
         {
-            Ok(items) => ffi::CppTimelineResult {
-                items: map_timeline_items_with_presentation(items),
+            Ok(page) => ffi::CppRoomMessageContextPageResult {
+                items: map_timeline_items_with_presentation(page.items),
+                target_event_found: page.target_event_found,
+                start_token: page.start_token.unwrap_or_default(),
+                end_token: page.end_token.unwrap_or_default(),
                 error: no_error(),
             },
-            Err(err) => ffi::CppTimelineResult {
+            Err(err) => ffi::CppRoomMessageContextPageResult {
                 items: Vec::new(),
+                target_event_found: false,
+                start_token: String::new(),
+                end_token: String::new(),
                 error: map_error(err),
             },
         }
@@ -6267,11 +6305,20 @@ impl CppAlkemioClient {
         } else {
             Some(after.trim().to_string())
         };
+        let parsed_order = match try_parse_post_order(order) {
+            Ok(o) => o,
+            Err(err) => {
+                return ffi::CppStringResult {
+                    value: String::new(),
+                    error: map_error(err),
+                };
+            }
+        };
         json_string_result(self.rt.block_on(self.engine.list_space_posts(
             sid,
             stage,
             kinds_opt,
-            parse_post_order(order),
+            parsed_order,
             first,
             after_opt,
         )))
@@ -6312,10 +6359,19 @@ impl CppAlkemioClient {
         } else {
             Some(after.trim().to_string())
         };
+        let parsed_order = match try_parse_post_order(order) {
+            Ok(o) => o,
+            Err(err) => {
+                return ffi::CppStringResult {
+                    value: String::new(),
+                    error: map_error(err),
+                };
+            }
+        };
         json_string_result(self.rt.block_on(self.engine.list_post_responses(
             pid,
             mine_only,
-            parse_post_order(order),
+            parsed_order,
             first,
             after_opt,
         )))

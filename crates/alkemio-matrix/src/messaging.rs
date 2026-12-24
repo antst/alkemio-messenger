@@ -2,7 +2,8 @@ use std::collections::HashSet;
 
 use alkemio_domain::{
     ActorId, DomainError, DomainResult, MatrixIdCodec, MediaAttachment, Mentions, MessageBody,
-    MessageContent, MessageId, PresenceState, RoomId, TimelineItem, TimelinePage,
+    MessageContent, MessageId, PresenceState, RoomId, RoomMessageContextPage, TimelineItem,
+    TimelinePage,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -48,6 +49,8 @@ struct ContextResp {
     event: Option<Value>,
     #[serde(default)]
     events_after: Vec<Value>,
+    start: Option<String>,
+    end: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -424,13 +427,16 @@ impl<'a> MessagingOps<'a> {
     /// `GET /_matrix/client/v3/rooms/{roomId}/context/{eventId}?limit={limit}` so notification
     /// deep-links jump directly to older comments without backfilling from the newest message
     /// (`ADR-0018`). Returns items in chronological order (`events_before` reversed + `event` +
-    /// `events_after`).
+    /// `events_after`) alongside `start`/`end` pagination tokens so the UI can page in either
+    /// direction without mutating the contiguous local timeline cache.
+    ///
+    /// `limit` is clamped to `1..=100` (Matrix Client-Server API `/context` per-side window cap).
     pub async fn fetch_room_context(
         &self,
         room_id: RoomId,
         event_id: MessageId,
         limit: u32,
-    ) -> DomainResult<Vec<TimelineItem>> {
+    ) -> DomainResult<RoomMessageContextPage> {
         let room = self.codec.format_room(room_id);
         let ev = self.codec.format_event(event_id);
         let path = format!(
@@ -440,25 +446,33 @@ impl<'a> MessagingOps<'a> {
             limit.clamp(1, 100)
         );
         let resp: ContextResp = self.http.get_json(&path).await?;
-        let mut before: Vec<TimelineItem> = resp
+        let mut items: Vec<TimelineItem> = resp
             .events_before
             .iter()
             .filter_map(|raw| decode_timeline_event(self.codec, room_id, self.my_actor_id, raw))
             .collect();
-        before.reverse();
-        if let Some(target) = resp
+        items.reverse();
+        let target_event_found = if let Some(target) = resp
             .event
             .as_ref()
             .and_then(|raw| decode_timeline_event(self.codec, room_id, self.my_actor_id, raw))
         {
-            before.push(target);
-        }
+            items.push(target);
+            true
+        } else {
+            false
+        };
         for raw in &resp.events_after {
             if let Some(item) = decode_timeline_event(self.codec, room_id, self.my_actor_id, raw) {
-                before.push(item);
+                items.push(item);
             }
         }
-        Ok(before)
+        Ok(RoomMessageContextPage {
+            items,
+            target_event_found,
+            start_token: resp.start,
+            end_token: resp.end,
+        })
     }
 
     pub async fn fetch_thread_replies(

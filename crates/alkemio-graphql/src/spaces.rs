@@ -107,7 +107,7 @@ fragment PostItemFields on Post {
             type
         }
         ... on LinkContent {
-            link { url title description }
+            link { uri title description }
         }
         ... on GalleryContent {
             images { alt file { url mime } }
@@ -179,6 +179,18 @@ fn parse_rfc3339_ms(raw: Option<&str>) -> Option<i64> {
     Some(total_secs * 1_000 + millis)
 }
 
+fn is_loopback_http(url: &Url) -> bool {
+    if url.scheme() != "http" {
+        return false;
+    }
+    match url.host() {
+        Some(url::Host::Domain(d)) => d.eq_ignore_ascii_case("localhost"),
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        None => false,
+    }
+}
+
 fn validate_external_or_same_origin_https_url(raw: &str, endpoint: &Url) -> Option<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.starts_with("//") {
@@ -188,17 +200,32 @@ fn validate_external_or_same_origin_https_url(raw: &str, endpoint: &Url) -> Opti
         return resolve_same_origin_url(trimmed, endpoint.as_str());
     }
     let parsed = Url::parse(trimmed).ok()?;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return None;
+    }
     match parsed.scheme() {
         "https" => Some(parsed.to_string()),
-        "http" => {
-            let is_loopback = match parsed.host() {
-                Some(url::Host::Domain(d)) => d.eq_ignore_ascii_case("localhost"),
-                Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
-                Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
-                None => false,
-            };
-            is_loopback.then(|| parsed.to_string())
+        "http" if is_loopback_http(&parsed) && is_loopback_http(endpoint) => {
+            Some(parsed.to_string())
         }
+        _ => None,
+    }
+}
+
+fn validate_post_link_url(raw: &str, endpoint: &Url) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.starts_with("//") {
+        return None;
+    }
+    if trimmed.starts_with('/') {
+        return resolve_same_origin_url(trimmed, endpoint.as_str());
+    }
+    let parsed = Url::parse(trimmed).ok()?;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return None;
+    }
+    match parsed.scheme() {
+        "https" | "http" | "mailto" => Some(parsed.to_string()),
         _ => None,
     }
 }
@@ -247,7 +274,9 @@ fn parse_room_kind(raw: &str) -> RoomKind {
         "COMMENTS" => RoomKind::Comments,
         "DISCUSSION" => RoomKind::Discussion,
         "DIRECT" => RoomKind::Direct,
-        _ => RoomKind::Group,
+        "GROUP" => RoomKind::Group,
+        // Never misclassify an unknown non-standard room kind as a conversation (`Group`).
+        _ => RoomKind::Discussion,
     }
 }
 
@@ -563,7 +592,7 @@ struct WirePollOption {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct WireLink {
-    url: String,
+    uri: String,
     title: Option<String>,
     description: Option<String>,
 }
@@ -742,11 +771,22 @@ impl WirePost {
                     settings,
                     options,
                 } => {
-                    let allows_multiple = settings
+                    // Server poll settings schema (`attribute_type_settings` `core/poll_option`)
+                    // defines integer `min` (default 1, >= 1) and `max` (default 1, 0 = unlimited).
+                    let min_choices = settings
                         .as_ref()
-                        .and_then(|s| s.get("multipleChoice").or_else(|| s.get("allowMultiple")))
-                        .and_then(Value::as_bool)
-                        .unwrap_or(false);
+                        .and_then(|s| s.get("min"))
+                        .and_then(Value::as_u64)
+                        .and_then(|v| u32::try_from(v).ok())
+                        .unwrap_or(1)
+                        .max(1);
+                    let max_choices = settings
+                        .as_ref()
+                        .and_then(|s| s.get("max"))
+                        .and_then(Value::as_u64)
+                        .and_then(|v| u32::try_from(v).ok())
+                        .unwrap_or(1);
+                    let allows_multiple = max_choices == 0 || max_choices > 1;
                     poll = Some(PollContentView {
                         question,
                         status: if status.eq_ignore_ascii_case("CLOSED") {
@@ -769,6 +809,8 @@ impl WirePost {
                         total_votes: total_votes.and_then(|v| u32::try_from(v).ok()),
                         my_votes,
                         allows_multiple,
+                        min_choices,
+                        max_choices,
                     });
                 }
                 WirePostContent::EventContent {
@@ -793,9 +835,7 @@ impl WirePost {
                     });
                 }
                 WirePostContent::LinkContent { link: wire_link } => {
-                    if let Some(safe_url) =
-                        validate_external_or_same_origin_https_url(&wire_link.url, endpoint)
-                    {
+                    if let Some(safe_url) = validate_post_link_url(&wire_link.uri, endpoint) {
                         link = Some(LinkContentView {
                             url: safe_url,
                             title: wire_link.title,
@@ -914,13 +954,19 @@ impl WirePost {
 }
 
 impl AlkemioGraphqlClient {
-    /// Lists all Spaces the current viewer is a member of (including subspaces up to depth 2),
-    /// enriched with `viewer.recentSpaces` participation timestamps.
+    /// Lists all Spaces the current viewer is a member of (including subspaces), paginating
+    /// until `hasNextPage == false`, and enriched with `viewer.recentSpaces` participation
+    /// timestamps.
+    ///
+    /// Note: `server-go` preflight (`resolver/explorer_selection.go:192-197`) only permits
+    /// `membership`, `includeChildren`, and `public` in `SpaceFilter` when `membership: true`,
+    /// so we filter `SpaceKind::Space` client-side.
     pub async fn list_my_spaces(&self) -> DomainResult<Vec<SpaceSummary>> {
-        let query = format!(
-            "query NativeMySpaces {{
-                spaces(filter: {{ membership: true, includeChildren: true, kind: SPACE }}, order: PROMOTED_OLDEST, first: 500) {{
+        let first_page_query = format!(
+            "query NativeMySpaces($after: String) {{
+                spaces(filter: {{ membership: true, includeChildren: true }}, order: PROMOTED_OLDEST, first: 500, after: $after) {{
                     edges {{ node {{ ...SpaceSummaryFields }} }}
+                    pageInfo {{ endCursor hasNextPage }}
                 }}
                 viewer {{
                     recentSpaces(first: 20) {{
@@ -930,14 +976,25 @@ impl AlkemioGraphqlClient {
                 }}
             }} {SPACE_SUMMARY_FIELDS}"
         );
+        let next_page_query = format!(
+            "query NativeMySpacesPage($after: String) {{
+                spaces(filter: {{ membership: true, includeChildren: true }}, order: PROMOTED_OLDEST, first: 500, after: $after) {{
+                    edges {{ node {{ ...SpaceSummaryFields }} }}
+                    pageInfo {{ endCursor hasNextPage }}
+                }}
+            }} {SPACE_SUMMARY_FIELDS}"
+        );
         #[derive(Deserialize)]
         struct Edge {
             node: WireSpaceSummary,
         }
         #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
         struct Conn {
             #[serde(default)]
             edges: Vec<Edge>,
+            #[serde(default)]
+            page_info: Option<WirePageInfo>,
         }
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase")]
@@ -957,22 +1014,45 @@ impl AlkemioGraphqlClient {
             viewer: Option<ViewerSlice>,
         }
 
-        let data: Data = self.execute(&query, json!({})).await?;
+        let mut all_nodes: Vec<WireSpaceSummary> = Vec::new();
         let mut recent_by_id: HashMap<Uuid, i64> = HashMap::new();
-        if let Some(viewer) = data.viewer {
-            for entry in viewer.recent_spaces {
-                if let Some(ts) = parse_rfc3339_ms(entry.last_participated_at.as_deref()) {
-                    recent_by_id.insert(entry.space.id, ts);
+        let mut after: Option<String> = None;
+        let mut is_first = true;
+        // Defensive upper bound against buggy infinite cursor loops on remote servers.
+        for _ in 0..20 {
+            let query = if is_first {
+                &first_page_query
+            } else {
+                &next_page_query
+            };
+            let data: Data = self
+                .execute_allow_partial_errors(query, json!({ "after": after }))
+                .await?;
+            if is_first && let Some(viewer) = data.viewer {
+                for entry in viewer.recent_spaces {
+                    if let Some(ts) = parse_rfc3339_ms(entry.last_participated_at.as_deref()) {
+                        recent_by_id.insert(entry.space.id, ts);
+                    }
                 }
             }
+            is_first = false;
+            all_nodes.extend(data.spaces.edges.into_iter().map(|e| e.node));
+            match data.spaces.page_info {
+                Some(pi) if pi.has_next_page && pi.end_cursor.is_some() => {
+                    if pi.end_cursor == after {
+                        break;
+                    }
+                    after = pi.end_cursor;
+                }
+                _ => break,
+            }
         }
-        Ok(data
-            .spaces
-            .edges
+        Ok(all_nodes
             .into_iter()
-            .map(|e| {
-                let ts = recent_by_id.get(&e.node.id).copied();
-                e.node.into_domain(&self.endpoint, ts)
+            .filter_map(|node| {
+                let ts = recent_by_id.get(&node.id).copied();
+                let summary = node.into_domain(&self.endpoint, ts);
+                (summary.kind == SpaceKind::Space).then_some(summary)
             })
             .collect())
     }
@@ -1028,7 +1108,9 @@ impl AlkemioGraphqlClient {
             subtree: Option<RoomConn>,
         }
 
-        let data: Data = self.execute(&query, json!({ "id": space_id })).await?;
+        let data: Data = self
+            .execute_allow_partial_errors(&query, json!({ "id": space_id }))
+            .await?;
         let Some(SpaceNode::Space(wire)) = data.node else {
             return Ok(None);
         };
@@ -1052,12 +1134,13 @@ impl AlkemioGraphqlClient {
             .unwrap_or_default()
             .into_iter()
             .map(|st| {
+                // Stage settings schema (`core/stage`) uses `visible: boolean` (default true).
                 let is_hidden = st
                     .settings
                     .as_ref()
-                    .and_then(|s| s.get("hidden").or_else(|| s.get("isHidden")))
+                    .and_then(|s| s.get("visible"))
                     .and_then(Value::as_bool)
-                    .unwrap_or(false);
+                    == Some(false);
                 SpaceStage {
                     is_current: current_stage_id == Some(st.id),
                     id: st.id,
@@ -1318,6 +1401,8 @@ impl AlkemioGraphqlClient {
             id: Uuid,
             entity_type: String,
             about: Option<WireAbout>,
+            document_about: Option<WireAbout>,
+            doc_type: Option<String>,
         }
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase")]
@@ -1355,7 +1440,7 @@ impl AlkemioGraphqlClient {
                                     id entityType
                                     ... on Post {{ about {{ displayName }} }}
                                     ... on Space {{ about {{ displayName }} }}
-                                    ... on Document {{ about {{ displayName }} }}
+                                    ... on Document {{ docType documentAbout: about {{ displayName }} }}
                                 }}
                             }}
                         }}
@@ -1388,7 +1473,7 @@ impl AlkemioGraphqlClient {
                                     id entityType
                                     ... on Post {{ about {{ displayName }} }}
                                     ... on Space {{ about {{ displayName }} }}
-                                    ... on Document {{ about {{ displayName }} }}
+                                    ... on Document {{ docType documentAbout: about {{ displayName }} }}
                                 }}
                             }}
                         }}
@@ -1421,16 +1506,18 @@ impl AlkemioGraphqlClient {
                     .and_then(|a| a.display_name)
                     .map(|s| s.trim().to_string())
                     .filter(|s| !s.is_empty());
-                let (subject_id, subject_type, subject_title) = match n.subject {
+                let (subject_id, subject_type, subject_doc_type, subject_title) = match n.subject {
                     Some(sub) => (
                         Some(sub.id),
                         Some(sub.entity_type),
+                        sub.doc_type.as_deref().map(SpaceDocumentType::from_wire),
                         sub.about
+                            .or(sub.document_about)
                             .and_then(|a| a.display_name)
                             .map(|s| s.trim().to_string())
                             .filter(|s| !s.is_empty()),
                     ),
-                    None => (None, None, None),
+                    None => (None, None, None, None),
                 };
                 SpaceActivityItem {
                     id: n.id,
@@ -1440,6 +1527,7 @@ impl AlkemioGraphqlClient {
                     space_title,
                     subject_id,
                     subject_type,
+                    subject_doc_type,
                     subject_title,
                     created_at_ms: parse_rfc3339_ms(n.created_at.as_deref()).unwrap_or(0),
                 }
@@ -1618,6 +1706,12 @@ impl AlkemioGraphqlClient {
             return Err(DomainError::Forbidden("document access denied".into()));
         }
         let doc_type = SpaceDocumentType::from_wire(&doc.doc_type);
+        if !doc_type.is_office_wopi() {
+            return Err(DomainError::InvalidConfig(format!(
+                "document {} ({}) is not a Collabora WOPI Office document",
+                doc.id, doc.doc_type
+            )));
+        }
         let title = doc
             .about
             .and_then(|a| a.display_name)
@@ -1663,6 +1757,9 @@ impl AlkemioGraphqlClient {
         if sess.token.trim().is_empty() {
             return Err(DomainError::Protocol("WOPI session token is empty".into()));
         }
+        let expires_at_ms = parse_rfc3339_ms(Some(&sess.expires_at)).ok_or_else(|| {
+            DomainError::Protocol("WOPI session expiresAt is not a valid RFC3339 timestamp".into())
+        })?;
 
         Ok(WopiDocumentSession {
             document_id: DocumentId(doc.id),
@@ -1671,6 +1768,7 @@ impl AlkemioGraphqlClient {
             editor_url,
             token: sess.token,
             expires_at: sess.expires_at,
+            expires_at_ms,
             can_edit: doc.can.edit && sess.edit_denied_reason.is_none(),
             edit_denied_reason: sess.edit_denied_reason,
         })
@@ -1735,41 +1833,78 @@ mod tests {
     #[tokio::test]
     async fn list_my_spaces_and_open_wopi_document_contract() {
         let space_id = Uuid::new_v4();
+        let pack_id = Uuid::new_v4();
         let doc_id = Uuid::new_v4();
         let endpoint = spawn_gql_mock(move |auth, body| {
             assert_eq!(auth, "Bearer tok-spaces");
             let query = body["query"].as_str().unwrap_or_default();
             if query.contains("NativeMySpaces") {
-                (
-                    200,
-                    json!({
-                        "data": {
-                            "spaces": {
-                                "edges": [{
-                                    "node": {
-                                        "id": space_id,
-                                        "handle": "coastal-lab",
-                                        "url": "/hub/coastal-lab",
-                                        "kind": "SPACE",
-                                        "status": "ACTIVE",
-                                        "depth": 0,
-                                        "audience": "REGISTERED",
-                                        "memberCount": 42,
-                                        "about": { "displayName": "Coastal Lab", "tagline": "Tidal resilience" },
-                                        "parent": null,
-                                        "currentStage": { "id": Uuid::new_v4(), "name": "Evaluate submissions" }
-                                    }
-                                }]
-                            },
-                            "viewer": {
-                                "recentSpaces": [{
-                                    "lastParticipatedAt": "2026-12-24T10:00:00Z",
-                                    "space": { "id": space_id }
-                                }]
+                // Server preflight rejects `kind:` alongside `membership: true`.
+                assert!(
+                    !query.contains("kind: SPACE"),
+                    "spaces(filter: membership: true) must never include kind:"
+                );
+                let after = body["variables"]["after"].as_str();
+                if after.is_none() {
+                    (
+                        200,
+                        json!({
+                            "data": {
+                                "spaces": {
+                                    "edges": [{
+                                        "node": {
+                                            "id": space_id,
+                                            "handle": "coastal-lab",
+                                            "url": "/hub/coastal-lab",
+                                            "kind": "SPACE",
+                                            "status": "ACTIVE",
+                                            "depth": 0,
+                                            "audience": "REGISTERED",
+                                            "memberCount": 42,
+                                            "about": { "displayName": "Coastal Lab", "tagline": "Tidal resilience" },
+                                            "parent": null,
+                                            "currentStage": { "id": Uuid::new_v4(), "name": "Evaluate submissions" }
+                                        }
+                                    }],
+                                    "pageInfo": { "endCursor": "c1", "hasNextPage": true }
+                                },
+                                "viewer": {
+                                    "recentSpaces": [{
+                                        "lastParticipatedAt": "2026-12-24T10:00:00Z",
+                                        "space": { "id": space_id }
+                                    }]
+                                }
                             }
-                        }
-                    }),
-                )
+                        }),
+                    )
+                } else {
+                    assert_eq!(after, Some("c1"));
+                    (
+                        200,
+                        json!({
+                            "data": {
+                                "spaces": {
+                                    "edges": [{
+                                        "node": {
+                                            "id": pack_id,
+                                            "handle": "starter-pack",
+                                            "url": "/pack/starter-pack",
+                                            "kind": "PACK",
+                                            "status": "ACTIVE",
+                                            "depth": 0,
+                                            "audience": "PUBLIC",
+                                            "memberCount": 3,
+                                            "about": { "displayName": "Starter Pack" },
+                                            "parent": null,
+                                            "currentStage": null
+                                        }
+                                    }],
+                                    "pageInfo": { "endCursor": "c2", "hasNextPage": false }
+                                }
+                            }
+                        }),
+                    )
+                }
             } else if query.contains("NativeWopiDocMeta") {
                 (
                     200,
@@ -1815,6 +1950,7 @@ mod tests {
 
         let spaces = client.list_my_spaces().await.unwrap();
         assert_eq!(spaces.len(), 1);
+        assert_eq!(spaces[0].id, space_id);
         assert_eq!(spaces[0].display_name, "Coastal Lab");
         assert_eq!(spaces[0].member_count, Some(42));
         assert!(spaces[0].last_participated_at_ms.is_some());
@@ -1824,10 +1960,193 @@ mod tests {
         assert_eq!(wopi.title, "Budget 2027.xlsx");
         assert!(wopi.can_edit);
         assert!(wopi.editor_url.starts_with("https://collabora.alkem.io/"));
+        assert!(wopi.expires_at_ms > 0);
+        // Debug output must redact both token and editor_url.
+        let dbg = format!("{wopi:?}");
+        assert!(!dbg.contains("wopi-secret-token"));
+        assert!(!dbg.contains("collabora.alkem.io"));
     }
 
     #[tokio::test]
-    async fn open_wopi_document_rejects_unsafe_javascript_editor_url() {
+    async fn space_posts_poll_min_max_link_uri_and_activity_document_alias_contract() {
+        let space_id = Uuid::new_v4();
+        let poll_post_id = Uuid::new_v4();
+        let link_post_id = Uuid::new_v4();
+        let opt_a = Uuid::new_v4();
+        let opt_b = Uuid::new_v4();
+        let act_id = Uuid::new_v4();
+        let doc_id = Uuid::new_v4();
+
+        let endpoint = spawn_gql_mock(move |_auth, body| {
+            let query = body["query"].as_str().unwrap_or_default();
+            if query.contains("NativeSpacePosts") {
+                assert!(
+                    query.contains("link { uri title description }"),
+                    "LinkContent must query Link.uri, not Link.url"
+                );
+                (
+                    200,
+                    json!({
+                        "data": {
+                            "spacePosts": {
+                                "edges": [
+                                    {
+                                        "node": {
+                                            "id": poll_post_id,
+                                            "handle": "q4-poll",
+                                            "url": "/hub/lab/posts/q4-poll",
+                                            "sortOrder": 1,
+                                            "status": "PUBLISHED",
+                                            "contentKind": "poll",
+                                            "responseCount": 0,
+                                            "commentsEnabled": true,
+                                            "tags": [],
+                                            "createdAt": "2026-12-24T10:00:00Z",
+                                            "updatedAt": "2026-12-24T10:00:00Z",
+                                            "about": { "displayName": "Priorities Poll" },
+                                            "can": { "read": true, "vote": true },
+                                            "content": {
+                                                "__typename": "PollContent",
+                                                "question": "Pick two",
+                                                "status": "OPEN",
+                                                "totalVotes": 4,
+                                                "myVotes": [opt_a],
+                                                "settings": { "min": 2, "max": 3 },
+                                                "options": [
+                                                    { "id": opt_a, "value": "Option A", "sortOrder": 0, "votes": 2, "percentage": 50, "mine": true },
+                                                    { "id": opt_b, "value": "Option B", "sortOrder": 1, "votes": 2, "percentage": 50, "mine": false }
+                                                ]
+                                            }
+                                        }
+                                    },
+                                    {
+                                        "node": {
+                                            "id": link_post_id,
+                                            "handle": "spec-link",
+                                            "url": "/hub/lab/posts/spec-link",
+                                            "sortOrder": 2,
+                                            "status": "PUBLISHED",
+                                            "contentKind": "cta",
+                                            "responseCount": 0,
+                                            "commentsEnabled": false,
+                                            "tags": [],
+                                            "createdAt": "2026-12-24T10:05:00Z",
+                                            "updatedAt": "2026-12-24T10:05:00Z",
+                                            "about": { "displayName": "External Link" },
+                                            "can": { "read": true },
+                                            "content": {
+                                                "__typename": "LinkContent",
+                                                "link": { "uri": "https://example.org/doc", "title": "Spec", "description": "Details" }
+                                            }
+                                        }
+                                    }
+                                ],
+                                "pageInfo": { "endCursor": null, "hasNextPage": false }
+                            }
+                        }
+                    }),
+                )
+            } else if query.contains("NativeSpaceActivity") {
+                assert!(
+                    query.contains("documentAbout: about"),
+                    "Document.about must be aliased to avoid nullability conflict with Post/Space.about"
+                );
+                (
+                    200,
+                    json!({
+                        "data": {
+                            "spaceActivity": {
+                                "edges": [{
+                                    "node": {
+                                        "id": act_id,
+                                        "type": "document.updated",
+                                        "createdAt": "2026-12-24T12:00:00Z",
+                                        "space": { "id": space_id, "about": { "displayName": "Lab" } },
+                                        "subject": {
+                                            "id": doc_id,
+                                            "entityType": "document",
+                                            "docType": "OFFICE_SHEET",
+                                            "documentAbout": { "displayName": "Budget.xlsx" }
+                                        }
+                                    }
+                                }],
+                                "pageInfo": { "endCursor": null, "hasNextPage": false }
+                            }
+                        }
+                    }),
+                )
+            } else {
+                (400, json!({}))
+            }
+        })
+        .await;
+
+        let client = AlkemioGraphqlClient::new(
+            reqwest::Client::new(),
+            endpoint,
+            Arc::new(StaticToken("tok")),
+        );
+
+        let page = client
+            .list_space_posts(space_id, None, None, PostOrder::Manual, 20, None)
+            .await
+            .unwrap();
+        assert_eq!(page.items.len(), 2);
+        let poll = page.items[0].poll.as_ref().expect("poll parsed");
+        assert!(poll.allows_multiple);
+        assert_eq!(poll.min_choices, 2);
+        assert_eq!(poll.max_choices, 3);
+        let link = page.items[1].link.as_ref().expect("link parsed");
+        assert_eq!(link.url, "https://example.org/doc");
+
+        let act = client
+            .list_activity(Some(space_id), false, 20, None)
+            .await
+            .unwrap();
+        assert_eq!(act.items.len(), 1);
+        assert_eq!(act.items[0].subject_title.as_deref(), Some("Budget.xlsx"));
+        assert_eq!(
+            act.items[0].subject_doc_type,
+            Some(SpaceDocumentType::OfficeSheet)
+        );
+    }
+
+    #[tokio::test]
+    async fn open_wopi_document_rejects_unsafe_urls_and_non_office_docs() {
+        let remote_ep = Url::parse("https://alkem.io/graphql").unwrap();
+        assert!(
+            validate_external_or_same_origin_https_url("javascript:alert(1)", &remote_ep).is_none()
+        );
+        assert!(
+            validate_external_or_same_origin_https_url("file:///etc/passwd", &remote_ep).is_none()
+        );
+        assert!(
+            validate_external_or_same_origin_https_url(
+                "http://collabora.alkem.io/cool",
+                &remote_ep
+            )
+            .is_none()
+        );
+        assert!(
+            validate_external_or_same_origin_https_url("http://127.0.0.1:9980/cool", &remote_ep)
+                .is_none()
+        );
+        assert!(
+            validate_external_or_same_origin_https_url(
+                "https://alkem.io@evil.example/cool",
+                &remote_ep
+            )
+            .is_none()
+        );
+        assert!(
+            validate_external_or_same_origin_https_url(
+                "https://collabora.alkem.io/cool",
+                &remote_ep
+            )
+            .is_some()
+        );
+
+        // Non-Office (RICHTEXT) document must fail BEFORE calling openDocument mutation.
         let doc_id = Uuid::new_v4();
         let endpoint = spawn_gql_mock(move |_auth, body| {
             let query = body["query"].as_str().unwrap_or_default();
@@ -1839,29 +2158,16 @@ mod tests {
                             "node": {
                                 "__typename": "Document",
                                 "id": doc_id,
-                                "docType": "OFFICE_TEXT",
-                                "engine": "wopi",
-                                "about": { "displayName": "Spec.docx" },
+                                "docType": "RICHTEXT",
+                                "engine": "yjs",
+                                "about": { "displayName": "Memo" },
                                 "can": { "read": true, "edit": true }
                             }
                         }
                     }),
                 )
             } else {
-                (
-                    200,
-                    json!({
-                        "data": {
-                            "openDocument": {
-                                "kind": "WOPI",
-                                "editorUrl": "javascript:alert(1)",
-                                "token": "tok",
-                                "expiresAt": "2026-12-24T18:00:00Z",
-                                "editDeniedReason": null
-                            }
-                        }
-                    }),
-                )
+                panic!("openDocument must NOT be called for non-WOPI RICHTEXT document");
             }
         })
         .await;
@@ -1875,6 +2181,6 @@ mod tests {
             .open_wopi_document(DocumentId(doc_id))
             .await
             .unwrap_err();
-        assert!(matches!(err, DomainError::Protocol(_)));
+        assert!(matches!(err, DomainError::InvalidConfig(_)));
     }
 }

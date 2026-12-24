@@ -79,7 +79,9 @@ impl LocalStore {
         let mut out = Vec::new();
         for raw in rows {
             let json = raw.map_err(sql_err)?;
-            let mut summary: SpaceSummary = serde_json::from_str(&json).map_err(ser_err)?;
+            let Ok(mut summary) = serde_json::from_str::<SpaceSummary>(&json) else {
+                continue;
+            };
             summary.is_pinned_local = pinned.contains(&summary.id);
             out.push(summary);
         }
@@ -151,11 +153,17 @@ impl LocalStore {
             params![key, json, item.touched_at_ms],
         )
         .map_err(sql_err)?;
-        // Keep bounded to the 100 most recently touched items on device.
+        // Keep non-draft history bounded to the 100 most recently touched items on device while
+        // never evicting unfinished local drafts (`is_local_draft: true`).
         conn.execute(
-            "DELETE FROM recent_work_items WHERE item_key NOT IN (
-                SELECT item_key FROM recent_work_items ORDER BY touched_at_ms DESC LIMIT 100
-             )",
+            "DELETE FROM recent_work_items
+             WHERE COALESCE(json_extract(item_json, '$.is_local_draft'), 0) = 0
+               AND item_key NOT IN (
+                 SELECT item_key FROM recent_work_items
+                 WHERE COALESCE(json_extract(item_json, '$.is_local_draft'), 0) = 0
+                 ORDER BY touched_at_ms DESC
+                 LIMIT 100
+               )",
             [],
         )
         .map_err(sql_err)?;
@@ -169,7 +177,10 @@ impl LocalStore {
         let conn = self.lock_read()?;
         let mut stmt = conn
             .prepare_cached(
-                "SELECT item_json FROM recent_work_items ORDER BY touched_at_ms DESC LIMIT ?1",
+                "SELECT item_json FROM recent_work_items
+                 ORDER BY COALESCE(json_extract(item_json, '$.is_local_draft'), 0) DESC,
+                          touched_at_ms DESC
+                 LIMIT ?1",
             )
             .map_err(sql_err)?;
         let rows = stmt
@@ -178,7 +189,9 @@ impl LocalStore {
         let mut out = Vec::new();
         for raw in rows {
             let json = raw.map_err(sql_err)?;
-            out.push(serde_json::from_str(&json).map_err(ser_err)?);
+            if let Ok(parsed) = serde_json::from_str::<ContinueWorkingItem>(&json) {
+                out.push(parsed);
+            }
         }
         Ok(out)
     }
@@ -192,7 +205,7 @@ impl LocalStore {
             .optional()
             .map_err(sql_err)?;
         match raw {
-            Some(json) => Ok(Some(serde_json::from_str(&json).map_err(ser_err)?)),
+            Some(json) => Ok(serde_json::from_str(&json).ok()),
             None => Ok(None),
         }
     }
@@ -335,5 +348,119 @@ mod tests {
         };
         store.record_recent_work_item(&recent).unwrap();
         assert_eq!(store.list_recent_work_items(5).unwrap(), vec![recent]);
+    }
+
+    #[test]
+    fn releasing_space_room_interest_never_triggers_departure_or_wipes_drafts() {
+        use crate::GuardedRoomSyncOutcome;
+        use alkemio_domain::MessageId;
+
+        let dir = tempdir().unwrap();
+        let store = LocalStore::open(dir.path(), 1024 * 1024).unwrap();
+        let dm = RoomId(Uuid::new_v4());
+        let comments = RoomId(Uuid::new_v4());
+
+        let mk_room = |rid: RoomId, kind: RoomKind| alkemio_domain::RoomSummary {
+            id: rid,
+            matrix_room_id: format!("!{}:alkem.io", rid.0),
+            kind,
+            title: "Room".into(),
+            topic: None,
+            avatar_mxc: None,
+            avatar_monogram: "R".into(),
+            avatar_color_index: 0,
+            unread_count: 0,
+            highlight_count: 0,
+            last_message_id: None,
+            last_message_preview: None,
+            last_message_ts_ms: None,
+            typing_actors: Vec::new(),
+            typing_names: Vec::new(),
+            is_pinned: false,
+            is_muted: false,
+            is_archived: false,
+            is_marked_unread: false,
+            draft_text: None,
+            peer_presence: None,
+            fully_read_event_id: None,
+            fully_read_up_to_ts_ms: None,
+            peer_read_event_id: None,
+            peer_read_up_to_ts_ms: None,
+            direct_peer_id: None,
+            is_virtual_contributor: false,
+            active_call_id: None,
+            active_call_participants: Vec::new(),
+            active_call_memberships: Vec::new(),
+            folder_ids: Vec::new(),
+            context: None,
+            capabilities: RoomCapabilities::default(),
+        };
+
+        let dm_summary = mk_room(dm, RoomKind::Direct);
+        let comments_summary = mk_room(comments, RoomKind::Comments);
+        store.upsert_room(&dm_summary).unwrap();
+        store.upsert_room(&comments_summary).unwrap();
+
+        let thread_root = MessageId(Uuid::new_v4());
+        store
+            .save_thread_draft(comments, thread_root, "Unfinished comment reply")
+            .unwrap();
+
+        // Next sync tick after `release_room_interest(comments)` only reports the DM room.
+        let departing = store
+            .list_departing_room_ids(std::slice::from_ref(&dm_summary))
+            .unwrap();
+        assert!(departing.is_empty());
+
+        let outcome = store
+            .try_sync_rooms_fenced_with_guarded_departures(
+                std::slice::from_ref(&dm_summary),
+                &HashSet::new(),
+                &HashSet::new(),
+            )
+            .unwrap();
+        assert_eq!(outcome, GuardedRoomSyncOutcome::Committed(Vec::new()));
+
+        // Comments room and its thread draft survive intact without entering the Chats list.
+        assert!(store.get_room(comments).unwrap().is_some());
+        assert_eq!(
+            store.get_thread_draft(comments, thread_root).unwrap(),
+            Some("Unfinished comment reply".to_string())
+        );
+        let chats = store.chat_list_room_ids().unwrap();
+        assert!(chats.contains(&dm));
+        assert!(!chats.contains(&comments));
+    }
+
+    #[test]
+    fn recent_work_items_cap_never_evicts_local_drafts() {
+        let dir = tempdir().unwrap();
+        let store = LocalStore::open(dir.path(), 1024 * 1024).unwrap();
+        let draft = ContinueWorkingItem {
+            object_id: Uuid::new_v4(),
+            kind: WorkObjectKind::Response,
+            title: "Important draft".into(),
+            space_id: None,
+            space_title: None,
+            is_local_draft: true,
+            touched_at_ms: 1,
+        };
+        store.record_recent_work_item(&draft).unwrap();
+        for i in 0..105i64 {
+            store
+                .record_recent_work_item(&ContinueWorkingItem {
+                    object_id: Uuid::new_v4(),
+                    kind: WorkObjectKind::Post,
+                    title: format!("Post {i}"),
+                    space_id: None,
+                    space_title: None,
+                    is_local_draft: false,
+                    touched_at_ms: 100 + i,
+                })
+                .unwrap();
+        }
+        let items = store.list_recent_work_items(120).unwrap();
+        assert_eq!(items.len(), 101);
+        assert_eq!(items[0], draft);
     }
 }

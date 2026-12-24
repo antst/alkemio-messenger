@@ -10,9 +10,10 @@ use alkemio_domain::{
     ActorId, AuthSession, DeviceId, DomainError, DomainResult, IncomingCall,
     LiveKitJoinCredentials, MATRIX_CHAT_FOLDERS_ACCOUNT_DATA_TYPE, MatrixIdCodec, MediaVariant,
     MessageBody, MessageId, ObservedActorProfile, ObservedPeerRead, ObservedReactionSender,
-    PresenceState, RoomCapabilities, RoomId, RoomKind, RoomMember, RoomMemberRole, RoomSummary,
-    SearchResults, SyncStatus, TimelineItem, TimelinePage, UserDirectoryEntry,
-    compute_avatar_color_index, compute_avatar_monogram, compute_group_avatar_monogram,
+    PresenceState, RoomCapabilities, RoomId, RoomKind, RoomMember, RoomMemberRole,
+    RoomMessageContextPage, RoomSummary, SearchResults, SyncStatus, TimelineItem, TimelinePage,
+    UserDirectoryEntry, compute_avatar_color_index, compute_avatar_monogram,
+    compute_group_avatar_monogram,
 };
 use matrix_sdk::authentication::matrix::MatrixSession;
 use matrix_sdk::ruma::api::{IncomingResponse, MatrixVersion};
@@ -348,9 +349,14 @@ pub struct MatrixAdapter {
     cached_presence_ext_key: Arc<RwLock<Option<Option<&'static str>>>>,
     /// Ref-counted temporary `RoomInterest` subscriptions for visibly open Space rooms
     /// (`Updates` / `Comments` / `Discussion`), carrying their authoritative GraphQL `RoomKind`
-    /// so they never leak into People or Group Chats (`ADR-0018`).
-    room_interests: Arc<RwLock<HashMap<RoomId, (RoomKind, usize)>>>,
-    /// Wakes an in-flight Sliding Sync long-poll immediately when a new `RoomInterest` is acquired.
+    /// so they never leak into People or Group Chats (`ADR-0018`). Stored in a `std::sync::RwLock`
+    /// so acquire/release transitions are synchronous and cancellation-safe across FFI futures.
+    room_interests: Arc<std::sync::RwLock<HashMap<RoomId, (RoomKind, usize)>>>,
+    /// Rooms whose `RoomInterest` kind changed and must be re-projected on the next snapshot even
+    /// if no new Matrix timeline/state event arrived for that room.
+    room_interest_dirty: Arc<std::sync::Mutex<HashSet<RoomId>>>,
+    /// Wakes an active Sliding Sync long-poll immediately (`notify_waiters`, never storing a
+    /// stale permit when the loop is not in a long-poll) when a new `RoomInterest` is acquired.
     sync_wake: Arc<tokio::sync::Notify>,
 }
 
@@ -458,17 +464,22 @@ impl MatrixAdapter {
             recent_confirmed_marked_unread: Arc::new(AsyncMutex::new(HashMap::new())),
             desired_presence: Arc::new(RwLock::new(PresenceState::Online)),
             cached_presence_ext_key: Arc::new(RwLock::new(None)),
-            room_interests: Arc::new(RwLock::new(HashMap::new())),
+            room_interests: Arc::new(std::sync::RwLock::new(HashMap::new())),
+            room_interest_dirty: Arc::new(std::sync::Mutex::new(HashSet::new())),
             sync_wake: Arc::new(tokio::sync::Notify::new()),
         }
     }
 
     /// Acquires a ref-counted temporary Sliding Sync `room_subscriptions` interest for a Space
-    /// room (`Updates`, `Comments`, or `Discussion`). Wakes an idle long-poll immediately on
-    /// the `0 -> 1` transition so live events stream without waiting up to 30 seconds.
-    pub async fn acquire_room_interest(&self, room_id: RoomId, kind: RoomKind) {
+    /// room (`Updates`, `Comments`, or `Discussion`). Wakes an active long-poll immediately on
+    /// the `0 -> 1` transition without storing stale permits when idle, and marks the room for
+    /// immediate re-projection so its authoritative `RoomKind` applies right away.
+    pub fn acquire_room_interest(&self, room_id: RoomId, kind: RoomKind) {
         let woke = {
-            let mut guard = self.room_interests.write().await;
+            let mut guard = self
+                .room_interests
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
             match guard.get_mut(&room_id) {
                 Some((existing_kind, count)) => {
                     *existing_kind = kind;
@@ -481,15 +492,24 @@ impl MatrixAdapter {
                 }
             }
         };
+        self.room_interest_dirty
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(room_id);
         if woke {
-            self.sync_wake.notify_one();
+            // `notify_waiters` wakes any in-flight long-poll immediately and never stores a
+            // permit that would prematurely cancel the *next* long-poll if the loop was busy.
+            self.sync_wake.notify_waiters();
         }
     }
 
     /// Releases one ref-counted `RoomInterest`. When the count reaches 0, the room is dropped
     /// from `room_subscriptions` on the next Sliding Sync tick with zero wake churn.
-    pub async fn release_room_interest(&self, room_id: RoomId) {
-        let mut guard = self.room_interests.write().await;
+    pub fn release_room_interest(&self, room_id: RoomId) {
+        let mut guard = self
+            .room_interests
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
         if let Some((_, count)) = guard.get_mut(&room_id) {
             if *count <= 1 {
                 guard.remove(&room_id);
@@ -500,8 +520,11 @@ impl MatrixAdapter {
     }
 
     /// Returns the currently active temporary `RoomInterest` subscriptions.
-    pub async fn subscribed_room_interests(&self) -> Vec<(RoomId, RoomKind)> {
-        let guard = self.room_interests.read().await;
+    pub fn subscribed_room_interests(&self) -> Vec<(RoomId, RoomKind)> {
+        let guard = self
+            .room_interests
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
         guard
             .iter()
             .filter_map(|(rid, (kind, count))| (*count > 0).then_some((*rid, *kind)))
@@ -514,7 +537,7 @@ impl MatrixAdapter {
         room_id: RoomId,
         event_id: MessageId,
         limit: u32,
-    ) -> DomainResult<Vec<TimelineItem>> {
+    ) -> DomainResult<RoomMessageContextPage> {
         self.messaging()
             .fetch_room_context(room_id, event_id, limit)
             .await
@@ -1302,7 +1325,10 @@ impl MatrixAdapter {
                     }
                     let desired_presence = *self.desired_presence.read().await;
                     let subscribed_rooms: Vec<String> = {
-                        let guard = self.room_interests.read().await;
+                        let guard = self
+                            .room_interests
+                            .read()
+                            .unwrap_or_else(|e| e.into_inner());
                         let mut ids: Vec<String> = guard
                             .keys()
                             .map(|rid| self.codec.format_room(*rid))
@@ -1805,6 +1831,14 @@ impl MatrixAdapter {
         let mut live_joined = HashSet::with_capacity(sdk_count);
         let mut observed_profiles = Vec::new();
 
+        let interest_dirty: HashSet<RoomId> = {
+            let mut guard = self
+                .room_interest_dirty
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            std::mem::take(&mut *guard)
+        };
+
         for room in all_sdk_rooms {
             if room.state() != RoomState::Joined || room.is_space() {
                 continue;
@@ -1813,7 +1847,8 @@ impl MatrixAdapter {
                 continue;
             };
             live_joined.insert(id);
-            if !cache.contains_key(&id) || dirty_rooms.contains(&id) {
+            if !cache.contains_key(&id) || dirty_rooms.contains(&id) || interest_dirty.contains(&id)
+            {
                 match self.project_room(&room).await {
                     Some((projected, profiles)) => {
                         observed_profiles.extend(profiles);
@@ -1828,7 +1863,10 @@ impl MatrixAdapter {
         cache.retain(|rid, _| live_joined.contains(rid));
 
         let active_interests: HashSet<RoomId> = {
-            let guard = self.room_interests.read().await;
+            let guard = self
+                .room_interests
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
             guard.keys().copied().collect()
         };
 
@@ -1868,7 +1906,7 @@ impl MatrixAdapter {
         let interested_kind = self
             .room_interests
             .read()
-            .await
+            .unwrap_or_else(|e| e.into_inner())
             .get(&id)
             .map(|(kind, _)| *kind);
 

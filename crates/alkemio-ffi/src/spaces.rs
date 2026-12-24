@@ -4,10 +4,10 @@ use alkemio_domain::{
     ContinueWorkingItem, DocumentId, EventContentView, GalleryImageView, JoiningSpacePreview,
     LinkContentView, MessageId, PollContentView, PollOptionItem, PollStatus, PostCan,
     PostContentKind, PostItem, PostOrder, PostPage, PostRoomRef, PostStatus, RoomId, RoomKind,
-    SpaceActivityItem, SpaceActivityPage, SpaceActorSummary, SpaceAudience, SpaceCan, SpaceDetail,
-    SpaceDocumentSummary, SpaceDocumentType, SpaceKind, SpaceLensState, SpaceMemberItem,
-    SpaceMemberPage, SpaceMembershipStatus, SpaceMembershipSummary, SpaceStage, SpaceStatus,
-    SpaceSummary, WopiDocumentSession, WorkObjectKind,
+    RoomMessageContextPage, SpaceActivityItem, SpaceActivityPage, SpaceActorSummary, SpaceAudience,
+    SpaceCan, SpaceDetail, SpaceDocumentSummary, SpaceDocumentType, SpaceKind, SpaceLensState,
+    SpaceMemberItem, SpaceMemberPage, SpaceMembershipStatus, SpaceMembershipSummary, SpaceStage,
+    SpaceStatus, SpaceSummary, WopiDocumentSession, WorkObjectKind,
 };
 
 use crate::{AlkemioClient, FfiError, FfiRoomKind, FfiTimelineItem, parse_uuid};
@@ -416,6 +416,7 @@ pub struct FfiWopiDocumentSession {
     pub editor_url: String,
     pub token: String,
     pub expires_at: String,
+    pub expires_at_ms: i64,
     pub edit_denied_reason: Option<String>,
     pub can_edit: bool,
 }
@@ -429,8 +430,28 @@ impl From<WopiDocumentSession> for FfiWopiDocumentSession {
             editor_url: s.editor_url,
             token: s.token,
             expires_at: s.expires_at,
+            expires_at_ms: s.expires_at_ms,
             edit_denied_reason: s.edit_denied_reason,
             can_edit: s.can_edit,
+        }
+    }
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiRoomMessageContextPage {
+    pub items: Vec<FfiTimelineItem>,
+    pub target_event_found: bool,
+    pub start_token: Option<String>,
+    pub end_token: Option<String>,
+}
+
+impl From<RoomMessageContextPage> for FfiRoomMessageContextPage {
+    fn from(p: RoomMessageContextPage) -> Self {
+        Self {
+            items: p.items.into_iter().map(Into::into).collect(),
+            target_event_found: p.target_event_found,
+            start_token: p.start_token,
+            end_token: p.end_token,
         }
     }
 }
@@ -482,6 +503,8 @@ pub struct FfiPollContentView {
     pub total_votes: Option<u32>,
     pub my_votes: Vec<String>,
     pub allows_multiple: bool,
+    pub min_choices: u32,
+    pub max_choices: u32,
 }
 
 impl From<PollContentView> for FfiPollContentView {
@@ -494,6 +517,8 @@ impl From<PollContentView> for FfiPollContentView {
             total_votes: p.total_votes,
             my_votes: p.my_votes.into_iter().map(|id| id.to_string()).collect(),
             allows_multiple: p.allows_multiple,
+            min_choices: p.min_choices,
+            max_choices: p.max_choices,
         }
     }
 }
@@ -710,6 +735,7 @@ pub struct FfiSpaceActivityItem {
     pub space_title: Option<String>,
     pub subject_id: Option<String>,
     pub subject_type: Option<String>,
+    pub subject_doc_type: Option<FfiSpaceDocumentType>,
     pub subject_title: Option<String>,
     pub created_at_ms: i64,
 }
@@ -724,6 +750,7 @@ impl From<SpaceActivityItem> for FfiSpaceActivityItem {
             space_title: a.space_title,
             subject_id: a.subject_id.map(|id| id.to_string()),
             subject_type: a.subject_type,
+            subject_doc_type: a.subject_doc_type.map(Into::into),
             subject_title: a.subject_title,
             created_at_ms: a.created_at_ms,
         }
@@ -900,16 +927,14 @@ impl AlkemioClient {
         room_uuid: String,
         event_uuid: String,
         limit: u32,
-    ) -> Result<Vec<FfiTimelineItem>, FfiError> {
+    ) -> Result<FfiRoomMessageContextPage, FfiError> {
         let rid = RoomId(parse_uuid(&room_uuid, "room_uuid")?);
         let eid = MessageId(parse_uuid(&event_uuid, "event_uuid")?);
         Ok(self
             .engine
             .fetch_room_message_context(rid, eid, limit)
             .await?
-            .into_iter()
-            .map(Into::into)
-            .collect())
+            .into())
     }
 
     pub async fn list_my_spaces(&self) -> Result<Vec<FfiSpaceSummary>, FfiError> {
@@ -1035,6 +1060,8 @@ impl AlkemioClient {
         Ok(self.engine.join_space(sid).await?)
     }
 
+    /// Responds to a Space membership invitation/request. Pass an exact event verb from
+    /// `FfiSpaceMembershipSummary.request_available_events` (e.g. `"accept"` / `"decline"`).
     pub async fn respond_to_membership_request(
         &self,
         request_uuid: String,

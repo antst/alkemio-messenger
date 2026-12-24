@@ -3339,7 +3339,9 @@ async fn fetch_room_context_contract_fetches_chronological_slice() {
                 "origin_server_ts": 4000,
                 "content": { "msgtype": "m.text", "body": "fourth" }
             }
-        ]
+        ],
+        "start": "tok-start",
+        "end": "tok-end"
     });
 
     let (base, recorded) = spawn_mock_server(move |_req| {
@@ -3361,7 +3363,7 @@ async fn fetch_room_context_contract_fetches_chronological_slice() {
         codec: &codec,
         my_actor_id: sender_id,
     };
-    let items = ops.fetch_room_context(room_id, target, 20).await.unwrap();
+    let page = ops.fetch_room_context(room_id, target, 20).await.unwrap();
 
     let reqs = recorded.lock().unwrap();
     assert_eq!(reqs.len(), 1);
@@ -3383,7 +3385,10 @@ async fn fetch_room_context_contract_fetches_chronological_slice() {
         format!("/_matrix/client/v3/rooms/{encoded_room}/context/{encoded_event}?limit=20")
     );
 
-    let ids: Vec<MessageId> = items.iter().map(|i| i.id).collect();
+    assert!(page.target_event_found);
+    assert_eq!(page.start_token.as_deref(), Some("tok-start"));
+    assert_eq!(page.end_token.as_deref(), Some("tok-end"));
+    let ids: Vec<MessageId> = page.items.iter().map(|i| i.id).collect();
     assert_eq!(ids, vec![before_old, before_new, target, after]);
 }
 
@@ -3464,9 +3469,7 @@ async fn room_interest_subscription_adds_room_subscriptions_and_tags_room_kind()
     .await
     .unwrap();
 
-    adapter
-        .acquire_room_interest(comments_room, RoomKind::Comments)
-        .await;
+    adapter.acquire_room_interest(comments_room, RoomKind::Comments);
 
     let (stop_tx, stop_rx) = watch::channel(false);
     let projected = Arc::new(Mutex::new(Vec::new()));
@@ -3507,6 +3510,6 @@ async fn room_interest_subscription_adds_room_subscriptions_and_tags_room_kind()
         assert!(!comment_summary.kind.is_conversation());
     }
 
-    adapter.release_room_interest(comments_room).await;
-    assert!(adapter.subscribed_room_interests().await.is_empty());
+    adapter.release_room_interest(comments_room);
+    assert!(adapter.subscribed_room_interests().is_empty());
 }

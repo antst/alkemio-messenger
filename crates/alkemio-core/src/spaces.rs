@@ -4,9 +4,9 @@ use std::sync::atomic::Ordering;
 
 use alkemio_domain::{
     ContinueWorkingItem, DocumentId, DomainError, DomainResult, MessageId, PostItem, PostOrder,
-    PostPage, RoomId, RoomKind, SpaceActivityItem, SpaceActivityPage, SpaceDetail, SpaceLensState,
-    SpaceMemberPage, SpaceSummary, TimelineItem, WopiDocumentSession, WorkObjectKind,
-    merge_continue_working_items,
+    PostPage, RoomId, RoomKind, RoomMessageContextPage, SpaceActivityItem, SpaceActivityPage,
+    SpaceDetail, SpaceDocumentType, SpaceLensState, SpaceMemberPage, SpaceSummary,
+    WopiDocumentSession, WorkObjectKind, merge_continue_working_items,
 };
 use uuid::Uuid;
 
@@ -26,15 +26,13 @@ fn activity_to_continue_working(entry: SpaceActivityItem) -> Option<ContinueWork
         .as_str()
     {
         "post" => WorkObjectKind::Post,
-        "document" => {
-            if entry.kind.to_ascii_lowercase().contains("whiteboard") {
-                WorkObjectKind::Whiteboard
-            } else if entry.kind.to_ascii_lowercase().contains("office") {
-                WorkObjectKind::OfficeDoc
-            } else {
-                WorkObjectKind::Memo
-            }
-        }
+        "document" => match entry.subject_doc_type {
+            Some(SpaceDocumentType::Whiteboard) => WorkObjectKind::Whiteboard,
+            Some(SpaceDocumentType::Memo) => WorkObjectKind::Memo,
+            Some(doc_type) if doc_type.is_office_wopi() => WorkObjectKind::OfficeDoc,
+            // Do not misroute PDFs or unknown document types into the Memo editor.
+            _ => return None,
+        },
         "space" => WorkObjectKind::Space,
         _ => return None,
     };
@@ -51,8 +49,9 @@ fn activity_to_continue_working(entry: SpaceActivityItem) -> Option<ContinueWork
 
 impl MessengerEngine {
     /// Acquires a ref-counted on-demand Sliding Sync `RoomInterest` for a Space Updates or Post
-    /// Comments room (`ADR-0018`). Returns an opaque lease ID to pass to `release_room_interest`
-    /// when the view closes. All leases are isolated to the active session runtime.
+    /// Comments room (`ADR-0018`). Returns a globally monotonic opaque lease ID to pass to
+    /// `release_room_interest` when the view closes. Lease IDs never reset across sessions, so
+    /// late releases from a prior session are guaranteed no-ops.
     pub async fn acquire_room_interest(
         &self,
         room_id: RoomId,
@@ -64,15 +63,19 @@ impl MessengerEngine {
             ));
         }
         let rt = self.require_runtime().await?;
-        let lease_id = rt.next_room_interest_lease.fetch_add(1, Ordering::Relaxed);
+        let lease_id = self
+            .next_room_interest_lease
+            .fetch_add(1, Ordering::Relaxed);
+        // Both `room_interest_leases` and `MatrixAdapter::acquire_room_interest` are synchronous,
+        // so dropping the caller future can never desync the lease map and Matrix ref-count.
         {
             let mut leases = rt
                 .room_interest_leases
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
+            rt.matrix.acquire_room_interest(room_id, kind);
             leases.insert(lease_id, room_id);
         }
-        rt.matrix.acquire_room_interest(room_id, kind).await;
         Ok(lease_id)
     }
 
@@ -82,38 +85,31 @@ impl MessengerEngine {
         let Ok(rt) = self.require_runtime().await else {
             return Ok(());
         };
-        let room_id = {
-            let mut leases = rt
-                .room_interest_leases
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            leases.remove(&lease_id)
-        };
-        if let Some(room_id) = room_id {
-            rt.matrix.release_room_interest(room_id).await;
+        let mut leases = rt
+            .room_interest_leases
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(room_id) = leases.remove(&lease_id) {
+            rt.matrix.release_room_interest(room_id);
         }
         Ok(())
     }
 
     /// Fetches surrounding timeline context around a specific Matrix event via
     /// `GET /_matrix/client/v3/rooms/{roomId}/context/{eventId}?limit={limit}` for sub-second
-    /// notification deep-linking to older comments (`ADR-0018`), persisting the fetched slice
-    /// into SQLite cache.
+    /// notification deep-linking to older comments (`ADR-0018`).
+    ///
+    /// Returns the chronological slice + `start_token`/`end_token` directly without mutating the
+    /// contiguous local SQLite timeline cache (avoiding unmarked gaps or overwriting local edits
+    /// and redactions).
     pub async fn fetch_room_message_context(
         &self,
         room_id: RoomId,
         event_id: MessageId,
         limit: u32,
-    ) -> DomainResult<Vec<TimelineItem>> {
+    ) -> DomainResult<RoomMessageContextPage> {
         let rt = self.require_runtime().await?;
-        let items = rt
-            .matrix
-            .fetch_room_context(room_id, event_id, limit)
-            .await?;
-        if !items.is_empty() {
-            let _ = rt.store.upsert_messages_batch(&items);
-        }
-        Ok(items)
+        rt.matrix.fetch_room_context(room_id, event_id, limit).await
     }
 
     /// Refreshes all Spaces the viewer belongs to from GraphQL, updates the SQLite cache, and
@@ -316,6 +312,7 @@ mod tests {
             space_id: Some(space_id),
             space_title: Some("Climate Lab".into()),
             subject_type: Some("Post".into()),
+            subject_doc_type: None,
             subject_id: Some(post_id),
             subject_title: Some("Q4 Poll".into()),
             created_at_ms: 42_000,
@@ -328,17 +325,33 @@ mod tests {
 
         let office_item = activity_to_continue_working(SpaceActivityItem {
             id: Uuid::new_v4(),
-            kind: "office_document.edited".into(),
+            kind: "document.updated".into(),
             actor: None,
             space_id: None,
             space_title: None,
             subject_type: Some("Document".into()),
+            subject_doc_type: Some(SpaceDocumentType::OfficeSheet),
             subject_id: Some(Uuid::new_v4()),
             subject_title: Some("Budget.xlsx".into()),
             created_at_ms: 50_000,
         })
         .expect("office doc mapped");
         assert_eq!(office_item.kind, WorkObjectKind::OfficeDoc);
+
+        // PDFs must never be misrouted into Memo/Office editors.
+        let pdf_item = activity_to_continue_working(SpaceActivityItem {
+            id: Uuid::new_v4(),
+            kind: "document.uploaded".into(),
+            actor: None,
+            space_id: None,
+            space_title: None,
+            subject_type: Some("Document".into()),
+            subject_doc_type: Some(SpaceDocumentType::Pdf),
+            subject_id: Some(Uuid::new_v4()),
+            subject_title: Some("Report.pdf".into()),
+            created_at_ms: 60_000,
+        });
+        assert!(pdf_item.is_none());
     }
 
     #[tokio::test]

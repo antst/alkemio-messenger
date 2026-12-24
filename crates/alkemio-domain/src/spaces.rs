@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: EUPL-1.2
 
 use std::collections::HashSet;
+use std::fmt;
 
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::{DocumentId, RoomId, RoomKind};
+use crate::{DocumentId, RoomId, RoomKind, TimelineItem};
 
 /// Alkemio Space entity kind (`boot.graphql` `enum SpaceKind`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -103,6 +104,7 @@ pub struct SpaceActorSummary {
 
 /// Compact Space summary cached in SQLite for fast Spaces switcher, lens rail, and `⌘K`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct SpaceSummary {
     pub id: Uuid,
     pub parent_id: Option<Uuid>,
@@ -121,6 +123,30 @@ pub struct SpaceSummary {
     pub avatar_color_index: u8,
     pub is_pinned_local: bool,
     pub last_participated_at_ms: Option<i64>,
+}
+
+impl Default for SpaceSummary {
+    fn default() -> Self {
+        Self {
+            id: Uuid::nil(),
+            parent_id: None,
+            parent_title: None,
+            handle: String::new(),
+            display_name: String::new(),
+            tagline: None,
+            url: None,
+            kind: SpaceKind::Space,
+            status: SpaceStatus::Active,
+            depth: 0,
+            audience: None,
+            member_count: None,
+            current_stage_name: None,
+            avatar_monogram: String::new(),
+            avatar_color_index: 0,
+            is_pinned_local: false,
+            last_participated_at_ms: None,
+        }
+    }
 }
 
 /// Full Space orientation & capability payload (`Outline` sheet + one-time `Welcome` sheet + lens header).
@@ -262,19 +288,48 @@ pub struct SpaceDocumentSummary {
 }
 
 /// Authenticated Collabora Online WOPI session minted via `Mutation.openDocument(id)` (`ADR-0018`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WopiDocumentSession {
     pub document_id: DocumentId,
     pub doc_type: SpaceDocumentType,
     pub title: String,
-    /// Validated HTTPS (or loopback HTTP) Collabora WOPI editor URL.
+    /// Validated HTTPS (or loopback HTTP for local dev) Collabora WOPI editor URL.
     pub editor_url: String,
-    /// Short-lived WOPI `access_token` submitted via POST form into the isolated WebView.
+    /// Short-lived WOPI `access_token` (redacted in `Debug` output).
     pub token: String,
     /// ISO-8601 expiry timestamp from `DocumentSession.expiresAt`.
     pub expires_at: String,
+    /// Parsed absolute expiry in Unix milliseconds for deterministic client reconnect timers.
+    pub expires_at_ms: i64,
     pub edit_denied_reason: Option<String>,
     pub can_edit: bool,
+}
+
+impl fmt::Debug for WopiDocumentSession {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WopiDocumentSession")
+            .field("document_id", &self.document_id)
+            .field("doc_type", &self.doc_type)
+            .field("title", &self.title)
+            .field("editor_url", &"<redacted>")
+            .field("token", &"<redacted>")
+            .field("expires_at", &self.expires_at)
+            .field("expires_at_ms", &self.expires_at_ms)
+            .field("edit_denied_reason", &self.edit_denied_reason)
+            .field("can_edit", &self.can_edit)
+            .finish()
+    }
+}
+
+/// Surrounding timeline slice returned by Matrix `/rooms/{roomId}/context/{eventId}` (`ADR-0018`).
+/// Returned directly without mutating the contiguous SQLite timeline cache so historical slices
+/// never create silent gaps or overwrite local edits/redactions.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RoomMessageContextPage {
+    pub items: Vec<TimelineItem>,
+    pub target_event_found: bool,
+    pub start_token: Option<String>,
+    pub end_token: Option<String>,
 }
 
 /// Poll status (`posts.graphql` `enum PollStatus`).
@@ -304,6 +359,9 @@ pub struct PollContentView {
     pub total_votes: Option<u32>,
     pub my_votes: Vec<Uuid>,
     pub allows_multiple: bool,
+    pub min_choices: u32,
+    /// Maximum selectable options (`0` means unlimited).
+    pub max_choices: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -396,6 +454,7 @@ pub struct SpaceActivityItem {
     pub space_title: Option<String>,
     pub subject_id: Option<Uuid>,
     pub subject_type: Option<String>,
+    pub subject_doc_type: Option<SpaceDocumentType>,
     pub subject_title: Option<String>,
     pub created_at_ms: i64,
 }
@@ -437,6 +496,7 @@ pub enum WorkObjectKind {
 /// Single entry in the "Continue working" shelf merged from local drafts, local recents,
 /// and cross-device `activity(mine: true)`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ContinueWorkingItem {
     pub object_id: Uuid,
     pub kind: WorkObjectKind,
@@ -447,8 +507,23 @@ pub struct ContinueWorkingItem {
     pub touched_at_ms: i64,
 }
 
+impl Default for ContinueWorkingItem {
+    fn default() -> Self {
+        Self {
+            object_id: Uuid::nil(),
+            kind: WorkObjectKind::Post,
+            title: String::new(),
+            space_id: None,
+            space_title: None,
+            is_local_draft: false,
+            touched_at_ms: 0,
+        }
+    }
+}
+
 /// Per-lens saved navigation & first-visit welcome state persisted locally in SQLite.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct SpaceLensState {
     pub space_id: Uuid,
     pub active_stage_id: Option<Uuid>,

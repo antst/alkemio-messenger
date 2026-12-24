@@ -1139,7 +1139,6 @@ struct ActiveRuntime {
     unresolvable_actor_kinds: Arc<StdMutex<HashSet<ActorId>>>,
     /// Active opaque `RoomInterest` leases owned by UI screens viewing Space Updates/Comments rooms.
     room_interest_leases: Arc<StdMutex<HashMap<u64, RoomId>>>,
-    next_room_interest_lease: Arc<AtomicU64>,
     #[cfg(test)]
     archive_lock_wait_notify: Arc<StdMutex<Option<Arc<tokio::sync::Notify>>>>,
 }
@@ -2198,6 +2197,9 @@ pub struct MessengerEngine {
     /// refresh so neither rapid double-clicks nor different-emoji clicks can race or overwrite
     /// newer parent-event aggregates in SQLite.
     reaction_toggle_locks: ReactionToggleLocks,
+    /// Engine-lifetime monotonic counter for `RoomInterest` lease IDs so a stale view from an
+    /// earlier session can never collide with or release a lease acquired after re-login.
+    next_room_interest_lease: Arc<AtomicU64>,
     events: CoreEventBus,
     /// Exclusive in-process + cross-process lock on `<data_dir>/.amsg-engine.lock` enforcing
     /// single-writer ownership across both processes and builds sharing the same data directory.
@@ -2354,6 +2356,7 @@ impl MessengerEngine {
             reconcile_notify: Arc::new(Notify::new()),
             edit_refresh_notify: Arc::new(Notify::new()),
             reaction_toggle_locks: Arc::new(StdMutex::new(HashMap::new())),
+            next_room_interest_lease: Arc::new(AtomicU64::new(1)),
             events,
             _dir_lock: dir_lock,
             #[cfg(test)]
@@ -2939,7 +2942,6 @@ impl MessengerEngine {
                 in_flight_actor_kinds: Arc::new(StdMutex::new(HashSet::new())),
                 unresolvable_actor_kinds: Arc::new(StdMutex::new(HashSet::new())),
                 room_interest_leases: Arc::new(StdMutex::new(HashMap::new())),
-                next_room_interest_lease: Arc::new(AtomicU64::new(1)),
                 #[cfg(test)]
                 archive_lock_wait_notify: Arc::new(StdMutex::new(None)),
             });
