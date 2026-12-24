@@ -312,6 +312,15 @@ public enum ClarityStrings {
     public static let callsScreenOptimizeMotion = "Motion"
     public static let callsSharingStatus = "Sharing: {title}"
     public static let callsYouAreSharing = "You're sharing {title}"
+    public static let callsUndock = "Undock"
+    public static let callsDock = "Dock"
+    public static let callsFocusWindow = "Show call"
+    public static let callsInSeparateWindow = "In separate window"
+    public static let callsChat = "Chat"
+    public static let callsHideChat = "Hide chat"
+    public static let callsShowChat = "Show chat"
+    public static let callsScreenShareTile = "{name}'s screen"
+    public static let callsStopBroadcast = "Stop broadcast"
     public static let a11yChatList = "Chats list"
     public static let a11yMessageTimeline = "Messages"
     public static let a11yMessageComposer = "Message composer"
@@ -809,6 +818,15 @@ public enum ClarityStrings {
         "calls.screen_optimize_motion": "Motion",
         "calls.sharing_status": "Sharing: {title}",
         "calls.you_are_sharing": "You're sharing {title}",
+        "calls.undock": "Undock",
+        "calls.dock": "Dock",
+        "calls.focus_window": "Show call",
+        "calls.in_separate_window": "In separate window",
+        "calls.chat": "Chat",
+        "calls.hide_chat": "Hide chat",
+        "calls.show_chat": "Show chat",
+        "calls.screen_share_tile": "{name}'s screen",
+        "calls.stop_broadcast": "Stop broadcast",
         "a11y.chat_list": "Chats list",
         "a11y.message_timeline": "Messages",
         "a11y.message_composer": "Message composer",

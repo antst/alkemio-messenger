@@ -13,19 +13,19 @@ use alkemio_domain::{
     AccountPrivacySettings, ActorCapabilities, ActorId, ActorKind, ActorLink, ActorProfile,
     AgentKind, AlkemioNotificationItem, AlkemioNotificationsPage, AppBadgeMode, AppPreferences,
     AppearancePreference, BadgeSummary, BreadcrumbItem, CallConnectionState, CallLayoutMode,
-    CallParticipantView, CallSessionView, CallSurfaceMode, ChatFilter, ChatFolder, ChatFolderId,
-    ChatFolderKind, ChatFolderSummary, ContainerKind, DocumentKind, DomainError, DomainResult,
-    Draft, EmojiEntry, EmojiShortcodeQuery, HierarchyNode, HierarchyScope, InlineSpan,
-    LiveKitJoinCredentials, MediaKind, MediaVariant, MentionCandidate, MentionQuery, MentionSpan,
-    Mentions, MessageBody, MessageContent, MessageId, MessageReader, NotificationDecision,
-    NotificationDocumentTarget, NotificationPolicyInput, NotificationScope, NotificationSound,
-    OutboxItem, PresenceState, PreservedLinkSpan, ProfileVisibility, PushRouteTarget,
-    PushTransport, QuickSwitcherItem, QuickSwitcherKind, ReactionGroup, ReactionSender, RichBlock,
-    RoomId, RoomKind, RoomMember, RoomMemberRole, RoomSummary, ScreenShareCapabilities,
-    ScreenShareOptimization, ScreenShareOptions, SearchHit, SendKeyBehavior, SendState,
-    SharedContentCounts, SharedContentItem, SharedContentKind, SyncStatus, TimelineItem,
-    UpdateActorProfileInput, UrlPreview, UserContactPolicy, UserDirectoryEntry,
-    can_start_call_in_room as domain_can_start_call_in_room,
+    CallLayoutTransition, CallParticipantView, CallSessionView, CallSurfaceMode, ChatFilter,
+    ChatFolder, ChatFolderId, ChatFolderKind, ChatFolderSummary, ContainerKind, DocumentKind,
+    DomainError, DomainResult, Draft, EmojiEntry, EmojiShortcodeQuery, HierarchyNode,
+    HierarchyScope, InlineSpan, LiveKitJoinCredentials, MediaKind, MediaVariant, MentionCandidate,
+    MentionQuery, MentionSpan, Mentions, MessageBody, MessageContent, MessageId, MessageReader,
+    NotificationDecision, NotificationDocumentTarget, NotificationPolicyInput, NotificationScope,
+    NotificationSound, OutboxItem, PresenceState, PreservedLinkSpan, ProfileVisibility,
+    PushRouteTarget, PushTransport, QuickSwitcherItem, QuickSwitcherKind, ReactionGroup,
+    ReactionSender, RichBlock, RoomId, RoomKind, RoomMember, RoomMemberRole, RoomSummary,
+    ScreenShareCapabilities, ScreenShareOptimization, ScreenShareOptions, SearchHit,
+    SendKeyBehavior, SendState, SharedContentCounts, SharedContentItem, SharedContentKind,
+    SyncStatus, TimelineItem, UpdateActorProfileInput, UrlPreview, UserContactPolicy,
+    UserDirectoryEntry, can_start_call_in_room as domain_can_start_call_in_room,
     check_markdown_link_ranges as domain_check_link_ranges,
     check_markdown_prose_ranges as domain_check_prose_ranges, classify_push_url,
     compute_avatar_color_index as domain_compute_avatar_color_index,
@@ -40,6 +40,7 @@ use alkemio_domain::{
     normalize_call_participant_name as domain_normalize_call_participant_name,
     parse_message_blocks, parse_message_blocks_for_edit as domain_parse_blocks_for_edit,
     rank_mention_candidates as domain_rank_mention_candidates,
+    reconcile_call_layout_for_screen_share as domain_reconcile_call_layout_for_screen_share,
     resolve_call_surface as domain_resolve_call_surface, search_emojis as domain_search_emojis,
     strip_leading_reply_quote_blocks,
     trailing_emoji_shortcode_query as domain_trailing_emoji_shortcode_query,
@@ -1131,6 +1132,39 @@ impl From<CallSessionView> for FfiCallSessionView {
             capabilities: s.capabilities.into(),
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Record)]
+pub struct FfiCallLayoutTransition {
+    pub layout_mode: FfiCallLayoutMode,
+    pub pre_share_layout: Option<FfiCallLayoutMode>,
+}
+
+impl From<CallLayoutTransition> for FfiCallLayoutTransition {
+    fn from(t: CallLayoutTransition) -> Self {
+        Self {
+            layout_mode: t.layout_mode.into(),
+            pre_share_layout: t.pre_share_layout.map(Into::into),
+        }
+    }
+}
+
+#[uniffi::export]
+pub fn reconcile_call_layout_for_screen_share(
+    current_layout: FfiCallLayoutMode,
+    pre_share_layout: Option<FfiCallLayoutMode>,
+    had_active_share: bool,
+    has_active_share: bool,
+    presenter_changed: bool,
+) -> FfiCallLayoutTransition {
+    domain_reconcile_call_layout_for_screen_share(
+        current_layout.into(),
+        pre_share_layout.map(Into::into),
+        had_active_share,
+        has_active_share,
+        presenter_changed,
+    )
+    .into()
 }
 
 #[uniffi::export]

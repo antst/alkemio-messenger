@@ -129,6 +129,25 @@ int main() {
     assert(alkemio::cpp_bridge::normalize_call_participant_name("Maya (You)", false) == "Maya");
     assert(alkemio::cpp_bridge::resolve_call_surface(true, false) ==
            alkemio::cpp_bridge::CppCallSurfaceMode::MinimizedCard);
+    auto shareStarted = alkemio::cpp_bridge::reconcile_call_layout_for_screen_share(
+        alkemio::cpp_bridge::CppCallLayoutMode::Grid,
+        false,
+        alkemio::cpp_bridge::CppCallLayoutMode::Grid,
+        false,
+        true,
+        true);
+    assert(shareStarted.layout_mode == alkemio::cpp_bridge::CppCallLayoutMode::ShareFocus);
+    assert(shareStarted.has_pre_share_layout);
+    assert(shareStarted.pre_share_layout == alkemio::cpp_bridge::CppCallLayoutMode::Grid);
+    auto shareEnded = alkemio::cpp_bridge::reconcile_call_layout_for_screen_share(
+        shareStarted.layout_mode,
+        shareStarted.has_pre_share_layout,
+        shareStarted.pre_share_layout,
+        true,
+        false,
+        false);
+    assert(shareEnded.layout_mode == alkemio::cpp_bridge::CppCallLayoutMode::Grid);
+    assert(!shareEnded.has_pre_share_layout);
     assert(!alkemio::cpp_bridge::can_start_call_in_room(
         alkemio::cpp_bridge::CppRoomKind::Direct, true));
     assert(alkemio::cpp_bridge::format_call_elapsed_duration(65) == "01:05");

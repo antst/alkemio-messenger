@@ -33,6 +33,7 @@ use alkemio_domain::{
     mention_replacement_text as domain_mention_replacement_text,
     normalize_call_participant_name as domain_normalize_call_participant_name,
     rank_mention_candidates as domain_rank_mention_candidates,
+    reconcile_call_layout_for_screen_share as domain_reconcile_call_layout_for_screen_share,
     resolve_call_surface as domain_resolve_call_surface, search_emojis as domain_search_emojis,
     strip_leading_reply_quote_plain,
     trailing_emoji_shortcode_query as domain_trailing_emoji_shortcode_query,
@@ -849,6 +850,13 @@ pub mod ffi {
         Grid,
         Speaker,
         ShareFocus,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct CppCallLayoutTransition {
+        pub layout_mode: CppCallLayoutMode,
+        pub has_pre_share_layout: bool,
+        pub pre_share_layout: CppCallLayoutMode,
     }
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2342,6 +2350,14 @@ pub mod ffi {
         fn mention_replacement_text(insert_label: &str, text: &str, start_byte: u32) -> String;
 
         fn resolve_call_surface(has_active_call: bool, stage_expanded: bool) -> CppCallSurfaceMode;
+        fn reconcile_call_layout_for_screen_share(
+            current_layout: CppCallLayoutMode,
+            has_pre_share_layout: bool,
+            pre_share_layout: CppCallLayoutMode,
+            had_active_share: bool,
+            has_active_share: bool,
+            presenter_changed: bool,
+        ) -> CppCallLayoutTransition;
         fn normalize_call_participant_name(raw_name: &str, is_local: bool) -> String;
         fn compute_call_grid_columns(participant_count: u32, layout_mode: CppCallLayoutMode)
         -> u32;
@@ -3619,6 +3635,56 @@ pub fn resolve_call_surface(
         CallSurfaceMode::Hidden => ffi::CppCallSurfaceMode::Hidden,
         CallSurfaceMode::Stage => ffi::CppCallSurfaceMode::Stage,
         CallSurfaceMode::MinimizedCard => ffi::CppCallSurfaceMode::MinimizedCard,
+    }
+}
+
+fn cpp_to_domain_call_layout(mode: ffi::CppCallLayoutMode) -> CallLayoutMode {
+    match mode {
+        ffi::CppCallLayoutMode::Speaker => CallLayoutMode::Speaker,
+        ffi::CppCallLayoutMode::ShareFocus => CallLayoutMode::ShareFocus,
+        _ => CallLayoutMode::Grid,
+    }
+}
+
+fn domain_to_cpp_call_layout(mode: CallLayoutMode) -> ffi::CppCallLayoutMode {
+    match mode {
+        CallLayoutMode::Grid => ffi::CppCallLayoutMode::Grid,
+        CallLayoutMode::Speaker => ffi::CppCallLayoutMode::Speaker,
+        CallLayoutMode::ShareFocus => ffi::CppCallLayoutMode::ShareFocus,
+    }
+}
+
+pub fn reconcile_call_layout_for_screen_share(
+    current_layout: ffi::CppCallLayoutMode,
+    has_pre_share_layout: bool,
+    pre_share_layout: ffi::CppCallLayoutMode,
+    had_active_share: bool,
+    has_active_share: bool,
+    presenter_changed: bool,
+) -> ffi::CppCallLayoutTransition {
+    let pre = if has_pre_share_layout {
+        Some(cpp_to_domain_call_layout(pre_share_layout))
+    } else {
+        None
+    };
+    let result = domain_reconcile_call_layout_for_screen_share(
+        cpp_to_domain_call_layout(current_layout),
+        pre,
+        had_active_share,
+        has_active_share,
+        presenter_changed,
+    );
+    match result.pre_share_layout {
+        Some(saved) => ffi::CppCallLayoutTransition {
+            layout_mode: domain_to_cpp_call_layout(result.layout_mode),
+            has_pre_share_layout: true,
+            pre_share_layout: domain_to_cpp_call_layout(saved),
+        },
+        None => ffi::CppCallLayoutTransition {
+            layout_mode: domain_to_cpp_call_layout(result.layout_mode),
+            has_pre_share_layout: false,
+            pre_share_layout: ffi::CppCallLayoutMode::Grid,
+        },
     }
 }
 

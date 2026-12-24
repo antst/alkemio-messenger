@@ -21,10 +21,11 @@ pub use avatar::{
     compute_group_avatar_monogram,
 };
 pub use calls::{
-    CallConnectionState, CallLayoutMode, CallParticipantView, CallSessionView, CallSurfaceMode,
-    ScreenShareCapabilities, ScreenShareOptimization, ScreenShareOptions, can_start_call_in_room,
-    compute_call_grid_columns, format_call_elapsed_duration, normalize_call_participant_name,
-    resolve_call_surface,
+    CallConnectionState, CallLayoutMode, CallLayoutTransition, CallParticipantView,
+    CallSessionView, CallSurfaceMode, ScreenShareCapabilities, ScreenShareOptimization,
+    ScreenShareOptions, can_start_call_in_room, compute_call_grid_columns,
+    format_call_elapsed_duration, normalize_call_participant_name,
+    reconcile_call_layout_for_screen_share, resolve_call_surface,
 };
 pub use emoji::{
     EmojiEntry, EmojiShortcodeQuery, emoji_categories, emojis_in_category, search_emojis,

@@ -36,6 +36,64 @@ pub enum CallLayoutMode {
     ShareFocus,
 }
 
+/// Result of reconciling the active call layout when screen-share presenters start,
+/// switch, or stop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CallLayoutTransition {
+    pub layout_mode: CallLayoutMode,
+    pub pre_share_layout: Option<CallLayoutMode>,
+}
+
+/// Reconciles the Call Stage layout when local or remote screen sharing changes:
+/// - Starting a share (none -> active) or switching presenters while sharing automatically
+///   focuses `CallLayoutMode::ShareFocus` and remembers the prior non-share layout.
+/// - Keeping the same active presenter preserves any manual layout override (e.g. user
+///   switching back to `Grid`, which still renders the active screen share as a tile).
+/// - Ending all screen shares restores the saved `pre_share_layout` (or `Grid`), and
+///   never leaves the stage stuck in `ShareFocus` with no active presenter.
+pub const fn reconcile_call_layout_for_screen_share(
+    current_layout: CallLayoutMode,
+    pre_share_layout: Option<CallLayoutMode>,
+    had_active_share: bool,
+    has_active_share: bool,
+    presenter_changed: bool,
+) -> CallLayoutTransition {
+    let normalized_pre = match pre_share_layout {
+        Some(CallLayoutMode::ShareFocus) | None => None,
+        Some(other) => Some(other),
+    };
+
+    if has_active_share {
+        if !had_active_share || presenter_changed {
+            let saved = match current_layout {
+                CallLayoutMode::ShareFocus => normalized_pre,
+                other => Some(other),
+            };
+            CallLayoutTransition {
+                layout_mode: CallLayoutMode::ShareFocus,
+                pre_share_layout: saved,
+            }
+        } else {
+            CallLayoutTransition {
+                layout_mode: current_layout,
+                pre_share_layout: normalized_pre,
+            }
+        }
+    } else {
+        let next_layout = match current_layout {
+            CallLayoutMode::ShareFocus => match normalized_pre {
+                Some(saved) => saved,
+                None => CallLayoutMode::Grid,
+            },
+            other => other,
+        };
+        CallLayoutTransition {
+            layout_mode: next_layout,
+            pre_share_layout: None,
+        }
+    }
+}
+
 /// Quality preset for desktop screen sharing (Alkemio Clarity §3.11).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -254,5 +312,68 @@ mod tests {
         assert_eq!(format_call_elapsed_duration(0), "00:00");
         assert_eq!(format_call_elapsed_duration(65), "01:05");
         assert_eq!(format_call_elapsed_duration(3661), "1:01:01");
+    }
+
+    #[test]
+    fn screen_share_layout_reconciliation_auto_focuses_and_restores() {
+        // Remote or local share starts while in Grid -> auto-switches to ShareFocus, remembers Grid.
+        let started =
+            reconcile_call_layout_for_screen_share(CallLayoutMode::Grid, None, false, true, true);
+        assert_eq!(started.layout_mode, CallLayoutMode::ShareFocus);
+        assert_eq!(started.pre_share_layout, Some(CallLayoutMode::Grid));
+
+        // Same presenter stays active after user manually picks Grid -> honor Grid override.
+        let manual_grid = reconcile_call_layout_for_screen_share(
+            CallLayoutMode::Grid,
+            started.pre_share_layout,
+            true,
+            true,
+            false,
+        );
+        assert_eq!(manual_grid.layout_mode, CallLayoutMode::Grid);
+        assert_eq!(manual_grid.pre_share_layout, Some(CallLayoutMode::Grid));
+
+        // Different participant takes over screen share -> re-focus ShareFocus.
+        let switched = reconcile_call_layout_for_screen_share(
+            CallLayoutMode::Grid,
+            manual_grid.pre_share_layout,
+            true,
+            true,
+            true,
+        );
+        assert_eq!(switched.layout_mode, CallLayoutMode::ShareFocus);
+        assert_eq!(switched.pre_share_layout, Some(CallLayoutMode::Grid));
+
+        // Share started from Speaker -> restores Speaker when sharing stops.
+        let from_speaker = reconcile_call_layout_for_screen_share(
+            CallLayoutMode::Speaker,
+            None,
+            false,
+            true,
+            true,
+        );
+        assert_eq!(from_speaker.layout_mode, CallLayoutMode::ShareFocus);
+        assert_eq!(from_speaker.pre_share_layout, Some(CallLayoutMode::Speaker));
+
+        let stopped = reconcile_call_layout_for_screen_share(
+            from_speaker.layout_mode,
+            from_speaker.pre_share_layout,
+            true,
+            false,
+            false,
+        );
+        assert_eq!(stopped.layout_mode, CallLayoutMode::Speaker);
+        assert_eq!(stopped.pre_share_layout, None);
+
+        // No share active while stuck in ShareFocus -> falls back to Grid cleanly.
+        let clamped = reconcile_call_layout_for_screen_share(
+            CallLayoutMode::ShareFocus,
+            Some(CallLayoutMode::ShareFocus),
+            false,
+            false,
+            false,
+        );
+        assert_eq!(clamped.layout_mode, CallLayoutMode::Grid);
+        assert_eq!(clamped.pre_share_layout, None);
     }
 }
