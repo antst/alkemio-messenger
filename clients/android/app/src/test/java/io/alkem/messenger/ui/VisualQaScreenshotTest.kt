@@ -380,7 +380,15 @@ class VisualQaScreenshotTest {
 
     @Test
     @Config(sdk = [34], qualifiers = "w393dp-h852dp-xxhdpi")
+    fun capturePhoneSpaceReviewCommentsPeekLight() = captureScene("phone-space-review-comments-peek", FfiAppearancePreference.LIGHT, 393, "phone-space-review-comments-peek-light.png")
+
+    @Test
+    @Config(sdk = [34], qualifiers = "w393dp-h852dp-xxhdpi")
     fun capturePhoneSpaceReviewCommentsDark() = captureScene("phone-space-review-comments", FfiAppearancePreference.DARK, 393, "phone-space-review-comments-dark.png")
+
+    @Test
+    @Config(sdk = [34], qualifiers = "w393dp-h852dp-xxhdpi")
+    fun capturePhoneSpaceReviewCommentsFullDark() = captureScene("phone-space-review-comments-full", FfiAppearancePreference.DARK, 393, "phone-space-review-comments-full-dark.png")
 
     @Test
     @Config(sdk = [34], qualifiers = "w1280dp-h800dp-xhdpi")

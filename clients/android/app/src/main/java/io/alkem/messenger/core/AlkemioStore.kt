@@ -605,12 +605,14 @@ data class AlkemioUiState(
     // On-demand RoomInterest Discussion (Post Comments, Space Updates, Document Discussion)
     val activeDiscussion: ActiveDiscussionState? = null,
     val showPhoneDiscussionSheet: Boolean = false,
+    val phoneDiscussionDetentIndex: Int = 1,
     // Actionable Activity Briefing & Queue Reader
     val activityQueueActive: Boolean = false,
     val activityQueueIndex: Int = 0,
     val respondedRequestIds: Set<String> = emptySet(),
     val respondingRequestIds: Set<String> = emptySet(),
     val membershipRequestVerbsByRequestId: Map<String, Pair<String, String>> = emptyMap(),
+    val membershipRequestAvailableEventsByRequestId: Map<String, List<String>> = emptyMap(),
     val activityPollsByPostId: Map<String, FfiPostItem> = emptyMap(),
     val completedActivityQueueIds: Set<String> = emptySet(),
     // Isolated Collabora Office (WOPI) WebView overlay
@@ -679,6 +681,14 @@ data class AlkemioUiState(
 
     fun invitationVerbsFor(requestId: String): Pair<String, String> =
         membershipRequestVerbsByRequestId[requestId] ?: resolveMembershipRequestVerbs(emptyList())
+
+    fun canRespondToSpaceInvitation(item: FfiAlkemioNotificationItem): Boolean {
+        if (item.isRead || !isNotificationSpaceInvitation(item)) return false
+        val reqId = item.targetRequestId?.takeIf { it.isNotBlank() } ?: return false
+        if (reqId in respondedRequestIds) return false
+        val hydratedEvents = membershipRequestAvailableEventsByRequestId[reqId]
+        return hydratedEvents == null || hasAcceptAndRejectVerbs(hydratedEvents)
+    }
 
     val activeActivityQueueItem: FfiAlkemioNotificationItem?
         get() = if (activityQueueActive) {
@@ -1282,11 +1292,16 @@ class AlkemioStore(
         if (tab == MobileRootTab.Chats) {
             maybeMarkSelectedRoomRead()
             maybeMarkOpenThreadRead()
-        } else if (tab == MobileRootTab.Spaces &&
-            _uiState.value.spaces.isEmpty() &&
-            !_uiState.value.isLoadingSpaces
-        ) {
-            loadSpaces(refreshRemote = true)
+        } else if (tab == MobileRootTab.Spaces) {
+            if (_uiState.value.spaces.isEmpty() && !_uiState.value.isLoadingSpaces) {
+                loadSpaces(refreshRemote = true)
+            }
+            if (_uiState.value.activeSpaceLensId != null &&
+                _uiState.value.activeSpaceScope == SpaceScope.UPDATES &&
+                _uiState.value.activeDiscussion == null
+            ) {
+                setSpaceScope(SpaceScope.UPDATES)
+            }
         } else if (tab == MobileRootTab.Activity &&
             _uiState.value.alkemioNotifications.isEmpty() &&
             !_uiState.value.isLoadingAlkemioNotifications
@@ -1329,6 +1344,12 @@ class AlkemioStore(
             TabletPrimarySection.Spaces -> {
                 if (_uiState.value.spaces.isEmpty() && !_uiState.value.isLoadingSpaces) {
                     loadSpaces(refreshRemote = true)
+                }
+                if (_uiState.value.activeSpaceLensId != null &&
+                    _uiState.value.activeSpaceScope == SpaceScope.UPDATES &&
+                    _uiState.value.activeDiscussion == null
+                ) {
+                    setSpaceScope(SpaceScope.UPDATES)
                 }
             }
             TabletPrimarySection.Activity -> {
@@ -1678,6 +1699,7 @@ class AlkemioStore(
                 showTabletSpaces = false,
                 activeDiscussion = null,
                 showPhoneDiscussionSheet = false,
+                activeWopiDocument = it.activeWopiDocument?.copy(showDiscussion = false),
                 composerText = targetRoom?.draftText.orEmpty(),
                 pendingMentions = emptyList(),
                 composerMode = ComposerMode.Normal,
@@ -7094,13 +7116,23 @@ class AlkemioStore(
             val showWelcome = savedLens?.welcomedAtMs == null && detail != null
 
             _uiState.update { st ->
-                val updatedVerbs = detail?.membership?.requestId?.takeIf { it.isNotBlank() }?.let { reqId ->
+                val reqId = detail?.membership?.requestId?.takeIf { it.isNotBlank() }
+                val updatedVerbs = if (reqId != null) {
                     st.membershipRequestVerbsByRequestId +
                         (reqId to resolveMembershipRequestVerbs(detail.membership.requestAvailableEvents))
-                } ?: st.membershipRequestVerbsByRequestId
+                } else {
+                    st.membershipRequestVerbsByRequestId
+                }
+                val updatedEvents = if (reqId != null) {
+                    st.membershipRequestAvailableEventsByRequestId +
+                        (reqId to detail.membership.requestAvailableEvents)
+                } else {
+                    st.membershipRequestAvailableEventsByRequestId
+                }
                 st.copy(
                     activeSpaceDetail = detail ?: st.activeSpaceDetail,
                     membershipRequestVerbsByRequestId = updatedVerbs,
+                    membershipRequestAvailableEventsByRequestId = updatedEvents,
                     activeSpaceStageId = stageId,
                     spacePosts = postsPage?.items ?: emptyList(),
                     spacePostsEndCursor = postsPage?.endCursor,
@@ -7945,6 +7977,8 @@ class AlkemioStore(
                     _uiState.update { st ->
                         st.copy(
                             membershipRequestVerbsByRequestId = st.membershipRequestVerbsByRequestId + (reqId to verbs),
+                            membershipRequestAvailableEventsByRequestId =
+                                st.membershipRequestAvailableEventsByRequestId + (reqId to detail.membership.requestAvailableEvents),
                         )
                     }
                 }

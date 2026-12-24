@@ -648,6 +648,7 @@ fun SpaceLensWorkspace(
             PhoneDiscussionBottomSheet(
                 discussion = phoneDiscussion,
                 mediaPathCache = uiState.mediaPathCache,
+                initialDetentIndex = uiState.phoneDiscussionDetentIndex,
                 onDismiss = { onSetPhoneDiscussionSheetVisible(false) },
                 onComposerTextChanged = onDiscussionComposerChanged,
                 onSend = onSendDiscussionMessage,
@@ -831,18 +832,19 @@ private fun SpacePostCard(
             }
         }
 
-        // Typed Content Module: Link
+        // Typed Content Module: Link (>= 48 dp touch target)
         post.link?.let { link ->
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 modifier = Modifier
                     .fillMaxWidth()
+                    .heightIn(min = 48.dp)
                     .clip(RoundedCornerShape(ClarityRadius.r6.dp))
                     .background(colors.surfaceCanvas)
                     .border(1.dp, colors.separator, RoundedCornerShape(ClarityRadius.r6.dp))
                     .clickable { onOpenExternalUrl(link.url) }
-                    .padding(horizontal = 10.dp, vertical = 8.dp),
+                    .padding(horizontal = 12.dp, vertical = 10.dp),
             ) {
                 ClarityIconView(
                     icon = ClarityIcon.MessageExternalLink,
@@ -930,25 +932,31 @@ private fun SpacePostCard(
         if (post.curatedSpaces.isNotEmpty()) {
             FlowRow(
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
-                verticalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
             ) {
                 post.curatedSpaces.take(4).forEach { curated ->
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                    Box(
+                        contentAlignment = Alignment.Center,
                         modifier = Modifier
-                            .clip(CircleShape)
-                            .background(colors.surfaceSelected)
-                            .border(1.dp, colors.accent.copy(alpha = 0.45f), CircleShape)
-                            .clickable { onSelectSpaceLens(curated.id) }
-                            .padding(horizontal = 9.dp, vertical = 4.dp),
+                            .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                            .clickable { onSelectSpaceLens(curated.id) },
                     ) {
-                        ClarityIconView(icon = ClarityIcon.NavSpaces, size = 12.dp, tint = colors.accent)
-                        Text(
-                            text = curated.displayName,
-                            style = type.badge.copy(fontWeight = FontWeight.SemiBold),
-                            color = colors.textPrimary,
-                        )
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(5.dp),
+                            modifier = Modifier
+                                .clip(CircleShape)
+                                .background(colors.surfaceSelected)
+                                .border(1.dp, colors.accent.copy(alpha = 0.45f), CircleShape)
+                                .padding(horizontal = 10.dp, vertical = 6.dp),
+                        ) {
+                            ClarityIconView(icon = ClarityIcon.NavSpaces, size = 12.dp, tint = colors.accent)
+                            Text(
+                                text = curated.displayName,
+                                style = type.badge.copy(fontWeight = FontWeight.SemiBold),
+                                color = colors.textPrimary,
+                            )
+                        }
                     }
                 }
             }
@@ -1423,14 +1431,25 @@ private fun PostReaderOrReviewBody(
                 }
             }
             if (post.curatedSpaces.isNotEmpty()) {
-                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     post.curatedSpaces.forEach { sp ->
-                        Text(
-                            text = sp.displayName,
-                            style = type.bodySmall.copy(fontWeight = FontWeight.SemiBold),
-                            color = colors.accent,
-                            modifier = Modifier.clickable { onSelectSpaceLens(sp.id) },
-                        )
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 48.dp)
+                                .clip(RoundedCornerShape(ClarityRadius.r6.dp))
+                                .clickable { onSelectSpaceLens(sp.id) }
+                                .padding(horizontal = 8.dp, vertical = 8.dp),
+                        ) {
+                            ClarityIconView(icon = ClarityIcon.NavSpaces, size = 14.dp, tint = colors.accent)
+                            Text(
+                                text = sp.displayName,
+                                style = type.bodySmall.copy(fontWeight = FontWeight.SemiBold),
+                                color = colors.accent,
+                            )
+                        }
                     }
                 }
             }
@@ -1602,7 +1621,7 @@ private fun SpaceOutlineContent(
             }
         }
 
-        // Subspaces
+        // Subspaces (>= 48 dp touch target per row)
         if (detail.subspaces.isNotEmpty()) {
             HorizontalDivider(color = colors.separator)
             Text(
@@ -1617,11 +1636,12 @@ private fun SpaceOutlineContent(
                         horizontalArrangement = Arrangement.spacedBy(10.dp),
                         modifier = Modifier
                             .fillMaxWidth()
+                            .heightIn(min = 48.dp)
                             .clip(RoundedCornerShape(ClarityRadius.r6.dp))
                             .background(colors.surfaceRaised)
                             .border(1.dp, colors.separator, RoundedCornerShape(ClarityRadius.r6.dp))
                             .clickable { onSelectSubspace(sub.id) }
-                            .padding(horizontal = 10.dp, vertical = 9.dp),
+                            .padding(horizontal = 12.dp, vertical = 10.dp),
                     ) {
                         ClarityAvatar(
                             monogram = sub.avatarMonogram,
@@ -1641,7 +1661,7 @@ private fun SpaceOutlineContent(
             }
         }
 
-        // Stages (skipping hidden stages)
+        // Stages (skipping hidden stages, >= 48 dp touch target, rendering stage.description when non-blank)
         if (visibleStages.isNotEmpty()) {
             HorizontalDivider(color = colors.separator)
             Text(
@@ -1653,21 +1673,34 @@ private fun SpaceOutlineContent(
                 visibleStages.forEach { stage ->
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
                         modifier = Modifier
                             .fillMaxWidth()
+                            .heightIn(min = 48.dp)
                             .clip(RoundedCornerShape(ClarityRadius.r6.dp))
                             .background(colors.surfaceRaised)
+                            .border(1.dp, colors.separator, RoundedCornerShape(ClarityRadius.r6.dp))
                             .clickable { onSelectStage(stage.id) }
-                            .padding(horizontal = 10.dp, vertical = 8.dp),
+                            .padding(horizontal = 12.dp, vertical = 10.dp),
                     ) {
                         ClarityIconView(icon = ClarityIcon.SpacesStage, size = 14.dp, tint = colors.accent)
-                        Text(
-                            text = stage.name,
-                            style = type.bodySmall,
-                            color = colors.textPrimary,
+                        Column(
+                            verticalArrangement = Arrangement.spacedBy(2.dp),
                             modifier = Modifier.weight(1f),
-                        )
+                        ) {
+                            Text(
+                                text = stage.name,
+                                style = type.bodySmall.copy(fontWeight = FontWeight.Medium),
+                                color = colors.textPrimary,
+                            )
+                            stage.description?.takeIf { it.isNotBlank() }?.let { stageDesc ->
+                                Text(
+                                    text = stageDesc,
+                                    style = type.caption,
+                                    color = colors.textSecondary,
+                                )
+                            }
+                        }
                         if (stage.isCurrent) {
                             Text(
                                 text = ClarityStrings.spacesCurrentStage,

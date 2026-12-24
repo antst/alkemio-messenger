@@ -4584,7 +4584,43 @@ class AlkemioStoreTest {
         store.closeWopiDocument()
         advanceUntilIdle()
 
-        // 6. Open a new lease and signOut() -> releases cleanly before shutdown
+        // 6. Tab round-trip on SpaceScope.UPDATES: leaving Spaces releases lease, returning re-acquires Updates!
+        store.selectSpaceLens("space-climate-lab")
+        advanceUntilIdle()
+        store.setSpaceScope(SpaceScope.UPDATES)
+        advanceUntilIdle()
+        val acquiredWithUpdates = gateway.acquiredRoomInterests.size
+        assertNotNull(store.uiState.value.activeDiscussion)
+
+        store.selectCompactTab(MobileRootTab.Activity)
+        advanceUntilIdle()
+        assertNull(store.uiState.value.activeDiscussion)
+        assertEquals(acquiredWithUpdates, gateway.releasedRoomInterests.size)
+
+        store.selectCompactTab(MobileRootTab.Spaces)
+        advanceUntilIdle()
+        assertNotNull("Returning to Spaces with active UPDATES scope must re-open Updates room", store.uiState.value.activeDiscussion)
+        assertEquals("room-space-updates", store.uiState.value.activeDiscussion?.roomId)
+        assertEquals(acquiredWithUpdates + 1, gateway.acquiredRoomInterests.size)
+
+        // 7. selectRoom while WOPI discussion is open clears both activeDiscussion and activeWopiDocument.showDiscussion
+        store.openWopiDocument(
+            documentId = "doc-office-budget",
+            title = "Budget.xlsx",
+            docType = FfiSpaceDocumentType.OFFICE_SHEET,
+            discussionRoomId = "room-doc-discussion",
+        )
+        runCurrent()
+        store.toggleWopiDiscussion(isCompact = false)
+        runCurrent()
+        assertTrue(store.uiState.value.activeWopiDocument?.showDiscussion == true)
+        store.selectRoom("room-design")
+        runCurrent()
+        assertFalse("selectRoom must keep WOPI showDiscussion in sync", store.uiState.value.activeWopiDocument?.showDiscussion == true)
+        store.closeWopiDocument()
+        advanceUntilIdle()
+
+        // 8. Open a new lease and signOut() -> releases cleanly before shutdown with exact 1-to-1 count balance
         store.openDiscussionRoom(
             roomId = "room-post-comments",
             kind = FfiRoomKind.COMMENTS,
@@ -4595,6 +4631,11 @@ class AlkemioStoreTest {
         store.signOut()
         advanceUntilIdle()
         assertEquals(
+            "Every acquired RoomInterest lease must be released exactly once",
+            gateway.acquiredRoomInterests.size,
+            gateway.releasedRoomInterests.size,
+        )
+        assertEquals(
             gateway.acquiredRoomInterests.map { it.first }.toSet(),
             gateway.releasedRoomInterests.toSet(),
         )
@@ -4602,16 +4643,42 @@ class AlkemioStoreTest {
 
     @Test
     fun invitationVerbsUseServerGoAcceptRejectAndExcludeNonSpaceInvites() = runTest(testDispatcher) {
-        // Fallback verbs MUST be server-go ACCEPT / REJECT (NEVER "decline")
+        // Fallback verbs MUST be server-go ACCEPT / REJECT (NEVER "decline" or "cancel")
         assertEquals("ACCEPT" to "REJECT", resolveMembershipRequestVerbs(emptyList()))
-        assertEquals("ACCEPT" to "CANCEL", resolveMembershipRequestVerbs(listOf("ACCEPT", "CANCEL")))
+        assertEquals("accept" to "reject", resolveMembershipRequestVerbs(listOf("accept", "cancel", "reject")))
+        assertEquals("ACCEPT" to "REJECT", resolveMembershipRequestVerbs(listOf("cancel")))
+        assertTrue(hasAcceptAndRejectVerbs(listOf("accept", "cancel", "reject")))
+        assertFalse(hasAcceptAndRejectVerbs(listOf("cancel")))
 
         val spaceInvite = DemoFixtureFactory.notifications().first { it.id == "notif-4" }
+        val vcInvited = spaceInvite.copy(id = "notif-vc", kind = "vc_invited")
+        val orgInvited = spaceInvite.copy(id = "notif-org", kind = "organization_invited_to_space")
+        val adminCommunityResponse = spaceInvite.copy(id = "notif-admin-1", kind = "space_admin_community_invitation_response")
+        val adminOrgResponse = spaceInvite.copy(id = "notif-admin-2", kind = "organization_admin_associate_invitation_response")
         val applicationNotif = spaceInvite.copy(id = "notif-app", kind = "membership_application")
         val platformInvite = spaceInvite.copy(id = "notif-plat", targetSpaceId = null)
+
         assertTrue(isNotificationSpaceInvitation(spaceInvite))
+        assertTrue(isNotificationSpaceInvitation(vcInvited))
+        assertTrue(isNotificationSpaceInvitation(orgInvited))
+        assertFalse("Settled admin community invitation response must NOT show Accept/Decline", isNotificationSpaceInvitation(adminCommunityResponse))
+        assertFalse("Settled admin org invitation response must NOT show Accept/Decline", isNotificationSpaceInvitation(adminOrgResponse))
         assertFalse("Applications must not show Space invite Accept/Decline", isNotificationSpaceInvitation(applicationNotif))
         assertFalse("Platform invites without targetSpaceId must not show Space invite Accept/Decline", isNotificationSpaceInvitation(platformInvite))
+
+        // Inline Accept/Decline requires unread AND hydrated availableEvents containing accept/reject
+        val stateWithReadAndHydrated = AlkemioUiState(
+            membershipRequestAvailableEventsByRequestId = mapOf(
+                "req-open-energy-1" to listOf("accept", "cancel", "reject"),
+                "req-cancel-only" to listOf("cancel"),
+            ),
+        )
+        assertTrue(stateWithReadAndHydrated.canRespondToSpaceInvitation(spaceInvite))
+        assertFalse("Read invitation must not show inline Accept/Decline", stateWithReadAndHydrated.canRespondToSpaceInvitation(spaceInvite.copy(isRead = true)))
+        assertFalse(
+            "Hydrated cancel-only events must not show inline Accept/Decline",
+            stateWithReadAndHydrated.canRespondToSpaceInvitation(spaceInvite.copy(targetRequestId = "req-cancel-only")),
+        )
 
         // Responded invitation leaves Still open and Needs you
         val readInvite = spaceInvite.copy(isRead = true)

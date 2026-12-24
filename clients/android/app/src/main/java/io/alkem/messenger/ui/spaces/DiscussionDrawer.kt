@@ -3,6 +3,7 @@ package io.alkem.messenger.ui.spaces
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -43,6 +44,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontStyle
@@ -73,28 +75,54 @@ private val PHONE_SHEET_HEIGHT_DETENTS = floatArrayOf(0.46f, 0.72f, 0.94f)
 fun PhoneDiscussionBottomSheet(
     discussion: ActiveDiscussionState,
     mediaPathCache: Map<String, String>,
+    initialDetentIndex: Int = 1,
     onDismiss: () -> Unit,
     onComposerTextChanged: (String) -> Unit,
     onSend: () -> Unit,
     onToggleReaction: (FfiTimelineItem, String) -> Unit,
 ) {
     val colors = ClarityTheme.colors
-    var detentIndex by remember(discussion.roomId) { mutableIntStateOf(1) }
+    var detentIndex by remember(discussion.roomId, initialDetentIndex) {
+        mutableIntStateOf(initialDetentIndex.coerceIn(0, PHONE_SHEET_HEIGHT_DETENTS.lastIndex))
+    }
     val heightFraction = PHONE_SHEET_HEIGHT_DETENTS[detentIndex.coerceIn(0, PHONE_SHEET_HEIGHT_DETENTS.lastIndex)]
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+
+    fun stepDetentByDrag(totalDragY: Float) {
+        when {
+            totalDragY < -48f && detentIndex < PHONE_SHEET_HEIGHT_DETENTS.lastIndex -> {
+                detentIndex += 1
+            }
+            totalDragY > 48f && detentIndex > 0 -> {
+                detentIndex -= 1
+            }
+            totalDragY > 72f && detentIndex == 0 -> {
+                onDismiss()
+            }
+        }
+    }
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = sheetState,
         containerColor = colors.surfaceSidebar,
         dragHandle = {
-            // Tapping the drag handle steps cleanly across all 3 sheet heights (Peek -> Half -> Full)
+            // Supports both vertical drag gestures (Peek <-> Half <-> Full, swipe-down from Peek dismisses)
+            // and tap-to-cycle across all 3 sheet heights with zero white handle seam.
             Box(
                 contentAlignment = Alignment.Center,
                 modifier = Modifier
                     .fillMaxWidth()
                     .background(colors.surfaceSidebar)
                     .sizeIn(minHeight = 48.dp)
+                    .pointerInput(detentIndex) {
+                        var accumulatedY = 0f
+                        detectVerticalDragGestures(
+                            onDragStart = { accumulatedY = 0f },
+                            onVerticalDrag = { _, dragAmount -> accumulatedY += dragAmount },
+                            onDragEnd = { stepDetentByDrag(accumulatedY) },
+                        )
+                    }
                     .clickable {
                         detentIndex = (detentIndex + 1) % PHONE_SHEET_HEIGHT_DETENTS.size
                     }
@@ -119,6 +147,14 @@ fun PhoneDiscussionBottomSheet(
             onComposerTextChanged = onComposerTextChanged,
             onSend = onSend,
             onToggleReaction = onToggleReaction,
+            headerDragModifier = Modifier.pointerInput(detentIndex) {
+                var accumulatedY = 0f
+                detectVerticalDragGestures(
+                    onDragStart = { accumulatedY = 0f },
+                    onVerticalDrag = { _, dragAmount -> accumulatedY += dragAmount },
+                    onDragEnd = { stepDetentByDrag(accumulatedY) },
+                )
+            },
             modifier = Modifier
                 .fillMaxWidth()
                 .fillMaxHeight(heightFraction)
@@ -144,6 +180,7 @@ fun DiscussionPanel(
     onComposerTextChanged: (String) -> Unit,
     onSend: () -> Unit,
     onToggleReaction: (FfiTimelineItem, String) -> Unit,
+    headerDragModifier: Modifier = Modifier,
     modifier: Modifier = Modifier,
 ) {
     val colors = ClarityTheme.colors
@@ -174,6 +211,7 @@ fun DiscussionPanel(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 modifier = Modifier
                     .fillMaxWidth()
+                    .then(headerDragModifier)
                     .padding(start = ClaritySpace.s16.dp, end = 6.dp, top = 4.dp, bottom = 4.dp),
             ) {
                 ClarityIconView(
@@ -421,7 +459,7 @@ private fun DiscussionMessageCard(
             Text(
                 text = formatMessageTime(item.timestampMs),
                 style = type.badge,
-                color = colors.textTertiary,
+                color = if (isHighlighted) colors.textSecondary else colors.textTertiary,
             )
         }
 

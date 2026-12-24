@@ -1029,8 +1029,8 @@ object DemoFixtureFactory {
         ),
         FfiAlkemioNotificationItem(
             id = "notif-4",
-            category = "space",
-            kind = "invitation",
+            category = "SPACE_MEMBER",
+            kind = "invitation_received",
             title = "Invitation · Open Energy Transition",
             body = "Noah Becker invited you to collaborate as a contributor in Open Energy Transition.",
             actorName = "Noah Becker",
@@ -1385,6 +1385,8 @@ object DemoFixtureFactory {
             "phone-space-poll-selected",
             "phone-space-outline",
             "phone-space-review-comments",
+            "phone-space-review-comments-peek",
+            "phone-space-review-comments-full",
             -> MobileRootTab.Spaces
             "phone-activity",
             "phone-activity-detail-space",
@@ -1417,6 +1419,8 @@ object DemoFixtureFactory {
             "phone-space-outline",
             "tablet-space-outline",
             "phone-space-review-comments",
+            "phone-space-review-comments-peek",
+            "phone-space-review-comments-full",
             "tablet-space-review-comments",
             -> "space-climate-lab"
             else -> null
@@ -1424,7 +1428,11 @@ object DemoFixtureFactory {
         val activeSpaceDetail = activeSpaceId?.let { spaceDetail(it) }
         val activeSpacePosts = activeSpaceId?.let { spacePosts(it) } ?: emptyList()
         val activeSpaceMembers = activeSpaceId?.let { spaceMembers(it) } ?: emptyList()
-        val reviewPost = if (scene == "phone-space-review-comments" || scene == "tablet-space-review-comments") {
+        val reviewPost = if (scene == "phone-space-review-comments" ||
+            scene == "phone-space-review-comments-peek" ||
+            scene == "phone-space-review-comments-full" ||
+            scene == "tablet-space-review-comments"
+        ) {
             activeSpacePosts.firstOrNull { it.id == "post-callout-1" }
         } else {
             null
@@ -1440,6 +1448,8 @@ object DemoFixtureFactory {
         }
         val demoDiscussion = when (scene) {
             "phone-space-review-comments",
+            "phone-space-review-comments-peek",
+            "phone-space-review-comments-full",
             "tablet-space-review-comments",
             -> ActiveDiscussionState(
                 roomId = "room-post-comments",
@@ -1693,7 +1703,15 @@ object DemoFixtureFactory {
             reviewModeResponses = reviewPost?.let { postResponses(it.id) } ?: emptyList(),
             pollDraftSelections = pollDrafts,
             activeDiscussion = demoDiscussion,
-            showPhoneDiscussionSheet = scene == "phone-space-review-comments" || scene == "phone-wopi-office-discussion",
+            showPhoneDiscussionSheet = scene == "phone-space-review-comments" ||
+                scene == "phone-space-review-comments-peek" ||
+                scene == "phone-space-review-comments-full" ||
+                scene == "phone-wopi-office-discussion",
+            phoneDiscussionDetentIndex = when (scene) {
+                "phone-space-review-comments-peek" -> 0
+                "phone-space-review-comments-full" -> 2
+                else -> 1
+            },
             activityQueueActive = scene == "tablet-activity-briefing",
             activityPollsByPostId = activityPolls,
             activeWopiDocument = demoWopi,

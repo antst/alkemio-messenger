@@ -48,7 +48,6 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import io.alkem.messenger.core.AlkemioUiState
-import io.alkem.messenger.core.isNotificationSpaceInvitation
 import io.alkem.messenger.design.ClarityAvatar
 import io.alkem.messenger.ui.spaces.PollCardModule
 import io.alkem.messenger.design.ClarityIcon
@@ -233,9 +232,7 @@ fun ActivityDetailCanvas(
                     item = selected,
                     chatRoomId = chatRoomId,
                     avatarPath = selected.actorAvatarMxc?.let { uiState.mediaPathCache[it] },
-                    showSpaceInviteActions = selectedRequestId != null &&
-                        selectedRequestId !in uiState.respondedRequestIds &&
-                        isNotificationSpaceInvitation(selected),
+                    showSpaceInviteActions = uiState.canRespondToSpaceInvitation(selected),
                     isRespondingInvitation = selectedRequestId != null && selectedRequestId in uiState.respondingRequestIds,
                     onAcceptInvitation = {
                         selectedRequestId?.let { reqId ->

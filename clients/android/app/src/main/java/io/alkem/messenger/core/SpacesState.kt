@@ -137,21 +137,27 @@ fun classifyActivityBriefing(
     )
 }
 
+private val OPEN_INVITEE_NOTIFICATION_KINDS = setOf(
+    "invitation_received",
+    "vc_invited",
+    "organization_invited_to_space",
+)
+
 /**
- * True ONLY for actual Space membership invitations (must carry both `targetRequestId` and
- * `targetSpaceId`, and NOT be a membership application or platform-wide invite).
+ * True ONLY for open Space invitee notifications matching exact `server-go` invitee kinds
+ * (excludes settled admin response notifications such as `space_admin_community_invitation_response`
+ * and `organization_admin_associate_invitation_response`, membership applications, and platform invites).
  */
 fun isNotificationSpaceInvitation(item: FfiAlkemioNotificationItem): Boolean {
     if (item.targetRequestId.isNullOrBlank() || item.targetSpaceId.isNullOrBlank()) {
         return false
     }
-    val kind = item.kind.lowercase()
-    val category = item.category.lowercase()
-    if (kind.contains("apply") || kind.contains("application") || category.contains("platform")) {
-        return false
-    }
-    return kind.contains("invit") || category.contains("invit") || category == "space"
+    return item.kind.trim().lowercase() in OPEN_INVITEE_NOTIFICATION_KINDS
 }
+
+fun hasAcceptAndRejectVerbs(availableEvents: List<String>): Boolean =
+    availableEvents.any { it.equals("ACCEPT", ignoreCase = true) } &&
+        availableEvents.any { it.equals("REJECT", ignoreCase = true) }
 
 fun isNotificationActionable(
     item: FfiAlkemioNotificationItem,
@@ -175,27 +181,22 @@ fun isNotificationActionable(
         kind.contains("comment") ||
         kind.contains("poll") ||
         kind.contains("callout") ||
-        kind.contains("assign") ||
-        (reqId != null && kind.contains("invit"))
+        kind.contains("assign")
 }
 
 /**
  * Resolves exact accept/reject event verbs from `SpaceDetail.membership.requestAvailableEvents`
  * when present, falling back to canonical `server-go` invitation verbs (`"ACCEPT"` / `"REJECT"`).
- * Never emits `"decline"`, which does not exist on `server-go`.
+ * Strictly NEVER maps Decline to `"CANCEL"` (inviter revoke) or `"decline"` (non-existent on server-go).
  */
 fun resolveMembershipRequestVerbs(
     availableEvents: List<String>,
 ): Pair<String, String> {
     val accept = availableEvents.firstOrNull {
-        it.equals("ACCEPT", ignoreCase = true) ||
-            it.contains("accept", ignoreCase = true) ||
-            it.contains("approve", ignoreCase = true)
+        it.equals("ACCEPT", ignoreCase = true)
     } ?: "ACCEPT"
     val reject = availableEvents.firstOrNull {
-        it.equals("REJECT", ignoreCase = true) ||
-            it.contains("reject", ignoreCase = true) ||
-            it.equals("CANCEL", ignoreCase = true)
+        it.equals("REJECT", ignoreCase = true)
     } ?: "REJECT"
     return accept to reject
 }

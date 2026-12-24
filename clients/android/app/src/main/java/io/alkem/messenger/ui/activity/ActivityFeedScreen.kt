@@ -42,7 +42,6 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import io.alkem.messenger.core.ActivityFeedFilter
 import io.alkem.messenger.core.AlkemioUiState
-import io.alkem.messenger.core.isNotificationSpaceInvitation
 import io.alkem.messenger.design.ClarityAvatar
 import io.alkem.messenger.ui.spaces.PollCardModule
 import io.alkem.messenger.design.ClarityCountBadge
@@ -531,9 +530,7 @@ private fun BriefingNotificationRow(
     val chatRoomId = resolveChatRoomId(item)
     val isSelectedRow = !isCompact && uiState.selectedNotificationId == item.id
     val requestId = item.targetRequestId?.takeIf { it.isNotBlank() }
-    val showInviteActions = requestId != null &&
-        requestId !in uiState.respondedRequestIds &&
-        isNotificationSpaceInvitation(item)
+    val showInviteActions = uiState.canRespondToSpaceInvitation(item)
     val isResponding = requestId != null && requestId in uiState.respondingRequestIds
     val (acceptVerb, rejectVerb) = if (requestId != null) {
         uiState.invitationVerbsFor(requestId)
