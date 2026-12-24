@@ -72,6 +72,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
@@ -530,7 +531,7 @@ fun TimelinePane(
     var reactorsSheetList by remember(uiState.selectedRoomId) { mutableStateOf<List<FfiReactionSender>?>(null) }
     var emojiPickerTargetItem by remember(uiState.selectedRoomId) { mutableStateOf<FfiTimelineItem?>(null) }
     var showAttachPickerSheet by remember(uiState.selectedRoomId) { mutableStateOf(false) }
-    var pendingAttachRoomId by remember { mutableStateOf<String?>(null) }
+    var pendingAttachRoomId by rememberSaveable { mutableStateOf<String?>(null) }
     val latestSelectedRoomId by rememberUpdatedState(uiState.selectedRoomId)
 
     val visualMediaLauncher = rememberLauncherForActivityResult(
