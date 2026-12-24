@@ -872,12 +872,42 @@ public final class WhiteboardDocumentSession {
         if followedClientId != nil {
             stopFollowing()
         }
-        let size = viewportSize ?? lastViewportSize
+        let resolvedSize: CGSize = {
+            if let s = viewportSize, s.width > 10, s.height > 10 {
+                return s
+            }
+            return lastViewportSize
+        }()
         if let bounds = sceneBounds, bounds.width > 0, bounds.height > 0 {
-            fitCamera(to: bounds, viewportSize: size)
-        } else {
-            try? ffiSession?.fitScene()
+            fitCamera(to: bounds, viewportSize: resolvedSize)
+            return
         }
+        if let localBounds = computedItemsBounds(), localBounds.width > 0, localBounds.height > 0 {
+            fitCamera(to: localBounds, viewportSize: resolvedSize)
+        }
+        try? ffiSession?.fitScene()
+        refreshFromSession()
+    }
+
+    private func computedItemsBounds() -> BoardRect? {
+        var minX = Double.infinity
+        var minY = Double.infinity
+        var maxX = -Double.infinity
+        var maxY = -Double.infinity
+        for item in itemsById.values {
+            let x1 = item.x
+            let y1 = item.y
+            let x2 = item.x + max(1.0, item.width)
+            let y2 = item.y + max(1.0, item.height)
+            minX = min(minX, x1)
+            minY = min(minY, y1)
+            maxX = max(maxX, x2)
+            maxY = max(maxY, y2)
+        }
+        guard minX.isFinite, minY.isFinite, maxX > minX, maxY > minY else {
+            return nil
+        }
+        return BoardRect(x: minX, y: minY, width: maxX - minX, height: maxY - minY)
     }
 
     public func fitToFrame(_ frame: BoardFrameInfo, viewportSize: CGSize? = nil) {
