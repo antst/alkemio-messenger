@@ -22,7 +22,7 @@ public struct NavigationRailView: View {
                 .padding(.bottom, 6)
                 .help(ClarityStrings.appName)
 
-            ForEach(store.featureFlags.visibleSections) { section in
+            ForEach(store.featureFlags.visibleSections.filter { $0 != .spaces && $0 != .activity }) { section in
                 railSectionButton(
                     section: section,
                     isSelected: !store.isActivitySectionActive && !store.isSpacesSectionActive && store.selectedNavSection == section,

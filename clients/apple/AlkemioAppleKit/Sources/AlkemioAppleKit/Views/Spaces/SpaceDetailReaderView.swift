@@ -23,10 +23,14 @@ public struct SpaceDetailReaderView: View {
     public init(
         store: MessengerStore,
         isCompactPhone: Bool = false,
+        initialPollSelections: [String: [String]] = [:],
         onBack: (() -> Void)? = nil
     ) {
         self.store = store
         self.isCompactPhone = isCompactPhone
+        self._pollSelectionsByPostId = State(
+            initialValue: initialPollSelections.mapValues { SpacePollSelectionState(selectedOptionIds: $0) }
+        )
         self.onBack = onBack
     }
 
@@ -81,7 +85,11 @@ public struct SpaceDetailReaderView: View {
             Text(store.activeSpaceSummary?.displayName ?? ClarityStrings.spacesTitle)
                 .font(ClarityTokens.Typography.title.font)
                 .foregroundStyle(ClarityTokens.Colors.textPrimary)
-            Text(ClarityStrings.spacesEmptyNeedsYou)
+            Text(
+                store.activeSpaceSummary == nil
+                    ? "Select a Space to start working"
+                    : ClarityStrings.spacesEmptyNeedsYou
+            )
                 .font(ClarityTokens.Typography.secondary.font)
                 .foregroundStyle(ClarityTokens.Colors.textSecondary)
                 .multilineTextAlignment(.center)
@@ -341,11 +349,11 @@ public struct SpaceDetailReaderView: View {
                     .font(ClarityTokens.Typography.rowTitle.font.weight(.semibold))
                     .foregroundStyle(ClarityTokens.Colors.textPrimary)
                 Spacer()
-                Text(poll.status == .open ? "Open" : "Closed")
+                Text(poll.status == .open ? SpacePollSelectionState.choiceHint(for: poll) : ClarityStrings.spacesPollClosed)
                     .font(.system(size: 10.5, weight: .semibold))
                     .foregroundStyle(
                         poll.status == .open
-                            ? ClarityTokens.Colors.success
+                            ? ClarityTokens.Colors.accent
                             : ClarityTokens.Colors.textTertiary
                     )
                     .padding(.horizontal, 7)
@@ -508,6 +516,7 @@ public struct SpaceDetailReaderView: View {
             Task {
                 await store.openWopiDocument(
                     documentId: doc.id,
+                    webUrl: doc.url ?? post.url,
                     discussionRoomId: post.room?.id,
                     discussionTitle: post.title
                 )
@@ -586,7 +595,7 @@ public struct SpaceDetailReaderView: View {
                 } label: {
                     HStack(spacing: 4) {
                         ClarityIconView(.actionChevronLeft, size: 14, lineWidth: 2.0)
-                        Text("Back to callout")
+                        Text("Back to post")
                             .font(ClarityTokens.Typography.caption.font.weight(.semibold))
                     }
                     .foregroundStyle(ClarityTokens.Colors.accent)
@@ -631,6 +640,19 @@ public struct SpaceDetailReaderView: View {
                                 )
                             }
                             .buttonStyle(.plain)
+                        }
+                        if store.reviewResponsesHasMore {
+                            Button {
+                                Task { await store.loadMoreReviewResponses() }
+                            } label: {
+                                Text(ClarityStrings.feedLoadMore)
+                                    .font(ClarityTokens.Typography.caption.font.weight(.semibold))
+                                    .foregroundStyle(ClarityTokens.Colors.accent)
+                                    .frame(maxWidth: .infinity)
+                                    .padding(.vertical, 6)
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(store.isLoadingMoreReviewResponses)
                         }
                     }
                     .padding(10)
@@ -714,10 +736,24 @@ public struct SpaceDiscussionDrawerView: View {
                         LazyVStack(alignment: .leading, spacing: 8) {
                             ForEach(discussion.items, id: \.id) { item in
                                 let isHighlighted = (discussion.highlightedMessageId == item.id)
-                                VStack(alignment: .leading, spacing: 4) {
-                                    Text(item.senderName ?? item.senderId)
-                                        .font(ClarityTokens.Typography.caption.font.weight(.semibold))
-                                        .foregroundStyle(ClarityTokens.Colors.textPrimary)
+                                VStack(alignment: .leading, spacing: 5) {
+                                    HStack(spacing: 7) {
+                                        AvatarView(
+                                            monogram: item.senderAvatarMonogram,
+                                            colorIndex: item.senderAvatarColorIndex,
+                                            avatarMxc: item.senderAvatarMxc,
+                                            size: 20,
+                                            store: store
+                                        )
+                                        Text(item.senderName ?? item.senderId)
+                                            .font(ClarityTokens.Typography.caption.font.weight(.semibold))
+                                            .foregroundStyle(ClarityTokens.Colors.textPrimary)
+                                            .lineLimit(1)
+                                        Spacer(minLength: 4)
+                                        Text(formatCompactTimestamp(item.timestampMs))
+                                            .font(.system(size: 10.5))
+                                            .foregroundStyle(ClarityTokens.Colors.textTertiary)
+                                    }
                                     Text(item.bodyPlain)
                                         .font(ClarityTokens.Typography.secondary.font)
                                         .foregroundStyle(ClarityTokens.Colors.textSecondary)

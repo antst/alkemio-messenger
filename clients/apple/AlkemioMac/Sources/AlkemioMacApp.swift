@@ -118,6 +118,7 @@ final class AlkemioMacAppDelegate: NSObject, NSApplicationDelegate {
 struct AlkemioMacApp: App {
     @NSApplicationDelegateAdaptor(AlkemioMacAppDelegate.self) private var appDelegate
     @Environment(\.openWindow) private var openWindow
+    @Environment(\.dismissWindow) private var dismissWindow
     @FocusedValue(\.activeMemoSession) private var activeMemoSession
     @State private var store: MessengerStore
 
@@ -192,6 +193,9 @@ struct AlkemioMacApp: App {
                     }
                     store.onOpenWopiWindow = { docId in
                         openWindow(id: "wopi-document", value: docId)
+                    }
+                    store.onCloseWopiWindow = { docId in
+                        dismissWindow(id: "wopi-document", value: docId)
                     }
                     store.onOpenCallWindow = {
                         openWindow(id: "call")

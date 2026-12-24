@@ -6,16 +6,18 @@ import WebKit
 ///
 /// Security invariants:
 /// - Always uses an ephemeral `WKWebsiteDataStore.nonPersistent()` (zero persistent cookies/cache).
-/// - Strict `WKNavigationDelegate` enforcing `WopiOriginPolicy`: only the exact `editorUrl` origin
-///   (`scheme + host + port`) is allowed inside the WebView; `file:`, `javascript:`, `data:` are
-///   cancelled; external `https:` links open in the OS browser.
-/// - Runs in its own macOS pop-out `WindowGroup(id: "wopi-document", for: String.self)` or
-///   iOS/iPadOS `.fullScreenCover`, with an optional toggleable attached `SpaceDiscussionDrawerView`.
+/// - Strict `WKNavigationDelegate` + `WKUIDelegate` enforcing `WopiOriginPolicy`:
+///   - Only the exact `editorUrl` origin (`scheme + host + port`) or `about:blank` loads in-WebView.
+///   - Rejects credentialed URLs (`user:pass@`), `file:`, `javascript:`, `data:` outright.
+///   - Routes cross-origin `https:` URLs to the OS browser ONLY on main-frame `.linkActivated` clicks;
+///     silently cancels redirects, script navigations, and cross-origin subframes/iframes.
+/// - `"Open in browser"` ALWAYS opens the canonical Alkemio web URL (`store.wopiWebUrlByDocId`)
+///   and NEVER exposes `session.editorUrl` (which embeds the WOPI access token).
 public struct WopiDocumentWindowView: View {
     @Bindable var store: MessengerStore
     public let documentId: String
     private let isCompactPhone: Bool
-    private let fixturePreviewMode: Bool
+    private let previewHtml: String?
     private let onClose: (() -> Void)?
 
     @Environment(\.openURL) private var openURL
@@ -25,13 +27,13 @@ public struct WopiDocumentWindowView: View {
         store: MessengerStore,
         documentId: String,
         isCompactPhone: Bool = false,
-        fixturePreviewMode: Bool = false,
+        previewHtml: String? = nil,
         onClose: (() -> Void)? = nil
     ) {
         self.store = store
         self.documentId = documentId
         self.isCompactPhone = isCompactPhone
-        self.fixturePreviewMode = fixturePreviewMode
+        self.previewHtml = previewHtml
         self.onClose = onClose
     }
 
@@ -45,6 +47,20 @@ public struct WopiDocumentWindowView: View {
 
     private var errorMessage: String? {
         store.wopiErrorByDocId[documentId]
+    }
+
+    private var refreshWarning: String? {
+        store.wopiRefreshWarningByDocId[documentId]
+    }
+
+    private var canonicalWebUrl: URL? {
+        guard let raw = store.wopiWebUrlByDocId[documentId],
+              let url = URL(string: raw),
+              let scheme = url.scheme?.lowercased(),
+              (scheme == "https" || scheme == "http"),
+              url.user == nil, url.password == nil
+        else { return nil }
+        return url
     }
 
     private var discussionMeta: (roomId: String, title: String)? {
@@ -62,6 +78,27 @@ public struct WopiDocumentWindowView: View {
             VStack(spacing: 0) {
                 headerBar
                 Rectangle().fill(ClarityTokens.Colors.separator).frame(height: 1)
+
+                if let warning = refreshWarning {
+                    HStack(spacing: 8) {
+                        ClarityIconView(.statusAlert, size: 13.5, lineWidth: 1.75)
+                            .foregroundStyle(ClarityTokens.Colors.warning)
+                        Text(warning)
+                            .font(ClarityTokens.Typography.caption.font)
+                            .foregroundStyle(ClarityTokens.Colors.textPrimary)
+                        Spacer()
+                        Button(ClarityStrings.officeReload) {
+                            Task { await store.openWopiDocument(documentId: documentId) }
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
+                    }
+                    .padding(.horizontal, ClarityTokens.Space.s16)
+                    .padding(.vertical, 6)
+                    .background(ClarityTokens.Colors.warning.opacity(0.12))
+                    Rectangle().fill(ClarityTokens.Colors.separator).frame(height: 1)
+                }
+
                 documentContent
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -147,14 +184,15 @@ public struct WopiDocumentWindowView: View {
                 Task { await store.openWopiDocument(documentId: documentId) }
             }
 
-            if let editorRaw = session?.editorUrl, let url = URL(string: editorRaw) {
+            // NEVER pass `session.editorUrl` (which embeds the WOPI token) to the OS browser!
+            if let webUrl = canonicalWebUrl {
                 ClarityIconButton(
                     icon: .messageExternalLink,
                     size: 14,
                     buttonSize: 28,
-                    helpText: ClarityStrings.feedOpenInBrowser
+                    helpText: ClarityStrings.officeOpenInBrowser
                 ) {
-                    openURL(url)
+                    openURL(webUrl)
                 }
             }
 
@@ -212,7 +250,7 @@ public struct WopiDocumentWindowView: View {
 
     @ViewBuilder
     private var documentContent: some View {
-        if let err = errorMessage {
+        if let err = errorMessage, session == nil {
             VStack(spacing: 10) {
                 ClarityIconView(.statusAlert, size: 26, lineWidth: 1.75)
                     .foregroundStyle(ClarityTokens.Colors.warning)
@@ -232,14 +270,15 @@ public struct WopiDocumentWindowView: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else if let session {
-            if fixturePreviewMode {
-                fixtureOfficeCanvas(session: session)
-            } else {
-                IsolatedWopiWebView(
-                    editorUrlString: session.editorUrl,
-                    onExternalUrl: { url in openURL(url) }
-                )
-            }
+            IsolatedWopiWebView(
+                editorUrlString: session.editorUrl,
+                previewHtml: previewHtml,
+                onExternalUrl: { url in openURL(url) },
+                onCollaboraClose: {
+                    onClose?()
+                    store.closeWopiDocument(documentId: documentId)
+                }
+            )
         } else {
             VStack(spacing: 10) {
                 ProgressView()
@@ -250,70 +289,43 @@ public struct WopiDocumentWindowView: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
     }
-
-    /// Deterministic offline preview canvas used exclusively by Visual QA captures when
-    /// `fixturePreviewMode == true`.
-    private func fixtureOfficeCanvas(session: FfiWopiDocumentSession) -> some View {
-        VStack(spacing: 0) {
-            HStack(spacing: 12) {
-                Text("File").font(ClarityTokens.Typography.caption.font)
-                Text("Edit").font(ClarityTokens.Typography.caption.font)
-                Text("Insert").font(ClarityTokens.Typography.caption.font)
-                Text("Format").font(ClarityTokens.Typography.caption.font)
-                Spacer()
-                Text("Collabora Online (Isolated WOPI)")
-                    .font(.system(size: 11, weight: .medium))
-                    .foregroundStyle(ClarityTokens.Colors.textTertiary)
-            }
-            .foregroundStyle(ClarityTokens.Colors.textSecondary)
-            .padding(.horizontal, 16)
-            .padding(.vertical, 8)
-            .background(ClarityTokens.Colors.surfaceSidebar)
-
-            Rectangle().fill(ClarityTokens.Colors.separator).frame(height: 1)
-
-            ScrollView {
-                VStack(alignment: .leading, spacing: 14) {
-                    Text(session.title)
-                        .font(.system(size: 22, weight: .bold))
-                        .foregroundStyle(ClarityTokens.Colors.textPrimary)
-                    Text("Q3 Climate Resilience Roadmap — Working Draft")
-                        .font(ClarityTokens.Typography.body.font.weight(.medium))
-                        .foregroundStyle(ClarityTokens.Colors.textSecondary)
-                    Text("1. Establish shared watershed telemetry baselines across partner municipalities.\n2. Publish open-data flood response playbooks before the October review milestone.\n3. Confirm joint funding commitments with regional infrastructure leads.")
-                        .font(ClarityTokens.Typography.body.font)
-                        .foregroundStyle(ClarityTokens.Colors.textPrimary)
-                        .lineSpacing(6)
-                }
-                .padding(32)
-                .frame(maxWidth: 620, alignment: .leading)
-                .background(
-                    ClarityTokens.Colors.surfaceRaised,
-                    in: RoundedRectangle(cornerRadius: ClarityTokens.Radius.r10, style: .continuous)
-                )
-                .overlay(
-                    RoundedRectangle(cornerRadius: ClarityTokens.Radius.r10, style: .continuous)
-                        .strokeBorder(ClarityTokens.Colors.separator, lineWidth: 1)
-                )
-                .padding(28)
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-        }
-    }
 }
 
-/// Cross-platform ephemeral `WKWebView` enforcing `WopiOriginPolicy`.
+/// Cross-platform ephemeral `WKWebView` enforcing `WopiOriginPolicy` + Collabora PostMessage bridge.
 private struct IsolatedWopiWebView {
     let editorUrlString: String
+    let previewHtml: String?
     let onExternalUrl: (URL) -> Void
+    let onCollaboraClose: () -> Void
 
-    final class Coordinator: NSObject, WKNavigationDelegate {
+    /// Lightweight JS bridge forwarding Collabora `postMessage` events (`App_LoadingStatus`,
+    /// `UI_Close`, `Action_Save_Resp`) to native Swift.
+    private static let postMessageBridgeScript = """
+    window.addEventListener('message', function(event) {
+        try {
+            var payload = typeof event.data === 'string' ? JSON.parse(event.data) : event.data;
+            if (payload && payload.MessageId && window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.alkemioWopi) {
+                window.webkit.messageHandlers.alkemioWopi.postMessage({
+                    messageId: String(payload.MessageId),
+                    values: payload.Values || {}
+                });
+            }
+        } catch (e) {}
+    }, false);
+    """
+
+    final class Coordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler {
         var policy: WopiOriginPolicy?
-        var lastLoadedUrlString: String = ""
+        var lastLoadedKey: String = ""
         let onExternalUrl: (URL) -> Void
+        let onCollaboraClose: () -> Void
 
-        init(onExternalUrl: @escaping (URL) -> Void) {
+        init(
+            onExternalUrl: @escaping (URL) -> Void,
+            onCollaboraClose: @escaping () -> Void
+        ) {
             self.onExternalUrl = onExternalUrl
+            self.onCollaboraClose = onCollaboraClose
         }
 
         func webView(
@@ -327,7 +339,9 @@ private struct IsolatedWopiWebView {
                 decisionHandler(.cancel)
                 return
             }
-            switch policy.decide(for: targetUrl) {
+            let isMainFrame = navigationAction.targetFrame?.isMainFrame ?? true
+            let isLinkActivated = (navigationAction.navigationType == .linkActivated)
+            switch policy.decide(for: targetUrl, isMainFrame: isMainFrame, isLinkActivated: isLinkActivated) {
             case .allowInWebView:
                 decisionHandler(.allow)
             case .openExternalInBrowser:
@@ -337,28 +351,78 @@ private struct IsolatedWopiWebView {
                 decisionHandler(.cancel)
             }
         }
+
+        func webView(
+            _ webView: WKWebView,
+            createWebViewWith configuration: WKWebViewConfiguration,
+            for navigationAction: WKNavigationAction,
+            windowFeatures: WKWindowFeatures
+        ) -> WKWebView? {
+            guard let targetUrl = navigationAction.request.url, let policy else {
+                return nil
+            }
+            let isLinkActivated = (navigationAction.navigationType == .linkActivated)
+            switch policy.decide(for: targetUrl, isMainFrame: true, isLinkActivated: isLinkActivated) {
+            case .allowInWebView:
+                // Same-origin popup (e.g. Print / Download as): load in current view cleanly.
+                webView.load(navigationAction.request)
+            case .openExternalInBrowser:
+                onExternalUrl(targetUrl)
+            case .block:
+                break
+            }
+            return nil
+        }
+
+        func userContentController(
+            _ userContentController: WKUserContentController,
+            didReceive message: WKScriptMessage
+        ) {
+            guard let dict = message.body as? [String: Any],
+                  let messageId = dict["messageId"] as? String
+            else { return }
+            if messageId == "UI_Close" {
+                DispatchQueue.main.async { [weak self] in
+                    self?.onCollaboraClose()
+                }
+            }
+        }
     }
 
     func makeCoordinator() -> Coordinator {
-        Coordinator(onExternalUrl: onExternalUrl)
+        Coordinator(onExternalUrl: onExternalUrl, onCollaboraClose: onCollaboraClose)
     }
 
     private func makeConfiguredWebView(coordinator: Coordinator) -> WKWebView {
         let config = WKWebViewConfiguration()
         config.websiteDataStore = .nonPersistent()
         config.defaultWebpagePreferences.allowsContentJavaScript = true
+        let userContentController = WKUserContentController()
+        userContentController.addUserScript(
+            WKUserScript(
+                source: Self.postMessageBridgeScript,
+                injectionTime: .atDocumentStart,
+                forMainFrameOnly: false
+            )
+        )
+        userContentController.add(coordinator, name: "alkemioWopi")
+        config.userContentController = userContentController
         let webView = WKWebView(frame: .zero, configuration: config)
         webView.navigationDelegate = coordinator
+        webView.uiDelegate = coordinator
         return webView
     }
 
     private func loadIfNeeded(webView: WKWebView, coordinator: Coordinator) {
-        guard coordinator.lastLoadedUrlString != editorUrlString,
-              let url = URL(string: editorUrlString)
-        else { return }
+        let loadKey = previewHtml ?? editorUrlString
+        guard coordinator.lastLoadedKey != loadKey else { return }
         coordinator.policy = WopiOriginPolicy(editorUrl: editorUrlString)
-        coordinator.lastLoadedUrlString = editorUrlString
-        webView.load(URLRequest(url: url))
+        coordinator.lastLoadedKey = loadKey
+        if let html = previewHtml {
+            webView.loadHTMLString(html, baseURL: URL(string: editorUrlString))
+        } else if let url = URL(string: editorUrlString) {
+            webView.load(URLRequest(url: url))
+        }
     }
 }
 
@@ -373,6 +437,12 @@ extension IsolatedWopiWebView: NSViewRepresentable {
     func updateNSView(_ nsView: WKWebView, context: Context) {
         loadIfNeeded(webView: nsView, coordinator: context.coordinator)
     }
+
+    static func dismantleNSView(_ nsView: WKWebView, coordinator: Coordinator) {
+        nsView.configuration.userContentController.removeScriptMessageHandler(forName: "alkemioWopi")
+        nsView.navigationDelegate = nil
+        nsView.uiDelegate = nil
+    }
 }
 #else
 extension IsolatedWopiWebView: UIViewRepresentable {
@@ -384,6 +454,12 @@ extension IsolatedWopiWebView: UIViewRepresentable {
 
     func updateUIView(_ uiView: WKWebView, context: Context) {
         loadIfNeeded(webView: uiView, coordinator: context.coordinator)
+    }
+
+    static func dismantleUIView(_ uiView: WKWebView, coordinator: Coordinator) {
+        uiView.configuration.userContentController.removeScriptMessageHandler(forName: "alkemioWopi")
+        uiView.navigationDelegate = nil
+        uiView.uiDelegate = nil
     }
 }
 #endif

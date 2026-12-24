@@ -223,6 +223,19 @@ public struct SpaceOutlineSheet: View {
                                         memberRow(actor: member.actor, badge: member.roles.first)
                                     }
                                 }
+                                if store.activeSpaceMembersHasMore {
+                                    Button {
+                                        Task { await store.loadMoreSpaceMembers() }
+                                    } label: {
+                                        Text(ClarityStrings.feedLoadMore)
+                                            .font(ClarityTokens.Typography.caption.font.weight(.semibold))
+                                            .foregroundStyle(ClarityTokens.Colors.accent)
+                                            .frame(maxWidth: .infinity)
+                                            .padding(.vertical, 6)
+                                    }
+                                    .buttonStyle(.plain)
+                                    .disabled(store.isLoadingMoreSpaceMembers)
+                                }
                             }
                         }
                     }

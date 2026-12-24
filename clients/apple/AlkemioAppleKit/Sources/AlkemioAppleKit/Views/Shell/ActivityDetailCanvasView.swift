@@ -163,7 +163,10 @@ public struct ActivityDetailCanvasView: View {
             kindBadge(for: item)
             readStatusPill(isRead: item.isRead)
 
-            let briefing = ActivityBriefingSectioning(items: store.alkemioNotifications)
+            let briefing = ActivityBriefingSectioning(
+                items: store.alkemioNotifications,
+                respondedRequestIds: store.respondedRequestIds
+            )
             if let pos = briefing.queuePosition(for: item.id), !isCompactPhone {
                 HStack(spacing: 6) {
                     Text("\(pos.index) of \(pos.total)")
@@ -328,12 +331,6 @@ public struct ActivityDetailCanvasView: View {
 
                     // Typed CTA row
                     actionRow(for: item)
-
-                    if let hint = browserHint(for: item) {
-                        Text(hint)
-                            .font(ClarityTokens.Typography.caption.font)
-                            .foregroundStyle(ClarityTokens.Colors.textSecondary)
-                    }
                 }
                 .padding(ClarityTokens.Space.s20)
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -356,13 +353,17 @@ public struct ActivityDetailCanvasView: View {
     @ViewBuilder
     private func actionRow(for item: FfiAlkemioNotificationItem) -> some View {
         HStack(spacing: ClarityTokens.Space.s12) {
-            if let requestId = item.targetRequestId, !requestId.isEmpty {
+            if SpaceInvitationVerbs.isSpaceInvitation(item),
+               let requestId = item.targetRequestId,
+               !store.respondedRequestIds.contains(requestId)
+            {
                 primaryActionButton(title: ClarityStrings.activityAcceptInvite, icon: .actionCheck) {
                     Task {
                         await store.respondToActivityInvitation(
                             notificationId: item.id,
                             requestId: requestId,
-                            eventVerb: "accept"
+                            accept: true,
+                            spaceId: item.targetSpaceId
                         )
                     }
                 }
@@ -371,7 +372,8 @@ public struct ActivityDetailCanvasView: View {
                         await store.respondToActivityInvitation(
                             notificationId: item.id,
                             requestId: requestId,
-                            eventVerb: "decline"
+                            accept: false,
+                            spaceId: item.targetSpaceId
                         )
                     }
                 }
@@ -406,17 +408,20 @@ public struct ActivityDetailCanvasView: View {
             } else if let roomId = item.targetRoomId, !roomId.isEmpty,
                       let messageId = item.targetMessageId, !messageId.isEmpty
             {
-                primaryActionButton(title: ClarityStrings.spacesDiscussion, icon: .navChats) {
+                primaryActionButton(title: "View comments", icon: .navChats) {
                     Task { await store.openNotificationCommentDeepLink(item) }
                 }
-                if let url = resolvedUrl(for: item) {
-                    secondaryActionButton(title: ClarityStrings.feedOpenInBrowserAction, icon: .messageExternalLink) {
-                        Task { await store.markAlkemioNotificationRead(id: item.id) }
-                        openURL(url)
+                if let spaceId = item.targetSpaceId, !spaceId.isEmpty {
+                    secondaryActionButton(title: "Open in Space", icon: .navSpaces) {
+                        Task {
+                            await store.markAlkemioNotificationRead(id: item.id)
+                            store.spaceReturnTarget = SpaceReturnTarget(title: ClarityStrings.navActivity)
+                            await store.selectSpaceLens(spaceId, initialPostId: item.targetPostId)
+                        }
                     }
                 }
             } else if let spaceId = item.targetSpaceId, !spaceId.isEmpty {
-                primaryActionButton(title: ClarityStrings.spacesTitle, icon: .navSpaces) {
+                primaryActionButton(title: "Open in Space", icon: .navSpaces) {
                     Task {
                         await store.markAlkemioNotificationRead(id: item.id)
                         store.spaceReturnTarget = SpaceReturnTarget(title: ClarityStrings.navActivity)

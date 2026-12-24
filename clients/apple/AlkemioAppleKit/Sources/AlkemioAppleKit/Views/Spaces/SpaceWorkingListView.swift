@@ -72,7 +72,11 @@ public struct SpaceWorkingListView: View {
         .sheet(isPresented: $store.showSpaceOutlineSheet) {
             SpaceOutlineSheet(store: store)
         }
-        .sheet(isPresented: $store.showSpaceWelcomeSheet) {
+        .sheet(isPresented: $store.showSpaceWelcomeSheet, onDismiss: {
+            if let id = store.activeSpaceLensId {
+                store.dismissSpaceWelcome(spaceId: id)
+            }
+        }) {
             SpaceWelcomeSheet(store: store)
         }
     }
@@ -192,49 +196,50 @@ public struct SpaceWorkingListView: View {
     }
 
     private var stagePickerBar: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 5) {
-                stagePill(id: nil, title: ClarityStrings.spacesAllStages, isCurrent: false)
+        let selectedStage = store.visibleActiveSpaceStages.first(where: { $0.id == store.activeSpaceStageId })
+        return HStack(spacing: 6) {
+            Menu {
+                Button(ClarityStrings.spacesAllStages) {
+                    Task { await store.setSpaceStage(nil) }
+                }
+                Divider()
                 ForEach(store.visibleActiveSpaceStages, id: \.id) { stage in
-                    stagePill(id: stage.id, title: stage.name, isCurrent: stage.isCurrent)
+                    Button {
+                        Task { await store.setSpaceStage(stage.id) }
+                    } label: {
+                        Text(stage.isCurrent ? "\(stage.name) (\(ClarityStrings.spacesCurrentStage))" : stage.name)
+                    }
                 }
-            }
-            .padding(.horizontal, ClarityTokens.Space.s12)
-            .padding(.bottom, 8)
-        }
-    }
-
-    private func stagePill(id: String?, title: String, isCurrent: Bool) -> some View {
-        let isSelected = (store.activeSpaceStageId == id)
-        return Button {
-            Task { await store.setSpaceStage(id) }
-        } label: {
-            HStack(spacing: 4) {
-                if isCurrent {
-                    Circle()
-                        .fill(ClarityTokens.Colors.accent)
-                        .frame(width: 5, height: 5)
+            } label: {
+                HStack(spacing: 6) {
+                    if selectedStage?.isCurrent == true {
+                        Circle()
+                            .fill(ClarityTokens.Colors.accent)
+                            .frame(width: 6, height: 6)
+                    }
+                    Text(selectedStage?.name ?? ClarityStrings.spacesAllStages)
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(ClarityTokens.Colors.textPrimary)
+                        .lineLimit(1)
+                    Spacer(minLength: 4)
+                    ClarityIconView(.actionChevronDown, size: 11, lineWidth: 1.8)
+                        .foregroundStyle(ClarityTokens.Colors.textSecondary)
                 }
-                Text(title)
-                    .font(.system(size: 11, weight: isSelected ? .semibold : .medium))
-                    .lineLimit(1)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .background(
+                    ClarityTokens.Colors.surfaceRaised,
+                    in: RoundedRectangle(cornerRadius: ClarityTokens.Radius.r6, style: .continuous)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: ClarityTokens.Radius.r6, style: .continuous)
+                        .strokeBorder(ClarityTokens.Colors.separator, lineWidth: 1)
+                )
             }
-            .foregroundStyle(isSelected ? ClarityTokens.Colors.textPrimary : ClarityTokens.Colors.textSecondary)
-            .padding(.horizontal, 8)
-            .padding(.vertical, 4)
-            .background(
-                isSelected ? ClarityTokens.Colors.surfaceRaised : Color.clear,
-                in: RoundedRectangle(cornerRadius: ClarityTokens.Radius.r6, style: .continuous)
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: ClarityTokens.Radius.r6, style: .continuous)
-                    .strokeBorder(
-                        isSelected ? ClarityTokens.Colors.separator : Color.clear,
-                        lineWidth: 1
-                    )
-            )
+            .buttonStyle(.plain)
         }
-        .buttonStyle(.plain)
+        .padding(.horizontal, ClarityTokens.Space.s12)
+        .padding(.bottom, 8)
     }
 
     @ViewBuilder
@@ -268,6 +273,24 @@ public struct SpaceWorkingListView: View {
                 LazyVStack(alignment: .leading, spacing: 6) {
                     ForEach(filteredPosts, id: \.id) { post in
                         postCard(post)
+                    }
+                    if store.activeSpacePostsHasMore {
+                        Button {
+                            Task { await store.loadMoreSpacePosts() }
+                        } label: {
+                            HStack(spacing: 6) {
+                                if store.isLoadingMoreSpacePosts {
+                                    ProgressView().controlSize(.small)
+                                }
+                                Text(ClarityStrings.feedLoadMore)
+                                    .font(ClarityTokens.Typography.caption.font.weight(.semibold))
+                                    .foregroundStyle(ClarityTokens.Colors.accent)
+                            }
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 8)
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(store.isLoadingMoreSpacePosts)
                     }
                 }
                 .padding(.horizontal, ClarityTokens.Space.s12)
@@ -340,8 +363,7 @@ public struct SpaceWorkingListView: View {
     private func postCard(_ post: FfiPostItem) -> some View {
         let isSelected = (store.selectedSpacePostId == post.id)
         return Button {
-            store.exitReviewMode()
-            store.selectedSpacePostId = post.id
+            store.selectSpacePost(post.id)
             onSelectPost?(post)
         } label: {
             VStack(alignment: .leading, spacing: 5) {
@@ -350,7 +372,9 @@ public struct SpaceWorkingListView: View {
                     if let stageName = post.stageName, !stageName.isEmpty {
                         Text(stageName)
                             .font(.system(size: 10.5))
-                            .foregroundStyle(ClarityTokens.Colors.textTertiary)
+                            .foregroundStyle(
+                                isSelected ? ClarityTokens.Colors.textSecondary : ClarityTokens.Colors.textTertiary
+                            )
                             .lineLimit(1)
                     }
                     Spacer()
@@ -379,7 +403,9 @@ public struct SpaceWorkingListView: View {
                     if let author = post.author {
                         Text(author.displayName)
                             .font(.system(size: 11))
-                            .foregroundStyle(ClarityTokens.Colors.textTertiary)
+                            .foregroundStyle(
+                                isSelected ? ClarityTokens.Colors.textSecondary : ClarityTokens.Colors.textTertiary
+                            )
                             .lineLimit(1)
                     }
                     Spacer()
@@ -415,7 +441,7 @@ public struct SpaceWorkingListView: View {
 
     private func kindPill(for post: FfiPostItem) -> some View {
         let label: String = {
-            if post.responseKind != nil { return "Callout" }
+            if post.responseKind != nil { return ClarityStrings.spacesResponses }
             switch post.contentKind {
             case .poll: return "Poll"
             case .document: return post.document.map { SpaceDocumentPresentation.label(for: $0.docType) } ?? "Doc"

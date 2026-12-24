@@ -336,7 +336,7 @@ public struct AdaptiveMessengerShellView: View {
                             AlkemioNotificationsFeedView(
                                 store: store,
                                 showCloseButton: false,
-                                titleOverride: "Alkemio Activity",
+                                titleOverride: ClarityStrings.navActivity,
                                 isCompactPhone: true,
                                 onPushDetail: { notificationId in
                                     compactActivityPath = [notificationId]

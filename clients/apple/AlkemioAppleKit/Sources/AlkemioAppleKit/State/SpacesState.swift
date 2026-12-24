@@ -92,8 +92,7 @@ public struct SpacePollSelectionState: Equatable, Sendable {
 
     public mutating func toggleOption(_ optionId: String, poll: FfiPollContentView) {
         guard poll.status == .open else { return }
-        let maxAllowed = max(1, Int(poll.maxChoices))
-        if !poll.allowsMultiple || maxAllowed <= 1 {
+        if !poll.allowsMultiple {
             if selectedOptionIds == [optionId] && poll.minChoices == 0 {
                 selectedOptionIds = []
             } else {
@@ -103,7 +102,8 @@ public struct SpacePollSelectionState: Equatable, Sendable {
         }
         if let idx = selectedOptionIds.firstIndex(of: optionId) {
             selectedOptionIds.remove(at: idx)
-        } else if selectedOptionIds.count < maxAllowed {
+        } else if poll.maxChoices == 0 || selectedOptionIds.count < Int(poll.maxChoices) {
+            // `maxChoices == 0` means unlimited multi-select choices.
             selectedOptionIds.append(optionId)
         }
     }
@@ -111,13 +111,31 @@ public struct SpacePollSelectionState: Equatable, Sendable {
     public func canSubmit(poll: FfiPollContentView) -> Bool {
         guard poll.status == .open else { return false }
         let minRequired = max(1, Int(poll.minChoices))
-        let maxAllowed = max(minRequired, Int(poll.maxChoices))
-        guard selectedOptionIds.count >= minRequired,
-              selectedOptionIds.count <= maxAllowed
-        else {
+        guard selectedOptionIds.count >= minRequired else {
             return false
         }
+        if !poll.allowsMultiple {
+            guard selectedOptionIds.count <= 1 else { return false }
+        } else if poll.maxChoices > 0 {
+            guard selectedOptionIds.count <= Int(poll.maxChoices) else { return false }
+        }
         return Set(selectedOptionIds) != Set(poll.myVotes)
+    }
+
+    /// Human-readable selection hint (e.g. "Choose 1–2", "Choose at least 2", "Choose 1").
+    public static func choiceHint(for poll: FfiPollContentView) -> String {
+        let minRequired = max(1, Int(poll.minChoices))
+        if !poll.allowsMultiple {
+            return "Choose 1"
+        }
+        if poll.maxChoices == 0 {
+            return minRequired == 1 ? "Choose one or more" : "Choose at least \(minRequired)"
+        }
+        let maxAllowed = max(minRequired, Int(poll.maxChoices))
+        if minRequired == maxAllowed {
+            return "Choose \(minRequired)"
+        }
+        return "Choose \(minRequired)–\(maxAllowed)"
     }
 }
 
@@ -133,6 +151,8 @@ public struct WopiOriginPolicy: Equatable, Sendable {
 
     public init?(editorUrl: String) {
         guard let url = URL(string: editorUrl),
+              url.user == nil,
+              url.password == nil,
               let origin = Self.normalizedOrigin(for: url)
         else {
             return nil
@@ -141,7 +161,9 @@ public struct WopiOriginPolicy: Equatable, Sendable {
     }
 
     public static func normalizedOrigin(for url: URL) -> String? {
-        guard let scheme = url.scheme?.lowercased(),
+        guard url.user == nil,
+              url.password == nil,
+              let scheme = url.scheme?.lowercased(),
               (scheme == "https" || scheme == "http"),
               let host = url.host?.lowercased(),
               !host.isEmpty
@@ -155,10 +177,18 @@ public struct WopiOriginPolicy: Equatable, Sendable {
         return "\(scheme)://\(host)"
     }
 
-    public func decide(for url: URL?) -> NavigationDecision {
+    public func decide(
+        for url: URL?,
+        isMainFrame: Bool = true,
+        isLinkActivated: Bool = true
+    ) -> NavigationDecision {
         guard let url else { return .block }
         if url.absoluteString == "about:blank" {
             return .allowInWebView
+        }
+        // Reject credentialed URLs (`https://user:pass@host/...`) outright.
+        if url.user != nil || url.password != nil {
+            return .block
         }
         guard let scheme = url.scheme?.lowercased() else {
             return .block
@@ -170,22 +200,51 @@ public struct WopiOriginPolicy: Equatable, Sendable {
             if let origin = Self.normalizedOrigin(for: url), origin == allowedOrigin {
                 return .allowInWebView
             }
-            return .openExternalInBrowser
+            // Only forward explicit user link clicks in the main frame to the OS browser;
+            // silently block cross-origin redirects, script navigations, and subframes/iframes.
+            return (isMainFrame && isLinkActivated) ? .openExternalInBrowser : .block
         }
         return .block
     }
 
     /// Computes how many seconds until we should proactively re-mint the WOPI session before
-    /// `expiresAtMs`, clamped to at least `5` seconds so we never spin in a tight loop.
+    /// `expiresAtMs` (20-minute lead matching `client-web`), clamped to >= 60s so we never
+    /// spin in a tight refresh loop.
     public static func refreshDelaySeconds(
         expiresAtMs: Int64,
         nowMs: Int64,
-        leadSeconds: Double = 60
+        leadSeconds: Double = 1200,
+        minimumBackoffSeconds: Double = 60
     ) -> Double? {
         guard expiresAtMs > 0 else { return nil }
         let remainingSec = Double(expiresAtMs - nowMs) / 1000.0
         let target = remainingSec - leadSeconds
-        return max(5.0, target)
+        return max(minimumBackoffSeconds, target)
+    }
+}
+
+/// Space invitation gating & server-go membership verb resolution (`ACCEPT` / `REJECT`).
+public enum SpaceInvitationVerbs {
+    /// Returns `true` ONLY for actionable Space membership invitations (not applications or
+    /// platform invites).
+    public static func isSpaceInvitation(_ item: FfiAlkemioNotificationItem) -> Bool {
+        guard let reqId = item.targetRequestId, !reqId.isEmpty else { return false }
+        let upper = "\(item.category) \(item.kind)".uppercased()
+        if upper.contains("APPL") || upper.contains("PLATFORM") {
+            return false
+        }
+        return upper.contains("INVIT")
+    }
+
+    /// Resolves exact accept/reject event verbs from `requestAvailableEvents` when available,
+    /// falling back to canonical `server-go` verbs `"ACCEPT"` and `"REJECT"` (never `"decline"`).
+    public static func resolve(from availableEvents: [String]) -> (accept: String, reject: String) {
+        let accept = availableEvents.first(where: { $0.uppercased().contains("ACCEPT") }) ?? "ACCEPT"
+        let reject = availableEvents.first(where: {
+            let u = $0.uppercased()
+            return u.contains("REJECT") || u.contains("DECLINE")
+        }) ?? "REJECT"
+        return (accept, reject)
     }
 }
 
@@ -204,21 +263,26 @@ public struct ActivityBriefingSectioning: Equatable, Sendable {
     public let stillOpen: [FfiAlkemioNotificationItem]
     public let earlier: [FfiAlkemioNotificationItem]
 
-    public init(items: [FfiAlkemioNotificationItem]) {
+    public init(
+        items: [FfiAlkemioNotificationItem],
+        respondedRequestIds: Set<String> = []
+    ) {
         var needsYou: [FfiAlkemioNotificationItem] = []
         var moved: [FfiAlkemioNotificationItem] = []
         var stillOpen: [FfiAlkemioNotificationItem] = []
         var earlier: [FfiAlkemioNotificationItem] = []
 
         for item in items {
-            let actionable = Self.isActionable(item)
-            if !item.isRead {
+            let isResponded = item.targetRequestId.map { respondedRequestIds.contains($0) } ?? false
+            let isOpenInvitation = SpaceInvitationVerbs.isSpaceInvitation(item) && !isResponded
+            let actionable = Self.isActionable(item, respondedRequestIds: respondedRequestIds)
+            if !item.isRead && !isResponded {
                 if actionable {
                     needsYou.append(item)
                 } else {
                     moved.append(item)
                 }
-            } else if item.targetRequestId != nil {
+            } else if isOpenInvitation {
                 stillOpen.append(item)
             } else {
                 earlier.append(item)
@@ -230,14 +294,18 @@ public struct ActivityBriefingSectioning: Equatable, Sendable {
         self.earlier = earlier
     }
 
-    public static func isActionable(_ item: FfiAlkemioNotificationItem) -> Bool {
-        if item.targetRequestId != nil { return true }
+    public static func isActionable(
+        _ item: FfiAlkemioNotificationItem,
+        respondedRequestIds: Set<String> = []
+    ) -> Bool {
+        if let reqId = item.targetRequestId, respondedRequestIds.contains(reqId) {
+            return false
+        }
+        if SpaceInvitationVerbs.isSpaceInvitation(item) { return true }
         let upper = "\(item.category) \(item.kind)".uppercased()
         return upper.contains("MENTION")
             || upper.contains("REPLY")
-            || upper.contains("INVIT")
             || upper.contains("POLL")
-            || upper.contains("REQUEST")
     }
 
     /// Returns `(1-based index, total)` if `notificationId` is in the `Needs you` queue.

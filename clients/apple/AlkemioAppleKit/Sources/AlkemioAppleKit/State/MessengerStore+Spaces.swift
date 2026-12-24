@@ -73,7 +73,7 @@ extension MessengerStore {
             }
         }
         let old = spaces[idx]
-        spaces[idx] = FfiSpaceSummary(
+        let updatedSummary = FfiSpaceSummary(
             id: old.id,
             parentId: old.parentId,
             parentTitle: old.parentTitle,
@@ -92,6 +92,36 @@ extension MessengerStore {
             isPinnedLocal: nextPinned,
             lastParticipatedAtMs: old.lastParticipatedAtMs
         )
+        spaces[idx] = updatedSummary
+        if let detail = activeSpaceDetail, detail.summary.id == spaceId {
+            activeSpaceDetail = FfiSpaceDetail(
+                summary: updatedSummary,
+                description: detail.description,
+                tags: detail.tags,
+                stages: detail.stages,
+                currentStageId: detail.currentStageId,
+                subspaces: detail.subspaces,
+                leads: detail.leads,
+                host: detail.host,
+                videoCallUrl: detail.videoCallUrl,
+                updatesRoomId: detail.updatesRoomId,
+                membership: detail.membership,
+                can: detail.can
+            )
+        }
+    }
+
+    /// Selects a Space post in Column 3, immediately closing/releasing any active comments lease
+    /// from the previously selected post so comments can never target the wrong post.
+    public func selectSpacePost(_ postId: String?) {
+        let changed = (selectedSpacePostId != postId)
+        exitReviewMode()
+        selectedSpacePostId = postId
+        if changed, spaceDiscussion?.roomKind != .updates, spaceDiscussion != nil {
+            Task { @MainActor [weak self] in
+                await self?.closeSpaceDiscussion()
+            }
+        }
     }
 
     /// Activates a Space Lens (or clears it when `spaceId == nil`), releasing any prior
@@ -103,16 +133,23 @@ extension MessengerStore {
 
         // Release any active Space discussion / updates RoomInterest leases before switching lens.
         await closeSpaceDiscussion()
+        guard spaceLoadEpoch == myEpoch && sessionEpoch == capturedSession else { return }
 
         activeSpaceLensId = spaceId
         activeSpaceDetail = nil
         activeSpaceScope = .all
         activeSpaceStageId = nil
         activeSpacePosts = []
+        activeSpacePostsEndCursor = nil
+        activeSpacePostsHasMore = false
         activeSpaceMembers = []
+        activeSpaceMembersEndCursor = nil
+        activeSpaceMembersHasMore = false
         selectedSpacePostId = initialPostId
         reviewModePostId = nil
         reviewResponses = []
+        reviewResponsesEndCursor = nil
+        reviewResponsesHasMore = false
         selectedReviewResponseId = nil
         showSpaceOutlineSheet = false
         showSpaceWelcomeSheet = false
@@ -156,6 +193,8 @@ extension MessengerStore {
             guard spaceLoadEpoch == myEpoch && sessionEpoch == capturedSession else { return }
             activeSpaceDetail = detail
             activeSpacePosts = page.items
+            activeSpacePostsEndCursor = page.endCursor
+            activeSpacePostsHasMore = page.hasNextPage
             if let initialPostId, page.items.contains(where: { $0.id == initialPostId }) {
                 selectedSpacePostId = initialPostId
             } else if selectedSpacePostId == nil {
@@ -231,7 +270,40 @@ extension MessengerStore {
                 after: nil
             ), spaceLoadEpoch == myEpoch && sessionEpoch == capturedSession {
                 activeSpacePosts = page.items
+                activeSpacePostsEndCursor = page.endCursor
+                activeSpacePostsHasMore = page.hasNextPage
             }
+        }
+    }
+
+    public func loadMoreSpacePosts() async {
+        guard let client,
+              let spaceId = activeSpaceLensId,
+              activeSpacePostsHasMore,
+              let cursor = activeSpacePostsEndCursor,
+              !isLoadingMoreSpacePosts
+        else { return }
+        isLoadingMoreSpacePosts = true
+        let myEpoch = spaceLoadEpoch
+        let capturedSession = sessionEpoch
+        defer {
+            if spaceLoadEpoch == myEpoch && sessionEpoch == capturedSession {
+                isLoadingMoreSpacePosts = false
+            }
+        }
+        if let page = try? await client.listSpacePosts(
+            spaceUuid: spaceId,
+            stageUuid: activeSpaceStageId,
+            kinds: nil,
+            order: .manual,
+            first: 50,
+            after: cursor
+        ), spaceLoadEpoch == myEpoch && sessionEpoch == capturedSession {
+            let existingIds = Set(activeSpacePosts.map(\.id))
+            let newItems = page.items.filter { !existingIds.contains($0.id) }
+            activeSpacePosts.append(contentsOf: newItems)
+            activeSpacePostsEndCursor = page.endCursor
+            activeSpacePostsHasMore = page.hasNextPage
         }
     }
 
@@ -245,6 +317,30 @@ extension MessengerStore {
             after: nil
         ), activeSpaceLensId == spaceId {
             activeSpaceMembers = page.items
+            activeSpaceMembersEndCursor = page.endCursor
+            activeSpaceMembersHasMore = page.hasNextPage
+        }
+    }
+
+    public func loadMoreSpaceMembers() async {
+        guard let client,
+              let spaceId = activeSpaceLensId,
+              activeSpaceMembersHasMore,
+              let cursor = activeSpaceMembersEndCursor,
+              !isLoadingMoreSpaceMembers
+        else { return }
+        isLoadingMoreSpaceMembers = true
+        defer { isLoadingMoreSpaceMembers = false }
+        if let page = try? await client.listSpaceMembers(
+            spaceUuid: spaceId,
+            terms: nil,
+            first: 50,
+            after: cursor
+        ), activeSpaceLensId == spaceId {
+            let existingIds = Set(activeSpaceMembers.map(\.id))
+            activeSpaceMembers.append(contentsOf: page.items.filter { !existingIds.contains($0.id) })
+            activeSpaceMembersEndCursor = page.endCursor
+            activeSpaceMembersHasMore = page.hasNextPage
         }
     }
 
@@ -293,15 +389,42 @@ extension MessengerStore {
             )
             guard reviewModePostId == post.id else { return }
             reviewResponses = page.items
+            reviewResponsesEndCursor = page.endCursor
+            reviewResponsesHasMore = page.hasNextPage
             selectedReviewResponseId = page.items.first?.id
         } catch {
             errorBanner = UserFacingError.message(for: error)
         }
     }
 
+    public func loadMoreReviewResponses() async {
+        guard let client,
+              let postId = reviewModePostId,
+              reviewResponsesHasMore,
+              let cursor = reviewResponsesEndCursor,
+              !isLoadingMoreReviewResponses
+        else { return }
+        isLoadingMoreReviewResponses = true
+        defer { isLoadingMoreReviewResponses = false }
+        if let page = try? await client.listPostResponses(
+            postUuid: postId,
+            mineOnly: false,
+            order: .newest,
+            first: 50,
+            after: cursor
+        ), reviewModePostId == postId {
+            let existingIds = Set(reviewResponses.map(\.id))
+            reviewResponses.append(contentsOf: page.items.filter { !existingIds.contains($0.id) })
+            reviewResponsesEndCursor = page.endCursor
+            reviewResponsesHasMore = page.hasNextPage
+        }
+    }
+
     public func exitReviewMode() {
         reviewModePostId = nil
         reviewResponses = []
+        reviewResponsesEndCursor = nil
+        reviewResponsesHasMore = false
         selectedReviewResponseId = nil
     }
 
@@ -321,6 +444,7 @@ extension MessengerStore {
         // Release any previous discussion room lease if switching to a different room.
         if let existing = spaceDiscussion, existing.roomId != roomId {
             await releaseRoomInterestIfHeld(for: existing.roomId)
+            guard spaceDiscussionEpoch == myEpoch && sessionEpoch == capturedSession else { return }
         }
 
         var initialItems: [FfiTimelineItem] = []
@@ -474,11 +598,21 @@ extension MessengerStore {
     public func respondToActivityInvitation(
         notificationId: String,
         requestId: String,
-        eventVerb: String
+        accept: Bool,
+        spaceId: String? = nil
     ) async {
         guard let client else { return }
+        var availableEvents: [String] = []
+        if let active = activeSpaceDetail,
+           active.membership.requestId == requestId || (spaceId != nil && active.summary.id == spaceId)
+        {
+            availableEvents = active.membership.requestAvailableEvents
+        }
+        let verbs = SpaceInvitationVerbs.resolve(from: availableEvents)
+        let eventVerb = accept ? verbs.accept : verbs.reject
         do {
             try await client.respondToMembershipRequest(requestUuid: requestId, event: eventVerb)
+            respondedRequestIds.insert(requestId)
             await markAlkemioNotificationRead(id: notificationId)
             await loadSpaces(refreshRemote: true)
             await loadAlkemioNotifications(reset: true)
@@ -506,36 +640,54 @@ extension MessengerStore {
 
     public func openWopiDocument(
         documentId: String,
+        webUrl: String? = nil,
         discussionRoomId: String? = nil,
-        discussionTitle: String? = nil
+        discussionTitle: String? = nil,
+        isBackgroundRefresh: Bool = false
     ) async {
         guard let client else { return }
+        if let webUrl, !webUrl.isEmpty {
+            wopiWebUrlByDocId[documentId] = webUrl
+        }
         if let discussionRoomId {
             wopiDiscussionMetaByDocId[documentId] = (
                 roomId: discussionRoomId,
                 title: discussionTitle ?? ClarityStrings.spacesDiscussion
             )
         }
-        wopiLoadingDocIds.insert(documentId)
-        wopiErrorByDocId[documentId] = nil
-
-        #if os(macOS)
-        onOpenWopiWindow?(documentId)
-        #else
-        presentedIOSWopiDocId = documentId
-        #endif
+        if !isBackgroundRefresh {
+            wopiLoadingDocIds.insert(documentId)
+            wopiErrorByDocId[documentId] = nil
+            #if os(macOS)
+            onOpenWopiWindow?(documentId)
+            #else
+            presentedIOSWopiDocId = documentId
+            #endif
+        }
 
         let capturedSession = sessionEpoch
         do {
             let session = try await client.openWopiDocument(documentUuid: documentId)
             guard sessionEpoch == capturedSession else { return }
+            if isBackgroundRefresh && wopiSessionsByDocId[documentId] == nil {
+                // Window was closed while refresh was in flight.
+                return
+            }
             wopiSessionsByDocId[documentId] = session
             wopiLoadingDocIds.remove(documentId)
+            wopiErrorByDocId[documentId] = nil
+            wopiRefreshWarningByDocId[documentId] = nil
             scheduleWopiSessionRefresh(for: documentId, expiresAtMs: session.expiresAtMs)
         } catch {
             guard sessionEpoch == capturedSession else { return }
             wopiLoadingDocIds.remove(documentId)
-            wopiErrorByDocId[documentId] = UserFacingError.message(for: error)
+            if isBackgroundRefresh && wopiSessionsByDocId[documentId] != nil {
+                // Keep the live WebView open and show a calm inline warning + bounded retry.
+                wopiRefreshWarningByDocId[documentId] = "Session refresh failed — click Reload if saving stops working."
+                scheduleWopiRetry(for: documentId, delaySeconds: 60)
+            } else {
+                wopiErrorByDocId[documentId] = UserFacingError.message(for: error)
+            }
         }
     }
 
@@ -544,6 +696,8 @@ extension MessengerStore {
         wopiRefreshTasksByDocId.removeValue(forKey: documentId)
         wopiSessionsByDocId.removeValue(forKey: documentId)
         wopiErrorByDocId.removeValue(forKey: documentId)
+        wopiRefreshWarningByDocId.removeValue(forKey: documentId)
+        wopiWebUrlByDocId.removeValue(forKey: documentId)
         wopiLoadingDocIds.remove(documentId)
         wopiDiscussionVisibleByDocId.removeValue(forKey: documentId)
         if let meta = wopiDiscussionMetaByDocId.removeValue(forKey: documentId),
@@ -561,18 +715,29 @@ extension MessengerStore {
     private func scheduleWopiSessionRefresh(for documentId: String, expiresAtMs: Int64) {
         wopiRefreshTasksByDocId[documentId]?.cancel()
         let nowMs = Int64(Date().timeIntervalSince1970 * 1000.0)
-        guard let delaySec = WopiOriginPolicy.refreshDelaySeconds(expiresAtMs: expiresAtMs, nowMs: nowMs) else {
+        guard let delaySec = WopiOriginPolicy.refreshDelaySeconds(
+            expiresAtMs: expiresAtMs,
+            nowMs: nowMs,
+            leadSeconds: 1200,
+            minimumBackoffSeconds: 60
+        ) else {
             return
         }
+        scheduleWopiRetry(for: documentId, delaySeconds: delaySec)
+    }
+
+    private func scheduleWopiRetry(for documentId: String, delaySeconds: Double) {
+        wopiRefreshTasksByDocId[documentId]?.cancel()
         let capturedSession = sessionEpoch
+        let clampedDelay = max(60.0, delaySeconds)
         wopiRefreshTasksByDocId[documentId] = Task { @MainActor [weak self] in
-            try? await Task.sleep(nanoseconds: UInt64(delaySec * 1_000_000_000))
+            try? await Task.sleep(nanoseconds: UInt64(clampedDelay * 1_000_000_000))
             guard !Task.isCancelled,
                   let self,
                   self.sessionEpoch == capturedSession,
                   self.wopiSessionsByDocId[documentId] != nil
             else { return }
-            await self.openWopiDocument(documentId: documentId)
+            await self.openWopiDocument(documentId: documentId, isBackgroundRefresh: true)
         }
     }
 
@@ -586,15 +751,25 @@ extension MessengerStore {
         activeSpaceScope = .all
         activeSpaceStageId = nil
         activeSpacePosts = []
+        activeSpacePostsEndCursor = nil
+        activeSpacePostsHasMore = false
+        isLoadingMoreSpacePosts = false
         activeSpaceMembers = []
+        activeSpaceMembersEndCursor = nil
+        activeSpaceMembersHasMore = false
+        isLoadingMoreSpaceMembers = false
         selectedSpacePostId = nil
         reviewModePostId = nil
         reviewResponses = []
+        reviewResponsesEndCursor = nil
+        reviewResponsesHasMore = false
+        isLoadingMoreReviewResponses = false
         selectedReviewResponseId = nil
         showSpaceOutlineSheet = false
         showSpaceWelcomeSheet = false
         spaceDiscussion = nil
         spaceReturnTarget = nil
+        respondedRequestIds = []
         isLoadingSpaces = false
         isLoadingSpaceDetail = false
         isLoadingSpacePosts = false
@@ -603,9 +778,15 @@ extension MessengerStore {
         for task in wopiRefreshTasksByDocId.values {
             task.cancel()
         }
+        let openWopiIds = Array(wopiSessionsByDocId.keys)
+        for docId in openWopiIds {
+            onCloseWopiWindow?(docId)
+        }
         wopiRefreshTasksByDocId.removeAll()
         wopiSessionsByDocId.removeAll()
         wopiErrorByDocId.removeAll()
+        wopiRefreshWarningByDocId.removeAll()
+        wopiWebUrlByDocId.removeAll()
         wopiLoadingDocIds.removeAll()
         wopiDiscussionVisibleByDocId.removeAll()
         wopiDiscussionMetaByDocId.removeAll()

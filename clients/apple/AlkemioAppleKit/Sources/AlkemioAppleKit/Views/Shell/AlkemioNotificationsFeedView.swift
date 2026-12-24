@@ -116,7 +116,7 @@ public struct AlkemioNotificationsFeedView: View {
 
     private var feedHeader: some View {
         HStack(spacing: ClarityTokens.Space.s8) {
-            Text(titleOverride ?? ClarityStrings.feedTitle)
+            Text(titleOverride ?? ClarityStrings.navActivity)
                 .font(ClarityTokens.Typography.title.font)
                 .foregroundStyle(ClarityTokens.Colors.textPrimary)
             Spacer()
@@ -236,7 +236,10 @@ public struct AlkemioNotificationsFeedView: View {
             .padding(ClarityTokens.Space.s24)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else {
-            let briefing = ActivityBriefingSectioning(items: displayedItems)
+            let briefing = ActivityBriefingSectioning(
+                items: displayedItems,
+                respondedRequestIds: store.respondedRequestIds
+            )
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 8) {
                     if !briefing.needsYou.isEmpty {
@@ -368,7 +371,8 @@ public struct AlkemioNotificationsFeedView: View {
                     Text(item.title)
                         .font(ClarityTokens.Typography.rowTitle.font.weight(item.isRead ? .medium : .semibold))
                         .foregroundStyle(ClarityTokens.Colors.textPrimary)
-                        .lineLimit(1)
+                        .lineLimit(2)
+                        .multilineTextAlignment(.leading)
                     Spacer(minLength: 4)
                     Text(formatCompactTimestamp(item.createdAtMs))
                         .font(ClarityTokens.Typography.badge.font)
@@ -396,6 +400,17 @@ public struct AlkemioNotificationsFeedView: View {
                                 : ClarityStrings.feedOpenWhiteboard
                         )
                         .font(ClarityTokens.Typography.badge.font.weight(.medium))
+                    } else if let roomId = item.targetRoomId, !roomId.isEmpty,
+                              let messageId = item.targetMessageId, !messageId.isEmpty
+                    {
+                        ClarityIconView(.navChats, size: 11.5, lineWidth: 1.75)
+                        Text(ClarityStrings.spacesComments)
+                            .font(ClarityTokens.Typography.badge.font.weight(.medium))
+                    } else if let spaceId = item.targetSpaceId, !spaceId.isEmpty {
+                        ClarityIconView(.navSpaces, size: 11.5, lineWidth: 1.75)
+                        Text(store.spaces.first(where: { $0.id == spaceId })?.displayName ?? ClarityStrings.spacesTitle)
+                            .font(ClarityTokens.Typography.badge.font.weight(.medium))
+                            .lineLimit(1)
                     } else if store.matchedChatRoomId(for: item) != nil {
                         ClarityIconView(.navChats, size: 11.5, lineWidth: 1.75)
                         Text(ClarityStrings.feedOpenChat)
@@ -411,14 +426,18 @@ public struct AlkemioNotificationsFeedView: View {
                 .foregroundStyle(ClarityTokens.Colors.accent)
                 .padding(.top, 2)
 
-                if let requestId = item.targetRequestId, !requestId.isEmpty, !item.isRead {
+                if SpaceInvitationVerbs.isSpaceInvitation(item),
+                   let requestId = item.targetRequestId,
+                   !store.respondedRequestIds.contains(requestId)
+                {
                     HStack(spacing: 8) {
                         Button {
                             Task {
                                 await store.respondToActivityInvitation(
                                     notificationId: item.id,
                                     requestId: requestId,
-                                    eventVerb: "accept"
+                                    accept: true,
+                                    spaceId: item.targetSpaceId
                                 )
                             }
                         } label: {
@@ -439,7 +458,8 @@ public struct AlkemioNotificationsFeedView: View {
                                 await store.respondToActivityInvitation(
                                     notificationId: item.id,
                                     requestId: requestId,
-                                    eventVerb: "decline"
+                                    accept: false,
+                                    spaceId: item.targetSpaceId
                                 )
                             }
                         } label: {

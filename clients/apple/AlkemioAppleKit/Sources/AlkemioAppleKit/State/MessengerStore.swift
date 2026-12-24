@@ -508,10 +508,22 @@ public final class MessengerStore {
     public var isLoadingSpaceDetail: Bool = false
     public var isLoadingSpacePosts: Bool = false
     public var spacesError: String?
+    public var activeSpacePostsEndCursor: String?
+    public var activeSpacePostsHasMore: Bool = false
+    public var isLoadingMoreSpacePosts: Bool = false
+    public var reviewResponsesEndCursor: String?
+    public var reviewResponsesHasMore: Bool = false
+    public var isLoadingMoreReviewResponses: Bool = false
+    public var activeSpaceMembersEndCursor: String?
+    public var activeSpaceMembersHasMore: Bool = false
+    public var isLoadingMoreSpaceMembers: Bool = false
+    public var respondedRequestIds: Set<String> = []
 
     /// Collabora Office (`WOPI`) document sessions keyed by document UUID.
     public var wopiSessionsByDocId: [String: FfiWopiDocumentSession] = [:]
     public var wopiErrorByDocId: [String: String] = [:]
+    public var wopiRefreshWarningByDocId: [String: String] = [:]
+    public var wopiWebUrlByDocId: [String: String] = [:]
     public var wopiLoadingDocIds: Set<String> = []
     public var wopiDiscussionVisibleByDocId: [String: Bool] = [:]
     public var wopiDiscussionMetaByDocId: [String: (roomId: String, title: String)] = [:]
@@ -1581,6 +1593,19 @@ public final class MessengerStore {
         }
         openMemoSessions.removeAll()
         activeMobileDocumentId = nil
+        let openWopiIds = Array(wopiSessionsByDocId.keys)
+        for docId in openWopiIds {
+            onCloseWopiWindow?(docId)
+        }
+        let leasesToRelease = roomInterestTracker.takeAllForRelease()
+        if !leasesToRelease.isEmpty, let capturedClient = self.client {
+            Task {
+                for leaseId in leasesToRelease {
+                    try? await capturedClient.releaseRoomInterest(leaseId: leaseId)
+                }
+            }
+        }
+        resetSpacesAndWopiState()
         for task in inflightMediaTasks.values {
             task.cancel()
         }
@@ -2779,6 +2804,11 @@ public final class MessengerStore {
     public func selectRoom(_ roomId: String, switchToChats: Bool = true) {
         if switchToChats && (isActivitySectionActive || isSpacesSectionActive) {
             selectNavSection(.chats)
+        }
+        if spaceDiscussion != nil {
+            Task { @MainActor [weak self] in
+                await self?.closeSpaceDiscussion()
+            }
         }
         // Clicking a different chat in Column 1 while a call is docked minimizes the call stage
         // into `MinimizedCallSidebarCard` and reveals the chosen chat in Column 2.
@@ -7695,6 +7725,11 @@ public final class MessengerStore {
         if section != .activity {
             cancelNotificationDwellTimer()
         }
+        if section != .spaces && spaceDiscussion != nil {
+            Task { @MainActor [weak self] in
+                await self?.closeSpaceDiscussion()
+            }
+        }
         selectedNavSection = section
         showAlkemioNotificationsFeed = (section == .activity)
         if section == .spaces {
@@ -8748,6 +8783,19 @@ public final class MessengerStore {
         }
         openMemoSessions.removeAll()
         activeMobileDocumentId = nil
+        let openWopiIds = Array(wopiSessionsByDocId.keys)
+        for docId in openWopiIds {
+            onCloseWopiWindow?(docId)
+        }
+        let leasesToRelease = roomInterestTracker.takeAllForRelease()
+        if !leasesToRelease.isEmpty, let capturedClient = self.client {
+            Task {
+                for leaseId in leasesToRelease {
+                    try? await capturedClient.releaseRoomInterest(leaseId: leaseId)
+                }
+            }
+        }
+        resetSpacesAndWopiState()
         let subscription = try await client.subscribeEvents(
             listener: EventListenerBridge(store: self, subscriptionEpoch: subscriptionEpoch)
         )
