@@ -16,6 +16,7 @@ private final class InMemoryBoardSessionMock: FfiBoardSessionProtocol, @unchecke
     var queuedFrames: [BoardFrame]
     var lastFrame: BoardFrame
     var parkCount: Int = 0
+    var takeFrameCount: Int = 0
     var followCalls: [UInt64?] = []
     var fitSceneCount: Int = 0
     var fitFrameCalls: [String] = []
@@ -41,6 +42,7 @@ private final class InMemoryBoardSessionMock: FfiBoardSessionProtocol, @unchecke
     func documentId() -> String { docId }
     func status() throws -> CollabStatus { currentStatus }
     func takeFrame(sinceRev: UInt64?) throws -> BoardFrame {
+        takeFrameCount += 1
         if !queuedFrames.isEmpty {
             lastFrame = queuedFrames.removeFirst()
         }
@@ -751,5 +753,95 @@ final class WPCollab2bWhiteboardTests: XCTestCase {
             filename: "02-whiteboard-phone-dark.png"
         )
         #endif
+    }
+
+    @MainActor
+    func testFitToSceneFallbackRefreshesAndComputesLocalBounds() {
+        let status = CollabStatus(
+            phase: .live,
+            save: .saved,
+            banner: nil,
+            editable: true,
+            viewOnly: false,
+            hasUnsavedEdits: false,
+            users: 1
+        )
+        let item = BoardDrawItem(
+            id: "rect-1",
+            epoch: 1,
+            x: 200,
+            y: 100,
+            width: 400,
+            height: 200,
+            angle: 0,
+            bounds: BoardRect(x: 200, y: 100, width: 400, height: 200),
+            opacity: 1,
+            clip: nil,
+            layer: .base,
+            ops: Data()
+        )
+        // Frame with nil sceneBounds so fitToScene must use local itemsById union AND call fitScene + refreshFromSession!
+        let frame = BoardFrame(
+            rev: 1,
+            full: true,
+            upserts: [item],
+            removes: [],
+            order: ["rect-1"],
+            backgroundColor: "#ffffff",
+            sceneBounds: nil,
+            frames: [],
+            overlay: BoardOverlay(
+                cursors: [],
+                laserTrails: [],
+                timer: nil,
+                frameLabels: [],
+                presenter: nil,
+                gridSpacing: nil
+            ),
+            cameraRequest: nil,
+            effects: [],
+            assetRequests: [],
+            ui: nil
+        )
+        let mock = InMemoryBoardSessionMock(status: status, initialFrame: frame)
+        let session = WhiteboardDocumentSession(
+            documentId: mock.docId,
+            info: nil,
+            initialStatus: status,
+            ffiSession: mock,
+            openHandler: { _, _, _ in mock },
+            infoHandler: { _ in nil },
+            identityProvider: { CollabIdentity(name: "Alex Mercer", color: "#0B7285") }
+        )
+        session.updateViewportSize(CGSize(width: 800, height: 600))
+        session.refreshFromSession(full: true)
+        XCTAssertNil(session.sceneBounds)
+
+        let beforeTakeCount = mock.takeFrameCount
+        // Pass zero viewportSize to verify fallback to lastViewportSize (800x600)
+        session.fitToScene(viewportSize: .zero)
+
+        XCTAssertEqual(mock.fitSceneCount, 1, "Must call ffiSession.fitScene() when sceneBounds is nil")
+        XCTAssertGreaterThan(mock.takeFrameCount, beforeTakeCount, "Must pull refreshFromSession() after fitScene()")
+        // Camera should center on (200..600, 100..300) -> center (400, 200) inside 800x600 viewport
+        let centerInView = session.camera.sceneToView(CGPoint(x: 400, y: 200))
+        XCTAssertEqual(centerInView.x, 400, accuracy: 2.0)
+        XCTAssertEqual(centerInView.y, 300, accuracy: 2.0)
+    }
+
+    func testTextLineDrawXAnchorsLeftCenterAndRight() {
+        // Left: anchor at x = 0
+        XCTAssertEqual(AKDLRenderer.textLineDrawX(anchorX: 0, lineWidth: 80, align: .left), 0, accuracy: 0.001)
+        // Center: anchor at w/2 = 100, lineWidth = 80 -> drawX = 60 (centered in 0..200, NOT shifted right!)
+        XCTAssertEqual(AKDLRenderer.textLineDrawX(anchorX: 100, lineWidth: 80, align: .center), 60, accuracy: 0.001)
+        // Right: anchor at w = 200, lineWidth = 80 -> drawX = 120 (flush right inside 0..200)
+        XCTAssertEqual(AKDLRenderer.textLineDrawX(anchorX: 200, lineWidth: 80, align: .right), 120, accuracy: 0.001)
+        // Placeholder centered on rect.midX (rect x: 40..300 -> midX = 170, lineWidth = 100 -> drawX = 120, centered)
+        let placeholderRect = CGRect(x: 40, y: 240, width: 260, height: 110)
+        XCTAssertEqual(
+            AKDLRenderer.textLineDrawX(anchorX: placeholderRect.midX, lineWidth: 100, align: .center),
+            120,
+            accuracy: 0.001
+        )
     }
 }

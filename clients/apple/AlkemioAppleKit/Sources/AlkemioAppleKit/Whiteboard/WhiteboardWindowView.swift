@@ -57,97 +57,89 @@ public struct WhiteboardWindowView: View {
 
     public var body: some View {
         VStack(spacing: 0) {
-            headerBar
-            Divider()
+            VStack(spacing: 0) {
+                headerBar
+                Divider()
 
-            // Compact phone view-only hint banner (`board.view_only_phone`)
-            if isCompactPhone || session.isPhoneViewOnly {
-                HStack(spacing: 8) {
-                    ClarityIconView(.docViewOnly, size: 14, lineWidth: 1.75)
-                        .foregroundStyle(ClarityTokens.Colors.accent)
-                    Text(ClarityStrings.boardViewOnlyPhone)
-                        .font(ClarityTokens.Typography.caption.font.weight(.medium))
-                        .foregroundStyle(ClarityTokens.Colors.textSecondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                    Spacer(minLength: 0)
+                // Compact phone view-only hint banner (`board.view_only_phone`)
+                if isCompactPhone || session.isPhoneViewOnly {
+                    HStack(spacing: 8) {
+                        ClarityIconView(.docViewOnly, size: 14, lineWidth: 1.75)
+                            .foregroundStyle(ClarityTokens.Colors.accent)
+                        Text(ClarityStrings.boardViewOnlyPhone)
+                            .font(ClarityTokens.Typography.caption.font.weight(.medium))
+                            .foregroundStyle(ClarityTokens.Colors.textSecondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Spacer(minLength: 0)
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 7)
+                    .background(ClarityTokens.Colors.surfaceRaised)
+                    Divider()
                 }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 7)
-                .background(ClarityTokens.Colors.surfaceRaised)
-                Divider()
-            }
 
-            if let banner = session.activeBanner {
-                statusBanner(banner)
-                Divider()
+                if let banner = session.activeBanner {
+                    statusBanner(banner)
+                    Divider()
+                }
             }
+            .zIndex(1)
 
             // Canvas + Floating Tool Palette + Contextual Style Inspector + Zoom HUD
             GeometryReader { geo in
-                ZStack {
-                    WhiteboardCanvasView(session: session)
-
-                    // Single floating Tool Palette centered 8 pt below the 52 pt header (matches Memo palette!)
-                    if session.canEdit {
-                        VStack {
+                WhiteboardCanvasView(session: session)
+                    .frame(width: geo.size.width, height: geo.size.height)
+                    .clipped()
+                    // Single floating Tool Palette centered 8 pt below the 52 pt header
+                    .overlay(alignment: .top) {
+                        if session.canEdit {
                             floatingToolPalette
                                 .padding(.top, 8)
-                            Spacer()
                         }
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
                     }
-
-                    // Floating Find on Canvas bar (top-right, below floating Tool Palette when editable so they never collide)
-                    if session.isFindVisible {
-                        VStack {
-                            HStack {
-                                Spacer()
-                                findOnCanvasBar
-                                    .padding(.top, session.canEdit ? 52 : 8)
-                                    .padding(.trailing, 14)
-                            }
-                            Spacer()
+                    // Floating Find on Canvas bar (top-right, below floating Tool Palette when editable)
+                    .overlay(alignment: .topTrailing) {
+                        if session.isFindVisible {
+                            findOnCanvasBar
+                                .padding(.top, session.canEdit ? 52 : 8)
+                                .padding(.trailing, 14)
                         }
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
                     }
-
-                    // Contextual floating Style Inspector on leading edge (only when selection or drawing tool active)
-                    if session.shouldShowStyleInspector {
-                        HStack {
+                    // Contextual floating Style Inspector on leading edge
+                    .overlay(alignment: .topLeading) {
+                        if session.shouldShowStyleInspector {
                             WhiteboardStyleInspectorView(session: session)
                                 .padding(.leading, 12)
                                 .padding(.top, 56)
-                            Spacer()
                         }
-                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                     }
-
                     // Connecting / Loading overlay
-                    if session.status.phase == .connecting || session.status.phase == .loading {
-                        VStack(spacing: 10) {
-                            ProgressView()
-                                .controlSize(.regular)
-                            Text(
-                                session.status.phase == .loading
-                                    ? ClarityStrings.docStatusLoading
-                                    : ClarityStrings.docStatusConnecting
+                    .overlay(alignment: .center) {
+                        if session.status.phase == .connecting || session.status.phase == .loading {
+                            VStack(spacing: 10) {
+                                ProgressView()
+                                    .controlSize(.regular)
+                                Text(
+                                    session.status.phase == .loading
+                                        ? ClarityStrings.docStatusLoading
+                                        : ClarityStrings.docStatusConnecting
+                                )
+                                .font(ClarityTokens.Typography.caption.font)
+                                .foregroundStyle(ClarityTokens.Colors.textSecondary)
+                            }
+                            .padding(.horizontal, 20)
+                            .padding(.vertical, 14)
+                            .background(ClarityTokens.Colors.surfaceOverlay, in: RoundedRectangle(cornerRadius: ClarityTokens.Radius.r10, style: .continuous))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: ClarityTokens.Radius.r10, style: .continuous)
+                                    .strokeBorder(ClarityTokens.Colors.separator, lineWidth: 1)
                             )
-                            .font(ClarityTokens.Typography.caption.font)
-                            .foregroundStyle(ClarityTokens.Colors.textSecondary)
+                            .shadow(color: ClarityTokens.Elevation.e1.color, radius: ClarityTokens.Elevation.e1.radius, x: 0, y: 2)
                         }
-                        .padding(.horizontal, 20)
-                        .padding(.vertical, 14)
-                        .background(ClarityTokens.Colors.surfaceOverlay, in: RoundedRectangle(cornerRadius: ClarityTokens.Radius.r10, style: .continuous))
-                        .overlay(
-                            RoundedRectangle(cornerRadius: ClarityTokens.Radius.r10, style: .continuous)
-                                .strokeBorder(ClarityTokens.Colors.separator, lineWidth: 1)
-                        )
-                        .shadow(color: ClarityTokens.Elevation.e1.color, radius: ClarityTokens.Elevation.e1.radius, x: 0, y: 2)
                     }
-
                     // Following pill (top-center, below tool palette if editable)
-                    if let followedName = session.followedCollaboratorName, !followedName.isEmpty {
-                        VStack {
+                    .overlay(alignment: .top) {
+                        if let followedName = session.followedCollaboratorName, !followedName.isEmpty {
                             HStack(spacing: 8) {
                                 Text(ClarityStrings.boardFollowing.replacingOccurrences(of: "{name}", with: followedName))
                                     .font(ClarityTokens.Typography.caption.font.weight(.semibold))
@@ -168,66 +160,65 @@ public struct WhiteboardWindowView: View {
                             )
                             .shadow(color: ClarityTokens.Elevation.e1.color, radius: ClarityTokens.Elevation.e1.radius, x: 0, y: 2)
                             .padding(.top, session.canEdit ? 56 : 12)
-                            Spacer()
                         }
                     }
-
                     // Bottom-left: Minimap + Scroll back to content pill + transient toast
-                    VStack {
-                        Spacer()
-                        HStack(alignment: .bottom) {
-                            VStack(alignment: .leading, spacing: 8) {
-                                if let toast = session.toastMessage {
-                                    Text(toast)
-                                        .font(ClarityTokens.Typography.caption.font.weight(.medium))
-                                        .foregroundStyle(ClarityTokens.Colors.textPrimary)
-                                        .padding(.horizontal, 12)
-                                        .padding(.vertical, 7)
-                                        .background(ClarityTokens.Colors.surfaceOverlay, in: Capsule(style: .circular))
-                                        .overlay(
-                                            Capsule(style: .circular)
-                                                .strokeBorder(ClarityTokens.Colors.separator, lineWidth: 1)
-                                        )
-                                        .shadow(color: ClarityTokens.Elevation.e1.color, radius: ClarityTokens.Elevation.e1.radius, x: 0, y: 2)
-                                        .onTapGesture { session.toastMessage = nil }
-                                }
-
-                                if session.showMinimap {
-                                    WhiteboardMinimapView(session: session, viewportSize: geo.size)
-                                        .padding(.leading, session.shouldShowStyleInspector ? 236 : 0)
-                                }
-
-                                if session.isContentOffscreen(viewportSize: geo.size) {
-                                    Button {
-                                        session.fitToScene(viewportSize: geo.size)
-                                    } label: {
-                                        HStack(spacing: 6) {
-                                            ClarityIconView(.mediaMaximize, size: 13, lineWidth: 1.8)
-                                            Text("Scroll back to content")
-                                                .font(ClarityTokens.Typography.caption.font.weight(.medium))
-                                        }
-                                        .foregroundStyle(ClarityTokens.Colors.textPrimary)
-                                        .padding(.horizontal, 12)
-                                        .padding(.vertical, 7)
-                                        .background(ClarityTokens.Colors.surfaceOverlay, in: Capsule(style: .circular))
-                                        .overlay(
-                                            Capsule(style: .circular)
-                                                .strokeBorder(ClarityTokens.Colors.separator, lineWidth: 1)
-                                        )
-                                        .shadow(color: ClarityTokens.Elevation.e1.color, radius: ClarityTokens.Elevation.e1.radius, x: 0, y: 2)
-                                    }
-                                    .buttonStyle(.plain)
-                                }
+                    .overlay(alignment: .bottomLeading) {
+                        VStack(alignment: .leading, spacing: 8) {
+                            if let toast = session.toastMessage {
+                                Text(toast)
+                                    .font(ClarityTokens.Typography.caption.font.weight(.medium))
+                                    .foregroundStyle(ClarityTokens.Colors.textPrimary)
+                                    .padding(.horizontal, 12)
+                                    .padding(.vertical, 7)
+                                    .background(ClarityTokens.Colors.surfaceOverlay, in: Capsule(style: .circular))
+                                    .overlay(
+                                        Capsule(style: .circular)
+                                            .strokeBorder(ClarityTokens.Colors.separator, lineWidth: 1)
+                                    )
+                                    .shadow(color: ClarityTokens.Elevation.e1.color, radius: ClarityTokens.Elevation.e1.radius, x: 0, y: 2)
+                                    .onTapGesture { session.toastMessage = nil }
                             }
-                            Spacer()
-                            zoomHUD(viewportSize: geo.size)
+
+                            if session.showMinimap {
+                                WhiteboardMinimapView(session: session, viewportSize: geo.size)
+                                    .padding(.leading, session.shouldShowStyleInspector ? 236 : 0)
+                            }
+
+                            if session.isContentOffscreen(viewportSize: geo.size) {
+                                Button {
+                                    session.fitToScene(viewportSize: geo.size)
+                                } label: {
+                                    HStack(spacing: 6) {
+                                        ClarityIconView(.mediaMaximize, size: 13, lineWidth: 1.8)
+                                        Text("Scroll back to content")
+                                            .font(ClarityTokens.Typography.caption.font.weight(.medium))
+                                    }
+                                    .foregroundStyle(ClarityTokens.Colors.textPrimary)
+                                    .padding(.horizontal, 12)
+                                    .padding(.vertical, 7)
+                                    .background(ClarityTokens.Colors.surfaceOverlay, in: Capsule(style: .circular))
+                                    .overlay(
+                                        Capsule(style: .circular)
+                                            .strokeBorder(ClarityTokens.Colors.separator, lineWidth: 1)
+                                    )
+                                    .shadow(color: ClarityTokens.Elevation.e1.color, radius: ClarityTokens.Elevation.e1.radius, x: 0, y: 2)
+                                    .contentShape(Capsule(style: .circular))
+                                }
+                                .buttonStyle(.plain)
+                            }
                         }
                         .padding(14)
                     }
-                }
-                .onAppear { viewportSize = geo.size }
-                .onChange(of: geo.size) { _, next in viewportSize = next }
+                    // Bottom-right: Zoom HUD
+                    .overlay(alignment: .bottomTrailing) {
+                        zoomHUD(viewportSize: geo.size)
+                            .padding(14)
+                    }
+                    .onAppear { viewportSize = geo.size }
+                    .onChange(of: geo.size) { _, next in viewportSize = next }
             }
+            .clipped()
         }
         .background(ClarityTokens.Colors.surfaceCanvas)
         .onAppear {
@@ -384,9 +375,10 @@ public struct WhiteboardWindowView: View {
                         )
                         .frame(width: 28, height: 28)
                         .background(
-                            showReactionsPopover ? ClarityTokens.Colors.surfaceSelected : Color.clear,
+                            showReactionsPopover ? ClarityTokens.Colors.surfaceSelected : Color.white.opacity(0.001),
                             in: RoundedRectangle(cornerRadius: ClarityTokens.Radius.r6, style: .continuous)
                         )
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .popover(isPresented: $showReactionsPopover, arrowEdge: .bottom) {
@@ -407,9 +399,10 @@ public struct WhiteboardWindowView: View {
                         )
                         .frame(width: 28, height: 28)
                         .background(
-                            showTimerPopover ? ClarityTokens.Colors.surfaceSelected : Color.clear,
+                            showTimerPopover ? ClarityTokens.Colors.surfaceSelected : Color.white.opacity(0.001),
                             in: RoundedRectangle(cornerRadius: ClarityTokens.Radius.r6, style: .continuous)
                         )
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .popover(isPresented: $showTimerPopover, arrowEdge: .bottom) {
@@ -461,9 +454,10 @@ public struct WhiteboardWindowView: View {
                     )
                     .frame(width: 30, height: 30)
                     .background(
-                        showOverflowMenu ? ClarityTokens.Colors.surfaceSelected : Color.clear,
+                        showOverflowMenu ? ClarityTokens.Colors.surfaceSelected : Color.white.opacity(0.001),
                         in: RoundedRectangle(cornerRadius: ClarityTokens.Radius.r6, style: .continuous)
                     )
+                    .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .popover(isPresented: $showOverflowMenu, arrowEdge: .bottom) {
@@ -525,9 +519,10 @@ public struct WhiteboardWindowView: View {
                     .foregroundStyle(locked ? ClarityTokens.Colors.accent : ClarityTokens.Colors.textSecondary)
                     .frame(width: 28, height: 30)
                     .background(
-                        locked ? ClarityTokens.Colors.surfaceSelected : Color.clear,
+                        locked ? ClarityTokens.Colors.surfaceSelected : Color.white.opacity(0.001),
                         in: RoundedRectangle(cornerRadius: ClarityTokens.Radius.r6, style: .continuous)
                     )
+                    .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .help(ClarityStrings.boardToolLock)
@@ -542,6 +537,8 @@ public struct WhiteboardWindowView: View {
                 ClarityIconView(.memoUndo, size: 14, lineWidth: 1.8)
                     .foregroundStyle(canUndo ? ClarityTokens.Colors.textPrimary : ClarityTokens.Colors.textSecondary.opacity(0.4))
                     .frame(width: 28, height: 30)
+                    .background(Color.white.opacity(0.001))
+                    .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .disabled(!canUndo)
@@ -554,6 +551,8 @@ public struct WhiteboardWindowView: View {
                 ClarityIconView(.memoRedo, size: 14, lineWidth: 1.8)
                     .foregroundStyle(canRedo ? ClarityTokens.Colors.textPrimary : ClarityTokens.Colors.textSecondary.opacity(0.4))
                     .frame(width: 28, height: 30)
+                    .background(Color.white.opacity(0.001))
+                    .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .disabled(!canRedo)
@@ -585,9 +584,10 @@ public struct WhiteboardWindowView: View {
                 .foregroundStyle(active ? ClarityTokens.Colors.accent : ClarityTokens.Colors.textPrimary)
                 .frame(width: 30, height: 30)
                 .background(
-                    active ? ClarityTokens.Colors.surfaceSelected : Color.clear,
+                    active ? ClarityTokens.Colors.surfaceSelected : Color.white.opacity(0.001),
                     in: RoundedRectangle(cornerRadius: ClarityTokens.Radius.r6, style: .continuous)
                 )
+                .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .help(label)
@@ -867,6 +867,8 @@ public struct WhiteboardWindowView: View {
                 ClarityIconView(.mediaZoomOut, size: 14, lineWidth: 1.8)
                     .foregroundStyle(ClarityTokens.Colors.textPrimary)
                     .frame(width: 28, height: 28)
+                    .background(Color.white.opacity(0.001))
+                    .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .help(ClarityStrings.boardZoomOut)
@@ -879,6 +881,8 @@ public struct WhiteboardWindowView: View {
                     .font(.system(size: 12, weight: .medium, design: .monospaced))
                     .foregroundStyle(ClarityTokens.Colors.textPrimary)
                     .frame(minWidth: 44, minHeight: 28)
+                    .background(Color.white.opacity(0.001))
+                    .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .help(ClarityStrings.boardZoomReset)
@@ -890,6 +894,8 @@ public struct WhiteboardWindowView: View {
                 ClarityIconView(.mediaZoomIn, size: 14, lineWidth: 1.8)
                     .foregroundStyle(ClarityTokens.Colors.textPrimary)
                     .frame(width: 28, height: 28)
+                    .background(Color.white.opacity(0.001))
+                    .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .help(ClarityStrings.boardZoomIn)
@@ -903,6 +909,8 @@ public struct WhiteboardWindowView: View {
                 ClarityIconView(.mediaMaximize, size: 14, lineWidth: 1.8)
                     .foregroundStyle(ClarityTokens.Colors.textPrimary)
                     .frame(width: 28, height: 28)
+                    .background(Color.white.opacity(0.001))
+                    .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .help(ClarityStrings.boardZoomFit)
@@ -915,6 +923,8 @@ public struct WhiteboardWindowView: View {
                     ClarityIconView(.boardMinimap, size: 14, lineWidth: 1.8)
                         .foregroundStyle(session.showMinimap ? ClarityTokens.Colors.accent : ClarityTokens.Colors.textPrimary)
                         .frame(width: 28, height: 28)
+                        .background(Color.white.opacity(0.001))
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .help(ClarityStrings.boardViewMinimap)
@@ -979,6 +989,8 @@ public struct WhiteboardWindowView: View {
                 ClarityIconView(.actionChevronUp, size: 12, lineWidth: 1.8)
                     .foregroundStyle(ClarityTokens.Colors.textPrimary)
                     .frame(width: 22, height: 22)
+                    .background(Color.white.opacity(0.001))
+                    .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .disabled(session.findHits.isEmpty)
@@ -989,6 +1001,8 @@ public struct WhiteboardWindowView: View {
                 ClarityIconView(.actionChevronDown, size: 12, lineWidth: 1.8)
                     .foregroundStyle(ClarityTokens.Colors.textPrimary)
                     .frame(width: 22, height: 22)
+                    .background(Color.white.opacity(0.001))
+                    .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .disabled(session.findHits.isEmpty)
@@ -999,6 +1013,8 @@ public struct WhiteboardWindowView: View {
                 ClarityIconView(.actionClose, size: 12, lineWidth: 1.8)
                     .foregroundStyle(ClarityTokens.Colors.textSecondary)
                     .frame(width: 22, height: 22)
+                    .background(Color.white.opacity(0.001))
+                    .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
         }
