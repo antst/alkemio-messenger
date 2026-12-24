@@ -23,6 +23,7 @@ Rectangle {
     property var onCloseRequested: null
     property var signalOwner: null
     property bool acceptMainWorkbenchQuotes: false
+    signal linkClicked(string url)
 
     // Parse leading `> ...` quote lines into structured PlainText quote + body (zero HTML injection!)
     function splitQuoteAndBody(raw) {
@@ -326,16 +327,15 @@ Rectangle {
                                     }
                                 }
 
-                                Text {
+                                ClarityLinkText {
                                     objectName: "spaceDiscussionBodyText"
                                     visible: msgDelegate.parsedQuote.body.length > 0
                                     Layout.fillWidth: true
-                                    textFormat: Text.PlainText
-                                    text: msgDelegate.parsedQuote.body
+                                    plainText: msgDelegate.parsedQuote.body
                                     color: ClarityTokens.textPrimary
                                     font.pixelSize: ClarityTokens.fontSize_bodySmall
-                                    wrapMode: Text.Wrap
                                     lineHeight: 1.35
+                                    onLinkClicked: (url) => root.linkClicked(url)
                                 }
 
                                 Text {

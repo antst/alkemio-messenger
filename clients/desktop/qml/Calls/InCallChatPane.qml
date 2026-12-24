@@ -299,7 +299,9 @@ Rectangle {
                                                 font.pixelSize: ClarityTokens.fontSize_bodySmall
                                                 wrapMode: Text.Wrap
                                                 onLinkActivated: (link) => {
-                                                    if (root.appController && typeof root.appController.openExternalUrl === "function") {
+                                                    if (root.appController && typeof root.appController.openLink === "function") {
+                                                        root.appController.openLink(link)
+                                                    } else if (root.appController && typeof root.appController.openExternalUrl === "function") {
                                                         root.appController.openExternalUrl(link)
                                                     }
                                                 }

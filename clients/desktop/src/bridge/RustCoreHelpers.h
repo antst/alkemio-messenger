@@ -56,6 +56,23 @@ public:
     static QString inferMimeTypeFromFilename(const QString &filename);
     static QString mediaKindForMime(const QString &mime);
     static QString formatFileSizeLabel(std::uint64_t bytes);
+
+    // WP-M7-1c DRY domain helpers (delegated directly to Rust `alkemio-domain` via C++20 bridge)
+    static QString classifyActivityBriefingSection(const AlkemioNotificationItemDto &item,
+                                                   const QStringList &answeredRequestIds = {},
+                                                   const QStringList &votedPollPostIds = {},
+                                                   const QStringList &completedQueueItemIds = {});
+    static PollSelectionEvaluationDto evaluatePollSelection(std::uint32_t minChoices,
+                                                            std::uint32_t maxChoices,
+                                                            bool allowsMultiple,
+                                                            std::uint32_t selectedCount);
+    static int evaluateWopiNavigation(const QString &editorUrl,
+                                      const QString &targetUrl,
+                                      bool isMainFrame = true,
+                                      bool isUserInitiated = true);
+    static std::int64_t computeWopiRefreshDelayMs(std::int64_t expiresAtMs, std::int64_t nowMs);
+    static std::int64_t computeWopiRetryDelayMs(std::int64_t expiresAtMs, std::int64_t nowMs);
+    static QString safeWopiBrowserUrl(const QString &canonicalWebUrl, const QString &editorUrl);
 };
 
 } // namespace alkemio::bridge

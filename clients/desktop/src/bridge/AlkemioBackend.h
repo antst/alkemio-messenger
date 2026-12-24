@@ -503,6 +503,32 @@ public:
                                      std::function<void(BackendResult<Unit>)> cb) {
         cb(BackendResult<Unit>::ok(Unit{}));
     }
+    virtual void setRoomInterestSlot(const QString & /*slot*/,
+                                     const QString & /*roomId*/,
+                                     RoomKind /*kind*/,
+                                     std::function<void(BackendResult<Unit>)> cb) {
+        cb(BackendResult<Unit>::ok(Unit{}));
+    }
+    virtual void clearAllRoomInterestSlots(std::function<void(BackendResult<Unit>)> cb) {
+        cb(BackendResult<Unit>::ok(Unit{}));
+    }
+    virtual void resolveAlkemioLinkJson(const QString &url,
+                                        std::function<void(BackendResult<QString>)> cb) {
+        const QString escaped = url;
+        cb(BackendResult<QString>::ok(
+            QStringLiteral("{\"kind\":\"external_url\",\"url\":\"%1\"}").arg(escaped)));
+    }
+    virtual void resolveDocumentTargetJson(const QString & /*documentId*/,
+                                           std::function<void(BackendResult<QString>)> cb) {
+        cb(BackendResult<QString>::err(
+            BackendError{ErrorKind::NotFound, QStringLiteral("document target unavailable"), 0}));
+    }
+    virtual void fetchDocumentPdfJson(const QString & /*documentId*/,
+                                      std::function<void(BackendResult<QString>)> cb) {
+        cb(BackendResult<QString>::err(
+            BackendError{ErrorKind::Unavailable, QStringLiteral("PDF viewer unavailable"), 0}));
+    }
+    virtual void seedActivityOfficeAndPdfForDemo() {}
     virtual void fetchRoomMessageContext(const QString & /*roomId*/,
                                          const QString & /*eventId*/,
                                          int /*limit*/,

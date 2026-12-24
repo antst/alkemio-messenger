@@ -62,12 +62,31 @@ Rectangle {
         }
     }
 
+    readonly property var pollEval: {
+        if (!poll || poll.status === "closed") {
+            return { canSubmit: false, effectiveMin: 1, effectiveMax: 1, hintKind: "exact_one" }
+        }
+        const minC = poll.min_choices !== undefined ? Number(poll.min_choices) : 1
+        const maxC = poll.max_choices !== undefined ? Number(poll.max_choices) : 0
+        const allowsMultiple = Boolean(poll.allows_multiple)
+        if (root.appController && typeof root.appController.evaluatePollSelection === "function") {
+            return root.appController.evaluatePollSelection(minC, maxC, allowsMultiple, selectedPollOptionIds.length)
+        }
+        const effMin = Math.max(1, minC)
+        const effMax = allowsMultiple ? maxC : 1
+        const ok = selectedPollOptionIds.length >= effMin && (effMax === 0 || selectedPollOptionIds.length <= effMax)
+        let hintKind = "exact_one"
+        if (!allowsMultiple || effMax === 1) hintKind = "exact_one"
+        else if (effMax === 0) hintKind = "at_least"
+        else if (effMax === effMin) hintKind = "exact_count"
+        else hintKind = "range"
+        return { canSubmit: ok, effectiveMin: effMin, effectiveMax: effMax, hintKind: hintKind }
+    }
+
     function togglePollOption(optId) {
         if (!poll || poll.status === "closed") return
         const idStr = String(optId)
-        const allowsMultiple = Boolean(poll.allows_multiple)
-        const maxChoices = (poll.max_choices !== undefined && Number(poll.max_choices) > 0)
-                           ? Number(poll.max_choices) : (allowsMultiple ? 999 : 1)
+        const effMax = pollEval.effectiveMax
         const cur = selectedPollOptionIds.slice()
         const idx = cur.indexOf(idStr)
         if (idx >= 0) {
@@ -75,37 +94,32 @@ Rectangle {
             selectedPollOptionIds = cur
             return
         }
-        if (!allowsMultiple || maxChoices === 1) {
+        if (effMax === 1) {
             selectedPollOptionIds = [idStr]
             return
         }
-        if (cur.length >= maxChoices) {
+        if (effMax > 0 && cur.length >= effMax) {
             return
         }
         cur.push(idStr)
         selectedPollOptionIds = cur
     }
 
-    readonly property bool pollCanSubmit: {
-        if (!poll || poll.status === "closed" || pollSubmitting) return false
-        const minChoices = (poll.min_choices !== undefined && Number(poll.min_choices) > 0) ? Number(poll.min_choices) : 1
-        const allowsMultiple = Boolean(poll.allows_multiple)
-        const maxChoices = (poll.max_choices !== undefined && Number(poll.max_choices) > 0)
-                           ? Number(poll.max_choices) : (allowsMultiple ? 999 : 1)
-        const effectiveMax = allowsMultiple ? maxChoices : 1
-        return selectedPollOptionIds.length >= minChoices && selectedPollOptionIds.length <= effectiveMax
-    }
+    readonly property bool pollCanSubmit:
+        Boolean(poll && poll.status !== "closed" && !pollSubmitting && pollEval.canSubmit)
 
     readonly property string pollChoicesHint: {
         if (!poll || poll.status === "closed") return ""
-        const minC = (poll.min_choices !== undefined && Number(poll.min_choices) > 0) ? Number(poll.min_choices) : 1
-        const allowsMultiple = Boolean(poll.allows_multiple)
-        const maxC = (poll.max_choices !== undefined && Number(poll.max_choices) > 0)
-                     ? Number(poll.max_choices) : (allowsMultiple ? 0 : 1)
-        if (!allowsMultiple || maxC === 1) return qsTr("Choose 1")
-        if (maxC > minC) return qsTr("Choose %1–%2").arg(minC).arg(maxC)
-        if (maxC === minC) return qsTr("Choose %1").arg(minC)
-        return qsTr("Choose at least %1").arg(minC)
+        if (pollEval.hintKind === "exact_one") return ClarityStrings.spacesPollChooseOne
+        if (pollEval.hintKind === "exact_count") {
+            return ClarityStrings.format(ClarityStrings.spacesPollChooseExact, { count: pollEval.effectiveMin })
+        }
+        if (pollEval.hintKind === "range") {
+            return ClarityStrings.format(ClarityStrings.spacesPollChooseRange, {
+                min: pollEval.effectiveMin, max: pollEval.effectiveMax
+            })
+        }
+        return ClarityStrings.format(ClarityStrings.spacesPollChooseAtLeast, { min: pollEval.effectiveMin })
     }
 
     function docIconForType(docType) {
@@ -114,12 +128,14 @@ Rectangle {
         if (docType === "office_sheet") return ClarityIcons.docOfficeSheet
         if (docType === "office_slides") return ClarityIcons.docOfficeSlides
         if (docType === "office_drawing") return ClarityIcons.docOfficeDrawing
+        if (docType === "pdf") return ClarityIcons.composerFile
         return ClarityIcons.docMemo
     }
 
     function docActionLabelForType(docType) {
         if (docType === "whiteboard") return ClarityStrings.feedOpenWhiteboard
         if (docType === "memo") return ClarityStrings.feedOpenMemo
+        if (docType === "pdf") return ClarityStrings.pdfOpenDocument
         return ClarityStrings.officeOpenDocument
     }
 
@@ -130,6 +146,7 @@ Rectangle {
         if (docType === "office_sheet") return ClarityStrings.officeTypeSheet
         if (docType === "office_slides") return ClarityStrings.officeTypeSlides
         if (docType === "office_drawing") return ClarityStrings.officeTypeDrawing
+        if (docType === "pdf") return ClarityStrings.pdfKindLabel
         return ClarityStrings.officeTypeText
     }
 
@@ -429,14 +446,17 @@ Rectangle {
                                     }
                                 }
 
-                                Text {
+                                ClarityLinkText {
                                     Layout.fillWidth: true
-                                    textFormat: Text.PlainText
-                                    text: displayBodyPlain.length > 0 ? displayBodyPlain : bodyPlain
+                                    plainText: displayBodyPlain.length > 0 ? displayBodyPlain : bodyPlain
                                     color: ClarityTokens.textPrimary
                                     font.pixelSize: ClarityTokens.fontSize_body
-                                    wrapMode: Text.Wrap
                                     lineHeight: 1.4
+                                    onLinkClicked: (url) => {
+                                        if (root.appController && typeof root.appController.openLink === "function") {
+                                            root.appController.openLink(url)
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -688,26 +708,33 @@ Rectangle {
                         wrapMode: Text.Wrap
                     }
 
-                    Text {
+                    ClarityLinkText {
                         visible: Boolean(root.post && root.post.tagline && String(root.post.tagline).length > 0)
                         Layout.fillWidth: true
-                        textFormat: Text.PlainText
-                        text: (root.post && root.post.tagline) ? String(root.post.tagline) : ""
+                        plainText: (root.post && root.post.tagline) ? String(root.post.tagline) : ""
                         color: ClarityTokens.textSecondary
                         font.pixelSize: ClarityTokens.fontSize_body
-                        wrapMode: Text.Wrap
                         lineHeight: 1.4
+                        onLinkClicked: (url) => {
+                            if (root.appController && typeof root.appController.openLink === "function") {
+                                root.appController.openLink(url)
+                            }
+                        }
                     }
 
-                    Text {
+                    ClarityLinkText {
+                        objectName: "spacePostDescriptionText"
                         visible: Boolean(root.post && root.post.description && String(root.post.description).length > 0)
                         Layout.fillWidth: true
-                        textFormat: Text.PlainText
-                        text: (root.post && root.post.description) ? String(root.post.description) : ""
+                        plainText: (root.post && root.post.description) ? String(root.post.description) : ""
                         color: ClarityTokens.textPrimary
                         font.pixelSize: ClarityTokens.fontSize_body
-                        wrapMode: Text.Wrap
                         lineHeight: 1.5
+                        onLinkClicked: (url) => {
+                            if (root.appController && typeof root.appController.openLink === "function") {
+                                root.appController.openLink(url)
+                            }
+                        }
                     }
 
                     // ---- TYPED CARD 1: POLL (enforces min_choices/max_choices/allows_multiple + explicit Submit!) ----
@@ -838,9 +865,10 @@ Rectangle {
                                     text: {
                                         if (!root.poll) return ""
                                         if (root.poll.status === "closed") return ClarityStrings.spacesPollClosed
-                                        const votesTxt = ClarityStrings.format(ClarityStrings.spacesPollVotesCount, {
-                                            count: root.poll.total_votes !== undefined ? Number(root.poll.total_votes) : 0
-                                        })
+                                        const voteCount = root.poll.total_votes !== undefined ? Number(root.poll.total_votes) : 0
+                                        const votesTxt = voteCount === 1
+                                                         ? ClarityStrings.spacesPollVotesOne
+                                                         : ClarityStrings.format(ClarityStrings.spacesPollVotesMany, { count: voteCount })
                                         const parts = []
                                         if (root.pollChoicesHint.length > 0) parts.push(root.pollChoicesHint)
                                         if (root.poll.my_votes && root.poll.my_votes.length > 0) {
@@ -902,7 +930,9 @@ Rectangle {
 
                                 Text {
                                     textFormat: Text.PlainText
-                                    text: ClarityStrings.format(ClarityStrings.spacesResponsesCount, { count: root.responseCount })
+                                    text: root.responseCount === 1
+                                          ? ClarityStrings.spacesResponsesOne
+                                          : ClarityStrings.format(ClarityStrings.spacesResponsesMany, { count: root.responseCount })
                                     color: ClarityTokens.textSecondary
                                     font.pixelSize: ClarityTokens.fontSize_caption
                                 }
@@ -1078,12 +1108,13 @@ Rectangle {
                             }
 
                             ClarityButton {
+                                objectName: "spaceLinkOpenBtn"
                                 variant: "secondary"
                                 implicitHeight: 32
                                 iconSource: ClarityIcons.messageExternalLink
                                 text: ClarityStrings.spacesOpenInBrowser
                                 onClicked: if (root.appController && root.linkInfo && root.linkInfo.url) {
-                                    root.appController.openExternalUrl(String(root.linkInfo.url))
+                                    root.appController.openLink(String(root.linkInfo.url))
                                 }
                             }
                         }

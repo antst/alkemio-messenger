@@ -475,7 +475,12 @@ void MockAlkemioBackend::seedDemoData() {
             .browserUrl = QStringLiteral("https://alkem.io/community-energy-grid"),
             .targetSpaceId = QStringLiteral("space-energy"),
             .targetRequestId = QStringLiteral("req-energy-invite"),
-            .requestAvailableEvents = QStringList{QStringLiteral("ACCEPT"), QStringLiteral("REJECT")},
+            .hasInvitationAction = true,
+            .invitationRequestId = QStringLiteral("req-energy-invite"),
+            .invitationSpaceId = QStringLiteral("space-energy"),
+            .invitationAcceptEvent = QStringLiteral("ACCEPT"),
+            .invitationRejectEvent = QStringLiteral("REJECT"),
+            .briefingSection = QStringLiteral("needs_you"),
         },
         AlkemioNotificationItemDto{
             .id = QStringLiteral("notif-4"),
@@ -1467,8 +1472,46 @@ void MockAlkemioBackend::seedDemoData() {
         {QStringLiteral("can"), QVariantMap{{QStringLiteral("read"), true}}},
     };
 
+    const QVariantMap postPdfDoc{
+        {QStringLiteral("id"), QStringLiteral("post-coastal-pdf")},
+        {QStringLiteral("space_id"), QStringLiteral("space-coastal")},
+        {QStringLiteral("space_title"), QStringLiteral("Coastal Resilience")},
+        {QStringLiteral("stage_id"), QStringLiteral("stage-coastal-2")},
+        {QStringLiteral("stage_name"), QStringLiteral("Evaluate submissions")},
+        {QStringLiteral("handle"), QStringLiteral("coastal-adaptation-grant-brief")},
+        {QStringLiteral("title"), QStringLiteral("Coastal Adaptation Grant Brief.pdf")},
+        {QStringLiteral("tagline"), QStringLiteral("Municipal co-funding terms, eligibility checklist, and Q3 schedule.")},
+        {QStringLiteral("description"),
+         QStringLiteral("Read the full PDF brief natively in-app and post grant questions in Discussion. Reference portal: https://alkem.io/coastal/documents/doc-pdf-brief")},
+        {QStringLiteral("sort_order"), 5},
+        {QStringLiteral("status"), QStringLiteral("published")},
+        {QStringLiteral("content_kind"), QStringLiteral("document")},
+        {QStringLiteral("response_count"), 0},
+        {QStringLiteral("comments_enabled"), true},
+        {QStringLiteral("author"), actorSofia},
+        {QStringLiteral("created_at_ms"), now - 16 * hr},
+        {QStringLiteral("updated_at_ms"), now - 2 * hr},
+        {QStringLiteral("document"),
+         QVariantMap{
+             {QStringLiteral("id"), QStringLiteral("doc-pdf-brief")},
+             {QStringLiteral("doc_type"), QStringLiteral("pdf")},
+             {QStringLiteral("title"), QStringLiteral("Coastal Adaptation Grant Brief.pdf")},
+             {QStringLiteral("url"), QStringLiteral("https://alkem.io/coastal/documents/doc-pdf-brief")},
+         }},
+        {QStringLiteral("room"),
+         QVariantMap{
+             {QStringLiteral("id"), QStringLiteral("room-doc-pdf-brief")},
+             {QStringLiteral("kind"), QStringLiteral("comments")},
+             {QStringLiteral("message_count"), 2},
+             {QStringLiteral("last_message_at_ms"), now - 18 * min},
+             {QStringLiteral("can_create_message"), true},
+             {QStringLiteral("can_react"), true},
+         }},
+        {QStringLiteral("can"), QVariantMap{{QStringLiteral("read"), true}, {QStringLiteral("comment"), true}}},
+    };
+
     m_spacePosts.insert(QStringLiteral("space-coastal"),
-                        QVariantList{postPoll, postCallout, postBudgetOffice, postMemoDoc, postBoardDoc, postEvent, postLink});
+                        QVariantList{postPoll, postCallout, postBudgetOffice, postMemoDoc, postBoardDoc, postPdfDoc, postEvent, postLink});
     m_spacePosts.insert(QStringLiteral("space-mobility"), QVariantList{postBoardDoc});
     m_spacePosts.insert(QStringLiteral("space-coastal-harbor"), QVariantList{postLink});
     m_spacePosts.insert(QStringLiteral("space-energy"), QVariantList{});
@@ -1704,6 +1747,35 @@ void MockAlkemioBackend::seedDemoData() {
                 .bodyPlain = QStringLiteral("Confirmed — volunteer harbor guild maintenance agreement attached."),
                 .sendState = SendState::Sent,
                 .isReadByPeer = true,
+            },
+        });
+
+    m_timelines.insert(
+        QStringLiteral("room-doc-pdf-brief"),
+        QVector<TimelineItemDto>{
+            TimelineItemDto{
+                .id = QStringLiteral("msg-pdf-1"),
+                .roomId = QStringLiteral("room-doc-pdf-brief"),
+                .senderId = QStringLiteral("actor-sofia"),
+                .senderName = QStringLiteral("Sofia Morales"),
+                .senderAvatarMonogram = QStringLiteral("SM"),
+                .senderAvatarColorIndex = 4,
+                .isSelf = false,
+                .timestampMs = now - 50 * min,
+                .bodyPlain = QStringLiteral("Section 2 on Page 2 covers the 40% municipal matching ceiling. Compare with https://alkem.io/coastal/documents/doc-office-budget before Friday."),
+                .sendState = SendState::Sent,
+            },
+            TimelineItemDto{
+                .id = QStringLiteral("msg-pdf-2"),
+                .roomId = QStringLiteral("room-doc-pdf-brief"),
+                .senderId = QStringLiteral("actor-maya"),
+                .senderName = QStringLiteral("Maya Lin"),
+                .senderAvatarMonogram = QStringLiteral("ML"),
+                .senderAvatarColorIndex = 1,
+                .isSelf = false,
+                .timestampMs = now - 18 * min,
+                .bodyPlain = QStringLiteral("Confirmed — Rotterdam South and Zeeland Delta both meet the eligibility threshold on Page 1."),
+                .sendState = SendState::Sent,
             },
         });
 
@@ -4885,8 +4957,18 @@ void MockAlkemioBackend::respondToMembershipRequest(
             }
         }
     }
-    // Keep `targetRequestId` intact on stored notifications (matching real `server-go`!),
-    // so restart/reload verification via `getSpaceDetail` proves settled-invite detection.
+    // Mirror Rust `viewer.pendingInvitations`: once answered on the server, `hasInvitationAction` clears
+    // while `targetRequestId` remains on the historical notification record.
+    for (auto &n : m_alkemioNotifications) {
+        if (n.invitationRequestId == requestId || n.targetRequestId == requestId) {
+            n.hasInvitationAction = false;
+            n.invitationRequestId.clear();
+            n.invitationSpaceId.clear();
+            n.invitationAcceptEvent.clear();
+            n.invitationRejectEvent.clear();
+            n.briefingSection = n.isRead ? QStringLiteral("earlier") : QStringLiteral("moved");
+        }
+    }
     cb(BackendResult<Unit>::ok(Unit{}));
 }
 
@@ -5041,8 +5123,362 @@ void MockAlkemioBackend::seedActivityStillOpenItemForDemo() {
         .browserUrl = QStringLiteral("https://alkem.io/coastal/harbor-pilot/invitations"),
         .targetSpaceId = QStringLiteral("space-coastal-harbor"),
         .targetRequestId = QStringLiteral("req-harbor-still-open"),
-        .requestAvailableEvents = {QStringLiteral("ACCEPT"), QStringLiteral("REJECT")},
+        .hasInvitationAction = true,
+        .invitationRequestId = QStringLiteral("req-harbor-still-open"),
+        .invitationSpaceId = QStringLiteral("space-coastal-harbor"),
+        .invitationAcceptEvent = QStringLiteral("ACCEPT"),
+        .invitationRejectEvent = QStringLiteral("REJECT"),
+        .briefingSection = QStringLiteral("still_open"),
     });
+}
+
+void MockAlkemioBackend::seedActivityOfficeAndPdfForDemo() {
+    const qint64 now = QDateTime::currentMSecsSinceEpoch();
+    auto hasId = [this](const QString &id) {
+        for (const auto &n : m_alkemioNotifications) {
+            if (n.id == id) return true;
+        }
+        return false;
+    };
+    if (!hasId(QStringLiteral("notif-office-budget"))) {
+        m_alkemioNotifications.append(AlkemioNotificationItemDto{
+            .id = QStringLiteral("notif-office-budget"),
+            .category = QStringLiteral("Document"),
+            .kind = QStringLiteral("mention"),
+            .title = QStringLiteral("Liam Patel · Q3 Pilot Budget.ods"),
+            .body = QStringLiteral("Updated municipal matching formulas in row 14 — please review before Friday."),
+            .actorName = QStringLiteral("Liam Patel"),
+            .actorAvatarMonogram = QStringLiteral("LP"),
+            .actorAvatarColorIndex = 2,
+            .isRead = false,
+            .createdAtMs = now - 12LL * 60'000,
+            .browserUrl = QStringLiteral("https://alkem.io/coastal/documents/q3-pilot-budget"),
+            .hasDocumentTarget = true,
+            .documentId = QStringLiteral("doc-office-budget"),
+            .documentKind = QStringLiteral("office_sheet"),
+            .documentTitle = QStringLiteral("Q3 Pilot Budget.ods"),
+            .documentUrl = QStringLiteral("https://alkem.io/coastal/documents/q3-pilot-budget"),
+            .documentDiscussionRoomId = QStringLiteral("room-doc-office-budget"),
+            .targetSpaceId = QStringLiteral("space-coastal"),
+            .briefingSection = QStringLiteral("needs_you"),
+        });
+    }
+    if (!hasId(QStringLiteral("notif-pdf-brief"))) {
+        m_alkemioNotifications.append(AlkemioNotificationItemDto{
+            .id = QStringLiteral("notif-pdf-brief"),
+            .category = QStringLiteral("Document"),
+            .kind = QStringLiteral("post_published"),
+            .title = QStringLiteral("Sofia Morales · Coastal Adaptation Grant Brief.pdf"),
+            .body = QStringLiteral("Uploaded the final Q3 municipal matching terms PDF for pilot districts."),
+            .actorName = QStringLiteral("Sofia Morales"),
+            .actorAvatarMonogram = QStringLiteral("SM"),
+            .actorAvatarColorIndex = 4,
+            .isRead = false,
+            .createdAtMs = now - 28LL * 60'000,
+            .browserUrl = QStringLiteral("https://alkem.io/coastal/documents/doc-pdf-brief"),
+            .hasDocumentTarget = true,
+            .documentId = QStringLiteral("doc-pdf-brief"),
+            .documentKind = QStringLiteral("pdf"),
+            .documentTitle = QStringLiteral("Coastal Adaptation Grant Brief.pdf"),
+            .documentUrl = QStringLiteral("https://alkem.io/coastal/documents/doc-pdf-brief"),
+            .documentDiscussionRoomId = QStringLiteral("room-doc-pdf-brief"),
+            .targetSpaceId = QStringLiteral("space-coastal"),
+            .briefingSection = QStringLiteral("moved"),
+        });
+    }
+}
+
+void MockAlkemioBackend::setRoomInterestSlot(const QString &slot,
+                                             const QString &roomId,
+                                             RoomKind /*kind*/,
+                                             std::function<void(BackendResult<Unit>)> cb) {
+    const QString key = slot.trimmed();
+    if (key.isEmpty()) {
+        cb(BackendResult<Unit>::err(BackendError{ErrorKind::InvalidArgument, QStringLiteral("empty slot"), 0}));
+        return;
+    }
+    const QString nextRoom = roomId.trimmed();
+    const QString prevRoom = m_activeRoomSlots.value(key);
+    if (prevRoom == nextRoom) {
+        cb(BackendResult<Unit>::ok(Unit{}));
+        return;
+    }
+    if (!prevRoom.isEmpty()) {
+        m_activeRoomSlots.remove(key);
+        ++m_totalRoomInterestReleases;
+    }
+    if (!nextRoom.isEmpty()) {
+        m_activeRoomSlots.insert(key, nextRoom);
+        ++m_totalRoomInterestAcquires;
+    }
+    cb(BackendResult<Unit>::ok(Unit{}));
+}
+
+void MockAlkemioBackend::clearAllRoomInterestSlots(std::function<void(BackendResult<Unit>)> cb) {
+    m_totalRoomInterestReleases += static_cast<int>(m_activeRoomSlots.size());
+    m_activeRoomSlots.clear();
+    cb(BackendResult<Unit>::ok(Unit{}));
+}
+
+void MockAlkemioBackend::resolveAlkemioLinkJson(const QString &url,
+                                                std::function<void(BackendResult<QString>)> cb) {
+    if (m_nextError) {
+        auto err = *m_nextError;
+        m_nextError.reset();
+        cb(BackendResult<QString>::err(err));
+        return;
+    }
+    const QString trimmed = url.trimmed();
+    QVariantMap out;
+    if (trimmed.contains(QLatin1String("/chat/room-"))) {
+        const QString roomId = trimmed.mid(trimmed.indexOf(QLatin1String("/chat/")) + 6).section(QLatin1Char('?'), 0, 0);
+        out = QVariantMap{
+            {QStringLiteral("kind"), QStringLiteral("chat")},
+            {QStringLiteral("room_id"), roomId},
+        };
+    } else if (trimmed.contains(QLatin1String("doc-pdf-brief")) || trimmed.endsWith(QLatin1String(".pdf"))) {
+        out = QVariantMap{
+            {QStringLiteral("kind"), QStringLiteral("document")},
+            {QStringLiteral("target"), QVariantMap{
+                {QStringLiteral("id"), QStringLiteral("doc-pdf-brief")},
+                {QStringLiteral("kind"), QStringLiteral("pdf")},
+                {QStringLiteral("title"), QStringLiteral("Coastal Adaptation Grant Brief.pdf")},
+                {QStringLiteral("url"), QStringLiteral("https://alkem.io/coastal/documents/doc-pdf-brief")},
+                {QStringLiteral("discussion_room_id"), QStringLiteral("room-doc-pdf-brief")},
+                {QStringLiteral("can_read"), true},
+                {QStringLiteral("can_edit"), false},
+                {QStringLiteral("content_file_mime"), QStringLiteral("application/pdf")},
+                {QStringLiteral("content_file_size"), 2840},
+            }},
+        };
+    } else if (trimmed.contains(QLatin1String("doc-office-budget")) || trimmed.contains(QLatin1String("q3-pilot-budget"))) {
+        out = QVariantMap{
+            {QStringLiteral("kind"), QStringLiteral("document")},
+            {QStringLiteral("target"), QVariantMap{
+                {QStringLiteral("id"), QStringLiteral("doc-office-budget")},
+                {QStringLiteral("kind"), QStringLiteral("office_sheet")},
+                {QStringLiteral("title"), QStringLiteral("Q3 Pilot Budget.ods")},
+                {QStringLiteral("url"), QStringLiteral("https://alkem.io/coastal/documents/q3-pilot-budget")},
+                {QStringLiteral("discussion_room_id"), QStringLiteral("room-doc-office-budget")},
+                {QStringLiteral("can_read"), true},
+                {QStringLiteral("can_edit"), true},
+            }},
+        };
+    } else if (trimmed.contains(QLatin1String("/collaboration/policy-sprint")) ||
+               trimmed.contains(QLatin1String("doc-memo-policy"))) {
+        out = QVariantMap{
+            {QStringLiteral("kind"), QStringLiteral("document")},
+            {QStringLiteral("target"), QVariantMap{
+                {QStringLiteral("id"), QStringLiteral("doc-memo-policy")},
+                {QStringLiteral("kind"), QStringLiteral("memo")},
+                {QStringLiteral("title"), QStringLiteral("Climate Lab Policy Sprint")},
+                {QStringLiteral("url"), QStringLiteral("https://alkem.io/climate-lab/collaboration/policy-sprint")},
+                {QStringLiteral("discussion_room_id"), QStringLiteral("room-doc-office-budget")},
+                {QStringLiteral("can_read"), true},
+                {QStringLiteral("can_edit"), true},
+            }},
+        };
+    } else if (trimmed.contains(QLatin1String("mobility-map")) || trimmed.contains(QLatin1String("doc-board-mobility"))) {
+        out = QVariantMap{
+            {QStringLiteral("kind"), QStringLiteral("document")},
+            {QStringLiteral("target"), QVariantMap{
+                {QStringLiteral("id"), QStringLiteral("doc-board-mobility")},
+                {QStringLiteral("kind"), QStringLiteral("whiteboard")},
+                {QStringLiteral("title"), QStringLiteral("Circular Mobility System Map")},
+                {QStringLiteral("url"), QStringLiteral("https://alkem.io/circular-cities/collaboration/mobility-map")},
+                {QStringLiteral("can_read"), true},
+                {QStringLiteral("can_edit"), true},
+            }},
+        };
+    } else if (trimmed.contains(QLatin1String("/posts/"))) {
+        out = QVariantMap{
+            {QStringLiteral("kind"), QStringLiteral("post")},
+            {QStringLiteral("space_id"), QStringLiteral("space-coastal")},
+            {QStringLiteral("post_id"), QStringLiteral("post-coastal-callout")},
+            {QStringLiteral("title"), QStringLiteral("Pilot location proposals")},
+            {QStringLiteral("url"), trimmed},
+        };
+    } else if (trimmed == QLatin1String("https://alkem.io/coastal") ||
+               trimmed.startsWith(QLatin1String("https://alkem.io/coastal/"))) {
+        out = QVariantMap{
+            {QStringLiteral("kind"), QStringLiteral("space")},
+            {QStringLiteral("space_id"), QStringLiteral("space-coastal")},
+            {QStringLiteral("title"), QStringLiteral("Coastal Resilience")},
+            {QStringLiteral("url"), trimmed},
+        };
+    } else {
+        out = QVariantMap{
+            {QStringLiteral("kind"), QStringLiteral("external_url")},
+            {QStringLiteral("url"), trimmed},
+        };
+    }
+    cb(BackendResult<QString>::ok(QString::fromUtf8(
+        QJsonDocument(QJsonObject::fromVariantMap(out)).toJson(QJsonDocument::Compact))));
+}
+
+void MockAlkemioBackend::resolveDocumentTargetJson(const QString &documentId,
+                                                   std::function<void(BackendResult<QString>)> cb) {
+    if (m_nextError) {
+        auto err = *m_nextError;
+        m_nextError.reset();
+        cb(BackendResult<QString>::err(err));
+        return;
+    }
+    QVariantMap t;
+    if (documentId == QLatin1String("doc-pdf-brief")) {
+        t = QVariantMap{
+            {QStringLiteral("id"), documentId},
+            {QStringLiteral("kind"), QStringLiteral("pdf")},
+            {QStringLiteral("title"), QStringLiteral("Coastal Adaptation Grant Brief.pdf")},
+            {QStringLiteral("url"), QStringLiteral("https://alkem.io/coastal/documents/doc-pdf-brief")},
+            {QStringLiteral("discussion_room_id"), QStringLiteral("room-doc-pdf-brief")},
+            {QStringLiteral("can_read"), true},
+            {QStringLiteral("can_edit"), false},
+            {QStringLiteral("content_file_mime"), QStringLiteral("application/pdf")},
+        };
+    } else if (documentId == QLatin1String("doc-office-budget") || documentId == QLatin1String("doc-office-readonly")) {
+        t = QVariantMap{
+            {QStringLiteral("id"), documentId},
+            {QStringLiteral("kind"), QStringLiteral("office_sheet")},
+            {QStringLiteral("title"), documentId == QLatin1String("doc-office-readonly")
+                                          ? QStringLiteral("Municipal Grant Cap (Read Only)")
+                                          : QStringLiteral("Q3 Pilot Budget.ods")},
+            {QStringLiteral("url"), documentId == QLatin1String("doc-office-readonly")
+                                        ? QVariant()
+                                        : QVariant(QStringLiteral("https://alkem.io/coastal/documents/q3-pilot-budget"))},
+            {QStringLiteral("discussion_room_id"), QStringLiteral("room-doc-office-budget")},
+            {QStringLiteral("can_read"), true},
+            {QStringLiteral("can_edit"), documentId != QLatin1String("doc-office-readonly")},
+        };
+    } else if (m_documents.contains(documentId)) {
+        const auto &d = m_documents.value(documentId);
+        t = QVariantMap{
+            {QStringLiteral("id"), d.id},
+            {QStringLiteral("kind"), d.kind},
+            {QStringLiteral("title"), d.title},
+            {QStringLiteral("url"), d.url},
+            {QStringLiteral("can_read"), d.can.read},
+            {QStringLiteral("can_edit"), d.can.edit},
+        };
+    } else {
+        cb(BackendResult<QString>::err(
+            BackendError{ErrorKind::NotFound, QStringLiteral("Document not found"), 0}));
+        return;
+    }
+    cb(BackendResult<QString>::ok(QString::fromUtf8(
+        QJsonDocument(QJsonObject::fromVariantMap(t)).toJson(QJsonDocument::Compact))));
+}
+
+namespace {
+
+QByteArray buildSampleTwoPagePdfBytes(const QString &title) {
+    auto escapePdfStr = [](const QString &s) {
+        QByteArray raw = s.toLatin1();
+        raw.replace("\\", "\\\\");
+        raw.replace("(", "\\(");
+        raw.replace(")", "\\)");
+        return raw;
+    };
+    const QByteArray t = escapePdfStr(title);
+    const QByteArray stream1 =
+        "0.043 0.447 0.522 rg\n"
+        "54 756 487 4 re f\n"
+        "0.10 0.12 0.14 rg\n"
+        "BT /F1 20 Tf 54 720 Td (" + t + ") Tj ET\n"
+        "0.35 0.39 0.44 rg\n"
+        "BT /F1 11 Tf 54 696 Td (Coastal Resilience Hub  -  Q3 Municipal Adaptation Grant Brief  (Page 1 of 2)) Tj ET\n"
+        "0.12 0.14 0.16 rg\n"
+        "BT /F1 13 Tf 54 656 Td (1. Executive Summary) Tj ET\n"
+        "BT /F1 11 Tf 54 636 Td (Three harbor districts passed initial engineering feasibility for Q3 pilot funding:) Tj ET\n"
+        "BT /F1 11 Tf 70 616 Td (- Rotterdam South: Modular floating breakwater, EUR 40,000 cap, 1.2 km quay protection.) Tj ET\n"
+        "BT /F1 11 Tf 70 598 Td (- Zeeland Delta: 14 hectares intertidal saltmarsh buffer, 45% storm-wave attenuation.) Tj ET\n"
+        "BT /F1 11 Tf 70 580 Td (- North Pier: Low-power LoRaWAN surge-sensor telemetry network across 18 buoys.) Tj ET\n"
+        "0.94 0.97 0.98 rg\n"
+        "54 470 487 86 re f\n"
+        "0.043 0.447 0.522 rg\n"
+        "54 470 4 86 re f\n"
+        "0.12 0.14 0.16 rg\n"
+        "BT /F1 11 Tf 70 534 Td (Eligibility Gate: Municipal matching contribution >= 40% confirmed in writing.) Tj ET\n"
+        "BT /F1 11 Tf 70 514 Td (Contingency Reserve: Minimum 12% retained across all funded pilot sites.) Tj ET\n"
+        "BT /F1 11 Tf 70 494 Td (Submission Window: Closes Friday 16:00 UTC in Coastal Resilience Space.) Tj ET\n";
+
+    const QByteArray stream2 =
+        "0.043 0.447 0.522 rg\n"
+        "54 756 487 4 re f\n"
+        "0.10 0.12 0.14 rg\n"
+        "BT /F1 18 Tf 54 720 Td (2. Municipal Matching Schedule  (Page 2 of 2)) Tj ET\n"
+        "0.35 0.39 0.44 rg\n"
+        "BT /F1 11 Tf 54 694 Td (Approved budget milestones and verification checkpoints for Q3 disbursement.) Tj ET\n"
+        "0.12 0.14 0.16 rg\n"
+        "BT /F1 11 Tf 54 654 Td (Milestone M1 (Week 2): Site baseline survey & environmental permit verification.) Tj ET\n"
+        "BT /F1 11 Tf 54 634 Td (Milestone M2 (Week 6): Pilot hardware installation & harbor guild maintenance sign-off.) Tj ET\n"
+        "BT /F1 11 Tf 54 614 Td (Milestone M3 (Week 12): Open telemetry data published under EUPL-1.2 license.) Tj ET\n";
+
+    QByteArray pdf = "%PDF-1.4\n";
+    QVector<int> offsets;
+    auto addObj = [&](int num, const QByteArray &body) {
+        offsets.append(pdf.size());
+        pdf.append(QByteArray::number(num) + " 0 obj\n" + body + "\nendobj\n");
+    };
+    addObj(1, "<< /Type /Catalog /Pages 2 0 R >>");
+    addObj(2, "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>");
+    addObj(3, "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Resources << /Font << /F1 5 0 R >> >> /Contents 6 0 R >>");
+    addObj(4, "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Resources << /Font << /F1 5 0 R >> >> /Contents 7 0 R >>");
+    addObj(5, "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>");
+    addObj(6, "<< /Length " + QByteArray::number(stream1.size()) + " >>\nstream\n" + stream1 + "endstream");
+    addObj(7, "<< /Length " + QByteArray::number(stream2.size()) + " >>\nstream\n" + stream2 + "endstream");
+
+    const int xrefPos = pdf.size();
+    pdf.append("xref\n0 " + QByteArray::number(offsets.size() + 1) + "\n");
+    pdf.append("0000000000 65535 f \n");
+    for (int off : offsets) {
+        pdf.append(QByteArray::number(off).rightJustified(10, '0') + " 00000 n \n");
+    }
+    pdf.append("trailer\n<< /Size " + QByteArray::number(offsets.size() + 1) + " /Root 1 0 R >>\nstartxref\n");
+    pdf.append(QByteArray::number(xrefPos) + "\n%%EOF\n");
+    return pdf;
+}
+
+} // namespace
+
+void MockAlkemioBackend::fetchDocumentPdfJson(const QString &documentId,
+                                              std::function<void(BackendResult<QString>)> cb) {
+    if (m_nextError) {
+        auto err = *m_nextError;
+        m_nextError.reset();
+        cb(BackendResult<QString>::err(err));
+        return;
+    }
+    ++m_pdfFetchCallCount;
+    const QString title = (documentId == QLatin1String("doc-pdf-nourl"))
+                              ? QStringLiteral("Private Grant Annex.pdf")
+                              : QStringLiteral("Coastal Adaptation Grant Brief.pdf");
+    const QString filename = (documentId == QLatin1String("doc-pdf-nourl"))
+                                 ? QStringLiteral("private-grant-annex.pdf")
+                                 : QStringLiteral("coastal-adaptation-grant-brief.pdf");
+    const QByteArray bytes = buildSampleTwoPagePdfBytes(title);
+    const QString path = m_mockPdfTempDir.isValid()
+                             ? m_mockPdfTempDir.filePath(filename)
+                             : QString();
+    if (!path.isEmpty()) {
+        QFile f(path);
+        if (f.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+            f.write(bytes);
+        }
+    }
+    const QVariantMap dto{
+        {QStringLiteral("document_id"), documentId},
+        {QStringLiteral("title"), title},
+        {QStringLiteral("local_path"), path},
+        {QStringLiteral("filename"), filename},
+        {QStringLiteral("size_bytes"), static_cast<qulonglong>(bytes.size())},
+        {QStringLiteral("url"), documentId == QLatin1String("doc-pdf-nourl")
+                                    ? QVariant()
+                                    : QVariant(QStringLiteral("https://alkem.io/coastal/documents/%1").arg(documentId))},
+        {QStringLiteral("discussion_room_id"), QStringLiteral("room-doc-pdf-brief")},
+    };
+    cb(BackendResult<QString>::ok(QString::fromUtf8(
+        QJsonDocument(QJsonObject::fromVariantMap(dto)).toJson(QJsonDocument::Compact))));
 }
 
 void MockAlkemioBackend::seedExtraPostsForPaginationTest(const QString &spaceId, int extraCount) {

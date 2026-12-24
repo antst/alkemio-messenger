@@ -448,6 +448,30 @@ NotificationSound mapSound(cb::CppNotificationSound s) {
     return NotificationSound::None;
 }
 
+QString mapDocumentKind(cb::CppDocumentKind k) {
+    switch (k) {
+    case cb::CppDocumentKind::Memo: return QStringLiteral("memo");
+    case cb::CppDocumentKind::Whiteboard: return QStringLiteral("whiteboard");
+    case cb::CppDocumentKind::OfficeText: return QStringLiteral("office_text");
+    case cb::CppDocumentKind::OfficeSheet: return QStringLiteral("office_sheet");
+    case cb::CppDocumentKind::OfficeSlides: return QStringLiteral("office_slides");
+    case cb::CppDocumentKind::OfficeDrawing: return QStringLiteral("office_drawing");
+    case cb::CppDocumentKind::Pdf: return QStringLiteral("pdf");
+    case cb::CppDocumentKind::Other: return QStringLiteral("other");
+    }
+    return QStringLiteral("other");
+}
+
+QString mapBriefingSection(cb::CppActivityBriefingSection s) {
+    switch (s) {
+    case cb::CppActivityBriefingSection::NeedsYou: return QStringLiteral("needs_you");
+    case cb::CppActivityBriefingSection::Moved: return QStringLiteral("moved");
+    case cb::CppActivityBriefingSection::StillOpen: return QStringLiteral("still_open");
+    case cb::CppActivityBriefingSection::Earlier: return QStringLiteral("earlier");
+    }
+    return QStringLiteral("earlier");
+}
+
 AlkemioNotificationsPageDto mapNotificationsPage(const cb::CppAlkemioNotificationsPage &page) {
     AlkemioNotificationsPageDto out;
     out.unreadCount = static_cast<int>(page.unread_count);
@@ -455,17 +479,7 @@ AlkemioNotificationsPageDto mapNotificationsPage(const cb::CppAlkemioNotificatio
     out.hasNextPage = page.has_next_page;
     out.items.reserve(static_cast<qsizetype>(page.items.size()));
     for (const auto &it : page.items) {
-        QString docKind;
-        if (it.has_document_target) {
-            switch (it.document_kind) {
-            case cb::CppDocumentKind::Memo:
-                docKind = QStringLiteral("memo");
-                break;
-            case cb::CppDocumentKind::Whiteboard:
-                docKind = QStringLiteral("whiteboard");
-                break;
-            }
-        }
+        const QString docKind = it.has_document_target ? mapDocumentKind(it.document_kind) : QString();
         out.items.append(AlkemioNotificationItemDto{
             .id = toQString(it.id),
             .category = toQString(it.category),
@@ -484,11 +498,18 @@ AlkemioNotificationsPageDto mapNotificationsPage(const cb::CppAlkemioNotificatio
             .documentKind = docKind,
             .documentTitle = it.has_document_target ? toQString(it.document_title) : QString(),
             .documentUrl = it.has_document_target ? toQString(it.document_url) : QString(),
+            .documentDiscussionRoomId = it.has_document_target ? toQString(it.document_discussion_room_id) : QString(),
             .targetRoomId = toQString(it.target_room_id),
             .targetMessageId = toQString(it.target_message_id),
             .targetSpaceId = toQString(it.target_space_id),
             .targetPostId = toQString(it.target_post_id),
             .targetRequestId = toQString(it.target_request_id),
+            .hasInvitationAction = it.has_invitation_action,
+            .invitationRequestId = it.has_invitation_action ? toQString(it.invitation_request_id) : QString(),
+            .invitationSpaceId = it.has_invitation_action ? toQString(it.invitation_space_id) : QString(),
+            .invitationAcceptEvent = it.has_invitation_action ? toQString(it.invitation_accept_event) : QString(),
+            .invitationRejectEvent = it.has_invitation_action ? toQString(it.invitation_reject_event) : QString(),
+            .briefingSection = mapBriefingSection(it.briefing_section),
         });
     }
     return out;
@@ -3171,14 +3192,6 @@ QVector<CallVideoFrameDto> LiveAlkemioBackend::pollCallVideoFrames() {
 
 namespace {
 
-QString mapDocumentKind(cb::CppDocumentKind k) {
-    switch (k) {
-    case cb::CppDocumentKind::Memo: return QStringLiteral("memo");
-    case cb::CppDocumentKind::Whiteboard: return QStringLiteral("whiteboard");
-    }
-    return QStringLiteral("memo");
-}
-
 QString mapCollabPhase(cb::CppCollabPhase p) {
     switch (p) {
     case cb::CppCollabPhase::Connecting: return QStringLiteral("connecting");
@@ -5454,6 +5467,165 @@ void LiveAlkemioBackend::openWopiDocument(
             [cbFn = std::move(cbFn), dto = std::move(dto)]() mutable {
                 cbFn(BackendResult<WopiDocumentSessionDto>::ok(std::move(dto)));
             },
+            Qt::QueuedConnection);
+    });
+}
+
+void LiveAlkemioBackend::setRoomInterestSlot(const QString &slot,
+                                             const QString &roomId,
+                                             RoomKind kind,
+                                             std::function<void(BackendResult<Unit>)> cbFn) {
+    std::shared_ptr<ClientInstance> inst;
+    {
+        QMutexLocker locker(&m_clientMutex);
+        inst = m_client;
+    }
+    if (!inst) {
+        cbFn(BackendResult<Unit>::ok(Unit{}));
+        return;
+    }
+    const cb::CppRoomKind cppKind = toCppRoomKind(kind);
+    QPointer<LiveAlkemioBackend> self(this);
+    m_workerPool.start([self, inst, slot, roomId, cppKind, cbFn = std::move(cbFn)]() mutable {
+        const auto res = inst->client->set_room_interest_slot(
+            slot.toStdString(), roomId.toStdString(), cppKind);
+        if (!self) {
+            return;
+        }
+        if (res.error.has_error) {
+            const auto err = mapError(res.error);
+            QMetaObject::invokeMethod(
+                self, [cbFn = std::move(cbFn), err]() { cbFn(BackendResult<Unit>::err(err)); },
+                Qt::QueuedConnection);
+            return;
+        }
+        QMetaObject::invokeMethod(
+            self, [cbFn = std::move(cbFn)]() { cbFn(BackendResult<Unit>::ok(Unit{})); },
+            Qt::QueuedConnection);
+    });
+}
+
+void LiveAlkemioBackend::clearAllRoomInterestSlots(std::function<void(BackendResult<Unit>)> cbFn) {
+    std::shared_ptr<ClientInstance> inst;
+    {
+        QMutexLocker locker(&m_clientMutex);
+        inst = m_client;
+    }
+    if (!inst) {
+        cbFn(BackendResult<Unit>::ok(Unit{}));
+        return;
+    }
+    QPointer<LiveAlkemioBackend> self(this);
+    m_workerPool.start([self, inst, cbFn = std::move(cbFn)]() mutable {
+        const auto res = inst->client->clear_all_room_interest_slots();
+        if (!self) {
+            return;
+        }
+        if (res.error.has_error) {
+            const auto err = mapError(res.error);
+            QMetaObject::invokeMethod(
+                self, [cbFn = std::move(cbFn), err]() { cbFn(BackendResult<Unit>::err(err)); },
+                Qt::QueuedConnection);
+            return;
+        }
+        QMetaObject::invokeMethod(
+            self, [cbFn = std::move(cbFn)]() { cbFn(BackendResult<Unit>::ok(Unit{})); },
+            Qt::QueuedConnection);
+    });
+}
+
+void LiveAlkemioBackend::resolveAlkemioLinkJson(const QString &url,
+                                                std::function<void(BackendResult<QString>)> cbFn) {
+    std::shared_ptr<ClientInstance> inst;
+    {
+        QMutexLocker locker(&m_clientMutex);
+        inst = m_client;
+    }
+    if (!inst) {
+        cbFn(BackendResult<QString>::err(
+            BackendError{ErrorKind::Unauthenticated, QStringLiteral("not signed in"), 0}));
+        return;
+    }
+    QPointer<LiveAlkemioBackend> self(this);
+    m_workerPool.start([self, inst, url, cbFn = std::move(cbFn)]() mutable {
+        const auto res = inst->client->resolve_alkemio_link_json(url.toStdString());
+        if (!self) {
+            return;
+        }
+        if (res.error.has_error) {
+            const auto err = mapError(res.error);
+            QMetaObject::invokeMethod(
+                self, [cbFn = std::move(cbFn), err]() { cbFn(BackendResult<QString>::err(err)); },
+                Qt::QueuedConnection);
+            return;
+        }
+        const QString json = toQString(res.value);
+        QMetaObject::invokeMethod(
+            self, [cbFn = std::move(cbFn), json]() { cbFn(BackendResult<QString>::ok(json)); },
+            Qt::QueuedConnection);
+    });
+}
+
+void LiveAlkemioBackend::resolveDocumentTargetJson(const QString &documentId,
+                                                   std::function<void(BackendResult<QString>)> cbFn) {
+    std::shared_ptr<ClientInstance> inst;
+    {
+        QMutexLocker locker(&m_clientMutex);
+        inst = m_client;
+    }
+    if (!inst) {
+        cbFn(BackendResult<QString>::err(
+            BackendError{ErrorKind::Unauthenticated, QStringLiteral("not signed in"), 0}));
+        return;
+    }
+    QPointer<LiveAlkemioBackend> self(this);
+    m_workerPool.start([self, inst, documentId, cbFn = std::move(cbFn)]() mutable {
+        const auto res = inst->client->resolve_document_target_json(documentId.toStdString());
+        if (!self) {
+            return;
+        }
+        if (res.error.has_error) {
+            const auto err = mapError(res.error);
+            QMetaObject::invokeMethod(
+                self, [cbFn = std::move(cbFn), err]() { cbFn(BackendResult<QString>::err(err)); },
+                Qt::QueuedConnection);
+            return;
+        }
+        const QString json = toQString(res.value);
+        QMetaObject::invokeMethod(
+            self, [cbFn = std::move(cbFn), json]() { cbFn(BackendResult<QString>::ok(json)); },
+            Qt::QueuedConnection);
+    });
+}
+
+void LiveAlkemioBackend::fetchDocumentPdfJson(const QString &documentId,
+                                              std::function<void(BackendResult<QString>)> cbFn) {
+    std::shared_ptr<ClientInstance> inst;
+    {
+        QMutexLocker locker(&m_clientMutex);
+        inst = m_client;
+    }
+    if (!inst) {
+        cbFn(BackendResult<QString>::err(
+            BackendError{ErrorKind::Unauthenticated, QStringLiteral("not signed in"), 0}));
+        return;
+    }
+    QPointer<LiveAlkemioBackend> self(this);
+    m_workerPool.start([self, inst, documentId, cbFn = std::move(cbFn)]() mutable {
+        const auto res = inst->client->fetch_document_pdf_json(documentId.toStdString());
+        if (!self) {
+            return;
+        }
+        if (res.error.has_error) {
+            const auto err = mapError(res.error);
+            QMetaObject::invokeMethod(
+                self, [cbFn = std::move(cbFn), err]() { cbFn(BackendResult<QString>::err(err)); },
+                Qt::QueuedConnection);
+            return;
+        }
+        const QString json = toQString(res.value);
+        QMetaObject::invokeMethod(
+            self, [cbFn = std::move(cbFn), json]() { cbFn(BackendResult<QString>::ok(json)); },
             Qt::QueuedConnection);
     });
 }

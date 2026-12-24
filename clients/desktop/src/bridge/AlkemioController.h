@@ -12,6 +12,7 @@
 #include "bridge/TimelineModel.h"
 #include "bridge/WhiteboardDocumentController.h"
 #include "bridge/WopiDocumentController.h"
+#include "bridge/PdfDocumentController.h"
 #include "bridge/DocumentDiscussionController.h"
 #include "calls/CallVideoSurface.h"
 #include "calls/LocalCameraCapture.h"
@@ -504,7 +505,13 @@ public:
     Q_INVOKABLE void openDocument(const QString &documentId,
                                   const QString &documentKind = QStringLiteral("memo"),
                                   const QString &title = QString(),
-                                  const QString &browserUrl = QString());
+                                  const QString &browserUrl = QString(),
+                                  const QString &discussionRoomId = QString());
+    Q_INVOKABLE void openLink(const QString &url);
+    Q_INVOKABLE QVariantMap evaluatePollSelection(int minChoices,
+                                                  int maxChoices,
+                                                  bool allowsMultiple,
+                                                  int selectedCount) const;
     Q_INVOKABLE QObject *documentController(const QString &documentId) const;
     Q_INVOKABLE QString documentKind(const QString &documentId) const;
     Q_INVOKABLE QString documentDiscussionRoomId(const QString &documentId) const;
@@ -558,7 +565,7 @@ public:
     bool spacesLoading() const { return m_spacesLoading; }
     TimelineModel *spaceUpdatesTimeline() { return &m_spaceUpdatesTimeline; }
     QString spaceUpdatesRoomId() const { return m_spaceUpdatesRoomId; }
-    bool spaceUpdatesConnected() const { return m_spaceUpdatesLease.leaseId != 0; }
+    bool spaceUpdatesConnected() const { return m_spaceUpdatesSlotActive; }
     TimelineModel *spaceDiscussionTimeline() { return &m_spaceDiscussionTimeline; }
     QString spaceDiscussionRoomId() const { return m_spaceDiscussionRoomId; }
     QString spaceDiscussionTitle() const { return m_spaceDiscussionTitle; }
@@ -604,6 +611,10 @@ public:
                                       const QString &title = QString(),
                                       const QString &webUrl = QString(),
                                       const QString &discussionRoomId = QString());
+    Q_INVOKABLE void openPdfDocument(const QString &documentId,
+                                     const QString &title = QString(),
+                                     const QString &webUrl = QString(),
+                                     const QString &discussionRoomId = QString());
     Q_INVOKABLE void openSpaceDiscussion(const QString &roomId,
                                          const QString &title,
                                          const QString &roomKind = QStringLiteral("comments"));
@@ -630,6 +641,7 @@ public:
     Q_INVOKABLE void loadMorePostResponses();
     Q_INVOKABLE void loadMoreSpaceMembers();
     Q_INVOKABLE void seedActivityStillOpenForDemo();
+    Q_INVOKABLE void seedActivityOfficeAndPdfForDemo();
 
 signals:
     void authStateChanged();
@@ -711,13 +723,7 @@ private:
 
     void syncLiveCallSnapshot();
 
-    // WP-M7 internal helpers
-    struct RoomInterestSlot {
-        quint64 leaseId = 0;
-        quint64 gen = 0;
-        QString roomId;
-        RoomKind kind = RoomKind::Comments;
-    };
+    // WP-M7 internal helpers (RoomInterest slots delegated directly to Rust `set_room_interest_slot`)
     void loadCachedSpaces();
     void rebuildPinnedSpaces();
     void refreshContinueWorking();
@@ -730,16 +736,12 @@ private:
     void loadSpaceLensState(const QString &spaceId);
     void persistSpaceLensState(std::optional<qint64> welcomedAtMs = std::nullopt);
     void rebindDiscussionForActiveResponse();
-    bool isSpaceKnownActiveMember(const QString &spaceId) const;
-    void settleInvitationsForKnownMemberSpaces();
-    void verifyOpenInvitationsAfterFeedLoad();
     void recordRecentWork(const QString &objectId,
                           const QString &kind,
                           const QString &title,
                           const QString &spaceId,
                           const QString &spaceTitle);
-    void acquireSlotInterest(RoomInterestSlot &slot, const QString &roomId, RoomKind kind);
-    void releaseSlotInterest(RoomInterestSlot &slot);
+    void setNamedRoomInterestSlot(const QString &slot, const QString &roomId, RoomKind kind);
     void syncSpaceUpdatesInterest();
     void releaseAllRoomInterests();
     void resetSpacesState();
@@ -872,6 +874,7 @@ private:
     QHash<QString, MemoDocumentController *> m_documentControllers;
     QHash<QString, WhiteboardDocumentController *> m_whiteboardControllers;
     QHash<QString, WopiDocumentController *> m_wopiControllers;
+    QHash<QString, PdfDocumentController *> m_pdfControllers;
     QHash<QString, QString> m_documentDiscussionRoomIds;
     QHash<QString, DocumentDiscussionController *> m_documentDiscussionControllers;
 
@@ -917,7 +920,7 @@ private:
 
     TimelineModel m_spaceUpdatesTimeline;
     QString m_spaceUpdatesRoomId;
-    RoomInterestSlot m_spaceUpdatesLease;
+    bool m_spaceUpdatesSlotActive = false;
 
     TimelineModel m_spaceDiscussionTimeline;
     QString m_spaceDiscussionRoomId;
@@ -928,7 +931,7 @@ private:
     QString m_spaceDiscussionContextEndToken;
     QString m_spaceDiscussionDraftPrefill;
     bool m_spaceDiscussionShowingContextSlice = false;
-    RoomInterestSlot m_spaceDiscussionLease;
+    bool m_spaceDiscussionSlotActive = false;
 
     QVariantMap m_returnTarget;
 };

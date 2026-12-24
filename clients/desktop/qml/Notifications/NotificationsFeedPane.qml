@@ -22,7 +22,7 @@ Rectangle {
         filterChipsFlick.contentX = Math.max(0, Math.min(maxX, filterChipsFlick.contentX + step))
     }
 
-    function targetGlyphIcon(notificationId, hasDoc, docKind, browserUrl) {
+    function targetGlyphIcon(notificationId, hasDoc, docKind, browserUrl, targetSpaceId) {
         if (appController && typeof appController.notificationTargetType === "function") {
             const t = appController.notificationTargetType(notificationId)
             if (t === "memo") return ClarityIcons.docMemo
@@ -31,8 +31,13 @@ Rectangle {
             if (t === "office_slides") return ClarityIcons.docOfficeSlides
             if (t === "office_drawing") return ClarityIcons.docOfficeDrawing
             if (t === "office_text") return ClarityIcons.docOfficeText
+            if (t === "pdf") return ClarityIcons.composerFile
             if (t === "chat") return ClarityIcons.navChats
-            if (t === "browser") return ClarityIcons.messageExternalLink
+            if (t === "browser") {
+                // In-app Space notifications open natively in Spaces Lens — never show an external-link arrow!
+                if (targetSpaceId && String(targetSpaceId).length > 0) return ClarityIcons.navSpaces
+                return ClarityIcons.messageExternalLink
+            }
             return ""
         }
         if (hasDoc) {
@@ -41,8 +46,10 @@ Rectangle {
             if (docKind === "office_slides") return ClarityIcons.docOfficeSlides
             if (docKind === "office_drawing") return ClarityIcons.docOfficeDrawing
             if (docKind === "office_text") return ClarityIcons.docOfficeText
+            if (docKind === "pdf") return ClarityIcons.composerFile
             return ClarityIcons.docMemo
         }
+        if (targetSpaceId && String(targetSpaceId).length > 0) return ClarityIcons.navSpaces
         return browserUrl && browserUrl.length > 0 ? ClarityIcons.messageExternalLink : ""
     }
 
@@ -234,12 +241,31 @@ Rectangle {
                     property var selectedIds: []
                     property bool submitting: false
 
+                    readonly property var pollEval: {
+                        if (!pollObj || pollObj.status === "closed") {
+                            return { canSubmit: false, effectiveMin: 1, effectiveMax: 1, hintKind: "exact_one" }
+                        }
+                        const minC = pollObj.min_choices !== undefined ? Number(pollObj.min_choices) : 1
+                        const maxC = pollObj.max_choices !== undefined ? Number(pollObj.max_choices) : 0
+                        const allowsMulti = Boolean(pollObj.allows_multiple)
+                        if (root.appController && typeof root.appController.evaluatePollSelection === "function") {
+                            return root.appController.evaluatePollSelection(minC, maxC, allowsMulti, selectedIds.length)
+                        }
+                        const effMin = Math.max(1, minC)
+                        const effMax = allowsMulti ? maxC : 1
+                        const ok = selectedIds.length >= effMin && (effMax === 0 || selectedIds.length <= effMax)
+                        let hintKind = "exact_one"
+                        if (!allowsMulti || effMax === 1) hintKind = "exact_one"
+                        else if (effMax === 0) hintKind = "at_least"
+                        else if (effMax === effMin) hintKind = "exact_count"
+                        else hintKind = "range"
+                        return { canSubmit: ok, effectiveMin: effMin, effectiveMax: effMax, hintKind: hintKind }
+                    }
+
                     function toggleOption(oid) {
                         if (!pollObj || pollObj.status === "closed") return
                         const idStr = String(oid)
-                        const allowsMulti = Boolean(pollObj.allows_multiple)
-                        const maxC = (pollObj.max_choices !== undefined && Number(pollObj.max_choices) > 0)
-                                     ? Number(pollObj.max_choices) : (allowsMulti ? 999 : 1)
+                        const effMax = pollEval.effectiveMax
                         const next = selectedIds.slice()
                         const idx = next.indexOf(idStr)
                         if (idx >= 0) {
@@ -247,35 +273,30 @@ Rectangle {
                             selectedIds = next
                             return
                         }
-                        if (!allowsMulti || maxC === 1) {
+                        if (effMax === 1) {
                             selectedIds = [idStr]
                             return
                         }
-                        if (next.length >= maxC) return
+                        if (effMax > 0 && next.length >= effMax) return
                         next.push(idStr)
                         selectedIds = next
                     }
 
-                    readonly property bool canSubmit: {
-                        if (!pollObj || pollObj.status === "closed" || submitting) return false
-                        const minC = (pollObj.min_choices !== undefined && Number(pollObj.min_choices) > 0) ? Number(pollObj.min_choices) : 1
-                        const allowsMulti = Boolean(pollObj.allows_multiple)
-                        const maxC = (pollObj.max_choices !== undefined && Number(pollObj.max_choices) > 0)
-                                     ? Number(pollObj.max_choices) : (allowsMulti ? 999 : 1)
-                        const effMax = allowsMulti ? maxC : 1
-                        return selectedIds.length >= minC && selectedIds.length <= effMax
-                    }
+                    readonly property bool canSubmit:
+                        Boolean(pollObj && pollObj.status !== "closed" && !submitting && pollEval.canSubmit)
 
                     readonly property string pollChoicesHint: {
                         if (!pollObj || pollObj.status === "closed") return ""
-                        const minC = (pollObj.min_choices !== undefined && Number(pollObj.min_choices) > 0) ? Number(pollObj.min_choices) : 1
-                        const allowsMulti = Boolean(pollObj.allows_multiple)
-                        const maxC = (pollObj.max_choices !== undefined && Number(pollObj.max_choices) > 0)
-                                     ? Number(pollObj.max_choices) : (allowsMulti ? 0 : 1)
-                        if (!allowsMulti || maxC === 1) return qsTr("Choose 1")
-                        if (maxC > minC) return qsTr("Choose %1–%2").arg(minC).arg(maxC)
-                        if (maxC === minC) return qsTr("Choose %1").arg(minC)
-                        return qsTr("Choose at least %1").arg(minC)
+                        if (pollEval.hintKind === "exact_one") return ClarityStrings.spacesPollChooseOne
+                        if (pollEval.hintKind === "exact_count") {
+                            return ClarityStrings.format(ClarityStrings.spacesPollChooseExact, { count: pollEval.effectiveMin })
+                        }
+                        if (pollEval.hintKind === "range") {
+                            return ClarityStrings.format(ClarityStrings.spacesPollChooseRange, {
+                                min: pollEval.effectiveMin, max: pollEval.effectiveMax
+                            })
+                        }
+                        return ClarityStrings.format(ClarityStrings.spacesPollChooseAtLeast, { min: pollEval.effectiveMin })
                     }
 
                     Connections {
@@ -441,36 +462,22 @@ Rectangle {
                     readonly property string nid: modelData && modelData.notificationId ? String(modelData.notificationId) : ""
                     readonly property bool isSelected: entryType === "item" && root.selectedNotificationId === nid
                     readonly property bool isRead: Boolean(modelData && modelData.isRead)
-                    readonly property string reqId: modelData && modelData.targetRequestId ? String(modelData.targetRequestId) : ""
-                    readonly property string targetSpaceId: modelData && modelData.targetSpaceId ? String(modelData.targetSpaceId) : ""
-                    readonly property bool isSpaceInvitation: {
-                        if (!modelData) return false
-                        if (modelData.isActionableSpaceInvitation !== undefined) {
-                            return Boolean(modelData.isActionableSpaceInvitation)
-                        }
-                        if (reqId.length === 0 || targetSpaceId.length === 0) return false
-                        const kindLower = modelData.kind ? String(modelData.kind).toLowerCase() : ""
-                        return kindLower === "invitation_received" || kindLower === "vc_invited"
-                    }
-                    readonly property var reqEvents: (modelData && modelData.requestAvailableEvents) ? modelData.requestAvailableEvents : []
-                    readonly property string acceptVerb: {
-                        for (let i = 0; i < reqEvents.length; ++i) {
-                            const ev = String(reqEvents[i])
-                            if (ev.toLowerCase().indexOf("accept") >= 0) return ev
-                        }
-                        return "ACCEPT"
-                    }
-                    readonly property string declineVerb: {
-                        for (let i = 0; i < reqEvents.length; ++i) {
-                            const ev = String(reqEvents[i])
-                            if (ev.toLowerCase().indexOf("reject") >= 0 || ev.toLowerCase().indexOf("cancel") >= 0) return ev
-                        }
-                        return "REJECT"
-                    }
+                    readonly property string reqId: (modelData && modelData.invitationRequestId && String(modelData.invitationRequestId).length > 0)
+                                                    ? String(modelData.invitationRequestId)
+                                                    : ((modelData && modelData.targetRequestId) ? String(modelData.targetRequestId) : "")
+                    readonly property string targetSpaceId: (modelData && modelData.invitationSpaceId && String(modelData.invitationSpaceId).length > 0)
+                                                            ? String(modelData.invitationSpaceId)
+                                                            : ((modelData && modelData.targetSpaceId) ? String(modelData.targetSpaceId) : "")
+                    readonly property bool isSpaceInvitation: Boolean(modelData && modelData.hasInvitationAction)
+                    readonly property string acceptVerb: (modelData && modelData.invitationAcceptEvent && String(modelData.invitationAcceptEvent).length > 0)
+                                                         ? String(modelData.invitationAcceptEvent) : "ACCEPT"
+                    readonly property string declineVerb: (modelData && modelData.invitationRejectEvent && String(modelData.invitationRejectEvent).length > 0)
+                                                          ? String(modelData.invitationRejectEvent) : "REJECT"
                     readonly property string trailingIcon: entryType === "item"
                         ? root.targetGlyphIcon(nid, Boolean(modelData.hasDocumentTarget),
                                                modelData.documentKind ? String(modelData.documentKind) : "",
-                                               modelData.browserUrl ? String(modelData.browserUrl) : "")
+                                               modelData.browserUrl ? String(modelData.browserUrl) : "",
+                                               targetSpaceId)
                         : ""
 
                     width: ListView.view.width

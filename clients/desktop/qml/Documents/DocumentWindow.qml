@@ -563,6 +563,11 @@ Window {
                 onCloseRequested: function() {
                     if (root.docDiscussion) root.docDiscussion.visible = false
                 }
+                onLinkClicked: (url) => {
+                    if (root.appController && typeof root.appController.openLink === "function") {
+                        root.appController.openLink(url)
+                    }
+                }
             }
         }
     }

@@ -297,6 +297,11 @@ Window {
                 onCloseRequested: function() {
                     if (root.wopi) root.wopi.discussionVisible = false
                 }
+                onLinkClicked: (url) => {
+                    if (root.appController && typeof root.appController.openLink === "function") {
+                        root.appController.openLink(url)
+                    }
+                }
             }
         }
     }

@@ -510,7 +510,7 @@ Rectangle {
                                             cornerRadius: ClarityTokens.radius_r6
                                             iconSource: ClarityIcons.messageExternalLink
                                             accessibleLabel: ClarityStrings.feedOpenInBrowser
-                                            onClicked: if (root.appController) root.appController.openExternalUrl(url)
+                                            onClicked: if (root.appController) root.appController.openLink(url)
                                         }
 
                                         ClarityButton {
@@ -532,7 +532,7 @@ Rectangle {
                                     z: -1
                                     hoverEnabled: true
                                     cursorShape: Qt.PointingHandCursor
-                                    onClicked: if (root.appController) root.appController.openExternalUrl(url)
+                                    onClicked: if (root.appController) root.appController.openLink(url)
                                 }
                             }
                         }
@@ -857,7 +857,7 @@ Rectangle {
                                     MouseArea {
                                         anchors.fill: parent
                                         cursorShape: Qt.PointingHandCursor
-                                        onClicked: if (root.appController) root.appController.openExternalUrl(modelData.uri)
+                                        onClicked: if (root.appController) root.appController.openLink(modelData.uri)
                                     }
                                 }
                             }

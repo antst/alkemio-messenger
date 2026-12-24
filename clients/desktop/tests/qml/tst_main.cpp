@@ -2,6 +2,7 @@
 #include "bridge/AlkemioController.h"
 #include "bridge/LucideIconProvider.h"
 #include "bridge/MockAlkemioBackend.h"
+#include "bridge/PdfPageImageProvider.h"
 #include "platform/PlatformShim.h"
 
 #include <QGuiApplication>
@@ -243,6 +244,8 @@ public slots:
                                  new StubMediaProvider());
         engine->addImageProvider(QStringLiteral("alkemio-call-frame"),
                                  new StubMediaProvider());
+        engine->addImageProvider(QStringLiteral("alkemio-pdf"),
+                                 new alkemio::bridge::PdfPageImageProvider());
         if (!m_gapFillHarness) {
             m_gapFillHarness = std::make_unique<GapFillTimelineHarness>();
         }

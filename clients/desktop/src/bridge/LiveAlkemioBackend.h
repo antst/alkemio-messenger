@@ -259,6 +259,17 @@ public:
                              std::function<void(BackendResult<quint64>)> cb) override;
     void releaseRoomInterest(quint64 leaseId,
                              std::function<void(BackendResult<Unit>)> cb) override;
+    void setRoomInterestSlot(const QString &slot,
+                             const QString &roomId,
+                             RoomKind kind,
+                             std::function<void(BackendResult<Unit>)> cb) override;
+    void clearAllRoomInterestSlots(std::function<void(BackendResult<Unit>)> cb) override;
+    void resolveAlkemioLinkJson(const QString &url,
+                                std::function<void(BackendResult<QString>)> cb) override;
+    void resolveDocumentTargetJson(const QString &documentId,
+                                   std::function<void(BackendResult<QString>)> cb) override;
+    void fetchDocumentPdfJson(const QString &documentId,
+                              std::function<void(BackendResult<QString>)> cb) override;
     void fetchRoomMessageContext(const QString &roomId,
                                  const QString &eventId,
                                  int limit,

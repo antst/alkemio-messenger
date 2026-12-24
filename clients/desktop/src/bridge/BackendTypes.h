@@ -321,15 +321,63 @@ struct AlkemioNotificationItemDto {
     QString browserUrl;
     bool hasDocumentTarget = false;
     QString documentId;
-    QString documentKind; // "memo" | "whiteboard" | "office_text" | "office_sheet" | "office_slides" | "office_drawing"
+    QString documentKind; // "memo" | "whiteboard" | "office_text" | "office_sheet" | "office_slides" | "office_drawing" | "pdf" | "other"
     QString documentTitle;
     QString documentUrl;
+    QString documentDiscussionRoomId;
     QString targetRoomId;
     QString targetMessageId;
     QString targetSpaceId;
     QString targetPostId;
     QString targetRequestId;
-    QStringList requestAvailableEvents;
+    bool hasInvitationAction = false;
+    QString invitationRequestId;
+    QString invitationSpaceId;
+    QString invitationAcceptEvent;
+    QString invitationRejectEvent;
+    QString briefingSection; // "needs_you" | "moved" | "still_open" | "earlier"
+};
+
+struct PollSelectionEvaluationDto {
+    bool canSubmit = false;
+    std::uint32_t effectiveMin = 1;
+    std::uint32_t effectiveMax = 1;
+    QString hintKind = QStringLiteral("exact_one"); // "exact_one" | "exact_count" | "range" | "at_least"
+};
+
+struct CachedPdfDocumentDto {
+    QString documentId;
+    QString title;
+    QString localPath;
+    QString filename;
+    std::uint64_t sizeBytes = 0;
+    QString url;
+    QString discussionRoomId;
+};
+
+struct ResolvedDocumentTargetDto {
+    QString id;
+    QString kind; // "memo" | "whiteboard" | "office_text" | "office_sheet" | "office_slides" | "office_drawing" | "pdf" | "other"
+    QString title;
+    QString url;
+    QString previewUrl;
+    QString context;
+    QString discussionRoomId;
+    bool canRead = false;
+    bool canEdit = false;
+    QString contentFileUrl;
+    QString contentFileMime;
+    std::uint64_t contentFileSize = 0;
+};
+
+struct AlkemioLinkTargetDto {
+    QString kind; // "chat" | "document" | "post" | "space" | "external_url"
+    QString roomId;
+    QString spaceId;
+    QString postId;
+    QString title;
+    QString url;
+    ResolvedDocumentTargetDto documentTarget;
 };
 
 struct WopiDocumentSessionDto {
