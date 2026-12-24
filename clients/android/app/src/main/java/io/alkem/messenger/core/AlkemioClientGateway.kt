@@ -26,6 +26,7 @@ import uniffi.alkemio_ffi.FfiBoardSession
 import uniffi.alkemio_ffi.FfiChatFilter
 import uniffi.alkemio_ffi.FfiChatFolder
 import uniffi.alkemio_ffi.FfiChatFolderSummary
+import uniffi.alkemio_ffi.FfiContinueWorkingItem
 import uniffi.alkemio_ffi.FfiDocumentEventListener
 import uniffi.alkemio_ffi.FfiDocumentInfo
 import uniffi.alkemio_ffi.FfiEngineConfig
@@ -37,11 +38,16 @@ import uniffi.alkemio_ffi.FfiMemoSession
 import uniffi.alkemio_ffi.FfiMentionSpan
 import uniffi.alkemio_ffi.FfiMessageReader
 import uniffi.alkemio_ffi.FfiOutboxReceipt
+import uniffi.alkemio_ffi.FfiPostItem
+import uniffi.alkemio_ffi.FfiPostOrder
+import uniffi.alkemio_ffi.FfiPostPage
 import uniffi.alkemio_ffi.FfiPresenceState
 import uniffi.alkemio_ffi.FfiPushTransport
 import uniffi.alkemio_ffi.FfiQuickSwitcherItem
 import uniffi.alkemio_ffi.FfiReactionSender
+import uniffi.alkemio_ffi.FfiRoomKind
 import uniffi.alkemio_ffi.FfiRoomMember
+import uniffi.alkemio_ffi.FfiRoomMessageContextPage
 import uniffi.alkemio_ffi.FfiRoomSummary
 import uniffi.alkemio_ffi.FfiSearchResults
 import uniffi.alkemio_ffi.FfiSecureStore
@@ -49,12 +55,18 @@ import uniffi.alkemio_ffi.FfiSendMediaRequest
 import uniffi.alkemio_ffi.FfiSharedContentCounts
 import uniffi.alkemio_ffi.FfiSharedContentItem
 import uniffi.alkemio_ffi.FfiSharedContentKind
+import uniffi.alkemio_ffi.FfiSpaceActivityPage
+import uniffi.alkemio_ffi.FfiSpaceDetail
+import uniffi.alkemio_ffi.FfiSpaceLensState
+import uniffi.alkemio_ffi.FfiSpaceMemberPage
+import uniffi.alkemio_ffi.FfiSpaceSummary
 import uniffi.alkemio_ffi.FfiSubscription
 import uniffi.alkemio_ffi.FfiTimelineItem
 import uniffi.alkemio_ffi.FfiTimelinePage
 import uniffi.alkemio_ffi.FfiUpdateActorProfileInput
 import uniffi.alkemio_ffi.FfiUrlPreview
 import uniffi.alkemio_ffi.FfiUserDirectoryEntry
+import uniffi.alkemio_ffi.FfiWopiDocumentSession
 import uniffi.alkemio_ffi.MemoChanges
 import uniffi.alkemio_ffi.MemoCommand
 import uniffi.alkemio_ffi.MemoSelection
@@ -348,6 +360,64 @@ interface AlkemioClientGateway {
     suspend fun openMemo(id: String, intent: DocumentIntent, identity: CollabIdentity): MemoSessionGateway? = null
     suspend fun openWhiteboard(id: String, intent: DocumentIntent, identity: CollabIdentity): BoardSessionGateway? = null
 
+    // Spaces Lens, RoomInterest, Polls, Comment Context & Collabora WOPI (WP-M7-1)
+    fun cachedSpaces(): List<FfiSpaceSummary> = emptyList()
+    suspend fun listMySpaces(): List<FfiSpaceSummary> = emptyList()
+    suspend fun getSpaceDetail(spaceUuid: String): FfiSpaceDetail? = null
+    suspend fun listSpacePosts(
+        spaceUuid: String,
+        stageUuid: String?,
+        kinds: List<String>?,
+        order: FfiPostOrder,
+        first: UInt,
+        after: String?,
+    ): FfiPostPage = FfiPostPage(items = emptyList(), endCursor = null, hasNextPage = false)
+    suspend fun getPostDetail(postUuid: String): FfiPostItem? = null
+    suspend fun listPostResponses(
+        postUuid: String,
+        mineOnly: Boolean,
+        order: FfiPostOrder,
+        first: UInt,
+        after: String?,
+    ): FfiPostPage = FfiPostPage(items = emptyList(), endCursor = null, hasNextPage = false)
+    suspend fun listSpaceMembers(
+        spaceUuid: String,
+        terms: String?,
+        first: UInt,
+        after: String?,
+    ): FfiSpaceMemberPage = FfiSpaceMemberPage(items = emptyList(), endCursor = null, hasNextPage = false)
+    suspend fun listSpaceActivity(
+        spaceUuid: String?,
+        mineOnly: Boolean,
+        first: UInt,
+        after: String?,
+    ): FfiSpaceActivityPage = FfiSpaceActivityPage(items = emptyList(), endCursor = null, hasNextPage = false)
+    suspend fun listContinueWorking(limit: UInt): List<FfiContinueWorkingItem> = emptyList()
+    fun recordRecentWorkItem(item: FfiContinueWorkingItem) {}
+    fun pinSpace(spaceUuid: String, pinned: Boolean) {}
+    fun getSpaceLensState(spaceUuid: String): FfiSpaceLensState? = null
+    fun setSpaceLensState(state: FfiSpaceLensState) {}
+    suspend fun joinSpace(spaceUuid: String) {}
+    suspend fun respondToMembershipRequest(requestUuid: String, event: String) {}
+    suspend fun votePoll(postUuid: String, optionUuids: List<String>): FfiPostItem {
+        throw UnsupportedOperationException("votePoll not implemented")
+    }
+    suspend fun openWopiDocument(documentUuid: String): FfiWopiDocumentSession {
+        throw UnsupportedOperationException("openWopiDocument not implemented")
+    }
+    suspend fun acquireRoomInterest(roomUuid: String, kind: FfiRoomKind): ULong = 0uL
+    suspend fun releaseRoomInterest(leaseId: ULong) {}
+    suspend fun fetchRoomMessageContext(
+        roomUuid: String,
+        eventUuid: String,
+        limit: UInt,
+    ): FfiRoomMessageContextPage = FfiRoomMessageContextPage(
+        items = emptyList(),
+        targetEventFound = false,
+        startToken = null,
+        endToken = null,
+    )
+
     fun close()
 }
 
@@ -619,6 +689,59 @@ class RealAlkemioClientGateway(
         intent: DocumentIntent,
         identity: CollabIdentity,
     ): BoardSessionGateway = RealBoardSessionGateway(client.openWhiteboardWithIdentity(id, intent, identity))
+
+    override fun cachedSpaces(): List<FfiSpaceSummary> = client.cachedSpaces()
+    override suspend fun listMySpaces(): List<FfiSpaceSummary> = client.listMySpaces()
+    override suspend fun getSpaceDetail(spaceUuid: String): FfiSpaceDetail? = client.getSpaceDetail(spaceUuid)
+    override suspend fun listSpacePosts(
+        spaceUuid: String,
+        stageUuid: String?,
+        kinds: List<String>?,
+        order: FfiPostOrder,
+        first: UInt,
+        after: String?,
+    ): FfiPostPage = client.listSpacePosts(spaceUuid, stageUuid, kinds, order, first, after)
+    override suspend fun getPostDetail(postUuid: String): FfiPostItem? = client.getPostDetail(postUuid)
+    override suspend fun listPostResponses(
+        postUuid: String,
+        mineOnly: Boolean,
+        order: FfiPostOrder,
+        first: UInt,
+        after: String?,
+    ): FfiPostPage = client.listPostResponses(postUuid, mineOnly, order, first, after)
+    override suspend fun listSpaceMembers(
+        spaceUuid: String,
+        terms: String?,
+        first: UInt,
+        after: String?,
+    ): FfiSpaceMemberPage = client.listSpaceMembers(spaceUuid, terms, first, after)
+    override suspend fun listSpaceActivity(
+        spaceUuid: String?,
+        mineOnly: Boolean,
+        first: UInt,
+        after: String?,
+    ): FfiSpaceActivityPage = client.listSpaceActivity(spaceUuid, mineOnly, first, after)
+    override suspend fun listContinueWorking(limit: UInt): List<FfiContinueWorkingItem> =
+        client.listContinueWorking(limit)
+    override fun recordRecentWorkItem(item: FfiContinueWorkingItem) = client.recordRecentWorkItem(item)
+    override fun pinSpace(spaceUuid: String, pinned: Boolean) = client.pinSpace(spaceUuid, pinned)
+    override fun getSpaceLensState(spaceUuid: String): FfiSpaceLensState? = client.getSpaceLensState(spaceUuid)
+    override fun setSpaceLensState(state: FfiSpaceLensState) = client.setSpaceLensState(state)
+    override suspend fun joinSpace(spaceUuid: String) = client.joinSpace(spaceUuid)
+    override suspend fun respondToMembershipRequest(requestUuid: String, event: String) =
+        client.respondToMembershipRequest(requestUuid, event)
+    override suspend fun votePoll(postUuid: String, optionUuids: List<String>): FfiPostItem =
+        client.votePoll(postUuid, optionUuids)
+    override suspend fun openWopiDocument(documentUuid: String): FfiWopiDocumentSession =
+        client.openWopiDocument(documentUuid)
+    override suspend fun acquireRoomInterest(roomUuid: String, kind: FfiRoomKind): ULong =
+        client.acquireRoomInterest(roomUuid, kind)
+    override suspend fun releaseRoomInterest(leaseId: ULong) = client.releaseRoomInterest(leaseId)
+    override suspend fun fetchRoomMessageContext(
+        roomUuid: String,
+        eventUuid: String,
+        limit: UInt,
+    ): FfiRoomMessageContextPage = client.fetchRoomMessageContext(roomUuid, eventUuid, limit)
 
     override fun close() = client.close()
 

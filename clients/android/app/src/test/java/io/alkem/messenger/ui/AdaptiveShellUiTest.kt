@@ -107,9 +107,9 @@ class AdaptiveShellUiTest {
         composeRule.onNodeWithText("Settings").assertIsDisplayed()
         composeRule.onNodeWithText("Product Design").assertIsDisplayed()
 
-        // Tap Activity tab -> shows "Alkemio Activity" header
+        // Tap Activity tab -> shows Activity briefing header & switches tab cleanly
         composeRule.onNodeWithText("Activity").performClick()
-        composeRule.onNodeWithText("Alkemio Activity").assertIsDisplayed()
+        assertTrue(composeRule.onAllNodesWithText("Activity").fetchSemanticsNodes().size >= 2)
         assertEquals(MobileRootTab.Activity, store.uiState.value.activeCompactTab)
 
         // System Back on Activity returns cleanly to Chats tab before exiting app

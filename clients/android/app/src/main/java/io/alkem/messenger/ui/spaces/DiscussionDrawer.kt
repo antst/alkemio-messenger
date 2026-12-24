@@ -1,0 +1,567 @@
+package io.alkem.messenger.ui.spaces
+
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectVerticalDragGestures
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.sizeIn
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.material3.Text
+import androidx.compose.material3.rememberModalBottomSheetState
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontStyle
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import io.alkem.messenger.core.ActiveDiscussionState
+import io.alkem.messenger.design.ClarityAvatar
+import io.alkem.messenger.design.ClarityIcon
+import io.alkem.messenger.design.ClarityIconView
+import io.alkem.messenger.design.ClarityRadius
+import io.alkem.messenger.design.ClaritySpace
+import io.alkem.messenger.design.ClarityStrings
+import io.alkem.messenger.design.ClarityTheme
+import io.alkem.messenger.design.formatMessageTime
+import uniffi.alkemio_ffi.FfiRoomKind
+import uniffi.alkemio_ffi.FfiTimelineItem
+
+private val PHONE_SHEET_HEIGHT_DETENTS = floatArrayOf(0.46f, 0.72f, 0.94f)
+
+/**
+ * 3-step height Phone Discussion bottom sheet (`Peek` / `Half` / `Full`) with matching
+ * `surfaceSidebar` container (zero white handle seam), `imePadding()` + `navigationBarsPadding()`
+ * so the composer is never pushed off-screen and highlighted comments never clip.
+ */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun PhoneDiscussionBottomSheet(
+    discussion: ActiveDiscussionState,
+    mediaPathCache: Map<String, String>,
+    initialDetentIndex: Int = 1,
+    onDismiss: () -> Unit,
+    onComposerTextChanged: (String) -> Unit,
+    onSend: () -> Unit,
+    onToggleReaction: (FfiTimelineItem, String) -> Unit,
+) {
+    val colors = ClarityTheme.colors
+    var detentIndex by remember(discussion.roomId, initialDetentIndex) {
+        mutableIntStateOf(initialDetentIndex.coerceIn(0, PHONE_SHEET_HEIGHT_DETENTS.lastIndex))
+    }
+    val heightFraction = PHONE_SHEET_HEIGHT_DETENTS[detentIndex.coerceIn(0, PHONE_SHEET_HEIGHT_DETENTS.lastIndex)]
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val density = LocalDensity.current
+    val stepThresholdPx = with(density) { 48.dp.toPx() }
+    val dismissThresholdPx = with(density) { 72.dp.toPx() }
+
+    fun stepDetentByDrag(totalDragY: Float) {
+        when {
+            totalDragY < -stepThresholdPx && detentIndex < PHONE_SHEET_HEIGHT_DETENTS.lastIndex -> {
+                detentIndex += 1
+            }
+            totalDragY > stepThresholdPx && detentIndex > 0 -> {
+                detentIndex -= 1
+            }
+            totalDragY > dismissThresholdPx && detentIndex == 0 -> {
+                onDismiss()
+            }
+        }
+    }
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+        containerColor = colors.surfaceSidebar,
+        dragHandle = {
+            // Supports both vertical drag gestures (Peek <-> Half <-> Full, swipe-down from Peek dismisses)
+            // and tap-to-cycle across all 3 sheet heights with zero white handle seam.
+            Box(
+                contentAlignment = Alignment.Center,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(colors.surfaceSidebar)
+                    .sizeIn(minHeight = 48.dp)
+                    .pointerInput(detentIndex) {
+                        var accumulatedY = 0f
+                        detectVerticalDragGestures(
+                            onDragStart = { accumulatedY = 0f },
+                            onVerticalDrag = { _, dragAmount -> accumulatedY += dragAmount },
+                            onDragEnd = { stepDetentByDrag(accumulatedY) },
+                        )
+                    }
+                    .clickable {
+                        detentIndex = (detentIndex + 1) % PHONE_SHEET_HEIGHT_DETENTS.size
+                    }
+                    .semantics { contentDescription = "Resize discussion sheet" },
+            ) {
+                Box(
+                    modifier = Modifier
+                        .width(36.dp)
+                        .height(4.dp)
+                        .clip(CircleShape)
+                        .background(colors.textTertiary.copy(alpha = 0.45f)),
+                )
+            }
+        },
+    ) {
+        DiscussionPanel(
+            discussion = discussion,
+            mediaPathCache = mediaPathCache,
+            showHeader = true,
+            showCloseButton = true,
+            onClose = onDismiss,
+            onComposerTextChanged = onComposerTextChanged,
+            onSend = onSend,
+            onToggleReaction = onToggleReaction,
+            headerDragModifier = Modifier.pointerInput(detentIndex) {
+                var accumulatedY = 0f
+                detectVerticalDragGestures(
+                    onDragStart = { accumulatedY = 0f },
+                    onVerticalDrag = { _, dragAmount -> accumulatedY += dragAmount },
+                    onDragEnd = { stepDetentByDrag(accumulatedY) },
+                )
+            },
+            modifier = Modifier
+                .fillMaxWidth()
+                .fillMaxHeight(heightFraction)
+                .navigationBarsPadding()
+                .imePadding(),
+        )
+    }
+}
+
+/**
+ * Reusable on-demand Discussion surface (Post Comments, Space Updates, Document Discussion,
+ * and Notification `/context` Deep-Link viewer).
+ *
+ * Uses `RoomInterest` lifecycle owned by `AlkemioStore` so leases are strictly released on close.
+ */
+@Composable
+fun DiscussionPanel(
+    discussion: ActiveDiscussionState,
+    mediaPathCache: Map<String, String>,
+    showHeader: Boolean = true,
+    showCloseButton: Boolean = true,
+    onClose: () -> Unit,
+    onComposerTextChanged: (String) -> Unit,
+    onSend: () -> Unit,
+    onToggleReaction: (FfiTimelineItem, String) -> Unit,
+    headerDragModifier: Modifier = Modifier,
+    modifier: Modifier = Modifier,
+) {
+    val colors = ClarityTheme.colors
+    val type = ClarityTheme.typography
+    val listState = rememberLazyListState()
+
+    // Auto-scroll to exact highlighted message when opened from `/context` deep-link
+    LaunchedEffect(discussion.roomId, discussion.highlightedMessageId, discussion.timeline.size) {
+        val targetId = discussion.highlightedMessageId
+        if (!targetId.isNullOrBlank()) {
+            val idx = discussion.timeline.indexOfFirst { it.id == targetId }
+            if (idx >= 0) {
+                listState.scrollToItem(idx)
+            }
+        } else if (discussion.timeline.isNotEmpty()) {
+            listState.scrollToItem(discussion.timeline.lastIndex)
+        }
+    }
+
+    Column(
+        modifier = modifier
+            .fillMaxSize()
+            .background(colors.surfaceSidebar),
+    ) {
+        if (showHeader) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .then(headerDragModifier)
+                    .padding(start = ClaritySpace.s16.dp, end = 6.dp, top = 4.dp, bottom = 4.dp),
+            ) {
+                ClarityIconView(
+                    icon = ClarityIcon.SpacesDiscussion,
+                    size = 18.dp,
+                    tint = colors.accent,
+                )
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = discussion.title,
+                        style = type.rowTitle,
+                        color = colors.textPrimary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Text(
+                        text = when {
+                            discussion.isConnecting -> ClarityStrings.spacesUpdatesConnecting
+                            discussion.kind == FfiRoomKind.UPDATES -> ClarityStrings.spacesScopeUpdates
+                            else -> ClarityStrings.spacesDiscussion
+                        },
+                        style = type.caption,
+                        color = colors.textSecondary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                if (showCloseButton) {
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier
+                            .size(48.dp)
+                            .clip(CircleShape)
+                            .clickable(onClick = onClose)
+                            .semantics { contentDescription = ClarityStrings.inspectorClose },
+                    ) {
+                        ClarityIconView(
+                            icon = ClarityIcon.ActionClose,
+                            size = 16.dp,
+                            tint = colors.textSecondary,
+                        )
+                    }
+                }
+            }
+            HorizontalDivider(color = colors.separator)
+        }
+
+        Box(
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxWidth(),
+        ) {
+            when {
+                discussion.isConnecting && discussion.timeline.isEmpty() -> {
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                        modifier = Modifier.align(Alignment.Center),
+                    ) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(22.dp),
+                            strokeWidth = 2.dp,
+                            color = colors.accent,
+                        )
+                        Text(
+                            text = ClarityStrings.spacesUpdatesConnecting,
+                            style = type.caption,
+                            color = colors.textSecondary,
+                        )
+                    }
+                }
+                !discussion.errorMessage.isNullOrBlank() && discussion.timeline.isEmpty() -> {
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier
+                            .align(Alignment.Center)
+                            .padding(ClaritySpace.s24.dp),
+                    ) {
+                        ClarityIconView(
+                            icon = ClarityIcon.StatusAlert,
+                            size = 22.dp,
+                            tint = colors.warning,
+                        )
+                        Text(
+                            text = discussion.errorMessage,
+                            style = type.secondary,
+                            color = colors.textSecondary,
+                        )
+                    }
+                }
+                discussion.timeline.isEmpty() -> {
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier
+                            .align(Alignment.Center)
+                            .padding(ClaritySpace.s24.dp),
+                    ) {
+                        ClarityIconView(
+                            icon = ClarityIcon.SpacesDiscussion,
+                            size = 24.dp,
+                            tint = colors.textTertiary,
+                        )
+                        Text(
+                            text = if (discussion.kind == FfiRoomKind.UPDATES) {
+                                ClarityStrings.spacesUpdatesEmpty
+                            } else {
+                                ClarityStrings.spacesEmptyList
+                            },
+                            style = type.secondary,
+                            color = colors.textSecondary,
+                        )
+                    }
+                }
+                else -> {
+                    LazyColumn(
+                        state = listState,
+                        contentPadding = PaddingValues(ClaritySpace.s12.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                        modifier = Modifier.fillMaxSize(),
+                    ) {
+                        items(items = discussion.timeline, key = { it.id }) { item ->
+                            DiscussionMessageCard(
+                                item = item,
+                                isHighlighted = item.id == discussion.highlightedMessageId,
+                                canReact = discussion.canReact,
+                                avatarPath = item.senderAvatarMxc?.let { mediaPathCache[it] },
+                                onToggleReaction = { emoji -> onToggleReaction(item, emoji) },
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        if (discussion.canSend) {
+            HorizontalDivider(color = colors.separator)
+            Row(
+                verticalAlignment = Alignment.Bottom,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(colors.surfaceCanvas)
+                    .padding(horizontal = ClaritySpace.s12.dp, vertical = 10.dp),
+            ) {
+                OutlinedTextField(
+                    value = discussion.composerText,
+                    onValueChange = onComposerTextChanged,
+                    placeholder = {
+                        Text(
+                            text = ClarityStrings.spacesComments,
+                            style = type.bodySmall,
+                            color = colors.textTertiary,
+                        )
+                    },
+                    textStyle = type.bodySmall.copy(color = colors.textPrimary),
+                    maxLines = 4,
+                    shape = RoundedCornerShape(ClarityRadius.r10.dp),
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedBorderColor = colors.accent,
+                        unfocusedBorderColor = colors.separator,
+                        focusedContainerColor = colors.surfaceRaised,
+                        unfocusedContainerColor = colors.surfaceRaised,
+                        cursorColor = colors.accent,
+                    ),
+                    modifier = Modifier.weight(1f),
+                )
+                val canSubmit = discussion.composerText.isNotBlank() && !discussion.isSending
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .size(48.dp)
+                        .clip(CircleShape)
+                        .background(if (canSubmit) colors.accent else colors.surfaceRaised)
+                        .border(1.dp, if (canSubmit) colors.accent else colors.separator, CircleShape)
+                        .clickable(enabled = canSubmit, onClick = onSend)
+                        .semantics { contentDescription = ClarityStrings.spacesPollSubmit },
+                ) {
+                    if (discussion.isSending) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(16.dp),
+                            strokeWidth = 2.dp,
+                            color = colors.textOnAccent,
+                        )
+                    } else {
+                        ClarityIconView(
+                            icon = ClarityIcon.ComposerSend,
+                            size = 18.dp,
+                            tint = if (canSubmit) colors.textOnAccent else colors.textTertiary,
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun DiscussionMessageCard(
+    item: FfiTimelineItem,
+    isHighlighted: Boolean,
+    canReact: Boolean,
+    avatarPath: String?,
+    onToggleReaction: (String) -> Unit,
+) {
+    val colors = ClarityTheme.colors
+    val type = ClarityTheme.typography
+    val cardShape = RoundedCornerShape(ClarityRadius.r10.dp)
+
+    Column(
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(cardShape)
+            .background(if (isHighlighted) colors.surfaceSelected else colors.surfaceRaised)
+            .border(
+                width = if (isHighlighted) 1.5.dp else 1.dp,
+                color = if (isHighlighted) colors.accent else colors.separator,
+                shape = cardShape,
+            )
+            .padding(ClaritySpace.s12.dp),
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            ClarityAvatar(
+                monogram = item.senderAvatarMonogram,
+                colorIndex = item.senderAvatarColorIndex,
+                size = 28.dp,
+                localImagePath = avatarPath,
+                presenceBorderColor = if (isHighlighted) colors.surfaceSelected else colors.surfaceRaised,
+            )
+            Text(
+                text = item.senderName ?: ClarityStrings.headerUnknownPerson,
+                style = type.caption.copy(fontWeight = FontWeight.SemiBold),
+                color = colors.textPrimary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
+            )
+            Text(
+                text = formatMessageTime(item.timestampMs),
+                style = type.badge,
+                color = if (isHighlighted) colors.textSecondary else colors.textTertiary,
+            )
+        }
+
+        val lines = item.bodyPlain.lines()
+        val quoteLines = lines.takeWhile { it.trimStart().startsWith(">") }
+        val restBody = lines.drop(quoteLines.size).joinToString("\n").trim()
+
+        if (quoteLines.isNotEmpty()) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(ClarityRadius.r6.dp))
+                    .background(colors.surfaceCanvas)
+                    .padding(horizontal = 10.dp, vertical = 6.dp),
+            ) {
+                Box(
+                    modifier = Modifier
+                        .width(3.dp)
+                        .height(18.dp)
+                        .clip(CircleShape)
+                        .background(colors.accent),
+                )
+                Spacer(Modifier.width(8.dp))
+                Text(
+                    text = quoteLines.joinToString("\n") { it.trimStart().removePrefix(">").trim() },
+                    style = type.caption.copy(fontStyle = FontStyle.Italic),
+                    color = colors.textSecondary,
+                )
+            }
+        }
+
+        if (restBody.isNotEmpty() || quoteLines.isEmpty()) {
+            Text(
+                text = restBody.ifEmpty { item.bodyPlain },
+                style = type.bodySmall,
+                color = colors.textPrimary,
+            )
+        }
+
+        if (item.reactions.isNotEmpty() || canReact) {
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                item.reactions.forEach { reaction ->
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier
+                            .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                            .clickable(enabled = canReact) { onToggleReaction(reaction.key) },
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            modifier = Modifier
+                                .clip(CircleShape)
+                                .background(if (reaction.reactedByMe) colors.surfaceSelected else colors.surfaceCanvas)
+                                .border(
+                                    width = 1.dp,
+                                    color = if (reaction.reactedByMe) colors.accent else colors.separator,
+                                    shape = CircleShape,
+                                )
+                                .padding(horizontal = 9.dp, vertical = 4.dp),
+                        ) {
+                            Text(text = reaction.key, style = type.caption)
+                            Text(
+                                text = reaction.count.toString(),
+                                style = type.badge.copy(fontWeight = FontWeight.SemiBold),
+                                color = if (reaction.reactedByMe) colors.accent else colors.textSecondary,
+                            )
+                        }
+                    }
+                }
+                if (canReact) {
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier
+                            .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                            .clickable { onToggleReaction("👍") }
+                            .semantics { contentDescription = "Add reaction" },
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier
+                                .clip(CircleShape)
+                                .background(colors.surfaceCanvas)
+                                .border(1.dp, colors.separator, CircleShape)
+                                .padding(horizontal = 9.dp, vertical = 5.dp),
+                        ) {
+                            ClarityIconView(
+                                icon = ClarityIcon.MessageReact,
+                                size = 14.dp,
+                                tint = colors.textSecondary,
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

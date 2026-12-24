@@ -79,6 +79,7 @@ import io.alkem.messenger.core.AlkemioUiState
 import io.alkem.messenger.core.InspectorMode
 import io.alkem.messenger.core.MobileRootTab
 import io.alkem.messenger.core.SessionState
+import io.alkem.messenger.core.TabletPrimarySection
 import io.alkem.messenger.design.AlkemioAppMark
 import io.alkem.messenger.design.AlkemioClarityTheme
 import io.alkem.messenger.design.ClarityAvatar
@@ -101,6 +102,7 @@ import io.alkem.messenger.ui.call.CallStageScreen
 import io.alkem.messenger.ui.call.IncomingCallBanner
 import io.alkem.messenger.ui.call.MinimizedCallBubble
 import io.alkem.messenger.ui.chats.ChatListPane
+import io.alkem.messenger.ui.collab.CollaboraOfficeScreen
 import io.alkem.messenger.ui.collab.MemoEditorScreen
 import io.alkem.messenger.ui.collab.WhiteboardViewerScreen
 import io.alkem.messenger.ui.inspector.InspectorPanel
@@ -110,6 +112,10 @@ import io.alkem.messenger.ui.sheets.FolderEditorBottomSheet
 import io.alkem.messenger.ui.sheets.NewChatBottomSheet
 import io.alkem.messenger.ui.sheets.ProfileEditorBottomSheet
 import io.alkem.messenger.ui.sheets.QuickSwitcherDialog
+import io.alkem.messenger.ui.spaces.DiscussionPanel
+import io.alkem.messenger.ui.spaces.PhoneDiscussionBottomSheet
+import io.alkem.messenger.ui.spaces.SpaceLensWorkspace
+import io.alkem.messenger.ui.spaces.SpacesSwitcherScreen
 import io.alkem.messenger.ui.timeline.ForwardMessageBottomSheet
 import io.alkem.messenger.ui.timeline.TimelinePane
 import io.alkem.messenger.ui.timeline.openSafeBrowserUrl
@@ -117,6 +123,7 @@ import uniffi.alkemio_ffi.DocumentKind
 import uniffi.alkemio_ffi.FfiAlkemioNotificationItem
 import uniffi.alkemio_ffi.FfiCallSurfaceMode
 import uniffi.alkemio_ffi.FfiNotificationDocumentTarget
+import uniffi.alkemio_ffi.FfiRoomKind
 
 @Composable
 fun AdaptiveMessengerShell(
@@ -401,6 +408,19 @@ private fun SignedInAdaptiveWorkspace(
         when {
             docTarget != null && (docTarget.kind == DocumentKind.MEMO || docTarget.kind == DocumentKind.WHITEBOARD) ->
                 openDocumentTarget(docTarget)
+            !item.targetRoomId.isNullOrBlank() && !item.targetMessageId.isNullOrBlank() ->
+                store.openNotificationCommentContext(
+                    roomId = item.targetRoomId!!,
+                    messageId = item.targetMessageId!!,
+                    title = item.title,
+                    notificationId = item.id,
+                )
+            !item.targetSpaceId.isNullOrBlank() ->
+                store.openNotificationSpaceTarget(
+                    spaceId = item.targetSpaceId!!,
+                    postId = item.targetPostId,
+                    notificationId = item.id,
+                )
             else -> {
                 val chatRoomId = store.resolveNotificationChatRoomId(item)
                 when {
@@ -415,16 +435,20 @@ private fun SignedInAdaptiveWorkspace(
         if (breakpoint.isCompact) {
             val saveableStateHolder = rememberSaveableStateHolder()
             val isInPushedChat = uiState.activeCompactTab == MobileRootTab.Chats && uiState.selectedRoomId != null
+            val isInPushedSpace = uiState.activeCompactTab == MobileRootTab.Spaces && uiState.activeSpaceLensId != null
             val isInPushedActivityDetail = uiState.activeCompactTab == MobileRootTab.Activity && uiState.selectedNotification != null
 
             BackHandler(
                 enabled = isInPushedChat ||
+                    isInPushedSpace ||
                     isInPushedActivityDetail ||
                     uiState.inspectorMode != InspectorMode.None ||
                     uiState.activeCompactTab != MobileRootTab.Chats,
             ) {
                 when {
                     uiState.inspectorMode != InspectorMode.None -> store.setInspectorMode(InspectorMode.None)
+                    isInPushedSpace && uiState.activeSpacePost != null -> store.closeSpacePost()
+                    isInPushedSpace -> store.clearSpaceLens()
                     isInPushedChat -> store.deselectRoom()
                     isInPushedActivityDetail -> store.clearNotificationSelection()
                     uiState.activeCompactTab != MobileRootTab.Chats -> store.selectCompactTab(MobileRootTab.Chats)
@@ -451,6 +475,7 @@ private fun SignedInAdaptiveWorkspace(
                 Box(modifier = Modifier.weight(1f)) {
                     val stateKey = when {
                         isInPushedChat -> "tab-chats-timeline"
+                        isInPushedSpace -> "tab-spaces-lens"
                         isInPushedActivityDetail -> "tab-activity-detail"
                         else -> "tab-${uiState.activeCompactTab.name}"
                     }
@@ -539,6 +564,77 @@ private fun SignedInAdaptiveWorkspace(
                                     )
                                 }
                             }
+                            MobileRootTab.Spaces -> {
+                                if (isInPushedSpace) {
+                                    SpaceLensWorkspace(
+                                        uiState = uiState,
+                                        isCompact = true,
+                                        onClearLens = { store.clearSpaceLens() },
+                                        onSelectSpaceLens = { store.selectSpaceLens(it) },
+                                        onTogglePinSpace = { store.togglePinSpace(it) },
+                                        onSelectScope = { store.setSpaceScope(it) },
+                                        onSelectStage = { store.selectSpaceStage(it) },
+                                        onOpenOutline = { store.setSpaceOutlineSheetVisible(it) },
+                                        onDismissWelcome = { store.dismissSpaceWelcome() },
+                                        onJoinSpace = { store.joinActiveSpace() },
+                                        onOpenPost = { post, review -> store.openSpacePost(post, review) },
+                                        onClosePost = { store.closeSpacePost() },
+                                        onSetReviewMode = { store.setReviewModeActive(it) },
+                                        onSelectReviewResponse = { store.selectReviewResponse(it) },
+                                        onTogglePollOption = { pid, oid -> store.togglePollOptionDraft(pid, oid) },
+                                        onSubmitPollVote = { store.submitPollVote(it) },
+                                        onOpenDocument = { doc, roomId, title, postUrl ->
+                                            store.openSpaceDocument(
+                                                doc = doc,
+                                                discussionRoomId = roomId,
+                                                discussionTitle = title,
+                                                returnTitle = uiState.activeSpaceSummary?.displayName,
+                                                postBrowserUrl = postUrl,
+                                                isTablet = isTabletDevice,
+                                            )
+                                        },
+                                        onOpenComments = { post ->
+                                            post.room?.let { room ->
+                                                store.openDiscussionRoom(
+                                                    roomId = room.id,
+                                                    kind = room.kind,
+                                                    title = post.title,
+                                                    canSend = room.canCreateMessage,
+                                                    canReact = room.canReact,
+                                                    openPhoneSheet = true,
+                                                    ownerTag = "post",
+                                                )
+                                            }
+                                        },
+                                        onQuoteInDiscussion = { excerpt, post ->
+                                            store.quoteInDiscussion(
+                                                excerpt = excerpt,
+                                                roomId = post.room?.id,
+                                                kind = post.room?.kind ?: FfiRoomKind.COMMENTS,
+                                                title = post.title,
+                                                openPhoneSheet = true,
+                                            )
+                                        },
+                                        onCloseDiscussion = { store.closeDiscussionRoom() },
+                                        onSetPhoneDiscussionSheetVisible = { store.setPhoneDiscussionSheetVisible(it) },
+                                        onDiscussionComposerChanged = { store.updateDiscussionComposerText(it) },
+                                        onSendDiscussionMessage = { store.sendDiscussionMessage() },
+                                        onToggleDiscussionReaction = { item, emoji ->
+                                            store.toggleDiscussionReaction(item, emoji)
+                                        },
+                                    )
+                                } else {
+                                    SpacesSwitcherScreen(
+                                        uiState = uiState,
+                                        onRefresh = { store.loadSpaces(refreshRemote = true) },
+                                        onSelectSpace = { store.selectSpaceLens(it) },
+                                        onTogglePinSpace = { store.togglePinSpace(it) },
+                                        onOpenContinueWorking = { item ->
+                                            store.openContinueWorkingItem(item, isTablet = isTabletDevice)
+                                        },
+                                    )
+                                }
+                            }
                             MobileRootTab.Activity -> {
                                 if (isInPushedActivityDetail) {
                                     ActivityDetailCanvas(
@@ -559,6 +655,20 @@ private fun SignedInAdaptiveWorkspace(
                                         },
                                         onToggleRead = { notifId -> store.toggleNotificationRead(notifId) },
                                         onMarkAllRead = { store.markAllAlkemioNotificationsRead() },
+                                        onRespondInvitation = { reqId, ev, nId ->
+                                            store.respondToMembershipRequest(reqId, ev, nId)
+                                        },
+                                        onTogglePollOption = { pid, oid -> store.togglePollOptionDraft(pid, oid) },
+                                        onSubmitPollVote = { store.submitPollVote(it) },
+                                        onOpenCommentContext = { rId, mId, title, nId ->
+                                            store.openNotificationCommentContext(rId, mId, title, nId)
+                                        },
+                                        onOpenSpaceTarget = { sId, pId, nId ->
+                                            store.openNotificationSpaceTarget(sId, pId, nId)
+                                        },
+                                        onQueueNext = { store.nextActivityQueueItem() },
+                                        onQueueDone = { store.completeCurrentActivityQueueItem() },
+                                        onExitQueue = { store.exitActivityQueue() },
                                     )
                                 } else {
                                     ActivityFeedScreen(
@@ -573,6 +683,12 @@ private fun SignedInAdaptiveWorkspace(
                                         onSelectNotification = { store.selectNotification(it) },
                                         onOpenNotification = { openNotificationTarget(it) },
                                         onMarkAllRead = { store.markAllAlkemioNotificationsRead() },
+                                        onRespondInvitation = { reqId, ev, nId ->
+                                            store.respondToMembershipRequest(reqId, ev, nId)
+                                        },
+                                        onTogglePollOption = { pid, oid -> store.togglePollOptionDraft(pid, oid) },
+                                        onSubmitPollVote = { store.submitPollVote(it) },
+                                        onStartQueue = { store.startActivityQueue() },
                                     )
                                 }
                             }
@@ -592,7 +708,7 @@ private fun SignedInAdaptiveWorkspace(
                     }
                 }
 
-                if (!isInPushedChat && !isInPushedActivityDetail) {
+                if (!isInPushedChat && !isInPushedSpace && !isInPushedActivityDetail) {
                     CompactBottomTabBar(
                         selectedTab = uiState.activeCompactTab,
                         chatsUnreadBadge = uiState.effectiveBadgeCount.toInt(),
@@ -600,6 +716,21 @@ private fun SignedInAdaptiveWorkspace(
                         onSelectTab = { store.selectCompactTab(it) },
                     )
                 }
+            }
+
+            // Phone Notification Comment Context 3-height bottom sheet (`fetchRoomMessageContext`)
+            val notifDiscussion = uiState.activeDiscussion?.takeIf {
+                it.ownerTag == "notification" && uiState.showPhoneDiscussionSheet
+            }
+            if (notifDiscussion != null) {
+                PhoneDiscussionBottomSheet(
+                    discussion = notifDiscussion,
+                    mediaPathCache = uiState.mediaPathCache,
+                    onDismiss = { store.setPhoneDiscussionSheetVisible(false) },
+                    onComposerTextChanged = { store.updateDiscussionComposerText(it) },
+                    onSend = { store.sendDiscussionMessage() },
+                    onToggleReaction = { item, emoji -> store.toggleDiscussionReaction(item, emoji) },
+                )
             }
 
             // Phone Inspector (RoomInfo / Thread / Search) in full-width modal bottom sheet
@@ -738,15 +869,126 @@ private fun SignedInAdaptiveWorkspace(
                     Row(modifier = Modifier.weight(1f).fillMaxWidth()) {
                         TabletNavigationRail(
                             uiState = uiState,
-                            onSelectChats = { store.setTabletActivityFeedVisible(false) },
-                            onSelectActivity = { store.setTabletActivityFeedVisible(true) },
+                            onSelectChats = { store.selectTabletSection(TabletPrimarySection.Chats) },
+                            onSelectSpaces = { store.selectTabletSection(TabletPrimarySection.Spaces) },
+                            onSelectPinnedSpace = { spaceId -> store.selectSpaceLens(spaceId) },
+                            onSelectActivity = { store.selectTabletSection(TabletPrimarySection.Activity) },
                             onOpenSettings = { store.setTabletSettingsVisible(true) },
                             onOpenProfile = { store.setProfileEditorVisible(true) },
                         )
 
                         VerticalDivider(color = colors.separator)
 
-                        if (uiState.showTabletActivityFeed) {
+                        if (uiState.showTabletSpaces) {
+                            Box(
+                                modifier = Modifier
+                                    .width(breakpoint.sidebarWidth(totalWidthDp))
+                                    .fillMaxHeight(),
+                            ) {
+                                SpacesSwitcherScreen(
+                                    uiState = uiState,
+                                    onRefresh = { store.loadSpaces(refreshRemote = true) },
+                                    onSelectSpace = { store.selectSpaceLens(it) },
+                                    onTogglePinSpace = { store.togglePinSpace(it) },
+                                    onOpenContinueWorking = { item ->
+                                        store.openContinueWorkingItem(item, isTablet = isTabletDevice)
+                                    },
+                                )
+                            }
+
+                            VerticalDivider(color = colors.separator)
+
+                            if (uiState.activeSpaceLensId != null) {
+                                SpaceLensWorkspace(
+                                    uiState = uiState,
+                                    isCompact = false,
+                                    onClearLens = { store.clearSpaceLens() },
+                                    onSelectSpaceLens = { store.selectSpaceLens(it) },
+                                    onTogglePinSpace = { store.togglePinSpace(it) },
+                                    onSelectScope = { store.setSpaceScope(it) },
+                                    onSelectStage = { store.selectSpaceStage(it) },
+                                    onOpenOutline = { store.setSpaceOutlineSheetVisible(it) },
+                                    onDismissWelcome = { store.dismissSpaceWelcome() },
+                                    onJoinSpace = { store.joinActiveSpace() },
+                                    onOpenPost = { post, review -> store.openSpacePost(post, review) },
+                                    onClosePost = { store.closeSpacePost() },
+                                    onSetReviewMode = { store.setReviewModeActive(it) },
+                                    onSelectReviewResponse = { store.selectReviewResponse(it) },
+                                    onTogglePollOption = { pid, oid -> store.togglePollOptionDraft(pid, oid) },
+                                    onSubmitPollVote = { store.submitPollVote(it) },
+                                    onOpenDocument = { doc, roomId, title, postUrl ->
+                                        store.openSpaceDocument(
+                                            doc = doc,
+                                            discussionRoomId = roomId,
+                                            discussionTitle = title,
+                                            returnTitle = uiState.activeSpaceSummary?.displayName,
+                                            postBrowserUrl = postUrl,
+                                            isTablet = isTabletDevice,
+                                        )
+                                    },
+                                    onOpenComments = { post ->
+                                        post.room?.let { room ->
+                                            store.openDiscussionRoom(
+                                                roomId = room.id,
+                                                kind = room.kind,
+                                                title = post.title,
+                                                canSend = room.canCreateMessage,
+                                                canReact = room.canReact,
+                                                openPhoneSheet = false,
+                                                ownerTag = "post",
+                                            )
+                                        }
+                                    },
+                                    onQuoteInDiscussion = { excerpt, post ->
+                                        store.quoteInDiscussion(
+                                            excerpt = excerpt,
+                                            roomId = post.room?.id,
+                                            kind = post.room?.kind ?: FfiRoomKind.COMMENTS,
+                                            title = post.title,
+                                            openPhoneSheet = false,
+                                        )
+                                    },
+                                    onCloseDiscussion = { store.closeDiscussionRoom() },
+                                    onSetPhoneDiscussionSheetVisible = { store.setPhoneDiscussionSheetVisible(it) },
+                                    onDiscussionComposerChanged = { store.updateDiscussionComposerText(it) },
+                                    onSendDiscussionMessage = { store.sendDiscussionMessage() },
+                                    onToggleDiscussionReaction = { item, emoji ->
+                                        store.toggleDiscussionReaction(item, emoji)
+                                    },
+                                    modifier = Modifier.weight(1f).fillMaxHeight(),
+                                )
+                            } else {
+                                Box(
+                                    contentAlignment = Alignment.Center,
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .fillMaxHeight()
+                                        .background(colors.surfaceCanvas)
+                                        .padding(ClaritySpace.s24.dp),
+                                ) {
+                                    Column(
+                                        horizontalAlignment = Alignment.CenterHorizontally,
+                                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                                    ) {
+                                        ClarityIconView(
+                                            icon = ClarityIcon.NavSpaces,
+                                            size = 30.dp,
+                                            tint = colors.accent,
+                                        )
+                                        Text(
+                                            text = ClarityStrings.spacesTitle,
+                                            style = ClarityTheme.typography.title,
+                                            color = colors.textPrimary,
+                                        )
+                                        Text(
+                                            text = ClarityStrings.spacesAllMySpaces,
+                                            style = ClarityTheme.typography.secondary,
+                                            color = colors.textSecondary,
+                                        )
+                                    }
+                                }
+                            }
+                        } else if (uiState.showTabletActivityFeed) {
                             // ADR-0016: Activity owns Columns 2 & 3 cleanly — never leaks stale Chat timeline or Inspector.
                             if (isMasterDetailActivity) {
                                 Box(
@@ -766,6 +1008,12 @@ private fun SignedInAdaptiveWorkspace(
                                         onSelectNotification = { store.selectNotification(it) },
                                         onOpenNotification = { openNotificationTarget(it) },
                                         onMarkAllRead = { store.markAllAlkemioNotificationsRead() },
+                                        onRespondInvitation = { reqId, ev, nId ->
+                                            store.respondToMembershipRequest(reqId, ev, nId)
+                                        },
+                                        onTogglePollOption = { pid, oid -> store.togglePollOptionDraft(pid, oid) },
+                                        onSubmitPollVote = { store.submitPollVote(it) },
+                                        onStartQueue = { store.startActivityQueue() },
                                     )
                                 }
 
@@ -789,8 +1037,44 @@ private fun SignedInAdaptiveWorkspace(
                                     },
                                     onToggleRead = { notifId -> store.toggleNotificationRead(notifId) },
                                     onMarkAllRead = { store.markAllAlkemioNotificationsRead() },
+                                    onRespondInvitation = { reqId, ev, nId ->
+                                        store.respondToMembershipRequest(reqId, ev, nId)
+                                    },
+                                    onTogglePollOption = { pid, oid -> store.togglePollOptionDraft(pid, oid) },
+                                    onSubmitPollVote = { store.submitPollVote(it) },
+                                    onOpenCommentContext = { rId, mId, title, nId ->
+                                        store.openNotificationCommentContext(rId, mId, title, nId)
+                                    },
+                                    onOpenSpaceTarget = { sId, pId, nId ->
+                                        store.openNotificationSpaceTarget(sId, pId, nId)
+                                    },
+                                    onQueueNext = { store.nextActivityQueueItem() },
+                                    onQueueDone = { store.completeCurrentActivityQueueItem() },
+                                    onExitQueue = { store.exitActivityQueue() },
                                     modifier = Modifier.weight(1f).fillMaxHeight(),
                                 )
+
+                                val tabletNotifDiscussion = uiState.activeDiscussion?.takeIf {
+                                    it.ownerTag == "notification"
+                                }
+                                if (tabletNotifDiscussion != null) {
+                                    VerticalDivider(color = colors.separator)
+                                    DiscussionPanel(
+                                        discussion = tabletNotifDiscussion,
+                                        mediaPathCache = uiState.mediaPathCache,
+                                        showHeader = true,
+                                        showCloseButton = true,
+                                        onClose = { store.closeDiscussionRoom() },
+                                        onComposerTextChanged = { store.updateDiscussionComposerText(it) },
+                                        onSend = { store.sendDiscussionMessage() },
+                                        onToggleReaction = { item, emoji ->
+                                            store.toggleDiscussionReaction(item, emoji)
+                                        },
+                                        modifier = Modifier
+                                            .width(340.dp)
+                                            .fillMaxHeight(),
+                                    )
+                                }
                             } else {
                                 // Medium (600–839 dp): Full-width Activity list + slide-over detail sheet below
                                 ActivityFeedScreen(
@@ -805,6 +1089,12 @@ private fun SignedInAdaptiveWorkspace(
                                     onSelectNotification = { store.selectNotification(it) },
                                     onOpenNotification = { openNotificationTarget(it) },
                                     onMarkAllRead = { store.markAllAlkemioNotificationsRead() },
+                                    onRespondInvitation = { reqId, ev, nId ->
+                                        store.respondToMembershipRequest(reqId, ev, nId)
+                                    },
+                                    onTogglePollOption = { pid, oid -> store.togglePollOptionDraft(pid, oid) },
+                                    onSubmitPollVote = { store.submitPollVote(it) },
+                                    onStartQueue = { store.startActivityQueue() },
                                     modifier = Modifier.weight(1f).fillMaxHeight(),
                                 )
                             }
@@ -1111,6 +1401,35 @@ private fun SignedInAdaptiveWorkspace(
             }
         }
 
+        // Full-screen Isolated Collabora Office (WOPI) WebView overlay (ADR-0018)
+        val activeWopi = uiState.activeWopiDocument
+        if (activeWopi != null) {
+            BackHandler(enabled = true) {
+                store.closeWopiDocument()
+            }
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(colors.surfaceCanvas)
+                    .statusBarsPadding()
+                    .navigationBarsPadding(),
+            ) {
+                CollaboraOfficeScreen(
+                    wopi = activeWopi,
+                    activeDiscussion = uiState.activeDiscussion?.takeIf { it.ownerTag == "wopi" },
+                    mediaPathCache = uiState.mediaPathCache,
+                    isCompact = breakpoint.isCompact,
+                    isDemoMode = uiState.isDemoMode,
+                    onClose = { store.closeWopiDocument() },
+                    onReload = { store.reloadWopiDocument() },
+                    onToggleDiscussion = { store.toggleWopiDiscussion(isCompact = breakpoint.isCompact) },
+                    onDiscussionComposerChanged = { store.updateDiscussionComposerText(it) },
+                    onSendDiscussionMessage = { store.sendDiscussionMessage() },
+                    onToggleDiscussionReaction = { item, emoji -> store.toggleDiscussionReaction(item, emoji) },
+                )
+            }
+        }
+
         // Full-screen Native Whiteboard Viewer (phone push or tablet demo preview; live tablets use DocumentActivity)
         val activeBoard = uiState.activePhoneBoardId?.let { uiState.openBoards[it] }
         if (activeBoard != null) {
@@ -1291,12 +1610,14 @@ private fun CompactBottomTabBar(
         ) {
             listOf(
                 Triple(MobileRootTab.Chats, ClarityStrings.navChats, ClarityIcon.NavChats),
+                Triple(MobileRootTab.Spaces, ClarityStrings.navSpaces, ClarityIcon.NavSpaces),
                 Triple(MobileRootTab.Activity, ClarityStrings.navActivity, ClarityIcon.NavActivity),
                 Triple(MobileRootTab.Settings, ClarityStrings.navSettings, ClarityIcon.NavSettings),
             ).forEach { (tab, label, icon) ->
                 val isSelected = selectedTab == tab
                 val badge = when (tab) {
                     MobileRootTab.Chats -> chatsUnreadBadge
+                    MobileRootTab.Spaces -> 0
                     MobileRootTab.Activity -> activityUnreadBadge
                     MobileRootTab.Settings -> 0
                 }
@@ -1342,6 +1663,8 @@ private fun CompactBottomTabBar(
 private fun TabletNavigationRail(
     uiState: AlkemioUiState,
     onSelectChats: () -> Unit,
+    onSelectSpaces: () -> Unit,
+    onSelectPinnedSpace: (String) -> Unit,
     onSelectActivity: () -> Unit,
     onOpenSettings: () -> Unit,
     onOpenProfile: () -> Unit,
@@ -1349,7 +1672,7 @@ private fun TabletNavigationRail(
     val colors = ClarityTheme.colors
     Column(
         horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.spacedBy(12.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
         modifier = Modifier
             .width(64.dp)
             .fillMaxHeight()
@@ -1357,23 +1680,67 @@ private fun TabletNavigationRail(
             .padding(vertical = 14.dp),
     ) {
         AlkemioAppMark(size = 34.dp, cornerRadius = 9.dp)
-        Spacer(Modifier.height(6.dp))
+        Spacer(Modifier.height(4.dp))
 
         RailIconButton(
             icon = ClarityIcon.NavChats,
             label = ClarityStrings.navChats,
-            isSelected = !uiState.showTabletActivityFeed,
+            isSelected = uiState.tabletSection == TabletPrimarySection.Chats,
             badgeCount = uiState.effectiveBadgeCount.toInt(),
             onClick = onSelectChats,
         )
 
         RailIconButton(
+            icon = ClarityIcon.NavSpaces,
+            label = ClarityStrings.navSpaces,
+            isSelected = uiState.tabletSection == TabletPrimarySection.Spaces && uiState.activeSpaceLensId == null,
+            badgeCount = 0,
+            onClick = onSelectSpaces,
+        )
+
+        RailIconButton(
             icon = ClarityIcon.NavActivity,
             label = ClarityStrings.navActivity,
-            isSelected = uiState.showTabletActivityFeed,
+            isSelected = uiState.tabletSection == TabletPrimarySection.Activity,
             badgeCount = uiState.alkemioNotificationsUnreadCount.toInt(),
             onClick = onSelectActivity,
         )
+
+        // Pinned Spaces as fast local lens chips on Tablet rail (never subscribes to Matrix rooms)
+        val pinned = uiState.pinnedSpaces
+        if (pinned.isNotEmpty()) {
+            HorizontalDivider(
+                color = colors.separator,
+                modifier = Modifier.width(32.dp).padding(vertical = 2.dp),
+            )
+            pinned.take(5).forEach { space ->
+                val isLensActive = uiState.showTabletSpaces && uiState.activeSpaceLensId == space.id
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .size(48.dp)
+                        .clip(RoundedCornerShape(ClarityRadius.r10.dp))
+                        .background(if (isLensActive) colors.surfaceSelected else Color.Transparent)
+                        .border(
+                            width = if (isLensActive) 1.5.dp else 0.dp,
+                            color = if (isLensActive) colors.accent else Color.Transparent,
+                            shape = RoundedCornerShape(ClarityRadius.r10.dp),
+                        )
+                        .semantics {
+                            contentDescription = space.displayName
+                            selected = isLensActive
+                        }
+                        .clickable { onSelectPinnedSpace(space.id) },
+                ) {
+                    ClarityAvatar(
+                        monogram = space.avatarMonogram,
+                        colorIndex = space.avatarColorIndex,
+                        size = 30.dp,
+                        presenceBorderColor = colors.surfaceRail,
+                    )
+                }
+            }
+        }
 
         Spacer(Modifier.weight(1f))
 

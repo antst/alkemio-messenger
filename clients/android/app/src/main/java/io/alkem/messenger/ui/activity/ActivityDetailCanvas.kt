@@ -15,6 +15,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.sizeIn
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
@@ -48,6 +49,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import io.alkem.messenger.core.AlkemioUiState
 import io.alkem.messenger.design.ClarityAvatar
+import io.alkem.messenger.ui.spaces.PollCardModule
 import io.alkem.messenger.design.ClarityIcon
 import io.alkem.messenger.design.ClarityIconView
 import io.alkem.messenger.design.ClarityLayout
@@ -62,6 +64,7 @@ import java.net.URI
 import uniffi.alkemio_ffi.DocumentKind
 import uniffi.alkemio_ffi.FfiAlkemioNotificationItem
 import uniffi.alkemio_ffi.FfiNotificationDocumentTarget
+import uniffi.alkemio_ffi.FfiPostItem
 
 /**
  * ADR-0016 Activity Detail Canvas:
@@ -80,11 +83,20 @@ fun ActivityDetailCanvas(
     onOpenInBrowser: (url: String, notificationId: String) -> Unit,
     onToggleRead: (String) -> Unit,
     onMarkAllRead: () -> Unit,
+    onRespondInvitation: (requestId: String, event: String, notificationId: String) -> Unit = { _, _, _ -> },
+    onTogglePollOption: (postId: String, optionId: String) -> Unit = { _, _ -> },
+    onSubmitPollVote: (postId: String) -> Unit = {},
+    onOpenCommentContext: (roomId: String, messageId: String, title: String, notificationId: String) -> Unit = { _, _, _, _ -> },
+    onOpenSpaceTarget: (spaceId: String, postId: String?, notificationId: String) -> Unit = { _, _, _ -> },
+    onQueueNext: () -> Unit = {},
+    onQueueDone: () -> Unit = {},
+    onExitQueue: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val colors = ClarityTheme.colors
     val type = ClarityTheme.typography
     val selected = uiState.selectedNotification
+    val queueItems = uiState.activityBriefing.needsYouQueue
 
     Column(
         modifier = modifier
@@ -116,13 +128,75 @@ fun ActivityDetailCanvas(
                     )
                 }
                 Text(
-                    text = "Alkemio Activity",
+                    text = ClarityStrings.navActivity,
                     style = type.rowTitle,
                     color = colors.textPrimary,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f),
                 )
+            }
+            HorizontalDivider(color = colors.separator)
+        }
+
+        if (uiState.activityQueueActive && queueItems.isNotEmpty()) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(colors.surfaceSidebar)
+                    .padding(horizontal = ClaritySpace.s16.dp, vertical = 4.dp),
+            ) {
+                Text(
+                    text = "${ClarityStrings.activityNeedsYou} · ${(uiState.activityQueueIndex + 1).coerceAtMost(queueItems.size)}/${queueItems.size}",
+                    style = type.caption.copy(fontWeight = FontWeight.SemiBold),
+                    color = colors.accent,
+                    modifier = Modifier.weight(1f),
+                )
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                        .clickable(onClick = onQueueDone),
+                ) {
+                    Text(
+                        text = ClarityStrings.activityQueueDone,
+                        style = type.caption.copy(fontWeight = FontWeight.SemiBold),
+                        color = colors.textOnAccent,
+                        modifier = Modifier
+                            .clip(CircleShape)
+                            .background(colors.accent)
+                            .padding(horizontal = 14.dp, vertical = 7.dp),
+                    )
+                }
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                        .clickable(onClick = onQueueNext),
+                ) {
+                    Text(
+                        text = ClarityStrings.activityQueueNext,
+                        style = type.caption.copy(fontWeight = FontWeight.SemiBold),
+                        color = colors.textPrimary,
+                        modifier = Modifier
+                            .clip(CircleShape)
+                            .background(colors.surfaceRaised)
+                            .border(1.dp, colors.separator, CircleShape)
+                            .padding(horizontal = 14.dp, vertical = 7.dp),
+                    )
+                }
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .size(48.dp)
+                        .clip(CircleShape)
+                        .clickable(onClick = onExitQueue)
+                        .semantics { contentDescription = ClarityStrings.inspectorClose },
+                ) {
+                    ClarityIconView(icon = ClarityIcon.ActionClose, size = 15.dp, tint = colors.textSecondary)
+                }
             }
             HorizontalDivider(color = colors.separator)
         }
@@ -146,10 +220,45 @@ fun ActivityDetailCanvas(
                     .verticalScroll(rememberScrollState())
                     .padding(horizontal = ClaritySpace.s20.dp, vertical = ClaritySpace.s24.dp),
             ) {
+                val selectedRequestId = selected.targetRequestId?.takeIf { it.isNotBlank() }
+                val (acceptVerb, rejectVerb) = if (selectedRequestId != null) {
+                    uiState.invitationVerbsFor(selectedRequestId)
+                } else {
+                    "ACCEPT" to "REJECT"
+                }
+                val detailPollPost = selected.targetPostId?.let { uiState.activityPollsByPostId[it] }
+                    ?.takeIf { it.poll != null }
                 ActivityDetailCard(
                     item = selected,
                     chatRoomId = chatRoomId,
                     avatarPath = selected.actorAvatarMxc?.let { uiState.mediaPathCache[it] },
+                    showSpaceInviteActions = uiState.canRespondToSpaceInvitation(selected),
+                    isRespondingInvitation = selectedRequestId != null && selectedRequestId in uiState.respondingRequestIds,
+                    onAcceptInvitation = {
+                        selectedRequestId?.let { reqId ->
+                            onRespondInvitation(reqId, acceptVerb, selected.id)
+                        }
+                    },
+                    onDeclineInvitation = {
+                        selectedRequestId?.let { reqId ->
+                            onRespondInvitation(reqId, rejectVerb, selected.id)
+                        }
+                    },
+                    inlinePollPost = detailPollPost,
+                    inlinePollDraft = detailPollPost?.let { uiState.pollDraftSelections[it.id] },
+                    isSubmittingPoll = detailPollPost?.let { it.id in uiState.submittingPollPostIds } == true,
+                    onTogglePollOption = { optId ->
+                        if (detailPollPost != null) onTogglePollOption(detailPollPost.id, optId)
+                    },
+                    onSubmitPollVote = {
+                        if (detailPollPost != null) onSubmitPollVote(detailPollPost.id)
+                    },
+                    onOpenCommentContext = { roomId, msgId ->
+                        onOpenCommentContext(roomId, msgId, selected.title, selected.id)
+                    },
+                    onOpenSpaceTarget = { spaceId, postId ->
+                        onOpenSpaceTarget(spaceId, postId, selected.id)
+                    },
                     onOpenDocument = { target -> onOpenDocument(target, selected.id) },
                     onOpenChat = { roomId -> onOpenChat(roomId, selected.id) },
                     onOpenInBrowser = { url -> onOpenInBrowser(url, selected.id) },
@@ -257,6 +366,17 @@ private fun ActivityDetailCard(
     item: FfiAlkemioNotificationItem,
     chatRoomId: String?,
     avatarPath: String?,
+    showSpaceInviteActions: Boolean = false,
+    isRespondingInvitation: Boolean = false,
+    onAcceptInvitation: () -> Unit = {},
+    onDeclineInvitation: () -> Unit = {},
+    inlinePollPost: FfiPostItem? = null,
+    inlinePollDraft: Set<String>? = null,
+    isSubmittingPoll: Boolean = false,
+    onTogglePollOption: (String) -> Unit = {},
+    onSubmitPollVote: () -> Unit = {},
+    onOpenCommentContext: (roomId: String, messageId: String) -> Unit = { _, _ -> },
+    onOpenSpaceTarget: (spaceId: String, postId: String?) -> Unit = { _, _ -> },
     onOpenDocument: (FfiNotificationDocumentTarget) -> Unit,
     onOpenChat: (String) -> Unit,
     onOpenInBrowser: (String) -> Unit,
@@ -384,9 +504,18 @@ private fun ActivityDetailCard(
             }
         }
 
-        // Contextual hint for browser-routed Space targets (until WP-M7)
+        val commentRoomId = item.targetRoomId?.takeIf { it.isNotBlank() }
+        val commentMsgId = item.targetMessageId?.takeIf { it.isNotBlank() }
+        val targetSpaceId = item.targetSpaceId?.takeIf { it.isNotBlank() }
+        val targetRequestId = item.targetRequestId?.takeIf { it.isNotBlank() }
+
+        // Contextual hint ONLY when no native Space/Comment/Document/Chat target is available
         val hintText = when {
-            docTarget == null && chatRoomId == null && externalUrl != null -> ClarityStrings.feedSpaceBrowserHint
+            docTarget == null &&
+                chatRoomId == null &&
+                commentRoomId == null &&
+                targetSpaceId == null &&
+                externalUrl != null -> ClarityStrings.feedSpaceBrowserHint
             else -> null
         }
         if (hintText != null) {
@@ -413,12 +542,77 @@ private fun ActivityDetailCard(
             }
         }
 
+        // Inline Poll card when notification targets an open Poll
+        if (inlinePollPost?.poll != null) {
+            PollCardModule(
+                poll = inlinePollPost.poll!!,
+                draftSelection = inlinePollDraft,
+                isSubmitting = isSubmittingPoll,
+                canVote = inlinePollPost.can.vote,
+                onToggleOption = onTogglePollOption,
+                onSubmit = onSubmitPollVote,
+            )
+        }
+
         // Primary & Secondary Target Actions
         FlowRow(
             horizontalArrangement = Arrangement.spacedBy(10.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp),
             modifier = Modifier.fillMaxWidth(),
         ) {
+            if (showSpaceInviteActions) {
+                Button(
+                    onClick = onAcceptInvitation,
+                    enabled = !isRespondingInvitation,
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = colors.accent,
+                        contentColor = colors.textOnAccent,
+                    ),
+                    shape = RoundedCornerShape(ClarityRadius.r10.dp),
+                    modifier = Modifier.minimumInteractiveComponentSize(),
+                ) {
+                    ClarityIconView(icon = ClarityIcon.ActionCheck, size = 15.dp, tint = colors.textOnAccent)
+                    Spacer(Modifier.width(6.dp))
+                    Text(text = ClarityStrings.activityAcceptInvite, style = type.bodySmall.copy(fontWeight = FontWeight.SemiBold))
+                }
+                OutlinedButton(
+                    onClick = onDeclineInvitation,
+                    enabled = !isRespondingInvitation,
+                    shape = RoundedCornerShape(ClarityRadius.r10.dp),
+                    modifier = Modifier.minimumInteractiveComponentSize(),
+                ) {
+                    ClarityIconView(icon = ClarityIcon.ActionClose, size = 15.dp, tint = colors.textPrimary)
+                    Spacer(Modifier.width(6.dp))
+                    Text(text = ClarityStrings.activityDeclineInvite, style = type.bodySmall, color = colors.textPrimary)
+                }
+            }
+
+            if (commentRoomId != null && commentMsgId != null) {
+                Button(
+                    onClick = { onOpenCommentContext(commentRoomId, commentMsgId) },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = colors.accent,
+                        contentColor = colors.textOnAccent,
+                    ),
+                    shape = RoundedCornerShape(ClarityRadius.r10.dp),
+                ) {
+                    ClarityIconView(icon = ClarityIcon.SpacesDiscussion, size = 16.dp, tint = colors.textOnAccent)
+                    Spacer(Modifier.width(8.dp))
+                    Text(text = ClarityStrings.spacesComments, style = type.bodySmall.copy(fontWeight = FontWeight.SemiBold))
+                }
+            }
+
+            if (targetSpaceId != null && docTarget == null) {
+                OutlinedButton(
+                    onClick = { onOpenSpaceTarget(targetSpaceId, item.targetPostId) },
+                    shape = RoundedCornerShape(ClarityRadius.r10.dp),
+                ) {
+                    ClarityIconView(icon = ClarityIcon.NavSpaces, size = 15.dp, tint = colors.accent)
+                    Spacer(Modifier.width(6.dp))
+                    Text(text = ClarityStrings.spacesTitle, style = type.bodySmall.copy(fontWeight = FontWeight.SemiBold), color = colors.accent)
+                }
+            }
+
             when {
                 docTarget != null && docTarget.kind == DocumentKind.MEMO -> {
                     Button(

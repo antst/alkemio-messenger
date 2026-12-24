@@ -73,6 +73,7 @@ import uniffi.alkemio_ffi.FfiChatFilter
 import uniffi.alkemio_ffi.FfiChatFolder
 import uniffi.alkemio_ffi.FfiChatFolderKind
 import uniffi.alkemio_ffi.FfiChatFolderSummary
+import uniffi.alkemio_ffi.FfiContinueWorkingItem
 import uniffi.alkemio_ffi.FfiCoreEvent
 import uniffi.alkemio_ffi.FfiDocumentEventListener
 import uniffi.alkemio_ffi.FfiEventListener
@@ -80,6 +81,10 @@ import uniffi.alkemio_ffi.FfiInlineSpan
 import uniffi.alkemio_ffi.FfiMediaKind
 import uniffi.alkemio_ffi.FfiMessageReader
 import uniffi.alkemio_ffi.FfiNotificationDocumentTarget
+import uniffi.alkemio_ffi.FfiPollStatus
+import uniffi.alkemio_ffi.FfiPostContentKind
+import uniffi.alkemio_ffi.FfiPostItem
+import uniffi.alkemio_ffi.FfiPostOrder
 import uniffi.alkemio_ffi.FfiPresenceState
 import uniffi.alkemio_ffi.FfiQuickSwitcherItem
 import uniffi.alkemio_ffi.FfiReactionGroup
@@ -89,6 +94,14 @@ import uniffi.alkemio_ffi.FfiRoomKind
 import uniffi.alkemio_ffi.FfiRoomMember
 import uniffi.alkemio_ffi.FfiRoomSummary
 import uniffi.alkemio_ffi.FfiSearchHit
+import uniffi.alkemio_ffi.FfiSpaceDetail
+import uniffi.alkemio_ffi.FfiSpaceDocumentSummary
+import uniffi.alkemio_ffi.FfiSpaceDocumentType
+import uniffi.alkemio_ffi.FfiSpaceLensState
+import uniffi.alkemio_ffi.FfiSpaceMemberItem
+import uniffi.alkemio_ffi.FfiSpaceSummary
+import uniffi.alkemio_ffi.FfiWorkObjectKind
+import uniffi.alkemio_ffi.FfiWopiDocumentSession
 import uniffi.alkemio_ffi.MemoAttributes
 import uniffi.alkemio_ffi.MemoCommand
 import uniffi.alkemio_ffi.MemoMark
@@ -125,6 +138,7 @@ enum class SessionState {
 
 enum class MobileRootTab {
     Chats,
+    Spaces,
     Activity,
     Settings,
 }
@@ -558,9 +572,51 @@ data class AlkemioUiState(
     val mediaPathCache: Map<String, String> = emptyMap(),
     val activeCompactTab: MobileRootTab = MobileRootTab.Chats,
     val showTabletActivityFeed: Boolean = false,
+    val showTabletSpaces: Boolean = false,
     val showTabletSettingsDialog: Boolean = false,
     val showQuickSwitcher: Boolean = false,
     val inspectorMode: InspectorMode = InspectorMode.None,
+    // Spaces Lens, Outline, Posts, Polls, Review Mode & Return Strip (WP-M7-1b)
+    val spaces: List<FfiSpaceSummary> = emptyList(),
+    val continueWorkingItems: List<FfiContinueWorkingItem> = emptyList(),
+    val isLoadingSpaces: Boolean = false,
+    val spacesError: String? = null,
+    val activeSpaceLensId: String? = null,
+    val activeSpaceDetail: FfiSpaceDetail? = null,
+    val activeSpaceMembers: List<FfiSpaceMemberItem> = emptyList(),
+    val activeSpaceScope: SpaceScope = SpaceScope.ALL,
+    val activeSpaceStageId: String? = null,
+    val spacePosts: List<FfiPostItem> = emptyList(),
+    val spacePostsEndCursor: String? = null,
+    val spacePostsHasMore: Boolean = false,
+    val isLoadingSpaceLens: Boolean = false,
+    val spaceLensError: String? = null,
+    val showSpaceOutlineSheet: Boolean = false,
+    val showSpaceWelcomeSheet: Boolean = false,
+    val isJoiningSpace: Boolean = false,
+    val activeSpacePost: FfiPostItem? = null,
+    val reviewModeActive: Boolean = false,
+    val reviewModeResponses: List<FfiPostItem> = emptyList(),
+    val isLoadingResponses: Boolean = false,
+    val activeResponseIndex: Int = 0,
+    val pollDraftSelections: Map<String, Set<String>> = emptyMap(),
+    val submittingPollPostIds: Set<String> = emptySet(),
+    val spaceReturnTarget: SpaceReturnTarget? = null,
+    // On-demand RoomInterest Discussion (Post Comments, Space Updates, Document Discussion)
+    val activeDiscussion: ActiveDiscussionState? = null,
+    val showPhoneDiscussionSheet: Boolean = false,
+    val phoneDiscussionDetentIndex: Int = 1,
+    // Actionable Activity Briefing & Queue Reader
+    val activityQueueActive: Boolean = false,
+    val activityQueueIndex: Int = 0,
+    val respondedRequestIds: Set<String> = emptySet(),
+    val respondingRequestIds: Set<String> = emptySet(),
+    val membershipRequestVerbsByRequestId: Map<String, Pair<String, String>> = emptyMap(),
+    val membershipRequestAvailableEventsByRequestId: Map<String, List<String>> = emptyMap(),
+    val activityPollsByPostId: Map<String, FfiPostItem> = emptyMap(),
+    val completedActivityQueueIds: Set<String> = emptySet(),
+    // Isolated Collabora Office (WOPI) WebView overlay
+    val activeWopiDocument: ActiveWopiDocumentState? = null,
     val activeCall: ActiveCallState? = null,
     val isCallChatVisible: Boolean = false,
     val callRoomTimeline: List<FfiTimelineItem> = emptyList(),
@@ -600,6 +656,59 @@ data class AlkemioUiState(
 
     val visibleChatFolders: List<FfiChatFolderSummary>
         get() = chatFolders.filter { !it.folder.isHidden }.sortedBy { it.folder.position }
+
+    val pinnedSpaces: List<FfiSpaceSummary>
+        get() = spaces.filter { it.isPinnedLocal }
+
+    val activeSpaceSummary: FfiSpaceSummary?
+        get() = activeSpaceLensId?.let { id ->
+            activeSpaceDetail?.summary?.takeIf { it.id == id }
+                ?: spaces.firstOrNull { it.id == id }
+        }
+
+    val filteredSpacePosts: List<FfiPostItem>
+        get() = filterSpacePosts(spacePosts, activeSpaceScope, activeSpaceStageId)
+
+    val settledMembershipRequestIds: Set<String>
+        get() = membershipRequestAvailableEventsByRequestId
+            .filterValues { !hasAcceptAndRejectVerbs(it) }
+            .keys
+
+    val activityBriefing: ActivityBriefingSections
+        get() = classifyActivityBriefing(
+            items = filteredAlkemioNotifications,
+            respondedRequestIds = respondedRequestIds,
+            completedQueueIds = completedActivityQueueIds,
+            votedPollPostIds = activityPollsByPostId
+                .filterValues { it.poll?.myVotes?.isNotEmpty() == true }
+                .keys,
+            settledRequestIds = settledMembershipRequestIds,
+        )
+
+    fun invitationVerbsFor(requestId: String): Pair<String, String> =
+        membershipRequestVerbsByRequestId[requestId] ?: resolveMembershipRequestVerbs(emptyList())
+
+    fun canRespondToSpaceInvitation(item: FfiAlkemioNotificationItem): Boolean {
+        if (!isNotificationSpaceInvitation(item)) return false
+        val reqId = item.targetRequestId?.takeIf { it.isNotBlank() } ?: return false
+        if (reqId in respondedRequestIds) return false
+        val hydratedEvents = membershipRequestAvailableEventsByRequestId[reqId]
+        return hydratedEvents == null || hasAcceptAndRejectVerbs(hydratedEvents)
+    }
+
+    val activeActivityQueueItem: FfiAlkemioNotificationItem?
+        get() = if (activityQueueActive) {
+            activityBriefing.needsYouQueue.getOrNull(activityQueueIndex)
+        } else {
+            null
+        }
+
+    val tabletSection: TabletPrimarySection
+        get() = when {
+            showTabletActivityFeed -> TabletPrimarySection.Activity
+            showTabletSpaces || activeSpaceLensId != null -> TabletPrimarySection.Spaces
+            else -> TabletPrimarySection.Chats
+        }
 
     val filteredRooms: List<FfiRoomSummary>
         get() {
@@ -827,6 +936,20 @@ class AlkemioStore(
     private val demoTimelines = mutableMapOf<String, MutableList<FfiTimelineItem>>()
     private val demoThreads = mutableMapOf<String, MutableList<FfiTimelineItem>>()
 
+    // Spaces Lens, RoomInterest & Collabora WOPI lifecycle guards (WP-M7-1b)
+    private val roomInterestLock = Any()
+    private var activeRoomInterestLease: Pair<AlkemioClientGateway, ULong>? = null
+    private val roomInterestSeq = AtomicLong(0L)
+    private var roomInterestJob: Job? = null
+    private var spaceLoadJob: Job? = null
+    private var spacePostsJob: Job? = null
+    private var postResponsesJob: Job? = null
+    private var spaceMembersJob: Job? = null
+    private val wopiSeq = AtomicLong(0L)
+    private var wopiRefreshJob: Job? = null
+    internal var wopiRefreshLeadMs: Long = 20L * 60_000L
+    internal var wopiMinRefreshDelayMs: Long = 60_000L
+
     init {
         if (demoScene != null) {
             bootstrapped.set(true)
@@ -985,6 +1108,9 @@ class AlkemioStore(
         val activeCallSnapshot = _uiState.value.activeCall
         callServiceController.stopCallService()
         pushTokenRegistrar.clearCachedRegistration()
+        cancelSpacesAndWopiJobs()
+        clearEphemeralWopiBrowserStorage()
+        val leaseToRelease = takeActiveRoomInterestLease()
 
         if (_uiState.value.isDemoMode) {
             _uiState.value = AlkemioUiState(
@@ -1026,6 +1152,9 @@ class AlkemioStore(
             callRoomMembersByRoomId.clear()
             callMemberFetchInFlight.clear()
             withContext(ioDispatcher) {
+                if (leaseToRelease != null) {
+                    runCatching { leaseToRelease.first.releaseRoomInterest(leaseToRelease.second) }
+                }
                 if (activeCallSnapshot?.joinToken != null) {
                     runCatching {
                         activeClient?.leaveCallAttempt(activeCallSnapshot.roomId, activeCallSnapshot.joinToken)
@@ -1098,6 +1227,8 @@ class AlkemioStore(
         clearCallInternalTracking()
         pendingAttachRoomId = null
         notificationDwellJob?.cancel()
+        cancelSpacesAndWopiJobs()
+        val leaseToRelease = takeActiveRoomInterestLease()
         callServiceController.stopCallService()
         val (activeClient, activeSub) = synchronized(clientLock) {
             sessionEpoch.incrementAndGet()
@@ -1125,6 +1256,9 @@ class AlkemioStore(
         boardInFlightAssets.clear()
         appShutdownScope.launch(ioDispatcher) {
             runCatching { callTransport.disconnect() }
+            if (leaseToRelease != null) {
+                runCatching { leaseToRelease.first.releaseRoomInterest(leaseToRelease.second) }
+            }
             activeMemos.forEach { memo ->
                 runCatching { memo.persist() }
                 runCatching { memo.closeWindow() }
@@ -1144,14 +1278,31 @@ class AlkemioStore(
     // MARK: - Navigation & Sheets
 
     fun selectCompactTab(tab: MobileRootTab) {
+        val prevTab = _uiState.value.activeCompactTab
         if (tab != MobileRootTab.Activity) {
             notificationDwellJob?.cancel()
             notificationDwellJob = null
         }
-        _uiState.update { it.copy(activeCompactTab = tab) }
+        if (prevTab != tab && _uiState.value.activeDiscussion != null) {
+            releaseActiveRoomInterestAsync()
+            _uiState.update {
+                it.copy(
+                    activeCompactTab = tab,
+                    activeDiscussion = null,
+                    showPhoneDiscussionSheet = false,
+                )
+            }
+        } else {
+            _uiState.update { it.copy(activeCompactTab = tab) }
+        }
         if (tab == MobileRootTab.Chats) {
             maybeMarkSelectedRoomRead()
             maybeMarkOpenThreadRead()
+        } else if (tab == MobileRootTab.Spaces) {
+            if (_uiState.value.spaces.isEmpty() && !_uiState.value.isLoadingSpaces) {
+                loadSpaces(refreshRemote = true)
+            }
+            maybeReopenSpaceUpdatesScope()
         } else if (tab == MobileRootTab.Activity &&
             _uiState.value.alkemioNotifications.isEmpty() &&
             !_uiState.value.isLoadingAlkemioNotifications
@@ -1162,22 +1313,64 @@ class AlkemioStore(
         }
     }
 
-    fun setTabletActivityFeedVisible(visible: Boolean) {
-        if (!visible) {
-            // Cancel any pending 1s dwell timer when leaving Activity, while preserving
-            // `selectedNotificationId` so returning to Activity restores exact selection (ADR-0016).
+    fun selectTabletSection(section: TabletPrimarySection) {
+        val prevSection = _uiState.value.tabletSection
+        if (section != TabletPrimarySection.Activity) {
             notificationDwellJob?.cancel()
             notificationDwellJob = null
         }
-        _uiState.update { it.copy(showTabletActivityFeed = visible) }
-        if (!visible) {
-            maybeMarkSelectedRoomRead()
-            maybeMarkOpenThreadRead()
-        } else if (
-            _uiState.value.alkemioNotifications.isEmpty() &&
-            !_uiState.value.isLoadingAlkemioNotifications
-        ) {
-            loadAlkemioNotifications(reset = true)
+        if (prevSection != section && _uiState.value.activeDiscussion != null) {
+            releaseActiveRoomInterestAsync()
+            _uiState.update {
+                it.copy(
+                    showTabletActivityFeed = section == TabletPrimarySection.Activity,
+                    showTabletSpaces = section == TabletPrimarySection.Spaces,
+                    activeDiscussion = null,
+                    showPhoneDiscussionSheet = false,
+                )
+            }
+        } else {
+            _uiState.update {
+                it.copy(
+                    showTabletActivityFeed = section == TabletPrimarySection.Activity,
+                    showTabletSpaces = section == TabletPrimarySection.Spaces,
+                )
+            }
+        }
+        when (section) {
+            TabletPrimarySection.Chats -> {
+                maybeMarkSelectedRoomRead()
+                maybeMarkOpenThreadRead()
+            }
+            TabletPrimarySection.Spaces -> {
+                if (_uiState.value.spaces.isEmpty() && !_uiState.value.isLoadingSpaces) {
+                    loadSpaces(refreshRemote = true)
+                }
+                maybeReopenSpaceUpdatesScope()
+            }
+            TabletPrimarySection.Activity -> {
+                if (_uiState.value.alkemioNotifications.isEmpty() &&
+                    !_uiState.value.isLoadingAlkemioNotifications
+                ) {
+                    loadAlkemioNotifications(reset = true)
+                }
+            }
+        }
+    }
+
+    fun setTabletActivityFeedVisible(visible: Boolean) {
+        if (visible) {
+            selectTabletSection(TabletPrimarySection.Activity)
+        } else {
+            selectTabletSection(TabletPrimarySection.Chats)
+        }
+    }
+
+    fun setTabletSpacesVisible(visible: Boolean) {
+        if (visible) {
+            selectTabletSection(TabletPrimarySection.Spaces)
+        } else {
+            selectTabletSection(TabletPrimarySection.Chats)
         }
     }
 
@@ -1484,6 +1677,9 @@ class AlkemioStore(
             }
         }
 
+        if (currentState.activeDiscussion != null) {
+            releaseActiveRoomInterestAsync()
+        }
         val targetRoom = currentState.rooms.firstOrNull { it.id == roomId }
             ?: currentState.allNonArchivedRooms.firstOrNull { it.id == roomId }
 
@@ -1496,6 +1692,10 @@ class AlkemioStore(
                 selectedRoomId = roomId,
                 activeCompactTab = MobileRootTab.Chats,
                 showTabletActivityFeed = false,
+                showTabletSpaces = false,
+                activeDiscussion = null,
+                showPhoneDiscussionSheet = false,
+                activeWopiDocument = it.activeWopiDocument?.copy(showDiscussion = false),
                 composerText = targetRoom?.draftText.orEmpty(),
                 pendingMentions = emptyList(),
                 composerMode = ComposerMode.Normal,
@@ -2984,6 +3184,7 @@ class AlkemioStore(
                         isLoadingAlkemioNotifications = false,
                     )
                 }
+                hydrateActivityBriefingTargets(page.items)
             } catch (e: Exception) {
                 _uiState.update {
                     it.copy(isLoadingAlkemioNotifications = false, alkemioNotificationsError = UserFacingError.message(e))
@@ -4507,6 +4708,7 @@ class AlkemioStore(
 
         refreshFoldersFromCache()
         refreshRoomsFromCache()
+        loadSpaces(refreshRemote = true)
 
         val queuedRoom = pendingDeepLinkRoomId
         val queuedUrl = pendingDeepLinkUrl
@@ -4581,6 +4783,9 @@ class AlkemioStore(
                         roomId = targetRoomId,
                         fetchRemoteHistory = false,
                     )
+                }
+                if (targetRoomId != null && targetRoomId == _uiState.value.activeDiscussion?.roomId) {
+                    refreshActiveDiscussionTimelineFromCache(targetRoomId)
                 }
                 refreshRoomsFromCache()
             }
@@ -6710,6 +6915,1562 @@ class AlkemioStore(
             findMatchOffsets = matches,
             findCurrentIndex = if (matches.isEmpty()) -1 else 0,
         )
+    }
+
+    // MARK: - Spaces Lens, RoomInterest, Activity Briefing & Collabora WOPI (WP-M7-1b)
+
+    private fun cancelSpacesAndWopiJobs() {
+        roomInterestSeq.incrementAndGet()
+        roomInterestJob?.cancel()
+        roomInterestJob = null
+        spaceLoadJob?.cancel()
+        spaceLoadJob = null
+        spacePostsJob?.cancel()
+        spacePostsJob = null
+        postResponsesJob?.cancel()
+        postResponsesJob = null
+        spaceMembersJob?.cancel()
+        spaceMembersJob = null
+        wopiSeq.incrementAndGet()
+        wopiRefreshJob?.cancel()
+        wopiRefreshJob = null
+    }
+
+    private fun takeActiveRoomInterestLease(): Pair<AlkemioClientGateway, ULong>? =
+        synchronized(roomInterestLock) {
+            val current = activeRoomInterestLease
+            activeRoomInterestLease = null
+            current
+        }
+
+    private fun releaseActiveRoomInterestAsync() {
+        roomInterestSeq.incrementAndGet()
+        roomInterestJob?.cancel()
+        roomInterestJob = null
+        val lease = takeActiveRoomInterestLease() ?: return
+        appShutdownScope.launch(ioDispatcher) {
+            withContext(NonCancellable) {
+                runCatching { lease.first.releaseRoomInterest(lease.second) }
+            }
+        }
+    }
+
+    fun loadSpaces(refreshRemote: Boolean = true) {
+        if (_uiState.value.isDemoMode) {
+            _uiState.update {
+                it.copy(
+                    spaces = DemoFixtureFactory.spaces(),
+                    continueWorkingItems = DemoFixtureFactory.continueWorkingItems(),
+                    isLoadingSpaces = false,
+                    spacesError = null,
+                )
+            }
+            return
+        }
+        val gw = currentClient() ?: return
+        val epoch = sessionEpoch.get()
+        viewModelScope.launch {
+            // Instant paint from local cache first (zero blocking network wait)
+            val cached = withContext(ioDispatcher) { runCatching { gw.cachedSpaces() }.getOrDefault(emptyList()) }
+            if (sessionEpoch.get() != epoch) return@launch
+            if (cached.isNotEmpty()) {
+                _uiState.update { it.copy(spaces = cached, spacesError = null) }
+            }
+            if (!refreshRemote) return@launch
+
+            _uiState.update { it.copy(isLoadingSpaces = true, spacesError = null) }
+            val spacesResult = withContext(ioDispatcher) { runCatching { gw.listMySpaces() } }
+            val continueResult = withContext(ioDispatcher) {
+                runCatching { gw.listContinueWorking(12u) }.getOrDefault(emptyList())
+            }
+            if (sessionEpoch.get() != epoch) return@launch
+            spacesResult.onSuccess { remoteSpaces ->
+                _uiState.update {
+                    it.copy(
+                        spaces = remoteSpaces,
+                        continueWorkingItems = continueResult,
+                        isLoadingSpaces = false,
+                        spacesError = null,
+                    )
+                }
+            }.onFailure { err ->
+                _uiState.update {
+                    it.copy(
+                        continueWorkingItems = continueResult.ifEmpty { it.continueWorkingItems },
+                        isLoadingSpaces = false,
+                        spacesError = if (it.spaces.isEmpty()) UserFacingError.message(err) else null,
+                    )
+                }
+            }
+        }
+    }
+
+    /**
+     * Locally pins/unpins a Space as a fast lens chip. Never subscribes to any Matrix room.
+     */
+    fun togglePinSpace(spaceId: String) {
+        val current = _uiState.value.spaces.firstOrNull { it.id == spaceId }
+            ?: _uiState.value.activeSpaceDetail?.summary?.takeIf { it.id == spaceId }
+            ?: return
+        val nextPinned = !current.isPinnedLocal
+        _uiState.update { st ->
+            st.copy(
+                spaces = st.spaces.map { if (it.id == spaceId) it.copy(isPinnedLocal = nextPinned) else it },
+                activeSpaceDetail = st.activeSpaceDetail?.let { detail ->
+                    if (detail.summary.id == spaceId) {
+                        detail.copy(summary = detail.summary.copy(isPinnedLocal = nextPinned))
+                    } else {
+                        detail
+                    }
+                },
+            )
+        }
+        if (_uiState.value.isDemoMode) return
+        val gw = currentClient() ?: return
+        viewModelScope.launch(ioDispatcher) {
+            runCatching { gw.pinSpace(spaceId, nextPinned) }
+        }
+    }
+
+    fun selectSpaceLens(
+        spaceId: String,
+        returnTitle: String? = null,
+        openSpacesSection: Boolean = true,
+    ) {
+        releaseActiveRoomInterestAsync()
+        spaceLoadJob?.cancel()
+        spacePostsJob?.cancel()
+        postResponsesJob?.cancel()
+        spaceMembersJob?.cancel()
+
+        val prevReturn = returnTitle?.let { SpaceReturnTarget(title = it, spaceId = _uiState.value.activeSpaceLensId) }
+            ?: _uiState.value.activeSpaceSummary?.takeIf { it.id != spaceId }?.let {
+                SpaceReturnTarget(title = it.displayName, spaceId = it.id)
+            }
+
+        _uiState.update {
+            it.copy(
+                activeCompactTab = if (openSpacesSection) MobileRootTab.Spaces else it.activeCompactTab,
+                showTabletSpaces = if (openSpacesSection) true else it.showTabletSpaces,
+                showTabletActivityFeed = if (openSpacesSection) false else it.showTabletActivityFeed,
+                activeSpaceLensId = spaceId,
+                activeSpaceScope = SpaceScope.ALL,
+                activeSpaceStageId = null,
+                activeSpacePost = null,
+                reviewModeActive = false,
+                reviewModeResponses = emptyList(),
+                activeResponseIndex = 0,
+                showSpaceOutlineSheet = false,
+                showSpaceWelcomeSheet = false,
+                activeDiscussion = null,
+                showPhoneDiscussionSheet = false,
+                spaceReturnTarget = prevReturn,
+                isLoadingSpaceLens = true,
+                spaceLensError = null,
+            )
+        }
+
+        if (_uiState.value.isDemoMode) {
+            val detail = DemoFixtureFactory.spaceDetail(spaceId)
+            val posts = DemoFixtureFactory.spacePosts(spaceId)
+            val members = DemoFixtureFactory.spaceMembers(spaceId)
+            _uiState.update {
+                it.copy(
+                    activeSpaceDetail = detail,
+                    spacePosts = posts,
+                    spacePostsHasMore = false,
+                    activeSpaceMembers = members,
+                    isLoadingSpaceLens = false,
+                    spaceLensError = null,
+                )
+            }
+            return
+        }
+
+        val gw = currentClient() ?: return
+        val epoch = sessionEpoch.get()
+        spaceLoadJob = viewModelScope.launch {
+            val savedLens = withContext(ioDispatcher) { runCatching { gw.getSpaceLensState(spaceId) }.getOrNull() }
+            val detailResult = withContext(ioDispatcher) { runCatching { gw.getSpaceDetail(spaceId) } }
+            val stageId = savedLens?.activeStageId
+            val postsResult = withContext(ioDispatcher) {
+                runCatching {
+                    gw.listSpacePosts(
+                        spaceUuid = spaceId,
+                        stageUuid = stageId,
+                        kinds = null,
+                        order = FfiPostOrder.NEWEST,
+                        first = 40u,
+                        after = null,
+                    )
+                }
+            }
+            if (sessionEpoch.get() != epoch || _uiState.value.activeSpaceLensId != spaceId) return@launch
+
+            val detail = detailResult.getOrNull()
+            val postsPage = postsResult.getOrNull()
+            val showWelcome = savedLens?.welcomedAtMs == null && detail != null
+
+            _uiState.update { st ->
+                val reqId = detail?.membership?.requestId?.takeIf { it.isNotBlank() }
+                val updatedVerbs = if (reqId != null) {
+                    st.membershipRequestVerbsByRequestId +
+                        (reqId to resolveMembershipRequestVerbs(detail.membership.requestAvailableEvents))
+                } else {
+                    st.membershipRequestVerbsByRequestId
+                }
+                val updatedEvents = if (reqId != null) {
+                    st.membershipRequestAvailableEventsByRequestId +
+                        (reqId to detail.membership.requestAvailableEvents)
+                } else {
+                    st.membershipRequestAvailableEventsByRequestId
+                }
+                st.copy(
+                    activeSpaceDetail = detail ?: st.activeSpaceDetail,
+                    membershipRequestVerbsByRequestId = updatedVerbs,
+                    membershipRequestAvailableEventsByRequestId = updatedEvents,
+                    activeSpaceStageId = stageId,
+                    spacePosts = postsPage?.items ?: emptyList(),
+                    spacePostsEndCursor = postsPage?.endCursor,
+                    spacePostsHasMore = postsPage?.hasNextPage == true,
+                    showSpaceWelcomeSheet = showWelcome,
+                    isLoadingSpaceLens = false,
+                    spaceLensError = detailResult.exceptionOrNull()?.let { UserFacingError.message(it) }
+                        ?: postsResult.exceptionOrNull()?.let { UserFacingError.message(it) },
+                )
+            }
+
+            if (detail != null) {
+                withContext(ioDispatcher) {
+                    runCatching {
+                        gw.recordRecentWorkItem(
+                            FfiContinueWorkingItem(
+                                objectId = detail.summary.id,
+                                kind = FfiWorkObjectKind.SPACE,
+                                title = detail.summary.displayName,
+                                spaceId = detail.summary.id,
+                                spaceTitle = detail.summary.displayName,
+                                isLocalDraft = false,
+                                touchedAtMs = System.currentTimeMillis(),
+                            ),
+                        )
+                    }
+                }
+            }
+
+            spaceMembersJob = viewModelScope.launch {
+                val membersPage = withContext(ioDispatcher) {
+                    runCatching { gw.listSpaceMembers(spaceId, null, 30u, null) }.getOrNull()
+                }
+                if (sessionEpoch.get() == epoch &&
+                    _uiState.value.activeSpaceLensId == spaceId &&
+                    membersPage != null
+                ) {
+                    _uiState.update { it.copy(activeSpaceMembers = membersPage.items) }
+                }
+            }
+        }
+    }
+
+    fun clearSpaceLens() {
+        releaseActiveRoomInterestAsync()
+        spaceLoadJob?.cancel()
+        spacePostsJob?.cancel()
+        postResponsesJob?.cancel()
+        spaceMembersJob?.cancel()
+        _uiState.update {
+            it.copy(
+                activeSpaceLensId = null,
+                activeSpaceDetail = null,
+                activeSpaceMembers = emptyList(),
+                activeSpaceScope = SpaceScope.ALL,
+                activeSpaceStageId = null,
+                spacePosts = emptyList(),
+                spacePostsEndCursor = null,
+                spacePostsHasMore = false,
+                isLoadingSpaceLens = false,
+                spaceLensError = null,
+                showSpaceOutlineSheet = false,
+                showSpaceWelcomeSheet = false,
+                activeSpacePost = null,
+                reviewModeActive = false,
+                reviewModeResponses = emptyList(),
+                activeResponseIndex = 0,
+                spaceReturnTarget = null,
+                activeDiscussion = null,
+                showPhoneDiscussionSheet = false,
+            )
+        }
+    }
+
+    fun setSpaceScope(scope: SpaceScope) {
+        val prevScope = _uiState.value.activeSpaceScope
+        _uiState.update { it.copy(activeSpaceScope = scope) }
+        if (scope == SpaceScope.UPDATES) {
+            val detail = _uiState.value.activeSpaceDetail
+            val updatesRoomId = detail?.updatesRoomId
+            if (!updatesRoomId.isNullOrBlank()) {
+                openDiscussionRoom(
+                    roomId = updatesRoomId,
+                    kind = FfiRoomKind.UPDATES,
+                    title = "${detail.summary.displayName} · ${ClarityStrings.spacesScopeUpdates}",
+                    highlightMessageId = null,
+                    canSend = detail.can.createPost,
+                    canReact = true,
+                    openPhoneSheet = false,
+                    ownerTag = "updates",
+                )
+            }
+        } else if (prevScope == SpaceScope.UPDATES && _uiState.value.activeDiscussion?.ownerTag == "updates") {
+            closeDiscussionRoom()
+        }
+    }
+
+    fun selectSpaceStage(stageId: String?) {
+        val spaceId = _uiState.value.activeSpaceLensId ?: return
+        _uiState.update { it.copy(activeSpaceStageId = stageId) }
+        if (_uiState.value.isDemoMode) return
+        val gw = currentClient() ?: return
+        val epoch = sessionEpoch.get()
+        spacePostsJob?.cancel()
+        spacePostsJob = viewModelScope.launch {
+            withContext(ioDispatcher) {
+                val existing = runCatching { gw.getSpaceLensState(spaceId) }.getOrNull()
+                runCatching {
+                    gw.setSpaceLensState(
+                        FfiSpaceLensState(
+                            spaceId = spaceId,
+                            activeStageId = stageId,
+                            activePostId = existing?.activePostId,
+                            activeResponseId = existing?.activeResponseId,
+                            welcomedAtMs = existing?.welcomedAtMs,
+                            updatedAtMs = System.currentTimeMillis(),
+                        ),
+                    )
+                }
+            }
+            val result = withContext(ioDispatcher) {
+                runCatching {
+                    gw.listSpacePosts(
+                        spaceUuid = spaceId,
+                        stageUuid = stageId,
+                        kinds = null,
+                        order = FfiPostOrder.NEWEST,
+                        first = 40u,
+                        after = null,
+                    )
+                }
+            }
+            if (sessionEpoch.get() != epoch || _uiState.value.activeSpaceLensId != spaceId) return@launch
+            result.onSuccess { page ->
+                _uiState.update {
+                    it.copy(
+                        spacePosts = page.items,
+                        spacePostsEndCursor = page.endCursor,
+                        spacePostsHasMore = page.hasNextPage,
+                    )
+                }
+            }
+        }
+    }
+
+    fun setSpaceOutlineSheetVisible(visible: Boolean) {
+        _uiState.update { it.copy(showSpaceOutlineSheet = visible) }
+    }
+
+    fun dismissSpaceWelcome() {
+        val spaceId = _uiState.value.activeSpaceLensId
+        _uiState.update { it.copy(showSpaceWelcomeSheet = false) }
+        if (spaceId == null || _uiState.value.isDemoMode) return
+        val gw = currentClient() ?: return
+        val nowMs = System.currentTimeMillis()
+        val stageId = _uiState.value.activeSpaceStageId
+        viewModelScope.launch(ioDispatcher) {
+            val existing = runCatching { gw.getSpaceLensState(spaceId) }.getOrNull()
+            runCatching {
+                gw.setSpaceLensState(
+                    FfiSpaceLensState(
+                        spaceId = spaceId,
+                        activeStageId = stageId ?: existing?.activeStageId,
+                        activePostId = existing?.activePostId,
+                        activeResponseId = existing?.activeResponseId,
+                        welcomedAtMs = existing?.welcomedAtMs ?: nowMs,
+                        updatedAtMs = nowMs,
+                    ),
+                )
+            }
+        }
+    }
+
+    fun joinActiveSpace() {
+        val spaceId = _uiState.value.activeSpaceLensId ?: return
+        if (_uiState.value.isJoiningSpace) return
+        if (_uiState.value.isDemoMode) {
+            _uiState.update { st ->
+                st.copy(
+                    activeSpaceDetail = st.activeSpaceDetail?.let { d ->
+                        d.copy(
+                            membership = d.membership.copy(
+                                status = uniffi.alkemio_ffi.FfiSpaceMembershipStatus.MEMBER,
+                                wouldJoin = emptyList(),
+                            ),
+                        )
+                    },
+                )
+            }
+            return
+        }
+        val gw = currentClient() ?: return
+        val epoch = sessionEpoch.get()
+        viewModelScope.launch {
+            _uiState.update { it.copy(isJoiningSpace = true) }
+            val result = withContext(ioDispatcher) { runCatching { gw.joinSpace(spaceId) } }
+            if (sessionEpoch.get() != epoch) return@launch
+            result.onSuccess {
+                val refreshed = withContext(ioDispatcher) { runCatching { gw.getSpaceDetail(spaceId) }.getOrNull() }
+                if (sessionEpoch.get() == epoch) {
+                    _uiState.update { st ->
+                        st.copy(
+                            activeSpaceDetail = refreshed ?: st.activeSpaceDetail,
+                            isJoiningSpace = false,
+                        )
+                    }
+                    loadSpaces(refreshRemote = true)
+                }
+            }.onFailure { err ->
+                _uiState.update {
+                    it.copy(isJoiningSpace = false, errorBanner = UserFacingError.message(err))
+                }
+            }
+        }
+    }
+
+    fun openSpacePost(
+        post: FfiPostItem,
+        enterReviewMode: Boolean = false,
+    ) {
+        val currentSpaceTitle = _uiState.value.activeSpaceSummary?.displayName ?: post.spaceTitle
+        val prevDiscussion = _uiState.value.activeDiscussion
+        if (prevDiscussion != null) {
+            releaseActiveRoomInterestAsync()
+        }
+        _uiState.update {
+            it.copy(
+                activeSpacePost = post,
+                reviewModeActive = enterReviewMode,
+                reviewModeResponses = if (enterReviewMode) emptyList() else it.reviewModeResponses,
+                activeResponseIndex = 0,
+                activeDiscussion = null,
+                showPhoneDiscussionSheet = false,
+                spaceReturnTarget = currentSpaceTitle?.let { t ->
+                    SpaceReturnTarget(title = t, spaceId = post.spaceId ?: it.activeSpaceLensId)
+                } ?: it.spaceReturnTarget,
+            )
+        }
+
+        if (_uiState.value.isDemoMode) {
+            val responses = DemoFixtureFactory.postResponses(post.id)
+            _uiState.update {
+                it.copy(
+                    reviewModeResponses = responses,
+                    isLoadingResponses = false,
+                )
+            }
+            return
+        }
+
+        val gw = currentClient() ?: return
+        val epoch = sessionEpoch.get()
+        postResponsesJob?.cancel()
+        postResponsesJob = viewModelScope.launch {
+            withContext(ioDispatcher) {
+                runCatching {
+                    gw.recordRecentWorkItem(
+                        FfiContinueWorkingItem(
+                            objectId = post.id,
+                            kind = FfiWorkObjectKind.POST,
+                            title = post.title,
+                            spaceId = post.spaceId ?: _uiState.value.activeSpaceLensId,
+                            spaceTitle = currentSpaceTitle,
+                            isLocalDraft = false,
+                            touchedAtMs = System.currentTimeMillis(),
+                        ),
+                    )
+                }
+            }
+
+            if (enterReviewMode || post.responseCount > 0u) {
+                _uiState.update { it.copy(isLoadingResponses = true) }
+                val page = withContext(ioDispatcher) {
+                    runCatching {
+                        gw.listPostResponses(
+                            postUuid = post.id,
+                            mineOnly = false,
+                            order = FfiPostOrder.NEWEST,
+                            first = 40u,
+                            after = null,
+                        )
+                    }.getOrNull()
+                }
+                if (sessionEpoch.get() == epoch && _uiState.value.activeSpacePost?.id == post.id) {
+                    _uiState.update {
+                        it.copy(
+                            reviewModeResponses = page?.items ?: emptyList(),
+                            isLoadingResponses = false,
+                        )
+                    }
+                }
+            }
+
+            val fresh = withContext(ioDispatcher) { runCatching { gw.getPostDetail(post.id) }.getOrNull() }
+            if (sessionEpoch.get() == epoch && fresh != null && _uiState.value.activeSpacePost?.id == post.id) {
+                _uiState.update { st ->
+                    st.copy(
+                        activeSpacePost = fresh,
+                        spacePosts = st.spacePosts.map { if (it.id == fresh.id) fresh else it },
+                    )
+                }
+            }
+        }
+    }
+
+    fun closeSpacePost() {
+        postResponsesJob?.cancel()
+        if (_uiState.value.activeDiscussion?.ownerTag != "updates") {
+            releaseActiveRoomInterestAsync()
+        }
+        _uiState.update {
+            it.copy(
+                activeSpacePost = null,
+                reviewModeActive = false,
+                reviewModeResponses = emptyList(),
+                activeResponseIndex = 0,
+                activeDiscussion = if (it.activeDiscussion?.ownerTag == "updates") it.activeDiscussion else null,
+                showPhoneDiscussionSheet = false,
+            )
+        }
+    }
+
+    fun setReviewModeActive(active: Boolean) {
+        val post = _uiState.value.activeSpacePost ?: return
+        if (_uiState.value.reviewModeActive != active && _uiState.value.activeDiscussion != null) {
+            releaseActiveRoomInterestAsync()
+            _uiState.update { it.copy(activeDiscussion = null, showPhoneDiscussionSheet = false) }
+        }
+        if (active && _uiState.value.reviewModeResponses.isEmpty()) {
+            openSpacePost(post, enterReviewMode = true)
+        } else {
+            _uiState.update { it.copy(reviewModeActive = active, activeResponseIndex = 0) }
+        }
+    }
+
+    fun selectReviewResponse(index: Int) {
+        val responses = _uiState.value.reviewModeResponses
+        if (index !in responses.indices) return
+        if (_uiState.value.activeDiscussion?.ownerTag == "response") {
+            releaseActiveRoomInterestAsync()
+        }
+        _uiState.update {
+            it.copy(
+                activeResponseIndex = index,
+                activeDiscussion = if (it.activeDiscussion?.ownerTag == "response") null else it.activeDiscussion,
+            )
+        }
+    }
+
+    /**
+     * Toggles a local poll option draft selection. NEVER auto-votes on tap;
+     * the user must tap the explicit `Submit` button calling [submitPollVote].
+     */
+    fun togglePollOptionDraft(postId: String, optionId: String) {
+        val post = _uiState.value.activeSpacePost?.takeIf { it.id == postId }
+            ?: _uiState.value.spacePosts.firstOrNull { it.id == postId }
+            ?: _uiState.value.activityPollsByPostId[postId]
+            ?: return
+        val poll = post.poll ?: return
+        val existing = _uiState.value.pollDraftSelections[postId] ?: poll.myVotes.toSet()
+        val updated = togglePollDraftOption(poll, existing, optionId)
+        _uiState.update { st ->
+            st.copy(pollDraftSelections = st.pollDraftSelections + (postId to updated))
+        }
+    }
+
+    /**
+     * Explicit poll vote submission enforcing `minChoices` and `maxChoices`.
+     */
+    fun submitPollVote(postId: String) {
+        val state = _uiState.value
+        val post = state.activeSpacePost?.takeIf { it.id == postId }
+            ?: state.spacePosts.firstOrNull { it.id == postId }
+            ?: state.activityPollsByPostId[postId]
+            ?: return
+        val poll = post.poll ?: return
+        if (postId in state.submittingPollPostIds) return
+        val selected = state.pollDraftSelections[postId] ?: poll.myVotes.toSet()
+        if (!isPollSelectionValid(poll, selected)) return
+
+        if (state.isDemoMode) {
+            val totalBefore = (poll.totalVotes ?: 0u).toInt()
+            val addedVote = if (poll.myVotes.isEmpty()) 1 else 0
+            val newTotal = (totalBefore + addedVote).coerceAtLeast(1)
+            val updatedOptions = poll.options.map { opt ->
+                val wasMine = opt.mine
+                val nowMine = opt.id in selected
+                val baseVotes = (opt.votes ?: 0u).toInt()
+                val nextVotes = (baseVotes + (if (nowMine && !wasMine) 1 else 0) - (if (!nowMine && wasMine) 1 else 0)).coerceAtLeast(0)
+                val pct = ((nextVotes * 100) / newTotal).coerceIn(0, 100).toUInt()
+                opt.copy(votes = nextVotes.toUInt(), percentage = pct, mine = nowMine)
+            }
+            val updatedPost = post.copy(
+                poll = poll.copy(
+                    options = updatedOptions,
+                    totalVotes = newTotal.toUInt(),
+                    myVotes = selected.toList(),
+                ),
+            )
+            _uiState.update { st ->
+                st.copy(
+                    spacePosts = st.spacePosts.map { if (it.id == postId) updatedPost else it },
+                    activeSpacePost = if (st.activeSpacePost?.id == postId) updatedPost else st.activeSpacePost,
+                    activityPollsByPostId = if (postId in st.activityPollsByPostId) {
+                        st.activityPollsByPostId + (postId to updatedPost)
+                    } else {
+                        st.activityPollsByPostId
+                    },
+                    pollDraftSelections = st.pollDraftSelections - postId,
+                )
+            }
+            return
+        }
+
+        val gw = currentClient() ?: return
+        val epoch = sessionEpoch.get()
+        viewModelScope.launch {
+            _uiState.update { it.copy(submittingPollPostIds = it.submittingPollPostIds + postId) }
+            val result = withContext(ioDispatcher) {
+                runCatching { gw.votePoll(postId, selected.toList()) }
+            }
+            if (sessionEpoch.get() != epoch) return@launch
+            result.onSuccess { updatedPost ->
+                _uiState.update { st ->
+                    st.copy(
+                        spacePosts = st.spacePosts.map { if (it.id == postId) updatedPost else it },
+                        activeSpacePost = if (st.activeSpacePost?.id == postId) updatedPost else st.activeSpacePost,
+                        activityPollsByPostId = if (postId in st.activityPollsByPostId) {
+                            st.activityPollsByPostId + (postId to updatedPost)
+                        } else {
+                            st.activityPollsByPostId
+                        },
+                        pollDraftSelections = st.pollDraftSelections - postId,
+                        submittingPollPostIds = st.submittingPollPostIds - postId,
+                    )
+                }
+            }.onFailure { err ->
+                _uiState.update { st ->
+                    st.copy(
+                        submittingPollPostIds = st.submittingPollPostIds - postId,
+                        errorBanner = UserFacingError.message(err),
+                    )
+                }
+            }
+        }
+    }
+
+    /**
+     * Acquires an on-demand `RoomInterest` lease for Post Comments, Space Updates,
+     * Document Discussion, or Notification Comment Context. Always releases any prior
+     * lease and guarantees zero lease leaks even under coroutine cancellation.
+     */
+    fun openDiscussionRoom(
+        roomId: String,
+        kind: FfiRoomKind,
+        title: String,
+        highlightMessageId: String? = null,
+        canSend: Boolean = true,
+        canReact: Boolean = true,
+        openPhoneSheet: Boolean = true,
+        ownerTag: String = "post",
+    ) {
+        releaseActiveRoomInterestAsync()
+        val seq = roomInterestSeq.incrementAndGet()
+        val existingDraft = _uiState.value.activeDiscussion
+            ?.takeIf { it.roomId == roomId }
+            ?.composerText
+            .orEmpty()
+
+        _uiState.update {
+            it.copy(
+                activeDiscussion = ActiveDiscussionState(
+                    roomId = roomId,
+                    kind = kind,
+                    title = title,
+                    isConnecting = true,
+                    highlightedMessageId = highlightMessageId,
+                    composerText = existingDraft,
+                    canSend = canSend,
+                    canReact = canReact,
+                    ownerTag = ownerTag,
+                ),
+                showPhoneDiscussionSheet = openPhoneSheet,
+            )
+        }
+
+        if (_uiState.value.isDemoMode) {
+            val demoItems = DemoFixtureFactory.discussionTimeline(roomId)
+            _uiState.update { st ->
+                val cur = st.activeDiscussion ?: return@update st
+                if (cur.roomId != roomId) return@update st
+                st.copy(
+                    activeDiscussion = cur.copy(
+                        leaseId = seq.toULong(),
+                        isConnecting = false,
+                        timeline = demoItems,
+                    ),
+                )
+            }
+            return
+        }
+
+        val gw = currentClient() ?: return
+        val epoch = sessionEpoch.get()
+        roomInterestJob = viewModelScope.launch {
+            var failureMessage: String? = null
+            val leaseId: ULong? = withContext(NonCancellable + ioDispatcher) {
+                val acquired = runCatching { gw.acquireRoomInterest(roomId, kind) }
+                val id = acquired.getOrNull()
+                if (id == null) {
+                    failureMessage = acquired.exceptionOrNull()?.let { UserFacingError.message(it) }
+                    return@withContext null
+                }
+
+                // Atomically commit or immediately release inside the SAME NonCancellable block
+                // so outer coroutine cancellation can NEVER drop a lease at the context boundary!
+                val stillValid = !storeCleared.get() &&
+                    sessionEpoch.get() == epoch &&
+                    roomInterestSeq.get() == seq
+                if (!stillValid) {
+                    runCatching { gw.releaseRoomInterest(id) }
+                    return@withContext null
+                }
+
+                val displacedLease = synchronized(roomInterestLock) {
+                    if (storeCleared.get() || sessionEpoch.get() != epoch || roomInterestSeq.get() != seq) {
+                        id to gw
+                    } else {
+                        val prev = activeRoomInterestLease
+                        activeRoomInterestLease = gw to id
+                        prev?.let { it.second to it.first }
+                    }
+                }
+                if (displacedLease != null) {
+                    runCatching { displacedLease.second.releaseRoomInterest(displacedLease.first) }
+                    if (displacedLease.first == id) {
+                        return@withContext null
+                    }
+                }
+                id
+            }
+            if (leaseId == null) {
+                val errMsg = failureMessage
+                if (errMsg != null && sessionEpoch.get() == epoch && roomInterestSeq.get() == seq) {
+                    _uiState.update { st ->
+                        val cur = st.activeDiscussion ?: return@update st
+                        st.copy(
+                            activeDiscussion = cur.copy(
+                                isConnecting = false,
+                                errorMessage = errMsg,
+                            ),
+                        )
+                    }
+                }
+                return@launch
+            }
+
+            val timelineResult = withContext(ioDispatcher) {
+                runCatching {
+                    if (!highlightMessageId.isNullOrBlank()) {
+                        val ctx = gw.fetchRoomMessageContext(roomId, highlightMessageId, 20u)
+                        Triple(ctx.items, ctx.startToken, ctx.endToken)
+                    } else {
+                        val cached = gw.cachedTimeline(roomId, null, DEFAULT_TIMELINE_LIMIT)
+                        if (cached.isNotEmpty()) {
+                            Triple(cached, null, null)
+                        } else {
+                            val page = gw.fetchRoomHistory(roomId, null, DEFAULT_TIMELINE_LIMIT)
+                            val afterFetch = gw.cachedTimeline(roomId, null, DEFAULT_TIMELINE_LIMIT)
+                            Triple(afterFetch.ifEmpty { page.items }, page.nextBatch, null)
+                        }
+                    }
+                }
+            }
+
+            if (sessionEpoch.get() != epoch || roomInterestSeq.get() != seq) return@launch
+            timelineResult.onSuccess { (items, startTok, endTok) ->
+                _uiState.update { st ->
+                    val cur = st.activeDiscussion ?: return@update st
+                    if (cur.roomId != roomId) return@update st
+                    st.copy(
+                        activeDiscussion = cur.copy(
+                            leaseId = leaseId,
+                            isConnecting = false,
+                            timeline = items,
+                            contextStartToken = startTok,
+                            contextEndToken = endTok,
+                            errorMessage = null,
+                        ),
+                    )
+                }
+            }.onFailure { err ->
+                _uiState.update { st ->
+                    val cur = st.activeDiscussion ?: return@update st
+                    if (cur.roomId != roomId) return@update st
+                    st.copy(
+                        activeDiscussion = cur.copy(
+                            leaseId = leaseId,
+                            isConnecting = false,
+                            errorMessage = UserFacingError.message(err),
+                        ),
+                    )
+                }
+            }
+        }
+    }
+
+    fun closeDiscussionRoom() {
+        releaseActiveRoomInterestAsync()
+        _uiState.update {
+            it.copy(
+                activeDiscussion = null,
+                showPhoneDiscussionSheet = false,
+                activeWopiDocument = it.activeWopiDocument?.copy(showDiscussion = false),
+            )
+        }
+    }
+
+    fun setPhoneDiscussionSheetVisible(visible: Boolean) {
+        if (!visible) {
+            if (_uiState.value.activeDiscussion?.ownerTag != "updates") {
+                closeDiscussionRoom()
+            } else {
+                _uiState.update { it.copy(showPhoneDiscussionSheet = false) }
+            }
+        } else {
+            _uiState.update { it.copy(showPhoneDiscussionSheet = true) }
+        }
+    }
+
+    fun updateDiscussionComposerText(text: String) {
+        _uiState.update { st ->
+            val cur = st.activeDiscussion ?: return@update st
+            st.copy(activeDiscussion = cur.copy(composerText = text))
+        }
+    }
+
+    /**
+     * Pre-fills a Markdown blockquote into the attached Discussion composer and ensures
+     * the Discussion drawer/sheet is open for the post or document.
+     */
+    fun quoteInDiscussion(
+        excerpt: String,
+        roomId: String? = null,
+        kind: FfiRoomKind = FfiRoomKind.COMMENTS,
+        title: String = ClarityStrings.spacesDiscussion,
+        openPhoneSheet: Boolean = true,
+    ) {
+        val trimmed = excerpt.trim().take(280)
+        if (trimmed.isEmpty()) return
+        val quoted = trimmed.lines().joinToString("\n") { "> $it" } + "\n\n"
+        val current = _uiState.value.activeDiscussion
+        if (current != null && (roomId == null || current.roomId == roomId)) {
+            val nextText = if (current.composerText.isBlank()) quoted else "${current.composerText.trimEnd()}\n$quoted"
+            _uiState.update {
+                it.copy(
+                    activeDiscussion = current.copy(composerText = nextText),
+                    showPhoneDiscussionSheet = if (openPhoneSheet) true else it.showPhoneDiscussionSheet,
+                )
+            }
+        } else if (!roomId.isNullOrBlank()) {
+            openDiscussionRoom(
+                roomId = roomId,
+                kind = kind,
+                title = title,
+                openPhoneSheet = openPhoneSheet,
+                ownerTag = "post",
+            )
+            updateDiscussionComposerText(quoted)
+        }
+    }
+
+    fun sendDiscussionMessage() {
+        val disc = _uiState.value.activeDiscussion ?: return
+        val body = disc.composerText.trim()
+        if (body.isEmpty() || disc.isSending) return
+
+        if (_uiState.value.isDemoMode) {
+            val syntheticId = "disc-local-${System.currentTimeMillis()}"
+            val synthetic = FfiTimelineItem(
+                id = syntheticId,
+                matrixEventId = "\$$syntheticId",
+                roomId = disc.roomId,
+                senderId = _uiState.value.myProfile?.id ?: "demo-me",
+                senderName = _uiState.value.myProfile?.displayName ?: "You",
+                senderAvatarMxc = null,
+                senderAvatarMonogram = _uiState.value.myProfile?.avatarMonogram ?: "YO",
+                senderAvatarColorIndex = _uiState.value.myProfile?.avatarColorIndex ?: 0u,
+                timestampMs = System.currentTimeMillis(),
+                bodyPlain = body,
+                bodyHtml = null,
+                richBlocks = emptyList(),
+                mentionedUserIds = emptyList(),
+                mentionsRoom = false,
+                mediaMxcUri = null,
+                mediaMimeType = null,
+                mediaFilename = null,
+                isVoiceNote = false,
+                isRedacted = false,
+                isEdited = false,
+                replyToId = null,
+                threadRootId = null,
+                threadReplyCount = 0u,
+                reactions = emptyList(),
+                sendState = FfiSendState.SENT,
+                localEchoId = null,
+                serverTsObserved = true,
+            )
+            _uiState.update { st ->
+                val cur = st.activeDiscussion ?: return@update st
+                st.copy(
+                    activeDiscussion = cur.copy(
+                        composerText = "",
+                        timeline = cur.timeline + synthetic,
+                    ),
+                )
+            }
+            return
+        }
+
+        val gw = currentClient() ?: return
+        val epoch = sessionEpoch.get()
+        viewModelScope.launch {
+            _uiState.update { st ->
+                val cur = st.activeDiscussion ?: return@update st
+                st.copy(activeDiscussion = cur.copy(isSending = true, composerText = ""))
+            }
+            val result = withContext(ioDispatcher) {
+                runCatching { gw.sendTextMessage(roomUuid = disc.roomId, plain = body) }
+            }
+            if (sessionEpoch.get() != epoch) return@launch
+            result.onSuccess {
+                refreshActiveDiscussionTimelineFromCache(disc.roomId)
+                _uiState.update { st ->
+                    val cur = st.activeDiscussion ?: return@update st
+                    if (cur.roomId != disc.roomId) return@update st
+                    st.copy(activeDiscussion = cur.copy(isSending = false))
+                }
+            }.onFailure { err ->
+                _uiState.update { st ->
+                    val cur = st.activeDiscussion ?: return@update st
+                    if (cur.roomId != disc.roomId) return@update st
+                    st.copy(
+                        activeDiscussion = cur.copy(
+                            isSending = false,
+                            composerText = if (cur.composerText.isBlank()) body else cur.composerText,
+                            errorMessage = UserFacingError.message(err),
+                        ),
+                    )
+                }
+            }
+        }
+    }
+
+    fun toggleDiscussionReaction(item: FfiTimelineItem, emoji: String) {
+        if (_uiState.value.isDemoMode) {
+            _uiState.update { st ->
+                val cur = st.activeDiscussion ?: return@update st
+                val updatedTimeline = cur.timeline.map { msg ->
+                    if (msg.id != item.id) return@map msg
+                    val existing = msg.reactions.firstOrNull { it.key == emoji }
+                    val nextReactions = if (existing == null) {
+                        msg.reactions + FfiReactionGroup(key = emoji, count = 1u, reactedByMe = true, myReactionEventId = null)
+                    } else if (existing.reactedByMe) {
+                        if (existing.count <= 1u) {
+                            msg.reactions.filterNot { it.key == emoji }
+                        } else {
+                            msg.reactions.map {
+                                if (it.key == emoji) it.copy(count = it.count - 1u, reactedByMe = false, myReactionEventId = null) else it
+                            }
+                        }
+                    } else {
+                        msg.reactions.map {
+                            if (it.key == emoji) it.copy(count = it.count + 1u, reactedByMe = true) else it
+                        }
+                    }
+                    msg.copy(reactions = nextReactions)
+                }
+                st.copy(activeDiscussion = cur.copy(timeline = updatedTimeline))
+            }
+            return
+        }
+        val gw = currentClient() ?: return
+        viewModelScope.launch {
+            withContext(ioDispatcher) {
+                runCatching { gw.toggleReaction(item.roomId, item.id, emoji) }
+            }
+            refreshActiveDiscussionTimelineFromCache(item.roomId)
+        }
+    }
+
+    private fun refreshActiveDiscussionTimelineFromCache(roomId: String) {
+        val gw = currentClient() ?: return
+        val epoch = sessionEpoch.get()
+        viewModelScope.launch {
+            val items = withContext(ioDispatcher) {
+                runCatching { gw.cachedTimeline(roomId, null, DEFAULT_TIMELINE_LIMIT) }.getOrNull()
+            } ?: return@launch
+            if (sessionEpoch.get() != epoch) return@launch
+            _uiState.update { st ->
+                val cur = st.activeDiscussion ?: return@update st
+                if (cur.roomId != roomId) return@update st
+                st.copy(activeDiscussion = cur.copy(timeline = items))
+            }
+        }
+    }
+
+    // MARK: - Actionable Activity Briefing, Queue Reader & Comment Context
+
+    private fun hydrateActivityBriefingTargets(items: List<FfiAlkemioNotificationItem>) {
+        if (_uiState.value.isDemoMode) return
+        val gw = currentClient() ?: return
+        val epoch = sessionEpoch.get()
+
+        val pollPostIds = items
+            .filter { it.kind.contains("poll", ignoreCase = true) && !it.targetPostId.isNullOrBlank() }
+            .mapNotNull { it.targetPostId }
+            .distinct()
+        val inviteSpaceIds = items
+            .filter { isNotificationSpaceInvitation(it) }
+            .mapNotNull { it.targetSpaceId }
+            .distinct()
+
+        if (pollPostIds.isEmpty() && inviteSpaceIds.isEmpty()) return
+
+        viewModelScope.launch {
+            for (postId in pollPostIds) {
+                val post = withContext(ioDispatcher) { runCatching { gw.getPostDetail(postId) }.getOrNull() }
+                if (sessionEpoch.get() != epoch) return@launch
+                if (post?.poll != null) {
+                    _uiState.update { st ->
+                        st.copy(activityPollsByPostId = st.activityPollsByPostId + (postId to post))
+                    }
+                }
+            }
+            for (spaceId in inviteSpaceIds) {
+                val detail = withContext(ioDispatcher) { runCatching { gw.getSpaceDetail(spaceId) }.getOrNull() }
+                    ?: continue
+                if (sessionEpoch.get() != epoch) return@launch
+                val activeReqId = detail.membership.requestId?.takeIf { it.isNotBlank() }
+                // Mark `invitation_received` notifications for this Space whose requestId is no longer
+                // the viewer's active requestId (including when activeReqId == null) as settled.
+                // Leave `vc_invited` untouched since the viewer's own membership cannot confirm it.
+                val settledReqIds = items
+                    .filter {
+                        it.targetSpaceId == spaceId &&
+                            it.kind.trim().equals("invitation_received", ignoreCase = true)
+                    }
+                    .mapNotNull { it.targetRequestId?.takeIf { id -> id.isNotBlank() && id != activeReqId } }
+                    .distinct()
+                if (activeReqId != null || settledReqIds.isNotEmpty()) {
+                    _uiState.update { st ->
+                        var nextVerbs = st.membershipRequestVerbsByRequestId
+                        var nextEvents = st.membershipRequestAvailableEventsByRequestId
+                        if (activeReqId != null) {
+                            nextVerbs = nextVerbs + (activeReqId to resolveMembershipRequestVerbs(detail.membership.requestAvailableEvents))
+                            nextEvents = nextEvents + (activeReqId to detail.membership.requestAvailableEvents)
+                        }
+                        for (settledId in settledReqIds) {
+                            nextEvents = nextEvents + (settledId to emptyList())
+                        }
+                        st.copy(
+                            membershipRequestVerbsByRequestId = nextVerbs,
+                            membershipRequestAvailableEventsByRequestId = nextEvents,
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    fun respondToMembershipRequest(
+        requestId: String,
+        event: String,
+        notificationId: String? = null,
+    ) {
+        if (requestId in _uiState.value.respondingRequestIds) return
+        if (_uiState.value.isDemoMode) {
+            _uiState.update { st ->
+                st.copy(
+                    respondedRequestIds = st.respondedRequestIds + requestId,
+                )
+            }
+            if (notificationId != null) {
+                markAlkemioNotificationRead(notificationId)
+            }
+            return
+        }
+        val gw = currentClient() ?: return
+        val epoch = sessionEpoch.get()
+        viewModelScope.launch {
+            _uiState.update { it.copy(respondingRequestIds = it.respondingRequestIds + requestId) }
+            val result = withContext(ioDispatcher) {
+                runCatching { gw.respondToMembershipRequest(requestId, event) }
+            }
+            if (sessionEpoch.get() != epoch) return@launch
+            result.onSuccess {
+                _uiState.update { st ->
+                    st.copy(
+                        respondingRequestIds = st.respondingRequestIds - requestId,
+                        respondedRequestIds = st.respondedRequestIds + requestId,
+                    )
+                }
+                if (notificationId != null) {
+                    markAlkemioNotificationRead(notificationId)
+                }
+                loadSpaces(refreshRemote = true)
+            }.onFailure { err ->
+                _uiState.update { st ->
+                    st.copy(
+                        respondingRequestIds = st.respondingRequestIds - requestId,
+                        errorBanner = UserFacingError.message(err),
+                    )
+                }
+            }
+        }
+    }
+
+    /**
+     * Exact Comment Deep-Link: calls `fetchRoomMessageContext(roomId, messageId, 20u)` inside
+     * an on-demand `RoomInterest` lease and opens Discussion scrolled & highlighted to `messageId`.
+     */
+    fun openNotificationCommentContext(
+        roomId: String,
+        messageId: String,
+        title: String,
+        notificationId: String? = null,
+    ) {
+        if (notificationId != null) {
+            markAlkemioNotificationRead(notificationId)
+        }
+        openDiscussionRoom(
+            roomId = roomId,
+            kind = FfiRoomKind.COMMENTS,
+            title = title,
+            highlightMessageId = messageId,
+            canSend = true,
+            canReact = true,
+            openPhoneSheet = true,
+            ownerTag = "notification",
+        )
+    }
+
+    fun openNotificationSpaceTarget(
+        spaceId: String,
+        postId: String? = null,
+        notificationId: String? = null,
+    ) {
+        if (notificationId != null) {
+            markAlkemioNotificationRead(notificationId)
+        }
+        selectSpaceLens(
+            spaceId = spaceId,
+            returnTitle = ClarityStrings.navActivity,
+            openSpacesSection = true,
+        )
+        if (!postId.isNullOrBlank()) {
+            val gw = currentClient()
+            val epoch = sessionEpoch.get()
+            if (_uiState.value.isDemoMode) {
+                val post = DemoFixtureFactory.spacePosts(spaceId).firstOrNull { it.id == postId }
+                if (post != null) openSpacePost(post)
+            } else if (gw != null) {
+                viewModelScope.launch {
+                    val post = withContext(ioDispatcher) { runCatching { gw.getPostDetail(postId) }.getOrNull() }
+                    if (sessionEpoch.get() == epoch && post != null) {
+                        openSpacePost(post)
+                    }
+                }
+            }
+        }
+    }
+
+    fun startActivityQueue() {
+        val queue = _uiState.value.activityBriefing.needsYouQueue
+        if (queue.isEmpty()) return
+        val first = queue.first()
+        _uiState.update {
+            it.copy(
+                activityQueueActive = true,
+                activityQueueIndex = 0,
+                selectedNotificationId = first.id,
+            )
+        }
+    }
+
+    fun nextActivityQueueItem() {
+        val queue = _uiState.value.activityBriefing.needsYouQueue
+        if (queue.isEmpty()) {
+            exitActivityQueue()
+            return
+        }
+        val nextIdx = _uiState.value.activityQueueIndex + 1
+        if (nextIdx >= queue.size) {
+            exitActivityQueue()
+        } else {
+            _uiState.update {
+                it.copy(
+                    activityQueueActive = true,
+                    activityQueueIndex = nextIdx,
+                    selectedNotificationId = queue[nextIdx].id,
+                )
+            }
+        }
+    }
+
+    fun completeCurrentActivityQueueItem() {
+        val current = _uiState.value.activeActivityQueueItem ?: return
+        markAlkemioNotificationRead(current.id)
+        _uiState.update { st ->
+            val nextCompleted = st.completedActivityQueueIds + current.id
+            val remaining = classifyActivityBriefing(
+                items = st.filteredAlkemioNotifications,
+                respondedRequestIds = st.respondedRequestIds,
+                completedQueueIds = nextCompleted,
+                votedPollPostIds = st.activityPollsByPostId
+                    .filterValues { it.poll?.myVotes?.isNotEmpty() == true }
+                    .keys,
+                settledRequestIds = st.settledMembershipRequestIds,
+            ).needsYouQueue
+            if (remaining.isEmpty()) {
+                st.copy(
+                    completedActivityQueueIds = nextCompleted,
+                    activityQueueActive = false,
+                    activityQueueIndex = 0,
+                )
+            } else {
+                val nextIdx = st.activityQueueIndex.coerceIn(0, remaining.lastIndex)
+                st.copy(
+                    completedActivityQueueIds = nextCompleted,
+                    activityQueueActive = true,
+                    activityQueueIndex = nextIdx,
+                    selectedNotificationId = remaining[nextIdx].id,
+                )
+            }
+        }
+    }
+
+    fun exitActivityQueue() {
+        _uiState.update { it.copy(activityQueueActive = false, activityQueueIndex = 0) }
+    }
+
+    // MARK: - Isolated Collabora Office (WOPI) WebView & Space Document Routing
+
+    fun openContinueWorkingItem(
+        item: FfiContinueWorkingItem,
+        isTablet: Boolean,
+    ) {
+        when (item.kind) {
+            FfiWorkObjectKind.SPACE -> selectSpaceLens(item.objectId)
+            FfiWorkObjectKind.POST,
+            FfiWorkObjectKind.RESPONSE,
+            -> {
+                val targetSpaceId = item.spaceId
+                if (!targetSpaceId.isNullOrBlank()) {
+                    openNotificationSpaceTarget(spaceId = targetSpaceId, postId = item.objectId)
+                }
+            }
+            FfiWorkObjectKind.MEMO -> openMemoDocument(
+                documentId = item.objectId,
+                title = item.title,
+                openInlineInPhoneShell = true,
+            )
+            FfiWorkObjectKind.WHITEBOARD -> openWhiteboardDocument(
+                documentId = item.objectId,
+                title = item.title,
+                openInlineInPhoneShell = true,
+                intent = if (isTablet) DocumentIntent.EDIT else DocumentIntent.VIEW,
+            )
+            FfiWorkObjectKind.OFFICE_DOC -> openWopiDocument(
+                documentId = item.objectId,
+                title = item.title,
+                docType = FfiSpaceDocumentType.OFFICE_TEXT,
+                returnTitle = item.spaceTitle,
+            )
+        }
+    }
+
+    fun openSpaceDocument(
+        doc: FfiSpaceDocumentSummary,
+        discussionRoomId: String? = null,
+        discussionTitle: String? = null,
+        returnTitle: String? = null,
+        postBrowserUrl: String? = null,
+        isTablet: Boolean = false,
+    ) {
+        when (doc.docType) {
+            FfiSpaceDocumentType.MEMO -> openMemoDocument(
+                documentId = doc.id,
+                title = doc.title,
+                browserUrl = doc.url,
+                openInlineInPhoneShell = true,
+            )
+            FfiSpaceDocumentType.WHITEBOARD -> openWhiteboardDocument(
+                documentId = doc.id,
+                title = doc.title,
+                browserUrl = doc.url,
+                openInlineInPhoneShell = true,
+                intent = if (isTablet) DocumentIntent.EDIT else DocumentIntent.VIEW,
+            )
+            FfiSpaceDocumentType.OFFICE_TEXT,
+            FfiSpaceDocumentType.OFFICE_SHEET,
+            FfiSpaceDocumentType.OFFICE_SLIDES,
+            FfiSpaceDocumentType.OFFICE_DRAWING,
+            -> openWopiDocument(
+                documentId = doc.id,
+                title = doc.title,
+                docType = doc.docType,
+                browserUrl = resolveSafeWopiBrowserUrl(postBrowserUrl, null)
+                    ?: resolveSafeWopiBrowserUrl(doc.url, null),
+                discussionRoomId = discussionRoomId,
+                discussionTitle = discussionTitle ?: doc.title,
+                returnTitle = returnTitle,
+            )
+            FfiSpaceDocumentType.PDF,
+            FfiSpaceDocumentType.OTHER,
+            -> {
+                val safeUrl = doc.url?.trim()?.takeIf { it.isNotEmpty() }
+                if (safeUrl != null) {
+                    _uiState.update { it.copy(pendingExternalBrowserUrl = safeUrl) }
+                }
+            }
+        }
+    }
+
+    fun openWopiDocument(
+        documentId: String,
+        title: String,
+        docType: FfiSpaceDocumentType = FfiSpaceDocumentType.OFFICE_TEXT,
+        browserUrl: String? = null,
+        discussionRoomId: String? = null,
+        discussionTitle: String? = null,
+        returnTitle: String? = null,
+    ) {
+        val seq = wopiSeq.incrementAndGet()
+        wopiRefreshJob?.cancel()
+        wopiRefreshJob = null
+        // Release any active Discussion / Updates RoomInterest since WOPI opens with Discussion hidden
+        if (_uiState.value.activeDiscussion != null) {
+            releaseActiveRoomInterestAsync()
+        }
+
+        _uiState.update {
+            it.copy(
+                activeDiscussion = null,
+                showPhoneDiscussionSheet = false,
+                activeWopiDocument = ActiveWopiDocumentState(
+                    documentId = documentId,
+                    title = title,
+                    docType = docType,
+                    browserUrl = resolveSafeWopiBrowserUrl(browserUrl, null),
+                    session = null,
+                    isLoading = true,
+                    errorMessage = null,
+                    discussionRoomId = discussionRoomId,
+                    discussionTitle = discussionTitle ?: title,
+                    showDiscussion = false,
+                    returnTitle = returnTitle ?: it.activeSpaceSummary?.displayName,
+                ),
+            )
+        }
+
+        if (_uiState.value.isDemoMode) {
+            val demoSession = DemoFixtureFactory.wopiSession(documentId, title, docType)
+            _uiState.update { st ->
+                val cur = st.activeWopiDocument ?: return@update st
+                st.copy(
+                    activeWopiDocument = cur.copy(
+                        session = demoSession,
+                        isLoading = false,
+                        errorMessage = null,
+                    ),
+                )
+            }
+            return
+        }
+
+        val gw = currentClient() ?: return
+        val epoch = sessionEpoch.get()
+        viewModelScope.launch {
+            withContext(ioDispatcher) {
+                runCatching {
+                    gw.recordRecentWorkItem(
+                        FfiContinueWorkingItem(
+                            objectId = documentId,
+                            kind = FfiWorkObjectKind.OFFICE_DOC,
+                            title = title,
+                            spaceId = _uiState.value.activeSpaceLensId,
+                            spaceTitle = returnTitle ?: _uiState.value.activeSpaceSummary?.displayName,
+                            isLocalDraft = false,
+                            touchedAtMs = System.currentTimeMillis(),
+                        ),
+                    )
+                }
+            }
+
+            val result = withContext(ioDispatcher) { runCatching { gw.openWopiDocument(documentId) } }
+            if (sessionEpoch.get() != epoch || wopiSeq.get() != seq) return@launch
+            result.onSuccess { session ->
+                _uiState.update { st ->
+                    val cur = st.activeWopiDocument ?: return@update st
+                    if (cur.documentId != documentId) return@update st
+                    st.copy(
+                        activeWopiDocument = cur.copy(
+                            title = session.title.ifBlank { cur.title },
+                            docType = session.docType,
+                            session = session,
+                            isLoading = false,
+                            errorMessage = null,
+                        ),
+                    )
+                }
+                scheduleWopiRefresh(documentId = documentId, expiresAtMs = session.expiresAtMs, seq = seq, epoch = epoch)
+            }.onFailure { err ->
+                _uiState.update { st ->
+                    val cur = st.activeWopiDocument ?: return@update st
+                    if (cur.documentId != documentId) return@update st
+                    st.copy(
+                        activeWopiDocument = cur.copy(
+                            isLoading = false,
+                            errorMessage = UserFacingError.message(err),
+                        ),
+                    )
+                }
+            }
+        }
+    }
+
+    private fun scheduleWopiRefresh(
+        documentId: String,
+        expiresAtMs: Long,
+        seq: Long,
+        epoch: Long,
+        retryDelayOverrideMs: Long? = null,
+    ) {
+        wopiRefreshJob?.cancel()
+        val nowMs = System.currentTimeMillis()
+        val delayMs = retryDelayOverrideMs
+            ?: (expiresAtMs - nowMs - wopiRefreshLeadMs).coerceAtLeast(wopiMinRefreshDelayMs)
+        wopiRefreshJob = viewModelScope.launch {
+            delay(delayMs)
+            if (sessionEpoch.get() != epoch || wopiSeq.get() != seq) return@launch
+            val gw = currentClient() ?: return@launch
+            val refreshResult = withContext(ioDispatcher) { runCatching { gw.openWopiDocument(documentId) } }
+            if (sessionEpoch.get() != epoch || wopiSeq.get() != seq) return@launch
+            val refreshed = refreshResult.getOrNull()
+            if (refreshed == null) {
+                // Keep the live WebView open and retry cleanly with >= wopiMinRefreshDelayMs backoff
+                scheduleWopiRefresh(
+                    documentId = documentId,
+                    expiresAtMs = expiresAtMs,
+                    seq = seq,
+                    epoch = epoch,
+                    retryDelayOverrideMs = (delayMs * 2L).coerceIn(wopiMinRefreshDelayMs, 5L * 60_000L),
+                )
+                return@launch
+            }
+            _uiState.update { st ->
+                val cur = st.activeWopiDocument ?: return@update st
+                if (cur.documentId != documentId) return@update st
+                st.copy(
+                    activeWopiDocument = cur.copy(
+                        session = refreshed,
+                        reloadNonce = cur.reloadNonce + 1L,
+                    ),
+                )
+            }
+            scheduleWopiRefresh(documentId = documentId, expiresAtMs = refreshed.expiresAtMs, seq = seq, epoch = epoch)
+        }
+    }
+
+    fun reloadWopiDocument() {
+        val current = _uiState.value.activeWopiDocument ?: return
+        openWopiDocument(
+            documentId = current.documentId,
+            title = current.title,
+            docType = current.docType,
+            browserUrl = current.browserUrl,
+            discussionRoomId = current.discussionRoomId,
+            discussionTitle = current.discussionTitle,
+            returnTitle = current.returnTitle,
+        )
+    }
+
+    fun toggleWopiDiscussion(isCompact: Boolean = false) {
+        val current = _uiState.value.activeWopiDocument ?: return
+        val nextShow = !current.showDiscussion
+        _uiState.update { st ->
+            st.copy(activeWopiDocument = st.activeWopiDocument?.copy(showDiscussion = nextShow))
+        }
+        val roomId = current.discussionRoomId
+        if (nextShow && !roomId.isNullOrBlank()) {
+            openDiscussionRoom(
+                roomId = roomId,
+                kind = FfiRoomKind.COMMENTS,
+                title = current.discussionTitle ?: current.title,
+                openPhoneSheet = isCompact,
+                ownerTag = "wopi",
+            )
+        } else if (!nextShow && _uiState.value.activeDiscussion?.ownerTag == "wopi") {
+            closeDiscussionRoom()
+        }
+    }
+
+    fun closeWopiDocument() {
+        wopiSeq.incrementAndGet()
+        wopiRefreshJob?.cancel()
+        wopiRefreshJob = null
+        clearEphemeralWopiBrowserStorage()
+        if (_uiState.value.activeDiscussion?.ownerTag == "wopi") {
+            releaseActiveRoomInterestAsync()
+        }
+        _uiState.update {
+            it.copy(
+                activeWopiDocument = null,
+                activeDiscussion = if (it.activeDiscussion?.ownerTag == "wopi") null else it.activeDiscussion,
+                showPhoneDiscussionSheet = if (it.activeDiscussion?.ownerTag == "wopi") false else it.showPhoneDiscussionSheet,
+            )
+        }
+        maybeReopenSpaceUpdatesScope()
+    }
+
+    private fun maybeReopenSpaceUpdatesScope() {
+        val state = _uiState.value
+        val inSpaces = state.showTabletSpaces || state.activeCompactTab == MobileRootTab.Spaces
+        if (inSpaces &&
+            state.activeSpaceLensId != null &&
+            state.activeSpaceScope == SpaceScope.UPDATES &&
+            state.activeDiscussion == null &&
+            state.activeWopiDocument == null
+        ) {
+            setSpaceScope(SpaceScope.UPDATES)
+        }
+    }
+
+    private fun clearEphemeralWopiBrowserStorage() {
+        runCatching { android.webkit.WebStorage.getInstance().deleteAllData() }
+        runCatching {
+            val cm = android.webkit.CookieManager.getInstance()
+            cm.removeAllCookies(null)
+            cm.flush()
+        }
     }
 
     // MARK: - Demo Mode Helpers

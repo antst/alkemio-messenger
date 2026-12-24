@@ -50,19 +50,46 @@ import uniffi.alkemio_ffi.FfiCallLayoutMode
 import uniffi.alkemio_ffi.FfiChatFolder
 import uniffi.alkemio_ffi.FfiChatFolderKind
 import uniffi.alkemio_ffi.FfiChatFolderSummary
+import uniffi.alkemio_ffi.FfiContinueWorkingItem
+import uniffi.alkemio_ffi.FfiEventContentView
 import uniffi.alkemio_ffi.FfiInlineSpan
+import uniffi.alkemio_ffi.FfiJoiningSpacePreview
+import uniffi.alkemio_ffi.FfiLinkContentView
 import uniffi.alkemio_ffi.FfiMediaKind
 import uniffi.alkemio_ffi.FfiMemberRole
 import uniffi.alkemio_ffi.FfiMessageReader
 import uniffi.alkemio_ffi.FfiNotificationDocumentTarget
 import uniffi.alkemio_ffi.FfiNotificationScope
 import uniffi.alkemio_ffi.FfiNotificationSound
+import uniffi.alkemio_ffi.FfiPollContentView
+import uniffi.alkemio_ffi.FfiPollOptionItem
+import uniffi.alkemio_ffi.FfiPollStatus
+import uniffi.alkemio_ffi.FfiPostCan
+import uniffi.alkemio_ffi.FfiPostContentKind
+import uniffi.alkemio_ffi.FfiPostItem
+import uniffi.alkemio_ffi.FfiPostRoomRef
+import uniffi.alkemio_ffi.FfiPostStatus
 import uniffi.alkemio_ffi.FfiPresenceState
 import uniffi.alkemio_ffi.FfiProfileVisibility
 import uniffi.alkemio_ffi.FfiReactionGroup
 import uniffi.alkemio_ffi.FfiReactionSender
 import uniffi.alkemio_ffi.FfiRichBlock
 import uniffi.alkemio_ffi.FfiRoomKind
+import uniffi.alkemio_ffi.FfiSpaceActorSummary
+import uniffi.alkemio_ffi.FfiSpaceAudience
+import uniffi.alkemio_ffi.FfiSpaceCan
+import uniffi.alkemio_ffi.FfiSpaceDetail
+import uniffi.alkemio_ffi.FfiSpaceDocumentSummary
+import uniffi.alkemio_ffi.FfiSpaceDocumentType
+import uniffi.alkemio_ffi.FfiSpaceKind
+import uniffi.alkemio_ffi.FfiSpaceMemberItem
+import uniffi.alkemio_ffi.FfiSpaceMembershipStatus
+import uniffi.alkemio_ffi.FfiSpaceMembershipSummary
+import uniffi.alkemio_ffi.FfiSpaceStage
+import uniffi.alkemio_ffi.FfiSpaceStatus
+import uniffi.alkemio_ffi.FfiSpaceSummary
+import uniffi.alkemio_ffi.FfiWorkObjectKind
+import uniffi.alkemio_ffi.FfiWopiDocumentSession
 import uniffi.alkemio_ffi.FfiRoomMember
 import uniffi.alkemio_ffi.FfiRoomSummary
 import uniffi.alkemio_ffi.FfiSendKeyBehavior
@@ -995,11 +1022,15 @@ object DemoFixtureFactory {
             createdAtMs = BASE_TS_MS - 10_800_000L,
             browserUrl = "https://example.org/posts/android-roadmap",
             documentTarget = null,
+            targetRoomId = "room-post-comments",
+            targetMessageId = "disc-m2",
+            targetSpaceId = "space-climate-lab",
+            targetPostId = "post-callout-1",
         ),
         FfiAlkemioNotificationItem(
             id = "notif-4",
-            category = "space",
-            kind = "invitation",
+            category = "SPACE_MEMBER",
+            kind = "invitation_received",
             title = "Invitation · Open Energy Transition",
             body = "Noah Becker invited you to collaborate as a contributor in Open Energy Transition.",
             actorName = "Noah Becker",
@@ -1010,8 +1041,35 @@ object DemoFixtureFactory {
             createdAtMs = BASE_TS_MS - 18_000_000L,
             browserUrl = "https://example.org/spaces/open-energy",
             documentTarget = null,
+            targetSpaceId = "space-open-energy",
+            targetRequestId = "req-open-energy-1",
         ),
     )
+
+    /**
+     * Actionable Activity Briefing notifications including an open Poll in `Needs you`
+     * (used by Activity Briefing demo/QA scenes while keeping `notifications()` at 4 items
+     * for existing unit test fixtures).
+     */
+    fun briefingNotifications(): List<FfiAlkemioNotificationItem> = listOf(
+        FfiAlkemioNotificationItem(
+            id = "notif-poll-1",
+            category = "post",
+            kind = "poll",
+            title = "Poll · Select Q2 Pilot Review Workshop Focus",
+            body = "Sofia Lind opened a poll in Climate Lab.",
+            actorName = "Sofia Lind",
+            actorAvatarMxc = null,
+            actorAvatarMonogram = "SL",
+            actorAvatarColorIndex = 4u,
+            isRead = false,
+            createdAtMs = BASE_TS_MS - 120_000L,
+            browserUrl = "https://example.org/spaces/climate-lab/posts/q2-workshop-slot",
+            documentTarget = null,
+            targetSpaceId = "space-climate-lab",
+            targetPostId = "post-poll-1",
+        ),
+    ) + notifications()
 
     private fun emptyAttrs(
         level: UInt? = null,
@@ -1322,14 +1380,149 @@ object DemoFixtureFactory {
             else -> null
         }
         val selectedTab = when (scene) {
-            "phone-activity", "phone-activity-detail-space" -> MobileRootTab.Activity
+            "phone-spaces-switcher",
+            "phone-space-lens",
+            "phone-space-poll-selected",
+            "phone-space-outline",
+            "phone-space-review-comments",
+            "phone-space-review-comments-peek",
+            "phone-space-review-comments-full",
+            -> MobileRootTab.Spaces
+            "phone-activity",
+            "phone-activity-detail-space",
+            "phone-activity-briefing",
+            -> MobileRootTab.Activity
             "phone-settings" -> MobileRootTab.Settings
             else -> MobileRootTab.Chats
         }
-        val showTabletActivity = scene == "tablet-activity-empty" || scene == "tablet-activity-detail-memo"
+        val showTabletActivity = scene == "tablet-activity-empty" ||
+            scene == "tablet-activity-detail-memo" ||
+            scene == "tablet-activity-briefing"
+        val showTabletSpaces = scene == "tablet-spaces-switcher" ||
+            scene == "tablet-space-lens" ||
+            scene == "tablet-space-poll-selected" ||
+            scene == "tablet-space-outline" ||
+            scene == "tablet-space-review-comments"
         val selectedNotifId = when (scene) {
             "tablet-activity-detail-memo" -> "notif-1"
+            "tablet-activity-briefing" -> "notif-poll-1"
             "phone-activity-detail-space" -> "notif-3"
+            else -> null
+        }
+        val demoSpaces = spaces()
+        val demoContinueWorking = continueWorkingItems()
+        val activeSpaceId = when (scene) {
+            "phone-space-lens",
+            "tablet-space-lens",
+            "phone-space-poll-selected",
+            "tablet-space-poll-selected",
+            "phone-space-outline",
+            "tablet-space-outline",
+            "phone-space-review-comments",
+            "phone-space-review-comments-peek",
+            "phone-space-review-comments-full",
+            "tablet-space-review-comments",
+            -> "space-climate-lab"
+            else -> null
+        }
+        val activeSpaceDetail = activeSpaceId?.let { spaceDetail(it) }
+        val activeSpacePosts = activeSpaceId?.let { spacePosts(it) } ?: emptyList()
+        val activeSpaceMembers = activeSpaceId?.let { spaceMembers(it) } ?: emptyList()
+        val reviewPost = if (scene == "phone-space-review-comments" ||
+            scene == "phone-space-review-comments-peek" ||
+            scene == "phone-space-review-comments-full" ||
+            scene == "tablet-space-review-comments"
+        ) {
+            activeSpacePosts.firstOrNull { it.id == "post-callout-1" }
+        } else {
+            null
+        }
+        val pollDrafts = when (scene) {
+            "phone-space-poll-selected",
+            "tablet-space-poll-selected",
+            -> mapOf("post-poll-1" to setOf("opt-1", "opt-2"))
+            "phone-activity-briefing",
+            "tablet-activity-briefing",
+            -> mapOf("post-poll-1" to setOf("opt-1"))
+            else -> emptyMap()
+        }
+        val demoDiscussion = when (scene) {
+            "phone-space-review-comments",
+            "phone-space-review-comments-peek",
+            "phone-space-review-comments-full",
+            "tablet-space-review-comments",
+            -> ActiveDiscussionState(
+                roomId = "room-post-comments",
+                kind = FfiRoomKind.COMMENTS,
+                title = "Municipal Mobility Proposals",
+                leaseId = 1uL,
+                isConnecting = false,
+                timeline = discussionTimeline("room-post-comments"),
+                highlightedMessageId = "disc-m2",
+                composerText = "> Prioritise e-bus charging corridors before winter.\n\n",
+                canSend = true,
+                canReact = true,
+                ownerTag = "post",
+            )
+            "phone-wopi-office",
+            "phone-wopi-office-discussion",
+            "tablet-wopi-office",
+            "phone-wopi-view-only",
+            "tablet-wopi-view-only",
+            -> ActiveDiscussionState(
+                roomId = "room-doc-discussion",
+                kind = FfiRoomKind.COMMENTS,
+                title = "Q2 Regional Impact Budget.xlsx",
+                leaseId = 2uL,
+                isConnecting = false,
+                timeline = discussionTimeline("room-post-comments"),
+                highlightedMessageId = "disc-m2",
+                canSend = true,
+                canReact = true,
+                ownerTag = "wopi",
+            )
+            else -> null
+        }
+        val demoWopi = when (scene) {
+            "phone-wopi-office",
+            "phone-wopi-office-discussion",
+            "tablet-wopi-office",
+            -> ActiveWopiDocumentState(
+                documentId = "doc-office-budget",
+                title = "Q2 Regional Impact Budget.xlsx",
+                docType = FfiSpaceDocumentType.OFFICE_SHEET,
+                browserUrl = "https://example.org/spaces/climate-lab/posts/q2-regional-impact-budget",
+                session = wopiSession(
+                    documentId = "doc-office-budget",
+                    title = "Q2 Regional Impact Budget.xlsx",
+                    docType = FfiSpaceDocumentType.OFFICE_SHEET,
+                    canEdit = true,
+                ),
+                isLoading = false,
+                discussionRoomId = "room-doc-discussion",
+                discussionTitle = "Q2 Regional Impact Budget.xlsx",
+                showDiscussion = scene == "tablet-wopi-office" || scene == "phone-wopi-office-discussion",
+                returnTitle = "Climate Lab",
+            )
+            "phone-wopi-view-only",
+            "tablet-wopi-view-only",
+            -> ActiveWopiDocumentState(
+                documentId = "doc-office-budget",
+                title = "Q2 Regional Impact Budget.xlsx",
+                docType = FfiSpaceDocumentType.OFFICE_SHEET,
+                browserUrl = "https://example.org/spaces/climate-lab/posts/q2-regional-impact-budget",
+                session = wopiSession(
+                    documentId = "doc-office-budget",
+                    title = "Q2 Regional Impact Budget.xlsx",
+                    docType = FfiSpaceDocumentType.OFFICE_SHEET,
+                    canEdit = false,
+                ),
+                isLoading = false,
+                discussionRoomId = "room-doc-discussion",
+                discussionTitle = "Q2 Regional Impact Budget.xlsx",
+                showDiscussion = false,
+                returnTitle = "Climate Lab",
+            )
             else -> null
         }
         val inspectorMode = when (scene) {
@@ -1415,7 +1608,18 @@ object DemoFixtureFactory {
         } else {
             null
         }
-        val notifications = notifications()
+        val notifications = if (scene == "phone-activity-briefing" || scene == "tablet-activity-briefing") {
+            briefingNotifications()
+        } else {
+            notifications()
+        }
+        val activityPolls = if (scene == "phone-activity-briefing" || scene == "tablet-activity-briefing") {
+            spacePosts("space-climate-lab")
+                .filter { it.poll != null }
+                .associateBy { it.id }
+        } else {
+            emptyMap()
+        }
         val tl = selectedRoomId?.let { timeline(it) } ?: emptyList()
         val mediaCache = if (demoImagePath != null) mapOf(DEMO_IMAGE_MXC to demoImagePath) else emptyMap()
         val lightbox = if (scene == "phone-lightbox") {
@@ -1485,7 +1689,32 @@ object DemoFixtureFactory {
             appPreferences = prefs,
             activeCompactTab = selectedTab,
             showTabletActivityFeed = showTabletActivity,
+            showTabletSpaces = showTabletSpaces,
             inspectorMode = inspectorMode,
+            spaces = demoSpaces,
+            continueWorkingItems = demoContinueWorking,
+            activeSpaceLensId = activeSpaceId,
+            activeSpaceDetail = activeSpaceDetail,
+            activeSpaceMembers = activeSpaceMembers,
+            spacePosts = activeSpacePosts,
+            showSpaceOutlineSheet = scene == "phone-space-outline" || scene == "tablet-space-outline",
+            activeSpacePost = reviewPost,
+            reviewModeActive = reviewPost != null,
+            reviewModeResponses = reviewPost?.let { postResponses(it.id) } ?: emptyList(),
+            pollDraftSelections = pollDrafts,
+            activeDiscussion = demoDiscussion,
+            showPhoneDiscussionSheet = scene == "phone-space-review-comments" ||
+                scene == "phone-space-review-comments-peek" ||
+                scene == "phone-space-review-comments-full" ||
+                scene == "phone-wopi-office-discussion",
+            phoneDiscussionDetentIndex = when (scene) {
+                "phone-space-review-comments-peek" -> 0
+                "phone-space-review-comments-full" -> 2
+                else -> 1
+            },
+            activityQueueActive = scene == "tablet-activity-briefing",
+            activityPollsByPostId = activityPolls,
+            activeWopiDocument = demoWopi,
             activeCall = activeCall,
             isCallChatVisible = scene == "call-stage-share-chat" || scene == "call-stage-phone-chat",
             callRoomTimeline = if (activeCall != null) timeline(activeCall.roomId) else emptyList(),
@@ -1494,6 +1723,601 @@ object DemoFixtureFactory {
             isDemoMode = true,
         )
     }
+
+    fun spaces(): List<FfiSpaceSummary> = listOf(
+        FfiSpaceSummary(
+            id = "space-climate-lab",
+            parentId = "space-eu-hub",
+            parentTitle = "European Cities Hub",
+            handle = "climate-lab",
+            displayName = "Climate Lab",
+            tagline = "Co-designing municipal decarbonisation pilots across partner cities.",
+            url = "https://example.org/spaces/climate-lab",
+            kind = FfiSpaceKind.SPACE,
+            status = FfiSpaceStatus.ACTIVE,
+            depth = 1u,
+            audience = FfiSpaceAudience.REGISTERED,
+            memberCount = 42u,
+            currentStageName = "Stage 2 · Pilot Review",
+            avatarMonogram = "CL",
+            avatarColorIndex = 2u,
+            isPinnedLocal = true,
+            lastParticipatedAtMs = BASE_TS_MS - 600_000L,
+        ),
+        FfiSpaceSummary(
+            id = "space-open-energy",
+            parentId = null,
+            parentTitle = null,
+            handle = "open-energy",
+            displayName = "Open Energy Transition",
+            tagline = "Shared grid models, tariff research, and community microgrid kits.",
+            url = "https://example.org/spaces/open-energy",
+            kind = FfiSpaceKind.SPACE,
+            status = FfiSpaceStatus.ACTIVE,
+            depth = 0u,
+            audience = FfiSpaceAudience.PUBLIC,
+            memberCount = 118u,
+            currentStageName = "Discovery",
+            avatarMonogram = "OE",
+            avatarColorIndex = 5u,
+            isPinnedLocal = true,
+            lastParticipatedAtMs = BASE_TS_MS - 3_600_000L,
+        ),
+        FfiSpaceSummary(
+            id = "space-mobility-sub",
+            parentId = "space-climate-lab",
+            parentTitle = "Climate Lab",
+            handle = "urban-mobility",
+            displayName = "Urban Mobility Working Group",
+            tagline = "E-bus corridors and bike lane telemetry.",
+            url = "https://example.org/spaces/urban-mobility",
+            kind = FfiSpaceKind.SPACE,
+            status = FfiSpaceStatus.ACTIVE,
+            depth = 2u,
+            audience = FfiSpaceAudience.RESTRICTED,
+            memberCount = 19u,
+            currentStageName = "Field Trials",
+            avatarMonogram = "UM",
+            avatarColorIndex = 0u,
+            isPinnedLocal = false,
+            lastParticipatedAtMs = BASE_TS_MS - 86_400_000L,
+        ),
+    )
+
+    fun continueWorkingItems(): List<FfiContinueWorkingItem> = listOf(
+        FfiContinueWorkingItem(
+            objectId = "doc-office-budget",
+            kind = FfiWorkObjectKind.OFFICE_DOC,
+            title = "Q2 Regional Impact Budget.xlsx",
+            spaceId = "space-climate-lab",
+            spaceTitle = "Climate Lab",
+            isLocalDraft = false,
+            touchedAtMs = BASE_TS_MS - 180_000L,
+        ),
+        FfiContinueWorkingItem(
+            objectId = "post-callout-1",
+            kind = FfiWorkObjectKind.POST,
+            title = "Municipal Mobility Proposals",
+            spaceId = "space-climate-lab",
+            spaceTitle = "Climate Lab",
+            isLocalDraft = false,
+            touchedAtMs = BASE_TS_MS - 900_000L,
+        ),
+        FfiContinueWorkingItem(
+            objectId = "doc-memo-policy",
+            kind = FfiWorkObjectKind.MEMO,
+            title = "Climate Lab Policy Sprint",
+            spaceId = "space-climate-lab",
+            spaceTitle = "Climate Lab",
+            isLocalDraft = false,
+            touchedAtMs = BASE_TS_MS - 3_200_000L,
+        ),
+    )
+
+    fun spaceDetail(spaceId: String): FfiSpaceDetail {
+        val summary = spaces().firstOrNull { it.id == spaceId } ?: spaces().first()
+        return FfiSpaceDetail(
+            summary = summary,
+            description = summary.tagline ?: "Collaborative community workspace.",
+            tags = listOf("Climate", "Policy", "Pilots"),
+            stages = listOf(
+                FfiSpaceStage(
+                    id = "stage-1",
+                    name = "Stage 1 · Framing",
+                    description = "Collect problem briefs and baselines.",
+                    sortOrder = 1,
+                    isCurrent = false,
+                    isHidden = false,
+                ),
+                FfiSpaceStage(
+                    id = "stage-2",
+                    name = "Stage 2 · Pilot Review",
+                    description = "Review municipal proposals and align Q2 budgets.",
+                    sortOrder = 2,
+                    isCurrent = true,
+                    isHidden = false,
+                ),
+                FfiSpaceStage(
+                    id = "stage-hidden",
+                    name = "Internal Archive",
+                    description = null,
+                    sortOrder = 3,
+                    isCurrent = false,
+                    isHidden = true,
+                ),
+            ),
+            currentStageId = "stage-2",
+            subspaces = spaces().filter { it.parentId == summary.id },
+            leads = listOf(
+                FfiSpaceActorSummary(
+                    id = "actor-marcus",
+                    displayName = "Marcus Chen",
+                    handle = "marcus",
+                    actorType = "USER",
+                    avatarMxc = null,
+                    avatarMonogram = "MC",
+                    avatarColorIndex = 1u,
+                ),
+                FfiSpaceActorSummary(
+                    id = "actor-sofia",
+                    displayName = "Sofia Lind",
+                    handle = "sofia",
+                    actorType = "USER",
+                    avatarMxc = null,
+                    avatarMonogram = "SL",
+                    avatarColorIndex = 4u,
+                ),
+            ),
+            host = null,
+            videoCallUrl = "https://meet.example.org/climate-lab-sync",
+            updatesRoomId = "room-space-updates",
+            membership = FfiSpaceMembershipSummary(
+                status = if (spaceId == "space-open-energy") FfiSpaceMembershipStatus.NONE else FfiSpaceMembershipStatus.MEMBER,
+                roles = if (spaceId == "space-open-energy") emptyList() else listOf("Contributor"),
+                requestId = null,
+                requestAvailableEvents = emptyList(),
+                wouldJoin = if (spaceId == "space-open-energy") {
+                    listOf(
+                        FfiJoiningSpacePreview(
+                            displayName = "European Cities Hub",
+                            url = "https://example.org/spaces/eu-hub",
+                        ),
+                    )
+                } else {
+                    emptyList()
+                },
+            ),
+            can = FfiSpaceCan(
+                read = true,
+                update = false,
+                createPost = true,
+                createEvent = true,
+                createDocument = true,
+                invite = true,
+                readActivity = true,
+                join = spaceId == "space-open-energy",
+                apply = false,
+            ),
+        )
+    }
+
+    fun spacePosts(spaceId: String): List<FfiPostItem> {
+        val lead = FfiSpaceActorSummary(
+            id = "actor-marcus",
+            displayName = "Marcus Chen",
+            handle = "marcus",
+            actorType = "USER",
+            avatarMxc = null,
+            avatarMonogram = "MC",
+            avatarColorIndex = 1u,
+        )
+        val sofia = FfiSpaceActorSummary(
+            id = "actor-sofia",
+            displayName = "Sofia Lind",
+            handle = "sofia",
+            actorType = "USER",
+            avatarMxc = null,
+            avatarMonogram = "SL",
+            avatarColorIndex = 4u,
+        )
+        val defaultCan = FfiPostCan(
+            read = true,
+            update = false,
+            delete = false,
+            respond = true,
+            readAllResponses = true,
+            comment = true,
+            react = true,
+            vote = true,
+        )
+        return listOf(
+            FfiPostItem(
+                id = "post-poll-1",
+                spaceId = spaceId,
+                spaceTitle = "Climate Lab",
+                parentPostId = null,
+                stageId = "stage-2",
+                stageName = "Stage 2 · Pilot Review",
+                handle = "q2-workshop-slot",
+                url = "https://example.org/spaces/climate-lab/posts/q2-workshop-slot",
+                title = "Select Q2 Pilot Review Workshop Focus",
+                tagline = "Pick up to two topics for Thursday's partner synthesis.",
+                description = "Your votes set the agenda for the 90-minute cross-city workshop.",
+                tags = listOf("Workshop", "Q2"),
+                sortOrder = 1,
+                status = FfiPostStatus.PUBLISHED,
+                contentKind = FfiPostContentKind.POLL,
+                responseKind = null,
+                responseCount = 0u,
+                commentsEnabled = true,
+                author = sofia,
+                createdAtMs = BASE_TS_MS - 7_200_000L,
+                updatedAtMs = BASE_TS_MS - 1_800_000L,
+                reactionTotal = 6u,
+                myReactionEmoji = "👍",
+                room = FfiPostRoomRef(
+                    id = "room-post-comments",
+                    kind = FfiRoomKind.COMMENTS,
+                    messageCount = 3u,
+                    lastMessageAtMs = BASE_TS_MS - 1_200_000L,
+                    canCreateMessage = true,
+                    canReact = true,
+                ),
+                can = defaultCan,
+                document = null,
+                poll = FfiPollContentView(
+                    question = "Which topics should lead Thursday's review?",
+                    status = FfiPollStatus.OPEN,
+                    deadlineMs = BASE_TS_MS + 86_400_000L,
+                    options = listOf(
+                        FfiPollOptionItem("opt-1", "E-bus depot charging roadmap", 1, 14u, 48u, false),
+                        FfiPollOptionItem("opt-2", "Shared municipal procurement pack", 2, 10u, 34u, false),
+                        FfiPollOptionItem("opt-3", "Open telemetry sensor standards", 3, 5u, 18u, false),
+                    ),
+                    totalVotes = 29u,
+                    myVotes = emptyList(),
+                    allowsMultiple = true,
+                    minChoices = 1u,
+                    maxChoices = 2u,
+                ),
+                event = null,
+                link = null,
+                gallery = emptyList(),
+                curatedContributors = emptyList(),
+                curatedSpaces = emptyList(),
+            ),
+            FfiPostItem(
+                id = "post-callout-1",
+                spaceId = spaceId,
+                spaceTitle = "Climate Lab",
+                parentPostId = null,
+                stageId = "stage-2",
+                stageName = "Stage 2 · Pilot Review",
+                handle = "municipal-mobility-proposals",
+                url = "https://example.org/spaces/climate-lab/posts/municipal-mobility-proposals",
+                title = "Municipal Mobility Proposals",
+                tagline = "Open callout for city pilot submissions ahead of the Q2 funding committee.",
+                description = "Review each city proposal and quote key recommendations into Discussion.",
+                tags = listOf("Callout", "Mobility"),
+                sortOrder = 2,
+                status = FfiPostStatus.PUBLISHED,
+                contentKind = FfiPostContentKind.CTA,
+                responseKind = "Proposal",
+                responseCount = 2u,
+                commentsEnabled = true,
+                author = lead,
+                createdAtMs = BASE_TS_MS - 14_400_000L,
+                updatedAtMs = BASE_TS_MS - 3_600_000L,
+                reactionTotal = 9u,
+                myReactionEmoji = null,
+                room = FfiPostRoomRef(
+                    id = "room-post-comments",
+                    kind = FfiRoomKind.COMMENTS,
+                    messageCount = 4u,
+                    lastMessageAtMs = BASE_TS_MS - 900_000L,
+                    canCreateMessage = true,
+                    canReact = true,
+                ),
+                can = defaultCan,
+                document = null,
+                poll = null,
+                event = null,
+                link = null,
+                gallery = emptyList(),
+                curatedContributors = emptyList(),
+                curatedSpaces = emptyList(),
+            ),
+            FfiPostItem(
+                id = "post-doc-office-1",
+                spaceId = spaceId,
+                spaceTitle = "Climate Lab",
+                parentPostId = null,
+                stageId = "stage-2",
+                stageName = "Stage 2 · Pilot Review",
+                handle = "q2-regional-impact-budget",
+                url = "https://example.org/spaces/climate-lab/posts/q2-regional-impact-budget",
+                title = "Q2 Regional Impact Budget",
+                tagline = "Live Collabora spreadsheet tracking city allocations and co-financing.",
+                description = "Open directly in the isolated Collabora Office sheet with Discussion alongside.",
+                tags = listOf("Budget", "Docs"),
+                sortOrder = 3,
+                status = FfiPostStatus.PUBLISHED,
+                contentKind = FfiPostContentKind.DOCUMENT,
+                responseKind = null,
+                responseCount = 0u,
+                commentsEnabled = true,
+                author = lead,
+                createdAtMs = BASE_TS_MS - 28_800_000L,
+                updatedAtMs = BASE_TS_MS - 4_200_000L,
+                reactionTotal = 4u,
+                myReactionEmoji = null,
+                room = FfiPostRoomRef(
+                    id = "room-doc-discussion",
+                    kind = FfiRoomKind.COMMENTS,
+                    messageCount = 2u,
+                    lastMessageAtMs = BASE_TS_MS - 2_000_000L,
+                    canCreateMessage = true,
+                    canReact = true,
+                ),
+                can = defaultCan,
+                document = FfiSpaceDocumentSummary(
+                    id = "doc-office-budget",
+                    docType = FfiSpaceDocumentType.OFFICE_SHEET,
+                    engine = "collabora",
+                    title = "Q2 Regional Impact Budget.xlsx",
+                    url = "https://office.example.org/browser/dist/cool.html?WOPISrc=https://example.org/wopi/files/doc-office-budget",
+                    previewUrl = null,
+                    canRead = true,
+                    canEdit = true,
+                    updatedAtMs = BASE_TS_MS - 4_200_000L,
+                ),
+                poll = null,
+                event = null,
+                link = null,
+                gallery = emptyList(),
+                curatedContributors = emptyList(),
+                curatedSpaces = emptyList(),
+            ),
+            FfiPostItem(
+                id = "post-event-1",
+                spaceId = spaceId,
+                spaceTitle = "Climate Lab",
+                parentPostId = null,
+                stageId = "stage-1",
+                stageName = "Stage 1 · Framing",
+                handle = "spring-townhall",
+                url = "https://example.org/spaces/climate-lab/posts/spring-townhall",
+                title = "Spring Partner Synthesis Session",
+                tagline = "Cross-working-group review of stage deliverables.",
+                description = null,
+                tags = listOf("Event"),
+                sortOrder = 4,
+                status = FfiPostStatus.PUBLISHED,
+                contentKind = FfiPostContentKind.EVENT,
+                responseKind = null,
+                responseCount = 0u,
+                commentsEnabled = false,
+                author = sofia,
+                createdAtMs = BASE_TS_MS - 50_000_000L,
+                updatedAtMs = BASE_TS_MS - 12_000_000L,
+                reactionTotal = 3u,
+                myReactionEmoji = null,
+                room = null,
+                can = defaultCan,
+                document = null,
+                poll = null,
+                event = FfiEventContentView(
+                    startsAt = "Thu 14:00 CET",
+                    endsAt = "15:30 CET",
+                    startsOn = "2026-05-14",
+                    endsOn = "2026-05-14",
+                    allDay = false,
+                    timezone = "Europe/Amsterdam",
+                    location = "Online · External meeting link",
+                    eventType = "Workshop",
+                ),
+                link = FfiLinkContentView(
+                    url = "https://example.org/climate-lab/briefing",
+                    title = "Read the 2026 Municipal Synthesis Brief",
+                    description = "Summary of partner city baselines and funding criteria.",
+                ),
+                gallery = emptyList(),
+                curatedContributors = listOf(lead, sofia),
+                curatedSpaces = spaces().filter { it.id != spaceId }.take(1),
+            ),
+        )
+    }
+
+    fun postResponses(postId: String): List<FfiPostItem> {
+        val priya = FfiSpaceActorSummary(
+            id = "actor-priya",
+            displayName = "Priya Patel",
+            handle = "priya",
+            actorType = "USER",
+            avatarMxc = null,
+            avatarMonogram = "PP",
+            avatarColorIndex = 2u,
+        )
+        val noah = FfiSpaceActorSummary(
+            id = "actor-noah",
+            displayName = "Noah Becker",
+            handle = "noah",
+            actorType = "USER",
+            avatarMxc = null,
+            avatarMonogram = "NB",
+            avatarColorIndex = 5u,
+        )
+        val can = FfiPostCan(true, false, false, false, true, true, true, false)
+        return listOf(
+            FfiPostItem(
+                id = "resp-1",
+                spaceId = "space-climate-lab",
+                spaceTitle = "Climate Lab",
+                parentPostId = postId,
+                stageId = "stage-2",
+                stageName = "Stage 2 · Pilot Review",
+                handle = "rotterdam-ebus",
+                url = null,
+                title = "Rotterdam E-Bus Depot Charging Corridor",
+                tagline = "Prioritise e-bus charging corridors before winter.",
+                description = "Prioritise e-bus charging corridors before winter by co-locating rapid chargers with municipal solar canopies. Estimated 34% peak-load reduction across 18 articulated routes.",
+                tags = listOf("Mobility"),
+                sortOrder = 1,
+                status = FfiPostStatus.PUBLISHED,
+                contentKind = FfiPostContentKind.FORM_RESPONSE,
+                responseKind = null,
+                responseCount = 0u,
+                commentsEnabled = true,
+                author = priya,
+                createdAtMs = BASE_TS_MS - 5_400_000L,
+                updatedAtMs = BASE_TS_MS - 2_200_000L,
+                reactionTotal = 5u,
+                myReactionEmoji = "🔥",
+                room = FfiPostRoomRef("room-post-comments", FfiRoomKind.COMMENTS, 2u, BASE_TS_MS - 900_000L, true, true),
+                can = can,
+                document = null,
+                poll = null,
+                event = null,
+                link = null,
+                gallery = emptyList(),
+                curatedContributors = emptyList(),
+                curatedSpaces = emptyList(),
+            ),
+            FfiPostItem(
+                id = "resp-2",
+                spaceId = "space-climate-lab",
+                spaceTitle = "Climate Lab",
+                parentPostId = postId,
+                stageId = "stage-2",
+                stageName = "Stage 2 · Pilot Review",
+                handle = "utrecht-cycle-sensors",
+                url = null,
+                title = "Utrecht Protected Cycle Lane Telemetry",
+                tagline = "Open sensor kit measuring winter ridership and safety.",
+                description = "Deploy 40 privacy-preserving pneumatic counters along regional commuter corridors with live open data exports.",
+                tags = listOf("Cycling"),
+                sortOrder = 2,
+                status = FfiPostStatus.PUBLISHED,
+                contentKind = FfiPostContentKind.FORM_RESPONSE,
+                responseKind = null,
+                responseCount = 0u,
+                commentsEnabled = true,
+                author = noah,
+                createdAtMs = BASE_TS_MS - 8_400_000L,
+                updatedAtMs = BASE_TS_MS - 4_200_000L,
+                reactionTotal = 3u,
+                myReactionEmoji = null,
+                room = FfiPostRoomRef("room-post-comments", FfiRoomKind.COMMENTS, 1u, BASE_TS_MS - 1_500_000L, true, true),
+                can = can,
+                document = null,
+                poll = null,
+                event = null,
+                link = null,
+                gallery = emptyList(),
+                curatedContributors = emptyList(),
+                curatedSpaces = emptyList(),
+            ),
+        )
+    }
+
+    fun spaceMembers(spaceId: String): List<FfiSpaceMemberItem> = listOf(
+        FfiSpaceMemberItem(
+            id = "mem-1-$spaceId",
+            actor = FfiSpaceActorSummary("actor-marcus", "Marcus Chen", "marcus", "USER", null, "MC", 1u),
+            roles = listOf("Lead"),
+            joinedAtMs = BASE_TS_MS - 864_000_000L,
+        ),
+        FfiSpaceMemberItem(
+            id = "mem-2-$spaceId",
+            actor = FfiSpaceActorSummary("actor-sofia", "Sofia Lind", "sofia", "USER", null, "SL", 4u),
+            roles = listOf("Lead"),
+            joinedAtMs = BASE_TS_MS - 764_000_000L,
+        ),
+        FfiSpaceMemberItem(
+            id = "mem-3-$spaceId",
+            actor = FfiSpaceActorSummary("actor-priya", "Priya Patel", "priya", "USER", null, "PP", 2u),
+            roles = listOf("Contributor"),
+            joinedAtMs = BASE_TS_MS - 464_000_000L,
+        ),
+    )
+
+    fun discussionTimeline(roomId: String): List<FfiTimelineItem> = listOf(
+        FfiTimelineItem(
+            id = "disc-m1",
+            matrixEventId = "\$disc-m1",
+            roomId = roomId,
+            senderId = "actor-marcus",
+            senderName = "Marcus Chen",
+            senderAvatarMxc = null,
+            senderAvatarMonogram = "MC",
+            senderAvatarColorIndex = 1u,
+            timestampMs = BASE_TS_MS - 3_600_000L,
+            bodyPlain = "The Rotterdam depot numbers align cleanly with our Q2 co-financing envelope.",
+            bodyHtml = null,
+            richBlocks = emptyList(),
+            mentionedUserIds = emptyList(),
+            mentionsRoom = false,
+            mediaMxcUri = null,
+            mediaMimeType = null,
+            mediaFilename = null,
+            isVoiceNote = false,
+            isRedacted = false,
+            isEdited = false,
+            replyToId = null,
+            threadRootId = null,
+            threadReplyCount = 0u,
+            reactions = listOf(FfiReactionGroup("👍", 3u, true, "\$react-1")),
+            sendState = FfiSendState.SENT,
+            localEchoId = null,
+            serverTsObserved = true,
+        ),
+        FfiTimelineItem(
+            id = "disc-m2",
+            matrixEventId = "\$disc-m2",
+            roomId = roomId,
+            senderId = "actor-priya",
+            senderName = "Priya Patel",
+            senderAvatarMxc = null,
+            senderAvatarMonogram = "PP",
+            senderAvatarColorIndex = 2u,
+            timestampMs = BASE_TS_MS - 1_800_000L,
+            bodyPlain = "> Estimated 34% peak-load reduction across 18 articulated routes.\n\nCan we validate grid-interconnect lead times before Thursday's vote?",
+            bodyHtml = null,
+            richBlocks = emptyList(),
+            mentionedUserIds = emptyList(),
+            mentionsRoom = false,
+            mediaMxcUri = null,
+            mediaMimeType = null,
+            mediaFilename = null,
+            isVoiceNote = false,
+            isRedacted = false,
+            isEdited = false,
+            replyToId = null,
+            threadRootId = null,
+            threadReplyCount = 0u,
+            reactions = listOf(FfiReactionGroup("🔥", 2u, false, null)),
+            sendState = FfiSendState.SENT,
+            localEchoId = null,
+            serverTsObserved = true,
+        ),
+    )
+
+    fun wopiSession(
+        documentId: String = "doc-office-budget",
+        title: String = "Q2 Regional Impact Budget.xlsx",
+        docType: FfiSpaceDocumentType = FfiSpaceDocumentType.OFFICE_SHEET,
+        canEdit: Boolean = true,
+    ): FfiWopiDocumentSession = FfiWopiDocumentSession(
+        documentId = documentId,
+        docType = docType,
+        title = title,
+        editorUrl = "https://office.example.org/browser/dist/cool.html?WOPISrc=https%3A%2F%2Fexample.org%2Fwopi%2Ffiles%2F$documentId",
+        token = "demo-wopi-token",
+        expiresAt = "2026-12-24T19:00:00Z",
+        expiresAtMs = BASE_TS_MS + 3_600_000L,
+        editDeniedReason = if (canEdit) null else "You have view-only access to this document.",
+        canEdit = canEdit,
+    )
 
     /**
      * Rich multi-element demo Whiteboard encoded as genuine AKDL v1 & v2 display lists

@@ -327,4 +327,110 @@ class VisualQaScreenshotTest {
     @Test
     @Config(sdk = [34], qualifiers = "w1280dp-h800dp-xhdpi")
     fun captureTabletWhiteboardEditDark() = captureScene("tablet-whiteboard-edit", FfiAppearancePreference.DARK, 1280, "tablet-whiteboard-edit-dark.png")
+
+    // WP-M7-1b: Spaces Lens, Outline, Review Mode + Comments, Actionable Activity Briefing & Collabora WOPI
+
+    @Test
+    @Config(sdk = [34], qualifiers = "w393dp-h852dp-xxhdpi")
+    fun capturePhoneSpacesSwitcherLight() = captureScene("phone-spaces-switcher", FfiAppearancePreference.LIGHT, 393, "phone-spaces-switcher-light.png")
+
+    @Test
+    @Config(sdk = [34], qualifiers = "w393dp-h852dp-xxhdpi")
+    fun capturePhoneSpacesSwitcherDark() = captureScene("phone-spaces-switcher", FfiAppearancePreference.DARK, 393, "phone-spaces-switcher-dark.png")
+
+    @Test
+    @Config(sdk = [34], qualifiers = "w1280dp-h800dp-xhdpi")
+    fun captureTabletSpacesSwitcherLight() = captureScene("tablet-spaces-switcher", FfiAppearancePreference.LIGHT, 1280, "tablet-spaces-switcher-light.png")
+
+    @Test
+    @Config(sdk = [34], qualifiers = "w393dp-h852dp-xxhdpi")
+    fun capturePhoneSpaceLensLight() = captureScene("phone-space-lens", FfiAppearancePreference.LIGHT, 393, "phone-space-lens-light.png")
+
+    @Test
+    @Config(sdk = [34], qualifiers = "w393dp-h852dp-xxhdpi")
+    fun capturePhoneSpaceLensDark() = captureScene("phone-space-lens", FfiAppearancePreference.DARK, 393, "phone-space-lens-dark.png")
+
+    @Test
+    @Config(sdk = [34], qualifiers = "w1280dp-h800dp-xhdpi")
+    fun captureTabletSpaceLensLight() = captureScene("tablet-space-lens", FfiAppearancePreference.LIGHT, 1280, "tablet-space-lens-light.png")
+
+    @Test
+    @Config(sdk = [34], qualifiers = "w1280dp-h800dp-xhdpi")
+    fun captureTabletSpaceLensDark() = captureScene("tablet-space-lens", FfiAppearancePreference.DARK, 1280, "tablet-space-lens-dark.png")
+
+    @Test
+    @Config(sdk = [34], qualifiers = "w393dp-h852dp-xxhdpi")
+    fun capturePhoneSpacePollSelectedLight() = captureScene("phone-space-poll-selected", FfiAppearancePreference.LIGHT, 393, "phone-space-poll-selected-light.png")
+
+    @Test
+    @Config(sdk = [34], qualifiers = "w1280dp-h800dp-xhdpi")
+    fun captureTabletSpacePollSelectedDark() = captureScene("tablet-space-poll-selected", FfiAppearancePreference.DARK, 1280, "tablet-space-poll-selected-dark.png")
+
+    @Test
+    @Config(sdk = [34], qualifiers = "w393dp-h852dp-xxhdpi")
+    fun capturePhoneSpaceOutlineLight() = captureScene("phone-space-outline", FfiAppearancePreference.LIGHT, 393, "phone-space-outline-light.png")
+
+    @Test
+    @Config(sdk = [34], qualifiers = "w1280dp-h800dp-xhdpi")
+    fun captureTabletSpaceOutlineDark() = captureScene("tablet-space-outline", FfiAppearancePreference.DARK, 1280, "tablet-space-outline-dark.png")
+
+    @Test
+    @Config(sdk = [34], qualifiers = "w393dp-h852dp-xxhdpi")
+    fun capturePhoneSpaceReviewCommentsLight() = captureScene("phone-space-review-comments", FfiAppearancePreference.LIGHT, 393, "phone-space-review-comments-light.png")
+
+    @Test
+    @Config(sdk = [34], qualifiers = "w393dp-h852dp-xxhdpi")
+    fun capturePhoneSpaceReviewCommentsPeekLight() = captureScene("phone-space-review-comments-peek", FfiAppearancePreference.LIGHT, 393, "phone-space-review-comments-peek-light.png")
+
+    @Test
+    @Config(sdk = [34], qualifiers = "w393dp-h852dp-xxhdpi")
+    fun capturePhoneSpaceReviewCommentsDark() = captureScene("phone-space-review-comments", FfiAppearancePreference.DARK, 393, "phone-space-review-comments-dark.png")
+
+    @Test
+    @Config(sdk = [34], qualifiers = "w393dp-h852dp-xxhdpi")
+    fun capturePhoneSpaceReviewCommentsFullDark() = captureScene("phone-space-review-comments-full", FfiAppearancePreference.DARK, 393, "phone-space-review-comments-full-dark.png")
+
+    @Test
+    @Config(sdk = [34], qualifiers = "w1280dp-h800dp-xhdpi")
+    fun captureTabletSpaceReviewCommentsDark() = captureScene("tablet-space-review-comments", FfiAppearancePreference.DARK, 1280, "tablet-space-review-comments-dark.png")
+
+    @Test
+    @Config(sdk = [34], qualifiers = "w393dp-h852dp-xxhdpi")
+    fun capturePhoneActivityBriefingLight() = captureScene("phone-activity-briefing", FfiAppearancePreference.LIGHT, 393, "phone-activity-briefing-light.png")
+
+    @Test
+    @Config(sdk = [34], qualifiers = "w393dp-h852dp-xxhdpi")
+    fun capturePhoneActivityBriefingDark() = captureScene("phone-activity-briefing", FfiAppearancePreference.DARK, 393, "phone-activity-briefing-dark.png")
+
+    @Test
+    @Config(sdk = [34], qualifiers = "w1280dp-h800dp-xhdpi")
+    fun captureTabletActivityBriefingLight() = captureScene("tablet-activity-briefing", FfiAppearancePreference.LIGHT, 1280, "tablet-activity-briefing-light.png")
+
+    @Test
+    @Config(sdk = [34], qualifiers = "w1280dp-h800dp-xhdpi")
+    fun captureTabletActivityBriefingDark() = captureScene("tablet-activity-briefing", FfiAppearancePreference.DARK, 1280, "tablet-activity-briefing-dark.png")
+
+    @Test
+    @Config(sdk = [34], qualifiers = "w393dp-h852dp-xxhdpi")
+    fun capturePhoneWopiOfficeLight() = captureScene("phone-wopi-office", FfiAppearancePreference.LIGHT, 393, "phone-wopi-office-light.png")
+
+    @Test
+    @Config(sdk = [34], qualifiers = "w393dp-h852dp-xxhdpi")
+    fun capturePhoneWopiOfficeDiscussionLight() = captureScene("phone-wopi-office-discussion", FfiAppearancePreference.LIGHT, 393, "phone-wopi-office-discussion-light.png")
+
+    @Test
+    @Config(sdk = [34], qualifiers = "w393dp-h852dp-xxhdpi")
+    fun capturePhoneWopiOfficeDiscussionDark() = captureScene("phone-wopi-office-discussion", FfiAppearancePreference.DARK, 393, "phone-wopi-office-discussion-dark.png")
+
+    @Test
+    @Config(sdk = [34], qualifiers = "w393dp-h852dp-xxhdpi")
+    fun capturePhoneWopiViewOnlyLight() = captureScene("phone-wopi-view-only", FfiAppearancePreference.LIGHT, 393, "phone-wopi-view-only-light.png")
+
+    @Test
+    @Config(sdk = [34], qualifiers = "w1280dp-h800dp-xhdpi")
+    fun captureTabletWopiViewOnlyDark() = captureScene("tablet-wopi-view-only", FfiAppearancePreference.DARK, 1280, "tablet-wopi-view-only-dark.png")
+
+    @Test
+    @Config(sdk = [34], qualifiers = "w1280dp-h800dp-xhdpi")
+    fun captureTabletWopiOfficeDark() = captureScene("tablet-wopi-office", FfiAppearancePreference.DARK, 1280, "tablet-wopi-office-dark.png")
 }
