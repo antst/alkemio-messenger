@@ -5589,6 +5589,18 @@ private slots:
             void getSpaceDetailJson(const QString &spaceId,
                                     std::function<void(BackendResult<QString>)> cb) override {
                 ++getSpaceDetailCalls;
+                if (spaceId == QLatin1String("space-private-null-mem")) {
+                    // Private top-level Space where server-go READ_META returns membership: null
+                    cb(BackendResult<QString>::ok(QStringLiteral(
+                        "{\"can\":{\"read\":false},\"membership\":null}")));
+                    return;
+                }
+                if (spaceId == QLatin1String("space-private-default-mem")) {
+                    // Rust SpaceDetail defaulted membership when server-go READ_META hid membership
+                    cb(BackendResult<QString>::ok(QStringLiteral(
+                        "{\"can\":{\"read\":false},\"membership\":{\"status\":\"none\",\"request_id\":null,\"request_available_events\":[]}}")));
+                    return;
+                }
                 MockAlkemioBackend::getSpaceDetailJson(spaceId, std::move(cb));
             }
 
@@ -5643,6 +5655,36 @@ private slots:
                                 .createdAtMs = now - 1LL * 3'600'000,
                                 .targetSpaceId = QStringLiteral("space-coastal"),
                                 .targetRequestId = QStringLiteral("req-vc-open"),
+                            });
+                            // 4. Private Space pending invite (`can.read == false`, `membership: null`) -> MUST stay actionable!
+                            res.value->items.append(AlkemioNotificationItemDto{
+                                .id = QStringLiteral("notif-private-null-mem"),
+                                .category = QStringLiteral("space_member"),
+                                .kind = QStringLiteral("invitation_received"),
+                                .title = QStringLiteral("Private Board Room invite"),
+                                .body = QStringLiteral("Invited to a private top-level Space."),
+                                .actorName = QStringLiteral("Maya Lin"),
+                                .actorAvatarMonogram = QStringLiteral("ML"),
+                                .actorAvatarColorIndex = 1,
+                                .isRead = false,
+                                .createdAtMs = now - 2LL * 3'600'000,
+                                .targetSpaceId = QStringLiteral("space-private-null-mem"),
+                                .targetRequestId = QStringLiteral("req-private-null"),
+                            });
+                            // 5. Private Space read pending invite (`can.read == false`, defaulted `{status:"none",request_id:null}`) -> MUST stay in Still open!
+                            res.value->items.append(AlkemioNotificationItemDto{
+                                .id = QStringLiteral("notif-private-default-mem"),
+                                .category = QStringLiteral("space_member"),
+                                .kind = QStringLiteral("invitation_received"),
+                                .title = QStringLiteral("Private Research Vault invite"),
+                                .body = QStringLiteral("Viewed earlier; still pending."),
+                                .actorName = QStringLiteral("Liam Patel"),
+                                .actorAvatarMonogram = QStringLiteral("LP"),
+                                .actorAvatarColorIndex = 2,
+                                .isRead = true,
+                                .createdAtMs = now - 8LL * 3'600'000,
+                                .targetSpaceId = QStringLiteral("space-private-default-mem"),
+                                .targetRequestId = QStringLiteral("req-private-default"),
                             });
                         }
                         cb(std::move(res));
@@ -5723,6 +5765,22 @@ private slots:
         QVERIFY(vcInvite.has_value());
         QCOMPARE(ctrl.notifications()->isItemActionableSpaceInvitation(*vcInvite), true);
         QCOMPARE(ctrl.notifications()->classifyBucketForItem(*vcInvite), QStringLiteral("needs_you"));
+
+        // Private top-level Space invites (`can.read == false` with `membership: null` OR defaulted `{status:"none", request_id:null}`)
+        // MUST NOT be falsely settled — Accept/Decline stays visible and they stay in Needs you / Still open!
+        const auto privNull = ctrl.notifications()->notificationById(QStringLiteral("notif-private-null-mem"));
+        QVERIFY(privNull.has_value());
+        QCOMPARE(ctrl.notifications()->isItemActionableSpaceInvitation(*privNull), true);
+        QCOMPARE(ctrl.notifications()->classifyBucketForItem(*privNull), QStringLiteral("needs_you"));
+        ctrl.selectNotification(QStringLiteral("notif-private-null-mem"));
+        QCOMPARE(ctrl.selectedNotificationMap().value(QStringLiteral("isActionableSpaceInvitation")).toBool(), true);
+
+        const auto privDefault = ctrl.notifications()->notificationById(QStringLiteral("notif-private-default-mem"));
+        QVERIFY(privDefault.has_value());
+        QCOMPARE(ctrl.notifications()->isItemActionableSpaceInvitation(*privDefault), true);
+        QCOMPARE(ctrl.notifications()->classifyBucketForItem(*privDefault), QStringLiteral("still_open"));
+        ctrl.selectNotification(QStringLiteral("notif-private-default-mem"));
+        QCOMPARE(ctrl.selectedNotificationMap().value(QStringLiteral("isActionableSpaceInvitation")).toBool(), true);
 
         // Respond to `notif-3` -> backend keeps `targetRequestId` intact (matching real server-go),
         // then simulate fresh restart (clear local responded set via fresh reload) -> `notif-3` is detected as settled!

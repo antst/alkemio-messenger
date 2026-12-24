@@ -5637,9 +5637,25 @@ void AlkemioController::verifyOpenInvitationsAfterFeedLoad() {
                 if (!doc.isObject()) {
                     return;
                 }
-                const QVariantMap mem = doc.object().toVariantMap().value(QStringLiteral("membership")).toMap();
+                const QJsonObject rootObj = doc.object();
+                const QJsonValue memVal = rootObj.value(QStringLiteral("membership"));
+                if (!memVal.isObject()) {
+                    // Missing or null `membership` (e.g. private Space READ_META) -> unknown; keep actionable!
+                    return;
+                }
+                const QVariantMap mem = memVal.toObject().toVariantMap();
+                const QVariantMap can = rootObj.value(QStringLiteral("can")).toObject().toVariantMap();
+                const bool canRead = can.value(QStringLiteral("read")).toBool();
+                const QString memStatus = mem.value(QStringLiteral("status")).toString().trimmed().toLower();
                 const QString liveReqId = mem.value(QStringLiteral("request_id")).toString().trimmed();
                 const QStringList liveEvents = mem.value(QStringLiteral("request_available_events")).toStringList();
+                // Private top-level Space where READ_META stripped membership -> unknown; do NOT settle!
+                if (!canRead &&
+                    (memStatus.isEmpty() || memStatus == QLatin1String("none")) &&
+                    liveReqId.isEmpty() &&
+                    liveEvents.isEmpty()) {
+                    return;
+                }
                 bool liveHasAcceptOrReject = false;
                 for (const auto &ev : liveEvents) {
                     const QString lower = ev.trimmed().toLower();
@@ -5648,13 +5664,19 @@ void AlkemioController::verifyOpenInvitationsAfterFeedLoad() {
                         break;
                     }
                 }
+                const bool isMember = (memStatus == QLatin1String("member"));
                 QStringList settled;
                 for (const auto &item : self->m_notifications.allItems()) {
                     if (item.kind.trimmed().toLower() != QLatin1String("invitation_received") ||
                         item.targetSpaceId != spaceId || item.targetRequestId.isEmpty()) {
                         continue;
                     }
-                    if (item.targetRequestId != liveReqId || !liveHasAcceptOrReject) {
+                    const bool positiveSettled =
+                        isMember ||
+                        (!liveReqId.isEmpty() && liveReqId != item.targetRequestId) ||
+                        (liveReqId == item.targetRequestId && !liveEvents.isEmpty() && !liveHasAcceptOrReject) ||
+                        (canRead && (item.targetRequestId != liveReqId || !liveHasAcceptOrReject));
+                    if (positiveSettled) {
                         settled.append(item.targetRequestId);
                     }
                 }
