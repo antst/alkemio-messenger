@@ -323,7 +323,11 @@ public struct AlkemioNotificationsFeedView: View {
         }
         #if os(macOS)
         if NSEvent.modifierFlags.contains(.command) {
-            store.openNotificationTarget(item, openInBrowser: { openURL($0) }, forceBrowser: true)
+            store.openNotificationTarget(
+                item,
+                openInBrowser: { MessengerStore.openExternalURLInOS($0) },
+                forceBrowser: true
+            )
             return
         }
         #endif
@@ -530,7 +534,7 @@ public struct AlkemioNotificationsFeedView: View {
             {
                 Button {
                     Task { await store.markAlkemioNotificationRead(id: item.id) }
-                    openURL(url)
+                    MessengerStore.openExternalURLInOS(url)
                 } label: {
                     Label(ClarityStrings.feedOpenInBrowserAction, systemImage: "safari")
                 }

@@ -389,7 +389,7 @@ public struct ActivityDetailCanvasView: View {
                 if let url = resolvedUrl(for: item) {
                     secondaryActionButton(title: ClarityStrings.feedOpenInBrowserAction, icon: .messageExternalLink) {
                         Task { await store.markAlkemioNotificationRead(id: item.id) }
-                        openURL(url)
+                        MessengerStore.openExternalURLInOS(url)
                     }
                 }
             } else if let roomId = item.targetRoomId, !roomId.isEmpty,
@@ -418,21 +418,21 @@ public struct ActivityDetailCanvasView: View {
                 if let url = resolvedUrl(for: item) {
                     secondaryActionButton(title: ClarityStrings.feedOpenInBrowserAction, icon: .messageExternalLink) {
                         Task { await store.markAlkemioNotificationRead(id: item.id) }
-                        openURL(url)
+                        MessengerStore.openExternalURLInOS(url)
                     }
                 }
             } else if store.matchedChatRoomId(for: item) != nil {
                 primaryActionButton(title: ClarityStrings.feedOpenChat, icon: .navChats) {
                     store.openNotificationTarget(
                         item,
-                        openInBrowser: { openURL($0) },
+                        openInBrowser: { MessengerStore.openExternalURLInOS($0) },
                         forceBrowser: false
                     )
                 }
             } else if let url = resolvedUrl(for: item) {
                 primaryActionButton(title: ClarityStrings.feedOpenInBrowserAction, icon: .messageExternalLink) {
                     Task { await store.markAlkemioNotificationRead(id: item.id) }
-                    openURL(url)
+                    MessengerStore.openExternalURLInOS(url)
                 }
             }
             Spacer(minLength: 0)

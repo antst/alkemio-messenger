@@ -206,7 +206,7 @@ public struct WopiDocumentWindowView: View {
                     buttonSize: 28,
                     helpText: ClarityStrings.officeOpenInBrowser
                 ) {
-                    openURL(webUrl)
+                    MessengerStore.openExternalURLInOS(webUrl)
                 }
             }
 
@@ -285,7 +285,7 @@ public struct WopiDocumentWindowView: View {
             IsolatedWopiWebView(
                 editorUrlString: session.editorUrl,
                 previewHtml: previewHtml,
-                onExternalUrl: { url in openURL(url) },
+                onExternalUrl: { url in MessengerStore.openExternalURLInOS(url) },
                 onCollaboraClose: {
                     if let onClose {
                         onClose()

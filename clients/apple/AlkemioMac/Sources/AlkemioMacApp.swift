@@ -275,6 +275,9 @@ struct AlkemioMacApp: App {
                 )
                 .frame(minWidth: 520, minHeight: 420)
                 .preferredColorScheme(Self.colorScheme(for: store.appPreferences.appearance))
+                .environment(\.openURL, OpenURLAction { url in
+                    store.handleInAppURL(url) ? .handled : .systemAction
+                })
             }
         }
         .defaultSize(width: 820, height: 740)
@@ -287,6 +290,9 @@ struct AlkemioMacApp: App {
                 )
                 .frame(minWidth: 640, minHeight: 480)
                 .preferredColorScheme(Self.colorScheme(for: store.appPreferences.appearance))
+                .environment(\.openURL, OpenURLAction { url in
+                    store.handleInAppURL(url) ? .handled : .systemAction
+                })
             }
         }
         .defaultSize(width: 1080, height: 760)
@@ -300,6 +306,9 @@ struct AlkemioMacApp: App {
                 )
                 .frame(minWidth: 720, minHeight: 540)
                 .preferredColorScheme(Self.colorScheme(for: store.appPreferences.appearance))
+                .environment(\.openURL, OpenURLAction { url in
+                    store.handleInAppURL(url) ? .handled : .systemAction
+                })
             }
         }
         .defaultSize(width: 1120, height: 780)
@@ -313,6 +322,9 @@ struct AlkemioMacApp: App {
                 )
                 .frame(minWidth: 640, minHeight: 500)
                 .preferredColorScheme(Self.colorScheme(for: store.appPreferences.appearance))
+                .environment(\.openURL, OpenURLAction { url in
+                    store.handleInAppURL(url) ? .handled : .systemAction
+                })
             }
         }
         .defaultSize(width: 960, height: 760)

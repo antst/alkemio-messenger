@@ -11,23 +11,28 @@ import UIKit
 /// Native in-app `PDFKit` document viewer (`WP-M7-1c`, zero web-client fallback for PDFs).
 ///
 /// - Fetches the authenticated PDF bytes via Rust `fetchDocumentPdf(documentUuid:)` -> `FfiCachedPdfDocument`.
-/// - Renders natively via `PDFView` (`autoScales = true`, zoom in/out/fit, `Page X of Y`).
+/// - Loads `PDFDocument(url:)` off the main actor (`Task.detached`) and renders natively via `PDFView`
+///   (`autoScales = true`, zoom in/out/fit, `Page X of Y`), showing a calm inline error state if parsing fails.
 /// - Supports Save As (`NSSavePanel` on macOS) / Share Sheet (`ShareLink`), canonical `"Open in browser"`
-///   (hidden when absent), and toggleable attached independent Discussion drawer (`pdfDiscussionsByDocId[docId]`,
-///   using Rust named `RoomInterest` slot `"pdf:\(docId)"`).
+///   validated via Rust `safeWopiBrowserUrl` (hidden when absent, bypassing `handleInAppURL`), and
+///   toggleable attached independent Discussion drawer (`pdfDiscussionsByDocId[docId]`, using Rust
+///   named `RoomInterest` slot `"pdf:\(docId)"`).
 public struct PdfDocumentWindowView: View {
     @Bindable var store: MessengerStore
     public let documentId: String
     private let isCompactPhone: Bool
     private let onClose: (() -> Void)?
 
-    @Environment(\.openURL) private var openURL
     @State private var showMobileDiscussionSheet: Bool = false
     @State private var windowInstanceToken: UUID?
     @State private var currentPage: Int = 1
     @State private var totalPages: Int = 0
     @State private var zoomCommand: PdfZoomCommand?
     @State private var saveToastMessage: String?
+    @State private var saveToastTask: Task<Void, Never>?
+    @State private var loadedPdfDocument: PDFDocument?
+    @State private var loadedPdfPath: String?
+    @State private var pdfParseFailed: Bool = false
 
     public init(
         store: MessengerStore,
@@ -54,13 +59,13 @@ public struct PdfDocumentWindowView: View {
     }
 
     private var canonicalWebUrl: URL? {
-        guard let raw = cachedPdf?.url ?? store.pdfWebUrlByDocId[documentId],
-              let url = URL(string: raw),
-              let scheme = url.scheme?.lowercased(),
-              scheme == "https" || scheme == "http",
-              url.user == nil, url.password == nil
-        else { return nil }
-        return url
+        guard let safe = safeWopiBrowserUrl(
+            canonicalWebUrl: cachedPdf?.url ?? store.pdfWebUrlByDocId[documentId],
+            editorUrl: ""
+        ) else {
+            return nil
+        }
+        return URL(string: safe)
     }
 
     private var discussionMeta: (roomId: String, title: String)? {
@@ -139,8 +144,40 @@ public struct PdfDocumentWindowView: View {
                 await store.openPdfDocument(documentId: documentId)
             }
         }
+        .task(id: cachedPdf?.localPath) {
+            await loadPdfDocumentOffMainActor()
+        }
         .onDisappear {
+            saveToastTask?.cancel()
+            saveToastTask = nil
             store.closePdfDocument(documentId: documentId, instanceToken: windowInstanceToken)
+        }
+    }
+
+    private func loadPdfDocumentOffMainActor() async {
+        guard let path = cachedPdf?.localPath, !path.isEmpty else {
+            loadedPdfDocument = nil
+            loadedPdfPath = nil
+            pdfParseFailed = false
+            return
+        }
+        if loadedPdfPath == path && loadedPdfDocument != nil {
+            return
+        }
+        pdfParseFailed = false
+        let fileUrl = URL(fileURLWithPath: path)
+        let parsed: PDFDocument? = await Task.detached(priority: .userInitiated) {
+            PDFDocument(url: fileUrl)
+        }.value
+        guard !Task.isCancelled, cachedPdf?.localPath == path else { return }
+        if let parsed {
+            loadedPdfDocument = parsed
+            loadedPdfPath = path
+            pdfParseFailed = false
+        } else {
+            loadedPdfDocument = nil
+            loadedPdfPath = path
+            pdfParseFailed = true
         }
     }
 
@@ -153,7 +190,7 @@ public struct PdfDocumentWindowView: View {
                         .frame(width: 30, height: 30)
                 }
                 .buttonStyle(.plain)
-                .accessibilityLabel("Close")
+                .accessibilityLabel(ClarityStrings.inspectorClose)
             }
 
             ClarityIconView(.docMemo, size: 18, lineWidth: 1.75)
@@ -171,7 +208,7 @@ public struct PdfDocumentWindowView: View {
                     if totalPages > 0 {
                         Text("·")
                             .font(.system(size: 11))
-                            .foregroundStyle(ClarityTokens.Colors.textTertiary)
+                            .foregroundStyle(ClarityTokens.Colors.textSecondary)
                         Text(
                             ClarityStrings.format(
                                 ClarityStrings.pdfPageOf,
@@ -186,7 +223,7 @@ public struct PdfDocumentWindowView: View {
 
             Spacer(minLength: 8)
 
-            if cachedPdf != nil && !isCompactPhone {
+            if loadedPdfDocument != nil && !isCompactPhone {
                 HStack(spacing: 4) {
                     Button {
                         zoomCommand = PdfZoomCommand(action: .zoomOut)
@@ -197,7 +234,8 @@ public struct PdfDocumentWindowView: View {
                     }
                     .buttonStyle(.plain)
                     .foregroundStyle(ClarityTokens.Colors.textSecondary)
-                    .help("Zoom out")
+                    .help(ClarityStrings.mediaZoomOut)
+                    .accessibilityLabel(ClarityStrings.mediaZoomOut)
 
                     Button {
                         zoomCommand = PdfZoomCommand(action: .fit)
@@ -208,7 +246,8 @@ public struct PdfDocumentWindowView: View {
                     }
                     .buttonStyle(.plain)
                     .foregroundStyle(ClarityTokens.Colors.textSecondary)
-                    .help("Zoom to fit")
+                    .help(ClarityStrings.boardZoomFit)
+                    .accessibilityLabel(ClarityStrings.boardZoomFit)
 
                     Button {
                         zoomCommand = PdfZoomCommand(action: .zoomIn)
@@ -219,7 +258,8 @@ public struct PdfDocumentWindowView: View {
                     }
                     .buttonStyle(.plain)
                     .foregroundStyle(ClarityTokens.Colors.textSecondary)
-                    .help("Zoom in")
+                    .help(ClarityStrings.mediaZoomIn)
+                    .accessibilityLabel(ClarityStrings.mediaZoomIn)
                 }
                 .padding(.horizontal, 4)
                 .background(
@@ -275,7 +315,7 @@ public struct PdfDocumentWindowView: View {
                     buttonSize: 28,
                     helpText: ClarityStrings.officeOpenInBrowser
                 ) {
-                    openURL(webUrl)
+                    MessengerStore.openExternalURLInOS(webUrl)
                 }
             }
 
@@ -332,27 +372,12 @@ public struct PdfDocumentWindowView: View {
     @ViewBuilder
     private var pdfContent: some View {
         if let err = errorMessage, cachedPdf == nil {
-            VStack(spacing: 10) {
-                ClarityIconView(.statusAlert, size: 26, lineWidth: 1.75)
-                    .foregroundStyle(ClarityTokens.Colors.warning)
-                Text(ClarityStrings.pdfLoadFailed)
-                    .font(ClarityTokens.Typography.rowTitle.font)
-                    .foregroundStyle(ClarityTokens.Colors.textPrimary)
-                Text(err)
-                    .font(ClarityTokens.Typography.caption.font)
-                    .foregroundStyle(ClarityTokens.Colors.textSecondary)
-                    .multilineTextAlignment(.center)
-                    .frame(maxWidth: 360)
-                Button(ClarityStrings.officeReload) {
-                    Task { await store.openPdfDocument(documentId: documentId, forceReload: true) }
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-        } else if let cachedPdf {
+            pdfErrorState(detail: err)
+        } else if pdfParseFailed {
+            pdfErrorState(detail: nil)
+        } else if let doc = loadedPdfDocument {
             NativePdfKitView(
-                fileURL: URL(fileURLWithPath: cachedPdf.localPath),
+                document: doc,
                 zoomCommand: zoomCommand,
                 onPageMetricsChanged: { current, total in
                     if currentPage != current {
@@ -375,6 +400,42 @@ public struct PdfDocumentWindowView: View {
         }
     }
 
+    private func pdfErrorState(detail: String?) -> some View {
+        VStack(spacing: 10) {
+            ClarityIconView(.statusAlert, size: 26, lineWidth: 1.75)
+                .foregroundStyle(ClarityTokens.Colors.warning)
+            Text(ClarityStrings.pdfLoadFailed)
+                .font(ClarityTokens.Typography.rowTitle.font)
+                .foregroundStyle(ClarityTokens.Colors.textPrimary)
+            if let detail, !detail.isEmpty {
+                Text(detail)
+                    .font(ClarityTokens.Typography.caption.font)
+                    .foregroundStyle(ClarityTokens.Colors.textSecondary)
+                    .multilineTextAlignment(.center)
+                    .frame(maxWidth: 360)
+            }
+            Button(ClarityStrings.officeReload) {
+                pdfParseFailed = false
+                loadedPdfDocument = nil
+                loadedPdfPath = nil
+                Task { await store.openPdfDocument(documentId: documentId, forceReload: true) }
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private func showTransientSaveToast(_ message: String) {
+        saveToastTask?.cancel()
+        saveToastMessage = message
+        saveToastTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 3_000_000_000)
+            guard !Task.isCancelled else { return }
+            saveToastMessage = nil
+        }
+    }
+
     #if os(macOS)
     private func savePdfOnMac(sourceUrl: URL, suggestedFilename: String) {
         let panel = NSSavePanel()
@@ -387,9 +448,9 @@ public struct PdfDocumentWindowView: View {
                 try FileManager.default.removeItem(at: destUrl)
             }
             try FileManager.default.copyItem(at: sourceUrl, to: destUrl)
-            saveToastMessage = "Saved to \(destUrl.lastPathComponent)"
+            showTransientSaveToast("Saved to \(destUrl.lastPathComponent)")
         } catch {
-            saveToastMessage = UserFacingError.message(for: error)
+            showTransientSaveToast(UserFacingError.message(for: error))
         }
     }
     #endif
@@ -407,12 +468,12 @@ private struct PdfZoomCommand: Equatable {
 }
 
 private struct NativePdfKitView {
-    let fileURL: URL
+    let document: PDFDocument
     let zoomCommand: PdfZoomCommand?
     let onPageMetricsChanged: (Int, Int) -> Void
 
     final class Coordinator: NSObject {
-        var loadedPath: String?
+        weak var loadedDocument: PDFDocument?
         var lastZoomCommandId: UUID?
         let onPageMetricsChanged: (Int, Int) -> Void
         weak var pdfView: PDFView?
@@ -444,10 +505,10 @@ private struct NativePdfKitView {
             }
         }
 
-        func applyIfNeeded(to pdfView: PDFView, fileURL: URL, zoomCommand: PdfZoomCommand?) {
-            if loadedPath != fileURL.path {
-                loadedPath = fileURL.path
-                pdfView.document = PDFDocument(url: fileURL)
+        func applyIfNeeded(to pdfView: PDFView, document: PDFDocument, zoomCommand: PdfZoomCommand?) {
+            if loadedDocument !== document {
+                loadedDocument = document
+                pdfView.document = document
                 pdfView.autoScales = true
                 reportMetrics()
             }
@@ -488,7 +549,7 @@ private struct NativePdfKitView {
             name: Notification.Name.PDFViewPageChanged,
             object: pdfView
         )
-        coordinator.applyIfNeeded(to: pdfView, fileURL: fileURL, zoomCommand: zoomCommand)
+        coordinator.applyIfNeeded(to: pdfView, document: document, zoomCommand: zoomCommand)
     }
 }
 
@@ -502,7 +563,7 @@ extension NativePdfKitView: NSViewRepresentable {
     }
 
     func updateNSView(_ nsView: PDFView, context: Context) {
-        context.coordinator.applyIfNeeded(to: nsView, fileURL: fileURL, zoomCommand: zoomCommand)
+        context.coordinator.applyIfNeeded(to: nsView, document: document, zoomCommand: zoomCommand)
     }
 }
 #else
@@ -515,7 +576,7 @@ extension NativePdfKitView: UIViewRepresentable {
     }
 
     func updateUIView(_ uiView: PDFView, context: Context) {
-        context.coordinator.applyIfNeeded(to: uiView, fileURL: fileURL, zoomCommand: zoomCommand)
+        context.coordinator.applyIfNeeded(to: uiView, document: document, zoomCommand: zoomCommand)
     }
 }
 #endif

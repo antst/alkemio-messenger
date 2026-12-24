@@ -324,7 +324,7 @@ public struct MemoEditorWindowView: View {
                 }
                 overflowMenuRow(title: ClarityStrings.docOpenInBrowser, icon: .messageExternalLink) {
                     showOverflowMenu = false
-                    openURL(url)
+                    MessengerStore.openExternalURLInOS(url)
                 }
             }
 

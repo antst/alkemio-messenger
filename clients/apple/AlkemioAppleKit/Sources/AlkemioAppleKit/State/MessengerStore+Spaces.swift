@@ -7,14 +7,46 @@ import UIKit
 #endif
 
 extension MessengerStore {
+    /// Test-only hook to observe `openExternalURLInOS` without launching the system browser.
+    @MainActor
+    public static var openExternalURLOverride: ((URL) -> Void)?
+
     /// Opens an external HTTP(S) URL directly in the OS browser without re-entering SwiftUI's `openURL` environment.
+    @MainActor
     public static func openExternalURLInOS(_ url: URL) {
         guard let scheme = url.scheme?.lowercased(), scheme == "https" || scheme == "http" else { return }
+        if let override = openExternalURLOverride {
+            override(url)
+            return
+        }
         #if os(macOS)
         NSWorkspace.shared.open(url)
         #elseif canImport(UIKit)
         UIApplication.shared.open(url)
         #endif
+    }
+
+    /// Dismisses any active iOS/iPadOS `.fullScreenCover` document viewer/editor (and tears down
+    /// WOPI refresh timers / `wopi:<id>` & `pdf:<id>` `RoomInterest` slots) so navigating from a
+    /// document's Discussion drawer or switching document kinds never leaves the destination hidden.
+    public func dismissActiveMobileDocumentCovers(
+        keepingWopiId: String? = nil,
+        keepingPdfId: String? = nil,
+        keepingMemoId: String? = nil,
+        keepingBoardId: String? = nil
+    ) {
+        if let activeWopi = presentedIOSWopiDocId, activeWopi != keepingWopiId {
+            closeWopiDocument(documentId: activeWopi)
+        }
+        if let activePdf = presentedIOSPdfDocId, activePdf != keepingPdfId {
+            closePdfDocument(documentId: activePdf)
+        }
+        if let activeMemo = activeMobileDocumentId, activeMemo != keepingMemoId {
+            activeMobileDocumentId = nil
+        }
+        if let activeBoard = activeMobileWhiteboardId, activeBoard != keepingBoardId {
+            activeMobileWhiteboardId = nil
+        }
     }
 
     /// Unified link router (`WP-M7-1c`): delegates URL classification to Rust `resolveAlkemioLink(url:)`
@@ -39,6 +71,7 @@ extension MessengerStore {
             let target = try await client.resolveAlkemioLink(url: trimmed)
             switch target {
             case .chat(let roomId):
+                dismissActiveMobileDocumentCovers()
                 selectNavSection(.chats)
                 selectRoom(roomId)
             case .document(let docTarget):
@@ -51,6 +84,7 @@ extension MessengerStore {
                     openInBrowser: openExternal
                 )
             case .post(let spaceId, let postId, _, let url):
+                dismissActiveMobileDocumentCovers()
                 if showAlkemioNotificationsFeed {
                     spaceReturnTarget = SpaceReturnTarget(title: ClarityStrings.navActivity)
                 } else if selectedNavSection == .chats, let currentRoom = selectedRoom {
@@ -62,6 +96,7 @@ extension MessengerStore {
                     openExternal(parsed)
                 }
             case .space(let spaceId, _, _):
+                dismissActiveMobileDocumentCovers()
                 if showAlkemioNotificationsFeed {
                     spaceReturnTarget = SpaceReturnTarget(title: ClarityStrings.navActivity)
                 } else if selectedNavSection == .chats, let currentRoom = selectedRoom {
@@ -752,6 +787,7 @@ extension MessengerStore {
             )
         }
         if !isBackgroundRefresh {
+            dismissActiveMobileDocumentCovers(keepingWopiId: documentId)
             openWopiWindowIds.insert(documentId)
             #if os(macOS)
             onOpenWopiWindow?(documentId)
@@ -982,6 +1018,7 @@ extension MessengerStore {
                 title: discussionTitle ?? ClarityStrings.spacesDiscussion
             )
         }
+        dismissActiveMobileDocumentCovers(keepingPdfId: documentId)
         openPdfWindowIds.insert(documentId)
         #if os(macOS)
         onOpenPdfWindow?(documentId)
@@ -991,13 +1028,18 @@ extension MessengerStore {
         if !forceReload && pdfDocumentsByDocId[documentId] != nil {
             return
         }
+        let nextOpenEpoch = (pdfOpenEpochsByDocId[documentId] ?? 0) &+ 1
+        pdfOpenEpochsByDocId[documentId] = nextOpenEpoch
         pdfLoadingDocIds.insert(documentId)
         pdfErrorByDocId[documentId] = nil
 
         let capturedSession = sessionEpoch
         do {
             let cached = try await client.fetchDocumentPdf(documentUuid: documentId)
-            guard sessionEpoch == capturedSession else { return }
+            guard sessionEpoch == capturedSession,
+                  pdfOpenEpochsByDocId[documentId] == nextOpenEpoch,
+                  openPdfWindowIds.contains(documentId)
+            else { return }
             pdfDocumentsByDocId[documentId] = cached
             if let canonicalUrl = cached.url, !canonicalUrl.isEmpty {
                 pdfWebUrlByDocId[documentId] = canonicalUrl
@@ -1011,7 +1053,10 @@ extension MessengerStore {
             pdfLoadingDocIds.remove(documentId)
             pdfErrorByDocId[documentId] = nil
         } catch {
-            guard sessionEpoch == capturedSession else { return }
+            guard sessionEpoch == capturedSession,
+                  pdfOpenEpochsByDocId[documentId] == nextOpenEpoch,
+                  openPdfWindowIds.contains(documentId)
+            else { return }
             pdfLoadingDocIds.remove(documentId)
             pdfErrorByDocId[documentId] = UserFacingError.message(for: error)
         }
@@ -1129,6 +1174,7 @@ extension MessengerStore {
         {
             return
         }
+        pdfOpenEpochsByDocId[documentId] = (pdfOpenEpochsByDocId[documentId] ?? 0) &+ 1
         pdfInstanceTokensByDocId.removeValue(forKey: documentId)
         openPdfWindowIds.remove(documentId)
         pdfDocumentsByDocId.removeValue(forKey: documentId)
@@ -1218,6 +1264,7 @@ extension MessengerStore {
         pdfDiscussionMetaByDocId.removeAll()
         pdfDiscussionsByDocId.removeAll()
         pdfDiscussionEpochsByDocId.removeAll()
+        pdfOpenEpochsByDocId.removeAll()
         presentedIOSPdfDocId = nil
     }
 }

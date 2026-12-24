@@ -307,7 +307,7 @@ public struct SpaceDetailReaderView: View {
 
                     if let rawUrl = post.url, let url = URL(string: rawUrl) {
                         Button {
-                            openURL(url)
+                            MessengerStore.openExternalURLInOS(url)
                         } label: {
                             HStack(spacing: 5) {
                                 ClarityIconView(.messageLink, size: 13.5, lineWidth: 1.75)

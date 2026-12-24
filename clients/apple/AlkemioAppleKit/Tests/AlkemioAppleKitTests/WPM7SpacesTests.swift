@@ -887,6 +887,117 @@ final class WPM7SpacesTests: XCTestCase {
         )
     }
 
+    @MainActor
+    func testHandleInAppURLRoutesAlkemioInAppWhileExplicitBrowserCallsOpenExternalURLInOS() async {
+        let mock = SpacesMockClient()
+        mock.resolvedLinksByUrl["https://alkem.io/hub/climate-lab/posts/post-poll"] = .post(
+            spaceId: "space-1",
+            postId: "post-poll",
+            title: "Q3 Priority Poll",
+            url: "https://alkem.io/hub/climate-lab/posts/post-poll"
+        )
+        let store = MessengerStore(
+            connectionConfig: AppConnectionConfig(),
+            dataDir: NSTemporaryDirectory(),
+            secureStore: InMemoryTestSecureStore(),
+            oauthAuthorizer: NoopTestOAuth(),
+            clientFactory: { _, _ in mock }
+        )
+        store.injectClientForTesting(mock)
+
+        var externalOpened: [String] = []
+        MessengerStore.openExternalURLOverride = { externalOpened.append($0.absoluteString) }
+        defer { MessengerStore.openExternalURLOverride = nil }
+
+        let alkemioUrl = URL(string: "https://alkem.io/hub/climate-lab/posts/post-poll")!
+        XCTAssertTrue(store.handleInAppURL(alkemioUrl), "Alkemio URL must be handled in-app")
+        try? await Task.sleep(nanoseconds: 80_000_000)
+        XCTAssertEqual(store.activeSpaceLensId, "space-1")
+        XCTAssertEqual(store.selectedSpacePostId, "post-poll")
+        XCTAssertTrue(externalOpened.isEmpty, "In-app Alkemio link must not bounce to OS browser")
+
+        let externalUrl = URL(string: "https://example.org/docs")!
+        XCTAssertFalse(store.handleInAppURL(externalUrl), "Non-Alkemio URL must fall through to OS handler")
+
+        // Explicit "Open in browser" button calls openExternalURLInOS directly, bypassing handleInAppURL!
+        MessengerStore.openExternalURLInOS(alkemioUrl)
+        XCTAssertEqual(externalOpened, [alkemioUrl.absoluteString])
+    }
+
+    @MainActor
+    func testIOSDocumentCoverDismissalAndWopiToPdfTeardownOnOpenLinkAndOpenDocument() async {
+        let mock = SpacesMockClient()
+        mock.resolvedLinksByUrl["https://alkem.io/hub/climate-lab/posts/post-poll"] = .post(
+            spaceId: "space-1",
+            postId: "post-poll",
+            title: "Q3 Priority Poll",
+            url: "https://alkem.io/hub/climate-lab/posts/post-poll"
+        )
+        let store = MessengerStore(
+            connectionConfig: AppConnectionConfig(),
+            dataDir: NSTemporaryDirectory(),
+            secureStore: InMemoryTestSecureStore(),
+            oauthAuthorizer: NoopTestOAuth(),
+            clientFactory: { _, _ in mock }
+        )
+        store.injectClientForTesting(mock)
+
+        // Simulate active iOS WOPI fullScreenCover with its own discussion slot.
+        await store.openWopiDocument(documentId: "doc-office-1", discussionRoomId: "room-comments-1")
+        store.presentedIOSWopiDocId = "doc-office-1"
+        await store.openWopiDiscussion(documentId: "doc-office-1", roomId: "room-comments-1", title: "Proposal")
+        XCTAssertEqual(mock.activeSlots["wopi:doc-office-1"], "room-comments-1")
+
+        // Switching to a PDF document must dismiss & tear down the WOPI cover + slot!
+        store.openDocument(id: "doc-pdf-1", kind: .pdf, title: "Audit.pdf")
+        try? await Task.sleep(nanoseconds: 80_000_000)
+        XCTAssertNil(store.presentedIOSWopiDocId, "WOPI fullScreenCover must dismiss when opening PDF")
+        XCTAssertNil(store.wopiSessionsByDocId["doc-office-1"], "WOPI session must tear down on iOS cover switch")
+        XCTAssertNil(mock.activeSlots["wopi:doc-office-1"], "WOPI discussion slot must release on cover switch")
+
+        // Now simulate active iOS PDF fullScreenCover + discussion slot, then click an Alkemio link inside it!
+        store.presentedIOSPdfDocId = "doc-pdf-1"
+        await store.openPdfDiscussion(documentId: "doc-pdf-1", roomId: "room-comments-1", title: "Audit")
+        XCTAssertEqual(mock.activeSlots["pdf:doc-pdf-1"], "room-comments-1")
+
+        _ = await store.openLink("https://alkem.io/hub/climate-lab/posts/post-poll")
+        try? await Task.sleep(nanoseconds: 80_000_000)
+        XCTAssertNil(store.presentedIOSPdfDocId, "PDF fullScreenCover must dismiss when openLink navigates to a Post")
+        XCTAssertNil(store.pdfDocumentsByDocId["doc-pdf-1"])
+        XCTAssertNil(mock.activeSlots["pdf:doc-pdf-1"], "PDF discussion slot must release on cover dismissal")
+        XCTAssertEqual(store.activeSpaceLensId, "space-1")
+        XCTAssertEqual(store.selectedSpacePostId, "post-poll")
+    }
+
+    @MainActor
+    func testClosingPdfWhileLoadingDoesNotRepopulateClosedWindowState() async {
+        let mock = SpacesMockClient()
+        let pdfGate = AsyncGate()
+        mock.pdfFetchGatesByDocId["doc-pdf-midflight"] = pdfGate
+        let store = MessengerStore(
+            connectionConfig: AppConnectionConfig(),
+            dataDir: NSTemporaryDirectory(),
+            secureStore: InMemoryTestSecureStore(),
+            oauthAuthorizer: NoopTestOAuth(),
+            clientFactory: { _, _ in mock }
+        )
+        store.injectClientForTesting(mock)
+
+        let openTask = Task { @MainActor in
+            await store.openPdfDocument(documentId: "doc-pdf-midflight")
+        }
+        await pdfGate.waitUntilEntered()
+
+        // Close window while fetchDocumentPdf is still in flight.
+        store.closePdfDocument(documentId: "doc-pdf-midflight")
+        await pdfGate.release()
+        await openTask.value
+
+        XCTAssertNil(store.pdfDocumentsByDocId["doc-pdf-midflight"], "Closed PDF window must not repopulate after mid-flight close")
+        XCTAssertFalse(store.openPdfWindowIds.contains("doc-pdf-midflight"))
+        XCTAssertFalse(store.pdfLoadingDocIds.contains("doc-pdf-midflight"))
+    }
+
     // MARK: - Env-Gated Real NSWindow Visual QA Capture (`ALKEMIO_CAPTURE_WPM7_QA=1`)
 
     #if os(macOS)
@@ -1562,6 +1673,7 @@ private final class SpacesMockClient: MockAlkemioClient, @unchecked Sendable {
     var clearAllSlotsCount: Int = 0
     var resolvedLinksByUrl: [String: FfiAlkemioLinkTarget] = [:]
     var pdfFetchCallCount: Int = 0
+    var pdfFetchGatesByDocId: [String: AsyncGate] = [:]
     var samplePdfPath: String = "/tmp/alkemio-test-sample.pdf"
     var votedPolls: [(postId: String, optionIds: [String])] = []
     var membershipResponses: [(requestId: String, event: String)] = []
@@ -1818,6 +1930,9 @@ private final class SpacesMockClient: MockAlkemioClient, @unchecked Sendable {
         resolvedLinksByUrl[url] ?? .externalUrl(url: url)
     }
     override func fetchDocumentPdf(documentUuid: String) async throws -> FfiCachedPdfDocument {
+        if let gate = pdfFetchGatesByDocId[documentUuid] {
+            await gate.enterAndWait()
+        }
         pdfFetchCallCount += 1
         return FfiCachedPdfDocument(
             documentId: documentUuid,

@@ -553,6 +553,7 @@ public final class MessengerStore {
     var wopiDiscussionEpochsByDocId: [String: UInt64] = [:]
     var wopiInstanceTokensByDocId: [String: UUID] = [:]
     var pdfDiscussionEpochsByDocId: [String: UInt64] = [:]
+    var pdfOpenEpochsByDocId: [String: UInt64] = [:]
     var pdfInstanceTokensByDocId: [String: UUID] = [:]
     @ObservationIgnored var wopiRefreshTasksByDocId: [String: Task<Void, Never>] = [:]
     public var alkemioNotificationsError: String?
@@ -9169,10 +9170,11 @@ public final class MessengerStore {
         title: String? = nil,
         fallbackUrl: String? = nil,
         discussionRoomId: String? = nil,
-        openInBrowser: (URL) -> Void = { _ in }
+        openInBrowser: @MainActor (URL) -> Void = { MessengerStore.openExternalURLInOS($0) }
     ) {
         switch kind {
         case .memo:
+            dismissActiveMobileDocumentCovers(keepingMemoId: id)
             _ = memoSession(for: id, fallbackTitle: title, fallbackUrl: fallbackUrl)
             if let onOpenDocumentWindow {
                 onOpenDocumentWindow(id)
@@ -9180,6 +9182,7 @@ public final class MessengerStore {
                 activeMobileDocumentId = id
             }
         case .whiteboard:
+            dismissActiveMobileDocumentCovers(keepingBoardId: id)
             _ = whiteboardSession(for: id, fallbackTitle: title, fallbackUrl: fallbackUrl)
             if let onOpenWhiteboardWindow {
                 onOpenWhiteboardWindow(id)
@@ -9187,6 +9190,7 @@ public final class MessengerStore {
                 activeMobileWhiteboardId = id
             }
         case .officeText, .officeSheet, .officeSlides, .officeDrawing:
+            dismissActiveMobileDocumentCovers(keepingWopiId: id)
             Task { @MainActor [weak self] in
                 await self?.openWopiDocument(
                     documentId: id,
@@ -9196,6 +9200,7 @@ public final class MessengerStore {
                 )
             }
         case .pdf:
+            dismissActiveMobileDocumentCovers(keepingPdfId: id)
             Task { @MainActor [weak self] in
                 await self?.openPdfDocument(
                     documentId: id,
