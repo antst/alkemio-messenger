@@ -15,14 +15,15 @@ use alkemio_domain::{
     AccountPrivacySettings, ActorId, ActorKind, ActorLink, ActorProfile, AlkemioNotificationItem,
     AlkemioNotificationsPage, AppBadgeMode, AppPreferences, AppearancePreference, BadgeSummary,
     CallConnectionState, CallLayoutMode, CallSurfaceMode, ChatFilter, ChatFolder, ChatFolderId,
-    ChatFolderKind, ChatFolderSummary, DomainError, DomainResult, Draft, MediaKind, MediaVariant,
-    MessageBody, MessageContent, MessageId, MessageReader, NotificationDecision,
-    NotificationPolicyInput, NotificationScope, NotificationSound, PresenceState,
-    ProfileVisibility, PushRouteTarget, QuickSwitcherItem, QuickSwitcherKind, ReactionGroup,
-    ReactionSender, RoomId, RoomKind, RoomMember, RoomMemberRole, RoomSummary,
+    ChatFolderKind, ChatFolderSummary, ContinueWorkingItem, DocumentId, DomainError, DomainResult,
+    Draft, MediaKind, MediaVariant, MessageBody, MessageContent, MessageId, MessageReader,
+    NotificationDecision, NotificationPolicyInput, NotificationScope, NotificationSound, PostOrder,
+    PresenceState, ProfileVisibility, PushRouteTarget, QuickSwitcherItem, QuickSwitcherKind,
+    ReactionGroup, ReactionSender, RoomId, RoomKind, RoomMember, RoomMemberRole, RoomSummary,
     ScreenShareOptimization, SendKeyBehavior, SendState, SharedContentCounts, SharedContentItem,
-    SharedContentKind, SyncStatus, TimelineItem, UpdateActorProfileInput, UserContactPolicy,
-    UserDirectoryEntry, can_start_call_in_room as domain_can_start_call_in_room, classify_push_url,
+    SharedContentKind, SpaceDocumentType, SpaceLensState, SyncStatus, TimelineItem,
+    UpdateActorProfileInput, UserContactPolicy, UserDirectoryEntry, WopiDocumentSession,
+    can_start_call_in_room as domain_can_start_call_in_room, classify_push_url,
     compute_call_grid_columns as domain_compute_call_grid_columns, compute_effective_badge_count,
     compute_timeline_presentation, emoji_categories as domain_emoji_categories,
     emojis_in_category as domain_emojis_in_category, evaluate_message_notification,
@@ -460,6 +461,11 @@ pub mod ffi {
         pub document_kind: CppDocumentKind,
         pub document_title: String,
         pub document_url: String,
+        pub target_room_id: String,
+        pub target_message_id: String,
+        pub target_space_id: String,
+        pub target_post_id: String,
+        pub target_request_id: String,
     }
 
     #[derive(Debug, Clone)]
@@ -668,6 +674,40 @@ pub mod ffi {
     #[derive(Debug, Clone)]
     pub struct CppU32Result {
         pub value: u32,
+        pub error: CppError,
+    }
+
+    #[derive(Debug, Clone)]
+    pub struct CppU64Result {
+        pub value: u64,
+        pub error: CppError,
+    }
+
+    #[derive(Clone)]
+    pub struct CppWopiDocumentSession {
+        pub document_id: String,
+        pub doc_type: String,
+        pub title: String,
+        pub editor_url: String,
+        pub token: String,
+        pub expires_at: String,
+        pub expires_at_ms: i64,
+        pub edit_denied_reason: String,
+        pub can_edit: bool,
+    }
+
+    #[derive(Clone)]
+    pub struct CppWopiDocumentSessionResult {
+        pub session: CppWopiDocumentSession,
+        pub error: CppError,
+    }
+
+    #[derive(Debug, Clone)]
+    pub struct CppRoomMessageContextPageResult {
+        pub items: Vec<CppTimelineItem>,
+        pub target_event_found: bool,
+        pub start_token: String,
+        pub end_token: String,
         pub error: CppError,
     }
 
@@ -2256,6 +2296,75 @@ pub mod ffi {
             limit: u32,
         ) -> CppSharedContentResult;
 
+        // WP-M7: Spaces Lens, on-demand RoomInterest, comment deep-link & Collabora WOPI
+        fn acquire_room_interest(
+            self: &CppAlkemioClient,
+            room_id: &str,
+            kind: CppRoomKind,
+        ) -> CppU64Result;
+        fn release_room_interest(self: &CppAlkemioClient, lease_id: u64) -> CppUnitResult;
+        fn fetch_room_message_context(
+            self: &CppAlkemioClient,
+            room_id: &str,
+            event_id: &str,
+            limit: u32,
+        ) -> CppRoomMessageContextPageResult;
+        fn cached_spaces_json(self: &CppAlkemioClient) -> CppStringResult;
+        fn list_my_spaces_json(self: &CppAlkemioClient) -> CppStringResult;
+        fn get_space_detail_json(self: &CppAlkemioClient, space_id: &str) -> CppStringResult;
+        fn list_space_posts_json(
+            self: &CppAlkemioClient,
+            space_id: &str,
+            stage_id: &str,
+            kinds: &[String],
+            order: &str,
+            first: u32,
+            after: &str,
+        ) -> CppStringResult;
+        fn get_post_detail_json(self: &CppAlkemioClient, post_id: &str) -> CppStringResult;
+        fn list_post_responses_json(
+            self: &CppAlkemioClient,
+            post_id: &str,
+            mine_only: bool,
+            order: &str,
+            first: u32,
+            after: &str,
+        ) -> CppStringResult;
+        fn vote_poll_json(
+            self: &CppAlkemioClient,
+            post_id: &str,
+            option_ids: &[String],
+        ) -> CppStringResult;
+        fn list_space_activity_json(
+            self: &CppAlkemioClient,
+            space_id: &str,
+            mine_only: bool,
+            first: u32,
+            after: &str,
+        ) -> CppStringResult;
+        fn list_space_members_json(
+            self: &CppAlkemioClient,
+            space_id: &str,
+            terms: &str,
+            first: u32,
+            after: &str,
+        ) -> CppStringResult;
+        fn join_space(self: &CppAlkemioClient, space_id: &str) -> CppUnitResult;
+        fn respond_to_membership_request(
+            self: &CppAlkemioClient,
+            request_id: &str,
+            event: &str,
+        ) -> CppUnitResult;
+        fn pin_space(self: &CppAlkemioClient, space_id: &str, pinned: bool) -> CppUnitResult;
+        fn record_recent_work_item_json(self: &CppAlkemioClient, item_json: &str) -> CppUnitResult;
+        fn list_continue_working_json(self: &CppAlkemioClient, limit: u32) -> CppStringResult;
+        fn get_space_lens_state_json(self: &CppAlkemioClient, space_id: &str) -> CppStringResult;
+        fn set_space_lens_state_json(self: &CppAlkemioClient, state_json: &str) -> CppUnitResult;
+        fn open_wopi_document(
+            self: &CppAlkemioClient,
+            document_id: &str,
+        ) -> CppWopiDocumentSessionResult;
+
         // WP-M6: MatrixRTC call signaling
         fn join_call(self: &CppAlkemioClient, room_id: &str, call_id: &str)
         -> CppLiveKitJoinResult;
@@ -2700,6 +2809,122 @@ fn map_room_kind(kind: RoomKind) -> ffi::CppRoomKind {
         RoomKind::Updates => ffi::CppRoomKind::Updates,
         RoomKind::Comments => ffi::CppRoomKind::Comments,
         RoomKind::Discussion => ffi::CppRoomKind::Discussion,
+    }
+}
+
+fn try_unmap_room_kind(kind: ffi::CppRoomKind) -> DomainResult<RoomKind> {
+    match kind {
+        ffi::CppRoomKind::Direct => Ok(RoomKind::Direct),
+        ffi::CppRoomKind::Group => Ok(RoomKind::Group),
+        ffi::CppRoomKind::Updates => Ok(RoomKind::Updates),
+        ffi::CppRoomKind::Comments => Ok(RoomKind::Comments),
+        ffi::CppRoomKind::Discussion => Ok(RoomKind::Discussion),
+        _ => Err(DomainError::InvalidConfig(
+            "unknown room kind enum value".into(),
+        )),
+    }
+}
+
+fn try_parse_post_order(raw: &str) -> DomainResult<PostOrder> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "" | "newest" => Ok(PostOrder::Newest),
+        "manual" => Ok(PostOrder::Manual),
+        "oldest" => Ok(PostOrder::Oldest),
+        "most_active" | "mostactive" => Ok(PostOrder::MostActive),
+        other => Err(DomainError::InvalidConfig(format!(
+            "invalid post order: {other}"
+        ))),
+    }
+}
+
+fn space_doc_type_wire(doc_type: SpaceDocumentType) -> String {
+    match doc_type {
+        SpaceDocumentType::Memo => "memo",
+        SpaceDocumentType::Whiteboard => "whiteboard",
+        SpaceDocumentType::OfficeText => "office_text",
+        SpaceDocumentType::OfficeSheet => "office_sheet",
+        SpaceDocumentType::OfficeSlides => "office_slides",
+        SpaceDocumentType::OfficeDrawing => "office_drawing",
+        SpaceDocumentType::Pdf => "pdf",
+        SpaceDocumentType::Other => "other",
+    }
+    .to_string()
+}
+
+fn empty_wopi_session() -> ffi::CppWopiDocumentSession {
+    ffi::CppWopiDocumentSession {
+        document_id: String::new(),
+        doc_type: String::new(),
+        title: String::new(),
+        editor_url: String::new(),
+        token: String::new(),
+        expires_at: String::new(),
+        expires_at_ms: 0,
+        edit_denied_reason: String::new(),
+        can_edit: false,
+    }
+}
+
+fn map_wopi_session(s: WopiDocumentSession) -> ffi::CppWopiDocumentSession {
+    ffi::CppWopiDocumentSession {
+        document_id: s.document_id.0.to_string(),
+        doc_type: space_doc_type_wire(s.doc_type),
+        title: s.title,
+        editor_url: s.editor_url,
+        token: s.token,
+        expires_at: s.expires_at,
+        expires_at_ms: s.expires_at_ms,
+        edit_denied_reason: s.edit_denied_reason.unwrap_or_default(),
+        can_edit: s.can_edit,
+    }
+}
+
+impl std::fmt::Debug for ffi::CppWopiDocumentSession {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CppWopiDocumentSession")
+            .field("document_id", &self.document_id)
+            .field("doc_type", &self.doc_type)
+            .field("title", &self.title)
+            .field("editor_url", &"<redacted>")
+            .field("token", &"<redacted>")
+            .field("expires_at", &self.expires_at)
+            .field("expires_at_ms", &self.expires_at_ms)
+            .field("edit_denied_reason", &self.edit_denied_reason)
+            .field("can_edit", &self.can_edit)
+            .finish()
+    }
+}
+
+impl std::fmt::Debug for ffi::CppWopiDocumentSessionResult {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CppWopiDocumentSessionResult")
+            .field("session", &self.session)
+            .field("error", &self.error)
+            .finish()
+    }
+}
+
+fn json_string_result<T: serde::Serialize>(res: DomainResult<T>) -> ffi::CppStringResult {
+    match res {
+        Ok(value) => match serde_json::to_string(&value) {
+            Ok(json) => ffi::CppStringResult {
+                value: json,
+                error: no_error(),
+            },
+            Err(err) => ffi::CppStringResult {
+                value: String::new(),
+                error: ffi::CppError {
+                    has_error: true,
+                    kind: ffi::CppErrorKind::Internal,
+                    message: format!("serialize domain payload: {err}"),
+                    retry_after_ms: 0,
+                },
+            },
+        },
+        Err(err) => ffi::CppStringResult {
+            value: String::new(),
+            error: map_error(err),
+        },
     }
 }
 
@@ -3231,6 +3456,27 @@ fn map_alkemio_notification_item(n: AlkemioNotificationItem) -> ffi::CppAlkemioN
         document_kind,
         document_title,
         document_url,
+        target_room_id: n
+            .referenced_room_ids
+            .first()
+            .map(|r| r.0.to_string())
+            .unwrap_or_default(),
+        target_message_id: n
+            .target_message_id
+            .map(|m| m.0.to_string())
+            .unwrap_or_default(),
+        target_space_id: n
+            .target_space_id
+            .map(|id| id.to_string())
+            .unwrap_or_default(),
+        target_post_id: n
+            .target_post_id
+            .map(|id| id.to_string())
+            .unwrap_or_default(),
+        target_request_id: n
+            .target_request_id
+            .map(|id| id.to_string())
+            .unwrap_or_default(),
     }
 }
 
@@ -5915,6 +6161,475 @@ impl CppAlkemioClient {
                 rgba: f.rgba,
             })
             .collect()
+    }
+
+    // -------------------------------------------------------------------------
+    // WP-M7: Spaces Lens, on-demand RoomInterest, comment deep-link & WOPI
+    // -------------------------------------------------------------------------
+
+    pub fn acquire_room_interest(
+        &self,
+        room_id: &str,
+        kind: ffi::CppRoomKind,
+    ) -> ffi::CppU64Result {
+        let rid = match parse_uuid(room_id, "room_id") {
+            Ok(u) => RoomId(u),
+            Err(err) => {
+                return ffi::CppU64Result {
+                    value: 0,
+                    error: map_error(err),
+                };
+            }
+        };
+        let domain_kind = match try_unmap_room_kind(kind) {
+            Ok(k) => k,
+            Err(err) => {
+                return ffi::CppU64Result {
+                    value: 0,
+                    error: map_error(err),
+                };
+            }
+        };
+        match self
+            .rt
+            .block_on(self.engine.acquire_room_interest(rid, domain_kind))
+        {
+            Ok(lease) => ffi::CppU64Result {
+                value: lease,
+                error: no_error(),
+            },
+            Err(err) => ffi::CppU64Result {
+                value: 0,
+                error: map_error(err),
+            },
+        }
+    }
+
+    pub fn release_room_interest(&self, lease_id: u64) -> ffi::CppUnitResult {
+        match self
+            .rt
+            .block_on(self.engine.release_room_interest(lease_id))
+        {
+            Ok(()) => ffi::CppUnitResult { error: no_error() },
+            Err(err) => ffi::CppUnitResult {
+                error: map_error(err),
+            },
+        }
+    }
+
+    pub fn fetch_room_message_context(
+        &self,
+        room_id: &str,
+        event_id: &str,
+        limit: u32,
+    ) -> ffi::CppRoomMessageContextPageResult {
+        let rid = match parse_uuid(room_id, "room_id") {
+            Ok(u) => RoomId(u),
+            Err(err) => {
+                return ffi::CppRoomMessageContextPageResult {
+                    items: Vec::new(),
+                    target_event_found: false,
+                    start_token: String::new(),
+                    end_token: String::new(),
+                    error: map_error(err),
+                };
+            }
+        };
+        let eid = match parse_uuid(event_id, "event_id") {
+            Ok(u) => MessageId(u),
+            Err(err) => {
+                return ffi::CppRoomMessageContextPageResult {
+                    items: Vec::new(),
+                    target_event_found: false,
+                    start_token: String::new(),
+                    end_token: String::new(),
+                    error: map_error(err),
+                };
+            }
+        };
+        match self
+            .rt
+            .block_on(self.engine.fetch_room_message_context(rid, eid, limit))
+        {
+            Ok(page) => ffi::CppRoomMessageContextPageResult {
+                items: map_timeline_items_with_presentation(page.items),
+                target_event_found: page.target_event_found,
+                start_token: page.start_token.unwrap_or_default(),
+                end_token: page.end_token.unwrap_or_default(),
+                error: no_error(),
+            },
+            Err(err) => ffi::CppRoomMessageContextPageResult {
+                items: Vec::new(),
+                target_event_found: false,
+                start_token: String::new(),
+                end_token: String::new(),
+                error: map_error(err),
+            },
+        }
+    }
+
+    pub fn cached_spaces_json(&self) -> ffi::CppStringResult {
+        json_string_result(self.engine.cached_spaces())
+    }
+
+    pub fn list_my_spaces_json(&self) -> ffi::CppStringResult {
+        json_string_result(self.rt.block_on(self.engine.list_my_spaces()))
+    }
+
+    pub fn get_space_detail_json(&self, space_id: &str) -> ffi::CppStringResult {
+        let sid = match parse_uuid(space_id, "space_id") {
+            Ok(u) => u,
+            Err(err) => {
+                return ffi::CppStringResult {
+                    value: String::new(),
+                    error: map_error(err),
+                };
+            }
+        };
+        json_string_result(self.rt.block_on(self.engine.get_space_detail(sid)))
+    }
+
+    pub fn list_space_posts_json(
+        &self,
+        space_id: &str,
+        stage_id: &str,
+        kinds: &[String],
+        order: &str,
+        first: u32,
+        after: &str,
+    ) -> ffi::CppStringResult {
+        let sid = match parse_uuid(space_id, "space_id") {
+            Ok(u) => u,
+            Err(err) => {
+                return ffi::CppStringResult {
+                    value: String::new(),
+                    error: map_error(err),
+                };
+            }
+        };
+        let stage = if stage_id.trim().is_empty() {
+            None
+        } else {
+            match parse_uuid(stage_id, "stage_id") {
+                Ok(u) => Some(u),
+                Err(err) => {
+                    return ffi::CppStringResult {
+                        value: String::new(),
+                        error: map_error(err),
+                    };
+                }
+            }
+        };
+        let kinds_opt = if kinds.is_empty() {
+            None
+        } else {
+            Some(kinds.to_vec())
+        };
+        let after_opt = if after.trim().is_empty() {
+            None
+        } else {
+            Some(after.trim().to_string())
+        };
+        let parsed_order = match try_parse_post_order(order) {
+            Ok(o) => o,
+            Err(err) => {
+                return ffi::CppStringResult {
+                    value: String::new(),
+                    error: map_error(err),
+                };
+            }
+        };
+        json_string_result(self.rt.block_on(self.engine.list_space_posts(
+            sid,
+            stage,
+            kinds_opt,
+            parsed_order,
+            first,
+            after_opt,
+        )))
+    }
+
+    pub fn get_post_detail_json(&self, post_id: &str) -> ffi::CppStringResult {
+        let pid = match parse_uuid(post_id, "post_id") {
+            Ok(u) => u,
+            Err(err) => {
+                return ffi::CppStringResult {
+                    value: String::new(),
+                    error: map_error(err),
+                };
+            }
+        };
+        json_string_result(self.rt.block_on(self.engine.get_post_detail(pid)))
+    }
+
+    pub fn list_post_responses_json(
+        &self,
+        post_id: &str,
+        mine_only: bool,
+        order: &str,
+        first: u32,
+        after: &str,
+    ) -> ffi::CppStringResult {
+        let pid = match parse_uuid(post_id, "post_id") {
+            Ok(u) => u,
+            Err(err) => {
+                return ffi::CppStringResult {
+                    value: String::new(),
+                    error: map_error(err),
+                };
+            }
+        };
+        let after_opt = if after.trim().is_empty() {
+            None
+        } else {
+            Some(after.trim().to_string())
+        };
+        let parsed_order = match try_parse_post_order(order) {
+            Ok(o) => o,
+            Err(err) => {
+                return ffi::CppStringResult {
+                    value: String::new(),
+                    error: map_error(err),
+                };
+            }
+        };
+        json_string_result(self.rt.block_on(self.engine.list_post_responses(
+            pid,
+            mine_only,
+            parsed_order,
+            first,
+            after_opt,
+        )))
+    }
+
+    pub fn vote_poll_json(&self, post_id: &str, option_ids: &[String]) -> ffi::CppStringResult {
+        let pid = match parse_uuid(post_id, "post_id") {
+            Ok(u) => u,
+            Err(err) => {
+                return ffi::CppStringResult {
+                    value: String::new(),
+                    error: map_error(err),
+                };
+            }
+        };
+        let mut parsed = Vec::with_capacity(option_ids.len());
+        for raw in option_ids {
+            match parse_uuid(raw, "option_id") {
+                Ok(u) => parsed.push(u),
+                Err(err) => {
+                    return ffi::CppStringResult {
+                        value: String::new(),
+                        error: map_error(err),
+                    };
+                }
+            }
+        }
+        json_string_result(self.rt.block_on(self.engine.vote_poll(pid, parsed)))
+    }
+
+    pub fn list_space_activity_json(
+        &self,
+        space_id: &str,
+        mine_only: bool,
+        first: u32,
+        after: &str,
+    ) -> ffi::CppStringResult {
+        let sid = if space_id.trim().is_empty() {
+            None
+        } else {
+            match parse_uuid(space_id, "space_id") {
+                Ok(u) => Some(u),
+                Err(err) => {
+                    return ffi::CppStringResult {
+                        value: String::new(),
+                        error: map_error(err),
+                    };
+                }
+            }
+        };
+        let after_opt = if after.trim().is_empty() {
+            None
+        } else {
+            Some(after.trim().to_string())
+        };
+        json_string_result(
+            self.rt.block_on(
+                self.engine
+                    .list_space_activity(sid, mine_only, first, after_opt),
+            ),
+        )
+    }
+
+    pub fn list_space_members_json(
+        &self,
+        space_id: &str,
+        terms: &str,
+        first: u32,
+        after: &str,
+    ) -> ffi::CppStringResult {
+        let sid = match parse_uuid(space_id, "space_id") {
+            Ok(u) => u,
+            Err(err) => {
+                return ffi::CppStringResult {
+                    value: String::new(),
+                    error: map_error(err),
+                };
+            }
+        };
+        let terms_opt = if terms.trim().is_empty() {
+            None
+        } else {
+            Some(terms.trim().to_string())
+        };
+        let after_opt = if after.trim().is_empty() {
+            None
+        } else {
+            Some(after.trim().to_string())
+        };
+        json_string_result(
+            self.rt.block_on(
+                self.engine
+                    .list_space_members(sid, terms_opt, first, after_opt),
+            ),
+        )
+    }
+
+    pub fn join_space(&self, space_id: &str) -> ffi::CppUnitResult {
+        let sid = match parse_uuid(space_id, "space_id") {
+            Ok(u) => u,
+            Err(err) => {
+                return ffi::CppUnitResult {
+                    error: map_error(err),
+                };
+            }
+        };
+        match self.rt.block_on(self.engine.join_space(sid)) {
+            Ok(()) => ffi::CppUnitResult { error: no_error() },
+            Err(err) => ffi::CppUnitResult {
+                error: map_error(err),
+            },
+        }
+    }
+
+    pub fn respond_to_membership_request(
+        &self,
+        request_id: &str,
+        event: &str,
+    ) -> ffi::CppUnitResult {
+        let rid = match parse_uuid(request_id, "request_id") {
+            Ok(u) => u,
+            Err(err) => {
+                return ffi::CppUnitResult {
+                    error: map_error(err),
+                };
+            }
+        };
+        match self
+            .rt
+            .block_on(self.engine.respond_to_membership_request(rid, event))
+        {
+            Ok(()) => ffi::CppUnitResult { error: no_error() },
+            Err(err) => ffi::CppUnitResult {
+                error: map_error(err),
+            },
+        }
+    }
+
+    pub fn pin_space(&self, space_id: &str, pinned: bool) -> ffi::CppUnitResult {
+        let sid = match parse_uuid(space_id, "space_id") {
+            Ok(u) => u,
+            Err(err) => {
+                return ffi::CppUnitResult {
+                    error: map_error(err),
+                };
+            }
+        };
+        match self.engine.pin_space(sid, pinned) {
+            Ok(()) => ffi::CppUnitResult { error: no_error() },
+            Err(err) => ffi::CppUnitResult {
+                error: map_error(err),
+            },
+        }
+    }
+
+    pub fn record_recent_work_item_json(&self, item_json: &str) -> ffi::CppUnitResult {
+        let item: ContinueWorkingItem = match serde_json::from_str(item_json) {
+            Ok(v) => v,
+            Err(err) => {
+                return ffi::CppUnitResult {
+                    error: map_error(DomainError::InvalidConfig(format!(
+                        "invalid recent work item JSON: {err}"
+                    ))),
+                };
+            }
+        };
+        match self.engine.record_recent_work_item(item) {
+            Ok(()) => ffi::CppUnitResult { error: no_error() },
+            Err(err) => ffi::CppUnitResult {
+                error: map_error(err),
+            },
+        }
+    }
+
+    pub fn list_continue_working_json(&self, limit: u32) -> ffi::CppStringResult {
+        json_string_result(
+            self.rt
+                .block_on(self.engine.list_continue_working(limit as usize)),
+        )
+    }
+
+    pub fn get_space_lens_state_json(&self, space_id: &str) -> ffi::CppStringResult {
+        let sid = match parse_uuid(space_id, "space_id") {
+            Ok(u) => u,
+            Err(err) => {
+                return ffi::CppStringResult {
+                    value: String::new(),
+                    error: map_error(err),
+                };
+            }
+        };
+        json_string_result(self.engine.get_space_lens_state(sid))
+    }
+
+    pub fn set_space_lens_state_json(&self, state_json: &str) -> ffi::CppUnitResult {
+        let state: SpaceLensState = match serde_json::from_str(state_json) {
+            Ok(v) => v,
+            Err(err) => {
+                return ffi::CppUnitResult {
+                    error: map_error(DomainError::InvalidConfig(format!(
+                        "invalid space lens state JSON: {err}"
+                    ))),
+                };
+            }
+        };
+        match self.engine.set_space_lens_state(state) {
+            Ok(()) => ffi::CppUnitResult { error: no_error() },
+            Err(err) => ffi::CppUnitResult {
+                error: map_error(err),
+            },
+        }
+    }
+
+    pub fn open_wopi_document(&self, document_id: &str) -> ffi::CppWopiDocumentSessionResult {
+        let doc_id = match parse_uuid(document_id, "document_id") {
+            Ok(u) => DocumentId(u),
+            Err(err) => {
+                return ffi::CppWopiDocumentSessionResult {
+                    session: empty_wopi_session(),
+                    error: map_error(err),
+                };
+            }
+        };
+        match self.rt.block_on(self.engine.open_wopi_document(doc_id)) {
+            Ok(session) => ffi::CppWopiDocumentSessionResult {
+                session: map_wopi_session(session),
+                error: no_error(),
+            },
+            Err(err) => ffi::CppWopiDocumentSessionResult {
+                session: empty_wopi_session(),
+                error: map_error(err),
+            },
+        }
     }
 }
 

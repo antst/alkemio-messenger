@@ -1,5 +1,6 @@
 mod collab;
 pub use collab::CollabRows;
+mod spaces;
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -314,6 +315,29 @@ CREATE TABLE IF NOT EXISTS actor_profiles (
     display_name TEXT,
     avatar_mxc TEXT,
     actor_kind TEXT,
+    updated_at_ms INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS cached_spaces (
+    space_id TEXT PRIMARY KEY,
+    summary_json TEXT NOT NULL,
+    updated_at_ms INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS pinned_spaces (
+    space_id TEXT PRIMARY KEY,
+    pinned_at_ms INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS recent_work_items (
+    item_key TEXT PRIMARY KEY,
+    item_json TEXT NOT NULL,
+    touched_at_ms INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS space_lens_state (
+    space_id TEXT PRIMARY KEY,
+    state_json TEXT NOT NULL,
     updated_at_ms INTEGER NOT NULL
 );
 "#;
@@ -1076,7 +1100,12 @@ impl LocalStore {
     ) -> DomainResult<Vec<RoomId>> {
         let conn = self.lock()?;
         let joined_ids: HashSet<String> = joined_rooms.iter().map(|r| r.id.0.to_string()).collect();
-        let mut stmt = conn.prepare("SELECT id FROM rooms").map_err(sql_err)?;
+        // Only conversation rooms (`direct`/`group`) are tracked by persistent Sliding Sync lists;
+        // Space `updates`/`comments`/`discussion` rooms use temporary `room_subscriptions` and are
+        // not departing when released (`ADR-0018`, `server-go#349`).
+        let mut stmt = conn
+            .prepare("SELECT id FROM rooms WHERE kind IN ('direct', 'group')")
+            .map_err(sql_err)?;
         let rows = stmt
             .query_map([], |r| r.get::<_, String>(0))
             .map_err(sql_err)?;
@@ -1205,8 +1234,13 @@ impl LocalStore {
 
         if let Some(allowed) = guarded_departures {
             let mut missing_guards = Vec::new();
-            for id in existing_rows.keys() {
-                if !joined_ids.contains(id)
+            for (id, existing) in &existing_rows {
+                // Only conversation rooms (`Direct`/`Group`) are tracked by persistent Sliding
+                // Sync lists; Space `Updates`/`Comments`/`Discussion` rooms use temporary
+                // `room_subscriptions` and stop appearing in `joined_rooms` upon lease release,
+                // which is NOT a leave/kick/ban (`ADR-0018`, `server-go#349`).
+                if existing.summary.kind.is_conversation()
+                    && !joined_ids.contains(id)
                     && let Ok(uuid) = Uuid::parse_str(id)
                     && !allowed.contains(&RoomId(uuid))
                 {
@@ -1219,8 +1253,8 @@ impl LocalStore {
         }
 
         let mut departed_rooms = Vec::new();
-        for id in existing_rows.keys() {
-            if !joined_ids.contains(id) {
+        for (id, existing) in &existing_rows {
+            if existing.summary.kind.is_conversation() && !joined_ids.contains(id) {
                 tx.execute("DELETE FROM rooms WHERE id = ?1", params![id])
                     .map_err(sql_err)?;
                 tx.execute("DELETE FROM thread_drafts WHERE room_id = ?1", params![id])

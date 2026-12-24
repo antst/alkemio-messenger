@@ -2,7 +2,8 @@ use std::collections::HashSet;
 
 use alkemio_domain::{
     ActorId, DomainError, DomainResult, MatrixIdCodec, MediaAttachment, Mentions, MessageBody,
-    MessageContent, MessageId, PresenceState, RoomId, TimelineItem, TimelinePage,
+    MessageContent, MessageId, PresenceState, RoomId, RoomMessageContextPage, TimelineItem,
+    TimelinePage,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -38,6 +39,17 @@ struct EventIdResp {
 struct MessagesResp {
     #[serde(default)]
     chunk: Vec<Value>,
+    end: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct ContextResp {
+    #[serde(default)]
+    events_before: Vec<Value>,
+    event: Option<Value>,
+    #[serde(default)]
+    events_after: Vec<Value>,
+    start: Option<String>,
     end: Option<String>,
 }
 
@@ -408,6 +420,58 @@ impl<'a> MessagingOps<'a> {
             items,
             next_batch: resp.next_batch,
             persisted_main_item_ids: Vec::new(),
+        })
+    }
+
+    /// Fetches surrounding timeline context around a specific event via
+    /// `GET /_matrix/client/v3/rooms/{roomId}/context/{eventId}?limit={limit}` so notification
+    /// deep-links jump directly to older comments without backfilling from the newest message
+    /// (`ADR-0018`). Returns items in chronological order (`events_before` reversed + `event` +
+    /// `events_after`) alongside `start`/`end` pagination tokens so the UI can page in either
+    /// direction without mutating the contiguous local timeline cache.
+    ///
+    /// `limit` is clamped to `1..=100` (Matrix Client-Server API `/context` per-side window cap).
+    pub async fn fetch_room_context(
+        &self,
+        room_id: RoomId,
+        event_id: MessageId,
+        limit: u32,
+    ) -> DomainResult<RoomMessageContextPage> {
+        let room = self.codec.format_room(room_id);
+        let ev = self.codec.format_event(event_id);
+        let path = format!(
+            "/_matrix/client/v3/rooms/{}/context/{}?limit={}",
+            encode_seg(&room),
+            encode_seg(&ev),
+            limit.clamp(1, 100)
+        );
+        let resp: ContextResp = self.http.get_json(&path).await?;
+        let mut items: Vec<TimelineItem> = resp
+            .events_before
+            .iter()
+            .filter_map(|raw| decode_timeline_event(self.codec, room_id, self.my_actor_id, raw))
+            .collect();
+        items.reverse();
+        let target_event_found = if let Some(target) = resp
+            .event
+            .as_ref()
+            .and_then(|raw| decode_timeline_event(self.codec, room_id, self.my_actor_id, raw))
+        {
+            items.push(target);
+            true
+        } else {
+            false
+        };
+        for raw in &resp.events_after {
+            if let Some(item) = decode_timeline_event(self.codec, room_id, self.my_actor_id, raw) {
+                items.push(item);
+            }
+        }
+        Ok(RoomMessageContextPage {
+            items,
+            target_event_found,
+            start_token: resp.start,
+            end_token: resp.end,
         })
     }
 

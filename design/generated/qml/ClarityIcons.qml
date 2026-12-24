@@ -143,4 +143,13 @@ QtObject {
     readonly property string boardArrowStraight: basePath + "minus.svg"
     readonly property string boardArrowCurved: basePath + "spline.svg"
     readonly property string boardArrowElbow: basePath + "corner-down-right.svg"
+    readonly property string docOfficeText: basePath + "file-text.svg"
+    readonly property string docOfficeSheet: basePath + "table.svg"
+    readonly property string docOfficeSlides: basePath + "presentation.svg"
+    readonly property string docOfficeDrawing: basePath + "frame.svg"
+    readonly property string spacesOutline: basePath + "list.svg"
+    readonly property string spacesQuote: basePath + "text-quote.svg"
+    readonly property string spacesDiscussion: basePath + "message-square-text.svg"
+    readonly property string spacesPoll: basePath + "sliders-horizontal.svg"
+    readonly property string spacesStage: basePath + "gallery-vertical.svg"
 }

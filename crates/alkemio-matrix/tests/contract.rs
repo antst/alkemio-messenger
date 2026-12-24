@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 use alkemio_auth::TokenProvider;
 use alkemio_domain::{
     ActorId, AuthSession, DeviceId, DomainError, DomainResult, MatrixIdCodec, MediaAttachment,
-    MediaVariant, Mentions, MessageBody, MessageId, PresenceState, RoomId, SyncStatus,
+    MediaVariant, Mentions, MessageBody, MessageId, PresenceState, RoomId, RoomKind, SyncStatus,
 };
 use alkemio_matrix::MatrixAdapter;
 use alkemio_matrix::calls::CallOps;
@@ -3288,4 +3288,228 @@ async fn sliding_sync_msc4559_presence_extension_contract() {
     let tick1: HashMap<ActorId, PresenceState> =
         captured[1].presence_updates.iter().copied().collect();
     assert_eq!(tick1.get(&peer_a), Some(&PresenceState::Offline));
+}
+
+#[tokio::test]
+async fn fetch_room_context_contract_fetches_chronological_slice() {
+    let room_id = RoomId(Uuid::new_v4());
+    let sender_id = ActorId(Uuid::new_v4());
+    let before_old = MessageId(Uuid::new_v4());
+    let before_new = MessageId(Uuid::new_v4());
+    let target = MessageId(Uuid::new_v4());
+    let after = MessageId(Uuid::new_v4());
+    let codec = MatrixIdCodec::new("alkem.io").unwrap();
+
+    let room_wire = codec.format_room(room_id);
+    let sender_wire = codec.format_user(sender_id);
+    let before_old_wire = codec.format_event(before_old);
+    let before_new_wire = codec.format_event(before_new);
+    let target_wire = codec.format_event(target);
+    let after_wire = codec.format_event(after);
+
+    let response_json = json!({
+        "events_before": [
+            {
+                "event_id": before_new_wire,
+                "type": "m.room.message",
+                "sender": sender_wire,
+                "origin_server_ts": 2000,
+                "content": { "msgtype": "m.text", "body": "second" }
+            },
+            {
+                "event_id": before_old_wire,
+                "type": "m.room.message",
+                "sender": sender_wire,
+                "origin_server_ts": 1000,
+                "content": { "msgtype": "m.text", "body": "first" }
+            }
+        ],
+        "event": {
+            "event_id": target_wire,
+            "type": "m.room.message",
+            "sender": sender_wire,
+            "origin_server_ts": 3000,
+            "content": { "msgtype": "m.text", "body": "target" }
+        },
+        "events_after": [
+            {
+                "event_id": after_wire,
+                "type": "m.room.message",
+                "sender": sender_wire,
+                "origin_server_ts": 4000,
+                "content": { "msgtype": "m.text", "body": "fourth" }
+            }
+        ],
+        "start": "tok-start",
+        "end": "tok-end"
+    });
+
+    let (base, recorded) = spawn_mock_server(move |_req| {
+        (
+            200,
+            "application/json",
+            serde_json::to_vec(&response_json).unwrap(),
+        )
+    })
+    .await;
+
+    let http = MatrixHttp::new(
+        reqwest::Client::new(),
+        base,
+        Arc::new(StaticToken("tok-ctx".into())),
+    );
+    let ops = MessagingOps {
+        http: &http,
+        codec: &codec,
+        my_actor_id: sender_id,
+    };
+    let page = ops.fetch_room_context(room_id, target, 20).await.unwrap();
+
+    let reqs = recorded.lock().unwrap();
+    assert_eq!(reqs.len(), 1);
+    assert_eq!(reqs[0].method, "GET");
+    assert_eq!(reqs[0].auth.as_deref(), Some("Bearer tok-ctx"));
+    assert!(
+        reqs[0].path.contains("/_matrix/client/v3/rooms/")
+            && reqs[0].path.contains("/context/")
+            && reqs[0].path.ends_with("?limit=20"),
+        "unexpected path: {}",
+        reqs[0].path
+    );
+    let encoded_room =
+        url::form_urlencoded::byte_serialize(room_wire.as_bytes()).collect::<String>();
+    let encoded_event =
+        url::form_urlencoded::byte_serialize(target_wire.as_bytes()).collect::<String>();
+    assert_eq!(
+        reqs[0].path,
+        format!("/_matrix/client/v3/rooms/{encoded_room}/context/{encoded_event}?limit=20")
+    );
+
+    assert!(page.target_event_found);
+    assert_eq!(page.start_token.as_deref(), Some("tok-start"));
+    assert_eq!(page.end_token.as_deref(), Some("tok-end"));
+    let ids: Vec<MessageId> = page.items.iter().map(|i| i.id).collect();
+    assert_eq!(ids, vec![before_old, before_new, target, after]);
+}
+
+#[tokio::test]
+async fn room_interest_subscription_adds_room_subscriptions_and_tags_room_kind() {
+    let dir = tempfile::tempdir().unwrap();
+    let me = ActorId(Uuid::new_v4());
+    let comments_room = RoomId(Uuid::new_v4());
+    let comment_event = MessageId(Uuid::new_v4());
+    let codec = MatrixIdCodec::new("alkem.io").unwrap();
+    let comments_room_wire = codec.format_room(comments_room);
+    let me_wire = codec.format_user(me);
+    let event_wire = codec.format_event(comment_event);
+
+    let sync_bodies = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let sync_bodies_srv = sync_bodies.clone();
+    let room_wire_srv = comments_room_wire.clone();
+
+    let (base, _recorded) = spawn_mock_server(move |req| {
+        if req
+            .path
+            .starts_with("/_matrix/client/unstable/org.matrix.simplified_msc3575/sync")
+        {
+            let body: Value = serde_json::from_str(&req.body).unwrap_or(Value::Null);
+            sync_bodies_srv.lock().unwrap().push(body.clone());
+            let has_sub = body
+                .pointer(&format!("/room_subscriptions/{room_wire_srv}"))
+                .is_some();
+            let rooms = if has_sub {
+                json!({
+                    room_wire_srv.clone(): {
+                        "name": "Post Comments",
+                        "timeline": [
+                            {
+                                "event_id": event_wire.clone(),
+                                "type": "m.room.message",
+                                "sender": me_wire.clone(),
+                                "origin_server_ts": 5000,
+                                "content": { "msgtype": "m.text", "body": "Nice proposal!" }
+                            }
+                        ]
+                    }
+                })
+            } else {
+                json!({})
+            };
+            let resp = json!({
+                "pos": if has_sub { "pos-2" } else { "pos-1" },
+                "lists": {
+                    "direct_messages": { "count": 0, "ops": [] },
+                    "group_conversations": { "count": 0, "ops": [] }
+                },
+                "rooms": rooms
+            });
+            return (200, "application/json", serde_json::to_vec(&resp).unwrap());
+        }
+        (200, "application/json", b"{}".to_vec())
+    })
+    .await;
+
+    let session = AuthSession {
+        homeserver_url: base.clone(),
+        graphql_url: base.join("/graphql").unwrap(),
+        server_name: "alkem.io".into(),
+        actor_id: me,
+        matrix_user_id: codec.format_user(me),
+        device_id: DeviceId("dev-interest".into()),
+        access_token: "tok-interest".into(),
+        refresh_token: None,
+        expires_at_unix_secs: None,
+    };
+    let adapter = MatrixAdapter::connect(
+        &session,
+        dir.path(),
+        reqwest::Client::new(),
+        Arc::new(StaticToken("tok-interest".into())),
+    )
+    .await
+    .unwrap();
+
+    adapter.acquire_room_interest(comments_room, RoomKind::Comments);
+
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let projected = Arc::new(Mutex::new(Vec::new()));
+    let projected_cb = projected.clone();
+    let stop_tx_cb = stop_tx.clone();
+    let exit = adapter
+        .run_sliding_sync_loop(
+            stop_rx,
+            |_| {},
+            move |batch| {
+                let projected_cb = projected_cb.clone();
+                let stop_tx_cb = stop_tx_cb.clone();
+                async move {
+                    projected_cb.lock().unwrap().extend(batch.rooms);
+                    let _ = stop_tx_cb.send(true);
+                }
+            },
+        )
+        .await;
+    assert_eq!(exit, alkemio_matrix::SlidingSyncExit::Shutdown);
+
+    {
+        let bodies = sync_bodies.lock().unwrap();
+        assert!(!bodies.is_empty());
+        assert_eq!(
+            bodies[0]["room_subscriptions"][&comments_room_wire]["timeline_limit"],
+            json!(20)
+        );
+    }
+
+    {
+        let rooms = projected.lock().unwrap();
+        let comment_summary = rooms
+            .iter()
+            .find(|r| r.id == comments_room)
+            .expect("subscribed comments room projected");
+        assert_eq!(comment_summary.kind, RoomKind::Comments);
+        assert!(!comment_summary.kind.is_conversation());
+    }
+
+    adapter.release_room_interest(comments_room);
+    assert!(adapter.subscribed_room_interests().is_empty());
 }

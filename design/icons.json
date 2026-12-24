@@ -138,6 +138,15 @@
     "board.timer": "timer",
     "board.arrow_straight": "minus",
     "board.arrow_curved": "spline",
-    "board.arrow_elbow": "corner-down-right"
+    "board.arrow_elbow": "corner-down-right",
+    "doc.office_text": "file-text",
+    "doc.office_sheet": "table",
+    "doc.office_slides": "presentation",
+    "doc.office_drawing": "frame",
+    "spaces.outline": "list",
+    "spaces.quote": "text-quote",
+    "spaces.discussion": "message-square-text",
+    "spaces.poll": "sliders-horizontal",
+    "spaces.stage": "gallery-vertical"
   }
 }

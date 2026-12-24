@@ -33,13 +33,13 @@ Every document opens in the environment that best matches its interaction model,
 |---|---|---|---|---|
 | **Whiteboard** | Native `alkemio-collab` (`COLLAB` / Yjs, zero WebView) | **Always dedicated new native window** + attached Discussion drawer | Full-screen native editable canvas (Pencil draws, fingers navigate) + Discussion drawer | Full-screen native **view-only** pan/zoom (`ADR-0014`) + Return strip |
 | **Memo** | Native `alkemio-collab` (`COLLAB` / Yjs, zero WebView) | **Flexible:** docks inside the main workbench (`⌘\` split + Discussion column) **or** pops out into dedicated native `MemoEditorWindow` + Discussion drawer | Full-screen / split native editor + Discussion drawer | Full-screen native editor + Return strip |
-| **Collabora Office** (`office_text`, `office_spreadsheet`, `office_presentation`) | **Isolated native WebView** (`WOPI` via `openDocument(id)` → `editorUrl` + `token` + `expiresAt`) | **Dedicated new pop-out window** (`WKWebView` / `QtWebEngineView`) + attached Discussion drawer | Full-screen `WKWebView` / Android `WebView` + Return strip & Discussion drawer | Full-screen `WKWebView` / Android `WebView` + Return strip |
+| **Collabora Office** (`OFFICE_TEXT`, `OFFICE_SHEET`, `OFFICE_SLIDES`, `OFFICE_DRAWING`) | **Isolated native WebView** (`WOPI` via `openDocument(id)` → `editorUrl` + `token` + `expiresAt`) | **Dedicated new pop-out window** (`WKWebView` / `QtWebEngineView`) + attached Discussion drawer | Full-screen `WKWebView` / Android `WebView` + Return strip & Discussion drawer | Full-screen `WKWebView` / Android `WebView` + Return strip |
 | **PDF** | Native preview (`PDFKit` / `QtPdf` / `PdfRenderer`) | Docked preview or pop-out + download | Native preview + share | Native preview + share |
 
 ### Collabora Office (`WOPI`) Security & Lifecycle Contract
-- Uses the exact same GraphQL `openDocument(id: UUID!): DocumentSession!` mutation (`DocumentSessionKind::WOPI`), receiving `editorUrl`, `token`, `expiresAt`, and `editDeniedReason`.
+- Uses the exact same GraphQL `openDocument(id: UUID!): DocumentSession!` mutation (`DocumentSessionKind::WOPI`), receiving `editorUrl`, `token`, `expiresAt` (`expires_at_ms`), and `editDeniedReason`.
 - Runs in a dedicated ephemeral/isolated WebView data store (`WKWebsiteDataStore.nonPersistent()` / isolated `QWebEngineProfile` / isolated Android `WebView`) strictly allowlisted to the Collabora origin derived from `editorUrl` (external links open in the OS browser, never navigating the WOPI WebView away).
-- Submits `access_token` and `access_token_ttl` via standard WOPI POST form bootstrap, handles Collabora `PostMessage` events (`App_LoadingStatus`, `UI_Close`, `Action_Save_Resp`), and refreshes the session token before `expiresAt`.
+- Loads the server-minted `editorUrl` directly (matching `client-web`'s `CollaboraDocumentEditor.tsx`), handles Collabora `PostMessage` events (`App_LoadingStatus`, `UI_Close`, `Action_Save_Resp`), and re-mints a fresh session via `openDocument(id)` before `expires_at_ms`.
 - Clearly reflects `editDeniedReason` (view-only vs. editable) in the native window header before/alongside the WebView.
 
 ---

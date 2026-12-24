@@ -101,8 +101,36 @@ int main() {
     notifSample.document_kind = alkemio::cpp_bridge::CppDocumentKind::Memo;
     notifSample.document_title = "Sample Memo";
     notifSample.document_url = "https://alkem.io/hub/demo/memos/sample";
+    notifSample.target_room_id = "00000000-0000-0000-0000-000000000002";
+    notifSample.target_message_id = "00000000-0000-0000-0000-000000000003";
+    notifSample.target_space_id = "00000000-0000-0000-0000-000000000004";
+    notifSample.target_post_id = "00000000-0000-0000-0000-000000000005";
+    notifSample.target_request_id = "00000000-0000-0000-0000-000000000006";
     assert(notifSample.has_document_target &&
            notifSample.document_kind == alkemio::cpp_bridge::CppDocumentKind::Memo);
+
+    // WP-M7: Spaces Lens, on-demand RoomInterest, comment deep-link & Collabora WOPI smoke checks
+    auto badInterest = client->acquire_room_interest(
+        "00000000-0000-0000-0000-000000000001", alkemio::cpp_bridge::CppRoomKind::Direct);
+    assert(badInterest.error.has_error);
+    assert(badInterest.error.kind == alkemio::cpp_bridge::CppErrorKind::InvalidArgument);
+    auto unauthInterest = client->acquire_room_interest(
+        "00000000-0000-0000-0000-000000000001", alkemio::cpp_bridge::CppRoomKind::Comments);
+    assert(unauthInterest.error.has_error);
+    assert(unauthInterest.error.kind == alkemio::cpp_bridge::CppErrorKind::Unauthenticated);
+    assert(!client->release_room_interest(999).error.has_error);
+    auto badCtx = client->fetch_room_message_context("invalid-uuid", "invalid-uuid", 20);
+    assert(badCtx.error.has_error);
+    assert(badCtx.error.kind == alkemio::cpp_bridge::CppErrorKind::InvalidArgument);
+    auto unauthSpaces = client->cached_spaces_json();
+    assert(unauthSpaces.error.has_error);
+    assert(unauthSpaces.error.kind == alkemio::cpp_bridge::CppErrorKind::Unauthenticated);
+    auto badWopi = client->open_wopi_document("invalid-uuid");
+    assert(badWopi.error.has_error);
+    assert(badWopi.error.kind == alkemio::cpp_bridge::CppErrorKind::InvalidArgument);
+    auto unauthWopi = client->open_wopi_document("00000000-0000-0000-0000-000000000001");
+    assert(unauthWopi.error.has_error);
+    assert(unauthWopi.error.kind == alkemio::cpp_bridge::CppErrorKind::Unauthenticated);
 
     client->cancel_login();
     auto wait = std::async(std::launch::async, [&] {

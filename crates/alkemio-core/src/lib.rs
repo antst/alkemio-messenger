@@ -2,6 +2,7 @@ mod board;
 mod board_image_id;
 pub use board::WhiteboardSession;
 mod collab;
+mod spaces;
 pub use collab::MemoSession;
 
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -1136,6 +1137,8 @@ struct ActiveRuntime {
     /// Actors whose GraphQL `node(id)` returned null/unresolvable during this session,
     /// avoiding repeated GraphQL queries on every sync tick for deleted/hidden actors.
     unresolvable_actor_kinds: Arc<StdMutex<HashSet<ActorId>>>,
+    /// Active opaque `RoomInterest` leases owned by UI screens viewing Space Updates/Comments rooms.
+    room_interest_leases: Arc<StdMutex<HashMap<u64, RoomId>>>,
     #[cfg(test)]
     archive_lock_wait_notify: Arc<StdMutex<Option<Arc<tokio::sync::Notify>>>>,
 }
@@ -2194,6 +2197,9 @@ pub struct MessengerEngine {
     /// refresh so neither rapid double-clicks nor different-emoji clicks can race or overwrite
     /// newer parent-event aggregates in SQLite.
     reaction_toggle_locks: ReactionToggleLocks,
+    /// Engine-lifetime monotonic counter for `RoomInterest` lease IDs so a stale view from an
+    /// earlier session can never collide with or release a lease acquired after re-login.
+    next_room_interest_lease: Arc<AtomicU64>,
     events: CoreEventBus,
     /// Exclusive in-process + cross-process lock on `<data_dir>/.amsg-engine.lock` enforcing
     /// single-writer ownership across both processes and builds sharing the same data directory.
@@ -2350,6 +2356,7 @@ impl MessengerEngine {
             reconcile_notify: Arc::new(Notify::new()),
             edit_refresh_notify: Arc::new(Notify::new()),
             reaction_toggle_locks: Arc::new(StdMutex::new(HashMap::new())),
+            next_room_interest_lease: Arc::new(AtomicU64::new(1)),
             events,
             _dir_lock: dir_lock,
             #[cfg(test)]
@@ -2934,6 +2941,7 @@ impl MessengerEngine {
                 presence_sync_epoch: Arc::new(AtomicU64::new(0)),
                 in_flight_actor_kinds: Arc::new(StdMutex::new(HashSet::new())),
                 unresolvable_actor_kinds: Arc::new(StdMutex::new(HashSet::new())),
+                room_interest_leases: Arc::new(StdMutex::new(HashMap::new())),
                 #[cfg(test)]
                 archive_lock_wait_notify: Arc::new(StdMutex::new(None)),
             });
@@ -4361,7 +4369,10 @@ impl MessengerEngine {
     ) -> DomainResult<AlkemioNotificationsPage> {
         let rt = self.require_runtime().await?;
         let raw_page = rt.graphql.list_notifications(first, after).await?;
-        let synced_rooms = rt.store.synced_room_ids()?;
+        // Narrow dedup strictly to Chats-list rooms (`direct`, `group`) so temporarily opening a
+        // Space Updates or Post Comments room via `RoomInterest` never hides its Activity entries
+        // (`ADR-0018`).
+        let synced_rooms = rt.store.chat_list_room_ids()?;
 
         // First pass: extract referenced room/actor/target UUIDs and filter out notifications
         // belonging to locally synced Matrix rooms (preventing double-reporting with Chats).
@@ -11423,6 +11434,8 @@ struct NotificationPayloadRefs {
     documents: Vec<Uuid>,
     posts: Vec<Uuid>,
     spaces: Vec<Uuid>,
+    messages: Vec<MessageId>,
+    requests: Vec<Uuid>,
     other_targets: Vec<Uuid>,
 }
 
@@ -11479,8 +11492,17 @@ fn extract_notification_payload_refs(payload: &serde_json::Value) -> Notificatio
             "spaces" | "space" => {
                 out.spaces.extend(parsed_ids);
             }
-            // Non-Node carrier UUIDs on server-go: skip to avoid noisy partial GraphQL errors.
-            "messages" | "message" | "requests" | "request" => {}
+            // Non-Node carrier UUIDs on server-go: preserve on NotificationPayloadRefs for direct
+            // deep-linking (`/context/{eventId}` and inline invitation response) while keeping
+            // them out of `resolvable_ref_ids()` to avoid noisy partial GraphQL errors.
+            "messages" | "message" => {
+                for id in parsed_ids {
+                    out.messages.push(MessageId(id));
+                }
+            }
+            "requests" | "request" => {
+                out.requests.extend(parsed_ids);
+            }
             _ => {
                 out.other_targets.extend(parsed_ids);
             }
@@ -11562,6 +11584,11 @@ fn assemble_alkemio_notification_item(
         .unwrap_or(node.id);
     let created_at_ms = parse_rfc3339_ms(&node.created_at).unwrap_or(0);
 
+    let target_message_id = refs.messages.first().copied();
+    let target_space_id = refs.spaces.first().copied();
+    let target_post_id = refs.posts.first().copied();
+    let target_request_id = refs.requests.first().copied();
+
     AlkemioNotificationItem {
         id: node.id,
         category: node.category,
@@ -11577,6 +11604,10 @@ fn assemble_alkemio_notification_item(
         browser_url,
         document_target,
         referenced_room_ids: refs.rooms,
+        target_message_id,
+        target_space_id,
+        target_post_id,
+        target_request_id,
     }
 }
 
@@ -11913,6 +11944,8 @@ mod tests {
         assert_eq!(refs.documents, vec![doc_uuid]);
         assert_eq!(refs.posts, vec![post_uuid]);
         assert_eq!(refs.spaces, vec![space_uuid]);
+        assert_eq!(refs.messages, vec![MessageId(message_uuid)]);
+        assert_eq!(refs.requests, vec![request_uuid]);
         // Non-Node message/request refs are never sent to GraphQL node(id:).
         let resolvable: Vec<Uuid> = refs.resolvable_ref_ids().collect();
         assert_eq!(
@@ -12057,6 +12090,11 @@ mod tests {
             memo_item.browser_url.as_deref(),
             Some("https://alkem.io/hub/climate-lab/collaboration/q4-roadmap")
         );
+        assert_eq!(memo_item.referenced_room_ids, vec![RoomId(comment_room_id)]);
+        assert_eq!(memo_item.target_message_id, Some(MessageId(msg_id)));
+        assert_eq!(memo_item.target_space_id, Some(space_id));
+        assert_eq!(memo_item.target_post_id, Some(memo_post_id));
+        assert_eq!(memo_item.target_request_id, None);
 
         // 2) Published Whiteboard callout falls back to "Whiteboard" when display names are absent
         let board_payload = serde_json::json!({

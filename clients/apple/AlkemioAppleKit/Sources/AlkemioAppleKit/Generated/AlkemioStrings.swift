@@ -510,6 +510,68 @@ public enum ClarityStrings {
     public static let boardCopyText = "Copy Text"
     public static let boardEmbedPlaceholder = "Embedded content"
     public static let boardImageFailed = "Couldn't load the image."
+    public static let spacesTitle = "Spaces"
+    public static let spacesContinueWorking = "Continue working"
+    public static let spacesPinned = "Pinned"
+    public static let spacesAllMySpaces = "All my Spaces"
+    public static let spacesPin = "Pin Space"
+    public static let spacesUnpin = "Unpin Space"
+    public static let spacesClearLens = "All Spaces"
+    public static let spacesScopeAll = "All"
+    public static let spacesScopeNeedsYou = "Needs you"
+    public static let spacesScopePosts = "Posts"
+    public static let spacesScopeDocs = "Docs"
+    public static let spacesScopeUpdates = "Updates"
+    public static let spacesOutline = "Outline"
+    public static let spacesSubspaces = "Subspaces"
+    public static let spacesStages = "Stages"
+    public static let spacesAllStages = "All stages"
+    public static let spacesCurrentStage = "Current"
+    public static let spacesLeads = "Leads"
+    public static let spacesMembers = "Members"
+    public static let spacesJoinVideoMeeting = "Join video meeting"
+    public static let spacesOpenInBrowser = "Open in browser"
+    public static let spacesJoinSpace = "Join Space"
+    public static let spacesApplySpace = "Request to join"
+    public static let spacesWouldJoinNotice = "Joining also adds you to: {spaces}"
+    public static let spacesWelcomeTitle = "Welcome to {space}"
+    public static let spacesWelcomeContinue = "Start working"
+    public static let spacesReviewMode = "Review Mode"
+    public static let spacesResponses = "Responses"
+    public static let spacesResponsesCount = "{count} responses"
+    public static let spacesAddResponse = "Add response"
+    public static let spacesQuoteInDiscussion = "Quote in discussion"
+    public static let spacesDiscussion = "Discussion"
+    public static let spacesComments = "Comments"
+    public static let spacesReturnTo = "Return to {title}"
+    public static let spacesPollSubmit = "Submit"
+    public static let spacesPollClosed = "Poll closed"
+    public static let spacesPollVotesCount = "{count} votes"
+    public static let spacesPollVoted = "Vote recorded"
+    public static let spacesEmptyList = "Nothing here yet"
+    public static let spacesEmptyNeedsYou = "Nothing needs your attention in this Space"
+    public static let spacesUpdatesEmpty = "No updates yet"
+    public static let spacesUpdatesConnecting = "Loading updates…"
+    public static let activityNeedsYou = "Needs you"
+    public static let activityMoved = "Moved"
+    public static let activityAllCaughtUp = "That's everything"
+    public static let activityStillOpen = "Still open"
+    public static let activityEarlier = "Earlier"
+    public static let activityQueueNext = "Next"
+    public static let activityQueueDone = "Done"
+    public static let activityAcceptInvite = "Accept"
+    public static let activityDeclineInvite = "Decline"
+    public static let activityMarkAllRead = "Mark all read"
+    public static let officeOpenDocument = "Open document"
+    public static let officeConnecting = "Opening document…"
+    public static let officeViewOnly = "View only"
+    public static let officeOpenInBrowser = "Open in browser"
+    public static let officeReload = "Reload"
+    public static let officeLoadFailed = "Couldn't open the document."
+    public static let officeTypeText = "Document"
+    public static let officeTypeSheet = "Spreadsheet"
+    public static let officeTypeSlides = "Presentation"
+    public static let officeTypeDrawing = "Drawing"
 
     public static let allByKey: [String: String] = [
         "app.name": "Alkemio",
@@ -1016,6 +1078,68 @@ public enum ClarityStrings {
         "board.copy_text": "Copy Text",
         "board.embed_placeholder": "Embedded content",
         "board.image_failed": "Couldn't load the image.",
+        "spaces.title": "Spaces",
+        "spaces.continue_working": "Continue working",
+        "spaces.pinned": "Pinned",
+        "spaces.all_my_spaces": "All my Spaces",
+        "spaces.pin": "Pin Space",
+        "spaces.unpin": "Unpin Space",
+        "spaces.clear_lens": "All Spaces",
+        "spaces.scope_all": "All",
+        "spaces.scope_needs_you": "Needs you",
+        "spaces.scope_posts": "Posts",
+        "spaces.scope_docs": "Docs",
+        "spaces.scope_updates": "Updates",
+        "spaces.outline": "Outline",
+        "spaces.subspaces": "Subspaces",
+        "spaces.stages": "Stages",
+        "spaces.all_stages": "All stages",
+        "spaces.current_stage": "Current",
+        "spaces.leads": "Leads",
+        "spaces.members": "Members",
+        "spaces.join_video_meeting": "Join video meeting",
+        "spaces.open_in_browser": "Open in browser",
+        "spaces.join_space": "Join Space",
+        "spaces.apply_space": "Request to join",
+        "spaces.would_join_notice": "Joining also adds you to: {spaces}",
+        "spaces.welcome_title": "Welcome to {space}",
+        "spaces.welcome_continue": "Start working",
+        "spaces.review_mode": "Review Mode",
+        "spaces.responses": "Responses",
+        "spaces.responses_count": "{count} responses",
+        "spaces.add_response": "Add response",
+        "spaces.quote_in_discussion": "Quote in discussion",
+        "spaces.discussion": "Discussion",
+        "spaces.comments": "Comments",
+        "spaces.return_to": "Return to {title}",
+        "spaces.poll_submit": "Submit",
+        "spaces.poll_closed": "Poll closed",
+        "spaces.poll_votes_count": "{count} votes",
+        "spaces.poll_voted": "Vote recorded",
+        "spaces.empty_list": "Nothing here yet",
+        "spaces.empty_needs_you": "Nothing needs your attention in this Space",
+        "spaces.updates_empty": "No updates yet",
+        "spaces.updates_connecting": "Loading updates…",
+        "activity.needs_you": "Needs you",
+        "activity.moved": "Moved",
+        "activity.all_caught_up": "That's everything",
+        "activity.still_open": "Still open",
+        "activity.earlier": "Earlier",
+        "activity.queue_next": "Next",
+        "activity.queue_done": "Done",
+        "activity.accept_invite": "Accept",
+        "activity.decline_invite": "Decline",
+        "activity.mark_all_read": "Mark all read",
+        "office.open_document": "Open document",
+        "office.connecting": "Opening document…",
+        "office.view_only": "View only",
+        "office.open_in_browser": "Open in browser",
+        "office.reload": "Reload",
+        "office.load_failed": "Couldn't open the document.",
+        "office.type_text": "Document",
+        "office.type_sheet": "Spreadsheet",
+        "office.type_slides": "Presentation",
+        "office.type_drawing": "Drawing",
     ]
 
     public static func format(_ template: String, _ values: [String: String]) -> String {
