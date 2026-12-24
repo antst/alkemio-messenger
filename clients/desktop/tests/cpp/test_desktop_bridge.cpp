@@ -5906,40 +5906,46 @@ private slots:
         QVERIFY(pdf != nullptr);
         // Metadata probing runs off the UI thread (Opus R2 #1) — wait cleanly for completion!
         QTRY_COMPARE_WITH_TIMEOUT(pdf->loading(), false, 5000);
-        QCOMPARE(pdf->pageCount(), 2);
-        QCOMPARE(pdf->currentPage(), 1);
         QCOMPARE(pdf->hasWebUrl(), true);
         QVERIFY(pdf->sizeBytes() > 0);
         QVERIFY(!pdf->sizeLabel().isEmpty());
         QCOMPARE(pdf->hasDiscussion(), true);
         QCOMPARE(ctrl.documentDiscussionRoomId(QStringLiteral("doc-pdf-brief")), QStringLiteral("room-doc-pdf-brief"));
 
-        // Native PDF page rendering (Opus R2 #5: real non-blank rendered pixels, never placeholder!)
-        auto countNonWhitePixels = [](const QImage &im) {
-            const QImage rgb = im.convertToFormat(QImage::Format_RGB32);
-            int nonWhite = 0;
-            for (int y = 0; y < rgb.height(); y += 2) {
-                const QRgb *line = reinterpret_cast<const QRgb *>(rgb.constScanLine(y));
-                for (int x = 0; x < rgb.width(); x += 2) {
-                    if (qRed(line[x]) < 245 || qGreen(line[x]) < 245 || qBlue(line[x]) < 245) {
-                        ++nonWhite;
+        const bool hasPdfRenderer = PdfDocumentController::hasPdfRendererBackend();
+        if (hasPdfRenderer) {
+            QCOMPARE(pdf->pageCount(), 2);
+            QCOMPARE(pdf->currentPage(), 1);
+            // Native PDF page rendering (Opus R2 #5: real non-blank rendered pixels, never placeholder!)
+            auto countNonWhitePixels = [](const QImage &im) {
+                const QImage rgb = im.convertToFormat(QImage::Format_RGB32);
+                int nonWhite = 0;
+                for (int y = 0; y < rgb.height(); y += 2) {
+                    const QRgb *line = reinterpret_cast<const QRgb *>(rgb.constScanLine(y));
+                    for (int x = 0; x < rgb.width(); x += 2) {
+                        if (qRed(line[x]) < 245 || qGreen(line[x]) < 245 || qBlue(line[x]) < 245) {
+                            ++nonWhite;
+                        }
                     }
                 }
-            }
-            return nonWhite;
-        };
-        const QImage p0 = pdf->renderPageImage(0, 100);
-        const QImage p1 = pdf->renderPageImage(1, 100);
-        QVERIFY(!p0.isNull() && p0.width() > 100 && p0.height() > 100);
-        QVERIFY(!p1.isNull() && p1.width() > 100 && p1.height() > 100);
-        QVERIFY2(countNonWhitePixels(p0) > 500, "Page 0 must contain real rendered PDF content!");
-        QVERIFY2(countNonWhitePixels(p1) > 500, "Page 1 must contain real rendered PDF content!");
-        pdf->zoomIn();
-        QCOMPARE(pdf->zoomFactor(), 1.25);
-        pdf->zoomOut();
-        QCOMPARE(pdf->zoomFactor(), 1.0);
-        pdf->setCurrentPage(2);
-        QCOMPARE(pdf->currentPage(), 2);
+                return nonWhite;
+            };
+            const QImage p0 = pdf->renderPageImage(0, 100);
+            const QImage p1 = pdf->renderPageImage(1, 100);
+            QVERIFY(!p0.isNull() && p0.width() > 100 && p0.height() > 100);
+            QVERIFY(!p1.isNull() && p1.width() > 100 && p1.height() > 100);
+            QVERIFY2(countNonWhitePixels(p0) > 500, "Page 0 must contain real rendered PDF content!");
+            QVERIFY2(countNonWhitePixels(p1) > 500, "Page 1 must contain real rendered PDF content!");
+            pdf->zoomIn();
+            QCOMPARE(pdf->zoomFactor(), 1.25);
+            pdf->zoomOut();
+            QCOMPARE(pdf->zoomFactor(), 1.0);
+            pdf->setCurrentPage(2);
+            QCOMPARE(pdf->currentPage(), 2);
+        } else {
+            QCOMPARE(pdf->pageCount(), 0);
+            QVERIFY(!pdf->errorText().isEmpty());
+        }
         QTemporaryDir saveDir;
         QVERIFY(saveDir.isValid());
         const QString savedPath = saveDir.filePath(QStringLiteral("grant-copy.pdf"));
@@ -5948,13 +5954,14 @@ private slots:
         QVERIFY(savedFile.open(QIODevice::ReadOnly));
         QVERIFY(savedFile.read(8).startsWith("%PDF-1.4"));
 
-        // Opus R2 #5: When no real renderer is available, surface real error state (NO fake placeholder!)
-        // while keeping `localPath` available so Save PDF… still works!
+        // Opus R2 #5 / R3 #6: When no real renderer is available (gates BOTH Qt6::Pdf & Poppler),
+        // surface real error state (NO fake placeholder!) while keeping `localPath` available so Save PDF… still works!
         {
-            struct PopplerResetGuard {
-                ~PopplerResetGuard() { PdfDocumentController::setPopplerDisabledForTests(false); }
+            struct RendererResetGuard {
+                ~RendererResetGuard() { PdfDocumentController::setRendererDisabledForTests(false); }
             } guard;
-            PdfDocumentController::setPopplerDisabledForTests(true);
+            PdfDocumentController::setRendererDisabledForTests(true);
+            QCOMPARE(PdfDocumentController::hasPdfRendererBackend(), false);
             pdf->reloadPdf();
             QTRY_COMPARE_WITH_TIMEOUT(pdf->loading(), false, 5000);
             QCOMPARE(pdf->pageCount(), 0);
@@ -5962,11 +5969,13 @@ private slots:
             QVERIFY(!pdf->localPath().isEmpty());
             QVERIFY(pdf->renderPageImage(0, 100).isNull());
         }
-        // Reloading with Poppler restored recovers cleanly!
-        pdf->reloadPdf();
-        QTRY_COMPARE_WITH_TIMEOUT(pdf->loading(), false, 5000);
-        QCOMPARE(pdf->pageCount(), 2);
-        QVERIFY(pdf->errorText().isEmpty());
+        if (hasPdfRenderer) {
+            // Reloading with renderer restored recovers cleanly!
+            pdf->reloadPdf();
+            QTRY_COMPARE_WITH_TIMEOUT(pdf->loading(), false, 5000);
+            QCOMPARE(pdf->pageCount(), 2);
+            QVERIFY(pdf->errorText().isEmpty());
+        }
 
         // Independent PDF Discussion drawer uses Rust named RoomInterest slot `"pdf:<docId>"` & tears down cleanly!
         QCOMPARE(mock->activeRoomInterestLeaseCount(), 0);
@@ -5975,11 +5984,16 @@ private slots:
         QCOMPARE(mock->activeRoomInterestSlots().value(QStringLiteral("pdf:doc-pdf-brief")),
                  QStringLiteral("room-doc-pdf-brief"));
         QCOMPARE(mock->activeRoomInterestLeaseCount(), 1);
+        QPointer<PdfDocumentController> destroyedPdfGuard(pdf);
         ctrl.closeDocumentWindow(QStringLiteral("doc-pdf-brief"));
+        // Opus R3 #7: Flush DeferredDelete so `deleteLater()` actually destroys the controller BEFORE
+        // calling `PdfPageImageProvider::requestImage(...)` — proving zero UAF after real destruction!
+        QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+        QVERIFY(destroyedPdfGuard.isNull());
         QCOMPARE(mock->activeRoomInterestLeaseCount(), 0);
         QCOMPARE(mock->totalRoomInterestAcquires(), mock->totalRoomInterestReleases());
 
-        // Opus R2 #2: PdfPageImageProvider safely returns null after controller close & destruction (zero UAF!)
+        // Opus R2 #2 / R3 #7: PdfPageImageProvider safely returns null after controller close & real destruction!
         {
             PdfPageImageProvider provider;
             QSize sz;

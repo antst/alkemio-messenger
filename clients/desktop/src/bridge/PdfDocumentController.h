@@ -13,16 +13,13 @@
 #include <functional>
 #include <memory>
 
-#ifdef ALKEMIO_HAS_QT_PDF
-#include <QPdfDocument>
-#endif
-
 namespace alkemio::bridge {
 
 /// Thread-safe render state shared between `PdfDocumentController` (UI thread) and
 /// `PdfPageImageProvider` / background worker threads via `std::shared_ptr`.
-/// Never destroyed while any worker is rendering, and `closed` is checked atomically
-/// so `closeSession()` never blocks the UI thread on an in-flight `pdftoppm` subprocess.
+/// Contains ONLY plain C++/Qt value types (no cross-thread `QObject` members), is never
+/// destroyed while any worker is rendering, and `closed` is checked atomically so
+/// `closeSession()` cancels running subprocesses cleanly without blocking the UI thread.
 struct PdfRenderState {
     struct CacheEntry {
         QString key;
@@ -37,12 +34,10 @@ struct PdfRenderState {
     QString localPath;
     int pageCount = 0;
     int renderRevision = 0;
+    quint64 loadGeneration = 0;
     std::atomic_bool closed{false};
     QVector<CacheEntry> pageCache;
     qint64 cacheTotalBytes = 0;
-#ifdef ALKEMIO_HAS_QT_PDF
-    std::unique_ptr<QPdfDocument> pdfDoc;
-#endif
 };
 
 /// Per-window controller for native in-app PDF pop-out rendering (`WP-M7-1c`, zero web-client fallback).
@@ -124,8 +119,11 @@ public:
                                       int pageIndex,
                                       int zoomPercent);
 
-    /// Test hook: optionally disable Poppler subprocesses to verify real error-state handling.
-    static void setPopplerDisabledForTests(bool disabled);
+    /// Returns true if a real PDF renderer backend (`Qt6::Pdf` or Poppler `pdfinfo`+`pdftoppm`) is available.
+    static bool hasPdfRendererBackend();
+
+    /// Test hook: disables all PDF renderers (`Qt6::Pdf` and Poppler) to verify real error-state handling.
+    static void setRendererDisabledForTests(bool disabled);
 
 signals:
     void documentChanged();
@@ -136,8 +134,12 @@ signals:
     void statusToastChanged();
 
 private:
-    static int probePageCountPoppler(const QString &path);
-    static QImage renderPagePoppler(const QString &path, int pageIndex, int dpi);
+    static int probePageCountPoppler(const QString &path,
+                                     const std::shared_ptr<PdfRenderState> &state);
+    static QImage renderPagePoppler(const QString &path,
+                                    int pageIndex,
+                                    int dpi,
+                                    const std::shared_ptr<PdfRenderState> &state);
 
     QPointer<AlkemioBackend> m_backend;
     QString m_documentId;
