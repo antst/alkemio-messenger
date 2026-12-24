@@ -117,8 +117,10 @@ Rectangle {
                     }
 
                     Text {
+                        objectName: "inCallChatRoomTitle"
                         visible: text.length > 0
                         Layout.fillWidth: true
+                        textFormat: Text.PlainText
                         text: (root.appController && root.appController.callRoomTitle)
                               ? root.appController.callRoomTitle : ""
                         color: ClarityTokens.textSecondary
@@ -254,6 +256,8 @@ Rectangle {
                                     spacing: ClarityTokens.space_s8
 
                                     Text {
+                                        objectName: "inCallChatSenderName"
+                                        textFormat: Text.PlainText
                                         text: callMsgDelegate.senderName
                                         color: callMsgDelegate.isSelf ? ClarityTokens.accent : ClarityTokens.textPrimary
                                         font.pixelSize: ClarityTokens.fontSize_secondary
@@ -314,11 +318,13 @@ Rectangle {
 
                                                 Text {
                                                     id: codeTxt
+                                                    objectName: "inCallChatCodeText"
                                                     anchors.left: parent.left
                                                     anchors.right: parent.right
                                                     anchors.verticalCenter: parent.verticalCenter
                                                     anchors.leftMargin: ClarityTokens.space_s8
                                                     anchors.rightMargin: ClarityTokens.space_s8
+                                                    textFormat: Text.PlainText
                                                     text: parent.parent.isCode ? parent.parent.modelData.text : ""
                                                     color: ClarityTokens.textPrimary
                                                     font.family: Qt.platform.os === "windows" ? "Consolas" : "monospace"
@@ -332,8 +338,10 @@ Rectangle {
 
                                 // Attachment fallback when a message carries only media/file
                                 Text {
+                                    objectName: "inCallChatAttachmentText"
                                     visible: callMsgDelegate.isAttachmentOnly
                                     Layout.fillWidth: true
+                                    textFormat: Text.PlainText
                                     text: callMsgDelegate.mediaFilename.length > 0
                                           ? ("📎 " + callMsgDelegate.mediaFilename)
                                           : callMsgDelegate.mediaFriendlyLabel
@@ -355,6 +363,7 @@ Rectangle {
                 width: Math.min(220, parent.width - ClarityTokens.space_s32)
                 horizontalAlignment: Text.AlignHCenter
                 wrapMode: Text.Wrap
+                textFormat: Text.PlainText
                 text: ClarityStrings.format(ClarityStrings.composerPlaceholderChat, {
                     name: (root.appController && root.appController.callRoomTitle) ? root.appController.callRoomTitle : ClarityStrings.callsChat
                 })
@@ -363,7 +372,7 @@ Rectangle {
             }
         }
 
-        // Bottom Call-Room Composer (Opus D7: clears input ONLY on confirmed send, preserving text on error)
+        // Bottom Call-Room Composer (Opus D7 + R3: pane-local send ownership & stale-session unlock)
         Rectangle {
             Layout.fillWidth: true
             Layout.preferredHeight: Math.min(120, Math.max(56, composerRow.implicitHeight + ClarityTokens.space_s16))
@@ -381,9 +390,14 @@ Rectangle {
                 target: root.appController
                 ignoreUnknownSignals: true
                 function onCallChatSendFinished(ok) {
-                    composerRow.sending = false
+                    if (!composerRow.pendingSend) return
+                    const expectedText = composerRow.submittedText
+                    composerRow.pendingSend = false
+                    composerRow.submittedText = ""
                     if (ok) {
-                        callChatInput.text = ""
+                        if (callChatInput.text === expectedText) {
+                            callChatInput.text = ""
+                        }
                         callChatListView.pinnedToBottom = true
                         Qt.callLater(callChatListView.pinIfSticky)
                     }
@@ -392,15 +406,32 @@ Rectangle {
 
             RowLayout {
                 id: composerRow
-                property bool sending: false
+                objectName: "inCallChatComposerRow"
+                property bool pendingSend: false
+                property string submittedText: ""
+                readonly property string boundCallRoomId: (root.appController && root.appController.callRoomId)
+                                                          ? String(root.appController.callRoomId) : ""
+                readonly property string boundAuthState: (root.appController && root.appController.authState)
+                                                         ? String(root.appController.authState) : ""
+
+                onBoundCallRoomIdChanged: {
+                    pendingSend = false
+                    submittedText = ""
+                }
+                onBoundAuthStateChanged: {
+                    pendingSend = false
+                    submittedText = ""
+                }
+
                 anchors.fill: parent
                 anchors.margins: ClarityTokens.space_s12
                 spacing: ClarityTokens.space_s8
 
                 function submitMessage() {
                     const trimmed = callChatInput.text.trim()
-                    if (trimmed.length === 0 || !root.appController || sending) return
-                    sending = true
+                    if (trimmed.length === 0 || !root.appController || pendingSend) return
+                    submittedText = callChatInput.text
+                    pendingSend = true
                     root.appController.sendCallChatMessage(trimmed)
                 }
 
@@ -433,7 +464,7 @@ Rectangle {
                     implicitWidth: 36
                     implicitHeight: 36
                     cornerRadius: 18
-                    enabled: !composerRow.sending && callChatInput.text.trim().length > 0
+                    enabled: !composerRow.pendingSend && callChatInput.text.trim().length > 0
                     iconSource: ClarityIcons.composerSend
                     accessibleLabel: ClarityStrings.a11ySendMessage
                     onClicked: composerRow.submitMessage()

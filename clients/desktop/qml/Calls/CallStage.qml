@@ -40,6 +40,9 @@ Rectangle {
     // green to dark-stage contrast even when the outer app theme is Light.
     readonly property color stageSuccess: "#3DD68C"
     property int videoStreamEpoch: 0
+    // Test hook for deterministic software-renderer unit tests on GPU hosts (always false in production).
+    property bool forceSoftwareFrameFallback: false
+    readonly property bool isSoftwareRenderer: forceSoftwareFrameFallback || GraphicsInfo.api === GraphicsInfo.Software
 
     function openDeviceFlyout() {
         const inCount = (root.mediaDevices && root.mediaDevices.audioInputs) ? root.mediaDevices.audioInputs.length : 0
@@ -563,20 +566,34 @@ Rectangle {
                     id: gridShareVideoOut
                     objectName: "callGridShareVideoOutput"
                     anchors.fill: parent
-                    visible: gridShareTile.hasLiveShareVideo && GraphicsInfo.api !== GraphicsInfo.Software
+                    visible: gridShareTile.hasLiveShareVideo && !root.isSoftwareRenderer
                     fillMode: VideoOutput.PreserveAspectFit
                 }
 
-                // Software-scenegraph fallback (e.g. offscreen QA or non-RHI Linux VMs)
+                // Software-scenegraph fallback (e.g. offscreen QA or non-RHI Linux VMs/RDP)
                 Image {
+                    id: gridShareSoftwareImage
+                    objectName: "callGridShareSoftwareImage"
+                    readonly property bool useSoftwareFrameImage: gridShareTile.hasLiveShareVideo && root.isSoftwareRenderer
+                    property int softwareFrameTick: 0
                     anchors.fill: parent
-                    visible: gridShareTile.hasLiveShareVideo && GraphicsInfo.api === GraphicsInfo.Software
+                    visible: useSoftwareFrameImage
                     fillMode: Image.PreserveAspectFit
                     cache: false
                     smooth: true
                     source: visible && root.sharingParticipantId.length > 0
-                            ? ("image://alkemio-call-frame/screen/" + encodeURIComponent(root.sharingParticipantId) + "?e=" + root.videoStreamEpoch)
+                            ? ("image://alkemio-call-frame/screen/" + encodeURIComponent(root.sharingParticipantId) +
+                               "?e=" + root.videoStreamEpoch + "&t=" + softwareFrameTick)
                             : ""
+
+                    Timer {
+                        id: gridShareSoftwareTimer
+                        objectName: "callGridShareSoftwareTimer"
+                        interval: 66
+                        repeat: true
+                        running: gridShareSoftwareImage.useSoftwareFrameImage && gridShareSoftwareImage.visible
+                        onTriggered: gridShareSoftwareImage.softwareFrameTick += 1
+                    }
                 }
 
                 // Calm centered icon when awaiting first frame (bottom-left chip owns the presenter label)
@@ -766,20 +783,34 @@ Rectangle {
                     id: shareVideoOut
                     objectName: "callShareVideoOutput"
                     anchors.fill: parent
-                    visible: shareStageFrame.hasLiveShareVideo && GraphicsInfo.api !== GraphicsInfo.Software
+                    visible: shareStageFrame.hasLiveShareVideo && !root.isSoftwareRenderer
                     fillMode: VideoOutput.PreserveAspectFit
                 }
 
-                // Software-scenegraph fallback (e.g. offscreen QA or non-RHI Linux VMs)
+                // Software-scenegraph fallback (e.g. offscreen QA or non-RHI Linux VMs/RDP)
                 Image {
+                    id: shareFocusSoftwareImage
+                    objectName: "callShareFocusSoftwareImage"
+                    readonly property bool useSoftwareFrameImage: shareStageFrame.hasLiveShareVideo && root.isSoftwareRenderer
+                    property int softwareFrameTick: 0
                     anchors.fill: parent
-                    visible: shareStageFrame.hasLiveShareVideo && GraphicsInfo.api === GraphicsInfo.Software
+                    visible: useSoftwareFrameImage
                     fillMode: Image.PreserveAspectFit
                     cache: false
                     smooth: true
                     source: visible && root.sharingParticipantId.length > 0
-                            ? ("image://alkemio-call-frame/screen/" + encodeURIComponent(root.sharingParticipantId) + "?e=" + root.videoStreamEpoch)
+                            ? ("image://alkemio-call-frame/screen/" + encodeURIComponent(root.sharingParticipantId) +
+                               "?e=" + root.videoStreamEpoch + "&t=" + softwareFrameTick)
                             : ""
+
+                    Timer {
+                        id: shareFocusSoftwareTimer
+                        objectName: "callShareFocusSoftwareTimer"
+                        interval: 66
+                        repeat: true
+                        running: shareFocusSoftwareImage.useSoftwareFrameImage && shareFocusSoftwareImage.visible
+                        onTriggered: shareFocusSoftwareImage.softwareFrameTick += 1
+                    }
                 }
 
                 ColumnLayout {

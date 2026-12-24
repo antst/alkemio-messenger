@@ -1121,6 +1121,212 @@ Item {
             mockApp.leaveCall()
         }
 
+        function test_calls_r3_plaintext_security_composer_ownership_and_software_frame_timer() {
+            // 1. PlainText security on InCallChatPane (code blocks, attachments, sender names, room titles)
+            const secCtrl = Qt.createQmlObject(`
+                import QtQuick 6.8
+                QtObject {
+                    property string authState: "signed_in"
+                    property string callRoomId: "room-sec"
+                    property string callRoomTitle: "<img src='https://evil.example/title.png'> Launch"
+                    property bool deferSend: true
+                    property int sendCalls: 0
+                    property ListModel callTimeline: ListModel {
+                        ListElement {
+                            messageId: "m-code"
+                            senderName: "<img src='https://evil.example/sender.png'> Maya"
+                            senderAvatarMxc: ""
+                            senderAvatarMonogram: "ML"
+                            senderAvatarColorIndex: 1
+                            isSelf: false
+                            timeText: "14:10"
+                            bodyPlain: "\`\`\`html\\n<img src=\\"https://evil.example/pixel.png\\">\\n\`\`\`"
+                            displayBodyPlain: "\`\`\`html\\n<img src=\\"https://evil.example/pixel.png\\">\\n\`\`\`"
+                            mediaFilename: ""
+                            mediaFriendlyLabel: ""
+                            isGroupStart: true
+                        }
+                        ListElement {
+                            messageId: "m-att"
+                            senderName: "Liam Patel"
+                            senderAvatarMxc: ""
+                            senderAvatarMonogram: "LP"
+                            senderAvatarColorIndex: 2
+                            isSelf: true
+                            timeText: "14:11"
+                            bodyPlain: ""
+                            displayBodyPlain: ""
+                            mediaFilename: "<img src='https://evil.example/file.png'>.pdf"
+                            mediaFriendlyLabel: "Document"
+                            isGroupStart: true
+                        }
+                    }
+                    signal callChatSendFinished(bool ok)
+                    function setCallChatVisible(v) {}
+                    function sendCallChatMessage(txt) {
+                        sendCalls += 1
+                        if (!deferSend) {
+                            callChatSendFinished(true)
+                        }
+                    }
+                }
+            `, testRoot)
+            verify(secCtrl !== null)
+
+            const paneComp = Qt.createComponent("qrc:/qt/qml/Alkemio/App/qml/Calls/InCallChatPane.qml")
+            compare(paneComp.status, Component.Ready)
+            const paneA = paneComp.createObject(testRoot, { appController: secCtrl, width: 320, height: 420 })
+            const paneB = paneComp.createObject(testRoot, { appController: secCtrl, width: 320, height: 420, isUndocked: true })
+            verify(paneA !== null && paneB !== null)
+
+            try {
+                waitForRendering(paneA)
+                tryVerify(() => findChild(paneA, "inCallChatCodeText") !== null, 1000)
+
+                const roomTitleTxt = findChild(paneA, "inCallChatRoomTitle")
+                const senderTxt = findChild(paneA, "inCallChatSenderName")
+                const codeTxt = findChild(paneA, "inCallChatCodeText")
+                const attTxt = findChild(paneA, "inCallChatAttachmentText")
+                verify(roomTitleTxt !== null && senderTxt !== null && codeTxt !== null && attTxt !== null)
+
+                compare(roomTitleTxt.textFormat, Text.PlainText)
+                compare(senderTxt.textFormat, Text.PlainText)
+                compare(codeTxt.textFormat, Text.PlainText)
+                compare(attTxt.textFormat, Text.PlainText)
+
+                // 2a. Pane-local ownership: sending from paneA never wipes paneB's draft
+                const inputA = findChild(paneA, "inCallChatInput")
+                const sendBtnA = findChild(paneA, "inCallChatSendBtn")
+                const composerA = findChild(paneA, "inCallChatComposerRow")
+                const inputB = findChild(paneB, "inCallChatInput")
+                const composerB = findChild(paneB, "inCallChatComposerRow")
+                verify(inputA !== null && sendBtnA !== null && composerA !== null && inputB !== null && composerB !== null)
+
+                inputA.text = "Docked message"
+                inputB.text = "Undocked draft"
+                sendBtnA.clicked()
+                compare(composerA.pendingSend, true)
+                compare(composerB.pendingSend, false)
+                compare(sendBtnA.enabled, false)
+
+                secCtrl.callChatSendFinished(true)
+                compare(composerA.pendingSend, false)
+                compare(inputA.text, "")
+                compare(inputB.text, "Undocked draft")
+
+                // 2b. Editing inputA while send is in-flight preserves the newer user text on ok
+                inputA.text = "Initial"
+                sendBtnA.clicked()
+                compare(composerA.pendingSend, true)
+                inputA.text = "Initial + kept typing"
+                secCtrl.callChatSendFinished(true)
+                compare(composerA.pendingSend, false)
+                compare(inputA.text, "Initial + kept typing")
+
+                // 2c. Room change unlocks stale pendingSend
+                sendBtnA.clicked()
+                compare(composerA.pendingSend, true)
+                compare(sendBtnA.enabled, false)
+                secCtrl.callRoomId = "room-other"
+                compare(composerA.pendingSend, false)
+                compare(sendBtnA.enabled, true)
+
+                // 2d. Auth state change unlocks stale pendingSend
+                sendBtnA.clicked()
+                compare(composerA.pendingSend, true)
+                compare(sendBtnA.enabled, false)
+                secCtrl.authState = "signed_out"
+                compare(composerA.pendingSend, false)
+                compare(sendBtnA.enabled, true)
+            } finally {
+                paneA.destroy()
+                paneB.destroy()
+                secCtrl.destroy()
+            }
+
+            // 3. Software-renderer live frame refresh timer ticks while active and stops when hidden
+            const swCtrl = Qt.createQmlObject(`
+                import QtQuick 6.8
+                QtObject {
+                    property bool hasActiveCall: true
+                    property bool activeCallUndocked: false
+                    property string callSurfaceMode: "stage"
+                    property string callLayoutMode: "share_focus"
+                    property int callGridColumns: 2
+                    property string callRoomTitle: "QA Share"
+                    property string callElapsedText: "01:00"
+                    property bool callMicEnabled: true
+                    property bool callCameraEnabled: false
+                    property bool callScreenSharing: false
+                    property bool hasActiveScreenShare: true
+                    property string callSharingSourceTitle: "Deck"
+                    property string callSharingParticipantId: "actor-maya"
+                    property string callSharingPresenterName: "Maya Lin"
+                    property bool callChatVisible: false
+                    property int callChatUnreadCount: 0
+                    property var callParticipants: [
+                        { id: "local", displayName: "You", avatarMxc: "", avatarMonogram: "AM", avatarColorIndex: 0, isLocal: true, isSpeaking: false, isMuted: false, hasCamera: false, hasScreenShare: false },
+                        { id: "actor-maya", displayName: "Maya Lin", avatarMxc: "", avatarMonogram: "ML", avatarColorIndex: 1, isLocal: false, isSpeaking: true, isMuted: false, hasCamera: false, hasScreenShare: true }
+                    ]
+                    property QtObject callVideoHub: QtObject {
+                        signal activeStreamsChanged()
+                        function hasActiveFrame(pid, isScreen) { return isScreen && pid === "actor-maya" }
+                        function attachSink(pid, isScreen, sink) {}
+                        function detachSink(pid, isScreen, sink) {}
+                    }
+                    property var mediaDevices: null
+                }
+            `, testRoot)
+            verify(swCtrl !== null)
+
+            const stageComp = Qt.createComponent("qrc:/qt/qml/Alkemio/App/qml/Calls/CallStage.qml")
+            compare(stageComp.status, Component.Ready)
+            const swStage = stageComp.createObject(testRoot, {
+                appController: swCtrl,
+                width: 640,
+                height: 360,
+                forceSoftwareFrameFallback: true
+            })
+            verify(swStage !== null)
+
+            try {
+                waitForRendering(swStage)
+                const sfImg = findChild(swStage, "callShareFocusSoftwareImage")
+                const sfTimer = findChild(swStage, "callShareFocusSoftwareTimer")
+                const gridImg = findChild(swStage, "callGridShareSoftwareImage")
+                const gridTimer = findChild(swStage, "callGridShareSoftwareTimer")
+                verify(sfImg !== null && sfTimer !== null && gridImg !== null && gridTimer !== null)
+
+                // Active in share_focus -> Share Focus timer runs & advances tick + URL, Grid timer stays stopped
+                compare(sfImg.visible, true)
+                compare(sfTimer.running, true)
+                compare(gridTimer.running, false)
+                tryVerify(() => sfImg.softwareFrameTick >= 2, 1000)
+                verify(sfImg.source.toString().indexOf("&t=" + sfImg.softwareFrameTick) >= 0)
+
+                // Switch to grid -> Share Focus timer stops, Grid timer runs & ticks
+                swCtrl.callLayoutMode = "grid"
+                compare(sfTimer.running, false)
+                const sfFrozenTick = sfImg.softwareFrameTick
+                compare(gridImg.visible, true)
+                compare(gridTimer.running, true)
+                tryVerify(() => gridImg.softwareFrameTick >= 2, 1000)
+                verify(gridImg.source.toString().indexOf("&t=" + gridImg.softwareFrameTick) >= 0)
+
+                // Hide stage -> both timers stop and ticks remain frozen
+                swCtrl.callSurfaceMode = "minimized"
+                compare(gridTimer.running, false)
+                compare(sfTimer.running, false)
+                const gridFrozenTick = gridImg.softwareFrameTick
+                wait(180)
+                compare(sfImg.softwareFrameTick, sfFrozenTick)
+                compare(gridImg.softwareFrameTick, gridFrozenTick)
+            } finally {
+                swStage.destroy()
+                swCtrl.destroy()
+            }
+        }
+
         function test_read_by_popover_and_folder_reorder() {
             // 1. ReadByPopover renders header count, 3 reader rows without scroll, and empty state
             readByPopoverProbe.openForReaders(a11yBtn, "msg-core-5", [

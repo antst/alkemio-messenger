@@ -3699,7 +3699,11 @@ void AlkemioController::sendCallChatMessage(const QString &text) {
     m_backend->sendTextMessage(
         targetRoomId, trimmed, QString(),
         [self, sessionGen, callGen, targetRoomId](BackendResult<TimelineItemDto> res) {
-            if (!self || sessionGen != self->m_sessionGen) {
+            if (!self) {
+                return;
+            }
+            if (sessionGen != self->m_sessionGen) {
+                emit self->callChatSendFinished(false);
                 return;
             }
             if (!res.isOk()) {

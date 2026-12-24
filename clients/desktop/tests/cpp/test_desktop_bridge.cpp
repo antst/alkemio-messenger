@@ -4583,11 +4583,21 @@ private slots:
             }
             CallMediaSnapshotDto callMediaSnapshot() const override { return snapshot; }
 
+            bool deferNextSendText = false;
+            std::function<void()> flushDeferredSend;
+
             void sendTextMessage(const QString &roomId,
                                  const QString &bodyPlain,
                                  const QString &replyToId,
                                  std::function<void(BackendResult<TimelineItemDto>)> cb) override {
                 sentMessages.append({roomId, bodyPlain});
+                if (deferNextSendText) {
+                    deferNextSendText = false;
+                    flushDeferredSend = [this, roomId, bodyPlain, replyToId, cb = std::move(cb)]() mutable {
+                        MockAlkemioBackend::sendTextMessage(roomId, bodyPlain, replyToId, std::move(cb));
+                    };
+                    return;
+                }
                 MockAlkemioBackend::sendTextMessage(roomId, bodyPlain, replyToId, std::move(cb));
             }
 
@@ -4771,6 +4781,19 @@ private slots:
         QCOMPARE(controller.callChatUnreadCount(), 0);
         QCOMPARE(controller.callTimeline()->rowCount(), 0);
         QCOMPARE(spy->disconnectCalls, 1);
+
+        // 7. Stale-session sendCallChatMessage callback still emits callChatSendFinished(false) so composer never locks
+        controller.joinRoomCall(QStringLiteral("room-core-team"), false);
+        QSignalSpy sendFinishedSpy(&controller, &AlkemioController::callChatSendFinished);
+        spy->deferNextSendText = true;
+        controller.sendCallChatMessage(QStringLiteral("In-flight before sign-out"));
+        QVERIFY(static_cast<bool>(spy->flushDeferredSend));
+        QCOMPARE(sendFinishedSpy.count(), 0);
+        controller.signOut();
+        auto flush = std::move(spy->flushDeferredSend);
+        flush();
+        QCOMPARE(sendFinishedSpy.count(), 1);
+        QCOMPARE(sendFinishedSpy.at(0).at(0).toBool(), false);
     }
 };
 

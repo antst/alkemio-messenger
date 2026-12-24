@@ -1708,6 +1708,7 @@ Item {
                                                                 id: paraText
                                                                 visible: !parent.isCode
                                                                 width: parent.width
+                                                                textFormat: Text.PlainText
                                                                 text: parent.isCode ? "" : parent.modelData.text
                                                                 color: ClarityTokens.textPrimary
                                                                 font.pixelSize: ClarityTokens.fontSize_body
@@ -1735,6 +1736,7 @@ Item {
                                                                     anchors.verticalCenter: parent.verticalCenter
                                                                     anchors.leftMargin: ClarityTokens.space_s12
                                                                     anchors.rightMargin: ClarityTokens.space_s12
+                                                                    textFormat: Text.PlainText
                                                                     text: parent.parent.isCode ? parent.parent.modelData.text : ""
                                                                     color: ClarityTokens.textPrimary
                                                                     font.family: Qt.platform.os === "windows" ? "Consolas" : "monospace"
