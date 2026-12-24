@@ -761,6 +761,11 @@ public struct AdaptiveMessengerShellView: View {
                 if store.callSurfaceMode == .stage {
                     CallStageView(store: store, fixedElapsedSeconds: fixedCallElapsedSeconds)
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    if store.isCallChatVisible {
+                        Rectangle().fill(ClarityTokens.Colors.separator).frame(width: 1)
+                        InCallChatPane(store: store)
+                            .frame(width: 320)
+                    }
                 } else if store.isActivitySectionActive {
                     // ADR-0016: Activity owns both Column 2 (feed) and Column 3 (detail canvas).
                     AlkemioNotificationsFeedView(

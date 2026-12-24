@@ -2,6 +2,7 @@ import AVFoundation
 import AVKit
 import AlkemioFFI
 import Foundation
+import OSLog
 import SwiftUI
 #if os(macOS)
 import AppKit
@@ -87,6 +88,7 @@ public struct MediaLightboxView: View {
     @State private var loadedImage: Image?
     @State private var loadedImageSize: CGSize = .zero
     @State private var videoPlayer: AVPlayer?
+    @State private var videoAudioLease = AudioSessionPlaybackLease()
     @State private var videoPosterImage: Image?
     @State private var videoNaturalSize: CGSize = CGSize(width: 16, height: 9)
     @State private var loadFailed: Bool = false
@@ -896,6 +898,12 @@ public struct MediaLightboxView: View {
             videoPlayer = player
             videoItemStatusObserver = item.observe(\.status, options: [.new]) { observedItem, _ in
                 if observedItem.status == .failed {
+                    let errDesc = observedItem.error.map {
+                        let ns = $0 as NSError
+                        return "\(ns.domain)(\(ns.code)): \(ns.localizedDescription)"
+                    } ?? "unknown AVPlayerItem error"
+                    Logger(subsystem: "io.alkem.messenger", category: "media")
+                        .error("MediaLightboxView item failed (\(playable.lastPathComponent, privacy: .public)): \(errDesc, privacy: .public)")
                     Task { @MainActor in
                         if videoPlayer?.currentItem === observedItem {
                             teardownVideoPlayer()
@@ -913,6 +921,7 @@ public struct MediaLightboxView: View {
             MediaPlaybackCoordinator.shared.activate(id: videoPlaybackId) {
                 player.pause()
             }
+            acquireIOSPlaybackAudioSession(lease: &videoAudioLease, isVideo: true, isCallActive: store.activeCall != nil)
             player.play()
         } else {
             #if os(macOS)
@@ -949,6 +958,7 @@ public struct MediaLightboxView: View {
         videoPlayer?.pause()
         videoPlayer?.replaceCurrentItem(with: nil)
         videoPlayer = nil
+        releaseIOSPlaybackAudioSessionAsync(lease: &videoAudioLease, isCallActive: store.activeCall != nil)
     }
 
     /// Captures the exact filesystem target approved by the user in `NSSavePanel` at validation

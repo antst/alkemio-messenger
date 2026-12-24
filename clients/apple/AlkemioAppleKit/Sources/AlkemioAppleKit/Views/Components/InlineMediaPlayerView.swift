@@ -2,6 +2,7 @@ import AVFoundation
 import AVKit
 import CryptoKit
 import Foundation
+import OSLog
 import SwiftUI
 import UniformTypeIdentifiers
 #if os(macOS)
@@ -9,6 +10,184 @@ import AppKit
 #elseif canImport(UIKit)
 import UIKit
 #endif
+
+private let mediaPlaybackLogger = Logger(subsystem: "io.alkem.messenger", category: "media")
+
+/// Pure, unit-testable policy gating iOS `AVAudioSession` playback category changes so playing a
+/// video or voice clip mid-call never tears down LiveKit's `.playAndRecord` voice processing.
+public enum AudioSessionPlaybackPolicy {
+    public static let playAndRecordCategoryRawValue: String = {
+        #if os(iOS)
+        return AVAudioSession.Category.playAndRecord.rawValue
+        #else
+        return "AVAudioSessionCategoryPlayAndRecord"
+        #endif
+    }()
+
+    public static func shouldConfigurePlaybackSession(
+        isCallActive: Bool,
+        currentCategoryRawValue: String?
+    ) -> Bool {
+        if isCallActive { return false }
+        if currentCategoryRawValue == playAndRecordCategoryRawValue { return false }
+        return true
+    }
+
+    public static func shouldDeactivatePlaybackSession(
+        isCallActive: Bool,
+        currentCategoryRawValue: String?
+    ) -> Bool {
+        shouldConfigurePlaybackSession(
+            isCallActive: isCallActive,
+            currentCategoryRawValue: currentCategoryRawValue
+        )
+    }
+}
+
+/// Thread-safe reference counter for active inline/lightbox playback sessions so a scrolling-away
+/// paused video cell never deactivates `AVAudioSession` while another voice note or video plays.
+public final class PlaybackAudioSessionRefCounter: @unchecked Sendable {
+    public static let shared = PlaybackAudioSessionRefCounter()
+    private let lock = NSLock()
+    private var activeCount: Int = 0
+
+    public init() {}
+
+    @discardableResult
+    public func retainPlayback() -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        activeCount += 1
+        return activeCount
+    }
+
+    /// Decrements the active playback count and returns `true` ONLY when it transitions to `0`.
+    public func releasePlayback() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard activeCount > 0 else { return false }
+        activeCount -= 1
+        return activeCount == 0
+    }
+
+    /// Re-checks whether no playback lease is currently held (used inside the serialized
+    /// audio-session queue before calling `setActive(false)` so an A->B handoff never deactivates
+    /// the session out from under player B).
+    public func shouldDeactivateNow() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return activeCount == 0
+    }
+
+    public var currentActiveCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return activeCount
+    }
+}
+
+private let playbackAudioSessionQueue = DispatchQueue(
+    label: "io.alkem.messenger.playback-audio-session",
+    qos: .userInitiated
+)
+
+/// Per-player balanced audio-session lease so pause/resume and scroll-away teardown can never
+/// leak a retain count or double-release another active player's playback session.
+public struct AudioSessionPlaybackLease: Equatable, Sendable {
+    public private(set) var holdsRetain: Bool = false
+
+    public init() {}
+
+    @discardableResult
+    public mutating func acquire(
+        isCallActive: Bool,
+        currentCategoryRawValue: String?,
+        counter: PlaybackAudioSessionRefCounter = .shared
+    ) -> Bool {
+        guard !holdsRetain,
+              AudioSessionPlaybackPolicy.shouldConfigurePlaybackSession(
+                  isCallActive: isCallActive,
+                  currentCategoryRawValue: currentCategoryRawValue
+              )
+        else { return false }
+        _ = counter.retainPlayback()
+        holdsRetain = true
+        return true
+    }
+
+    @discardableResult
+    public mutating func release(
+        isCallActive: Bool,
+        currentCategoryRawValue: String?,
+        counter: PlaybackAudioSessionRefCounter = .shared
+    ) -> Bool {
+        guard holdsRetain else { return false }
+        holdsRetain = false
+        let droppedToZero = counter.releasePlayback()
+        guard droppedToZero,
+              AudioSessionPlaybackPolicy.shouldDeactivatePlaybackSession(
+                  isCallActive: isCallActive,
+                  currentCategoryRawValue: currentCategoryRawValue
+              )
+        else { return false }
+        return true
+    }
+}
+
+/// Configures the iOS `AVAudioSession` for `.playback` using a balanced per-player lease,
+/// serialized on `playbackAudioSessionQueue` so rapid A->B player handoffs never race.
+func acquireIOSPlaybackAudioSession(
+    lease: inout AudioSessionPlaybackLease,
+    isVideo: Bool,
+    isCallActive: Bool = false
+) {
+    #if os(iOS)
+    let session = AVAudioSession.sharedInstance()
+    guard lease.acquire(
+        isCallActive: isCallActive,
+        currentCategoryRawValue: session.category.rawValue
+    ) else { return }
+    playbackAudioSessionQueue.async {
+        guard PlaybackAudioSessionRefCounter.shared.currentActiveCount > 0 else { return }
+        let bgSession = AVAudioSession.sharedInstance()
+        guard AudioSessionPlaybackPolicy.shouldConfigurePlaybackSession(
+            isCallActive: false,
+            currentCategoryRawValue: bgSession.category.rawValue
+        ) else { return }
+        do {
+            try bgSession.setCategory(.playback, mode: isVideo ? .moviePlayback : .default)
+            try bgSession.setActive(true)
+        } catch {
+            mediaPlaybackLogger.error("AVAudioSession playback activation failed: \(error.localizedDescription, privacy: .public)")
+        }
+    }
+    #endif
+}
+
+/// Releases the per-player playback lease and deactivates `AVAudioSession` on the same serial queue
+/// ONLY if the count is STILL `0` when the block executes and no call is active.
+func releaseIOSPlaybackAudioSessionAsync(
+    lease: inout AudioSessionPlaybackLease,
+    isCallActive: Bool = false
+) {
+    #if os(iOS)
+    let session = AVAudioSession.sharedInstance()
+    let droppedToZero = lease.release(
+        isCallActive: isCallActive,
+        currentCategoryRawValue: session.category.rawValue
+    )
+    guard droppedToZero else { return }
+    playbackAudioSessionQueue.async {
+        guard PlaybackAudioSessionRefCounter.shared.shouldDeactivateNow() else { return }
+        let bgSession = AVAudioSession.sharedInstance()
+        guard AudioSessionPlaybackPolicy.shouldDeactivatePlaybackSession(
+            isCallActive: false,
+            currentCategoryRawValue: bgSession.category.rawValue
+        ) else { return }
+        try? bgSession.setActive(false, options: .notifyOthersOnDeactivation)
+    }
+    #endif
+}
 
 /// Pure, unit-testable state machine for inline video playback controls (time, scrubbing,
 /// end-of-playback restart, and mute state).
@@ -92,47 +271,195 @@ public struct InlineVideoPlaybackState: Equatable, Sendable {
 }
 
 /// Ensures an `AVPlayer`-compatible file extension on Rust-cached media files (which may be stored
-/// by content hash without an extension) by symlinking into a dedicated temp directory.
+/// by content hash without an extension) by materializing a real non-symlink path via O(1) APFS
+/// hard link (with atomic copy fallback) so iOS `mediaserverd` preserves the extension and sandbox
+/// access.
 public enum AVPlayableFileResolver {
     private static let knownPlayableExtensions: Set<String> = [
         "mp4", "mov", "m4v", "webm", "mkv", "avi", "3gp",
         "m4a", "mp3", "aac", "wav", "ogg", "opus", "flac", "caf", "aiff", "aif"
     ]
+    private static let orphanPruneQueue = DispatchQueue(label: "io.alkem.messenger.av-cache-prune", qos: .utility)
+    private nonisolated(unsafe) static var didScheduleInitialOrphanPrune = false
+
+    /// Prunes orphaned hard links in `alkemio-av-cache` whose POSIX link count (`st_nlink`) has
+    /// dropped to `1` (meaning the original source file in Rust's LRU cache was evicted), as well
+    /// as any stale `.part` temp files or symlinks.
+    @discardableResult
+    public static func pruneOrphanedHardLinks(in directory: URL? = nil) -> Int {
+        let fm = FileManager.default
+        let dir = directory ?? fm.temporaryDirectory
+            .appendingPathComponent("alkemio-av-cache", isDirectory: true)
+        guard let entries = try? fm.contentsOfDirectory(
+            at: dir,
+            includingPropertiesForKeys: nil,
+            options: []
+        ) else {
+            return 0
+        }
+        var removed = 0
+        let nowSecs = Int(Date().timeIntervalSince1970)
+        for entry in entries {
+            var st = stat()
+            guard lstat(entry.path, &st) == 0 else { continue }
+            let mode = st.st_mode & S_IFMT
+            if mode == S_IFLNK {
+                if (try? fm.removeItem(at: entry)) != nil {
+                    removed += 1
+                }
+                continue
+            }
+            if entry.pathExtension == "part" {
+                // Skip fresh `.part` files (< 60 s old) so an in-flight atomic copy is never deleted.
+                if nowSecs - Int(st.st_mtimespec.tv_sec) >= 60,
+                   (try? fm.removeItem(at: entry)) != nil
+                {
+                    removed += 1
+                }
+                continue
+            }
+            if mode == S_IFREG && st.st_nlink <= 1 {
+                if (try? fm.removeItem(at: entry)) != nil {
+                    removed += 1
+                }
+            }
+        }
+        return removed
+    }
+
+    private static func scheduleInitialOrphanPruneIfNeeded() {
+        orphanPruneQueue.async {
+            guard !didScheduleInitialOrphanPrune else { return }
+            didScheduleInitialOrphanPrune = true
+            _ = pruneOrphanedHardLinks()
+        }
+    }
+
+    /// Inspects the first 16 magic bytes of `url` to identify the actual container format.
+    /// Useful when cached files lack an extension or when a QuickTime `.mov` (`ftypqt  `) is
+    /// mislabeled as `video/mp4` (iOS `AVURLAsset` is stricter than macOS about extension/container
+    /// mismatches).
+    public static func sniffedExtension(at url: URL) -> String? {
+        guard let handle = try? FileHandle(forReadingFrom: url) else { return nil }
+        defer { try? handle.close() }
+        guard let data = try? handle.read(upToCount: 16), data.count >= 4 else { return nil }
+        let bytes = [UInt8](data)
+
+        // EBML header (WebM / Matroska)
+        if bytes[0] == 0x1A && bytes[1] == 0x45 && bytes[2] == 0xDF && bytes[3] == 0xA3 {
+            return "webm"
+        }
+
+        // ISO-BMFF `ftyp` box at bytes 4..<8 with major brand at bytes 8..<12
+        if bytes.count >= 12,
+           bytes[4] == 0x66, bytes[5] == 0x74, bytes[6] == 0x79, bytes[7] == 0x70
+        {
+            let brand = String(bytes: bytes[8..<12], encoding: .ascii) ?? ""
+            switch brand {
+            case "qt  ":
+                return "mov"
+            case "M4V ":
+                return "m4v"
+            case "M4A ":
+                return "m4a"
+            case "isom", "mp41", "mp42", "avc1", "iso2", "mp71", "dash":
+                return "mp4"
+            default:
+                if brand.lowercased().hasPrefix("3gp") {
+                    return "3gp"
+                }
+            }
+        }
+
+        return nil
+    }
 
     public static func playableURL(
         for cachedURL: URL,
         filename: String?,
         mimeType: String?
     ) -> URL {
-        let existingExt = cachedURL.pathExtension.lowercased()
-        if knownPlayableExtensions.contains(existingExt) {
-            return cachedURL
-        }
-        let ext = inferredExtension(filename: filename, mimeType: mimeType)
-        guard !ext.isEmpty else { return cachedURL }
+        let fm = FileManager.default
+        let srcURL = cachedURL.standardizedFileURL
+        let fullPath = srcURL.path
+        let sniffed = sniffedExtension(at: srcURL)
+        let existingExt = srcURL.pathExtension.lowercased()
+        let srcAttrs = try? fm.attributesOfItem(atPath: fullPath)
+        let isSourceSymlink = (srcAttrs?[.type] as? FileAttributeType) == .typeSymbolicLink
 
-        let fullPath = cachedURL.standardizedFileURL.path
+        if !isSourceSymlink,
+           knownPlayableExtensions.contains(existingExt),
+           (sniffed == nil || sniffed == existingExt)
+        {
+            return srcURL
+        }
+
+        let ext = sniffed ?? inferredExtension(filename: filename, mimeType: mimeType)
+        guard !ext.isEmpty else { return srcURL }
+
         let digest = SHA256.hash(data: Data(fullPath.utf8))
         let pathHash = digest.prefix(16).map { String(format: "%02x", $0) }.joined()
 
-        let dir = FileManager.default.temporaryDirectory
+        let dir = fm.temporaryDirectory
             .appendingPathComponent("alkemio-av-cache", isDirectory: true)
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        let linkURL = dir.appendingPathComponent("\(pathHash).\(ext)")
-        let fm = FileManager.default
-        if fm.fileExists(atPath: linkURL.path) {
-            if let existingDest = try? fm.destinationOfSymbolicLink(atPath: linkURL.path),
-               URL(fileURLWithPath: existingDest).standardizedFileURL.path == fullPath
-            {
-                return linkURL
+        try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        scheduleInitialOrphanPruneIfNeeded()
+        let destURL = dir.appendingPathComponent("\(pathHash).\(ext)")
+
+        let srcInode = srcAttrs?[.systemFileNumber] as? NSNumber
+        let srcSize = srcAttrs?[.size] as? NSNumber
+        let srcMtime = srcAttrs?[.modificationDate] as? Date
+
+        func isValidExistingDestination() -> Bool {
+            guard let destAttrs = try? fm.attributesOfItem(atPath: destURL.path) else {
+                return false
             }
-            try? fm.removeItem(at: linkURL)
+            let destType = destAttrs[.type] as? FileAttributeType
+            guard destType != .typeSymbolicLink else { return false }
+            let destInode = destAttrs[.systemFileNumber] as? NSNumber
+            let destSize = destAttrs[.size] as? NSNumber
+            let destMtime = destAttrs[.modificationDate] as? Date
+            let sameInode = (srcInode != nil && destInode != nil && srcInode == destInode)
+            let sameCopy = (srcSize != nil && destSize != nil && srcSize == destSize)
+                && (srcMtime == nil || destMtime == nil || destMtime! >= srcMtime!)
+            return sameInode || sameCopy
         }
+
+        // Inspect with `attributesOfItem` (lstat) so leftover symlinks (including broken ones)
+        // are always detected and replaced with a real non-symlink file.
+        if (try? fm.attributesOfItem(atPath: destURL.path)) != nil {
+            if isValidExistingDestination() {
+                return destURL
+            }
+            try? fm.removeItem(at: destURL)
+        }
+
+        // Primary path: O(1) zero-copy APFS hard link (preserves `.mov` across `realpath()`).
         do {
-            try fm.createSymbolicLink(at: linkURL, withDestinationURL: URL(fileURLWithPath: fullPath))
-            return linkURL
-        } catch {
-            return cachedURL
+            try fm.linkItem(at: srcURL, to: destURL)
+            return destURL
+        } catch let linkError as NSError {
+            // Concurrent caller may have just materialized the exact hard link.
+            if linkError.domain == NSCocoaErrorDomain && linkError.code == NSFileWriteFileExistsError,
+               isValidExistingDestination()
+            {
+                return destURL
+            }
+            // Fallback (e.g., cross-volume): atomic copy via unique `.part` file + replaceItemAt / rename.
+            let partURL = dir.appendingPathComponent(".\(pathHash)-\(UUID().uuidString).part")
+            do {
+                try fm.copyItem(at: srcURL, to: partURL)
+                if (try? fm.attributesOfItem(atPath: destURL.path)) != nil {
+                    _ = try fm.replaceItemAt(destURL, withItemAt: partURL)
+                } else if rename(partURL.path, destURL.path) != 0 {
+                    try fm.moveItem(at: partURL, to: destURL)
+                }
+                return destURL
+            } catch {
+                try? fm.removeItem(at: partURL)
+                mediaPlaybackLogger.error("Failed to materialize playable media copy: \(error.localizedDescription, privacy: .public)")
+                return srcURL
+            }
         }
     }
 
@@ -143,12 +470,17 @@ public enum AVPlayableFileResolver {
                 return ext
             }
         }
-        let mime = (mimeType ?? "").lowercased().split(separator: ";").first.map(String.init) ?? ""
+        let mime = (mimeType ?? "")
+            .lowercased()
+            .split(separator: ";")
+            .first
+            .map { String($0).trimmingCharacters(in: .whitespaces) } ?? ""
         switch mime {
         case "video/mp4": return "mp4"
         case "video/quicktime": return "mov"
         case "video/x-m4v": return "m4v"
         case "video/webm": return "webm"
+        case "video/3gpp": return "3gp"
         case "audio/mp4", "audio/x-m4a", "audio/m4a": return "m4a"
         case "audio/aac": return "aac"
         case "audio/mpeg", "audio/mp3": return "mp3"
@@ -233,6 +565,7 @@ public struct InlineVideoPlayerView: View {
     @State private var isLoading: Bool = false
     @State private var loadFailed: Bool = false
     @State private var resolvedLocalURL: URL?
+    @State private var audioLease = AudioSessionPlaybackLease()
 
     public init(
         mxcUri: String,
@@ -282,7 +615,9 @@ public struct InlineVideoPlayerView: View {
                     #if os(iOS)
                     InlineIOSVideoPlayerView(
                         player: player,
-                        durationMs: durationMs
+                        durationMs: durationMs,
+                        isCallActive: store.activeCall != nil,
+                        audioLease: $audioLease
                     )
                     .frame(maxWidth: 360)
                     .frame(height: 210)
@@ -478,6 +813,11 @@ public struct InlineVideoPlayerView: View {
             player = newPlayer
             itemStatusObserver = item.observe(\.status, options: [.new]) { observedItem, _ in
                 if observedItem.status == .failed {
+                    let errDesc = observedItem.error.map {
+                        let ns = $0 as NSError
+                        return "\(ns.domain)(\(ns.code)): \(ns.localizedDescription)"
+                    } ?? "unknown AVPlayerItem error"
+                    mediaPlaybackLogger.error("InlineVideoPlayerView item failed (\(playable.lastPathComponent, privacy: .public)): \(errDesc, privacy: .public)")
                     Task { @MainActor in
                         if player?.currentItem === observedItem {
                             teardownPlayer()
@@ -495,6 +835,7 @@ public struct InlineVideoPlayerView: View {
             MediaPlaybackCoordinator.shared.activate(id: playbackId) {
                 newPlayer.pause()
             }
+            acquireIOSPlaybackAudioSession(lease: &audioLease, isVideo: true, isCallActive: store.activeCall != nil)
             newPlayer.play()
         }
     }
@@ -539,6 +880,7 @@ public struct InlineVideoPlayerView: View {
         player?.replaceCurrentItem(with: nil)
         player = nil
         isLoading = false
+        releaseIOSPlaybackAudioSessionAsync(lease: &audioLease, isCallActive: store.activeCall != nil)
     }
 }
 
@@ -590,6 +932,8 @@ private struct AVPlayerLayerRepresentable: UIViewRepresentable {
 private struct InlineIOSVideoPlayerView: View {
     let player: AVPlayer
     let durationMs: UInt64?
+    let isCallActive: Bool
+    @Binding var audioLease: AudioSessionPlaybackLease
 
     @State private var playbackState: InlineVideoPlaybackState
     @State private var showControls: Bool = true
@@ -599,9 +943,16 @@ private struct InlineIOSVideoPlayerView: View {
     @State private var statusObserver: NSKeyValueObservation?
     @State private var controlsHideTask: Task<Void, Never>?
 
-    init(player: AVPlayer, durationMs: UInt64?) {
+    init(
+        player: AVPlayer,
+        durationMs: UInt64?,
+        isCallActive: Bool,
+        audioLease: Binding<AudioSessionPlaybackLease>
+    ) {
         self.player = player
         self.durationMs = durationMs
+        self.isCallActive = isCallActive
+        self._audioLease = audioLease
         let initialDuration = durationMs.map { Double($0) / 1000.0 } ?? 0
         _playbackState = State(initialValue: InlineVideoPlaybackState(
             currentTime: 0,
@@ -720,11 +1071,13 @@ private struct InlineIOSVideoPlayerView: View {
             player.seek(to: cm, toleranceBefore: .zero, toleranceAfter: .zero)
         }
         if playbackState.isPlaying {
+            acquireIOSPlaybackAudioSession(lease: &audioLease, isVideo: true, isCallActive: isCallActive)
             player.play()
             scheduleControlsAutoHide()
         } else {
             controlsHideTask?.cancel()
             player.pause()
+            releaseIOSPlaybackAudioSessionAsync(lease: &audioLease, isCallActive: isCallActive)
             showControls = true
         }
     }
@@ -816,6 +1169,7 @@ public struct InlineAudioPlayerView: View {
     @State private var currentTime: Double = 0
     @State private var duration: Double = 0
     @State private var isScrubbing: Bool = false
+    @State private var audioLease = AudioSessionPlaybackLease()
 
     public init(
         mxcUri: String,
@@ -1011,6 +1365,7 @@ public struct InlineAudioPlayerView: View {
                 player.pause()
                 isPlaying = false
                 MediaPlaybackCoordinator.shared.deactivate(id: playbackId)
+                releaseIOSPlaybackAudioSessionAsync(lease: &audioLease, isCallActive: store.activeCall != nil)
             } else {
                 Task { @MainActor in
                     if duration > 0 && currentTime >= duration - 0.05 {
@@ -1021,7 +1376,9 @@ public struct InlineAudioPlayerView: View {
                     MediaPlaybackCoordinator.shared.activate(id: playbackId) {
                         player.pause()
                         self.isPlaying = false
+                        releaseIOSPlaybackAudioSessionAsync(lease: &self.audioLease, isCallActive: self.store.activeCall != nil)
                     }
+                    acquireIOSPlaybackAudioSession(lease: &audioLease, isVideo: false, isCallActive: store.activeCall != nil)
                     player.playImmediately(atRate: playbackRate)
                     isPlaying = true
                 }
@@ -1108,13 +1465,16 @@ public struct InlineAudioPlayerView: View {
                     isPlaying = false
                     currentTime = duration
                     MediaPlaybackCoordinator.shared.deactivate(id: playbackId)
+                    releaseIOSPlaybackAudioSessionAsync(lease: &audioLease, isCallActive: store.activeCall != nil)
                 }
             }
             player = newPlayer
             MediaPlaybackCoordinator.shared.activate(id: playbackId) {
                 newPlayer.pause()
                 self.isPlaying = false
+                releaseIOSPlaybackAudioSessionAsync(lease: &self.audioLease, isCallActive: self.store.activeCall != nil)
             }
+            acquireIOSPlaybackAudioSession(lease: &audioLease, isVideo: false, isCallActive: store.activeCall != nil)
             newPlayer.playImmediately(atRate: playbackRate)
             isPlaying = true
         }
@@ -1140,6 +1500,7 @@ public struct InlineAudioPlayerView: View {
         isLoading = false
         currentTime = 0
         duration = 0
+        releaseIOSPlaybackAudioSessionAsync(lease: &audioLease, isCallActive: store.activeCall != nil)
     }
 }
 

@@ -846,17 +846,44 @@ public struct MobileCallStageView: View {
 
                     Spacer()
 
-                    Button {
-                        store.showCallStage = false
-                    } label: {
-                        Image(systemName: "chevron.down")
-                            .font(.system(size: 14, weight: .semibold))
-                            .foregroundStyle(.white)
-                            .frame(width: 44, height: 44)
-                            .background(ClarityTokens.Colors.surfaceHud, in: Circle())
+                    HStack(spacing: 8) {
+                        Button {
+                            store.toggleCallChat()
+                        } label: {
+                            ZStack(alignment: .topTrailing) {
+                                ClarityIconView(.callChat, size: 16, lineWidth: 1.8)
+                                    .foregroundStyle(store.isCallChatVisible ? ClarityTokens.Colors.textOnAccent : .white)
+                                    .frame(width: 44, height: 44)
+                                    .background(
+                                        store.isCallChatVisible ? ClarityTokens.Colors.accent : ClarityTokens.Colors.surfaceHud,
+                                        in: Circle()
+                                    )
+                                if store.callRoomUnreadCount > 0 && !store.isCallChatVisible {
+                                    Text("\(min(store.callRoomUnreadCount, 99))")
+                                        .font(ClarityTokens.Typography.badge.font.weight(.bold))
+                                        .foregroundStyle(ClarityTokens.Colors.textOnAccent)
+                                        .padding(.horizontal, 5)
+                                        .padding(.vertical, 1)
+                                        .background(ClarityTokens.Colors.accent, in: Capsule(style: .circular))
+                                        .offset(x: 4, y: -2)
+                                }
+                            }
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(store.isCallChatVisible ? ClarityStrings.callsHideChat : ClarityStrings.callsShowChat)
+
+                        Button {
+                            store.showCallStage = false
+                        } label: {
+                            Image(systemName: "chevron.down")
+                                .font(.system(size: 14, weight: .semibold))
+                                .foregroundStyle(.white)
+                                .frame(width: 44, height: 44)
+                                .background(ClarityTokens.Colors.surfaceHud, in: Circle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(ClarityStrings.callsBackToChat)
                     }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel(ClarityStrings.callsBackToChat)
                 }
                 .padding(.horizontal, 16)
                 .padding(.top, 12)
@@ -943,14 +970,63 @@ public struct MobileCallStageView: View {
             isSpeakerEnabled = IOSCallKitCoordinator.shared.isSpeakerOutputEnabled
             #endif
         }
+        .sheet(isPresented: $store.isCallChatVisible) {
+            InCallChatPane(store: store, showCloseButton: true)
+                .presentationDetents([.medium, .large])
+                .presentationDragIndicator(.visible)
+        }
     }
 
     @ViewBuilder
     private var mobileStageGrid: some View {
         let remotes = store.callParticipants.filter { !$0.isLocal }
         let local = store.callParticipants.first(where: { $0.isLocal })
+        let sharePresenter = store.callParticipants.first(where: { !$0.isLocal && $0.screenShareVideoTrack != nil })
+            ?? store.callParticipants.first(where: { $0.screenShareVideoTrack != nil })
 
-        if store.callParticipants.count == 2, let remote = remotes.first, let local {
+        if let sharePresenter, let shareTrack = sharePresenter.screenShareVideoTrack {
+            let tileLabel: String = sharePresenter.isLocal
+                ? "Your screen"
+                : ClarityStrings.callsScreenShareTile.replacingOccurrences(
+                    of: "{name}",
+                    with: normalizeCallParticipantName(rawName: sharePresenter.name, isLocal: false)
+                )
+            VStack(spacing: 10) {
+                ZStack(alignment: .bottomLeading) {
+                    SwiftUIVideoView(shareTrack, layoutMode: .fit, mirrorMode: .off)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .background(Color.black)
+                        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                .strokeBorder(ClarityTokens.Colors.accent.opacity(0.6), lineWidth: 1.5)
+                        )
+                    HStack(spacing: 6) {
+                        Circle()
+                            .fill(ClarityTokens.Colors.accent)
+                            .frame(width: 7, height: 7)
+                        Text(tileLabel)
+                            .font(ClarityTokens.Typography.caption.font.weight(.semibold))
+                            .foregroundStyle(.white)
+                            .lineLimit(1)
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(ClarityTokens.Colors.surfaceHud, in: Capsule(style: .circular))
+                    .padding(10)
+                }
+
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach(store.callParticipants) { participant in
+                            mobileParticipantTile(participant, avatarSize: 32)
+                                .frame(width: 112, height: 84)
+                        }
+                    }
+                }
+                .frame(height: 88)
+            }
+        } else if store.callParticipants.count == 2, let remote = remotes.first, let local {
             // 2-person mobile call: remote fills stage + draggable local corner PiP
             ZStack(alignment: .topTrailing) {
                 mobileParticipantTile(remote, avatarSize: 80)

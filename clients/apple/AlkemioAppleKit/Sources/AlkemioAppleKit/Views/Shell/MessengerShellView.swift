@@ -30,8 +30,11 @@ public struct MessengerShellView: View {
         )
     }
 
-    public init(store: MessengerStore) {
+    private let fixedCallElapsedSeconds: UInt64?
+
+    public init(store: MessengerStore, fixedCallElapsedSeconds: UInt64? = nil) {
         self.store = store
+        self.fixedCallElapsedSeconds = fixedCallElapsedSeconds
     }
 
     #if os(macOS)
@@ -206,8 +209,33 @@ public struct MessengerShellView: View {
                     Rectangle().fill(ClarityTokens.Colors.separator).frame(width: 1)
 
                     if store.callSurfaceMode == .stage {
-                        CallStageView(store: store)
+                        // Docked Call: Col 1 (Chat List sidebar) stays visible beside Col 2 (CallStageView)
+                        // plus toggleable Col 3 (In-Call Chat pane for `activeCall.roomId`).
+                        sidebarForCurrentSection
+                            .frame(width: sidebarWidth)
+
+                        ClarityPaneResizeHandle(
+                            width: $sidebarWidth,
+                            range: 240...360,
+                            direction: 1
+                        )
+
+                        CallStageView(
+                            store: store,
+                            isUndocked: false,
+                            fixedElapsedSeconds: fixedCallElapsedSeconds
+                        )
                             .frame(minWidth: 400, maxWidth: .infinity, maxHeight: .infinity)
+
+                        if store.isCallChatVisible {
+                            ClarityPaneResizeHandle(
+                                width: $inspectorWidth,
+                                range: 280...400,
+                                direction: -1
+                            )
+                            InCallChatPane(store: store)
+                                .frame(width: inspectorWidth)
+                        }
                     } else if store.isActivitySectionActive {
                         // ADR-0016: Activity owns both Column 2 (feed) and Column 3 (detail canvas) —
                         // switching from Chats to Activity never leaves a stale chat timeline visible.
@@ -328,7 +356,7 @@ public struct MessengerShellView: View {
 }
 
 /// Sleek 1 px Clarity hairline pane splitter with an invisible 6 pt drag target (zero 2000s chrome).
-private struct ClarityPaneResizeHandle: View {
+struct ClarityPaneResizeHandle: View {
     @Binding var width: CGFloat
     let range: ClosedRange<CGFloat>
     /// `+1` when dragging right widens the pane (sidebar), `-1` when dragging left widens it (inspector).

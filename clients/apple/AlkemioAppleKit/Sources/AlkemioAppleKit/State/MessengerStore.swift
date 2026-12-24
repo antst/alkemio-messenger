@@ -368,11 +368,32 @@ public final class MessengerStore {
         }
     }
     public var callLayoutMode: FfiCallLayoutMode = .grid
+    public var activeScreenSharePresenterId: String?
+    public var preShareCallLayoutMode: FfiCallLayoutMode?
     public var showScreenSharePicker: Bool = false
+    public var isCallUndocked: Bool = false
+    public var isCallChatVisible: Bool = false
+    public var callRoomTimelineItems: [FfiTimelineItem] = []
+    public var callRoomDraftText: String = ""
+    public var callRoomUnreadCount: UInt32 = 0
+    private var hasCallRoomTimelineBaseline: Bool = false
+    private var callRoomLatestSeenTsMs: Int64 = 0
+    @ObservationIgnored public var onOpenCallWindow: (() -> Void)?
+    @ObservationIgnored public var onCloseCallWindow: (() -> Void)?
+    @ObservationIgnored public var onFocusCallWindow: (() -> Void)?
+
+    /// True only when the dedicated In-Call Chat pane is actually visible on screen (docked
+    /// stage expanded, or undocked macOS call window open).
+    public var isCallChatActuallyOnScreen: Bool {
+        isCallChatVisible && activeCall != nil && (isCallUndocked || showCallStage)
+    }
 
     /// Authoritative single call surface resolved via shared Rust `resolveCallSurface`.
+    /// When the call is undocked into a separate macOS window, the main window always shows
+    /// `.minimizedCard` so Chats/Activity/Docs remain 100% usable.
     public var callSurfaceMode: FfiCallSurfaceMode {
-        resolveCallSurface(hasActiveCall: activeCall != nil, stageExpanded: showCallStage)
+        let stageExpandedInMain = showCallStage && !isCallUndocked
+        return resolveCallSurface(hasActiveCall: activeCall != nil, stageExpanded: stageExpandedInMain)
     }
 
     /// Authoritative AI-chat call eligibility via shared Rust `canStartCallInRoom`.
@@ -1252,7 +1273,7 @@ public final class MessengerStore {
             callSessionEpoch &+= 1
             activeCall = nil
             showCallStage = false
-            showScreenSharePicker = false
+            resetCallAuxiliaryState()
             activeCallRoomIds.remove(current.roomId)
             callConnectionState = .disconnected
             activeScreenShareSource = nil
@@ -1605,6 +1626,7 @@ public final class MessengerStore {
             callSessionEpoch &+= 1
             activeCall = nil
             showCallStage = false
+            resetCallAuxiliaryState()
             showScreenSharePicker = false
             callConnectionState = .disconnected
             callParticipants = []
@@ -1716,6 +1738,9 @@ public final class MessengerStore {
             } else {
                 invalidateTimelineMemoryCache(forRoomId: roomId)
             }
+            if activeCall?.roomId == roomId {
+                refreshCallRoomTimeline(for: roomId, countUnreadDelta: !isCallChatActuallyOnScreen)
+            }
             refreshCachedRooms()
         case .outboxUpdated(let roomId):
             if roomId == selectedRoomId {
@@ -1730,6 +1755,9 @@ public final class MessengerStore {
                 }
             } else {
                 invalidateTimelineMemoryCache(forRoomId: roomId)
+            }
+            if activeCall?.roomId == roomId {
+                refreshCallRoomTimeline(for: roomId, countUnreadDelta: false)
             }
         case .callStateChanged(let roomId, let active):
             if active {
@@ -2694,6 +2722,11 @@ public final class MessengerStore {
     public func selectRoom(_ roomId: String, switchToChats: Bool = true) {
         if switchToChats && isActivitySectionActive {
             selectNavSection(.chats)
+        }
+        // Clicking a different chat in Column 1 while a call is docked minimizes the call stage
+        // into `MinimizedCallSidebarCard` and reveals the chosen chat in Column 2.
+        if callSurfaceMode == .stage, let callRoomId = activeCall?.roomId, roomId != callRoomId {
+            showCallStage = false
         }
         guard selectedRoomId != roomId else { return }
         flushPendingDraftNow()
@@ -5807,6 +5840,154 @@ public final class MessengerStore {
         selectedCallVideoInputId = snapshot.selectedVideoInputId
         callMicPermissionStatus = snapshot.micPermissionStatus
         callCameraPermissionStatus = snapshot.cameraPermissionStatus
+        reconcileScreenShareLayout()
+    }
+
+    /// Reconciles `callLayoutMode` against active remote/local screen-share presenters using the
+    /// shared Rust `reconcileCallLayoutForScreenShare` state machine: auto-switches to `.shareFocus`
+    /// on a new share or presenter change, preserves manual `.grid`/`.speaker` for the same
+    /// presenter, and restores `preShareCallLayoutMode` once sharing ends.
+    public func reconcileScreenShareLayout() {
+        let localId = callParticipants.first(where: { $0.isLocal })?.id
+        let nextPresenterId: String?
+        if let remote = callParticipants.first(where: { !$0.isLocal && $0.screenShareVideoTrack != nil }) {
+            nextPresenterId = remote.id
+        } else if let local = callParticipants.first(where: { $0.screenShareVideoTrack != nil }) {
+            nextPresenterId = local.id
+        } else if activeScreenShareSource != nil {
+            nextPresenterId = localId ?? "__local__"
+        } else {
+            nextPresenterId = nil
+        }
+
+        let hadActiveShare = activeScreenSharePresenterId != nil
+        let hasActiveShare = nextPresenterId != nil
+        let sameLocalAlias = (activeScreenSharePresenterId == "__local__" && nextPresenterId == localId)
+            || (nextPresenterId == "__local__" && activeScreenSharePresenterId == localId)
+        let presenterChanged = hadActiveShare
+            && hasActiveShare
+            && !sameLocalAlias
+            && (activeScreenSharePresenterId != nextPresenterId)
+
+        let transition = reconcileCallLayoutForScreenShare(
+            currentLayout: callLayoutMode,
+            preShareLayout: preShareCallLayoutMode,
+            hadActiveShare: hadActiveShare,
+            hasActiveShare: hasActiveShare,
+            presenterChanged: presenterChanged
+        )
+        callLayoutMode = transition.layoutMode
+        preShareCallLayoutMode = transition.preShareLayout
+        activeScreenSharePresenterId = nextPresenterId
+    }
+
+    /// Undocks the active call into a dedicated macOS pop-out window (zero LiveKit reconnect),
+    /// freeing the main window for Chats/Activity/Docs.
+    public func undockCallWindow() {
+        guard activeCall != nil else { return }
+        isCallUndocked = true
+        showCallStage = false
+        onOpenCallWindow?()
+    }
+
+    /// Docks the active call back into the main window WITHOUT hanging up.
+    /// Pass `fromWindowClose: true` when invoked from `NSWindow.willCloseNotification` to avoid
+    /// re-entrantly calling `window.close()`.
+    public func dockCallWindow(fromWindowClose: Bool = false) {
+        let wasUndocked = isCallUndocked
+        isCallUndocked = false
+        if activeCall != nil {
+            showCallStage = true
+        }
+        if wasUndocked && !fromWindowClose {
+            onCloseCallWindow?()
+        }
+    }
+
+    /// Brings the undocked macOS call window to the front.
+    public func focusCallWindow() {
+        guard activeCall != nil, isCallUndocked else { return }
+        if let onFocusCallWindow {
+            onFocusCallWindow()
+        } else {
+            onOpenCallWindow?()
+        }
+    }
+
+    /// Toggles the dedicated In-Call Chat pane (bound to `activeCall?.roomId`, independent of
+    /// `selectedRoomId`).
+    public func toggleCallChat() {
+        isCallChatVisible.toggle()
+        if isCallChatVisible, let callRoomId = activeCall?.roomId {
+            callRoomUnreadCount = 0
+            refreshCallRoomTimeline(for: callRoomId, countUnreadDelta: false)
+            if let client {
+                let capturedSession = sessionEpoch
+                Task { @MainActor [weak self] in
+                    _ = try? await client.fetchRoomHistory(roomUuid: callRoomId, fromToken: nil, limit: 50)
+                    guard let self, self.sessionEpoch == capturedSession, self.activeCall?.roomId == callRoomId else { return }
+                    self.refreshCallRoomTimeline(for: callRoomId, countUnreadDelta: false)
+                }
+            }
+        }
+    }
+
+    /// Refreshes `callRoomTimelineItems` from Rust's cached timeline for `roomId` without touching
+    /// `selectedRoomId` or main timeline state.
+    public func refreshCallRoomTimeline(for roomId: String, countUnreadDelta: Bool = false) {
+        guard activeCall?.roomId == roomId else { return }
+        guard let client, let cached = try? client.cachedTimeline(roomUuid: roomId, beforeTsMs: nil, limit: 100) else { return }
+        let existingIds = Set(callRoomTimelineItems.map(\.id))
+        let floorTsMs = callRoomLatestSeenTsMs > 0
+            ? callRoomLatestSeenTsMs
+            : Int64((activeCall?.startedAt.timeIntervalSince1970 ?? 0) * 1000.0)
+        if countUnreadDelta && !isCallChatActuallyOnScreen && hasCallRoomTimelineBaseline {
+            let newIncoming = cached.filter {
+                $0.senderId != myActorId
+                    && !existingIds.contains($0.id)
+                    && $0.timestampMs > floorTsMs
+            }.count
+            if newIncoming > 0 {
+                callRoomUnreadCount &+= UInt32(newIncoming)
+            }
+        }
+        if let maxTs = cached.map(\.timestampMs).max(), maxTs > callRoomLatestSeenTsMs {
+            callRoomLatestSeenTsMs = maxTs
+        } else if callRoomLatestSeenTsMs == 0, let startedAt = activeCall?.startedAt {
+            callRoomLatestSeenTsMs = Int64(startedAt.timeIntervalSince1970 * 1000.0)
+        }
+        hasCallRoomTimelineBaseline = true
+        callRoomTimelineItems = cached
+    }
+
+    /// Sends a message directly to the active call's room (`activeCall?.roomId`), independent of
+    /// `selectedRoomId`.
+    public func sendCallRoomMessage(_ explicitText: String? = nil) async {
+        guard let client, let callRoomId = activeCall?.roomId else { return }
+        let raw = explicitText ?? callRoomDraftText
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        if explicitText == nil {
+            callRoomDraftText = ""
+        }
+        do {
+            _ = try await client.sendTextMessage(
+                roomUuid: callRoomId,
+                plain: trimmed,
+                html: nil,
+                replyToUuid: nil,
+                threadRootUuid: nil,
+                mentionUserIds: [],
+                mentionSpans: [],
+                mentionRoom: false
+            )
+            refreshCallRoomTimeline(for: callRoomId, countUnreadDelta: false)
+        } catch {
+            if explicitText == nil && callRoomDraftText.isEmpty {
+                callRoomDraftText = raw
+            }
+            errorBanner = "Couldn't send message: \(describeError(error))"
+        }
     }
 
     /// Starts a new LiveKit call or joins an existing active call in `roomId`.
@@ -5847,6 +6028,7 @@ public final class MessengerStore {
         // specific attempt's `joinToken` so we never clobber a replacement's membership/heartbeat.
         if let existing = activeCall {
             activeCall = nil
+            resetCallAuxiliaryState()
             activeCallRoomIds.remove(existing.roomId)
             await callTransport.disconnect()
             if let token = existing.joinToken {
@@ -5868,7 +6050,7 @@ public final class MessengerStore {
                     dismissIncomingCall()
                 }
                 showCallStage = false
-                showScreenSharePicker = false
+                resetCallAuxiliaryState()
                 errorBanner = "This call has ended."
                 return
             }
@@ -5885,7 +6067,7 @@ public final class MessengerStore {
                     dismissIncomingCall()
                 }
                 showCallStage = false
-                showScreenSharePicker = false
+                resetCallAuxiliaryState()
                 errorBanner = "This call has ended."
                 return
             }
@@ -5902,6 +6084,8 @@ public final class MessengerStore {
             joinToken: nil,
             isVideoInitial: isVideo
         )
+        // Hydrate baseline call-room timeline so incoming messages delta-count cleanly.
+        refreshCallRoomTimeline(for: roomId, countUnreadDelta: false)
         // Initialize desired mic/camera UI state BEFORE `joinCall(...)` so user toggles made while
         // joining are captured live and passed to `callTransport.connect(...)`.
         isCallMicEnabled = true
@@ -6002,7 +6186,7 @@ public final class MessengerStore {
             await callTransport.disconnect()
             activeCall = nil
             showCallStage = false
-            showScreenSharePicker = false
+            resetCallAuxiliaryState()
             let detail = describeError(error)
             if !detail.isEmpty
                 && detail != ClarityStrings.callsJoinFailed
@@ -6101,6 +6285,24 @@ public final class MessengerStore {
         )
     }
 
+    private func resetCallAuxiliaryState() {
+        let wasUndocked = isCallUndocked
+        isCallUndocked = false
+        isCallChatVisible = false
+        callRoomTimelineItems = []
+        callRoomDraftText = ""
+        callRoomUnreadCount = 0
+        hasCallRoomTimelineBaseline = false
+        callRoomLatestSeenTsMs = 0
+        activeScreenSharePresenterId = nil
+        preShareCallLayoutMode = nil
+        callLayoutMode = .grid
+        showScreenSharePicker = false
+        if wasUndocked {
+            onCloseCallWindow?()
+        }
+    }
+
     public func leaveActiveCall() async {
         guard let current = activeCall else {
             await callTransport.disconnect()
@@ -6109,7 +6311,7 @@ public final class MessengerStore {
         callSessionEpoch &+= 1
         activeCall = nil
         showCallStage = false
-        showScreenSharePicker = false
+        resetCallAuxiliaryState()
         activeCallRoomIds.remove(current.roomId)
 
         await callTransport.disconnect()

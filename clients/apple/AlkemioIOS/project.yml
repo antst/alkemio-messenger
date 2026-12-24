@@ -8,12 +8,16 @@ options:
 packages:
   AlkemioApple:
     path: ..
+  LiveKit:
+    url: https://github.com/livekit/client-sdk-swift.git
+    from: "2.21.0"
 settings:
   base:
     SWIFT_VERSION: "5.10"
     TARGETED_DEVICE_FAMILY: "1,2"
     SUPPORTS_MACCATALYST: NO
     ENABLE_USER_SCRIPT_SANDBOXING: YES
+    APP_BUNDLE_ID: io.alkem.messenger
 targets:
   AlkemioIOS:
     type: application
@@ -26,10 +30,13 @@ targets:
           - AlkemioIOS.entitlements
     entitlements:
       path: Sources/AlkemioIOS.entitlements
+      properties:
+        com.apple.security.application-groups:
+          - group.$(APP_BUNDLE_ID)
     settings:
       base:
         PRODUCT_NAME: Alkemio
-        PRODUCT_BUNDLE_IDENTIFIER: io.alkem.messenger
+        PRODUCT_BUNDLE_IDENTIFIER: $(APP_BUNDLE_ID)
         MARKETING_VERSION: "0.0.1"
         CURRENT_PROJECT_VERSION: "1"
         INFOPLIST_FILE: Sources/Info.plist
@@ -40,6 +47,36 @@ targets:
     dependencies:
       - package: AlkemioApple
         product: AlkemioAppleKit
+      - target: AlkemioBroadcastExtension
+        embed: true
+  AlkemioBroadcastExtension:
+    type: app-extension
+    platform: iOS
+    deploymentTarget: "17.0"
+    sources:
+      - path: BroadcastExtension
+        excludes:
+          - Info.plist
+          - AlkemioBroadcastExtension.entitlements
+    entitlements:
+      path: BroadcastExtension/AlkemioBroadcastExtension.entitlements
+      properties:
+        com.apple.security.application-groups:
+          - group.$(APP_BUNDLE_ID)
+    settings:
+      base:
+        PRODUCT_NAME: AlkemioBroadcastExtension
+        PRODUCT_BUNDLE_IDENTIFIER: $(APP_BUNDLE_ID).broadcast
+        MARKETING_VERSION: "0.0.1"
+        CURRENT_PROJECT_VERSION: "1"
+        INFOPLIST_FILE: BroadcastExtension/Info.plist
+        CODE_SIGN_ENTITLEMENTS: BroadcastExtension/AlkemioBroadcastExtension.entitlements
+        SWIFT_TREAT_WARNINGS_AS_ERRORS: YES
+        GENERATE_INFOPLIST_FILE: NO
+        APPLICATION_EXTENSION_API_ONLY: YES
+    dependencies:
+      - package: LiveKit
+        product: LiveKit
   AlkemioIOSUITests:
     type: bundle.ui-testing
     platform: iOS

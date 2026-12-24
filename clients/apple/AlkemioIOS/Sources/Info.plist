@@ -36,6 +36,14 @@
 	</array>
 	<key>ITSAppUsesNonExemptEncryption</key>
 	<false/>
+	<key>AlkemioBroadcastAppGroup</key>
+	<string>group.$(APP_BUNDLE_ID)</string>
+	<key>AlkemioBroadcastExtensionBundleID</key>
+	<string>$(APP_BUNDLE_ID).broadcast</string>
+	<key>RTCAppGroupIdentifier</key>
+	<string>group.$(APP_BUNDLE_ID)</string>
+	<key>RTCScreenSharingExtension</key>
+	<string>$(APP_BUNDLE_ID).broadcast</string>
 	<key>NSCameraUsageDescription</key>
 	<string>Alkemio uses your camera for video calls and capturing photos to share in chats.</string>
 	<key>NSMicrophoneUsageDescription</key>
