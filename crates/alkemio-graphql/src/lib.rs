@@ -1,4 +1,5 @@
 mod document;
+mod spaces;
 
 use std::collections::HashMap;
 use std::sync::Arc;

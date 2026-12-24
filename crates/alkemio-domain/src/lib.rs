@@ -14,6 +14,7 @@ pub mod profile;
 pub mod room;
 pub mod session;
 pub mod settings;
+pub mod spaces;
 pub mod url_preview;
 
 pub use avatar::{
@@ -80,6 +81,15 @@ pub use settings::{
     NotificationPolicyInput, NotificationScope, NotificationSound, PushRouteTarget,
     SendKeyBehavior, classify_push_url, compute_effective_badge_count,
     evaluate_message_notification, resolve_same_origin_url,
+};
+pub use spaces::{
+    ContinueWorkingItem, EventContentView, GalleryImageView, JoiningSpacePreview, LinkContentView,
+    PollContentView, PollOptionItem, PollStatus, PostCan, PostContentKind, PostItem, PostOrder,
+    PostPage, PostRoomRef, PostStatus, SpaceActivityItem, SpaceActivityPage, SpaceActorSummary,
+    SpaceAudience, SpaceCan, SpaceDetail, SpaceDocumentSummary, SpaceDocumentType, SpaceKind,
+    SpaceLensState, SpaceMemberItem, SpaceMemberPage, SpaceMembershipStatus,
+    SpaceMembershipSummary, SpaceStage, SpaceStatus, SpaceSummary, WopiDocumentSession,
+    WorkObjectKind, merge_continue_working_items,
 };
 pub use url_preview::{
     extract_html_url_preview, is_public_unicast_ip, sanitize_external_preview_url,

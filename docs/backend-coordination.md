@@ -116,3 +116,13 @@ WP-COLLAB-1a targets `server-go` at `d455e66ee` and the Memo extensions and wire
   - `alkemio-matrix` auto-detects MSC4559 from `/_matrix/client/versions` (cached once probed), reconciles stale cached presence on the initial snapshot of each connection, preserves `set_presence` across polls, and persists live deltas into `alkemio-store` (`actor_presence`).
   - `alkemio-core` resolves unknown actor kinds in bulk via GraphQL `node(id: UUID!)` aliases (`resolve_actor_kinds`) and serves authoritative presence exclusively for known human actors, suppressing presence dots for AI virtual contributors, agents, and unresolved actors across DMs, group member lists, and group timelines.
   - Older servers without `#362` simply omit the extension and stay cleanly compatible.
+
+## 12. Native Spaces Lens & Actionable Activity (`WP-M7`) — Avoiding GraphQL N+1
+
+Audited against `alkem-io/server-go` `develop` (`8e8182878`) and reviewed with `seed@yolo5`. Core Spaces reads (`spaces(filter: { membership: true })`, `space(id:)` + `subtree(root:, maxDepth: 1, kinds: ["updates"])` in one request, `spacePosts` with inline `Post.content` / `Post.responseCount` / `Post.room { id kind messageCount lastMessageAt }`, `vote`, and Collabora `openDocument`) are already single-query and N+1-free. Two additive GraphQL enhancements are tracked (non-blocking for `WP-M7` Phase 1):
+
+- **Batched `Notification.actor`, `Notification.subject`, `Notification.space`:** https://github.com/alkem-io/server-go/issues/419
+  - Mirrors `type Activity` (`notifications.graphql:43`) so one page of 20–40 notifications drops from 2–3 HTTP round trips and ~70–280 SQL statements (via aliased `node(id:)` calls) to 1 round trip and O(1) batched SQL (`ReadSubtreePage` + `loadPageFaces`), while enabling inline `PollContent` / `DocumentContent` hydration for actionable Activity cards.
+- **Space-scoped notifications, per-Space unread counts & `Space.lastActivityAt`:** https://github.com/alkem-io/server-go/issues/420
+  - Adds `notifications(space: UUID, states: [NotificationState!], ...)`, `UnreadCounts.bySpace: [SpaceUnreadCount!]!`, and `Space.lastActivityAt: DateTime` so Space Lens `"Needs you"` tabs, switcher badges, and recency ordering work without paging global notifications or running per-Space `spaceActivity(first: 1)` queries.
+- **Updates room discovery (no issue needed):** per `seed@yolo5`, `alkemio-graphql::get_space_detail` sends `space(id:)` and `subtree(root:, maxDepth: 1, kinds: ["updates"])` as two root fields of a single GraphQL request (1 round trip).

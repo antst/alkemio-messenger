@@ -42,6 +42,15 @@ struct MessagesResp {
 }
 
 #[derive(Deserialize)]
+struct ContextResp {
+    #[serde(default)]
+    events_before: Vec<Value>,
+    event: Option<Value>,
+    #[serde(default)]
+    events_after: Vec<Value>,
+}
+
+#[derive(Deserialize)]
 struct ThreadsResp {
     #[serde(default)]
     chunk: Vec<Value>,
@@ -409,6 +418,47 @@ impl<'a> MessagingOps<'a> {
             next_batch: resp.next_batch,
             persisted_main_item_ids: Vec::new(),
         })
+    }
+
+    /// Fetches surrounding timeline context around a specific event via
+    /// `GET /_matrix/client/v3/rooms/{roomId}/context/{eventId}?limit={limit}` so notification
+    /// deep-links jump directly to older comments without backfilling from the newest message
+    /// (`ADR-0018`). Returns items in chronological order (`events_before` reversed + `event` +
+    /// `events_after`).
+    pub async fn fetch_room_context(
+        &self,
+        room_id: RoomId,
+        event_id: MessageId,
+        limit: u32,
+    ) -> DomainResult<Vec<TimelineItem>> {
+        let room = self.codec.format_room(room_id);
+        let ev = self.codec.format_event(event_id);
+        let path = format!(
+            "/_matrix/client/v3/rooms/{}/context/{}?limit={}",
+            encode_seg(&room),
+            encode_seg(&ev),
+            limit.clamp(1, 100)
+        );
+        let resp: ContextResp = self.http.get_json(&path).await?;
+        let mut before: Vec<TimelineItem> = resp
+            .events_before
+            .iter()
+            .filter_map(|raw| decode_timeline_event(self.codec, room_id, self.my_actor_id, raw))
+            .collect();
+        before.reverse();
+        if let Some(target) = resp
+            .event
+            .as_ref()
+            .and_then(|raw| decode_timeline_event(self.codec, room_id, self.my_actor_id, raw))
+        {
+            before.push(target);
+        }
+        for raw in &resp.events_after {
+            if let Some(item) = decode_timeline_event(self.codec, room_id, self.my_actor_id, raw) {
+                before.push(item);
+            }
+        }
+        Ok(before)
     }
 
     pub async fn fetch_thread_replies(

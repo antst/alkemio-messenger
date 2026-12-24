@@ -1,0 +1,380 @@
+// SPDX-License-Identifier: EUPL-1.2
+
+use std::sync::atomic::Ordering;
+
+use alkemio_domain::{
+    ContinueWorkingItem, DocumentId, DomainError, DomainResult, MessageId, PostItem, PostOrder,
+    PostPage, RoomId, RoomKind, SpaceActivityItem, SpaceActivityPage, SpaceDetail, SpaceLensState,
+    SpaceMemberPage, SpaceSummary, TimelineItem, WopiDocumentSession, WorkObjectKind,
+    merge_continue_working_items,
+};
+use uuid::Uuid;
+
+use crate::MessengerEngine;
+
+fn activity_to_continue_working(entry: SpaceActivityItem) -> Option<ContinueWorkingItem> {
+    let object_id = entry.subject_id?;
+    let title = entry.subject_title?.trim().to_string();
+    if title.is_empty() {
+        return None;
+    }
+    let kind = match entry
+        .subject_type
+        .as_deref()
+        .unwrap_or_default()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "post" => WorkObjectKind::Post,
+        "document" => {
+            if entry.kind.to_ascii_lowercase().contains("whiteboard") {
+                WorkObjectKind::Whiteboard
+            } else if entry.kind.to_ascii_lowercase().contains("office") {
+                WorkObjectKind::OfficeDoc
+            } else {
+                WorkObjectKind::Memo
+            }
+        }
+        "space" => WorkObjectKind::Space,
+        _ => return None,
+    };
+    Some(ContinueWorkingItem {
+        object_id,
+        kind,
+        title,
+        space_id: entry.space_id,
+        space_title: entry.space_title,
+        is_local_draft: false,
+        touched_at_ms: entry.created_at_ms,
+    })
+}
+
+impl MessengerEngine {
+    /// Acquires a ref-counted on-demand Sliding Sync `RoomInterest` for a Space Updates or Post
+    /// Comments room (`ADR-0018`). Returns an opaque lease ID to pass to `release_room_interest`
+    /// when the view closes. All leases are isolated to the active session runtime.
+    pub async fn acquire_room_interest(
+        &self,
+        room_id: RoomId,
+        kind: RoomKind,
+    ) -> DomainResult<u64> {
+        if kind.is_conversation() {
+            return Err(DomainError::InvalidConfig(
+                "room interest is reserved for non-conversation Space/comment rooms".into(),
+            ));
+        }
+        let rt = self.require_runtime().await?;
+        let lease_id = rt.next_room_interest_lease.fetch_add(1, Ordering::Relaxed);
+        {
+            let mut leases = rt
+                .room_interest_leases
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            leases.insert(lease_id, room_id);
+        }
+        rt.matrix.acquire_room_interest(room_id, kind).await;
+        Ok(lease_id)
+    }
+
+    /// Releases a previously acquired `RoomInterest` lease (idempotent if already released or
+    /// if the session changed).
+    pub async fn release_room_interest(&self, lease_id: u64) -> DomainResult<()> {
+        let Ok(rt) = self.require_runtime().await else {
+            return Ok(());
+        };
+        let room_id = {
+            let mut leases = rt
+                .room_interest_leases
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            leases.remove(&lease_id)
+        };
+        if let Some(room_id) = room_id {
+            rt.matrix.release_room_interest(room_id).await;
+        }
+        Ok(())
+    }
+
+    /// Fetches surrounding timeline context around a specific Matrix event via
+    /// `GET /_matrix/client/v3/rooms/{roomId}/context/{eventId}?limit={limit}` for sub-second
+    /// notification deep-linking to older comments (`ADR-0018`), persisting the fetched slice
+    /// into SQLite cache.
+    pub async fn fetch_room_message_context(
+        &self,
+        room_id: RoomId,
+        event_id: MessageId,
+        limit: u32,
+    ) -> DomainResult<Vec<TimelineItem>> {
+        let rt = self.require_runtime().await?;
+        let items = rt
+            .matrix
+            .fetch_room_context(room_id, event_id, limit)
+            .await?;
+        if !items.is_empty() {
+            let _ = rt.store.upsert_messages_batch(&items);
+        }
+        Ok(items)
+    }
+
+    /// Refreshes all Spaces the viewer belongs to from GraphQL, updates the SQLite cache, and
+    /// overlays local pin status.
+    pub async fn list_my_spaces(&self) -> DomainResult<Vec<SpaceSummary>> {
+        let rt = self.require_runtime().await?;
+        let mut spaces = rt.graphql.list_my_spaces().await?;
+        rt.store.replace_cached_spaces(&spaces)?;
+        let pinned = rt.store.list_pinned_space_ids()?;
+        for space in &mut spaces {
+            space.is_pinned_local = pinned.contains(&space.id);
+        }
+        spaces.sort_by(|a, b| {
+            b.is_pinned_local
+                .cmp(&a.is_pinned_local)
+                .then_with(|| b.last_participated_at_ms.cmp(&a.last_participated_at_ms))
+                .then_with(|| {
+                    a.display_name
+                        .to_lowercase()
+                        .cmp(&b.display_name.to_lowercase())
+                })
+        });
+        Ok(spaces)
+    }
+
+    /// Reads cached Spaces synchronously from SQLite for instant cold-start rendering & `⌘K`.
+    pub fn cached_spaces(&self) -> DomainResult<Vec<SpaceSummary>> {
+        self.require_store()?.list_cached_spaces()
+    }
+
+    /// Loads full Space orientation details (stages, subspaces, leads, external videoCallUrl,
+    /// membership/wouldJoin consequences, capabilities, and Updates room).
+    pub async fn get_space_detail(&self, space_id: Uuid) -> DomainResult<Option<SpaceDetail>> {
+        let rt = self.require_runtime().await?;
+        let mut detail = rt.graphql.get_space_detail(space_id).await?;
+        if let Some(ref mut d) = detail {
+            let pinned = rt.store.list_pinned_space_ids()?;
+            d.summary.is_pinned_local = pinned.contains(&d.summary.id);
+            for sub in &mut d.subspaces {
+                sub.is_pinned_local = pinned.contains(&sub.id);
+            }
+        }
+        Ok(detail)
+    }
+
+    pub async fn list_space_posts(
+        &self,
+        space_id: Uuid,
+        stage_id: Option<Uuid>,
+        kinds: Option<Vec<String>>,
+        order: PostOrder,
+        first: u32,
+        after: Option<String>,
+    ) -> DomainResult<PostPage> {
+        let rt = self.require_runtime().await?;
+        rt.graphql
+            .list_space_posts(
+                space_id,
+                stage_id,
+                kinds.as_deref(),
+                order,
+                first,
+                after.as_deref(),
+            )
+            .await
+    }
+
+    pub async fn get_post_detail(&self, post_id: Uuid) -> DomainResult<Option<PostItem>> {
+        let rt = self.require_runtime().await?;
+        rt.graphql.get_post_detail(post_id).await
+    }
+
+    pub async fn list_post_responses(
+        &self,
+        post_id: Uuid,
+        mine_only: bool,
+        order: PostOrder,
+        first: u32,
+        after: Option<String>,
+    ) -> DomainResult<PostPage> {
+        let rt = self.require_runtime().await?;
+        rt.graphql
+            .list_post_responses(post_id, mine_only, order, first, after.as_deref())
+            .await
+    }
+
+    pub async fn vote_poll(&self, post_id: Uuid, option_ids: Vec<Uuid>) -> DomainResult<PostItem> {
+        let rt = self.require_runtime().await?;
+        rt.graphql.vote_poll(post_id, &option_ids).await
+    }
+
+    pub async fn list_space_activity(
+        &self,
+        space_id: Option<Uuid>,
+        mine_only: bool,
+        first: u32,
+        after: Option<String>,
+    ) -> DomainResult<SpaceActivityPage> {
+        let rt = self.require_runtime().await?;
+        rt.graphql
+            .list_activity(space_id, mine_only, first, after.as_deref())
+            .await
+    }
+
+    pub async fn list_space_members(
+        &self,
+        space_id: Uuid,
+        terms: Option<String>,
+        first: u32,
+        after: Option<String>,
+    ) -> DomainResult<SpaceMemberPage> {
+        let rt = self.require_runtime().await?;
+        rt.graphql
+            .list_space_members(space_id, terms.as_deref(), first, after.as_deref())
+            .await
+    }
+
+    pub async fn join_space(&self, space_id: Uuid) -> DomainResult<()> {
+        let rt = self.require_runtime().await?;
+        rt.graphql.join_space(rt.actor_id.0, space_id).await
+    }
+
+    pub async fn respond_to_membership_request(
+        &self,
+        request_id: Uuid,
+        event: &str,
+    ) -> DomainResult<()> {
+        let rt = self.require_runtime().await?;
+        rt.graphql
+            .respond_to_membership_request(request_id, event)
+            .await
+    }
+
+    /// Pins or unpins a Space locally for fast Spaces switcher & rail lens access (never
+    /// subscribes to any Matrix rooms).
+    pub fn pin_space(&self, space_id: Uuid, pinned: bool) -> DomainResult<()> {
+        self.require_store()?.set_space_pinned(space_id, pinned)
+    }
+
+    pub fn record_recent_work_item(&self, item: ContinueWorkingItem) -> DomainResult<()> {
+        self.require_store()?.record_recent_work_item(&item)
+    }
+
+    /// Returns the merged "Continue working" list combining local recent items (and drafts) with
+    /// best-effort cross-device `activity(mine: true)` (`ADR-0018`).
+    pub async fn list_continue_working(
+        &self,
+        limit: usize,
+    ) -> DomainResult<Vec<ContinueWorkingItem>> {
+        let rt = self.require_runtime().await?;
+        let local = rt.store.list_recent_work_items(limit.max(20))?;
+        let remote = match rt.graphql.list_activity(None, true, 20, None).await {
+            Ok(page) => page
+                .items
+                .into_iter()
+                .filter_map(activity_to_continue_working)
+                .collect(),
+            Err(_) => Vec::new(),
+        };
+        let (drafts, recents): (Vec<_>, Vec<_>) =
+            local.into_iter().partition(|item| item.is_local_draft);
+        Ok(merge_continue_working_items(drafts, recents, remote, limit))
+    }
+
+    pub fn get_space_lens_state(&self, space_id: Uuid) -> DomainResult<Option<SpaceLensState>> {
+        self.require_store()?.get_space_lens_state(space_id)
+    }
+
+    pub fn set_space_lens_state(&self, state: SpaceLensState) -> DomainResult<()> {
+        self.require_store()?.set_space_lens_state(&state)
+    }
+
+    /// Mints an authenticated Collabora Online WOPI session (`DocumentSessionKind::WOPI`) for
+    /// opening Office documents inside an isolated native WebView window/sheet (`ADR-0018`).
+    pub async fn open_wopi_document(
+        &self,
+        document_id: DocumentId,
+    ) -> DomainResult<WopiDocumentSession> {
+        let rt = self.require_runtime().await?;
+        rt.graphql.open_wopi_document(document_id).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::EngineConfig;
+    use alkemio_auth::{InMemorySecureStore, OidcConfig};
+    use std::sync::Arc;
+    use url::Url;
+
+    #[test]
+    fn activity_to_continue_working_maps_posts_docs_and_spaces() {
+        let post_id = Uuid::new_v4();
+        let space_id = Uuid::new_v4();
+        let post_item = activity_to_continue_working(SpaceActivityItem {
+            id: Uuid::new_v4(),
+            kind: "post.updated".into(),
+            actor: None,
+            space_id: Some(space_id),
+            space_title: Some("Climate Lab".into()),
+            subject_type: Some("Post".into()),
+            subject_id: Some(post_id),
+            subject_title: Some("Q4 Poll".into()),
+            created_at_ms: 42_000,
+        })
+        .expect("post mapped");
+        assert_eq!(post_item.kind, WorkObjectKind::Post);
+        assert_eq!(post_item.object_id, post_id);
+        assert_eq!(post_item.space_id, Some(space_id));
+        assert!(!post_item.is_local_draft);
+
+        let office_item = activity_to_continue_working(SpaceActivityItem {
+            id: Uuid::new_v4(),
+            kind: "office_document.edited".into(),
+            actor: None,
+            space_id: None,
+            space_title: None,
+            subject_type: Some("Document".into()),
+            subject_id: Some(Uuid::new_v4()),
+            subject_title: Some("Budget.xlsx".into()),
+            created_at_ms: 50_000,
+        })
+        .expect("office doc mapped");
+        assert_eq!(office_item.kind, WorkObjectKind::OfficeDoc);
+    }
+
+    #[tokio::test]
+    async fn acquire_room_interest_rejects_conversation_kinds_and_release_is_idempotent() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = MessengerEngine::new(
+            EngineConfig::new(
+                Url::parse("https://alkem.io").unwrap(),
+                Url::parse("https://alkem.io/graphql").unwrap(),
+                "alkem.io",
+                dir.path().to_path_buf(),
+                OidcConfig::default(),
+            ),
+            Arc::new(InMemorySecureStore::default()),
+        )
+        .unwrap();
+
+        let err = engine
+            .acquire_room_interest(RoomId(Uuid::new_v4()), RoomKind::Direct)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, DomainError::InvalidConfig(_)));
+
+        let err = engine
+            .acquire_room_interest(RoomId(Uuid::new_v4()), RoomKind::Group)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, DomainError::InvalidConfig(_)));
+
+        let err = engine
+            .acquire_room_interest(RoomId(Uuid::new_v4()), RoomKind::Comments)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, DomainError::Unauthenticated(_)));
+
+        // Releasing unknown/stale lease is a no-op even when unauthenticated.
+        engine.release_room_interest(12345).await.unwrap();
+    }
+}

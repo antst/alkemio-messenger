@@ -279,6 +279,19 @@ pub struct AlkemioNotificationItem {
     /// Referenced Matrix room UUIDs (used to deduplicate notifications already shown in Chats).
     #[serde(default)]
     pub referenced_room_ids: Vec<RoomId>,
+    /// Exact referenced Matrix message UUID (`payload.refs.messages`) for direct `/context/{eventId}`
+    /// deep-linking without backfilling from the newest message (`ADR-0018`).
+    #[serde(default)]
+    pub target_message_id: Option<crate::MessageId>,
+    /// Referenced Space UUID (`payload.refs.spaces`) for 1-tap breadcrumb/lens jump.
+    #[serde(default)]
+    pub target_space_id: Option<Uuid>,
+    /// Referenced Post UUID (`payload.refs.posts`) for native Post/Response reader landing.
+    #[serde(default)]
+    pub target_post_id: Option<Uuid>,
+    /// Referenced MembershipRequest UUID (`payload.refs.requests`) for inline accept/decline.
+    #[serde(default)]
+    pub target_request_id: Option<Uuid>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

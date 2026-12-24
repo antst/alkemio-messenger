@@ -141,6 +141,15 @@ public enum ClarityIcon: String, CaseIterable, Hashable, Sendable {
     case boardArrowStraight = "board.arrow_straight"
     case boardArrowCurved = "board.arrow_curved"
     case boardArrowElbow = "board.arrow_elbow"
+    case docOfficeText = "doc.office_text"
+    case docOfficeSheet = "doc.office_sheet"
+    case docOfficeSlides = "doc.office_slides"
+    case docOfficeDrawing = "doc.office_drawing"
+    case spacesOutline = "spaces.outline"
+    case spacesQuote = "spaces.quote"
+    case spacesDiscussion = "spaces.discussion"
+    case spacesPoll = "spaces.poll"
+    case spacesStage = "spaces.stage"
 
     public var lucideName: String {
         switch self {
@@ -279,6 +288,15 @@ public enum ClarityIcon: String, CaseIterable, Hashable, Sendable {
         case .boardArrowStraight: return "minus"
         case .boardArrowCurved: return "spline"
         case .boardArrowElbow: return "corner-down-right"
+        case .docOfficeText: return "file-text"
+        case .docOfficeSheet: return "table"
+        case .docOfficeSlides: return "presentation"
+        case .docOfficeDrawing: return "frame"
+        case .spacesOutline: return "list"
+        case .spacesQuote: return "text-quote"
+        case .spacesDiscussion: return "message-square-text"
+        case .spacesPoll: return "sliders-horizontal"
+        case .spacesStage: return "gallery-vertical"
         }
     }
 }

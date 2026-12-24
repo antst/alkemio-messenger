@@ -346,6 +346,12 @@ pub struct MatrixAdapter {
     /// response has been observed, avoiding an extra round trip on every reconnect while
     /// retrying automatically if an earlier probe hit a transient network failure.
     cached_presence_ext_key: Arc<RwLock<Option<Option<&'static str>>>>,
+    /// Ref-counted temporary `RoomInterest` subscriptions for visibly open Space rooms
+    /// (`Updates` / `Comments` / `Discussion`), carrying their authoritative GraphQL `RoomKind`
+    /// so they never leak into People or Group Chats (`ADR-0018`).
+    room_interests: Arc<RwLock<HashMap<RoomId, (RoomKind, usize)>>>,
+    /// Wakes an in-flight Sliding Sync long-poll immediately when a new `RoomInterest` is acquired.
+    sync_wake: Arc<tokio::sync::Notify>,
 }
 
 /// Terminal exit reason of [`MatrixAdapter::run_sliding_sync_loop`].
@@ -452,7 +458,66 @@ impl MatrixAdapter {
             recent_confirmed_marked_unread: Arc::new(AsyncMutex::new(HashMap::new())),
             desired_presence: Arc::new(RwLock::new(PresenceState::Online)),
             cached_presence_ext_key: Arc::new(RwLock::new(None)),
+            room_interests: Arc::new(RwLock::new(HashMap::new())),
+            sync_wake: Arc::new(tokio::sync::Notify::new()),
         }
+    }
+
+    /// Acquires a ref-counted temporary Sliding Sync `room_subscriptions` interest for a Space
+    /// room (`Updates`, `Comments`, or `Discussion`). Wakes an idle long-poll immediately on
+    /// the `0 -> 1` transition so live events stream without waiting up to 30 seconds.
+    pub async fn acquire_room_interest(&self, room_id: RoomId, kind: RoomKind) {
+        let woke = {
+            let mut guard = self.room_interests.write().await;
+            match guard.get_mut(&room_id) {
+                Some((existing_kind, count)) => {
+                    *existing_kind = kind;
+                    *count = count.saturating_add(1);
+                    false
+                }
+                None => {
+                    guard.insert(room_id, (kind, 1));
+                    true
+                }
+            }
+        };
+        if woke {
+            self.sync_wake.notify_one();
+        }
+    }
+
+    /// Releases one ref-counted `RoomInterest`. When the count reaches 0, the room is dropped
+    /// from `room_subscriptions` on the next Sliding Sync tick with zero wake churn.
+    pub async fn release_room_interest(&self, room_id: RoomId) {
+        let mut guard = self.room_interests.write().await;
+        if let Some((_, count)) = guard.get_mut(&room_id) {
+            if *count <= 1 {
+                guard.remove(&room_id);
+            } else {
+                *count -= 1;
+            }
+        }
+    }
+
+    /// Returns the currently active temporary `RoomInterest` subscriptions.
+    pub async fn subscribed_room_interests(&self) -> Vec<(RoomId, RoomKind)> {
+        let guard = self.room_interests.read().await;
+        guard
+            .iter()
+            .filter_map(|(rid, (kind, count))| (*count > 0).then_some((*rid, *kind)))
+            .collect()
+    }
+
+    /// Fetches surrounding timeline context around `event_id` via Matrix `/context/{eventId}`.
+    pub async fn fetch_room_context(
+        &self,
+        room_id: RoomId,
+        event_id: MessageId,
+        limit: u32,
+    ) -> DomainResult<Vec<TimelineItem>> {
+        self.messaging()
+            .fetch_room_context(room_id, event_id, limit)
+            .await
     }
 
     pub async fn connect(
@@ -1010,6 +1075,7 @@ impl MatrixAdapter {
         group_end: u32,
         presence_ext_key: Option<&str>,
         desired_presence: PresenceState,
+        subscribed_rooms: &[String],
     ) -> Value {
         let required_state = json!([
             ["m.room.create", ""],
@@ -1053,6 +1119,21 @@ impl MatrixAdapter {
             },
             "extensions": Value::Object(extensions)
         });
+        if !subscribed_rooms.is_empty()
+            && let Some(obj) = body.as_object_mut()
+        {
+            let mut subs = serde_json::Map::new();
+            for wire_room_id in subscribed_rooms {
+                subs.insert(
+                    wire_room_id.clone(),
+                    json!({
+                        "timeline_limit": 20,
+                        "required_state": required_state
+                    }),
+                );
+            }
+            obj.insert("room_subscriptions".into(), Value::Object(subs));
+        }
         if let Some(obj) = body.as_object_mut() {
             match desired_presence {
                 PresenceState::Online => {}
@@ -1181,6 +1262,7 @@ impl MatrixAdapter {
                 let mut projected_cache: HashMap<RoomId, Option<RoomSummary>> = HashMap::new();
                 let mut last_evicted_reset_epochs: HashMap<RoomId, u64> = HashMap::new();
                 let mut tick_index: u64 = 0;
+                let mut interest_wake_immediate = false;
 
                 loop {
                     let wait_started = std::time::Instant::now();
@@ -1197,11 +1279,16 @@ impl MatrixAdapter {
                     }
 
                     let was_initial_pos = pos.is_none();
-                    let timeout_ms = if was_initial_pos || dm_needs_grow || group_needs_grow {
+                    let timeout_ms = if was_initial_pos
+                        || dm_needs_grow
+                        || group_needs_grow
+                        || interest_wake_immediate
+                    {
                         0
                     } else {
                         SLIDING_SYNC_POLL_TIMEOUT_MS
                     };
+                    interest_wake_immediate = false;
                     let Ok(mut sync_url) = self.homeserver_url.join(SLIDING_SYNC_PATH) else {
                         warn!("invalid sliding sync URL");
                         break;
@@ -1214,12 +1301,22 @@ impl MatrixAdapter {
                         }
                     }
                     let desired_presence = *self.desired_presence.read().await;
+                    let subscribed_rooms: Vec<String> = {
+                        let guard = self.room_interests.read().await;
+                        let mut ids: Vec<String> = guard
+                            .keys()
+                            .map(|rid| self.codec.format_room(*rid))
+                            .collect();
+                        ids.sort();
+                        ids
+                    };
                     let req_body = Self::build_sliding_sync_body(
                         "alkemio-main",
                         dm_end,
                         group_end,
                         presence_ext_key,
                         desired_presence,
+                        &subscribed_rooms,
                     );
                     let req_fut = self
                         .http
@@ -1238,6 +1335,10 @@ impl MatrixAdapter {
                                 on_status(SyncStatus::Disconnected);
                                 return SlidingSyncExit::Shutdown;
                             }
+                            continue;
+                        }
+                        _ = self.sync_wake.notified(), if timeout_ms > 0 => {
+                            interest_wake_immediate = true;
                             continue;
                         }
                         res = req_fut => match res {
@@ -1726,10 +1827,19 @@ impl MatrixAdapter {
         }
         cache.retain(|rid, _| live_joined.contains(rid));
 
+        let active_interests: HashSet<RoomId> = {
+            let guard = self.room_interests.read().await;
+            guard.keys().copied().collect()
+        };
+
         let mut out: Vec<RoomSummary> = cache
             .values()
             .filter_map(|opt| opt.as_ref())
-            .filter(|summary| include_non_conversations || summary.kind.is_conversation())
+            .filter(|summary| {
+                include_non_conversations
+                    || summary.kind.is_conversation()
+                    || active_interests.contains(&summary.id)
+            })
             .cloned()
             .collect();
         out.sort_by(|a, b| {
@@ -1755,7 +1865,16 @@ impl MatrixAdapter {
             .flatten()
             .is_some();
 
-        let kind = if has_room_context {
+        let interested_kind = self
+            .room_interests
+            .read()
+            .await
+            .get(&id)
+            .map(|(kind, _)| *kind);
+
+        let kind = if let Some(kind) = interested_kind {
+            kind
+        } else if has_room_context {
             RoomKind::Comments
         } else if room.is_direct().await.unwrap_or(false) {
             RoomKind::Direct
@@ -3087,8 +3206,10 @@ mod mxc_tests {
             19,
             Some(MSC4559_UNSTABLE_EXTENSION),
             PresenceState::Online,
+            &[],
         );
         assert!(online.get("set_presence").is_none());
+        assert!(online.get("room_subscriptions").is_none());
         assert_eq!(
             online["extensions"][MSC4559_UNSTABLE_EXTENSION]["enabled"],
             serde_json::json!(true)
@@ -3100,9 +3221,14 @@ mod mxc_tests {
             19,
             None,
             PresenceState::Unavailable,
+            &["!00000000-0000-0000-0000-000000000001:alkem.io".to_string()],
         );
         assert_eq!(away["set_presence"], serde_json::json!("unavailable"));
         assert!(away["extensions"].get(MSC4559_UNSTABLE_EXTENSION).is_none());
+        assert_eq!(
+            away["room_subscriptions"]["!00000000-0000-0000-0000-000000000001:alkem.io"]["timeline_limit"],
+            serde_json::json!(20)
+        );
 
         let offline = MatrixAdapter::build_sliding_sync_body(
             "alkemio-main",
@@ -3110,6 +3236,7 @@ mod mxc_tests {
             19,
             Some(MSC4559_UNSTABLE_EXTENSION),
             PresenceState::Offline,
+            &[],
         );
         assert_eq!(offline["set_presence"], serde_json::json!("offline"));
     }

@@ -2,6 +2,17 @@ mod board;
 pub use board::FfiBoardSession;
 mod collab;
 pub use collab::{FfiDocumentCard, FfiDocumentEventListener, FfiDocumentInfo, FfiMemoSession};
+mod spaces;
+pub use spaces::{
+    FfiContinueWorkingItem, FfiEventContentView, FfiGalleryImageView, FfiJoiningSpacePreview,
+    FfiLinkContentView, FfiPollContentView, FfiPollOptionItem, FfiPollStatus, FfiPostCan,
+    FfiPostContentKind, FfiPostItem, FfiPostOrder, FfiPostPage, FfiPostRoomRef, FfiPostStatus,
+    FfiSpaceActivityItem, FfiSpaceActivityPage, FfiSpaceActorSummary, FfiSpaceAudience,
+    FfiSpaceCan, FfiSpaceDetail, FfiSpaceDocumentSummary, FfiSpaceDocumentType, FfiSpaceKind,
+    FfiSpaceLensState, FfiSpaceMemberItem, FfiSpaceMemberPage, FfiSpaceMembershipStatus,
+    FfiSpaceMembershipSummary, FfiSpaceStage, FfiSpaceStatus, FfiSpaceSummary,
+    FfiWopiDocumentSession, FfiWorkObjectKind,
+};
 
 use std::path::PathBuf;
 use std::sync::{Arc, Once};
@@ -625,6 +636,16 @@ pub struct FfiAlkemioNotificationItem {
     pub browser_url: Option<String>,
     #[uniffi(default = None)]
     pub document_target: Option<FfiNotificationDocumentTarget>,
+    #[uniffi(default = None)]
+    pub target_room_id: Option<String>,
+    #[uniffi(default = None)]
+    pub target_message_id: Option<String>,
+    #[uniffi(default = None)]
+    pub target_space_id: Option<String>,
+    #[uniffi(default = None)]
+    pub target_post_id: Option<String>,
+    #[uniffi(default = None)]
+    pub target_request_id: Option<String>,
 }
 
 impl From<AlkemioNotificationItem> for FfiAlkemioNotificationItem {
@@ -643,6 +664,11 @@ impl From<AlkemioNotificationItem> for FfiAlkemioNotificationItem {
             created_at_ms: n.created_at_ms,
             browser_url: n.browser_url,
             document_target: n.document_target.map(Into::into),
+            target_room_id: n.referenced_room_ids.first().map(|r| r.0.to_string()),
+            target_message_id: n.target_message_id.map(|m| m.0.to_string()),
+            target_space_id: n.target_space_id.map(|id| id.to_string()),
+            target_post_id: n.target_post_id.map(|id| id.to_string()),
+            target_request_id: n.target_request_id.map(|id| id.to_string()),
         }
     }
 }
@@ -1294,7 +1320,7 @@ impl From<QuickSwitcherItem> for FfiQuickSwitcherItem {
     }
 }
 
-#[derive(Debug, Clone, uniffi::Enum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
 pub enum FfiRoomKind {
     Direct,
     Group,

@@ -1,0 +1,1880 @@
+// SPDX-License-Identifier: EUPL-1.2
+
+use std::collections::HashMap;
+
+use alkemio_domain::{
+    DocumentId, DomainError, DomainResult, EventContentView, GalleryImageView, JoiningSpacePreview,
+    LinkContentView, PollContentView, PollOptionItem, PollStatus, PostCan, PostContentKind,
+    PostItem, PostOrder, PostPage, PostRoomRef, PostStatus, RoomId, RoomKind, SpaceActivityItem,
+    SpaceActivityPage, SpaceActorSummary, SpaceAudience, SpaceCan, SpaceDetail,
+    SpaceDocumentSummary, SpaceDocumentType, SpaceKind, SpaceMemberItem, SpaceMemberPage,
+    SpaceMembershipStatus, SpaceMembershipSummary, SpaceStage, SpaceStatus, SpaceSummary,
+    WopiDocumentSession, compute_avatar_color_index, compute_avatar_monogram,
+    resolve_same_origin_url,
+};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use url::Url;
+use uuid::Uuid;
+
+use crate::AlkemioGraphqlClient;
+
+const SPACE_SUMMARY_FIELDS: &str = r#"
+fragment SpaceSummaryFields on Space {
+    id
+    handle
+    url
+    kind
+    status
+    depth
+    audience
+    memberCount
+    about { displayName tagline description }
+    parent { id about { displayName } }
+    currentStage { id name }
+}
+"#;
+
+const SPACE_ACTOR_FIELDS: &str = r#"
+fragment SpaceActorFields on Actor {
+    id
+    actorType
+    about { displayName }
+    ... on User { handle }
+    ... on Organization { handle }
+}
+"#;
+
+const POST_ITEM_FIELDS: &str = r#"
+fragment PostItemFields on Post {
+    id
+    handle
+    url
+    sortOrder
+    status
+    contentKind
+    responseKind
+    responseCount
+    commentsEnabled
+    tags
+    createdAt
+    updatedAt
+    about { displayName tagline description }
+    space { id about { displayName } }
+    parentPost { id }
+    stage { id name }
+    author { ...SpaceActorFields }
+    reactions { total myReactionEmoji }
+    room {
+        id
+        kind
+        messageCount
+        lastMessageAt
+        can { createMessage react }
+    }
+    can { read update delete respond readAllResponses comment react vote }
+    content {
+        __typename
+        ... on DocumentContent {
+            document {
+                id
+                docType
+                engine
+                url
+                updatedAt
+                about { displayName }
+                preview { url }
+                can { read edit }
+            }
+        }
+        ... on PollContent {
+            question
+            status
+            deadline
+            totalVotes
+            myVotes
+            settings
+            options { id value sortOrder votes percentage mine }
+        }
+        ... on EventContent {
+            startsAt
+            endsAt
+            startsOn
+            endsOn
+            allDay
+            timezone
+            location
+            type
+        }
+        ... on LinkContent {
+            link { url title description }
+        }
+        ... on GalleryContent {
+            images { alt file { url mime } }
+        }
+        ... on ContributorsContent {
+            contributors { ...SpaceActorFields }
+        }
+        ... on SpacesContent {
+            spaces { ...SpaceSummaryFields }
+        }
+    }
+}
+"#;
+
+fn parse_rfc3339_ms(raw: Option<&str>) -> Option<i64> {
+    let s = raw?.trim();
+    if s.len() < 20 {
+        return None;
+    }
+    let bytes = s.as_bytes();
+    if bytes[4] != b'-' || bytes[7] != b'-' || (bytes[10] != b'T' && bytes[10] != b't') {
+        return None;
+    }
+    let year: i64 = s.get(0..4)?.parse().ok()?;
+    let month: u32 = s.get(5..7)?.parse().ok()?;
+    let day: u32 = s.get(8..10)?.parse().ok()?;
+    let hour: i64 = s.get(11..13)?.parse().ok()?;
+    let min: i64 = s.get(14..16)?.parse().ok()?;
+    let sec: i64 = s.get(17..19)?.parse().ok()?;
+    if !(1..=12).contains(&month)
+        || !(1..=31).contains(&day)
+        || !(0..=23).contains(&hour)
+        || !(0..=59).contains(&min)
+        || !(0..=60).contains(&sec)
+    {
+        return None;
+    }
+    let mut rest = &s[19..];
+    let mut millis: i64 = 0;
+    if let Some(after_dot) = rest.strip_prefix('.') {
+        let digits_len = after_dot.bytes().take_while(|b| b.is_ascii_digit()).count();
+        let frac = &after_dot[..digits_len];
+        let mut padded = [b'0'; 3];
+        for (i, b) in frac.bytes().take(3).enumerate() {
+            padded[i] = b;
+        }
+        millis = std::str::from_utf8(&padded).ok()?.parse().ok()?;
+        rest = &after_dot[digits_len..];
+    }
+    let tz_offset_secs: i64 = if rest.eq_ignore_ascii_case("Z") {
+        0
+    } else if rest.len() >= 6 && (rest.starts_with('+') || rest.starts_with('-')) {
+        let sign = if rest.starts_with('-') { -1 } else { 1 };
+        let tz_h: i64 = rest.get(1..3)?.parse().ok()?;
+        let tz_m: i64 = rest.get(4..6)?.parse().ok()?;
+        sign * (tz_h * 3600 + tz_m * 60)
+    } else {
+        return None;
+    };
+    // Howard Hinnant's civil-from-days formula (days since 1970-01-01).
+    let y = year - if month <= 2 { 1 } else { 0 };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = (y - era * 400) as u32;
+    let m = month;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + i64::from(doe) - 719_468;
+    let total_secs = days * 86_400 + hour * 3_600 + min * 60 + sec - tz_offset_secs;
+    Some(total_secs * 1_000 + millis)
+}
+
+fn validate_external_or_same_origin_https_url(raw: &str, endpoint: &Url) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.starts_with("//") {
+        return None;
+    }
+    if trimmed.starts_with('/') {
+        return resolve_same_origin_url(trimmed, endpoint.as_str());
+    }
+    let parsed = Url::parse(trimmed).ok()?;
+    match parsed.scheme() {
+        "https" => Some(parsed.to_string()),
+        "http" => {
+            let is_loopback = match parsed.host() {
+                Some(url::Host::Domain(d)) => d.eq_ignore_ascii_case("localhost"),
+                Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+                Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+                None => false,
+            };
+            is_loopback.then(|| parsed.to_string())
+        }
+        _ => None,
+    }
+}
+
+fn parse_space_kind(raw: &str) -> SpaceKind {
+    match raw.trim().to_ascii_uppercase().as_str() {
+        "KNOWLEDGE_BASE" => SpaceKind::KnowledgeBase,
+        "PACK" => SpaceKind::Pack,
+        "HOMEPAGE" => SpaceKind::Homepage,
+        "FORUM" => SpaceKind::Forum,
+        _ => SpaceKind::Space,
+    }
+}
+
+fn parse_space_status(raw: &str) -> SpaceStatus {
+    match raw.trim().to_ascii_uppercase().as_str() {
+        "DEMO" => SpaceStatus::Demo,
+        "ARCHIVED" => SpaceStatus::Archived,
+        "INACTIVE" => SpaceStatus::Inactive,
+        _ => SpaceStatus::Active,
+    }
+}
+
+fn parse_audience(raw: Option<&str>) -> Option<SpaceAudience> {
+    match raw?.trim().to_ascii_uppercase().as_str() {
+        "PUBLIC" => Some(SpaceAudience::Public),
+        "REGISTERED" => Some(SpaceAudience::Registered),
+        "RESTRICTED" => Some(SpaceAudience::Restricted),
+        _ => None,
+    }
+}
+
+fn parse_membership_status(raw: Option<&str>) -> Option<SpaceMembershipStatus> {
+    match raw?.trim().to_ascii_uppercase().as_str() {
+        "NONE" => Some(SpaceMembershipStatus::None),
+        "MEMBER" => Some(SpaceMembershipStatus::Member),
+        "INVITED" => Some(SpaceMembershipStatus::Invited),
+        "APPLIED" => Some(SpaceMembershipStatus::Applied),
+        _ => None,
+    }
+}
+
+fn parse_room_kind(raw: &str) -> RoomKind {
+    match raw.trim().to_ascii_uppercase().as_str() {
+        "UPDATES" => RoomKind::Updates,
+        "COMMENTS" => RoomKind::Comments,
+        "DISCUSSION" => RoomKind::Discussion,
+        "DIRECT" => RoomKind::Direct,
+        _ => RoomKind::Group,
+    }
+}
+
+fn parse_post_status(raw: &str) -> PostStatus {
+    match raw.trim().to_ascii_uppercase().as_str() {
+        "DRAFT" => PostStatus::Draft,
+        "ARCHIVED" => PostStatus::Archived,
+        _ => PostStatus::Published,
+    }
+}
+
+fn post_order_wire(order: PostOrder) -> &'static str {
+    match order {
+        PostOrder::Manual => "MANUAL",
+        PostOrder::Newest => "NEWEST",
+        PostOrder::Oldest => "OLDEST",
+        PostOrder::MostActive => "MOST_ACTIVE",
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct WireAbout {
+    display_name: Option<String>,
+    tagline: Option<String>,
+    description: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct WireParentSpace {
+    id: Uuid,
+    about: Option<WireAbout>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct WireStageBrief {
+    id: Uuid,
+    name: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct WireStageFull {
+    id: Uuid,
+    name: String,
+    description: Option<String>,
+    #[serde(default)]
+    sort_order: i32,
+    settings: Option<Value>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct WireActor {
+    id: Uuid,
+    #[serde(default)]
+    actor_type: String,
+    about: Option<WireAbout>,
+    handle: Option<String>,
+}
+
+impl WireActor {
+    fn into_summary(self) -> SpaceActorSummary {
+        let display_name = self
+            .about
+            .and_then(|a| a.display_name)
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .or_else(|| self.handle.clone())
+            .unwrap_or_else(|| "Unknown person".to_string());
+        SpaceActorSummary {
+            id: self.id,
+            avatar_monogram: compute_avatar_monogram(&display_name),
+            avatar_color_index: compute_avatar_color_index(&self.id.to_string()),
+            display_name,
+            handle: self.handle,
+            actor_type: self.actor_type,
+            avatar_mxc: None,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct WireSpaceSummary {
+    id: Uuid,
+    #[serde(default)]
+    handle: String,
+    url: Option<String>,
+    #[serde(default)]
+    kind: String,
+    #[serde(default)]
+    status: String,
+    #[serde(default)]
+    depth: u32,
+    audience: Option<String>,
+    member_count: Option<i64>,
+    about: Option<WireAbout>,
+    parent: Option<WireParentSpace>,
+    current_stage: Option<WireStageBrief>,
+}
+
+impl WireSpaceSummary {
+    fn into_domain(self, endpoint: &Url, recent_ts_ms: Option<i64>) -> SpaceSummary {
+        let display_name = self
+            .about
+            .as_ref()
+            .and_then(|a| a.display_name.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| self.handle.clone());
+        let tagline = self
+            .about
+            .as_ref()
+            .and_then(|a| a.tagline.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let parent_id = self.parent.as_ref().map(|p| p.id);
+        let parent_title = self
+            .parent
+            .and_then(|p| p.about)
+            .and_then(|a| a.display_name)
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        SpaceSummary {
+            id: self.id,
+            parent_id,
+            parent_title,
+            handle: self.handle,
+            avatar_monogram: compute_avatar_monogram(&display_name),
+            avatar_color_index: compute_avatar_color_index(&self.id.to_string()),
+            display_name,
+            tagline,
+            url: self
+                .url
+                .as_deref()
+                .and_then(|u| resolve_same_origin_url(u, endpoint.as_str())),
+            kind: parse_space_kind(&self.kind),
+            status: parse_space_status(&self.status),
+            depth: self.depth,
+            audience: parse_audience(self.audience.as_deref()),
+            member_count: self.member_count.and_then(|v| u32::try_from(v).ok()),
+            current_stage_name: self.current_stage.map(|s| s.name),
+            is_pinned_local: false,
+            last_participated_at_ms: recent_ts_ms,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct WireSpaceCan {
+    #[serde(default)]
+    read: bool,
+    #[serde(default)]
+    update: bool,
+    #[serde(default)]
+    create_post: bool,
+    #[serde(default)]
+    create_event: bool,
+    #[serde(default)]
+    create_document: bool,
+    #[serde(default)]
+    invite: bool,
+    #[serde(default)]
+    read_activity: bool,
+    #[serde(default)]
+    join: bool,
+    #[serde(default)]
+    apply: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct WireJoiningSpace {
+    display_name: String,
+    url: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct WireMembershipRequestBrief {
+    id: Uuid,
+    #[serde(default)]
+    available_events: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct WireSpaceMembership {
+    status: Option<String>,
+    #[serde(default)]
+    roles: Vec<String>,
+    request: Option<WireMembershipRequestBrief>,
+    #[serde(default)]
+    would_join: Vec<WireJoiningSpace>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct WireSpaceDetailNode {
+    #[serde(flatten)]
+    summary: WireSpaceSummary,
+    #[serde(default)]
+    tags: Vec<String>,
+    #[serde(default)]
+    stages: Option<Vec<WireStageFull>>,
+    #[serde(default)]
+    subspaces: Option<Vec<WireSpaceSummary>>,
+    #[serde(default)]
+    leads: Option<Vec<WireActor>>,
+    host: Option<WireActor>,
+    video_call_url: Option<String>,
+    membership: Option<WireSpaceMembership>,
+    can: Option<WireSpaceCan>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct WirePostCan {
+    #[serde(default)]
+    read: bool,
+    #[serde(default)]
+    update: bool,
+    #[serde(default)]
+    delete: bool,
+    #[serde(default)]
+    respond: bool,
+    #[serde(default)]
+    read_all_responses: bool,
+    #[serde(default)]
+    comment: bool,
+    #[serde(default)]
+    react: bool,
+    #[serde(default)]
+    vote: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct WireRoomCan {
+    #[serde(default)]
+    create_message: bool,
+    #[serde(default)]
+    react: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct WirePostRoom {
+    id: Uuid,
+    kind: String,
+    #[serde(default)]
+    message_count: i64,
+    last_message_at: Option<String>,
+    can: WireRoomCan,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct WireReactionsSummary {
+    #[serde(default)]
+    total: i64,
+    my_reaction_emoji: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct WireDocumentCanBrief {
+    #[serde(default)]
+    read: bool,
+    #[serde(default)]
+    edit: bool,
+}
+
+#[derive(Deserialize)]
+struct WireFileUrl {
+    url: String,
+    #[serde(default)]
+    mime: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct WireSpaceDocument {
+    id: Uuid,
+    doc_type: String,
+    engine: String,
+    url: Option<String>,
+    updated_at: Option<String>,
+    about: Option<WireAbout>,
+    preview: Option<WireFileUrl>,
+    can: WireDocumentCanBrief,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct WirePollOption {
+    id: Uuid,
+    value: String,
+    #[serde(default)]
+    sort_order: i32,
+    votes: Option<i64>,
+    percentage: Option<i64>,
+    #[serde(default)]
+    mine: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct WireLink {
+    url: String,
+    title: Option<String>,
+    description: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct WireGalleryRef {
+    alt: Option<String>,
+    file: WireFileUrl,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "__typename")]
+enum WirePostContent {
+    DocumentContent {
+        document: WireSpaceDocument,
+    },
+    PollContent {
+        question: String,
+        status: String,
+        deadline: Option<String>,
+        #[serde(rename = "totalVotes")]
+        total_votes: Option<i64>,
+        #[serde(rename = "myVotes", default)]
+        my_votes: Vec<Uuid>,
+        settings: Option<Value>,
+        #[serde(default)]
+        options: Vec<WirePollOption>,
+    },
+    EventContent {
+        #[serde(rename = "startsAt")]
+        starts_at: Option<String>,
+        #[serde(rename = "endsAt")]
+        ends_at: Option<String>,
+        #[serde(rename = "startsOn")]
+        starts_on: Option<String>,
+        #[serde(rename = "endsOn")]
+        ends_on: Option<String>,
+        #[serde(rename = "allDay", default)]
+        all_day: bool,
+        timezone: Option<String>,
+        location: Option<String>,
+        #[serde(rename = "type")]
+        event_type: Option<String>,
+    },
+    LinkContent {
+        link: WireLink,
+    },
+    GalleryContent {
+        #[serde(default)]
+        images: Vec<WireGalleryRef>,
+    },
+    ContributorsContent {
+        #[serde(default)]
+        contributors: Option<Vec<WireActor>>,
+    },
+    SpacesContent {
+        #[serde(default)]
+        spaces: Vec<WireSpaceSummary>,
+    },
+    #[serde(other)]
+    Other,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct WirePost {
+    id: Uuid,
+    #[serde(default)]
+    handle: String,
+    url: Option<String>,
+    #[serde(default)]
+    sort_order: i32,
+    #[serde(default)]
+    status: String,
+    #[serde(default)]
+    content_kind: String,
+    response_kind: Option<String>,
+    #[serde(default)]
+    response_count: i64,
+    #[serde(default)]
+    comments_enabled: bool,
+    #[serde(default)]
+    tags: Vec<String>,
+    created_at: Option<String>,
+    updated_at: Option<String>,
+    about: Option<WireAbout>,
+    space: Option<WireParentSpace>,
+    parent_post: Option<WireIdOnly>,
+    stage: Option<WireStageBrief>,
+    author: Option<WireActor>,
+    reactions: Option<WireReactionsSummary>,
+    room: Option<WirePostRoom>,
+    can: Option<WirePostCan>,
+    content: Option<WirePostContent>,
+}
+
+#[derive(Deserialize)]
+struct WireIdOnly {
+    id: Uuid,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct WirePageInfo {
+    end_cursor: Option<String>,
+    #[serde(default)]
+    has_next_page: bool,
+}
+
+impl WirePost {
+    fn into_domain(self, endpoint: &Url) -> PostItem {
+        let title = self
+            .about
+            .as_ref()
+            .and_then(|a| a.display_name.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| self.handle.clone());
+        let tagline = self
+            .about
+            .as_ref()
+            .and_then(|a| a.tagline.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let description = self
+            .about
+            .as_ref()
+            .and_then(|a| a.description.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+
+        let mut document = None;
+        let mut poll = None;
+        let mut event = None;
+        let mut link = None;
+        let mut gallery = Vec::new();
+        let mut curated_contributors = Vec::new();
+        let mut curated_spaces = Vec::new();
+
+        if let Some(content) = self.content {
+            match content {
+                WirePostContent::DocumentContent { document: doc } => {
+                    let doc_title = doc
+                        .about
+                        .and_then(|a| a.display_name)
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| title.clone());
+                    document = Some(SpaceDocumentSummary {
+                        id: DocumentId(doc.id),
+                        doc_type: SpaceDocumentType::from_wire(&doc.doc_type),
+                        engine: doc.engine,
+                        title: doc_title,
+                        url: doc
+                            .url
+                            .as_deref()
+                            .and_then(|u| resolve_same_origin_url(u, endpoint.as_str())),
+                        preview_url: doc
+                            .preview
+                            .as_ref()
+                            .and_then(|p| resolve_same_origin_url(&p.url, endpoint.as_str())),
+                        can_read: doc.can.read,
+                        can_edit: doc.can.edit,
+                        updated_at_ms: parse_rfc3339_ms(doc.updated_at.as_deref()).unwrap_or(0),
+                    });
+                }
+                WirePostContent::PollContent {
+                    question,
+                    status,
+                    deadline,
+                    total_votes,
+                    my_votes,
+                    settings,
+                    options,
+                } => {
+                    let allows_multiple = settings
+                        .as_ref()
+                        .and_then(|s| s.get("multipleChoice").or_else(|| s.get("allowMultiple")))
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    poll = Some(PollContentView {
+                        question,
+                        status: if status.eq_ignore_ascii_case("CLOSED") {
+                            PollStatus::Closed
+                        } else {
+                            PollStatus::Open
+                        },
+                        deadline_ms: parse_rfc3339_ms(deadline.as_deref()),
+                        options: options
+                            .into_iter()
+                            .map(|o| PollOptionItem {
+                                id: o.id,
+                                value: o.value,
+                                sort_order: o.sort_order,
+                                votes: o.votes.and_then(|v| u32::try_from(v).ok()),
+                                percentage: o.percentage.and_then(|v| u32::try_from(v).ok()),
+                                mine: o.mine,
+                            })
+                            .collect(),
+                        total_votes: total_votes.and_then(|v| u32::try_from(v).ok()),
+                        my_votes,
+                        allows_multiple,
+                    });
+                }
+                WirePostContent::EventContent {
+                    starts_at,
+                    ends_at,
+                    starts_on,
+                    ends_on,
+                    all_day,
+                    timezone,
+                    location,
+                    event_type,
+                } => {
+                    event = Some(EventContentView {
+                        starts_at,
+                        ends_at,
+                        starts_on,
+                        ends_on,
+                        all_day,
+                        timezone,
+                        location,
+                        event_type,
+                    });
+                }
+                WirePostContent::LinkContent { link: wire_link } => {
+                    if let Some(safe_url) =
+                        validate_external_or_same_origin_https_url(&wire_link.url, endpoint)
+                    {
+                        link = Some(LinkContentView {
+                            url: safe_url,
+                            title: wire_link.title,
+                            description: wire_link.description,
+                        });
+                    }
+                }
+                WirePostContent::GalleryContent { images } => {
+                    gallery = images
+                        .into_iter()
+                        .filter_map(|img| {
+                            let url = resolve_same_origin_url(&img.file.url, endpoint.as_str())?;
+                            Some(GalleryImageView {
+                                url,
+                                mime: img.file.mime,
+                                alt: img.alt,
+                            })
+                        })
+                        .collect();
+                }
+                WirePostContent::ContributorsContent { contributors } => {
+                    curated_contributors = contributors
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(WireActor::into_summary)
+                        .collect();
+                }
+                WirePostContent::SpacesContent { spaces } => {
+                    curated_spaces = spaces
+                        .into_iter()
+                        .map(|s| s.into_domain(endpoint, None))
+                        .collect();
+                }
+                WirePostContent::Other => {}
+            }
+        }
+
+        let space_id = self.space.as_ref().map(|s| s.id);
+        let space_title = self
+            .space
+            .and_then(|s| s.about)
+            .and_then(|a| a.display_name)
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+
+        let (stage_id, stage_name) = match self.stage {
+            Some(st) => (Some(st.id), Some(st.name)),
+            None => (None, None),
+        };
+
+        let room = self.room.map(|r| PostRoomRef {
+            id: RoomId(r.id),
+            kind: parse_room_kind(&r.kind),
+            message_count: u32::try_from(r.message_count.max(0)).unwrap_or(0),
+            last_message_at_ms: parse_rfc3339_ms(r.last_message_at.as_deref()),
+            can_create_message: r.can.create_message,
+            can_react: r.can.react,
+        });
+
+        let can = self
+            .can
+            .map(|c| PostCan {
+                read: c.read,
+                update: c.update,
+                delete: c.delete,
+                respond: c.respond,
+                read_all_responses: c.read_all_responses,
+                comment: c.comment,
+                react: c.react,
+                vote: c.vote,
+            })
+            .unwrap_or_default();
+
+        PostItem {
+            id: self.id,
+            space_id,
+            space_title,
+            parent_post_id: self.parent_post.map(|p| p.id),
+            stage_id,
+            stage_name,
+            handle: self.handle,
+            url: self
+                .url
+                .as_deref()
+                .and_then(|u| resolve_same_origin_url(u, endpoint.as_str())),
+            title,
+            tagline,
+            description,
+            tags: self.tags,
+            sort_order: self.sort_order,
+            status: parse_post_status(&self.status),
+            content_kind: PostContentKind::from_wire(&self.content_kind),
+            response_kind: self.response_kind,
+            response_count: u32::try_from(self.response_count.max(0)).unwrap_or(0),
+            comments_enabled: self.comments_enabled,
+            author: self.author.map(WireActor::into_summary),
+            created_at_ms: parse_rfc3339_ms(self.created_at.as_deref()).unwrap_or(0),
+            updated_at_ms: parse_rfc3339_ms(self.updated_at.as_deref()).unwrap_or(0),
+            reaction_total: self
+                .reactions
+                .as_ref()
+                .and_then(|r| u32::try_from(r.total.max(0)).ok())
+                .unwrap_or(0),
+            my_reaction_emoji: self.reactions.and_then(|r| r.my_reaction_emoji),
+            room,
+            can,
+            document,
+            poll,
+            event,
+            link,
+            gallery,
+            curated_contributors,
+            curated_spaces,
+        }
+    }
+}
+
+impl AlkemioGraphqlClient {
+    /// Lists all Spaces the current viewer is a member of (including subspaces up to depth 2),
+    /// enriched with `viewer.recentSpaces` participation timestamps.
+    pub async fn list_my_spaces(&self) -> DomainResult<Vec<SpaceSummary>> {
+        let query = format!(
+            "query NativeMySpaces {{
+                spaces(filter: {{ membership: true, includeChildren: true, kind: SPACE }}, order: PROMOTED_OLDEST, first: 500) {{
+                    edges {{ node {{ ...SpaceSummaryFields }} }}
+                }}
+                viewer {{
+                    recentSpaces(first: 20) {{
+                        lastParticipatedAt
+                        space {{ id }}
+                    }}
+                }}
+            }} {SPACE_SUMMARY_FIELDS}"
+        );
+        #[derive(Deserialize)]
+        struct Edge {
+            node: WireSpaceSummary,
+        }
+        #[derive(Deserialize)]
+        struct Conn {
+            #[serde(default)]
+            edges: Vec<Edge>,
+        }
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct RecentEntry {
+            last_participated_at: Option<String>,
+            space: WireIdOnly,
+        }
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct ViewerSlice {
+            #[serde(default)]
+            recent_spaces: Vec<RecentEntry>,
+        }
+        #[derive(Deserialize)]
+        struct Data {
+            spaces: Conn,
+            viewer: Option<ViewerSlice>,
+        }
+
+        let data: Data = self.execute(&query, json!({})).await?;
+        let mut recent_by_id: HashMap<Uuid, i64> = HashMap::new();
+        if let Some(viewer) = data.viewer {
+            for entry in viewer.recent_spaces {
+                if let Some(ts) = parse_rfc3339_ms(entry.last_participated_at.as_deref()) {
+                    recent_by_id.insert(entry.space.id, ts);
+                }
+            }
+        }
+        Ok(data
+            .spaces
+            .edges
+            .into_iter()
+            .map(|e| {
+                let ts = recent_by_id.get(&e.node.id).copied();
+                e.node.into_domain(&self.endpoint, ts)
+            })
+            .collect())
+    }
+
+    /// Loads full Space orientation details (stages, subspaces, leads, external videoCallUrl,
+    /// membership/wouldJoin consequences, capabilities, and Updates Matrix room).
+    pub async fn get_space_detail(&self, space_id: Uuid) -> DomainResult<Option<SpaceDetail>> {
+        let query = format!(
+            "query NativeSpaceDetail($id: UUID!) {{
+                node(id: $id) {{
+                    __typename
+                    ... on Space {{
+                        ...SpaceSummaryFields
+                        tags
+                        videoCallUrl
+                        stages {{ id name description sortOrder settings }}
+                        subspaces(first: 60) {{ ...SpaceSummaryFields }}
+                        leads {{ ...SpaceActorFields }}
+                        host {{ ...SpaceActorFields }}
+                        membership {{
+                            status
+                            roles
+                            wouldJoin {{ displayName url }}
+                            request {{ id availableEvents }}
+                        }}
+                        can {{ read update createPost createEvent createDocument invite readActivity join apply }}
+                    }}
+                }}
+                subtree(root: $id, maxDepth: 1, types: [\"room\"], kinds: [\"updates\"], first: 5) {{
+                    edges {{ node {{ id }} }}
+                }}
+            }} {SPACE_SUMMARY_FIELDS} {SPACE_ACTOR_FIELDS}"
+        );
+        #[derive(Deserialize)]
+        #[serde(tag = "__typename")]
+        enum SpaceNode {
+            Space(Box<WireSpaceDetailNode>),
+            #[serde(other)]
+            Other,
+        }
+        #[derive(Deserialize)]
+        struct RoomEdge {
+            node: WireIdOnly,
+        }
+        #[derive(Deserialize)]
+        struct RoomConn {
+            #[serde(default)]
+            edges: Vec<RoomEdge>,
+        }
+        #[derive(Deserialize)]
+        struct Data {
+            node: Option<SpaceNode>,
+            subtree: Option<RoomConn>,
+        }
+
+        let data: Data = self.execute(&query, json!({ "id": space_id })).await?;
+        let Some(SpaceNode::Space(wire)) = data.node else {
+            return Ok(None);
+        };
+        let updates_room_id = data
+            .subtree
+            .and_then(|c| c.edges.into_iter().next())
+            .map(|e| RoomId(e.node.id));
+
+        let current_stage_id = wire.summary.current_stage.as_ref().map(|s| s.id);
+        let description = wire
+            .summary
+            .about
+            .as_ref()
+            .and_then(|a| a.description.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let summary = wire.summary.into_domain(&self.endpoint, None);
+        let mut stages: Vec<SpaceStage> = wire
+            .stages
+            .unwrap_or_default()
+            .into_iter()
+            .map(|st| {
+                let is_hidden = st
+                    .settings
+                    .as_ref()
+                    .and_then(|s| s.get("hidden").or_else(|| s.get("isHidden")))
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                SpaceStage {
+                    is_current: current_stage_id == Some(st.id),
+                    id: st.id,
+                    name: st.name,
+                    description: st
+                        .description
+                        .map(|d| d.trim().to_string())
+                        .filter(|d| !d.is_empty()),
+                    sort_order: st.sort_order,
+                    is_hidden,
+                }
+            })
+            .collect();
+        stages.sort_by_key(|s| s.sort_order);
+
+        let subspaces = wire
+            .subspaces
+            .unwrap_or_default()
+            .into_iter()
+            .map(|s| s.into_domain(&self.endpoint, None))
+            .collect();
+        let leads = wire
+            .leads
+            .unwrap_or_default()
+            .into_iter()
+            .map(WireActor::into_summary)
+            .collect();
+        let host = wire.host.map(WireActor::into_summary);
+        let video_call_url = wire
+            .video_call_url
+            .as_deref()
+            .and_then(|u| validate_external_or_same_origin_https_url(u, &self.endpoint));
+        let membership = wire
+            .membership
+            .map(|m| SpaceMembershipSummary {
+                status: parse_membership_status(m.status.as_deref()),
+                roles: m.roles,
+                request_id: m.request.as_ref().map(|r| r.id),
+                request_available_events: m.request.map(|r| r.available_events).unwrap_or_default(),
+                would_join: m
+                    .would_join
+                    .into_iter()
+                    .map(|j| JoiningSpacePreview {
+                        display_name: j.display_name,
+                        url: resolve_same_origin_url(&j.url, self.endpoint.as_str())
+                            .unwrap_or(j.url),
+                    })
+                    .collect(),
+            })
+            .unwrap_or_default();
+        let can = wire
+            .can
+            .map(|c| SpaceCan {
+                read: c.read,
+                update: c.update,
+                create_post: c.create_post,
+                create_event: c.create_event,
+                create_document: c.create_document,
+                invite: c.invite,
+                read_activity: c.read_activity,
+                join: c.join,
+                apply: c.apply,
+            })
+            .unwrap_or_default();
+
+        Ok(Some(SpaceDetail {
+            summary,
+            description,
+            tags: wire.tags,
+            stages,
+            current_stage_id,
+            subspaces,
+            leads,
+            host,
+            video_call_url,
+            updates_room_id,
+            membership,
+            can,
+        }))
+    }
+
+    /// Fetches ordered Posts for a Space (optionally filtered by Stage and `contentKind`s).
+    pub async fn list_space_posts(
+        &self,
+        space_id: Uuid,
+        stage_id: Option<Uuid>,
+        kinds: Option<&[String]>,
+        order: PostOrder,
+        first: u32,
+        after: Option<&str>,
+    ) -> DomainResult<PostPage> {
+        let query = format!(
+            "query NativeSpacePosts($space: UUID!, $stage: UUID, $kinds: [String!], $order: PostOrder!, $first: Int!, $after: String) {{
+                spacePosts(space: $space, stage: $stage, kinds: $kinds, order: $order, first: $first, after: $after) {{
+                    edges {{ node {{ ...PostItemFields }} }}
+                    pageInfo {{ endCursor hasNextPage }}
+                }}
+            }} {SPACE_ACTOR_FIELDS} {SPACE_SUMMARY_FIELDS} {POST_ITEM_FIELDS}"
+        );
+        #[derive(Deserialize)]
+        struct Edge {
+            node: WirePost,
+        }
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Conn {
+            #[serde(default)]
+            edges: Vec<Edge>,
+            page_info: WirePageInfo,
+        }
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Data {
+            space_posts: Conn,
+        }
+
+        let data: Data = self
+            .execute(
+                &query,
+                json!({
+                    "space": space_id,
+                    "stage": stage_id,
+                    "kinds": kinds,
+                    "order": post_order_wire(order),
+                    "first": first.clamp(1, 100),
+                    "after": after,
+                }),
+            )
+            .await?;
+
+        Ok(PostPage {
+            items: data
+                .space_posts
+                .edges
+                .into_iter()
+                .map(|e| e.node.into_domain(&self.endpoint))
+                .collect(),
+            end_cursor: data.space_posts.page_info.end_cursor,
+            has_next_page: data.space_posts.page_info.has_next_page,
+        })
+    }
+
+    /// Loads a single Post (or Forum post / structured Response) by UUID.
+    pub async fn get_post_detail(&self, post_id: Uuid) -> DomainResult<Option<PostItem>> {
+        let query = format!(
+            "query NativePostDetail($id: UUID!) {{
+                post(id: $id) {{ ...PostItemFields }}
+            }} {SPACE_ACTOR_FIELDS} {SPACE_SUMMARY_FIELDS} {POST_ITEM_FIELDS}"
+        );
+        #[derive(Deserialize)]
+        struct Data {
+            post: Option<WirePost>,
+        }
+        let data: Data = self.execute(&query, json!({ "id": post_id })).await?;
+        Ok(data.post.map(|p| p.into_domain(&self.endpoint)))
+    }
+
+    /// Loads paginated structured Responses under a Callout / Post (`Post.responses`).
+    pub async fn list_post_responses(
+        &self,
+        post_id: Uuid,
+        mine_only: bool,
+        order: PostOrder,
+        first: u32,
+        after: Option<&str>,
+    ) -> DomainResult<PostPage> {
+        let query = format!(
+            "query NativePostResponses($id: UUID!, $mine: Boolean!, $order: PostOrder!, $first: Int!, $after: String) {{
+                post(id: $id) {{
+                    responses(mine: $mine, order: $order, first: $first, after: $after) {{
+                        edges {{ node {{ ...PostItemFields }} }}
+                        pageInfo {{ endCursor hasNextPage }}
+                    }}
+                }}
+            }} {SPACE_ACTOR_FIELDS} {SPACE_SUMMARY_FIELDS} {POST_ITEM_FIELDS}"
+        );
+        #[derive(Deserialize)]
+        struct Edge {
+            node: WirePost,
+        }
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Conn {
+            #[serde(default)]
+            edges: Vec<Edge>,
+            page_info: WirePageInfo,
+        }
+        #[derive(Deserialize)]
+        struct PostSlice {
+            responses: Conn,
+        }
+        #[derive(Deserialize)]
+        struct Data {
+            post: Option<PostSlice>,
+        }
+
+        let data: Data = self
+            .execute(
+                &query,
+                json!({
+                    "id": post_id,
+                    "mine": mine_only,
+                    "order": post_order_wire(order),
+                    "first": first.clamp(1, 100),
+                    "after": after,
+                }),
+            )
+            .await?;
+
+        match data.post {
+            Some(p) => Ok(PostPage {
+                items: p
+                    .responses
+                    .edges
+                    .into_iter()
+                    .map(|e| e.node.into_domain(&self.endpoint))
+                    .collect(),
+                end_cursor: p.responses.page_info.end_cursor,
+                has_next_page: p.responses.page_info.has_next_page,
+            }),
+            None => Ok(PostPage {
+                items: Vec::new(),
+                end_cursor: None,
+                has_next_page: false,
+            }),
+        }
+    }
+
+    /// Submits a Poll vote (`Mutation.vote(post, options)`) and returns the refreshed Post.
+    pub async fn vote_poll(&self, post_id: Uuid, option_ids: &[Uuid]) -> DomainResult<PostItem> {
+        let query = format!(
+            "mutation NativeVotePoll($post: UUID!, $options: [UUID!]!) {{
+                vote(post: $post, options: $options) {{ ...PostItemFields }}
+            }} {SPACE_ACTOR_FIELDS} {SPACE_SUMMARY_FIELDS} {POST_ITEM_FIELDS}"
+        );
+        #[derive(Deserialize)]
+        struct Data {
+            vote: WirePost,
+        }
+        let data: Data = self
+            .execute(&query, json!({ "post": post_id, "options": option_ids }))
+            .await?;
+        Ok(data.vote.into_domain(&self.endpoint))
+    }
+
+    /// Fetches cross-device personal activity (`activity(mine: true)`) or Space-scoped activity
+    /// (`spaceActivity(space)`).
+    pub async fn list_activity(
+        &self,
+        space_id: Option<Uuid>,
+        mine_only: bool,
+        first: u32,
+        after: Option<&str>,
+    ) -> DomainResult<SpaceActivityPage> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct WireSubject {
+            id: Uuid,
+            entity_type: String,
+            about: Option<WireAbout>,
+        }
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct WireActivity {
+            id: Uuid,
+            #[serde(rename = "type")]
+            kind: String,
+            actor: Option<WireActor>,
+            subject: Option<WireSubject>,
+            space: Option<WireParentSpace>,
+            created_at: Option<String>,
+        }
+        #[derive(Deserialize)]
+        struct Edge {
+            node: WireActivity,
+        }
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Conn {
+            #[serde(default)]
+            edges: Vec<Edge>,
+            page_info: WirePageInfo,
+        }
+
+        let conn = if let Some(sid) = space_id {
+            let query = format!(
+                "query NativeSpaceActivity($space: UUID!, $first: Int!, $after: String) {{
+                    spaceActivity(space: $space, first: $first, after: $after) {{
+                        edges {{
+                            node {{
+                                id type createdAt
+                                actor {{ ...SpaceActorFields }}
+                                space {{ id about {{ displayName }} }}
+                                subject {{
+                                    id entityType
+                                    ... on Post {{ about {{ displayName }} }}
+                                    ... on Space {{ about {{ displayName }} }}
+                                    ... on Document {{ about {{ displayName }} }}
+                                }}
+                            }}
+                        }}
+                        pageInfo {{ endCursor hasNextPage }}
+                    }}
+                }} {SPACE_ACTOR_FIELDS}"
+            );
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct Data {
+                space_activity: Conn,
+            }
+            let data: Data = self
+                .execute(
+                    &query,
+                    json!({ "space": sid, "first": first.clamp(1, 100), "after": after }),
+                )
+                .await?;
+            data.space_activity
+        } else {
+            let query = format!(
+                "query NativePersonalActivity($mine: Boolean, $first: Int!, $after: String) {{
+                    activity(mine: $mine, first: $first, after: $after) {{
+                        edges {{
+                            node {{
+                                id type createdAt
+                                actor {{ ...SpaceActorFields }}
+                                space {{ id about {{ displayName }} }}
+                                subject {{
+                                    id entityType
+                                    ... on Post {{ about {{ displayName }} }}
+                                    ... on Space {{ about {{ displayName }} }}
+                                    ... on Document {{ about {{ displayName }} }}
+                                }}
+                            }}
+                        }}
+                        pageInfo {{ endCursor hasNextPage }}
+                    }}
+                }} {SPACE_ACTOR_FIELDS}"
+            );
+            #[derive(Deserialize)]
+            struct Data {
+                activity: Conn,
+            }
+            let data: Data = self
+                .execute(
+                    &query,
+                    json!({ "mine": mine_only, "first": first.clamp(1, 100), "after": after }),
+                )
+                .await?;
+            data.activity
+        };
+
+        let items = conn
+            .edges
+            .into_iter()
+            .map(|e| {
+                let n = e.node;
+                let space_id = n.space.as_ref().map(|s| s.id);
+                let space_title = n
+                    .space
+                    .and_then(|s| s.about)
+                    .and_then(|a| a.display_name)
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
+                let (subject_id, subject_type, subject_title) = match n.subject {
+                    Some(sub) => (
+                        Some(sub.id),
+                        Some(sub.entity_type),
+                        sub.about
+                            .and_then(|a| a.display_name)
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty()),
+                    ),
+                    None => (None, None, None),
+                };
+                SpaceActivityItem {
+                    id: n.id,
+                    kind: n.kind,
+                    actor: n.actor.map(WireActor::into_summary),
+                    space_id,
+                    space_title,
+                    subject_id,
+                    subject_type,
+                    subject_title,
+                    created_at_ms: parse_rfc3339_ms(n.created_at.as_deref()).unwrap_or(0),
+                }
+            })
+            .collect();
+
+        Ok(SpaceActivityPage {
+            items,
+            end_cursor: conn.page_info.end_cursor,
+            has_next_page: conn.page_info.has_next_page,
+        })
+    }
+
+    /// Lists readable members of a Space (`members(resource, terms, first, after)`).
+    pub async fn list_space_members(
+        &self,
+        space_id: Uuid,
+        terms: Option<&str>,
+        first: u32,
+        after: Option<&str>,
+    ) -> DomainResult<SpaceMemberPage> {
+        let query = format!(
+            "query NativeSpaceMembers($resource: UUID!, $terms: String, $first: Int!, $after: String) {{
+                members(resource: $resource, terms: $terms, first: $first, after: $after) {{
+                    edges {{
+                        node {{
+                            id roles joinedAt
+                            actor {{ ...SpaceActorFields }}
+                        }}
+                    }}
+                    pageInfo {{ endCursor hasNextPage }}
+                }}
+            }} {SPACE_ACTOR_FIELDS}"
+        );
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct WireMember {
+            id: Uuid,
+            #[serde(default)]
+            roles: Vec<String>,
+            joined_at: Option<String>,
+            actor: WireActor,
+        }
+        #[derive(Deserialize)]
+        struct Edge {
+            node: WireMember,
+        }
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Conn {
+            #[serde(default)]
+            edges: Vec<Edge>,
+            page_info: WirePageInfo,
+        }
+        #[derive(Deserialize)]
+        struct Data {
+            members: Conn,
+        }
+
+        let data: Data = self
+            .execute(
+                &query,
+                json!({
+                    "resource": space_id,
+                    "terms": terms.map(str::trim).filter(|s| !s.is_empty()),
+                    "first": first.clamp(1, 200),
+                    "after": after,
+                }),
+            )
+            .await?;
+
+        Ok(SpaceMemberPage {
+            items: data
+                .members
+                .edges
+                .into_iter()
+                .map(|e| SpaceMemberItem {
+                    id: e.node.id,
+                    actor: e.node.actor.into_summary(),
+                    roles: e.node.roles,
+                    joined_at_ms: parse_rfc3339_ms(e.node.joined_at.as_deref()),
+                })
+                .collect(),
+            end_cursor: data.members.page_info.end_cursor,
+            has_next_page: data.members.page_info.has_next_page,
+        })
+    }
+
+    /// Joins an open Space (`Mutation.joinSpace(actor, space)`).
+    pub async fn join_space(&self, actor_id: Uuid, space_id: Uuid) -> DomainResult<()> {
+        #[derive(Deserialize)]
+        struct Data {
+            #[serde(rename = "joinSpace")]
+            _join_space: Value,
+        }
+        let _: Data = self
+            .execute(
+                "mutation NativeJoinSpace($actor: UUID!, $space: UUID!) { joinSpace(actor: $actor, space: $space) { node { id } } }",
+                json!({ "actor": actor_id, "space": space_id }),
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// Responds to a Space membership invitation/request (`Mutation.respondToRequest(id, event)`),
+    /// e.g. `"ACCEPT"` or `"DECLINE"` / `"REJECT"`.
+    pub async fn respond_to_membership_request(
+        &self,
+        request_id: Uuid,
+        event: &str,
+    ) -> DomainResult<()> {
+        let trimmed = event.trim();
+        if trimmed.is_empty() {
+            return Err(DomainError::InvalidConfig(
+                "membership response event cannot be empty".into(),
+            ));
+        }
+        #[derive(Deserialize)]
+        struct Data {
+            #[serde(rename = "respondToRequest")]
+            _respond: Value,
+        }
+        let _: Data = self
+            .execute(
+                "mutation NativeRespondToRequest($id: UUID!, $event: String!) { respondToRequest(id: $id, event: $event) { request { id state } } }",
+                json!({ "id": request_id, "event": trimmed }),
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// Mints a Collabora Online WOPI session (`DocumentSessionKind::WOPI`) for an Office document
+    /// (`OFFICE_TEXT`, `OFFICE_SHEET`, `OFFICE_SLIDES`, `OFFICE_DRAWING`) and strictly validates
+    /// that `editorUrl` is an HTTPS (or loopback HTTP) URL (`ADR-0018`).
+    pub async fn open_wopi_document(
+        &self,
+        document_id: DocumentId,
+    ) -> DomainResult<WopiDocumentSession> {
+        let meta_query = "query NativeWopiDocMeta($id: UUID!) {
+            node(id: $id) {
+                __typename
+                ... on Document {
+                    id docType engine
+                    about { displayName }
+                    can { read edit }
+                }
+            }
+        }";
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct WireDocMeta {
+            id: Uuid,
+            doc_type: String,
+            about: Option<WireAbout>,
+            can: WireDocumentCanBrief,
+        }
+        #[derive(Deserialize)]
+        #[serde(tag = "__typename")]
+        enum DocNode {
+            Document(WireDocMeta),
+            #[serde(other)]
+            Other,
+        }
+        #[derive(Deserialize)]
+        struct MetaData {
+            node: Option<DocNode>,
+        }
+
+        let meta_data: MetaData = self
+            .execute(meta_query, json!({ "id": document_id.0 }))
+            .await?;
+        let Some(DocNode::Document(doc)) = meta_data.node else {
+            return Err(DomainError::NotFound("document not found".into()));
+        };
+        if !doc.can.read {
+            return Err(DomainError::Forbidden("document access denied".into()));
+        }
+        let doc_type = SpaceDocumentType::from_wire(&doc.doc_type);
+        let title = doc
+            .about
+            .and_then(|a| a.display_name)
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "Document".to_string());
+
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct WireSession {
+            kind: String,
+            editor_url: String,
+            token: String,
+            expires_at: String,
+            edit_denied_reason: Option<String>,
+        }
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct OpenData {
+            open_document: WireSession,
+        }
+        let open_data: OpenData = self
+            .execute(
+                "mutation NativeOpenWopiDocument($id: UUID!) {
+                    openDocument(id: $id) { kind editorUrl token expiresAt editDeniedReason }
+                }",
+                json!({ "id": doc.id }),
+            )
+            .await?;
+
+        let sess = open_data.open_document;
+        if !sess.kind.eq_ignore_ascii_case("WOPI") {
+            return Err(DomainError::Protocol(format!(
+                "expected WOPI document session, received {}",
+                sess.kind
+            )));
+        }
+        let editor_url =
+            validate_external_or_same_origin_https_url(&sess.editor_url, &self.endpoint)
+                .ok_or_else(|| {
+                    DomainError::Protocol("WOPI editorUrl failed HTTPS/loopback validation".into())
+                })?;
+        if sess.token.trim().is_empty() {
+            return Err(DomainError::Protocol("WOPI session token is empty".into()));
+        }
+
+        Ok(WopiDocumentSession {
+            document_id: DocumentId(doc.id),
+            doc_type,
+            title,
+            editor_url,
+            token: sess.token,
+            expires_at: sess.expires_at,
+            can_edit: doc.can.edit && sess.edit_denied_reason.is_none(),
+            edit_denied_reason: sess.edit_denied_reason,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alkemio_auth::TokenProvider;
+    use async_trait::async_trait;
+    use std::sync::Arc;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    struct StaticToken(&'static str);
+
+    #[async_trait]
+    impl TokenProvider for StaticToken {
+        async fn access_token(&self) -> DomainResult<String> {
+            Ok(self.0.to_string())
+        }
+        async fn refresh_rejected(&self, _rejected: &str) -> DomainResult<String> {
+            Ok(self.0.to_string())
+        }
+    }
+
+    async fn spawn_gql_mock<F>(handler: F) -> Url
+    where
+        F: Fn(&str, &Value) -> (u16, Value) + Send + Sync + 'static,
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handler = Arc::new(handler);
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let handler = handler.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 65_536];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let raw = String::from_utf8_lossy(&buf[..n]);
+                    let (headers, body) = raw.split_once("\r\n\r\n").unwrap_or((&raw, "{}"));
+                    let auth = headers
+                        .lines()
+                        .find(|l| l.to_ascii_lowercase().starts_with("authorization:"))
+                        .map(|l| l.split_once(':').map(|(_, v)| v.trim()).unwrap_or(""))
+                        .unwrap_or("");
+                    let json_body: Value = serde_json::from_str(body).unwrap_or(Value::Null);
+                    let (status, resp_body) = handler(auth, &json_body);
+                    let payload = serde_json::to_string(&resp_body).unwrap();
+                    let resp = format!(
+                        "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                        payload.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+        Url::parse(&format!("http://{addr}/graphql")).unwrap()
+    }
+
+    #[tokio::test]
+    async fn list_my_spaces_and_open_wopi_document_contract() {
+        let space_id = Uuid::new_v4();
+        let doc_id = Uuid::new_v4();
+        let endpoint = spawn_gql_mock(move |auth, body| {
+            assert_eq!(auth, "Bearer tok-spaces");
+            let query = body["query"].as_str().unwrap_or_default();
+            if query.contains("NativeMySpaces") {
+                (
+                    200,
+                    json!({
+                        "data": {
+                            "spaces": {
+                                "edges": [{
+                                    "node": {
+                                        "id": space_id,
+                                        "handle": "coastal-lab",
+                                        "url": "/hub/coastal-lab",
+                                        "kind": "SPACE",
+                                        "status": "ACTIVE",
+                                        "depth": 0,
+                                        "audience": "REGISTERED",
+                                        "memberCount": 42,
+                                        "about": { "displayName": "Coastal Lab", "tagline": "Tidal resilience" },
+                                        "parent": null,
+                                        "currentStage": { "id": Uuid::new_v4(), "name": "Evaluate submissions" }
+                                    }
+                                }]
+                            },
+                            "viewer": {
+                                "recentSpaces": [{
+                                    "lastParticipatedAt": "2026-12-24T10:00:00Z",
+                                    "space": { "id": space_id }
+                                }]
+                            }
+                        }
+                    }),
+                )
+            } else if query.contains("NativeWopiDocMeta") {
+                (
+                    200,
+                    json!({
+                        "data": {
+                            "node": {
+                                "__typename": "Document",
+                                "id": doc_id,
+                                "docType": "OFFICE_SHEET",
+                                "engine": "wopi",
+                                "about": { "displayName": "Budget 2027.xlsx" },
+                                "can": { "read": true, "edit": true }
+                            }
+                        }
+                    }),
+                )
+            } else if query.contains("NativeOpenWopiDocument") {
+                (
+                    200,
+                    json!({
+                        "data": {
+                            "openDocument": {
+                                "kind": "WOPI",
+                                "editorUrl": "https://collabora.alkem.io/browser/dist/cool.html?WOPISrc=https://alkem.io/wopi/files/1",
+                                "token": "wopi-secret-token",
+                                "expiresAt": "2026-12-24T18:00:00Z",
+                                "editDeniedReason": null
+                            }
+                        }
+                    }),
+                )
+            } else {
+                (400, json!({}))
+            }
+        })
+        .await;
+
+        let client = AlkemioGraphqlClient::new(
+            reqwest::Client::new(),
+            endpoint,
+            Arc::new(StaticToken("tok-spaces")),
+        );
+
+        let spaces = client.list_my_spaces().await.unwrap();
+        assert_eq!(spaces.len(), 1);
+        assert_eq!(spaces[0].display_name, "Coastal Lab");
+        assert_eq!(spaces[0].member_count, Some(42));
+        assert!(spaces[0].last_participated_at_ms.is_some());
+
+        let wopi = client.open_wopi_document(DocumentId(doc_id)).await.unwrap();
+        assert_eq!(wopi.doc_type, SpaceDocumentType::OfficeSheet);
+        assert_eq!(wopi.title, "Budget 2027.xlsx");
+        assert!(wopi.can_edit);
+        assert!(wopi.editor_url.starts_with("https://collabora.alkem.io/"));
+    }
+
+    #[tokio::test]
+    async fn open_wopi_document_rejects_unsafe_javascript_editor_url() {
+        let doc_id = Uuid::new_v4();
+        let endpoint = spawn_gql_mock(move |_auth, body| {
+            let query = body["query"].as_str().unwrap_or_default();
+            if query.contains("NativeWopiDocMeta") {
+                (
+                    200,
+                    json!({
+                        "data": {
+                            "node": {
+                                "__typename": "Document",
+                                "id": doc_id,
+                                "docType": "OFFICE_TEXT",
+                                "engine": "wopi",
+                                "about": { "displayName": "Spec.docx" },
+                                "can": { "read": true, "edit": true }
+                            }
+                        }
+                    }),
+                )
+            } else {
+                (
+                    200,
+                    json!({
+                        "data": {
+                            "openDocument": {
+                                "kind": "WOPI",
+                                "editorUrl": "javascript:alert(1)",
+                                "token": "tok",
+                                "expiresAt": "2026-12-24T18:00:00Z",
+                                "editDeniedReason": null
+                            }
+                        }
+                    }),
+                )
+            }
+        })
+        .await;
+
+        let client = AlkemioGraphqlClient::new(
+            reqwest::Client::new(),
+            endpoint,
+            Arc::new(StaticToken("tok")),
+        );
+        let err = client
+            .open_wopi_document(DocumentId(doc_id))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, DomainError::Protocol(_)));
+    }
+}

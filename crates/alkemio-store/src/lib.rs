@@ -1,5 +1,6 @@
 mod collab;
 pub use collab::CollabRows;
+mod spaces;
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -314,6 +315,29 @@ CREATE TABLE IF NOT EXISTS actor_profiles (
     display_name TEXT,
     avatar_mxc TEXT,
     actor_kind TEXT,
+    updated_at_ms INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS cached_spaces (
+    space_id TEXT PRIMARY KEY,
+    summary_json TEXT NOT NULL,
+    updated_at_ms INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS pinned_spaces (
+    space_id TEXT PRIMARY KEY,
+    pinned_at_ms INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS recent_work_items (
+    item_key TEXT PRIMARY KEY,
+    item_json TEXT NOT NULL,
+    touched_at_ms INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS space_lens_state (
+    space_id TEXT PRIMARY KEY,
+    state_json TEXT NOT NULL,
     updated_at_ms INTEGER NOT NULL
 );
 "#;
