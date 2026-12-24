@@ -3,6 +3,7 @@ import QtQuick.Controls
 import QtQuick.Layouts
 import QtQuick.Window
 import Alkemio.Clarity
+import Alkemio.App
 import Alkemio.Board
 
 // Pop-out Native Editable Whiteboard Window (`WP-COLLAB-2b` & `WP-COLLAB-3b`, ADR-0014):
@@ -883,6 +884,23 @@ Window {
                     }
                 }
 
+                // Attached Discussion drawer toggle (ADR-0018: per-window independent Discussion controller)
+                ClarityButton {
+                    objectName: "whiteboardDiscussionToggleBtn"
+                    readonly property var boardDisc:
+                        (root.appController && typeof root.appController.documentDiscussionController === "function" && root.documentId.length > 0)
+                        ? root.appController.documentDiscussionController(root.documentId) : null
+                    visible: Boolean(boardDisc && boardDisc.hasRoom)
+                    variant: "secondary"
+                    implicitHeight: 28
+                    active: Boolean(boardDisc && boardDisc.visible)
+                    iconSource: ClarityIcons.spacesDiscussion
+                    text: ClarityStrings.spacesDiscussion
+                    onClicked: {
+                        if (boardDisc) boardDisc.toggle()
+                    }
+                }
+
                 // Overflow `⋯` Menu
                 ClarityButton {
                     id: moreMenuBtn
@@ -1152,6 +1170,32 @@ Window {
                 topInset: (toolPalette.visible || findBarCard.visible) ? 48 : 0
                 bottomInset: minimapCard.visible ? 120 : 0
                 onBeforeCanvasPointerDown: root.commitOrCancelInlineText()
+            }
+
+            // Attached Discussion Drawer (`ADR-0018` — independent per-window controller)
+            SpaceDiscussionDrawer {
+                id: boardDiscussionDrawer
+                objectName: "whiteboardAttachedDiscussionDrawer"
+                readonly property var boardDisc:
+                    (root.appController && typeof root.appController.documentDiscussionController === "function" && root.documentId.length > 0)
+                    ? root.appController.documentDiscussionController(root.documentId) : null
+                visible: Boolean(boardDisc && boardDisc.hasRoom && boardDisc.visible)
+                anchors.top: parent.top
+                anchors.bottom: parent.bottom
+                anchors.right: parent.right
+                width: 340
+                z: 45
+                drawerTitle: ClarityStrings.spacesDiscussion + " · " + (root.docController ? root.docController.title : ClarityStrings.docKindWhiteboard)
+                timelineModel: boardDisc ? boardDisc.timeline : null
+                roomId: boardDisc ? boardDisc.roomId : ""
+                authState: (root.appController && root.appController.authState) ? root.appController.authState : "ready"
+                signalOwner: boardDisc
+                onSendMessage: function(txt) {
+                    if (boardDisc) boardDisc.sendMessage(txt)
+                }
+                onCloseRequested: function() {
+                    if (boardDisc) boardDisc.visible = false
+                }
             }
 
             // 0. Floating Find on Canvas Bar (top-right below 52 px header; mirrors Memo Find bar)

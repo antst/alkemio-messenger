@@ -3,6 +3,7 @@ import QtQuick.Controls
 import QtQuick.Layouts
 import QtQuick.Window
 import Alkemio.Clarity
+import Alkemio.App
 
 // Pop-out Native Collaborative Memo Window (`WP-COLLAB-1b`):
 // - Independent top-level OS Window (survives main window close-to-tray)
@@ -23,6 +24,10 @@ Window {
     property bool unsavedDialogVisible: false
     property bool forceCloseApproved: false
     property bool presencePopoverVisible: false
+    readonly property var docDiscussion:
+        (appController && typeof appController.documentDiscussionController === "function" && documentId.length > 0)
+        ? appController.documentDiscussionController(documentId) : null
+    readonly property bool hasAttachedDiscussion: Boolean(docDiscussion && docDiscussion.hasRoom)
 
     visible: true
     flags: Qt.Window
@@ -398,6 +403,16 @@ Window {
                             text: ClarityStrings.memoFind
                             onTriggered: memoView.openFind()
                         }
+                        MenuItem {
+                            visible: root.hasAttachedDiscussion
+                            height: visible ? implicitHeight : 0
+                            text: ClarityStrings.spacesDiscussion
+                            onTriggered: {
+                                if (root.docDiscussion) {
+                                    root.docDiscussion.toggle()
+                                }
+                            }
+                        }
                         MenuSeparator { visible: root.docController && root.docController.canDelete }
                         MenuItem {
                             visible: root.docController && root.docController.canDelete
@@ -518,12 +533,37 @@ Window {
             }
         }
 
-        // ---- Native Memo Editor Canvas ----
-        MemoEditorView {
-            id: memoView
+        // ---- Native Memo Editor Canvas + Toggleable Attached Discussion Drawer ----
+        RowLayout {
             Layout.fillWidth: true
             Layout.fillHeight: true
-            docController: root.docController
+            spacing: 0
+
+            MemoEditorView {
+                id: memoView
+                Layout.fillWidth: true
+                Layout.fillHeight: true
+                docController: root.docController
+            }
+
+            SpaceDiscussionDrawer {
+                id: memoDiscussionDrawer
+                objectName: "memoAttachedDiscussionDrawer"
+                visible: Boolean(root.docDiscussion && root.docDiscussion.hasRoom && root.docDiscussion.visible)
+                Layout.preferredWidth: 340
+                Layout.fillHeight: true
+                drawerTitle: ClarityStrings.spacesDiscussion + " · " + (root.docController ? root.docController.title : ClarityStrings.docKindMemo)
+                timelineModel: root.docDiscussion ? root.docDiscussion.timeline : null
+                roomId: root.docDiscussion ? root.docDiscussion.roomId : ""
+                authState: (root.appController && root.appController.authState) ? root.appController.authState : "ready"
+                signalOwner: root.docDiscussion
+                onSendMessage: function(txt) {
+                    if (root.docDiscussion) root.docDiscussion.sendMessage(txt)
+                }
+                onCloseRequested: function() {
+                    if (root.docDiscussion) root.docDiscussion.visible = false
+                }
+            }
         }
     }
 

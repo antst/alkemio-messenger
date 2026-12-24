@@ -53,6 +53,11 @@ ApplicationWindow {
         WhiteboardWindow {}
     }
 
+    Component {
+        id: wopiWindowComponent
+        WopiDocumentWindow {}
+    }
+
     function openOrFocusDocumentWindow(docId) {
         if (!docId || !AlkemioApp) return
         if (openDocumentWindows[docId]) {
@@ -65,7 +70,9 @@ ApplicationWindow {
         const ctrl = AlkemioApp.documentController(docId)
         if (!ctrl) return
         const kind = (typeof AlkemioApp.documentKind === "function") ? AlkemioApp.documentKind(docId) : "memo"
-        const comp = (kind === "whiteboard") ? whiteboardWindowComponent : documentWindowComponent
+        const comp = (kind === "wopi")
+                     ? wopiWindowComponent
+                     : ((kind === "whiteboard") ? whiteboardWindowComponent : documentWindowComponent)
         const win = comp.createObject(null, {
             appController: AlkemioApp,
             docController: ctrl,
@@ -252,6 +259,11 @@ ApplicationWindow {
         sequence: "Alt+2"
         context: Qt.WindowShortcut
         onActivated: if (AlkemioApp && AlkemioApp.authState === "ready") AlkemioApp.activeNavSection = "notifications"
+    }
+    Shortcut {
+        sequence: "Alt+3"
+        context: Qt.WindowShortcut
+        onActivated: if (AlkemioApp && AlkemioApp.authState === "ready") AlkemioApp.activeNavSection = "spaces"
     }
 
     // ADR-0016 Activity keyboard triage (`scope: "activity"` — active ONLY in Activity without focused text input)
@@ -479,6 +491,32 @@ ApplicationWindow {
             shellView.showVisualQaContactInfo()
         } else if (AlkemioInitialScene === "group-info") {
             shellView.showVisualQaGroupInfo()
+        } else if (AlkemioInitialScene === "spaces-switcher") {
+            shellView.showVisualQaSpacesSwitcher()
+        } else if (AlkemioInitialScene === "spaces-lens-outline") {
+            shellView.showVisualQaSpacesLensOutline()
+        } else if (AlkemioInitialScene === "spaces-poll-quote") {
+            shellView.showVisualQaSpacesPollQuote()
+        } else if (AlkemioInitialScene === "spaces-review-mode") {
+            shellView.showVisualQaSpacesReviewMode()
+        } else if (AlkemioInitialScene === "activity-briefing") {
+            shellView.showVisualQaActivityBriefing()
+        } else if (AlkemioInitialScene === "wopi-office" || AlkemioInitialScene === "wopi-office-readonly") {
+            if (AlkemioApp) {
+                const isRo = (AlkemioInitialScene === "wopi-office-readonly")
+                const docId = isRo ? "doc-office-readonly" : "doc-office-budget"
+                const title = isRo ? "Municipal Grant Cap (Read Only)" : "Q3 Pilot Budget"
+                AlkemioApp.openWopiDocument(
+                    docId,
+                    "office_sheet",
+                    title,
+                    "https://alkem.io/coastal/documents/q3-pilot-budget",
+                    "room-doc-office-budget")
+                const wopiCtrl = AlkemioApp.documentController(docId)
+                if (wopiCtrl) {
+                    wopiCtrl.discussionVisible = true
+                }
+            }
         }
     }
 

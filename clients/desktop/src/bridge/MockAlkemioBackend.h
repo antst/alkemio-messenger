@@ -176,6 +176,81 @@ public:
                         const QString &userColor,
                         std::function<void(BackendResult<std::shared_ptr<BoardSessionBridge>>)> cb) override;
 
+    // WP-M7: Spaces Lens, on-demand RoomInterest, comment deep-link & Collabora WOPI
+    void acquireRoomInterest(const QString &roomId,
+                             RoomKind kind,
+                             std::function<void(BackendResult<quint64>)> cb) override;
+    void releaseRoomInterest(quint64 leaseId,
+                             std::function<void(BackendResult<Unit>)> cb) override;
+    void fetchRoomMessageContext(const QString &roomId,
+                                 const QString &eventId,
+                                 int limit,
+                                 std::function<void(BackendResult<RoomMessageContextPageDto>)> cb) override;
+    QString cachedSpacesJson() const override;
+    void listMySpacesJson(std::function<void(BackendResult<QString>)> cb) override;
+    void getSpaceDetailJson(const QString &spaceId,
+                            std::function<void(BackendResult<QString>)> cb) override;
+    void listSpacePostsJson(const QString &spaceId,
+                            const QString &stageId,
+                            const QStringList &kinds,
+                            const QString &order,
+                            int first,
+                            const QString &after,
+                            std::function<void(BackendResult<QString>)> cb) override;
+    void getPostDetailJson(const QString &postId,
+                           std::function<void(BackendResult<QString>)> cb) override;
+    void listPostResponsesJson(const QString &postId,
+                               bool mineOnly,
+                               const QString &order,
+                               int first,
+                               const QString &after,
+                               std::function<void(BackendResult<QString>)> cb) override;
+    void votePollJson(const QString &postId,
+                      const QStringList &optionIds,
+                      std::function<void(BackendResult<QString>)> cb) override;
+    void listSpaceActivityJson(const QString &spaceId,
+                               bool mineOnly,
+                               int first,
+                               const QString &after,
+                               std::function<void(BackendResult<QString>)> cb) override;
+    void listSpaceMembersJson(const QString &spaceId,
+                              const QString &terms,
+                              int first,
+                              const QString &after,
+                              std::function<void(BackendResult<QString>)> cb) override;
+    void joinSpace(const QString &spaceId,
+                   std::function<void(BackendResult<Unit>)> cb) override;
+    void respondToMembershipRequest(const QString &requestId,
+                                    const QString &event,
+                                    std::function<void(BackendResult<Unit>)> cb) override;
+    void pinSpace(const QString &spaceId,
+                  bool pinned,
+                  std::function<void(BackendResult<Unit>)> cb) override;
+    void recordRecentWorkItemJson(const QString &itemJson,
+                                  std::function<void(BackendResult<Unit>)> cb) override;
+    void listContinueWorkingJson(int limit,
+                                 std::function<void(BackendResult<QString>)> cb) override;
+    void getSpaceLensStateJson(const QString &spaceId,
+                               std::function<void(BackendResult<QString>)> cb) override;
+    void setSpaceLensStateJson(const QString &stateJson,
+                               std::function<void(BackendResult<Unit>)> cb) override;
+    void openWopiDocument(const QString &documentId,
+                          std::function<void(BackendResult<WopiDocumentSessionDto>)> cb) override;
+
+    // WP-M7 test inspection helpers
+    int activeRoomInterestLeaseCount() const { return static_cast<int>(m_activeRoomLeases.size()); }
+    int totalRoomInterestAcquires() const { return m_totalRoomInterestAcquires; }
+    int totalRoomInterestReleases() const { return m_totalRoomInterestReleases; }
+    QPair<QString, QString> lastMembershipRequestResponse() const { return m_lastMembershipResponse; }
+    int markAlkemioNotificationsReadCallCount() const { return m_markAlkemioNotificationsReadCalls; }
+    QStringList lastMarkedNotificationReadIds() const { return m_lastMarkedNotificationReadIds; }
+    int wopiOpenCallCount() const { return m_wopiOpenCallCount; }
+    void setNextWopiExpiryOffsetMsForTest(std::int64_t offsetMs) { m_wopiExpiryOffsetMs = offsetMs; }
+    void seedActivityStillOpenItemForDemo();
+    void seedExtraPostsForPaginationTest(const QString &spaceId, int extraCount);
+    void seedExtraResponsesForPaginationTest(const QString &postId, int extraCount);
+    void seedExtraMembersForPaginationTest(const QString &spaceId, int extraCount);
+
     struct RecordedMarkReadCall {
         QString roomId;
         QString eventId;
@@ -226,6 +301,26 @@ private:
     QHash<QString, std::shared_ptr<BoardSessionBridge>> m_mockBoards;
     QVector<RecordedMarkReadCall> m_recordedMarkReadCalls;
     int m_avatarUploadSeq = 0;
+
+    // WP-M7 mock state
+    quint64 m_nextRoomLeaseId = 1;
+    QHash<quint64, QPair<QString, RoomKind>> m_activeRoomLeases;
+    int m_totalRoomInterestAcquires = 0;
+    int m_totalRoomInterestReleases = 0;
+    QVariantList m_spaces;
+    QHash<QString, QVariantMap> m_spaceDetails;
+    QHash<QString, QVariantList> m_spacePosts;
+    QHash<QString, QVariantMap> m_postsById;
+    QHash<QString, QVariantList> m_postResponses;
+    QHash<QString, QVariantList> m_spaceMembers;
+    QHash<QString, QVariantList> m_spaceActivity;
+    QHash<QString, QVariantMap> m_spaceLensStates;
+    QVariantList m_continueWorkingItems;
+    QPair<QString, QString> m_lastMembershipResponse;
+    int m_markAlkemioNotificationsReadCalls = 0;
+    QStringList m_lastMarkedNotificationReadIds;
+    int m_wopiOpenCallCount = 0;
+    std::int64_t m_wopiExpiryOffsetMs = 3'600'000;
 };
 
 } // namespace alkemio::bridge

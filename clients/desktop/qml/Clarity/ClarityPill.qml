@@ -54,6 +54,7 @@ AbstractButton {
             Text {
                 visible: root.emoji.length > 0
                 anchors.verticalCenter: parent.verticalCenter
+                textFormat: Text.PlainText
                 text: root.emoji
                 font.family: "Noto Color Emoji"
                 font.pixelSize: 15
@@ -62,6 +63,7 @@ AbstractButton {
             Text {
                 visible: root.text.length > 0
                 anchors.verticalCenter: parent.verticalCenter
+                textFormat: Text.PlainText
                 text: root.text
                 color: (root.selected || root.ownReaction) ? ClarityTokens.accent : ClarityTokens.textSecondary
                 font.pixelSize: ClarityTokens.fontSize_secondary
@@ -71,6 +73,7 @@ AbstractButton {
             Text {
                 visible: root.badgeCount > 0
                 anchors.verticalCenter: parent.verticalCenter
+                textFormat: Text.PlainText
                 text: root.badgeCount > 99 ? "99+" : String(root.badgeCount)
                 color: root.mutedBadge ? ClarityTokens.textTertiary : ClarityTokens.accent
                 font.pixelSize: ClarityTokens.fontSize_badge

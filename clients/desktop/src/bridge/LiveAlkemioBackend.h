@@ -253,6 +253,67 @@ public:
                         const QString &userColor,
                         std::function<void(BackendResult<std::shared_ptr<BoardSessionBridge>>)> cb) override;
 
+    // WP-M7: Spaces Lens, on-demand RoomInterest, comment deep-link & Collabora WOPI
+    void acquireRoomInterest(const QString &roomId,
+                             RoomKind kind,
+                             std::function<void(BackendResult<quint64>)> cb) override;
+    void releaseRoomInterest(quint64 leaseId,
+                             std::function<void(BackendResult<Unit>)> cb) override;
+    void fetchRoomMessageContext(const QString &roomId,
+                                 const QString &eventId,
+                                 int limit,
+                                 std::function<void(BackendResult<RoomMessageContextPageDto>)> cb) override;
+    QString cachedSpacesJson() const override;
+    void listMySpacesJson(std::function<void(BackendResult<QString>)> cb) override;
+    void getSpaceDetailJson(const QString &spaceId,
+                            std::function<void(BackendResult<QString>)> cb) override;
+    void listSpacePostsJson(const QString &spaceId,
+                            const QString &stageId,
+                            const QStringList &kinds,
+                            const QString &order,
+                            int first,
+                            const QString &after,
+                            std::function<void(BackendResult<QString>)> cb) override;
+    void getPostDetailJson(const QString &postId,
+                           std::function<void(BackendResult<QString>)> cb) override;
+    void listPostResponsesJson(const QString &postId,
+                               bool mineOnly,
+                               const QString &order,
+                               int first,
+                               const QString &after,
+                               std::function<void(BackendResult<QString>)> cb) override;
+    void votePollJson(const QString &postId,
+                      const QStringList &optionIds,
+                      std::function<void(BackendResult<QString>)> cb) override;
+    void listSpaceActivityJson(const QString &spaceId,
+                               bool mineOnly,
+                               int first,
+                               const QString &after,
+                               std::function<void(BackendResult<QString>)> cb) override;
+    void listSpaceMembersJson(const QString &spaceId,
+                              const QString &terms,
+                              int first,
+                              const QString &after,
+                              std::function<void(BackendResult<QString>)> cb) override;
+    void joinSpace(const QString &spaceId,
+                   std::function<void(BackendResult<Unit>)> cb) override;
+    void respondToMembershipRequest(const QString &requestId,
+                                    const QString &event,
+                                    std::function<void(BackendResult<Unit>)> cb) override;
+    void pinSpace(const QString &spaceId,
+                  bool pinned,
+                  std::function<void(BackendResult<Unit>)> cb) override;
+    void recordRecentWorkItemJson(const QString &itemJson,
+                                  std::function<void(BackendResult<Unit>)> cb) override;
+    void listContinueWorkingJson(int limit,
+                                 std::function<void(BackendResult<QString>)> cb) override;
+    void getSpaceLensStateJson(const QString &spaceId,
+                               std::function<void(BackendResult<QString>)> cb) override;
+    void setSpaceLensStateJson(const QString &stateJson,
+                               std::function<void(BackendResult<Unit>)> cb) override;
+    void openWopiDocument(const QString &documentId,
+                          std::function<void(BackendResult<WopiDocumentSessionDto>)> cb) override;
+
     /// Cleanly drains worker tasks, signals Rust shutdown, and joins the event pump thread.
     void shutdownSync();
 

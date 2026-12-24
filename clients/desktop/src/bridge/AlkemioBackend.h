@@ -493,6 +493,107 @@ public:
             BackendError{ErrorKind::Unavailable, QStringLiteral("whiteboards unavailable"), 0}));
     }
 
+    // WP-M7: Spaces Lens, on-demand RoomInterest, comment deep-link & Collabora WOPI
+    virtual void acquireRoomInterest(const QString & /*roomId*/,
+                                     RoomKind /*kind*/,
+                                     std::function<void(BackendResult<quint64>)> cb) {
+        cb(BackendResult<quint64>::ok(0));
+    }
+    virtual void releaseRoomInterest(quint64 /*leaseId*/,
+                                     std::function<void(BackendResult<Unit>)> cb) {
+        cb(BackendResult<Unit>::ok(Unit{}));
+    }
+    virtual void fetchRoomMessageContext(const QString & /*roomId*/,
+                                         const QString & /*eventId*/,
+                                         int /*limit*/,
+                                         std::function<void(BackendResult<RoomMessageContextPageDto>)> cb) {
+        cb(BackendResult<RoomMessageContextPageDto>::ok(RoomMessageContextPageDto{}));
+    }
+    virtual QString cachedSpacesJson() const { return QStringLiteral("[]"); }
+    virtual void listMySpacesJson(std::function<void(BackendResult<QString>)> cb) {
+        cb(BackendResult<QString>::ok(cachedSpacesJson()));
+    }
+    virtual void getSpaceDetailJson(const QString & /*spaceId*/,
+                                    std::function<void(BackendResult<QString>)> cb) {
+        cb(BackendResult<QString>::err(BackendError{ErrorKind::NotFound, QStringLiteral("space unavailable"), 0}));
+    }
+    virtual void listSpacePostsJson(const QString & /*spaceId*/,
+                                    const QString & /*stageId*/,
+                                    const QStringList & /*kinds*/,
+                                    const QString & /*order*/,
+                                    int /*first*/,
+                                    const QString & /*after*/,
+                                    std::function<void(BackendResult<QString>)> cb) {
+        cb(BackendResult<QString>::ok(QStringLiteral("{\"items\":[],\"has_next_page\":false}")));
+    }
+    virtual void getPostDetailJson(const QString & /*postId*/,
+                                   std::function<void(BackendResult<QString>)> cb) {
+        cb(BackendResult<QString>::err(BackendError{ErrorKind::NotFound, QStringLiteral("post unavailable"), 0}));
+    }
+    virtual void listPostResponsesJson(const QString & /*postId*/,
+                                       bool /*mineOnly*/,
+                                       const QString & /*order*/,
+                                       int /*first*/,
+                                       const QString & /*after*/,
+                                       std::function<void(BackendResult<QString>)> cb) {
+        cb(BackendResult<QString>::ok(QStringLiteral("{\"items\":[],\"has_next_page\":false}")));
+    }
+    virtual void votePollJson(const QString & /*postId*/,
+                              const QStringList & /*optionIds*/,
+                              std::function<void(BackendResult<QString>)> cb) {
+        cb(BackendResult<QString>::err(BackendError{ErrorKind::Unavailable, QStringLiteral("poll voting unavailable"), 0}));
+    }
+    virtual void listSpaceActivityJson(const QString & /*spaceId*/,
+                                       bool /*mineOnly*/,
+                                       int /*first*/,
+                                       const QString & /*after*/,
+                                       std::function<void(BackendResult<QString>)> cb) {
+        cb(BackendResult<QString>::ok(QStringLiteral("{\"items\":[],\"has_next_page\":false}")));
+    }
+    virtual void listSpaceMembersJson(const QString & /*spaceId*/,
+                                      const QString & /*terms*/,
+                                      int /*first*/,
+                                      const QString & /*after*/,
+                                      std::function<void(BackendResult<QString>)> cb) {
+        cb(BackendResult<QString>::ok(QStringLiteral("{\"items\":[],\"has_next_page\":false}")));
+    }
+    virtual void joinSpace(const QString & /*spaceId*/,
+                           std::function<void(BackendResult<Unit>)> cb) {
+        cb(BackendResult<Unit>::ok(Unit{}));
+    }
+    virtual void respondToMembershipRequest(const QString & /*requestId*/,
+                                            const QString & /*event*/,
+                                            std::function<void(BackendResult<Unit>)> cb) {
+        cb(BackendResult<Unit>::ok(Unit{}));
+    }
+    virtual void pinSpace(const QString & /*spaceId*/,
+                          bool /*pinned*/,
+                          std::function<void(BackendResult<Unit>)> cb) {
+        cb(BackendResult<Unit>::ok(Unit{}));
+    }
+    virtual void recordRecentWorkItemJson(const QString & /*itemJson*/,
+                                          std::function<void(BackendResult<Unit>)> cb) {
+        cb(BackendResult<Unit>::ok(Unit{}));
+    }
+    virtual void listContinueWorkingJson(int /*limit*/,
+                                         std::function<void(BackendResult<QString>)> cb) {
+        cb(BackendResult<QString>::ok(QStringLiteral("[]")));
+    }
+    virtual void getSpaceLensStateJson(const QString & /*spaceId*/,
+                                       std::function<void(BackendResult<QString>)> cb) {
+        cb(BackendResult<QString>::ok(QStringLiteral("null")));
+    }
+    virtual void setSpaceLensStateJson(const QString & /*stateJson*/,
+                                       std::function<void(BackendResult<Unit>)> cb) {
+        cb(BackendResult<Unit>::ok(Unit{}));
+    }
+    virtual void openWopiDocument(const QString & /*documentId*/,
+                                  std::function<void(BackendResult<WopiDocumentSessionDto>)> cb) {
+        cb(BackendResult<WopiDocumentSessionDto>::err(
+            BackendError{ErrorKind::Unavailable, QStringLiteral("office documents unavailable"), 0}));
+    }
+    virtual void seedActivityStillOpenItemForDemo() {}
+
 signals:
     void syncStatusChanged(SyncStatusDto status);
     void roomsUpdated(const QVector<RoomSummaryDto> &rooms);

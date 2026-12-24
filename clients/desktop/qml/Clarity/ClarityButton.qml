@@ -24,7 +24,9 @@ AbstractButton {
     Accessible.name: accessibleLabel.length > 0 ? accessibleLabel : text
 
     readonly property color fillColor: !enabled
-        ? ((variant === "icon" || variant === "ghost" || variant === "link") ? "transparent" : ClarityTokens.surfaceRaised)
+        ? ((variant === "icon" || variant === "ghost" || variant === "link")
+            ? "transparent"
+            : (variant === "primary" ? ClarityTokens.surfaceCanvas : ClarityTokens.surfaceRaised))
         : (variant === "primary"
             ? (down ? Qt.darker(ClarityTokens.accent, 1.12) : (hovered ? Qt.darker(ClarityTokens.accent, 1.05) : ClarityTokens.accent))
             : (variant === "danger"
@@ -48,7 +50,7 @@ AbstractButton {
     background: Rectangle {
         radius: root.cornerRadius
         color: root.fillColor
-        border.width: root.activeFocus ? 2 : (root.variant === "secondary" ? Clarity.hairline(Screen.devicePixelRatio) : 0)
+        border.width: root.activeFocus ? 2 : ((root.variant === "secondary" || (!root.enabled && root.variant === "primary")) ? Clarity.hairline(Screen.devicePixelRatio) : 0)
         border.color: root.activeFocus ? ClarityTokens.accent : ClarityTokens.separator
 
         Behavior on color {
@@ -80,6 +82,7 @@ AbstractButton {
             Text {
                 visible: root.text.length > 0
                 anchors.verticalCenter: parent.verticalCenter
+                textFormat: Text.PlainText
                 text: root.text
                 color: root.labelColor
                 font.family: root.isEmoji ? "Noto Color Emoji" : Qt.application.font.family

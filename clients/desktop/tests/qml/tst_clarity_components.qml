@@ -1660,11 +1660,99 @@ Item {
                     isSpaceUpdate: true
                 }
                 const hintBox = findChild(detail, "activityDetailContextHint")
+                const actorNameTxt = findChild(detail, "activityDetailActorName")
+                const openSpaceBtn = findChild(detail, "activityDetailOpenSpaceBtn")
+                const acceptBtn = findChild(detail, "activityDetailAcceptInviteBtn")
+                verify(actorNameTxt !== null && openSpaceBtn !== null && acceptBtn !== null)
+                compare(actorNameTxt.textFormat, Text.PlainText)
                 compare(kindBadge.text, ClarityStrings.feedKindSpace)
                 compare(primaryBtn.text, ClarityStrings.feedOpenInBrowserAction)
                 compare(browserBtn.visible, false)
                 compare(hintBox.visible, true)
+                compare(openSpaceBtn.visible, false)
                 compare(toggleBtn.text, ClarityStrings.feedMarkUnread)
+
+                // 4b. ui-qa-qt-r2 #6: Space update WITH targetSpaceId shows "Open in Space" CTA and hides stale web-only hint!
+                mockActivity.selectedNotification = {
+                    notificationId: "notif-4",
+                    category: "Space",
+                    kind: "SPACE_POST",
+                    title: "Pilot location proposals published",
+                    body: "3 responses submitted.",
+                    actorName: "Noah Kim",
+                    actorAvatarMxc: "",
+                    actorAvatarMonogram: "NK",
+                    actorAvatarColorIndex: 3,
+                    isRead: true,
+                    timestampText: "Yesterday",
+                    fullTimestampText: "Yesterday · 11:00",
+                    effectiveUrl: "https://alkem.io/coastal/posts/pilot-location-proposals",
+                    targetType: "browser",
+                    targetSpaceId: "space-coastal",
+                    targetPostId: "post-coastal-callout",
+                    hasDocumentTarget: false,
+                    isInvitation: false,
+                    isActionableSpaceInvitation: false,
+                    isMention: false,
+                    isSpaceUpdate: true
+                }
+                compare(openSpaceBtn.visible, true)
+                compare(hintBox.visible, false)
+                compare(primaryBtn.visible, true)
+                compare(primaryBtn.variant, "secondary")
+
+                // 4c. Opus R3 #1: Exact invitee allowlist (read & unread invitation_received actionable;
+                //     organization_invited_to_space & admin response notices NOT actionable!)
+                mockActivity.selectedNotificationId = "notif-inv-read"
+                mockActivity.selectedNotification = {
+                    notificationId: "notif-inv-read",
+                    category: "Invitation",
+                    kind: "invitation_received",
+                    title: "Reviewer invitation",
+                    body: "Join Harbor Pilot",
+                    actorName: "Maya Lin",
+                    actorAvatarMxc: "",
+                    actorAvatarMonogram: "ML",
+                    actorAvatarColorIndex: 1,
+                    isRead: true,
+                    timestampText: "14h ago",
+                    fullTimestampText: "Yesterday · 19:00",
+                    effectiveUrl: "https://alkem.io/coastal/harbor-pilot/invitations",
+                    targetType: "browser",
+                    targetSpaceId: "space-coastal-harbor",
+                    targetRequestId: "req-harbor-still-open",
+                    requestAvailableEvents: ["ACCEPT", "REJECT"],
+                    isInvitation: true,
+                    isActionableSpaceInvitation: true,
+                    isMention: false,
+                    isSpaceUpdate: false
+                }
+                compare(acceptBtn.visible, true)
+
+                mockActivity.selectedNotificationId = "notif-org-welcome"
+                mockActivity.selectedNotification = {
+                    notificationId: "notif-org-welcome",
+                    category: "Space",
+                    kind: "organization_invited_to_space",
+                    title: "Welcome to Coastal Lab",
+                    body: "Already accepted.",
+                    actorName: "Alkemio",
+                    actorAvatarMxc: "",
+                    actorAvatarMonogram: "AL",
+                    actorAvatarColorIndex: 0,
+                    isRead: false,
+                    timestampText: "5m ago",
+                    fullTimestampText: "Today · 14:25",
+                    effectiveUrl: "https://alkem.io/coastal",
+                    targetType: "browser",
+                    targetSpaceId: "space-coastal",
+                    targetRequestId: "req-already-accepted",
+                    isInvitation: false,
+                    isActionableSpaceInvitation: false,
+                    isMention: false,
+                    isSpaceUpdate: true
+                }
+                compare(acceptBtn.visible, false)
 
                 // 5. Chat notification target shows Open Chat primary CTA
                 mockActivity.selectedNotificationId = "notif-chat"
@@ -2047,6 +2135,348 @@ Item {
             } finally {
                 win.destroy()
                 mockBoardCtrl.destroy()
+            }
+        }
+
+        function test_wp_m7_spaces_poll_submit_review_activity_briefing_and_wopi_window() {
+            // 1. SpaceWorkCanvas: Poll enforces min_choices/max_choices + explicit Submit (NEVER auto-votes) + PlainText!
+            const mockSpaceCtrl = Qt.createQmlObject(`
+                import QtQuick 6.8
+                QtObject {
+                    property string activeSpaceLensId: "space-coastal"
+                    property string spaceScope: "all"
+                    property string activeSpaceStageId: ""
+                    property bool spaceReviewMode: false
+                    property bool spaceDiscussionVisible: false
+                    property bool hasReturnTarget: false
+                    property var returnTarget: ({})
+                    property var continueWorkingItems: []
+                    property var activePostResponses: []
+                    property int activeResponseIndex: -1
+                    property var activeResponseDetail: ({})
+                    property string spaceUpdatesRoomId: ""
+                    property var spaceUpdatesTimeline: null
+                    property int submitCount: 0
+                    property var lastSubmittedOptions: []
+                    property string lastQuotedText: ""
+                    property string lastOpenedDocId: ""
+                    property var activePostDetail: ({
+                        id: "post-poll-1",
+                        title: "<img src='https://evil.example/x.png'> Choose a pilot location",
+                        tagline: "Pick up to two districts.",
+                        description: "Click Submit to record your vote.",
+                        content_kind: "poll",
+                        response_count: 3,
+                        author: { display_name: "<b>Maya Lin</b>", avatar_monogram: "ML", avatar_color_index: 1 },
+                        room: { id: "room-poll-comments", kind: "comments", message_count: 3 },
+                        poll: {
+                            question: "Which districts?",
+                            status: "open",
+                            allows_multiple: true,
+                            min_choices: 1,
+                            max_choices: 2,
+                            total_votes: 10,
+                            my_votes: [],
+                            options: [
+                                { id: "o1", value: "Rotterdam South", votes: 5, percentage: 50, mine: false },
+                                { id: "o2", value: "Zeeland Delta", votes: 3, percentage: 30, mine: false },
+                                { id: "o3", value: "North Pier", votes: 2, percentage: 20, mine: false }
+                            ]
+                        }
+                    })
+                    signal pollVoteFinished(string postId, bool ok)
+                    signal spaceUpdatesSendFinished(bool ok)
+                    function submitPollVote(pid, opts) {
+                        submitCount += 1
+                        lastSubmittedOptions = opts
+                        pollVoteFinished(pid, true)
+                    }
+                    function enterReviewMode(pid) { spaceReviewMode = true }
+                    function quoteInSpaceDiscussion(txt, rid, title) { lastQuotedText = txt }
+                    function openSpaceDiscussion(rid, title, kind) { spaceDiscussionVisible = true }
+                    function closeSpaceDiscussion() { spaceDiscussionVisible = false }
+                    function openSpaceDocument(did, dt, title, url, rid) { lastOpenedDocId = did }
+                }
+            `, testRoot)
+            verify(mockSpaceCtrl !== null)
+
+            const canvasComp = Qt.createComponent("qrc:/qt/qml/Alkemio/App/qml/Spaces/SpaceWorkCanvas.qml")
+            compare(canvasComp.status, Component.Ready)
+            const canvas = canvasComp.createObject(testRoot, { appController: mockSpaceCtrl, width: 720, height: 640 })
+            verify(canvas !== null)
+            try {
+                waitForRendering(canvas)
+                const titleTxt = findChild(canvas, "spacePostTitleText")
+                const authorTxt = findChild(canvas, "spacePostAuthorName")
+                const submitBtn = findChild(canvas, "spacePollSubmitBtn")
+                verify(titleTxt !== null && authorTxt !== null && submitBtn !== null)
+                compare(titleTxt.textFormat, Text.PlainText)
+                compare(authorTxt.textFormat, Text.PlainText)
+
+                // Initially no option selected -> Submit disabled (min_choices = 1)
+                compare(submitBtn.enabled, false)
+                compare(mockSpaceCtrl.submitCount, 0)
+
+                // Selecting options NEVER auto-votes; enforces max_choices = 2
+                canvas.togglePollOption("o1")
+                compare(mockSpaceCtrl.submitCount, 0)
+                compare(submitBtn.enabled, true)
+                canvas.togglePollOption("o2")
+                compare(canvas.selectedPollOptionIds.length, 2)
+                canvas.togglePollOption("o3")
+                compare(canvas.selectedPollOptionIds.length, 2) // capped at max_choices = 2!
+
+                // Explicit Submit sends exact selected options
+                submitBtn.clicked()
+                compare(mockSpaceCtrl.submitCount, 1)
+                compare(mockSpaceCtrl.lastSubmittedOptions.length, 2)
+                compare(mockSpaceCtrl.lastSubmittedOptions[0], "o1")
+                compare(mockSpaceCtrl.lastSubmittedOptions[1], "o2")
+
+                // Quote in discussion button wires cleanly
+                const quoteBtn = findChild(canvas, "spaceQuoteInDiscussionBtn")
+                verify(quoteBtn !== null)
+                quoteBtn.clicked()
+                compare(mockSpaceCtrl.lastQuotedText, "Pick up to two districts.")
+            } finally {
+                canvas.destroy()
+                mockSpaceCtrl.destroy()
+            }
+
+            // 2. SpaceDiscussionDrawer: PlainText security + Styled Quote block + Quote prefill
+            const discModel = Qt.createQmlObject(`
+                import QtQuick 6.8
+                ListModel {
+                    ListElement {
+                        messageId: "dm-1"
+                        senderName: "<img src='x'> Maya"
+                        senderAvatarMxc: ""
+                        senderAvatarMonogram: "ML"
+                        senderAvatarColorIndex: 1
+                        isSelf: false
+                        timeText: "14:20"
+                        bodyPlain: "> \\"€40k pilot cap\\"\\n\\n<img src='https://evil.example/p.png'> Check D14"
+                        displayBodyPlain: "> \\"€40k pilot cap\\"\\n\\n<img src='https://evil.example/p.png'> Check D14"
+                        mediaFilename: ""
+                        mediaFriendlyLabel: ""
+                    }
+                }
+            `, testRoot)
+            const discComp = Qt.createComponent("qrc:/qt/qml/Alkemio/App/qml/Spaces/SpaceDiscussionDrawer.qml")
+            compare(discComp.status, Component.Ready)
+            const disc = discComp.createObject(testRoot, {
+                drawerTitle: "<b>Budget</b>",
+                timelineModel: discModel,
+                highlightedMessageId: "dm-1",
+                roomId: "room-doc-1",
+                width: 340,
+                height: 440
+            })
+            verify(disc !== null)
+            try {
+                waitForRendering(disc)
+                tryVerify(() => findChild(disc, "spaceDiscussionBodyText") !== null, 1000)
+                const dTitle = findChild(disc, "spaceDiscussionTitleText")
+                const dSender = findChild(disc, "spaceDiscussionSenderText")
+                const dQuoteCard = findChild(disc, "spaceDiscussionQuoteCard")
+                const dQuoteTxt = findChild(disc, "spaceDiscussionQuoteText")
+                const dBody = findChild(disc, "spaceDiscussionBodyText")
+                const dInput = findChild(disc, "spaceDiscussionInput")
+                verify(dTitle !== null && dSender !== null && dQuoteCard !== null &&
+                       dQuoteTxt !== null && dBody !== null && dInput !== null)
+                compare(dTitle.textFormat, Text.PlainText)
+                compare(dSender.textFormat, Text.PlainText)
+                compare(dQuoteCard.visible, true)
+                compare(dQuoteTxt.textFormat, Text.PlainText)
+                compare(dQuoteTxt.text, "€40k pilot cap")
+                compare(dBody.textFormat, Text.PlainText)
+                compare(dBody.text, "<img src='https://evil.example/p.png'> Check D14")
+                disc.applyQuotePrefill("> €40k pilot cap\n\n")
+                compare(dInput.text, "> €40k pilot cap\n\n")
+            } finally {
+                disc.destroy()
+                discModel.destroy()
+            }
+
+            // 3. WopiDocumentWindow: View-only badge hidden on load error, Open-in-browser hidden when !hasWebUrl
+            const mockWopi = Qt.createQmlObject(`
+                import QtQuick 6.8
+                QtObject {
+                    property string documentId: "doc-office-readonly"
+                    property string docType: "office_sheet"
+                    property string title: "<img src='x'> Q3 Pilot Budget"
+                    property string editorUrl: "https://office.alkem.io/browser/dist/cool.html"
+                    property string verifiedHost: "office.alkem.io"
+                    property string webUrl: "https://alkem.io/coastal/documents/q3-pilot-budget"
+                    property bool hasWebUrl: true
+                    property bool canEdit: false
+                    property string editDeniedReason: "You have view-only access."
+                    property bool loading: false
+                    property string errorText: ""
+                    property bool hasDiscussion: true
+                    property bool discussionVisible: false
+                    property string discussionRoomId: "room-doc-office-budget"
+                    property var discussionTimeline: null
+                    property int reloadCalls: 0
+                    property int closeCalls: 0
+                    signal discussionSendFinished(bool ok)
+                    function reloadSession() { reloadCalls += 1 }
+                    function openInBrowser() {}
+                    function toggleDiscussion() { discussionVisible = !discussionVisible }
+                    function sendDiscussionMessage(t) { discussionSendFinished(true) }
+                    function closeSession() { closeCalls += 1 }
+                }
+            `, testRoot)
+            const wopiComp = Qt.createComponent("qrc:/qt/qml/Alkemio/App/qml/Documents/WopiDocumentWindow.qml")
+            compare(wopiComp.status, Component.Ready)
+            const wopiWin = wopiComp.createObject(testRoot, {
+                appController: mockApp,
+                docController: mockWopi,
+                documentId: "doc-office-readonly"
+            })
+            verify(wopiWin !== null)
+            try {
+                const wTitle = findChild(wopiWin.contentItem, "wopiWindowTitleText")
+                const wViewOnly = findChild(wopiWin.contentItem, "wopiViewOnlyBadge")
+                const wHost = findChild(wopiWin.contentItem, "wopiVerifiedHostBadge")
+                const wOpenBrowser = findChild(wopiWin.contentItem, "wopiOpenBrowserBtn")
+                const wReload = findChild(wopiWin.contentItem, "wopiReloadBtn")
+                const wDiscToggle = findChild(wopiWin.contentItem, "wopiDiscussionToggleBtn")
+                const wDiscDrawer = findChild(wopiWin.contentItem, "wopiDiscussionDrawer")
+                verify(wTitle !== null && wViewOnly !== null && wHost !== null && wOpenBrowser !== null &&
+                       wReload !== null && wDiscToggle !== null && wDiscDrawer !== null)
+
+                compare(wTitle.textFormat, Text.PlainText)
+                compare(wViewOnly.visible, true)
+                compare(wOpenBrowser.visible, true)
+                compare(wHost.visible, true)
+                compare(wDiscDrawer.visible, false)
+
+                // Opus R3 polish #10: Keep View-only badge visible during background refresh error when editorUrl
+                // is already loaded; hide View-only badge ONLY when no live session is loaded (!editorUrl)!
+                mockWopi.errorText = "Network offline"
+                compare(wViewOnly.visible, true)
+                mockWopi.editorUrl = ""
+                compare(wViewOnly.visible, false)
+                mockWopi.editorUrl = "https://office.alkem.io/browser/dist/cool.html"
+                mockWopi.errorText = ""
+                compare(wViewOnly.visible, true)
+                mockWopi.hasWebUrl = false
+                compare(wOpenBrowser.visible, false)
+
+                wReload.clicked()
+                compare(mockWopi.reloadCalls, 1)
+
+                wDiscToggle.clicked()
+                compare(mockWopi.discussionVisible, true)
+                compare(wDiscDrawer.visible, true)
+            } finally {
+                wopiWin.destroy()
+                mockWopi.destroy()
+            }
+
+            // 4. ui-qa-qt-r2 #7: Inline Activity poll hint formats min/max cleanly (NEVER "Choose 1–1"!)
+            const pollFeedMock = Qt.createQmlObject(`
+                import QtQuick 6.8
+                QtObject {
+                    property string selectedNotificationId: ""
+                    property var notifications: ListModel {
+                        property string filter: "all"
+                        property int unreadCount: 0
+                        property bool loading: false
+                        property bool loadFailed: false
+                        property bool hasNextPage: false
+                        property var briefingEntries: [{ entryType: "caught_up_divider" }]
+                    }
+                    property var activityOpenPolls: [{
+                        id: "post-poll-1",
+                        title: "Single-choice poll",
+                        space_title: "Coastal Lab",
+                        poll: {
+                            question: "Single-choice poll",
+                            status: "open",
+                            allows_multiple: false,
+                            min_choices: 1,
+                            max_choices: 1,
+                            my_votes: [],
+                            options: [
+                                { id: "o1", value: "Option A" },
+                                { id: "o2", value: "Option B" }
+                            ]
+                        }
+                    }]
+                    function selectNotification(id) {}
+                    function markAllNotificationsRead() {}
+                    function refreshNotificationsFeed(a) {}
+                    function submitPollVote(pid, ids) {}
+                }
+            `, testRoot)
+            const feedComp = Qt.createComponent("qrc:/qt/qml/Alkemio/App/qml/Notifications/NotificationsFeedPane.qml")
+            compare(feedComp.status, Component.Ready)
+            const feedPane = feedComp.createObject(testRoot, { appController: pollFeedMock, width: 340, height: 480 })
+            verify(feedPane !== null)
+            try {
+                waitForRendering(feedPane)
+                const pollHint = findChild(feedPane, "activityInlinePollHint")
+                verify(pollHint !== null)
+                compare(pollHint.text, "Choose 1")
+                pollFeedMock.activityOpenPolls = [{
+                    id: "post-poll-1",
+                    title: "Range poll",
+                    space_title: "Coastal Lab",
+                    poll: {
+                        question: "Range poll",
+                        status: "open",
+                        allows_multiple: true,
+                        min_choices: 1,
+                        max_choices: 2,
+                        my_votes: [],
+                        options: [{ id: "o1", value: "A" }, { id: "o2", value: "B" }]
+                    }
+                }]
+                compare(pollHint.text, "Choose 1\u20132")
+                pollFeedMock.activityOpenPolls = [{
+                    id: "post-poll-1",
+                    title: "Min-only poll",
+                    space_title: "Coastal Lab",
+                    poll: {
+                        question: "Min-only poll",
+                        status: "open",
+                        allows_multiple: true,
+                        min_choices: 2,
+                        max_choices: 0,
+                        my_votes: [],
+                        options: [{ id: "o1", value: "A" }, { id: "o2", value: "B" }]
+                    }
+                }]
+                compare(pollHint.text, "Choose at least 2")
+            } finally {
+                feedPane.destroy()
+                pollFeedMock.destroy()
+            }
+
+            // 5. Opus R3 #4: ClarityPill emoji Text enforces Text.PlainText
+            const pill = Qt.createQmlObject(`
+                import QtQuick 6.8
+                import Alkemio.Clarity
+                ClarityPill { emoji: "<b>!</b>"; text: "Test" }
+            `, testRoot)
+            verify(pill !== null)
+            try {
+                let checkedEmojiPlainText = false
+                const findTextNodes = (item) => {
+                    if (!item) return
+                    if (item.text === "<b>!</b>") {
+                        compare(item.textFormat, Text.PlainText)
+                        checkedEmojiPlainText = true
+                    }
+                    const kids = item.children || []
+                    for (let i = 0; i < kids.length; ++i) findTextNodes(kids[i])
+                }
+                findTextNodes(pill.contentItem)
+                compare(checkedEmojiPlainText, true)
+            } finally {
+                pill.destroy()
             }
         }
     }

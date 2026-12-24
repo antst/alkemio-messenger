@@ -27,13 +27,33 @@ Rectangle {
             const t = appController.notificationTargetType(notificationId)
             if (t === "memo") return ClarityIcons.docMemo
             if (t === "whiteboard") return ClarityIcons.docWhiteboard
+            if (t === "office_sheet") return ClarityIcons.docOfficeSheet
+            if (t === "office_slides") return ClarityIcons.docOfficeSlides
+            if (t === "office_drawing") return ClarityIcons.docOfficeDrawing
+            if (t === "office_text") return ClarityIcons.docOfficeText
             if (t === "chat") return ClarityIcons.navChats
             if (t === "browser") return ClarityIcons.messageExternalLink
             return ""
         }
-        if (hasDoc) return docKind === "whiteboard" ? ClarityIcons.docWhiteboard : ClarityIcons.docMemo
+        if (hasDoc) {
+            if (docKind === "whiteboard") return ClarityIcons.docWhiteboard
+            if (docKind === "office_sheet") return ClarityIcons.docOfficeSheet
+            if (docKind === "office_slides") return ClarityIcons.docOfficeSlides
+            if (docKind === "office_drawing") return ClarityIcons.docOfficeDrawing
+            if (docKind === "office_text") return ClarityIcons.docOfficeText
+            return ClarityIcons.docMemo
+        }
         return browserUrl && browserUrl.length > 0 ? ClarityIcons.messageExternalLink : ""
     }
+
+    function sectionLabelForBucket(bucket) {
+        if (bucket === "needs_you") return ClarityStrings.activityNeedsYou
+        if (bucket === "moved") return ClarityStrings.activityMoved
+        if (bucket === "still_open") return ClarityStrings.activityStillOpen
+        return ClarityStrings.activityEarlier
+    }
+
+    readonly property bool hasBriefingModel: Boolean(feedModel && feedModel.briefingEntries !== undefined)
 
     onSelectedNotificationIdChanged: {
         if (!selectedNotificationId || !feedModel) return
@@ -65,7 +85,8 @@ Rectangle {
 
                 Text {
                     Layout.fillWidth: true
-                    text: ClarityStrings.feedTitle
+                    textFormat: Text.PlainText
+                    text: ClarityStrings.navActivity
                     color: ClarityTokens.textPrimary
                     font.pixelSize: ClarityTokens.fontSize_title
                     font.weight: ClarityTokens.fontWeight_title
@@ -180,14 +201,515 @@ Rectangle {
             }
         }
 
-        // Scrollable Compact Activity List
+        // Scrollable Compact Activity List (Actionable Finite Briefing when `briefingEntries` is present)
         Item {
             Layout.fillWidth: true
             Layout.fillHeight: true
 
             ListView {
+                id: briefingListView
+                objectName: "activityBriefingList"
+                visible: root.hasBriefingModel
+                anchors.fill: parent
+                clip: true
+                topMargin: ClarityTokens.space_s8
+                bottomMargin: ClarityTokens.space_s16
+                spacing: ClarityTokens.space_s4
+                model: root.hasBriefingModel ? root.feedModel.briefingEntries : []
+                boundsBehavior: Flickable.StopAtBounds
+
+                ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
+
+                // Inline Open Poll card in Activity Needs You (inline select + explicit Submit!)
+                header: Item {
+                    id: inlinePollHeader
+                    readonly property var openPolls: (root.appController && root.appController.activityOpenPolls)
+                                                     ? root.appController.activityOpenPolls : []
+                    readonly property var firstPollPost: openPolls.length > 0 ? openPolls[0] : null
+                    readonly property var pollObj: (firstPollPost && firstPollPost.poll) ? firstPollPost.poll : null
+                    readonly property string pollPostId: (firstPollPost && firstPollPost.id) ? String(firstPollPost.id) : ""
+                    readonly property bool showInlinePoll:
+                        Boolean(pollObj && pollObj.status === "open" &&
+                                (!root.feedModel || root.feedModel.filter === "all" || root.feedModel.filter === "unread"))
+                    property var selectedIds: []
+                    property bool submitting: false
+
+                    function toggleOption(oid) {
+                        if (!pollObj || pollObj.status === "closed") return
+                        const idStr = String(oid)
+                        const allowsMulti = Boolean(pollObj.allows_multiple)
+                        const maxC = (pollObj.max_choices !== undefined && Number(pollObj.max_choices) > 0)
+                                     ? Number(pollObj.max_choices) : (allowsMulti ? 999 : 1)
+                        const next = selectedIds.slice()
+                        const idx = next.indexOf(idStr)
+                        if (idx >= 0) {
+                            next.splice(idx, 1)
+                            selectedIds = next
+                            return
+                        }
+                        if (!allowsMulti || maxC === 1) {
+                            selectedIds = [idStr]
+                            return
+                        }
+                        if (next.length >= maxC) return
+                        next.push(idStr)
+                        selectedIds = next
+                    }
+
+                    readonly property bool canSubmit: {
+                        if (!pollObj || pollObj.status === "closed" || submitting) return false
+                        const minC = (pollObj.min_choices !== undefined && Number(pollObj.min_choices) > 0) ? Number(pollObj.min_choices) : 1
+                        const allowsMulti = Boolean(pollObj.allows_multiple)
+                        const maxC = (pollObj.max_choices !== undefined && Number(pollObj.max_choices) > 0)
+                                     ? Number(pollObj.max_choices) : (allowsMulti ? 999 : 1)
+                        const effMax = allowsMulti ? maxC : 1
+                        return selectedIds.length >= minC && selectedIds.length <= effMax
+                    }
+
+                    readonly property string pollChoicesHint: {
+                        if (!pollObj || pollObj.status === "closed") return ""
+                        const minC = (pollObj.min_choices !== undefined && Number(pollObj.min_choices) > 0) ? Number(pollObj.min_choices) : 1
+                        const allowsMulti = Boolean(pollObj.allows_multiple)
+                        const maxC = (pollObj.max_choices !== undefined && Number(pollObj.max_choices) > 0)
+                                     ? Number(pollObj.max_choices) : (allowsMulti ? 0 : 1)
+                        if (!allowsMulti || maxC === 1) return qsTr("Choose 1")
+                        if (maxC > minC) return qsTr("Choose %1–%2").arg(minC).arg(maxC)
+                        if (maxC === minC) return qsTr("Choose %1").arg(minC)
+                        return qsTr("Choose at least %1").arg(minC)
+                    }
+
+                    Connections {
+                        target: root.appController
+                        ignoreUnknownSignals: true
+                        function onPollVoteFinished(pid, ok) {
+                            if (pid === inlinePollHeader.pollPostId) {
+                                inlinePollHeader.submitting = false
+                            }
+                        }
+                    }
+
+                    width: ListView.view ? ListView.view.width : 300
+                    height: showInlinePoll ? (inlinePollBox.implicitHeight + ClarityTokens.space_s12) : 0
+                    visible: showInlinePoll
+
+                    Rectangle {
+                        id: inlinePollBox
+                        objectName: "activityInlinePollCard"
+                        x: ClarityTokens.space_s8
+                        width: Math.max(0, parent.width - ClarityTokens.space_s16)
+                        implicitHeight: inlinePollCol.implicitHeight + ClarityTokens.space_s20
+                        radius: ClarityTokens.radius_r10
+                        color: ClarityTokens.surfaceRaised
+                        border.width: Clarity.hairline(Screen.devicePixelRatio)
+                        border.color: ClarityTokens.separator
+
+                        ColumnLayout {
+                            id: inlinePollCol
+                            anchors.left: parent.left
+                            anchors.right: parent.right
+                            anchors.top: parent.top
+                            anchors.margins: ClarityTokens.space_s12
+                            spacing: ClarityTokens.space_s8
+
+                            RowLayout {
+                                Layout.fillWidth: true
+                                spacing: ClarityTokens.space_s4
+
+                                ClarityIcon {
+                                    iconUrl: ClarityIcons.spacesPoll
+                                    size: 13
+                                    color: ClarityTokens.accent
+                                }
+
+                                Text {
+                                    Layout.fillWidth: true
+                                    textFormat: Text.PlainText
+                                    text: (inlinePollHeader.firstPollPost && inlinePollHeader.firstPollPost.space_title)
+                                          ? (ClarityStrings.activityNeedsYou + " · " + String(inlinePollHeader.firstPollPost.space_title))
+                                          : ClarityStrings.activityNeedsYou
+                                    color: ClarityTokens.accent
+                                    font.pixelSize: ClarityTokens.fontSize_caption
+                                    font.weight: Font.DemiBold
+                                    elide: Text.ElideRight
+                                }
+                            }
+
+                            Text {
+                                Layout.fillWidth: true
+                                textFormat: Text.PlainText
+                                text: (inlinePollHeader.firstPollPost && inlinePollHeader.firstPollPost.title)
+                                      ? String(inlinePollHeader.firstPollPost.title) : ""
+                                color: ClarityTokens.textPrimary
+                                font.pixelSize: ClarityTokens.fontSize_secondary
+                                font.weight: Font.DemiBold
+                                wrapMode: Text.Wrap
+                            }
+
+                            Repeater {
+                                model: (inlinePollHeader.pollObj && inlinePollHeader.pollObj.options)
+                                       ? inlinePollHeader.pollObj.options : []
+
+                                Rectangle {
+                                    required property var modelData
+                                    readonly property string oid: modelData.id ? String(modelData.id) : ""
+                                    readonly property bool chosen: inlinePollHeader.selectedIds.indexOf(oid) >= 0
+
+                                    objectName: "activityInlinePollOpt_" + oid
+                                    Layout.fillWidth: true
+                                    implicitHeight: 30
+                                    radius: ClarityTokens.radius_r6
+                                    color: chosen ? ClarityTokens.surfaceSelected : ClarityTokens.surfaceCanvas
+                                    border.width: chosen ? 1.5 : Clarity.hairline(Screen.devicePixelRatio)
+                                    border.color: chosen ? ClarityTokens.accent : ClarityTokens.separator
+
+                                    RowLayout {
+                                        anchors.fill: parent
+                                        anchors.leftMargin: ClarityTokens.space_s8
+                                        anchors.rightMargin: ClarityTokens.space_s8
+                                        spacing: ClarityTokens.space_s8
+
+                                        Rectangle {
+                                            width: 14
+                                            height: 14
+                                            radius: (inlinePollHeader.pollObj && inlinePollHeader.pollObj.allows_multiple) ? 3 : 7
+                                            color: chosen ? ClarityTokens.accent : "transparent"
+                                            border.width: 1.5
+                                            border.color: chosen ? ClarityTokens.accent : ClarityTokens.textTertiary
+
+                                            ClarityIcon {
+                                                visible: chosen
+                                                anchors.centerIn: parent
+                                                iconUrl: ClarityIcons.actionCheck
+                                                size: 9
+                                                color: ClarityTokens.textOnAccent
+                                            }
+                                        }
+
+                                        Text {
+                                            Layout.fillWidth: true
+                                            textFormat: Text.PlainText
+                                            text: modelData.value ? String(modelData.value) : ""
+                                            color: ClarityTokens.textPrimary
+                                            font.pixelSize: ClarityTokens.fontSize_caption
+                                            elide: Text.ElideRight
+                                        }
+                                    }
+
+                                    MouseArea {
+                                        anchors.fill: parent
+                                        cursorShape: Qt.PointingHandCursor
+                                        onClicked: inlinePollHeader.toggleOption(oid)
+                                    }
+                                }
+                            }
+
+                            RowLayout {
+                                Layout.fillWidth: true
+                                spacing: ClarityTokens.space_s8
+
+                                Text {
+                                    objectName: "activityInlinePollHint"
+                                    Layout.fillWidth: true
+                                    textFormat: Text.PlainText
+                                    text: (inlinePollHeader.pollObj && inlinePollHeader.pollObj.my_votes && inlinePollHeader.pollObj.my_votes.length > 0)
+                                          ? ClarityStrings.spacesPollVoted
+                                          : inlinePollHeader.pollChoicesHint
+                                    color: ClarityTokens.textSecondary
+                                    font.pixelSize: ClarityTokens.fontSize_caption
+                                }
+
+                                ClarityButton {
+                                    objectName: "activityInlinePollSubmitBtn"
+                                    variant: "primary"
+                                    implicitHeight: 28
+                                    enabled: inlinePollHeader.canSubmit
+                                    text: ClarityStrings.spacesPollSubmit
+                                    onClicked: if (root.appController && inlinePollHeader.canSubmit) {
+                                        inlinePollHeader.submitting = true
+                                        root.appController.submitPollVote(inlinePollHeader.pollPostId, inlinePollHeader.selectedIds)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                delegate: Item {
+                    id: briefDelegate
+                    required property var modelData
+                    readonly property string entryType: modelData && modelData.entryType ? String(modelData.entryType) : "item"
+                    readonly property string nid: modelData && modelData.notificationId ? String(modelData.notificationId) : ""
+                    readonly property bool isSelected: entryType === "item" && root.selectedNotificationId === nid
+                    readonly property bool isRead: Boolean(modelData && modelData.isRead)
+                    readonly property string reqId: modelData && modelData.targetRequestId ? String(modelData.targetRequestId) : ""
+                    readonly property string targetSpaceId: modelData && modelData.targetSpaceId ? String(modelData.targetSpaceId) : ""
+                    readonly property bool isSpaceInvitation: {
+                        if (!modelData) return false
+                        if (modelData.isActionableSpaceInvitation !== undefined) {
+                            return Boolean(modelData.isActionableSpaceInvitation)
+                        }
+                        if (reqId.length === 0 || targetSpaceId.length === 0) return false
+                        const kindLower = modelData.kind ? String(modelData.kind).toLowerCase() : ""
+                        return kindLower === "invitation_received" || kindLower === "vc_invited"
+                    }
+                    readonly property var reqEvents: (modelData && modelData.requestAvailableEvents) ? modelData.requestAvailableEvents : []
+                    readonly property string acceptVerb: {
+                        for (let i = 0; i < reqEvents.length; ++i) {
+                            const ev = String(reqEvents[i])
+                            if (ev.toLowerCase().indexOf("accept") >= 0) return ev
+                        }
+                        return "ACCEPT"
+                    }
+                    readonly property string declineVerb: {
+                        for (let i = 0; i < reqEvents.length; ++i) {
+                            const ev = String(reqEvents[i])
+                            if (ev.toLowerCase().indexOf("reject") >= 0 || ev.toLowerCase().indexOf("cancel") >= 0) return ev
+                        }
+                        return "REJECT"
+                    }
+                    readonly property string trailingIcon: entryType === "item"
+                        ? root.targetGlyphIcon(nid, Boolean(modelData.hasDocumentTarget),
+                                               modelData.documentKind ? String(modelData.documentKind) : "",
+                                               modelData.browserUrl ? String(modelData.browserUrl) : "")
+                        : ""
+
+                    width: ListView.view.width
+                    height: entryType === "section"
+                            ? 28
+                            : (entryType === "caught_up_divider" ? 36 : briefCard.implicitHeight)
+
+                    // Section Header: NEEDS YOU / MOVED / STILL OPEN / EARLIER
+                    RowLayout {
+                        visible: briefDelegate.entryType === "section"
+                        anchors.fill: parent
+                        anchors.leftMargin: ClarityTokens.space_s16
+                        anchors.rightMargin: ClarityTokens.space_s16
+                        spacing: ClarityTokens.space_s8
+
+                        Text {
+                            objectName: "activitySection_" + (briefDelegate.modelData && briefDelegate.modelData.bucket ? String(briefDelegate.modelData.bucket) : "")
+                            textFormat: Text.PlainText
+                            text: root.sectionLabelForBucket(briefDelegate.modelData && briefDelegate.modelData.bucket ? String(briefDelegate.modelData.bucket) : "").toUpperCase()
+                            color: (briefDelegate.modelData && briefDelegate.modelData.bucket === "needs_you")
+                                   ? ClarityTokens.accent : ClarityTokens.textSecondary
+                            font.pixelSize: ClarityTokens.fontSize_caption
+                            font.weight: Font.DemiBold
+                            font.letterSpacing: 0.6
+                        }
+
+                        Text {
+                            textFormat: Text.PlainText
+                            text: briefDelegate.modelData && briefDelegate.modelData.count !== undefined
+                                  ? String(briefDelegate.modelData.count) : ""
+                            color: ClarityTokens.textTertiary
+                            font.pixelSize: ClarityTokens.fontSize_caption
+                        }
+
+                        Item { Layout.fillWidth: true }
+                    }
+
+                    // Finite Terminator: `✓ That's everything`
+                    RowLayout {
+                        visible: briefDelegate.entryType === "caught_up_divider"
+                        objectName: "activityCaughtUpDivider"
+                        anchors.fill: parent
+                        anchors.leftMargin: ClarityTokens.space_s16
+                        anchors.rightMargin: ClarityTokens.space_s16
+                        spacing: ClarityTokens.space_s8
+
+                        Rectangle {
+                            Layout.fillWidth: true
+                            Layout.preferredHeight: Clarity.hairline(Screen.devicePixelRatio)
+                            color: ClarityTokens.separator
+                        }
+
+                        Row {
+                            spacing: ClarityTokens.space_s4
+
+                            ClarityIcon {
+                                anchors.verticalCenter: parent.verticalCenter
+                                iconUrl: ClarityIcons.actionCheck
+                                size: 12
+                                color: ClarityTokens.success
+                            }
+
+                            Text {
+                                anchors.verticalCenter: parent.verticalCenter
+                                textFormat: Text.PlainText
+                                text: ClarityStrings.activityAllCaughtUp
+                                color: ClarityTokens.textSecondary
+                                font.pixelSize: ClarityTokens.fontSize_caption
+                                font.weight: Font.Medium
+                            }
+                        }
+
+                        Rectangle {
+                            Layout.fillWidth: true
+                            Layout.preferredHeight: Clarity.hairline(Screen.devicePixelRatio)
+                            color: ClarityTokens.separator
+                        }
+                    }
+
+                    // Actionable Briefing Card
+                    Rectangle {
+                        id: briefCard
+                        visible: briefDelegate.entryType === "item"
+                        x: ClarityTokens.space_s8
+                        width: Math.max(0, parent.width - ClarityTokens.space_s16)
+                        implicitHeight: briefCol.implicitHeight + ClarityTokens.space_s16
+                        radius: ClarityTokens.radius_r10
+                        color: briefDelegate.isSelected
+                               ? ClarityTokens.surfaceSelected
+                               : (briefHover.hovered ? ClarityTokens.surfaceHover : "transparent")
+
+                        HoverHandler { id: briefHover }
+
+                        MouseArea {
+                            anchors.fill: parent
+                            cursorShape: Qt.PointingHandCursor
+                            onClicked: if (root.appController && briefDelegate.nid.length > 0) {
+                                root.appController.selectNotification(briefDelegate.nid)
+                            }
+                            onDoubleClicked: {
+                                if (!root.appController || briefDelegate.nid.length === 0) return
+                                root.appController.selectNotification(briefDelegate.nid)
+                                const m = briefDelegate.modelData
+                                if (m.targetRoomId && String(m.targetRoomId).length > 0 &&
+                                    m.targetMessageId && String(m.targetMessageId).length > 0 &&
+                                    typeof root.appController.openCommentDeepLink === "function") {
+                                    root.appController.openCommentDeepLink(
+                                        String(m.targetRoomId), String(m.targetMessageId),
+                                        m.targetSpaceId ? String(m.targetSpaceId) : "",
+                                        m.targetPostId ? String(m.targetPostId) : "",
+                                        m.title ? String(m.title) : ClarityStrings.spacesComments)
+                                } else {
+                                    root.appController.openSelectedNotification(false)
+                                }
+                            }
+                        }
+
+                        ColumnLayout {
+                            id: briefCol
+                            anchors.left: parent.left
+                            anchors.right: parent.right
+                            anchors.top: parent.top
+                            anchors.margins: ClarityTokens.space_s8
+                            spacing: ClarityTokens.space_s8
+
+                            RowLayout {
+                                Layout.fillWidth: true
+                                spacing: ClarityTokens.space_s8
+
+                                Item {
+                                    Layout.alignment: Qt.AlignTop
+                                    Layout.preferredWidth: ClarityTokens.avatar_message
+                                    Layout.preferredHeight: ClarityTokens.avatar_message
+
+                                    ClarityAvatar {
+                                        anchors.centerIn: parent
+                                        mxcUri: (briefDelegate.modelData && briefDelegate.modelData.actorAvatarMxc) ? String(briefDelegate.modelData.actorAvatarMxc) : ""
+                                        monogram: (briefDelegate.modelData && briefDelegate.modelData.actorAvatarMonogram) ? String(briefDelegate.modelData.actorAvatarMonogram) : "AL"
+                                        colorIndex: (briefDelegate.modelData && briefDelegate.modelData.actorAvatarColorIndex !== undefined) ? briefDelegate.modelData.actorAvatarColorIndex : 0
+                                        size: ClarityTokens.avatar_message
+                                        ringColor: briefDelegate.isSelected ? ClarityTokens.surfaceSelected : ClarityTokens.surfaceSidebar
+                                    }
+
+                                    Rectangle {
+                                        visible: !briefDelegate.isRead
+                                        anchors.top: parent.top
+                                        anchors.left: parent.left
+                                        width: 8
+                                        height: 8
+                                        radius: 4
+                                        color: ClarityTokens.accent
+                                    }
+                                }
+
+                                ColumnLayout {
+                                    Layout.fillWidth: true
+                                    spacing: 2
+
+                                    RowLayout {
+                                        Layout.fillWidth: true
+                                        spacing: ClarityTokens.space_s8
+
+                                        Text {
+                                            Layout.fillWidth: true
+                                            textFormat: Text.PlainText
+                                            text: (briefDelegate.modelData && briefDelegate.modelData.category) ? String(briefDelegate.modelData.category) : ""
+                                            color: !briefDelegate.isRead ? ClarityTokens.accent : ClarityTokens.textSecondary
+                                            font.pixelSize: ClarityTokens.fontSize_caption
+                                            font.weight: !briefDelegate.isRead ? Font.DemiBold : Font.Medium
+                                            elide: Text.ElideRight
+                                        }
+
+                                        Text {
+                                            textFormat: Text.PlainText
+                                            text: (briefDelegate.modelData && briefDelegate.modelData.timestampText) ? String(briefDelegate.modelData.timestampText) : ""
+                                            color: ClarityTokens.textSecondary
+                                            font.pixelSize: ClarityTokens.fontSize_caption
+                                        }
+
+                                        ClarityIcon {
+                                            visible: briefDelegate.trailingIcon.length > 0
+                                            iconUrl: briefDelegate.trailingIcon
+                                            size: 13
+                                            color: briefDelegate.isSelected ? ClarityTokens.accent : ClarityTokens.textTertiary
+                                        }
+                                    }
+
+                                    Text {
+                                        Layout.fillWidth: true
+                                        textFormat: Text.PlainText
+                                        text: (briefDelegate.modelData && briefDelegate.modelData.title) ? String(briefDelegate.modelData.title) : ""
+                                        color: ClarityTokens.textPrimary
+                                        font.pixelSize: ClarityTokens.fontSize_bodySmall
+                                        font.weight: briefDelegate.isRead ? Font.Normal : Font.DemiBold
+                                        wrapMode: Text.Wrap
+                                        maximumLineCount: 2
+                                        elide: Text.ElideRight
+                                    }
+                                }
+                            }
+
+                            // Inline Accept / Decline actions directly on Space invitation cards (exact ACCEPT/REJECT verb)
+                            RowLayout {
+                                visible: briefDelegate.isSpaceInvitation
+                                Layout.fillWidth: true
+                                Layout.leftMargin: ClarityTokens.avatar_message + ClarityTokens.space_s8
+                                spacing: ClarityTokens.space_s8
+
+                                ClarityButton {
+                                    objectName: "briefingAcceptInviteBtn_" + briefDelegate.nid
+                                    variant: "primary"
+                                    implicitHeight: 28
+                                    text: ClarityStrings.activityAcceptInvite
+                                    onClicked: if (root.appController && typeof root.appController.respondToSpaceInvitation === "function") {
+                                        root.appController.respondToSpaceInvitation(
+                                            briefDelegate.reqId, briefDelegate.acceptVerb, briefDelegate.nid)
+                                    }
+                                }
+
+                                ClarityButton {
+                                    objectName: "briefingDeclineInviteBtn_" + briefDelegate.nid
+                                    variant: "secondary"
+                                    implicitHeight: 28
+                                    text: ClarityStrings.activityDeclineInvite
+                                    onClicked: if (root.appController && typeof root.appController.respondToSpaceInvitation === "function") {
+                                        root.appController.respondToSpaceInvitation(
+                                            briefDelegate.reqId, briefDelegate.declineVerb, briefDelegate.nid)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            ListView {
                 id: feedListView
                 objectName: "notificationsFeedList"
+                visible: !root.hasBriefingModel
                 anchors.fill: parent
                 clip: true
                 topMargin: ClarityTokens.space_s8
@@ -385,6 +907,7 @@ Rectangle {
 
                                     Text {
                                         Layout.fillWidth: true
+                                        textFormat: Text.PlainText
                                         text: notifDelegate.category.length > 0
                                               ? notifDelegate.category
                                               : notifDelegate.actorName
@@ -395,6 +918,7 @@ Rectangle {
                                     }
 
                                     Text {
+                                        textFormat: Text.PlainText
                                         text: notifDelegate.timestampText
                                         color: ClarityTokens.textSecondary
                                         font.pixelSize: ClarityTokens.fontSize_caption
@@ -412,6 +936,7 @@ Rectangle {
 
                                 Text {
                                     Layout.fillWidth: true
+                                    textFormat: Text.PlainText
                                     text: notifDelegate.title
                                     color: ClarityTokens.textPrimary
                                     font.pixelSize: ClarityTokens.fontSize_bodySmall
@@ -425,6 +950,7 @@ Rectangle {
                                 Text {
                                     visible: notifDelegate.body.length > 0
                                     Layout.fillWidth: true
+                                    textFormat: Text.PlainText
                                     text: notifDelegate.body
                                     color: ClarityTokens.textSecondary
                                     font.pixelSize: ClarityTokens.fontSize_caption
