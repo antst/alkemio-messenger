@@ -3797,15 +3797,13 @@ class AlkemioStore(
         val gw = currentClient() ?: return
         val epoch = sessionEpoch.get()
         val roomId = call.roomId
-        val activeCallId = call.callId
-        val activeJoinToken = call.joinToken
+        val attemptId = callAttemptSeq.get()
         fun isSameCall(): Boolean {
             val cur = _uiState.value.activeCall
             return sessionEpoch.get() == epoch &&
+                callAttemptSeq.get() == attemptId &&
                 cur != null &&
-                cur.roomId == roomId &&
-                cur.callId == activeCallId &&
-                cur.joinToken == activeJoinToken
+                cur.roomId == roomId
         }
         _uiState.update { it.copy(isSendingCallChatMessage = true) }
         viewModelScope.launch {
@@ -3884,9 +3882,13 @@ class AlkemioStore(
         items: List<FfiTimelineItem>,
     ) {
         val currentState = _uiState.value
-        if (currentState.activeCall?.roomId != roomId) return
+        val activeCall = currentState.activeCall
+        if (activeCall?.roomId != roomId) return
         val unreadDelta = if (!hasCallRoomTimelineBaseline) {
             hasCallRoomTimelineBaseline = true
+            if (items.isEmpty() && maxSeenCallTimestampMs == Long.MIN_VALUE) {
+                maxSeenCallTimestampMs = activeCall.startedAtMs
+            }
             0
         } else if (currentState.isCallChatVisible) {
             0

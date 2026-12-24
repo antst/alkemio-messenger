@@ -4203,4 +4203,66 @@ class AlkemioStoreTest {
         advanceUntilIdle()
         assertEquals(1, store.uiState.value.callRoomUnreadCount)
     }
+
+    @Test
+    fun inCallChatSendWhileConnectingClearsSendingStateAfterJoinCompletesAndEmptyBaselineIgnoresOlderBackfill() =
+        runTest(testDispatcher) {
+            val template = DemoFixtureFactory.timeline("room-design").first()
+            val roomTimeline = mutableListOf<FfiTimelineItem>()
+            val joinGate = CompletableDeferred<Unit>()
+            val sendGate = CompletableDeferred<Unit>()
+            val gateway = FakeGateway(restoreResult = true).apply {
+                cachedTimelineOverride = { _, _ -> roomTimeline.toList() }
+                fetchRoomHistoryOverride = { _, _ -> FfiTimelinePage(roomTimeline.toList(), null, emptyList()) }
+                joinCallGate = joinGate
+                sendTextGate = sendGate
+            }
+            val store = AlkemioStore(
+                dataDir = "/tmp/test-data",
+                secureStore = FakeSecureStore(),
+                oauthAuthorizer = FakeOAuthAuthorizer(),
+                localPrefs = InMemoryLocalPreferencesStore(),
+                clientFactory = { _, _ -> gateway },
+                ioDispatcher = testDispatcher,
+                appShutdownScope = this,
+            )
+            store.bootstrap()
+            advanceUntilIdle()
+
+            // Start call -> CONNECTING with empty cached baseline and joinCall held open
+            store.startOrJoinCall("room-design", withVideo = false)
+            runCurrent()
+            assertNull(store.uiState.value.activeCall?.joinToken)
+
+            // Backfilling older messages (timestampMs < startedAtMs) on an empty baseline must NOT inflate unread
+            roomTimeline.add(
+                template.copy(
+                    id = "msg-pre-call-history",
+                    roomId = "room-design",
+                    senderId = "demo-marcus",
+                    timestampMs = 1_000L,
+                    sendState = uniffi.alkemio_ffi.FfiSendState.SENT,
+                ),
+            )
+            gateway.listener!!.onEvent(FfiCoreEvent.TimelineUpdated("room-design"))
+            runCurrent()
+            assertEquals(0, store.uiState.value.callRoomUnreadCount)
+
+            // Send in-call chat while still CONNECTING (joinToken == null), complete joinCall mid-send,
+            // then complete sendTextMessage -> isSendingCallChatMessage MUST reset to false and clear composer!
+            store.setCallChatVisible(true)
+            store.updateCallChatComposerText("Hello while connecting")
+            store.sendCallRoomMessage()
+            runCurrent()
+            assertTrue(store.uiState.value.isSendingCallChatMessage)
+
+            joinGate.complete(Unit)
+            runCurrent()
+            assertNotNull(store.uiState.value.activeCall?.joinToken)
+
+            sendGate.complete(Unit)
+            advanceUntilIdle()
+            assertFalse(store.uiState.value.isSendingCallChatMessage)
+            assertEquals("", store.uiState.value.callChatComposerText)
+        }
 }
