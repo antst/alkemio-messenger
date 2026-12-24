@@ -518,6 +518,7 @@ public final class MessengerStore {
     public var activeSpaceMembersHasMore: Bool = false
     public var isLoadingMoreSpaceMembers: Bool = false
     public var respondedRequestIds: Set<String> = []
+    public var votedPollPostIds: Set<String> = []
 
     /// Collabora Office (`WOPI`) document sessions keyed by document UUID.
     public var wopiSessionsByDocId: [String: FfiWopiDocumentSession] = [:]
@@ -533,13 +534,26 @@ public final class MessengerStore {
     @ObservationIgnored public var onOpenWopiWindow: ((String) -> Void)?
     @ObservationIgnored public var onCloseWopiWindow: ((String) -> Void)?
 
-    /// Ref-counted `RoomInterest` lease tracker (`WP-M7-1b`: zero leaked/duplicate leases).
-    var roomInterestTracker = RoomInterestLeaseTracker()
+    /// Native `PDFKit` document viewer sessions keyed by document UUID (`WP-M7-1c`).
+    public var pdfDocumentsByDocId: [String: FfiCachedPdfDocument] = [:]
+    public var pdfErrorByDocId: [String: String] = [:]
+    public var pdfWebUrlByDocId: [String: String] = [:]
+    public var pdfLoadingDocIds: Set<String> = []
+    public var openPdfWindowIds: Set<String> = []
+    public var pdfDiscussionVisibleByDocId: [String: Bool] = [:]
+    public var pdfDiscussionMetaByDocId: [String: (roomId: String, title: String)] = [:]
+    public var pdfDiscussionsByDocId: [String: SpaceDiscussionContext] = [:]
+    public var presentedIOSPdfDocId: String?
+    @ObservationIgnored public var onOpenPdfWindow: ((String) -> Void)?
+    @ObservationIgnored public var onClosePdfWindow: ((String) -> Void)?
+
     var spaceLoadEpoch: UInt64 = 0
     var spacePostsEpoch: UInt64 = 0
     var spaceDiscussionEpoch: UInt64 = 0
     var wopiDiscussionEpochsByDocId: [String: UInt64] = [:]
     var wopiInstanceTokensByDocId: [String: UUID] = [:]
+    var pdfDiscussionEpochsByDocId: [String: UInt64] = [:]
+    var pdfInstanceTokensByDocId: [String: UUID] = [:]
     @ObservationIgnored var wopiRefreshTasksByDocId: [String: Task<Void, Never>] = [:]
     public var alkemioNotificationsError: String?
     private var alkemioNotificationsRequestEpoch: UInt64 = 0
@@ -1602,12 +1616,13 @@ public final class MessengerStore {
         for docId in openWopiIds {
             onCloseWopiWindow?(docId)
         }
-        let leasesToRelease = roomInterestTracker.takeAllForRelease()
-        if !leasesToRelease.isEmpty, let capturedClient = self.client {
+        let openPdfIds = Array(openPdfWindowIds.union(pdfDocumentsByDocId.keys))
+        for docId in openPdfIds {
+            onClosePdfWindow?(docId)
+        }
+        if let capturedClient = self.client {
             Task {
-                for leaseId in leasesToRelease {
-                    try? await capturedClient.releaseRoomInterest(leaseId: leaseId)
-                }
+                try? await capturedClient.clearAllRoomInterestSlots()
             }
         }
         resetSpacesAndWopiState()
@@ -1824,6 +1839,7 @@ public final class MessengerStore {
             }
             if spaceDiscussion?.roomId == roomId
                 || wopiDiscussionsByDocId.values.contains(where: { $0.roomId == roomId })
+                || pdfDiscussionsByDocId.values.contains(where: { $0.roomId == roomId })
             {
                 refreshSpaceDiscussionTimeline(for: roomId)
             }
@@ -1847,6 +1863,7 @@ public final class MessengerStore {
             }
             if spaceDiscussion?.roomId == roomId
                 || wopiDiscussionsByDocId.values.contains(where: { $0.roomId == roomId })
+                || pdfDiscussionsByDocId.values.contains(where: { $0.roomId == roomId })
             {
                 refreshSpaceDiscussionTimeline(for: roomId)
             }
@@ -7324,25 +7341,52 @@ public final class MessengerStore {
         return candidate
     }
 
-    /// Handles in-app Matrix mention/room links without invoking external Matrix clients (e.g. ElementX).
+    /// Handles in-app Matrix mention/room links AND Alkemio web URLs without invoking external
+    /// Matrix clients or bouncing Alkemio objects out to a browser.
     /// Returns `true` if handled in-app, `false` to fall back to the OS default handler.
     @discardableResult
     public func handleInAppURL(_ url: URL) -> Bool {
-        guard let target = Self.parseMatrixLink(url) else { return false }
-        switch target {
-        case .user(let actorId):
-            Task { await self.openActorProfile(actorId: actorId) }
-            return true
-        case .room(let roomId, let eventId):
-            let knownRoom = rooms.contains(where: { $0.id == roomId })
-                || allNonArchivedRooms.contains(where: { $0.id == roomId })
-            guard knownRoom else { return false }
-            selectRoom(roomId)
-            if let eventId {
-                jumpToMessage(id: eventId)
+        if let target = Self.parseMatrixLink(url) {
+            switch target {
+            case .user(let actorId):
+                Task { await self.openActorProfile(actorId: actorId) }
+                return true
+            case .room(let roomId, let eventId):
+                let knownRoom = rooms.contains(where: { $0.id == roomId })
+                    || allNonArchivedRooms.contains(where: { $0.id == roomId })
+                guard knownRoom else { return false }
+                selectRoom(roomId)
+                if let eventId {
+                    jumpToMessage(id: eventId)
+                }
+                return true
             }
+        }
+        if client != nil, Self.isAlkemioWebURL(url, homeserverURL: connectionConfig.homeserverURL) {
+            Task { await self.openLink(url.absoluteString) }
             return true
         }
+        return false
+    }
+
+    public static func isAlkemioWebURL(_ url: URL, homeserverURL: String) -> Bool {
+        guard let scheme = url.scheme?.lowercased(), scheme == "https" || scheme == "http",
+              let host = url.host?.lowercased(), !host.isEmpty
+        else { return false }
+        if host == "alkem.io" || host.hasSuffix(".alkem.io") {
+            return true
+        }
+        if let hsHost = URL(string: homeserverURL)?.host?.lowercased(), !hsHost.isEmpty {
+            if host == hsHost {
+                return true
+            }
+            // Match sibling subdomains sharing the same base domain (e.g. matrix.staging.alkem.io -> staging.alkem.io).
+            let strippedHs = hsHost.hasPrefix("matrix.") ? String(hsHost.dropFirst("matrix.".count)) : hsHost
+            if host == strippedHs || host.hasSuffix(".\(strippedHs)") {
+                return true
+            }
+        }
+        return false
     }
 
     private func invalidateInspectorDirectPeerProfileForRoomSwitch(to roomId: String) {
@@ -7916,15 +7960,24 @@ public final class MessengerStore {
         }
     }
 
-    /// Routes an incoming push / deep-link URL using Rust's shared `routeAlkemioPushUrl` policy.
+    /// Routes an incoming push / deep-link URL using Rust's shared `routeAlkemioPushUrl` policy,
+    /// falling through to unified `openLink` for Alkemio Spaces, Posts, and Documents.
     @discardableResult
     public func handlePushDeepLink(rawUrl: String) -> FfiPushRouteTarget {
         let target = routeAlkemioPushUrl(
             rawUrl: rawUrl,
             homeserverUrl: connectionConfig.homeserverURL
         )
-        if case .openChat(let roomUuid) = target {
+        switch target {
+        case .openChat(let roomUuid):
+            selectNavSection(.chats)
             selectRoom(roomUuid)
+        case .openExternalUrl(let url):
+            if client != nil {
+                Task { await self.openLink(url) }
+            }
+        case .none:
+            break
         }
         return target
     }
@@ -8796,12 +8849,13 @@ public final class MessengerStore {
         for docId in openWopiIds {
             onCloseWopiWindow?(docId)
         }
-        let leasesToRelease = roomInterestTracker.takeAllForRelease()
-        if !leasesToRelease.isEmpty, let capturedClient = self.client {
+        let openPdfIds = Array(openPdfWindowIds.union(pdfDocumentsByDocId.keys))
+        for docId in openPdfIds {
+            onClosePdfWindow?(docId)
+        }
+        if let capturedClient = self.client {
             Task {
-                for leaseId in leasesToRelease {
-                    try? await capturedClient.releaseRoomInterest(leaseId: leaseId)
-                }
+                try? await capturedClient.clearAllRoomInterestSlots()
             }
         }
         resetSpacesAndWopiState()
@@ -9103,13 +9157,18 @@ public final class MessengerStore {
         }
     }
 
-    /// Opens a Memo or Whiteboard natively (pop-out window on macOS, full-screen viewer/editor on
-    /// iOS/iPadOS) — never embedded inside Column 3.
+    /// Unified entrypoint (`WP-M7-1c`) opening ANY Alkemio document natively:
+    /// - `.memo` -> native Memo window / full-screen editor
+    /// - `.whiteboard` -> native Whiteboard window / full-screen viewer/editor
+    /// - `.officeText`, `.officeSheet`, `.officeSlides`, `.officeDrawing` -> native isolated Collabora WOPI window / sheet
+    /// - `.pdf` -> native in-app `PDFKit` window / full-screen viewer
+    /// - `.other` -> canonical web URL in OS browser
     public func openDocument(
         id: String,
         kind: DocumentKind,
         title: String? = nil,
         fallbackUrl: String? = nil,
+        discussionRoomId: String? = nil,
         openInBrowser: (URL) -> Void = { _ in }
     ) {
         switch kind {
@@ -9127,12 +9186,37 @@ public final class MessengerStore {
             } else {
                 activeMobileWhiteboardId = id
             }
+        case .officeText, .officeSheet, .officeSlides, .officeDrawing:
+            Task { @MainActor [weak self] in
+                await self?.openWopiDocument(
+                    documentId: id,
+                    webUrl: fallbackUrl,
+                    discussionRoomId: discussionRoomId,
+                    discussionTitle: title
+                )
+            }
+        case .pdf:
+            Task { @MainActor [weak self] in
+                await self?.openPdfDocument(
+                    documentId: id,
+                    webUrl: fallbackUrl,
+                    discussionRoomId: discussionRoomId,
+                    discussionTitle: title
+                )
+            }
+        case .other:
+            if let raw = fallbackUrl,
+               let url = URL(string: raw),
+               let scheme = url.scheme?.lowercased(),
+               scheme == "https" || scheme == "http"
+            {
+                openInBrowser(url)
+            }
         }
     }
 
-    /// Routes an Alkemio notification tap: Memo targets open natively (unless `forceBrowser`),
-    /// Whiteboard targets open in browser cleanly until `WP-COLLAB-2`, and other notifications
-    /// open `browserUrl`.
+    /// Routes an Alkemio notification tap through unified `openDocument(...)` (with `discussionRoomId`
+    /// attached for Collabora Office & PDF documents) or falls back to `browserUrl`.
     public func handleNotificationDocumentTap(
         _ item: FfiAlkemioNotificationItem,
         openInBrowser: (URL) -> Void,
@@ -9144,6 +9228,7 @@ public final class MessengerStore {
                 kind: target.kind,
                 title: target.title,
                 fallbackUrl: target.url ?? item.browserUrl,
+                discussionRoomId: target.discussionRoomId,
                 openInBrowser: openInBrowser
             )
             return

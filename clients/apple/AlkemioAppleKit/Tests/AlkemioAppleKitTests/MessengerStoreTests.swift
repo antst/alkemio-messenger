@@ -334,8 +334,17 @@ class MockAlkemioClient: AlkemioClientProtocol, @unchecked Sendable {
     }
     func acquireRoomInterest(roomUuid: String, kind: FfiRoomKind) async throws -> UInt64 { 1 }
     func releaseRoomInterest(leaseId: UInt64) async throws {}
+    func setRoomInterestSlot(slot: String, roomUuid: String?, kind: FfiRoomKind) async throws {}
+    func clearAllRoomInterestSlots() async throws {}
     func fetchRoomMessageContext(roomUuid: String, eventUuid: String, limit: UInt32) async throws -> FfiRoomMessageContextPage {
         FfiRoomMessageContextPage(items: [], targetEventFound: false, startToken: nil, endToken: nil)
+    }
+    func resolveAlkemioLink(url: String) async throws -> FfiAlkemioLinkTarget {
+        .externalUrl(url: url)
+    }
+    func resolveDocumentTarget(documentUuid: String) async throws -> FfiResolvedDocumentTarget? { nil }
+    func fetchDocumentPdf(documentUuid: String) async throws -> FfiCachedPdfDocument {
+        throw FfiError.InvalidArgument(message: "pdf not mocked")
     }
     func listMySpaces() async throws -> [FfiSpaceSummary] { [] }
     func cachedSpaces() throws -> [FfiSpaceSummary] { [] }

@@ -230,7 +230,7 @@ public struct SpaceDetailReaderView: View {
                     .fixedSize(horizontal: false, vertical: true)
 
                 if let tagline = post.tagline, !tagline.isEmpty {
-                    Text(tagline)
+                    Text(RichMessageView.autolinkedAttributedString(from: tagline))
                         .font(ClarityTokens.Typography.body.font.weight(.medium))
                         .foregroundStyle(ClarityTokens.Colors.textSecondary)
                         .textSelection(.enabled)
@@ -238,7 +238,7 @@ public struct SpaceDetailReaderView: View {
                 }
 
                 if let description = post.description, !description.isEmpty {
-                    Text(description)
+                    Text(RichMessageView.autolinkedAttributedString(from: description))
                         .font(ClarityTokens.Typography.body.font)
                         .foregroundStyle(ClarityTokens.Colors.textPrimary)
                         .textSelection(.enabled)
@@ -410,7 +410,14 @@ public struct SpaceDetailReaderView: View {
             if poll.status == .open {
                 HStack {
                     if let total = poll.totalVotes {
-                        Text("\(total) \(total == 1 ? "vote" : "votes")")
+                        Text(
+                            total == 1
+                                ? ClarityStrings.spacesPollVotesOne
+                                : ClarityStrings.format(
+                                    ClarityStrings.spacesPollVotesMany,
+                                    ["count": "\(total)"]
+                                )
+                        )
                             .font(ClarityTokens.Typography.caption.font)
                             .foregroundStyle(ClarityTokens.Colors.textTertiary)
                     }
@@ -495,37 +502,19 @@ public struct SpaceDetailReaderView: View {
         )
     }
 
-    private func openLabel(for docType: FfiSpaceDocumentType) -> String {
-        switch docType {
-        case .memo: return ClarityStrings.feedOpenMemo
-        case .whiteboard: return ClarityStrings.feedOpenWhiteboard
-        case .officeText, .officeSheet, .officeSlides, .officeDrawing:
-            return ClarityStrings.officeOpenDocument
-        case .pdf, .other:
-            return ClarityStrings.feedOpenInBrowser
-        }
+    private func openLabel(for docType: DocumentKind) -> String {
+        SpaceDocumentPresentation.openActionLabel(for: docType)
     }
 
     private func launchDocument(_ doc: FfiSpaceDocumentSummary, from post: FfiPostItem) {
-        switch doc.docType {
-        case .memo:
-            store.openDocument(id: doc.id, kind: .memo, title: doc.title, fallbackUrl: doc.url)
-        case .whiteboard:
-            store.openDocument(id: doc.id, kind: .whiteboard, title: doc.title, fallbackUrl: doc.url)
-        case .officeText, .officeSheet, .officeSlides, .officeDrawing:
-            Task {
-                await store.openWopiDocument(
-                    documentId: doc.id,
-                    webUrl: doc.url ?? post.url,
-                    discussionRoomId: post.room?.id,
-                    discussionTitle: post.title
-                )
-            }
-        case .pdf, .other:
-            if let raw = doc.url, let url = URL(string: raw) {
-                openURL(url)
-            }
-        }
+        store.openDocument(
+            id: doc.id,
+            kind: doc.docType,
+            title: doc.title,
+            fallbackUrl: doc.url ?? post.url,
+            discussionRoomId: post.room?.id,
+            openInBrowser: { openURL($0) }
+        )
     }
 
     private func eventCard(_ event: FfiEventContentView) -> some View {
@@ -555,8 +544,8 @@ public struct SpaceDetailReaderView: View {
 
     private func linkCard(_ link: FfiLinkContentView) -> some View {
         Button {
-            if let url = URL(string: link.url) {
-                openURL(url)
+            Task {
+                await store.openLink(link.url, openExternal: { openURL($0) })
             }
         } label: {
             VStack(alignment: .leading, spacing: 4) {
@@ -595,7 +584,7 @@ public struct SpaceDetailReaderView: View {
                 } label: {
                     HStack(spacing: 4) {
                         ClarityIconView(.actionChevronLeft, size: 14, lineWidth: 2.0)
-                        Text("Back to post")
+                        Text(ClarityStrings.spacesBackToPost)
                             .font(ClarityTokens.Typography.caption.font.weight(.semibold))
                     }
                     .foregroundStyle(ClarityTokens.Colors.accent)
@@ -605,7 +594,14 @@ public struct SpaceDetailReaderView: View {
                 Spacer()
 
                 let totalCount = max(store.reviewResponses.count, Int(store.selectedSpacePost?.responseCount ?? 0))
-                Text("\(totalCount) \(totalCount == 1 ? "response" : "responses")")
+                Text(
+                    totalCount == 1
+                        ? ClarityStrings.spacesResponsesOne
+                        : ClarityStrings.format(
+                            ClarityStrings.spacesResponsesMany,
+                            ["count": "\(totalCount)"]
+                        )
+                )
                     .font(ClarityTokens.Typography.caption.font)
                     .foregroundStyle(ClarityTokens.Colors.textSecondary)
             }
@@ -680,19 +676,70 @@ public struct SpaceDetailReaderView: View {
 ///
 /// Highlights `discussion.highlightedMessageId` when opened via `/context` deep-link,
 /// and releases the `RoomInterest` lease cleanly when closed.
+/// Identifies which named Rust `RoomInterest` slot a `SpaceDiscussionDrawerView` is bound to.
+public enum SpaceDiscussionSlot: Equatable, Sendable {
+    case space
+    case wopi(String)
+    case pdf(String)
+}
+
 public struct SpaceDiscussionDrawerView: View {
     @Bindable var store: MessengerStore
     let discussion: SpaceDiscussionContext
-    let wopiDocumentId: String?
+    let slot: SpaceDiscussionSlot
 
     public init(
         store: MessengerStore,
         discussion: SpaceDiscussionContext,
-        wopiDocumentId: String? = nil
+        slot: SpaceDiscussionSlot = .space
     ) {
         self.store = store
         self.discussion = discussion
-        self.wopiDocumentId = wopiDocumentId
+        self.slot = slot
+    }
+
+    private var currentDraftText: String {
+        switch slot {
+        case .space:
+            return store.spaceDiscussion?.draftText ?? ""
+        case .wopi(let docId):
+            return store.wopiDiscussionsByDocId[docId]?.draftText ?? ""
+        case .pdf(let docId):
+            return store.pdfDiscussionsByDocId[docId]?.draftText ?? ""
+        }
+    }
+
+    private func setDraftText(_ newValue: String) {
+        switch slot {
+        case .space:
+            store.spaceDiscussion?.draftText = newValue
+        case .wopi(let docId):
+            store.wopiDiscussionsByDocId[docId]?.draftText = newValue
+        case .pdf(let docId):
+            store.pdfDiscussionsByDocId[docId]?.draftText = newValue
+        }
+    }
+
+    private func closeCurrentSlot() async {
+        switch slot {
+        case .space:
+            await store.closeSpaceDiscussion()
+        case .wopi(let docId):
+            await store.closeWopiDiscussion(documentId: docId)
+        case .pdf(let docId):
+            await store.closePdfDiscussion(documentId: docId)
+        }
+    }
+
+    private func sendCurrentSlotMessage() async {
+        switch slot {
+        case .space:
+            await store.sendSpaceDiscussionMessage()
+        case .wopi(let docId):
+            await store.sendWopiDiscussionMessage(documentId: docId)
+        case .pdf(let docId):
+            await store.sendPdfDiscussionMessage(documentId: docId)
+        }
     }
 
     public var body: some View {
@@ -712,11 +759,7 @@ public struct SpaceDiscussionDrawerView: View {
                     helpText: ClarityStrings.inspectorClose
                 ) {
                     Task {
-                        if let docId = wopiDocumentId {
-                            await store.closeWopiDiscussion(documentId: docId)
-                        } else {
-                            await store.closeSpaceDiscussion()
-                        }
+                        await closeCurrentSlot()
                     }
                 }
             }
@@ -765,19 +808,25 @@ public struct SpaceDiscussionDrawerView: View {
                                         Spacer(minLength: 4)
                                         Text(formatCompactTimestamp(item.timestampMs))
                                             .font(.system(size: 10.5))
-                                            .foregroundStyle(ClarityTokens.Colors.textTertiary)
+                                            .foregroundStyle(ClarityTokens.Colors.textSecondary)
                                     }
-                                    Text(item.bodyPlain)
-                                        .font(ClarityTokens.Typography.secondary.font)
-                                        .foregroundStyle(ClarityTokens.Colors.textSecondary)
-                                        .textSelection(.enabled)
-                                        .fixedSize(horizontal: false, vertical: true)
+                                    RichMessageView(
+                                        blocks: item.richBlocks,
+                                        fallbackPlain: item.bodyPlain,
+                                        fontSize: 13.0
+                                    )
+                                    .foregroundStyle(
+                                        isHighlighted
+                                            ? ClarityTokens.Colors.textPrimary
+                                            : ClarityTokens.Colors.textSecondary
+                                    )
+                                    .fixedSize(horizontal: false, vertical: true)
                                 }
                                 .frame(maxWidth: .infinity, alignment: .leading)
                                 .padding(10)
                                 .background(
                                     isHighlighted
-                                        ? ClarityTokens.Colors.accent.opacity(0.14)
+                                        ? ClarityTokens.Colors.accent.opacity(0.08)
                                         : ClarityTokens.Colors.surfaceRaised,
                                     in: RoundedRectangle(cornerRadius: ClarityTokens.Radius.r6, style: .continuous)
                                 )
@@ -807,19 +856,8 @@ public struct SpaceDiscussionDrawerView: View {
                     TextField(
                         "Write a comment…",
                         text: Binding(
-                            get: {
-                                if let docId = wopiDocumentId {
-                                    return store.wopiDiscussionsByDocId[docId]?.draftText ?? ""
-                                }
-                                return store.spaceDiscussion?.draftText ?? ""
-                            },
-                            set: { newValue in
-                                if let docId = wopiDocumentId {
-                                    store.wopiDiscussionsByDocId[docId]?.draftText = newValue
-                                } else {
-                                    store.spaceDiscussion?.draftText = newValue
-                                }
-                            }
+                            get: { currentDraftText },
+                            set: { setDraftText($0) }
                         ),
                         axis: .vertical
                     )
@@ -827,38 +865,18 @@ public struct SpaceDiscussionDrawerView: View {
                     .font(ClarityTokens.Typography.secondary.font)
                     .lineLimit(1...4)
                     .onSubmit {
-                        Task {
-                            if let docId = wopiDocumentId {
-                                await store.sendWopiDiscussionMessage(documentId: docId)
-                            } else {
-                                await store.sendSpaceDiscussionMessage()
-                            }
-                        }
+                        Task { await sendCurrentSlotMessage() }
                     }
 
                     Button {
-                        Task {
-                            if let docId = wopiDocumentId {
-                                await store.sendWopiDiscussionMessage(documentId: docId)
-                            } else {
-                                await store.sendSpaceDiscussionMessage()
-                            }
-                        }
+                        Task { await sendCurrentSlotMessage() }
                     } label: {
                         ClarityIconView(.composerSend, size: 15, lineWidth: 1.75)
                             .foregroundStyle(ClarityTokens.Colors.accent)
                             .frame(width: 28, height: 28)
                     }
                     .buttonStyle(.plain)
-                    .disabled(
-                        (
-                            wopiDocumentId.flatMap { store.wopiDiscussionsByDocId[$0]?.draftText }
-                                ?? store.spaceDiscussion?.draftText
-                                ?? ""
-                        )
-                            .trimmingCharacters(in: .whitespacesAndNewlines)
-                            .isEmpty
-                    )
+                    .disabled(currentDraftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
                 .padding(.horizontal, 12)
                 .padding(.vertical, 10)

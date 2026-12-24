@@ -165,7 +165,8 @@ public struct ActivityDetailCanvasView: View {
 
             let briefing = ActivityBriefingSectioning(
                 items: store.alkemioNotifications,
-                respondedRequestIds: store.respondedRequestIds
+                respondedRequestIds: store.respondedRequestIds,
+                votedPollPostIds: store.votedPollPostIds
             )
             if let pos = briefing.queuePosition(for: item.id), !isCompactPhone {
                 HStack(spacing: 6) {
@@ -316,9 +317,9 @@ public struct ActivityDetailCanvasView: View {
                         .textSelection(.enabled)
                         .fixedSize(horizontal: false, vertical: true)
 
-                    // Full body excerpt
+                    // Full body excerpt (with clickable autolinks)
                     if !item.body.isEmpty {
-                        Text(item.body)
+                        Text(RichMessageView.autolinkedAttributedString(from: item.body))
                             .font(ClarityTokens.Typography.body.font)
                             .foregroundStyle(ClarityTokens.Colors.textSecondary)
                             .textSelection(.enabled)
@@ -353,17 +354,15 @@ public struct ActivityDetailCanvasView: View {
     @ViewBuilder
     private func actionRow(for item: FfiAlkemioNotificationItem) -> some View {
         HStack(spacing: ClarityTokens.Space.s12) {
-            if SpaceInvitationVerbs.isSpaceInvitation(item),
-               let requestId = item.targetRequestId,
-               !store.respondedRequestIds.contains(requestId)
+            if let inviteAction = item.invitationAction,
+               !store.respondedRequestIds.contains(inviteAction.requestId)
             {
                 primaryActionButton(title: ClarityStrings.activityAcceptInvite, icon: .actionCheck) {
                     Task {
                         await store.respondToActivityInvitation(
                             notificationId: item.id,
-                            requestId: requestId,
-                            accept: true,
-                            spaceId: item.targetSpaceId
+                            action: inviteAction,
+                            accept: true
                         )
                     }
                 }
@@ -371,28 +370,16 @@ public struct ActivityDetailCanvasView: View {
                     Task {
                         await store.respondToActivityInvitation(
                             notificationId: item.id,
-                            requestId: requestId,
-                            accept: false,
-                            spaceId: item.targetSpaceId
+                            action: inviteAction,
+                            accept: false
                         )
                     }
                 }
-            } else if let target = item.documentTarget, target.kind == .memo {
-                primaryActionButton(title: ClarityStrings.feedOpenMemo, icon: .docMemo) {
-                    store.openNotificationTarget(
-                        item,
-                        openInBrowser: { openURL($0) },
-                        forceBrowser: false
-                    )
-                }
-                if let url = resolvedUrl(for: item) {
-                    secondaryActionButton(title: ClarityStrings.feedOpenInBrowserAction, icon: .messageExternalLink) {
-                        Task { await store.markAlkemioNotificationRead(id: item.id) }
-                        openURL(url)
-                    }
-                }
-            } else if let target = item.documentTarget, target.kind == .whiteboard {
-                primaryActionButton(title: ClarityStrings.feedOpenWhiteboard, icon: .docWhiteboard) {
+            } else if let target = item.documentTarget, target.kind != .other {
+                primaryActionButton(
+                    title: SpaceDocumentPresentation.openActionLabel(for: target.kind),
+                    icon: SpaceDocumentPresentation.icon(for: target.kind)
+                ) {
                     store.openNotificationTarget(
                         item,
                         openInBrowser: { openURL($0) },
@@ -412,7 +399,7 @@ public struct ActivityDetailCanvasView: View {
                     Task { await store.openNotificationCommentDeepLink(item) }
                 }
                 if let spaceId = item.targetSpaceId, !spaceId.isEmpty {
-                    secondaryActionButton(title: "Open in Space", icon: .navSpaces) {
+                    secondaryActionButton(title: ClarityStrings.spacesOpenInSpace, icon: .navSpaces) {
                         Task {
                             await store.markAlkemioNotificationRead(id: item.id)
                             store.spaceReturnTarget = SpaceReturnTarget(title: ClarityStrings.navActivity)
@@ -421,7 +408,7 @@ public struct ActivityDetailCanvasView: View {
                     }
                 }
             } else if let spaceId = item.targetSpaceId, !spaceId.isEmpty {
-                primaryActionButton(title: "Open in Space", icon: .navSpaces) {
+                primaryActionButton(title: ClarityStrings.spacesOpenInSpace, icon: .navSpaces) {
                     Task {
                         await store.markAlkemioNotificationRead(id: item.id)
                         store.spaceReturnTarget = SpaceReturnTarget(title: ClarityStrings.navActivity)
@@ -540,8 +527,15 @@ public struct ActivityDetailCanvasView: View {
     public static func kindPresentation(for item: FfiAlkemioNotificationItem) -> (ClarityIcon, String) {
         if let target = item.documentTarget {
             switch target.kind {
-            case .memo: return (.docMemo, ClarityStrings.feedKindMemo)
-            case .whiteboard: return (.docWhiteboard, ClarityStrings.feedKindWhiteboard)
+            case .memo:
+                return (.docMemo, ClarityStrings.feedKindMemo)
+            case .whiteboard:
+                return (.docWhiteboard, ClarityStrings.feedKindWhiteboard)
+            case .officeText, .officeSheet, .officeSlides, .officeDrawing, .pdf, .other:
+                return (
+                    SpaceDocumentPresentation.icon(for: target.kind),
+                    SpaceDocumentPresentation.label(for: target.kind)
+                )
             }
         }
         let upper = "\(item.category) \(item.kind)".uppercased()

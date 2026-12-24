@@ -327,7 +327,8 @@ final class VisualQAScreenshotTests: XCTestCase {
                 actorAvatarColorIndex: 0,
                 isRead: false,
                 createdAtMs: 1_766_150_400_000,
-                browserUrl: "https://alkem.io/hub/circular-cities/posts/1"
+                browserUrl: "https://alkem.io/hub/circular-cities/posts/1",
+                briefingSection: .moved
             ),
             FfiAlkemioNotificationItem(
                 id: "fn-2",
@@ -341,7 +342,8 @@ final class VisualQAScreenshotTests: XCTestCase {
                 actorAvatarColorIndex: 4,
                 isRead: false,
                 createdAtMs: 1_766_146_800_000,
-                browserUrl: "https://alkem.io/hub/clarity-design/opportunities/2"
+                browserUrl: "https://alkem.io/hub/clarity-design/opportunities/2",
+                briefingSection: .moved
             ),
             FfiAlkemioNotificationItem(
                 id: "fn-3",
@@ -355,7 +357,8 @@ final class VisualQAScreenshotTests: XCTestCase {
                 actorAvatarColorIndex: 1,
                 isRead: true,
                 createdAtMs: 1_766_120_000_000,
-                browserUrl: "https://alkem.io/hub/sustainability"
+                browserUrl: "https://alkem.io/hub/sustainability",
+                briefingSection: .earlier
             ),
         ]
         try capture(

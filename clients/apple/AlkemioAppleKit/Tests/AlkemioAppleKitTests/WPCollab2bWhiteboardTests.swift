@@ -836,12 +836,56 @@ final class WPCollab2bWhiteboardTests: XCTestCase {
         XCTAssertEqual(AKDLRenderer.textLineDrawX(anchorX: 100, lineWidth: 80, align: .center), 60, accuracy: 0.001)
         // Right: anchor at w = 200, lineWidth = 80 -> drawX = 120 (flush right inside 0..200)
         XCTAssertEqual(AKDLRenderer.textLineDrawX(anchorX: 200, lineWidth: 80, align: .right), 120, accuracy: 0.001)
-        // Placeholder centered on rect.midX (rect x: 40..300 -> midX = 170, lineWidth = 100 -> drawX = 120, centered)
-        let placeholderRect = CGRect(x: 40, y: 240, width: 260, height: 110)
-        XCTAssertEqual(
-            AKDLRenderer.textLineDrawX(anchorX: placeholderRect.midX, lineWidth: 100, align: .center),
-            120,
-            accuracy: 0.001
+
+        // Render a real `.placeholder` op into a bitmap CGContext and verify the label's dark text
+        // pixels are horizontally centered around `rect.midX` (fails if `drawPlaceholder` regresses
+        // to `rect.minX + 8`!).
+        let width = 320
+        let height = 140
+        var pixels = [UInt8](repeating: 255, count: width * height * 4)
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        guard let ctx = CGContext(
+            data: &pixels,
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bytesPerRow: width * 4,
+            space: colorSpace,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else {
+            XCTFail("Failed to create bitmap CGContext")
+            return
+        }
+        ctx.translateBy(x: 0, y: CGFloat(height))
+        ctx.scaleBy(x: 1, y: -1)
+        ctx.setFillColor(CGColor(red: 1, green: 1, blue: 1, alpha: 1))
+        ctx.fill(CGRect(x: 0, y: 0, width: width, height: height))
+
+        let rect = CGRect(x: 30, y: 20, width: 260, height: 100)
+        AKDLRenderer.execute(
+            ops: [.placeholder(kind: .pendingImage, rect: AKDLRect(x: 30, y: 20, width: 260, height: 100), label: "Image")],
+            in: ctx,
+            images: [:]
         )
+
+        // Find dark label pixels inside the interior of the placeholder box (excluding the dashed border).
+        var minDarkX = width
+        var maxDarkX = -1
+        for y in 30..<(height - 30) {
+            for x in 40..<(width - 40) {
+                let offset = (y * width + x) * 4
+                let r = pixels[offset]
+                let g = pixels[offset + 1]
+                let b = pixels[offset + 2]
+                // Placeholder fill is ~(241, 245, 249); label text is ~(100, 116, 139) -> r < 180.
+                if r < 180 && g < 190 && b < 210 {
+                    minDarkX = min(minDarkX, x)
+                    maxDarkX = max(maxDarkX, x)
+                }
+            }
+        }
+        XCTAssertLessThan(minDarkX, maxDarkX, "Placeholder label must render visible text pixels")
+        let labelCenterX = Double(minDarkX + maxDarkX) * 0.5
+        XCTAssertEqual(labelCenterX, Double(rect.midX), accuracy: 8.0, "Placeholder label must be centered around rect.midX")
     }
 }

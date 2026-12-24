@@ -197,6 +197,12 @@ struct AlkemioMacApp: App {
                     store.onCloseWopiWindow = { docId in
                         dismissWindow(id: "wopi-document", value: docId)
                     }
+                    store.onOpenPdfWindow = { docId in
+                        openWindow(id: "pdf-document", value: docId)
+                    }
+                    store.onClosePdfWindow = { docId in
+                        dismissWindow(id: "pdf-document", value: docId)
+                    }
                     store.onOpenCallWindow = {
                         openWindow(id: "call")
                     }
@@ -297,6 +303,19 @@ struct AlkemioMacApp: App {
             }
         }
         .defaultSize(width: 1120, height: 780)
+
+        WindowGroup(id: "pdf-document", for: String.self) { $documentId in
+            if let documentId, !documentId.isEmpty {
+                PdfDocumentWindowView(
+                    store: store,
+                    documentId: documentId,
+                    onClose: { store.onClosePdfWindow?(documentId) }
+                )
+                .frame(minWidth: 640, minHeight: 500)
+                .preferredColorScheme(Self.colorScheme(for: store.appPreferences.appearance))
+            }
+        }
+        .defaultSize(width: 960, height: 760)
 
         Window("Call", id: "call") {
             UndockedCallWindowView(store: store)

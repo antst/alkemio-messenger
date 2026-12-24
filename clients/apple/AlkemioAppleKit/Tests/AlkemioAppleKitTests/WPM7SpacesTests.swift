@@ -1,5 +1,6 @@
 import AlkemioFFI
 import Foundation
+import PDFKit
 import SwiftUI
 import WebKit
 import XCTest
@@ -95,86 +96,177 @@ final class WPM7SpacesTests: XCTestCase {
         u1.toggleOption("z", poll: unlimitedMin1Poll)
         XCTAssertEqual(u1.selectedOptionIds.count, 3)
         XCTAssertTrue(u1.canSubmit(poll: unlimitedMin1Poll))
-        XCTAssertEqual(SpacePollSelectionState.choiceHint(for: unlimitedMin1Poll), "Choose one or more")
+        XCTAssertEqual(
+            SpacePollSelectionState.choiceHint(for: unlimitedMin1Poll),
+            ClarityStrings.format(ClarityStrings.spacesPollChooseAtLeast, ["min": "1"])
+        )
     }
 
-    func testWopiOriginPolicyStrictlyAllowlistsOriginBlocksCredentialsRedirectsSubframesAndSpinLoops() throws {
-        XCTAssertNil(WopiOriginPolicy(editorUrl: "https://user:pass@office.alkem.io/cool.html"))
+    func testRustWopiNavigationRefreshRetryAndSafeBrowserUrlPolicies() {
+        let editorUrl = "https://office.alkem.io:8443/browser/dist/cool.html?WOPISrc=abc&access_token=SECRET"
 
-        let policy = try XCTUnwrap(WopiOriginPolicy(editorUrl: "https://office.alkem.io:8443/browser/dist/cool.html?WOPISrc=abc"))
-
-        let sameOrigin = try XCTUnwrap(URL(string: "https://office.alkem.io:8443/cool/ws/session"))
-        XCTAssertEqual(policy.decide(for: sameOrigin, isMainFrame: true, isLinkActivated: false), .allowInWebView)
-
-        let blank = try XCTUnwrap(URL(string: "about:blank"))
-        XCTAssertEqual(policy.decide(for: blank, isMainFrame: true, isLinkActivated: false), .allowInWebView)
-
-        let credentialedSame = try XCTUnwrap(URL(string: "https://user:pass@office.alkem.io:8443/cool.html"))
-        XCTAssertEqual(policy.decide(for: credentialedSame, isMainFrame: true, isLinkActivated: true), .block)
-        let credentialedExt = try XCTUnwrap(URL(string: "https://user:pass@example.org/phish"))
-        XCTAssertEqual(policy.decide(for: credentialedExt, isMainFrame: true, isLinkActivated: true), .block)
-
-        let externalSite = try XCTUnwrap(URL(string: "https://example.org/docs"))
-        XCTAssertEqual(policy.decide(for: externalSite, isMainFrame: true, isLinkActivated: true), .openExternalInBrowser)
-        XCTAssertEqual(policy.decide(for: externalSite, isMainFrame: true, isLinkActivated: false), .block)
-        XCTAssertEqual(policy.decide(for: externalSite, isMainFrame: false, isLinkActivated: true), .block)
-
+        XCTAssertEqual(
+            evaluateWopiNavigation(
+                editorUrl: editorUrl,
+                targetUrl: "https://office.alkem.io:8443/cool/ws/session",
+                isMainFrame: true,
+                isUserInitiated: false
+            ),
+            .allowInFrame
+        )
+        XCTAssertEqual(
+            evaluateWopiNavigation(
+                editorUrl: editorUrl,
+                targetUrl: "about:blank",
+                isMainFrame: true,
+                isUserInitiated: false
+            ),
+            .allowInFrame
+        )
+        XCTAssertEqual(
+            evaluateWopiNavigation(
+                editorUrl: editorUrl,
+                targetUrl: "https://user:pass@office.alkem.io:8443/cool.html",
+                isMainFrame: true,
+                isUserInitiated: true
+            ),
+            .block
+        )
+        XCTAssertEqual(
+            evaluateWopiNavigation(
+                editorUrl: editorUrl,
+                targetUrl: "https://example.org/docs",
+                isMainFrame: true,
+                isUserInitiated: true
+            ),
+            .openExternalBrowser
+        )
+        XCTAssertEqual(
+            evaluateWopiNavigation(
+                editorUrl: editorUrl,
+                targetUrl: "https://example.org/docs",
+                isMainFrame: true,
+                isUserInitiated: false
+            ),
+            .block
+        )
+        XCTAssertEqual(
+            evaluateWopiNavigation(
+                editorUrl: editorUrl,
+                targetUrl: "https://example.org/docs",
+                isMainFrame: false,
+                isUserInitiated: true
+            ),
+            .block
+        )
         for raw in ["file:///etc/passwd", "javascript:alert(1)", "data:text/html,<h1>hi</h1>"] {
-            let url = try XCTUnwrap(URL(string: raw))
-            XCTAssertEqual(policy.decide(for: url, isMainFrame: true, isLinkActivated: true), .block)
+            XCTAssertEqual(
+                evaluateWopiNavigation(
+                    editorUrl: editorUrl,
+                    targetUrl: raw,
+                    isMainFrame: true,
+                    isUserInitiated: true
+                ),
+                .block
+            )
         }
 
-        // Opus #6: 20-minute lead; returns nil when remaining <= 20 min (zero 60s spin loops!)
+        // Rust 20-minute lead refresh (half remaining inside lead, nil when <= 2 min or expired)
         let nowMs: Int64 = 1_000_000
-        let delay = WopiOriginPolicy.refreshDelaySeconds(expiresAtMs: nowMs + 3_600_000, nowMs: nowMs)
-        XCTAssertEqual(delay ?? -1, 2400.0, accuracy: 0.01)
-        XCTAssertNil(
-            WopiOriginPolicy.refreshDelaySeconds(expiresAtMs: nowMs + 300_000, nowMs: nowMs),
-            "Within 20-minute lead window must return nil instead of spinning every 60s"
+        XCTAssertEqual(
+            computeWopiRefreshDelayMs(expiresAtMs: nowMs + 3_600_000, nowMs: nowMs),
+            2_400_000
         )
-        XCTAssertNil(WopiOriginPolicy.refreshDelaySeconds(expiresAtMs: 0, nowMs: nowMs))
+        XCTAssertEqual(
+            computeWopiRefreshDelayMs(expiresAtMs: nowMs + 300_000, nowMs: nowMs),
+            150_000
+        )
+        XCTAssertNil(computeWopiRefreshDelayMs(expiresAtMs: nowMs + 60_000, nowMs: nowMs))
+        XCTAssertNil(computeWopiRefreshDelayMs(expiresAtMs: 0, nowMs: nowMs))
+        XCTAssertNotNil(computeWopiRetryDelayMs(expiresAtMs: nowMs + 300_000, nowMs: nowMs))
+        XCTAssertNil(computeWopiRetryDelayMs(expiresAtMs: nowMs - 1000, nowMs: nowMs))
+
+        // safeWopiBrowserUrl NEVER leaks editorUrl with token
+        XCTAssertEqual(
+            safeWopiBrowserUrl(
+                canonicalWebUrl: "https://alkem.io/hub/climate/docs/1",
+                editorUrl: editorUrl
+            ),
+            "https://alkem.io/hub/climate/docs/1"
+        )
+        XCTAssertNil(safeWopiBrowserUrl(canonicalWebUrl: nil, editorUrl: editorUrl))
+        XCTAssertNil(safeWopiBrowserUrl(canonicalWebUrl: editorUrl, editorUrl: editorUrl))
     }
 
-    func testExactServerGoInviteeKindsExcludeSettledAdminResponsesAndApplications() {
-        let fallback = SpaceInvitationVerbs.resolve(from: [])
-        XCTAssertEqual(fallback.accept, "ACCEPT")
-        XCTAssertEqual(fallback.reject, "REJECT")
+    func testRustActivityBriefingSectioningAndInvitationActionGating() {
+        let req1 = "11111111-1111-1111-1111-111111111111"
+        let reqOpen = "22222222-2222-2222-2222-222222222222"
+        let space1 = "33333333-3333-3333-3333-333333333333"
+        let id1 = "44444444-4444-4444-4444-444444444444"
+        let id2 = "55555555-5555-5555-5555-555555555555"
+        let id3 = "66666666-6666-6666-6666-666666666666"
+        let id4 = "77777777-7777-7777-7777-777777777777"
 
-        let custom = SpaceInvitationVerbs.resolve(from: ["ACCEPT_INVITE", "REJECT_INVITE"])
-        XCTAssertEqual(custom.accept, "ACCEPT_INVITE")
-        XCTAssertEqual(custom.reject, "REJECT_INVITE")
+        let invAction1 = FfiInvitationAction(
+            requestId: req1,
+            spaceId: space1,
+            acceptEvent: "ACCEPT",
+            rejectEvent: "REJECT"
+        )
+        let invActionOpen = FfiInvitationAction(
+            requestId: reqOpen,
+            spaceId: space1,
+            acceptEvent: "ACCEPT",
+            rejectEvent: "REJECT"
+        )
 
-        // Exact server-go invitee kinds -> TRUE (requires non-empty targetSpaceId + targetRequestId)
-        let invReceived = makeNotification(id: "n-1", category: "INVITATION", kind: "invitation_received", isRead: false, spaceId: "space-1", requestId: "req-1")
-        let vcInvited = makeNotification(id: "n-2", category: "INVITATION", kind: "vc_invited", isRead: false, spaceId: "space-1", requestId: "req-2")
-        XCTAssertTrue(SpaceInvitationVerbs.isSpaceInvitation(invReceived))
-        XCTAssertTrue(SpaceInvitationVerbs.isSpaceInvitation(vcInvited))
-
-        // Settled admin responses, organization_invited_to_space (reused for welcomes), & applications -> FALSE
-        let orgInvited = makeNotification(id: "n-3", category: "INVITATION", kind: "organization_invited_to_space", isRead: false, spaceId: "space-1", requestId: "req-3")
-        let adminSpaceResp = makeNotification(id: "n-a1", category: "INVITATION", kind: "space_admin_community_invitation_response", isRead: false, spaceId: "space-1", requestId: "req-a1")
-        let adminOrgResp = makeNotification(id: "n-a2", category: "INVITATION", kind: "organization_admin_associate_invitation_response", isRead: false, spaceId: "space-1", requestId: "req-a2")
-        let application = makeNotification(id: "n-app", category: "APPLICATION", kind: "membership_application", isRead: false, spaceId: "space-1", requestId: "req-app")
-        XCTAssertFalse(SpaceInvitationVerbs.isSpaceInvitation(orgInvited), "organization_invited_to_space is reused for accepted welcomes")
-        XCTAssertFalse(SpaceInvitationVerbs.isSpaceInvitation(adminSpaceResp))
-        XCTAssertFalse(SpaceInvitationVerbs.isSpaceInvitation(adminOrgResp))
-        XCTAssertFalse(SpaceInvitationVerbs.isSpaceInvitation(application))
-
-        let readOpenInvite = makeNotification(id: "n-still-open", category: "INVITATION", kind: "invitation_received", isRead: true, spaceId: "space-1", requestId: "req-open")
-        let mention = makeNotification(id: "n-mention", category: "MENTION", kind: "comment_mention", isRead: false)
+        let invReceived = makeNotification(
+            id: id1,
+            category: "INVITATION",
+            kind: "invitation_received",
+            isRead: false,
+            spaceId: space1,
+            requestId: req1,
+            invitationAction: invAction1
+        )
+        let adminSpaceResp = makeNotification(
+            id: id2,
+            category: "INVITATION",
+            kind: "space_admin_community_invitation_response",
+            isRead: false,
+            spaceId: space1,
+            requestId: "88888888-8888-8888-8888-888888888888",
+            invitationAction: nil
+        )
+        let readOpenInvite = makeNotification(
+            id: id3,
+            category: "INVITATION",
+            kind: "invitation_received",
+            isRead: true,
+            spaceId: space1,
+            requestId: reqOpen,
+            invitationAction: invActionOpen
+        )
+        let mention = makeNotification(
+            id: id4,
+            category: "MENTION",
+            kind: "comment_mention",
+            isRead: false
+        )
 
         let before = ActivityBriefingSectioning(items: [invReceived, adminSpaceResp, mention, readOpenInvite])
-        XCTAssertEqual(before.needsYou.map(\.id), ["n-1", "n-mention"])
-        XCTAssertEqual(before.moved.map(\.id), ["n-a1"])
-        XCTAssertEqual(before.stillOpen.map(\.id), ["n-still-open"])
+        XCTAssertEqual(before.needsYou.map(\.id), [id1, id4])
+        XCTAssertEqual(before.moved.map(\.id), [id2])
+        XCTAssertEqual(before.stillOpen.map(\.id), [id3])
 
         let after = ActivityBriefingSectioning(
             items: [invReceived, readOpenInvite],
-            respondedRequestIds: ["req-1", "req-open"]
+            respondedRequestIds: [req1, reqOpen]
         )
         XCTAssertTrue(after.needsYou.isEmpty)
         XCTAssertTrue(after.stillOpen.isEmpty)
-        XCTAssertEqual(after.earlier.map(\.id), ["n-1", "n-still-open"])
+        XCTAssertEqual(after.moved.map(\.id), [id1])
+        XCTAssertEqual(after.earlier.map(\.id), [id3])
     }
 
     // MARK: - AsyncGate Concurrency & Lifecycle Tests (Opus #2, #3, #4, #6, #7, #8)
@@ -199,21 +291,17 @@ final class WPM7SpacesTests: XCTestCase {
         }
         await gateR1.waitUntilEntered()
 
-        // While R1's acquireRoomInterest is suspended mid-flight, switch to R2!
+        // While R1's setRoomInterestSlot is suspended mid-flight, switch to R2!
         await store.openSpaceDiscussion(roomId: "room-r2", kind: .comments, title: "R2")
         XCTAssertEqual(store.spaceDiscussion?.roomId, "room-r2")
 
-        // Now let R1's stale acquireRoomInterest finish — it MUST immediately release R1's lease!
+        // Now let R1's stale setRoomInterestSlot finish — active drawer must remain R2!
         await gateR1.release()
         await taskR1.value
 
         XCTAssertEqual(store.spaceDiscussion?.roomId, "room-r2", "Stale R1 must not hijack active R2 drawer")
-        let r1LeaseId = mock.acquiredLeases.first(where: { $0.roomId == "room-r1" })?.leaseId
-        let r2LeaseId = mock.acquiredLeases.first(where: { $0.roomId == "room-r2" })?.leaseId
-        XCTAssertNotNil(r1LeaseId)
-        XCTAssertNotNil(r2LeaseId)
-        XCTAssertTrue(mock.releasedLeaseIds.contains(r1LeaseId!), "Stale R1 lease must be released immediately")
-        XCTAssertFalse(mock.releasedLeaseIds.contains(r2LeaseId!), "Active R2 lease must stay live")
+        XCTAssertEqual(mock.slotUpdates.last?.slot, "main")
+        XCTAssertEqual(mock.slotUpdates.last?.roomId, "room-r2")
     }
 
     @MainActor
@@ -281,25 +369,8 @@ final class WPM7SpacesTests: XCTestCase {
         XCTAssertEqual(store.activeSpacePosts.map(\.id), ["post-stage-1"])
     }
 
-    func testRoomInterestLeaseTrackerSymmetricAcquireAndRelease() {
-        var tracker = RoomInterestLeaseTracker()
-        XCTAssertNil(tracker.recordAcquire(roomId: "room-a", leaseId: 101))
-        XCTAssertEqual(tracker.existingLease(for: "room-a"), 101)
-        XCTAssertEqual(tracker.recordAcquire(roomId: "room-a", leaseId: 102), 101)
-        XCTAssertNil(tracker.recordAcquire(roomId: "room-b", leaseId: 201))
-        XCTAssertEqual(tracker.leasesByRoomId.count, 2)
-
-        XCTAssertEqual(tracker.takeRelease(for: "room-a"), 102)
-        XCTAssertNil(tracker.takeRelease(for: "room-a"))
-        XCTAssertEqual(tracker.leasesByRoomId.count, 1)
-
-        let remaining = tracker.takeAllForRelease()
-        XCTAssertEqual(remaining, [201])
-        XCTAssertEqual(tracker.leasesByRoomId.count, 0)
-    }
-
     @MainActor
-    func testSpacesSwitcherPinningPostSwitchAndSectionSwitchReleaseLeases() async {
+    func testSpacesSwitcherPinningPostSwitchAndSectionSwitchReleaseSlots() async {
         let mock = SpacesMockClient()
         let store = MessengerStore(
             connectionConfig: AppConnectionConfig(),
@@ -325,18 +396,18 @@ final class WPM7SpacesTests: XCTestCase {
         XCTAssertEqual(store.activeSpaceSummary?.isPinnedLocal, true)
 
         await store.openSpaceDiscussion(roomId: "room-comments-1", kind: .comments, title: "Q3 Poll")
-        XCTAssertEqual(mock.acquiredLeases.count, 1)
+        XCTAssertEqual(mock.activeSlots["main"], "room-comments-1")
         store.selectSpacePost("post-doc")
         try? await Task.sleep(nanoseconds: 50_000_000)
         XCTAssertNil(store.spaceDiscussion)
-        XCTAssertEqual(mock.releasedLeaseIds, [1])
+        XCTAssertNil(mock.activeSlots["main"], "Switching post must clear main RoomInterest slot")
 
         await store.openSpaceDiscussion(roomId: "room-comments-2", kind: .comments, title: "Playbooks")
-        XCTAssertEqual(mock.acquiredLeases.count, 2)
+        XCTAssertEqual(mock.activeSlots["main"], "room-comments-2")
         store.selectNavSection(.chats)
         try? await Task.sleep(nanoseconds: 50_000_000)
         XCTAssertNil(store.spaceDiscussion)
-        XCTAssertEqual(mock.releasedLeaseIds, [1, 2])
+        XCTAssertNil(mock.activeSlots["main"], "Switching nav section must clear main RoomInterest slot")
     }
 
     @MainActor
@@ -382,14 +453,19 @@ final class WPM7SpacesTests: XCTestCase {
         )
         store.injectClientForTesting(mock)
 
+        let action = FfiInvitationAction(
+            requestId: "req-42",
+            spaceId: "space-1",
+            acceptEvent: "ACCEPT",
+            rejectEvent: "REJECT"
+        )
         await store.respondToActivityInvitation(
             notificationId: "notif-inv",
-            requestId: "req-42",
-            accept: false,
-            spaceId: "space-1"
+            action: action,
+            accept: false
         )
         XCTAssertEqual(mock.membershipResponses.last?.requestId, "req-42")
-        XCTAssertEqual(mock.membershipResponses.last?.event, "REJECT", "Must send REJECT (never decline)")
+        XCTAssertEqual(mock.membershipResponses.last?.event, "REJECT", "Must send exact FfiInvitationAction.rejectEvent")
         XCTAssertTrue(store.respondedRequestIds.contains("req-42"))
     }
 
@@ -477,15 +553,14 @@ final class WPM7SpacesTests: XCTestCase {
                 serverTsObserved: true
             )
         )
-        store.refreshSpaceDiscussionTimeline(for: "room-comments-1")
+        // Opus WP-M7-1b Follow-up #1: trigger the REAL CoreEvent.timelineUpdated path!
+        store.handleCoreEvent(.timelineUpdated(roomId: "room-comments-1"))
         XCTAssertEqual(store.wopiDiscussionsByDocId["doc-office-1"]?.items.count, 3)
         XCTAssertEqual(store.wopiDiscussionsByDocId["doc-office-1"]?.items.last?.id, "msg-live-3")
 
-        // Switching WOPI discussion to a different room releases the old room's lease!
-        let oldLeaseId = mock.acquiredLeases.first(where: { $0.roomId == "room-comments-1" })?.leaseId
+        // Switching WOPI discussion to a different room replaces the named slot "wopi:doc-office-1"!
         await store.openWopiDiscussion(documentId: "doc-office-1", roomId: "room-comments-2", title: "Other Room")
-        XCTAssertNotNil(oldLeaseId)
-        XCTAssertTrue(mock.releasedLeaseIds.contains(oldLeaseId!), "Switching WOPI discussion room must release old lease")
+        XCTAssertEqual(mock.activeSlots["wopi:doc-office-1"], "room-comments-2")
     }
 
     @MainActor
@@ -543,7 +618,273 @@ final class WPM7SpacesTests: XCTestCase {
         XCTAssertTrue(closedWindowIds.contains("doc-error-2"), "Even failed/loading WOPI windows must close on teardown")
         XCTAssertTrue(store.openWopiWindowIds.isEmpty)
         XCTAssertTrue(store.wopiDiscussionsByDocId.isEmpty)
+        XCTAssertGreaterThanOrEqual(mock.clearAllSlotsCount, 1)
         _ = token2
+    }
+
+    // MARK: - WP-M7-1c Unified openLink, Activity Office/PDF Native Open, PDFKit Viewer & Autolinks
+
+    @MainActor
+    func testUnifiedOpenLinkRoutesAllFiveTargets() async {
+        let mock = SpacesMockClient()
+        let store = MessengerStore(
+            connectionConfig: AppConnectionConfig(),
+            dataDir: NSTemporaryDirectory(),
+            secureStore: InMemoryTestSecureStore(),
+            oauthAuthorizer: NoopTestOAuth(),
+            clientFactory: { _, _ in mock }
+        )
+        store.injectClientForTesting(mock)
+
+        var openedMemos: [String] = []
+        var openedBoards: [String] = []
+        var openedWopi: [String] = []
+        var openedPdfs: [String] = []
+        var externalUrls: [String] = []
+        store.onOpenDocumentWindow = { openedMemos.append($0) }
+        store.onOpenWhiteboardWindow = { openedBoards.append($0) }
+        store.onOpenWopiWindow = { openedWopi.append($0) }
+        store.onOpenPdfWindow = { openedPdfs.append($0) }
+
+        // 1. Chat
+        mock.resolvedLinksByUrl["https://alkem.io/chat/room-99"] = .chat(roomId: "room-99")
+        _ = await store.openLink("https://alkem.io/chat/room-99", openExternal: { externalUrls.append($0.absoluteString) })
+        XCTAssertEqual(store.selectedNavSection, .chats)
+        XCTAssertEqual(store.selectedRoomId, "room-99")
+
+        // 2. Document -> Memo, Whiteboard, Office, PDF
+        mock.resolvedLinksByUrl["https://alkem.io/docs/memo-1"] = .document(
+            target: FfiResolvedDocumentTarget(
+                id: "memo-1", kind: .memo, title: "Notes", url: "https://alkem.io/docs/memo-1",
+                previewUrl: nil, context: nil, discussionRoomId: nil, canRead: true, canEdit: true,
+                contentFileUrl: nil, contentFileMime: nil, contentFileSize: nil
+            )
+        )
+        _ = await store.openLink("https://alkem.io/docs/memo-1", openExternal: { externalUrls.append($0.absoluteString) })
+        XCTAssertEqual(openedMemos, ["memo-1"])
+
+        mock.resolvedLinksByUrl["https://alkem.io/docs/board-1"] = .document(
+            target: FfiResolvedDocumentTarget(
+                id: "board-1", kind: .whiteboard, title: "Map", url: "https://alkem.io/docs/board-1",
+                previewUrl: nil, context: nil, discussionRoomId: nil, canRead: true, canEdit: true,
+                contentFileUrl: nil, contentFileMime: nil, contentFileSize: nil
+            )
+        )
+        _ = await store.openLink("https://alkem.io/docs/board-1", openExternal: { externalUrls.append($0.absoluteString) })
+        XCTAssertEqual(openedBoards, ["board-1"])
+
+        mock.resolvedLinksByUrl["https://alkem.io/docs/office-1"] = .document(
+            target: FfiResolvedDocumentTarget(
+                id: "office-1", kind: .officeSheet, title: "Budget.xlsx", url: "https://alkem.io/docs/office-1",
+                previewUrl: nil, context: nil, discussionRoomId: "room-comments-1", canRead: true, canEdit: true,
+                contentFileUrl: nil, contentFileMime: nil, contentFileSize: nil
+            )
+        )
+        _ = await store.openLink("https://alkem.io/docs/office-1", openExternal: { externalUrls.append($0.absoluteString) })
+        try? await Task.sleep(nanoseconds: 50_000_000)
+        XCTAssertEqual(openedWopi, ["office-1"])
+        XCTAssertEqual(store.wopiDiscussionMetaByDocId["office-1"]?.roomId, "room-comments-1")
+
+        mock.resolvedLinksByUrl["https://alkem.io/docs/pdf-1"] = .document(
+            target: FfiResolvedDocumentTarget(
+                id: "pdf-1", kind: .pdf, title: "Q3 Report.pdf", url: "https://alkem.io/docs/pdf-1",
+                previewUrl: nil, context: nil, discussionRoomId: "room-comments-1", canRead: true, canEdit: false,
+                contentFileUrl: nil, contentFileMime: "application/pdf", contentFileSize: 4096
+            )
+        )
+        _ = await store.openLink("https://alkem.io/docs/pdf-1", openExternal: { externalUrls.append($0.absoluteString) })
+        try? await Task.sleep(nanoseconds: 50_000_000)
+        XCTAssertEqual(openedPdfs, ["pdf-1"])
+        XCTAssertEqual(store.pdfDiscussionMetaByDocId["pdf-1"]?.roomId, "room-comments-1")
+
+        // 3. Post -> Space Lens + selected post
+        mock.resolvedLinksByUrl["https://alkem.io/hub/climate-lab/posts/post-poll"] = .post(
+            spaceId: "space-1",
+            postId: "post-poll",
+            title: "Q3 Priority Poll",
+            url: "https://alkem.io/hub/climate-lab/posts/post-poll"
+        )
+        _ = await store.openLink("https://alkem.io/hub/climate-lab/posts/post-poll", openExternal: { externalUrls.append($0.absoluteString) })
+        XCTAssertEqual(store.activeSpaceLensId, "space-1")
+        XCTAssertEqual(store.selectedSpacePostId, "post-poll")
+
+        // 4. Space -> Space Lens
+        mock.resolvedLinksByUrl["https://alkem.io/hub/sensor-mesh"] = .space(
+            spaceId: "space-2",
+            title: "Open Sensor Mesh",
+            url: "https://alkem.io/hub/sensor-mesh"
+        )
+        _ = await store.openLink("https://alkem.io/hub/sensor-mesh", openExternal: { externalUrls.append($0.absoluteString) })
+        XCTAssertEqual(store.activeSpaceLensId, "space-2")
+
+        // 5. External URL -> OS browser
+        mock.resolvedLinksByUrl["https://example.org/handbook"] = .externalUrl(url: "https://example.org/handbook")
+        _ = await store.openLink("https://example.org/handbook", openExternal: { externalUrls.append($0.absoluteString) })
+        XCTAssertEqual(externalUrls, ["https://example.org/handbook"])
+    }
+
+    @MainActor
+    func testActivityCollaboraOfficeAndPdfNotificationsOpenNativelyWithDiscussion() async {
+        let mock = SpacesMockClient()
+        let store = MessengerStore(
+            connectionConfig: AppConnectionConfig(),
+            dataDir: NSTemporaryDirectory(),
+            secureStore: InMemoryTestSecureStore(),
+            oauthAuthorizer: NoopTestOAuth(),
+            clientFactory: { _, _ in mock }
+        )
+        store.injectClientForTesting(mock)
+
+        var openedWopi: [String] = []
+        var openedPdfs: [String] = []
+        var browserUrls: [URL] = []
+        store.onOpenWopiWindow = { openedWopi.append($0) }
+        store.onOpenPdfWindow = { openedPdfs.append($0) }
+
+        let officeNotif = makeNotification(
+            id: "n-office-1",
+            category: "DOCUMENTS",
+            kind: "DOCUMENT_UPDATED",
+            title: "Watershed Proposal.docx",
+            isRead: false,
+            documentTarget: FfiNotificationDocumentTarget(
+                id: "doc-office-77",
+                kind: .officeText,
+                title: "Watershed Proposal.docx",
+                url: "https://alkem.io/docs/doc-office-77",
+                discussionRoomId: "room-comments-1"
+            )
+        )
+        store.openNotificationTarget(officeNotif, openInBrowser: { browserUrls.append($0) }, forceBrowser: false)
+        try? await Task.sleep(nanoseconds: 50_000_000)
+        XCTAssertEqual(openedWopi, ["doc-office-77"])
+        XCTAssertEqual(store.wopiDiscussionMetaByDocId["doc-office-77"]?.roomId, "room-comments-1")
+        XCTAssertTrue(browserUrls.isEmpty)
+
+        let pdfNotif = makeNotification(
+            id: "n-pdf-1",
+            category: "DOCUMENTS",
+            kind: "DOCUMENT_UPDATED",
+            title: "Hydrology Audit 2026.pdf",
+            isRead: false,
+            documentTarget: FfiNotificationDocumentTarget(
+                id: "doc-pdf-88",
+                kind: .pdf,
+                title: "Hydrology Audit 2026.pdf",
+                url: "https://alkem.io/docs/doc-pdf-88",
+                discussionRoomId: "room-comments-1"
+            )
+        )
+        store.openNotificationTarget(pdfNotif, openInBrowser: { browserUrls.append($0) }, forceBrowser: false)
+        try? await Task.sleep(nanoseconds: 50_000_000)
+        XCTAssertEqual(openedPdfs, ["doc-pdf-88"])
+        XCTAssertEqual(store.pdfDiscussionMetaByDocId["doc-pdf-88"]?.roomId, "room-comments-1")
+        XCTAssertTrue(browserUrls.isEmpty)
+    }
+
+    @MainActor
+    func testNativePdfLifecycleDiscussionSlotAndSignOutTeardown() async {
+        let mock = SpacesMockClient()
+        let store = MessengerStore(
+            connectionConfig: AppConnectionConfig(),
+            dataDir: NSTemporaryDirectory(),
+            secureStore: InMemoryTestSecureStore(),
+            oauthAuthorizer: NoopTestOAuth(),
+            clientFactory: { _, _ in mock }
+        )
+        store.injectClientForTesting(mock)
+
+        var openedPdfWindows: [String] = []
+        var closedPdfWindows: [String] = []
+        store.onOpenPdfWindow = { openedPdfWindows.append($0) }
+        store.onClosePdfWindow = { closedPdfWindows.append($0) }
+
+        let token1 = store.registerPdfWindowInstance(documentId: "doc-pdf-1")
+        await store.openPdfDocument(
+            documentId: "doc-pdf-1",
+            webUrl: "https://alkem.io/docs/doc-pdf-1",
+            discussionRoomId: "room-comments-1",
+            discussionTitle: "Hydrology Audit 2026.pdf"
+        )
+        XCTAssertEqual(mock.pdfFetchCallCount, 1)
+        XCTAssertEqual(openedPdfWindows, ["doc-pdf-1"])
+        XCTAssertEqual(store.pdfDocumentsByDocId["doc-pdf-1"]?.filename, "hydrology-audit-2026.pdf")
+
+        // Clicking an already-open PDF brings window forward WITHOUT re-fetching
+        await store.openPdfDocument(documentId: "doc-pdf-1")
+        XCTAssertEqual(mock.pdfFetchCallCount, 1)
+
+        // Open independent PDF Discussion drawer -> acquires Rust slot "pdf:doc-pdf-1"
+        await store.openPdfDiscussion(documentId: "doc-pdf-1", roomId: "room-comments-1", title: "Hydrology Audit")
+        XCTAssertEqual(mock.activeSlots["pdf:doc-pdf-1"], "room-comments-1")
+        XCTAssertEqual(store.pdfDiscussionsByDocId["doc-pdf-1"]?.items.count, 2)
+
+        // Live timeline event refreshes PDF discussion drawer automatically
+        mock.extraLiveMessages.append(
+            FfiTimelineItem(
+                id: "msg-pdf-live-3",
+                matrixEventId: "$msg-pdf-live-3",
+                roomId: "room-comments-1",
+                senderId: "@nora:alkem.io",
+                senderName: "Nora Chen",
+                senderAvatarMxc: nil,
+                senderAvatarMonogram: "NC",
+                senderAvatarColorIndex: 5,
+                timestampMs: 1_760_000_040_000,
+                bodyPlain: "See updated chart at https://alkem.io/hub/climate-lab/posts/post-poll",
+                bodyHtml: nil,
+                richBlocks: [],
+                mentionedUserIds: [],
+                mentionsRoom: false,
+                mediaMxcUri: nil,
+                mediaMimeType: nil,
+                mediaFilename: nil,
+                isVoiceNote: false,
+                isRedacted: false,
+                isEdited: false,
+                replyToId: nil,
+                threadRootId: nil,
+                threadReplyCount: 0,
+                reactions: [],
+                sendState: .sent,
+                localEchoId: nil,
+                serverTsObserved: true
+            )
+        )
+        store.handleCoreEvent(.timelineUpdated(roomId: "room-comments-1"))
+        XCTAssertEqual(store.pdfDiscussionsByDocId["doc-pdf-1"]?.items.count, 3)
+
+        // Stale window instance token must NOT wipe reopened window
+        let token2 = store.registerPdfWindowInstance(documentId: "doc-pdf-1")
+        store.closePdfDocument(documentId: "doc-pdf-1", instanceToken: token1)
+        XCTAssertNotNil(store.pdfDocumentsByDocId["doc-pdf-1"])
+
+        // Sign-out closes all PDF windows & clears all RoomInterest slots with zero leaks
+        await store.signOut()
+        XCTAssertTrue(closedPdfWindows.contains("doc-pdf-1"))
+        XCTAssertTrue(store.openPdfWindowIds.isEmpty)
+        XCTAssertTrue(store.pdfDocumentsByDocId.isEmpty)
+        XCTAssertTrue(store.pdfDiscussionsByDocId.isEmpty)
+        XCTAssertGreaterThanOrEqual(mock.clearAllSlotsCount, 1)
+        _ = token2
+    }
+
+    func testAutolinkedAttributedStringMakesUrlsClickableInCommentsAndPostBodies() {
+        let text = "Check the spec at https://alkem.io/hub/climate-lab/posts/post-poll and https://example.org/guide before Friday."
+        let attr = RichMessageView.autolinkedAttributedString(from: text)
+        var detectedLinks: [String] = []
+        for run in attr.runs {
+            if let link = run.link {
+                detectedLinks.append(link.absoluteString)
+            }
+        }
+        XCTAssertEqual(
+            detectedLinks,
+            [
+                "https://alkem.io/hub/climate-lab/posts/post-poll",
+                "https://example.org/guide",
+            ]
+        )
     }
 
     // MARK: - Env-Gated Real NSWindow Visual QA Capture (`ALKEMIO_CAPTURE_WPM7_QA=1`)
@@ -836,6 +1177,306 @@ final class WPM7SpacesTests: XCTestCase {
         try await captureWindowPNG(MessengerShellView(store: store), size: desktopSize, appearance: .aqua, filename: "06-response-reader-light.png")
         try await captureWindowPNG(MessengerShellView(store: store), size: desktopSize, appearance: .darkAqua, filename: "06-response-reader-dark.png")
     }
+
+    @MainActor
+    func testCaptureWPM71cVisualQAScreenshots() async throws {
+        guard ProcessInfo.processInfo.environment["ALKEMIO_CAPTURE_WPM71C_QA"] == "1" else {
+            throw XCTSkip("Set ALKEMIO_CAPTURE_WPM71C_QA=1 to capture WP-M7-1c Visual QA PNGs.")
+        }
+        let outDir = URL(fileURLWithPath: "/tmp/alkemio-wpm71c-apple-qa", isDirectory: true)
+        try FileManager.default.createDirectory(at: outDir, withIntermediateDirectories: true)
+
+        // Generate a real 2-page PDF on disk so PDFKit renders genuine pages.
+        let pdfUrl = outDir.appendingPathComponent("hydrology-audit-2026.pdf")
+        var mediaBox = CGRect(x: 0, y: 0, width: 612, height: 792)
+        guard let consumer = CGDataConsumer(url: pdfUrl as CFURL),
+              let pdfCtx = CGContext(consumer: consumer, mediaBox: &mediaBox, nil)
+        else {
+            XCTFail("Failed to create PDF CGContext")
+            return
+        }
+        let pages: [(String, String)] = [
+            ("Hydrology Audit 2026 — Executive Summary", "Page 1 of 2 · Watershed Telemetry & Municipal Flood Playbooks\n\n1. North River gauge network reached 99.4% uptime across Q3.\n2. Joint flood alert thresholds harmonized across 14 river districts.\n3. Watershed Hydrology Report — Q4 field measurements and municipal calibration logs."),
+            ("Appendix A — Sensor Station Inventory", "Page 2 of 2 · Regional Monitoring Nodes\n\n• Station NR-01 (Upper Basin) — Active\n• Station NR-02 (Confluence) — Active\n• Station NR-03 (Estuary Gate) — Scheduled calibration"),
+        ]
+        for (heading, body) in pages {
+            pdfCtx.beginPDFPage(nil)
+            pdfCtx.setFillColor(CGColor(red: 1, green: 1, blue: 1, alpha: 1))
+            pdfCtx.fill(mediaBox)
+            pdfCtx.setFillColor(CGColor(red: 0.04, green: 0.45, blue: 0.52, alpha: 1))
+            pdfCtx.fill(CGRect(x: 48, y: 716, width: 516, height: 4))
+            NSGraphicsContext.saveGraphicsState()
+            NSGraphicsContext.current = NSGraphicsContext(cgContext: pdfCtx, flipped: false)
+            (heading as NSString).draw(
+                in: CGRect(x: 48, y: 650, width: 516, height: 56),
+                withAttributes: [
+                    .font: NSFont.systemFont(ofSize: 22, weight: .bold),
+                    .foregroundColor: NSColor(calibratedRed: 0.07, green: 0.1, blue: 0.15, alpha: 1),
+                ]
+            )
+            (body as NSString).draw(
+                in: CGRect(x: 48, y: 380, width: 516, height: 240),
+                withAttributes: [
+                    .font: NSFont.systemFont(ofSize: 13.5, weight: .regular),
+                    .foregroundColor: NSColor(calibratedRed: 0.22, green: 0.26, blue: 0.32, alpha: 1),
+                ]
+            )
+            NSGraphicsContext.restoreGraphicsState()
+            pdfCtx.endPDFPage()
+        }
+        pdfCtx.closePDF()
+
+        let mock = SpacesMockClient()
+        mock.samplePdfPath = pdfUrl.path
+        mock.extraLiveMessages.append(
+            FfiTimelineItem(
+                id: "msg-qa-link",
+                matrixEventId: "$msg-qa-link",
+                roomId: "room-comments-1",
+                senderId: "@nora:alkem.io",
+                senderName: "Nora Chen",
+                senderAvatarMxc: nil,
+                senderAvatarMonogram: "NC",
+                senderAvatarColorIndex: 5,
+                timestampMs: 1_760_000_050_000,
+                bodyPlain: "Cross-check section 2 against https://alkem.io/hub/climate-lab/posts/post-poll before sign-off.",
+                bodyHtml: nil,
+                richBlocks: [],
+                mentionedUserIds: [],
+                mentionsRoom: false,
+                mediaMxcUri: nil,
+                mediaMimeType: nil,
+                mediaFilename: nil,
+                isVoiceNote: false,
+                isRedacted: false,
+                isEdited: false,
+                replyToId: nil,
+                threadRootId: nil,
+                threadReplyCount: 0,
+                reactions: [],
+                sendState: .sent,
+                localEchoId: nil,
+                serverTsObserved: true
+            )
+        )
+
+        let store = MessengerStore(
+            connectionConfig: AppConnectionConfig(),
+            dataDir: NSTemporaryDirectory(),
+            secureStore: InMemoryTestSecureStore(),
+            oauthAuthorizer: NoopTestOAuth(),
+            clientFactory: { _, _ in mock }
+        )
+        store.injectClientForTesting(mock)
+        store.sessionState = .signedIn
+        store.syncStatus = .syncing
+        await store.loadSpaces(refreshRemote: true)
+
+        func findPDFView(in view: NSView) -> PDFView? {
+            if let pv = view as? PDFView { return pv }
+            for sub in view.subviews {
+                if let found = findPDFView(in: sub) { return found }
+            }
+            return nil
+        }
+
+        func captureWindowPNG<V: View>(
+            _ view: V,
+            size: CGSize,
+            appearance: NSAppearance.Name,
+            filename: String,
+            settleSeconds: Double = 0.25,
+            compositePDFPage: Bool = false
+        ) async throws {
+            let colorScheme: ColorScheme = (appearance == .darkAqua) ? .dark : .light
+            let root = view
+                .frame(width: size.width, height: size.height)
+                .preferredColorScheme(colorScheme)
+            let hosting = NSHostingView(rootView: root)
+            hosting.appearance = NSAppearance(named: appearance)
+            hosting.frame = CGRect(origin: .zero, size: size)
+
+            let window = NSWindow(
+                contentRect: CGRect(origin: CGPoint(x: 40, y: 40), size: size),
+                styleMask: [.borderless],
+                backing: .buffered,
+                defer: false
+            )
+            window.appearance = NSAppearance(named: appearance)
+            window.contentView = hosting
+            window.orderBack(nil)
+            hosting.layoutSubtreeIfNeeded()
+            try await Task.sleep(nanoseconds: UInt64(settleSeconds * 1_000_000_000))
+            hosting.layoutSubtreeIfNeeded()
+
+            guard let rep = hosting.bitmapImageRepForCachingDisplay(in: hosting.bounds) else {
+                window.orderOut(nil)
+                XCTFail("Failed to allocate bitmap rep for \(filename)")
+                return
+            }
+            hosting.cacheDisplay(in: hosting.bounds, to: rep)
+
+            // PDFView uses async CATiledLayer which NSView.cacheDisplay skips; composite the real
+            // loaded PDFPage into the PDFView's exact rect so QA sees the genuine PDFKit page.
+            if compositePDFPage,
+               let pdfView = findPDFView(in: hosting),
+               let page = pdfView.currentPage,
+               let gctx = NSGraphicsContext(bitmapImageRep: rep)
+            {
+                let pdfRectRaw = pdfView.convert(pdfView.bounds, to: hosting)
+                let pdfRectInHosting = hosting.isFlipped
+                    ? CGRect(
+                        x: pdfRectRaw.minX,
+                        y: hosting.bounds.height - pdfRectRaw.maxY,
+                        width: pdfRectRaw.width,
+                        height: pdfRectRaw.height
+                    )
+                    : pdfRectRaw
+                let ctx = gctx.cgContext
+                ctx.saveGState()
+                ctx.clip(to: pdfRectInHosting)
+                let bgGray: CGFloat = (appearance == .darkAqua) ? 0.11 : 0.93
+                ctx.setFillColor(CGColor(red: bgGray, green: bgGray, blue: bgGray + 0.01, alpha: 1))
+                ctx.fill(pdfRectInHosting)
+
+                let pageBounds = page.bounds(for: .mediaBox)
+                let insetRect = pdfRectInHosting.insetBy(dx: 28, dy: 24)
+                let scale = min(insetRect.width / pageBounds.width, insetRect.height / pageBounds.height)
+                let drawnW = pageBounds.width * scale
+                let drawnH = pageBounds.height * scale
+                let originX = insetRect.midX - drawnW * 0.5
+                let originY = insetRect.midY - drawnH * 0.5
+                let pageTarget = CGRect(x: originX, y: originY, width: drawnW, height: drawnH)
+
+                ctx.setShadow(offset: CGSize(width: 0, height: -2), blur: 10, color: CGColor(red: 0, green: 0, blue: 0, alpha: 0.18))
+                ctx.setFillColor(CGColor(red: 1, green: 1, blue: 1, alpha: 1))
+                ctx.fill(pageTarget)
+                ctx.setShadow(offset: .zero, blur: 0, color: nil)
+
+                ctx.translateBy(x: originX, y: originY)
+                ctx.scaleBy(x: scale, y: scale)
+                page.draw(with: .mediaBox, to: ctx)
+                ctx.restoreGState()
+            }
+
+            window.orderOut(nil)
+            guard let png = rep.representation(using: .png, properties: [:]) else {
+                XCTFail("Failed to encode PNG for \(filename)")
+                return
+            }
+            try png.write(to: outDir.appendingPathComponent(filename))
+        }
+
+        // 1. Native PDFKit Pop-Out Window + Attached Discussion Drawer (clickable autolink in comments!)
+        await store.openPdfDocument(
+            documentId: "doc-pdf-qa",
+            webUrl: "https://alkem.io/hub/climate-lab/docs/doc-pdf-qa",
+            discussionRoomId: "room-comments-1",
+            discussionTitle: "Hydrology Audit 2026"
+        )
+        await store.openPdfDiscussion(
+            documentId: "doc-pdf-qa",
+            roomId: "room-comments-1",
+            title: "Hydrology Audit 2026",
+            highlightMessageId: "msg-qa-link"
+        )
+        let pdfSize = CGSize(width: 1120, height: 760)
+        try await captureWindowPNG(
+            PdfDocumentWindowView(store: store, documentId: "doc-pdf-qa"),
+            size: pdfSize,
+            appearance: .aqua,
+            filename: "01-pdf-viewer-discussion-light.png",
+            settleSeconds: 0.4,
+            compositePDFPage: true
+        )
+        try await captureWindowPNG(
+            PdfDocumentWindowView(store: store, documentId: "doc-pdf-qa"),
+            size: pdfSize,
+            appearance: .darkAqua,
+            filename: "02-pdf-viewer-discussion-dark.png",
+            settleSeconds: 0.4,
+            compositePDFPage: true
+        )
+
+        // 2. Activity Detail Canvas showing Collabora Office & PDF cards + clickable link in body
+        let pdfNotif = makeNotification(
+            id: "11111111-1111-1111-1111-111111111111",
+            category: "DOCUMENTS",
+            kind: "DOCUMENT_MENTION",
+            title: "Hydrology Audit 2026.pdf",
+            body: "Elena Novak shared the signed PDF report and referenced https://alkem.io/hub/climate-lab/posts/post-poll for review.",
+            actorName: "Elena Novak",
+            actorColorIndex: 2,
+            isRead: false,
+            documentTarget: FfiNotificationDocumentTarget(
+                id: "doc-pdf-qa",
+                kind: .pdf,
+                title: "Hydrology Audit 2026.pdf",
+                url: "https://alkem.io/hub/climate-lab/docs/doc-pdf-qa",
+                discussionRoomId: "room-comments-1"
+            ),
+            briefingSection: .needsYou
+        )
+        let officeNotif = makeNotification(
+            id: "22222222-2222-2222-2222-222222222222",
+            category: "DOCUMENTS",
+            kind: "DOCUMENT_UPDATED",
+            title: "Watershed Proposal.docx",
+            body: "Nora Chen updated the Q3 budget table in Watershed Proposal.docx.",
+            actorName: "Nora Chen",
+            actorColorIndex: 5,
+            isRead: false,
+            documentTarget: FfiNotificationDocumentTarget(
+                id: "doc-office-1",
+                kind: .officeText,
+                title: "Watershed Proposal.docx",
+                url: "https://alkem.io/hub/climate-lab/docs/doc-office-1",
+                discussionRoomId: "room-comments-1"
+            ),
+            briefingSection: .moved
+        )
+        store.alkemioNotificationsLoaderOverride = { _, _ in
+            FfiAlkemioNotificationsPage(
+                items: [pdfNotif, officeNotif],
+                unreadCount: 2,
+                endCursor: nil,
+                hasNextPage: false
+            )
+        }
+        store.alkemioNotifications = [pdfNotif, officeNotif]
+        store.alkemioNotificationsUnreadCount = 2
+        store.selectNavSection(.activity)
+        store.selectNotification(pdfNotif.id, startDwellTimer: false)
+
+        let desktopSize = CGSize(width: 1200, height: 760)
+        try await captureWindowPNG(
+            MessengerShellView(store: store),
+            size: desktopSize,
+            appearance: .aqua,
+            filename: "03-activity-office-pdf-light.png"
+        )
+        try await captureWindowPNG(
+            MessengerShellView(store: store),
+            size: desktopSize,
+            appearance: .darkAqua,
+            filename: "04-activity-office-pdf-dark.png"
+        )
+
+        // 3. Activity Detail Canvas with Collabora Office item selected ("Open document" CTA, Light & Dark)
+        store.selectNotification(officeNotif.id, startDwellTimer: false)
+        try await captureWindowPNG(
+            MessengerShellView(store: store),
+            size: desktopSize,
+            appearance: .aqua,
+            filename: "05-activity-office-detail-light.png"
+        )
+        try await captureWindowPNG(
+            MessengerShellView(store: store),
+            size: desktopSize,
+            appearance: .darkAqua,
+            filename: "06-activity-office-detail-dark.png"
+        )
+    }
     #endif
 
     // MARK: - Helpers
@@ -847,14 +1488,24 @@ final class WPM7SpacesTests: XCTestCase {
         title: String = "Notification Title",
         body: String = "Notification Body",
         actorName: String = "Alex Mercer",
+        actorColorIndex: UInt8 = 2,
         isRead: Bool,
         roomId: String? = nil,
         messageId: String? = nil,
         spaceId: String? = nil,
         postId: String? = nil,
-        requestId: String? = nil
+        requestId: String? = nil,
+        documentTarget: FfiNotificationDocumentTarget? = nil,
+        invitationAction: FfiInvitationAction? = nil,
+        briefingSection: FfiActivityBriefingSection = .earlier
     ) -> FfiAlkemioNotificationItem {
-        FfiAlkemioNotificationItem(
+        let monogram = String(
+            actorName
+                .split(separator: " ")
+                .compactMap(\.first)
+                .prefix(2)
+        ).uppercased()
+        return FfiAlkemioNotificationItem(
             id: id,
             category: category,
             kind: kind,
@@ -862,17 +1513,19 @@ final class WPM7SpacesTests: XCTestCase {
             body: body,
             actorName: actorName,
             actorAvatarMxc: nil,
-            actorAvatarMonogram: String(actorName.prefix(2)).uppercased(),
-            actorAvatarColorIndex: 2,
+            actorAvatarMonogram: monogram.isEmpty ? String(actorName.prefix(2)).uppercased() : monogram,
+            actorAvatarColorIndex: actorColorIndex,
             isRead: isRead,
             createdAtMs: 1_760_000_000_000,
             browserUrl: "https://alkem.io/hub/climate-lab",
-            documentTarget: nil,
+            documentTarget: documentTarget,
             targetRoomId: roomId,
             targetMessageId: messageId,
             targetSpaceId: spaceId,
             targetPostId: postId,
-            targetRequestId: requestId
+            targetRequestId: requestId,
+            invitationAction: invitationAction,
+            briefingSection: briefingSection
         )
     }
 }
@@ -904,6 +1557,12 @@ private final class SpacesMockClient: MockAlkemioClient, @unchecked Sendable {
     var nextLeaseId: UInt64 = 1
     var acquiredLeases: [(roomId: String, kind: FfiRoomKind, leaseId: UInt64)] = []
     var releasedLeaseIds: [UInt64] = []
+    var slotUpdates: [(slot: String, roomId: String?, kind: FfiRoomKind)] = []
+    var activeSlots: [String: String] = [:]
+    var clearAllSlotsCount: Int = 0
+    var resolvedLinksByUrl: [String: FfiAlkemioLinkTarget] = [:]
+    var pdfFetchCallCount: Int = 0
+    var samplePdfPath: String = "/tmp/alkemio-test-sample.pdf"
     var votedPolls: [(postId: String, optionIds: [String])] = []
     var membershipResponses: [(requestId: String, event: String)] = []
     var contextFetches: [(roomId: String, eventId: String)] = []
@@ -1140,10 +1799,40 @@ private final class SpacesMockClient: MockAlkemioClient, @unchecked Sendable {
         return id
     }
     override func releaseRoomInterest(leaseId: UInt64) async throws { releasedLeaseIds.append(leaseId) }
+    override func setRoomInterestSlot(slot: String, roomUuid: String?, kind: FfiRoomKind) async throws {
+        if let roomUuid, let gate = acquireGatesByRoomId[roomUuid] {
+            await gate.enterAndWait()
+        }
+        slotUpdates.append((slot, roomUuid, kind))
+        if let roomUuid {
+            activeSlots[slot] = roomUuid
+        } else {
+            activeSlots.removeValue(forKey: slot)
+        }
+    }
+    override func clearAllRoomInterestSlots() async throws {
+        clearAllSlotsCount += 1
+        activeSlots.removeAll()
+    }
+    override func resolveAlkemioLink(url: String) async throws -> FfiAlkemioLinkTarget {
+        resolvedLinksByUrl[url] ?? .externalUrl(url: url)
+    }
+    override func fetchDocumentPdf(documentUuid: String) async throws -> FfiCachedPdfDocument {
+        pdfFetchCallCount += 1
+        return FfiCachedPdfDocument(
+            documentId: documentUuid,
+            title: "Hydrology Audit 2026.pdf",
+            localPath: samplePdfPath,
+            filename: "hydrology-audit-2026.pdf",
+            sizeBytes: 4096,
+            url: "https://alkem.io/docs/\(documentUuid)",
+            discussionRoomId: "room-comments-1"
+        )
+    }
     override func fetchRoomMessageContext(roomUuid: String, eventUuid: String, limit: UInt32) async throws -> FfiRoomMessageContextPage {
         contextFetches.append((roomUuid, eventUuid))
         return FfiRoomMessageContextPage(
-            items: sampleMessages,
+            items: sampleMessages + extraLiveMessages,
             targetEventFound: true,
             startToken: nil,
             endToken: nil

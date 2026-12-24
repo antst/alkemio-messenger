@@ -171,7 +171,7 @@ public struct AlkemioNotificationsFeedView: View {
                         .padding(.horizontal, 8)
                         .padding(.vertical, 5)
                         .background(
-                            isSelected ? ClarityTokens.Colors.surfaceSelected : ClarityTokens.Colors.surfaceRaised,
+                            isSelected ? ClarityTokens.Colors.accent.opacity(0.08) : ClarityTokens.Colors.surfaceRaised,
                             in: Capsule(style: .circular)
                         )
                         .overlay(
@@ -238,7 +238,8 @@ public struct AlkemioNotificationsFeedView: View {
         } else {
             let briefing = ActivityBriefingSectioning(
                 items: displayedItems,
-                respondedRequestIds: store.respondedRequestIds
+                respondedRequestIds: store.respondedRequestIds,
+                votedPollPostIds: store.votedPollPostIds
             )
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 8) {
@@ -333,11 +334,11 @@ public struct AlkemioNotificationsFeedView: View {
         let isSelected = !isCompactPhone && (store.selectedNotificationId == item.id)
         let rowBg: Color = {
             if isSelected {
-                return ClarityTokens.Colors.surfaceSelected
+                return ClarityTokens.Colors.accent.opacity(0.08)
             }
             return item.isRead
                 ? ClarityTokens.Colors.surfaceRaised.opacity(0.55)
-                : ClarityTokens.Colors.surfaceSelected.opacity(0.32)
+                : ClarityTokens.Colors.accent.opacity(0.04)
         }()
         let borderColor: Color = {
             if isSelected {
@@ -382,24 +383,22 @@ public struct AlkemioNotificationsFeedView: View {
                 if !item.body.isEmpty {
                     Text(item.body)
                         .font(ClarityTokens.Typography.secondary.font)
-                        .foregroundStyle(ClarityTokens.Colors.textSecondary)
+                        .foregroundStyle(
+                            isSelected ? ClarityTokens.Colors.textPrimary : ClarityTokens.Colors.textSecondary
+                        )
                         .lineLimit(2)
                         .fixedSize(horizontal: false, vertical: true)
                 }
 
                 HStack(spacing: 4) {
-                    if let target = item.documentTarget {
+                    if let target = item.documentTarget, target.kind != .other {
                         ClarityIconView(
-                            target.kind == .memo ? .docMemo : .docWhiteboard,
+                            SpaceDocumentPresentation.icon(for: target.kind),
                             size: 11.5,
                             lineWidth: 1.75
                         )
-                        Text(
-                            target.kind == .memo
-                                ? ClarityStrings.feedOpenMemo
-                                : ClarityStrings.feedOpenWhiteboard
-                        )
-                        .font(ClarityTokens.Typography.badge.font.weight(.medium))
+                        Text(SpaceDocumentPresentation.openActionLabel(for: target.kind))
+                            .font(ClarityTokens.Typography.badge.font.weight(.medium))
                     } else if let roomId = item.targetRoomId, !roomId.isEmpty,
                               let messageId = item.targetMessageId, !messageId.isEmpty
                     {
@@ -426,18 +425,16 @@ public struct AlkemioNotificationsFeedView: View {
                 .foregroundStyle(ClarityTokens.Colors.accent)
                 .padding(.top, 2)
 
-                if SpaceInvitationVerbs.isSpaceInvitation(item),
-                   let requestId = item.targetRequestId,
-                   !store.respondedRequestIds.contains(requestId)
+                if let inviteAction = item.invitationAction,
+                   !store.respondedRequestIds.contains(inviteAction.requestId)
                 {
                     HStack(spacing: 8) {
                         Button {
                             Task {
                                 await store.respondToActivityInvitation(
                                     notificationId: item.id,
-                                    requestId: requestId,
-                                    accept: true,
-                                    spaceId: item.targetSpaceId
+                                    action: inviteAction,
+                                    accept: true
                                 )
                             }
                         } label: {
@@ -457,9 +454,8 @@ public struct AlkemioNotificationsFeedView: View {
                             Task {
                                 await store.respondToActivityInvitation(
                                     notificationId: item.id,
-                                    requestId: requestId,
-                                    accept: false,
-                                    spaceId: item.targetSpaceId
+                                    action: inviteAction,
+                                    accept: false
                                 )
                             }
                         } label: {
@@ -512,17 +508,14 @@ public struct AlkemioNotificationsFeedView: View {
                 )
             }
             Divider()
-            if let target = item.documentTarget, target.kind == .memo {
+            if let target = item.documentTarget, target.kind != .other {
                 Button {
                     store.openNotificationTarget(item, openInBrowser: { openURL($0) }, forceBrowser: false)
                 } label: {
-                    Label(ClarityStrings.feedOpenMemo, systemImage: "doc.text")
-                }
-            } else if let target = item.documentTarget, target.kind == .whiteboard {
-                Button {
-                    store.openNotificationTarget(item, openInBrowser: { openURL($0) }, forceBrowser: false)
-                } label: {
-                    Label(ClarityStrings.feedOpenWhiteboard, systemImage: "rectangle.on.rectangle")
+                    Label(
+                        SpaceDocumentPresentation.openActionLabel(for: target.kind),
+                        systemImage: SpaceDocumentPresentation.systemImageName(for: target.kind)
+                    )
                 }
             } else if store.matchedChatRoomId(for: item) != nil {
                 Button {
@@ -558,7 +551,7 @@ public struct AlkemioNotificationsFeedView: View {
     private func briefingSectionHeader(_ title: String) -> some View {
         Text(title.uppercased())
             .font(.system(size: 10.5, weight: .semibold))
-            .foregroundStyle(ClarityTokens.Colors.textTertiary)
+            .foregroundStyle(ClarityTokens.Colors.textSecondary)
             .padding(.horizontal, 4)
             .padding(.top, 4)
     }

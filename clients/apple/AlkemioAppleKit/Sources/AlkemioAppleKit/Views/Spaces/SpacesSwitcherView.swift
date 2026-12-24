@@ -292,7 +292,14 @@ public struct SpacesSwitcherView: View {
                                     .lineLimit(1)
                             }
                             if let count = space.memberCount, count > 0 {
-                                Text("\(count) \(count == 1 ? "member" : "members")")
+                                Text(
+                                    count == 1
+                                        ? ClarityStrings.spacesMembersOne
+                                        : ClarityStrings.format(
+                                            ClarityStrings.spacesMembersMany,
+                                            ["count": "\(count)"]
+                                        )
+                                )
                                     .font(.system(size: 10.5))
                                     .foregroundStyle(ClarityTokens.Colors.textTertiary)
                                     .lineLimit(1)
@@ -342,6 +349,7 @@ public struct SpacesSwitcherView: View {
         case .memo: return .docMemo
         case .whiteboard: return .docWhiteboard
         case .officeDoc: return .docOfficeText
+        case .pdf: return .docMemo
         case .space: return .navSpaces
         }
     }
@@ -353,9 +361,9 @@ public struct SpacesSwitcherView: View {
         case .whiteboard:
             store.openDocument(id: item.objectId, kind: .whiteboard, title: item.title)
         case .officeDoc:
-            Task {
-                await store.openWopiDocument(documentId: item.objectId)
-            }
+            store.openDocument(id: item.objectId, kind: .officeText, title: item.title)
+        case .pdf:
+            store.openDocument(id: item.objectId, kind: .pdf, title: item.title)
         case .space:
             Task { await store.selectSpaceLens(item.objectId) }
         case .post, .response:

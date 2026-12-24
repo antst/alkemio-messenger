@@ -314,7 +314,8 @@ final class WPCollab1bTests: XCTestCase {
                 kind: .memo,
                 title: "Q3 Launch Plan",
                 url: "https://alkem.io/memo/11111111-1111-1111-1111-111111111111"
-            )
+            ),
+            briefingSection: .needsYou
         )
 
         // Normal tap opens Memo natively
@@ -349,7 +350,8 @@ final class WPCollab1bTests: XCTestCase {
                 kind: .whiteboard,
                 title: "Architecture Map",
                 url: "https://alkem.io/board/22222222-2222-2222-2222-222222222222"
-            )
+            ),
+            briefingSection: .moved
         )
         store.handleNotificationDocumentTap(boardItem, openInBrowser: { openedUrls.append($0) }, forceBrowser: false)
         XCTAssertEqual(openedDocIds.count, 1)
@@ -899,7 +901,8 @@ final class WPCollab1bTests: XCTestCase {
                     kind: .memo,
                     title: "Q3 Launch Plan",
                     url: "https://alkem.io/memo/\(mock.docId)"
-                )
+                ),
+                briefingSection: .needsYou
             ),
             FfiAlkemioNotificationItem(
                 id: "n-2",
@@ -919,7 +922,8 @@ final class WPCollab1bTests: XCTestCase {
                     kind: .whiteboard,
                     title: "Architecture Map",
                     url: "https://alkem.io/board/22222222-2222-2222-2222-222222222222"
-                )
+                ),
+                briefingSection: .moved
             ),
             FfiAlkemioNotificationItem(
                 id: "n-3",
@@ -934,7 +938,8 @@ final class WPCollab1bTests: XCTestCase {
                 isRead: true,
                 createdAtMs: 1_734_900_000_000,
                 browserUrl: "https://alkem.io/spaces/product-engineering",
-                documentTarget: nil
+                documentTarget: nil,
+                briefingSection: .earlier
             ),
         ]
 

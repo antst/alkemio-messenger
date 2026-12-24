@@ -6,13 +6,13 @@ import WebKit
 ///
 /// Security invariants:
 /// - Always uses an ephemeral `WKWebsiteDataStore.nonPersistent()` (zero persistent cookies/cache).
-/// - Strict `WKNavigationDelegate` + `WKUIDelegate` enforcing `WopiOriginPolicy`:
+/// - Strict `WKNavigationDelegate` + `WKUIDelegate` delegating to Rust `evaluateWopiNavigation`:
 ///   - Only the exact `editorUrl` origin (`scheme + host + port`) or `about:blank` loads in-WebView.
 ///   - Rejects credentialed URLs (`user:pass@`), `file:`, `javascript:`, `data:` outright.
 ///   - Routes cross-origin `https:` URLs to the OS browser ONLY on main-frame `.linkActivated` clicks;
 ///     silently cancels redirects, script navigations, and cross-origin subframes/iframes.
-/// - `"Open in browser"` ALWAYS opens the canonical Alkemio web URL (`store.wopiWebUrlByDocId`)
-///   and NEVER exposes `session.editorUrl` (which embeds the WOPI access token).
+/// - `"Open in browser"` uses Rust `safeWopiBrowserUrl(canonicalWebUrl:editorUrl:)` and NEVER exposes
+///   `session.editorUrl` (which embeds the WOPI access token).
 public struct WopiDocumentWindowView: View {
     @Bindable var store: MessengerStore
     public let documentId: String
@@ -55,13 +55,13 @@ public struct WopiDocumentWindowView: View {
     }
 
     private var canonicalWebUrl: URL? {
-        guard let raw = store.wopiWebUrlByDocId[documentId],
-              let url = URL(string: raw),
-              let scheme = url.scheme?.lowercased(),
-              (scheme == "https" || scheme == "http"),
-              url.user == nil, url.password == nil
-        else { return nil }
-        return url
+        guard let safe = safeWopiBrowserUrl(
+            canonicalWebUrl: store.wopiWebUrlByDocId[documentId],
+            editorUrl: session?.editorUrl ?? ""
+        ) else {
+            return nil
+        }
+        return URL(string: safe)
     }
 
     private var discussionMeta: (roomId: String, title: String)? {
@@ -112,7 +112,7 @@ public struct WopiDocumentWindowView: View {
                 SpaceDiscussionDrawerView(
                     store: store,
                     discussion: discussion,
-                    wopiDocumentId: documentId
+                    slot: .wopi(documentId)
                 )
                 .frame(width: 320)
             }
@@ -125,7 +125,7 @@ public struct WopiDocumentWindowView: View {
                 SpaceDiscussionDrawerView(
                     store: store,
                     discussion: discussion,
-                    wopiDocumentId: documentId
+                    slot: .wopi(documentId)
                 )
                 .presentationDetents([.medium, .large])
                 .presentationDragIndicator(.visible)
@@ -307,7 +307,7 @@ public struct WopiDocumentWindowView: View {
     }
 }
 
-/// Cross-platform ephemeral `WKWebView` enforcing `WopiOriginPolicy` + Collabora PostMessage bridge.
+/// Cross-platform ephemeral `WKWebView` enforcing Rust `evaluateWopiNavigation` + Collabora PostMessage bridge.
 private struct IsolatedWopiWebView {
     let editorUrlString: String
     let previewHtml: String?
@@ -331,7 +331,7 @@ private struct IsolatedWopiWebView {
     """
 
     final class Coordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler {
-        var policy: WopiOriginPolicy?
+        var editorUrlString: String = ""
         var lastLoadedKey: String = ""
         let onExternalUrl: (URL) -> Void
         let onCollaboraClose: () -> Void
@@ -349,18 +349,21 @@ private struct IsolatedWopiWebView {
             decidePolicyFor navigationAction: WKNavigationAction,
             decisionHandler: @escaping (WKNavigationActionPolicy) -> Void
         ) {
-            guard let targetUrl = navigationAction.request.url,
-                  let policy
-            else {
+            guard let targetUrl = navigationAction.request.url else {
                 decisionHandler(.cancel)
                 return
             }
             let isMainFrame = navigationAction.targetFrame?.isMainFrame ?? true
             let isLinkActivated = (navigationAction.navigationType == .linkActivated)
-            switch policy.decide(for: targetUrl, isMainFrame: isMainFrame, isLinkActivated: isLinkActivated) {
-            case .allowInWebView:
+            switch evaluateWopiNavigation(
+                editorUrl: editorUrlString,
+                targetUrl: targetUrl.absoluteString,
+                isMainFrame: isMainFrame,
+                isUserInitiated: isLinkActivated
+            ) {
+            case .allowInFrame:
                 decisionHandler(.allow)
-            case .openExternalInBrowser:
+            case .openExternalBrowser:
                 onExternalUrl(targetUrl)
                 decisionHandler(.cancel)
             case .block:
@@ -374,15 +377,20 @@ private struct IsolatedWopiWebView {
             for navigationAction: WKNavigationAction,
             windowFeatures: WKWindowFeatures
         ) -> WKWebView? {
-            guard let targetUrl = navigationAction.request.url, let policy else {
+            guard let targetUrl = navigationAction.request.url else {
                 return nil
             }
             let isLinkActivated = (navigationAction.navigationType == .linkActivated)
-            switch policy.decide(for: targetUrl, isMainFrame: true, isLinkActivated: isLinkActivated) {
-            case .allowInWebView:
+            switch evaluateWopiNavigation(
+                editorUrl: editorUrlString,
+                targetUrl: targetUrl.absoluteString,
+                isMainFrame: true,
+                isUserInitiated: isLinkActivated
+            ) {
+            case .allowInFrame:
                 // Same-origin / about:blank popup: return nil WITHOUT navigating the live editor WebView away!
                 break
-            case .openExternalInBrowser:
+            case .openExternalBrowser:
                 onExternalUrl(targetUrl)
             case .block:
                 break
@@ -432,7 +440,7 @@ private struct IsolatedWopiWebView {
     private func loadIfNeeded(webView: WKWebView, coordinator: Coordinator) {
         let loadKey = previewHtml ?? editorUrlString
         guard coordinator.lastLoadedKey != loadKey else { return }
-        coordinator.policy = WopiOriginPolicy(editorUrl: editorUrlString)
+        coordinator.editorUrlString = editorUrlString
         coordinator.lastLoadedKey = loadKey
         if let html = previewHtml {
             webView.loadHTMLString(html, baseURL: URL(string: editorUrlString))
