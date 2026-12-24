@@ -8,6 +8,7 @@ Item {
     id: root
 
     property var appController: null
+    readonly property bool isDockedCallStage: Boolean(root.appController && root.appController.callSurfaceMode === "stage")
 
     signal openLightboxRequested(var items, int startIndex)
     signal openQuickSwitcherRequested()
@@ -196,6 +197,47 @@ Item {
         root.appController.joinRoomCall("room-core-team", false)
         root.appController.setCallElapsedSecondsForDemo(402)
         root.appController.startScreenShare("screen-1", "Primary Display (2560 × 1440)", true, true, "text")
+    }
+
+    function showVisualQaCallRemoteShareFocus() {
+        if (!root.appController) return
+        root.appController.activeNavSection = "chats"
+        root.appController.selectRoom("room-core-team")
+        root.appController.joinRoomCall("room-core-team", false)
+        root.appController.setCallElapsedSecondsForDemo(315)
+        root.appController.setRemoteScreenShareForDemo("actor-maya", true)
+        root.appController.setCallChatUnreadCountForDemo(2)
+    }
+
+    function showVisualQaCallGridShareTile() {
+        if (!root.appController) return
+        root.appController.activeNavSection = "chats"
+        root.appController.selectRoom("room-core-team")
+        root.appController.joinRoomCall("room-core-team", false)
+        root.appController.setCallElapsedSecondsForDemo(322)
+        root.appController.setRemoteScreenShareForDemo("actor-maya", true)
+        root.appController.setCallLayoutMode("grid")
+        root.appController.setCallChatUnreadCountForDemo(2)
+    }
+
+    function showVisualQaCallDockedChat() {
+        if (!root.appController) return
+        root.appController.activeNavSection = "chats"
+        root.appController.selectRoom("room-core-team")
+        root.appController.joinRoomCall("room-core-team", false)
+        root.appController.setCallElapsedSecondsForDemo(264)
+        root.appController.setCallChatVisible(true)
+    }
+
+    function showVisualQaCallUndockedChat() {
+        if (!root.appController) return
+        root.appController.activeNavSection = "chats"
+        root.appController.selectRoom("room-core-team")
+        root.appController.joinRoomCall("room-core-team", false)
+        root.appController.setCallElapsedSecondsForDemo(278)
+        root.appController.setCallChatVisible(true)
+        root.appController.undockCallWindow()
+        root.appController.selectRoom("room-maya")
     }
 
     function showVisualQaCallMinimizedAndIncoming() {
@@ -709,7 +751,9 @@ Item {
 
                                             Text {
                                                 text: chatRowDelegate.timestampText
-                                                color: ClarityTokens.textTertiary
+                                                color: chatRowDelegate.isSelected
+                                                       ? (ClarityTokens.dark ? ClarityTokens.textSecondary : "#38434D")
+                                                       : ClarityTokens.textTertiary
                                                 font.pixelSize: ClarityTokens.fontSize_caption
                                             }
                                         }
@@ -755,7 +799,9 @@ Item {
                                                     return chatRowDelegate.preview
                                                 }
                                                 color: {
-                                                    if (chatRowDelegate.hasActiveCall) return ClarityTokens.success
+                                                    if (chatRowDelegate.hasActiveCall) {
+                                                        return ClarityTokens.dark ? ClarityTokens.success : "#126B38"
+                                                    }
                                                     if (chatRowDelegate.isTyping) return ClarityTokens.accent
                                                     if (chatRowDelegate.unreadCount > 0 && !chatRowDelegate.isMuted) return ClarityTokens.textPrimary
                                                     return ClarityTokens.textSecondary
@@ -798,6 +844,10 @@ Item {
                                                 chatRowDelegate.folderIds || []
                                             )
                                         } else if (root.appController) {
+                                            if (root.appController.callSurfaceMode === "stage" &&
+                                                chatRowDelegate.roomId !== root.appController.callRoomId) {
+                                                root.appController.minimizeCallStage()
+                                            }
                                             root.appController.selectRoom(chatRowDelegate.roomId)
                                         }
                                     }
@@ -852,8 +902,9 @@ Item {
                 }
             }
 
-            // 3. Active Chat Canvas (Flexible, 680 px reading measure)
+            // 3. Active Chat Canvas (Col 2 when no docked call stage is active)
             Rectangle {
+                visible: !root.isDockedCallStage
                 SplitView.fillWidth: true
                 SplitView.minimumWidth: 420
                 SplitView.fillHeight: true
@@ -1657,6 +1708,7 @@ Item {
                                                                 id: paraText
                                                                 visible: !parent.isCode
                                                                 width: parent.width
+                                                                textFormat: Text.PlainText
                                                                 text: parent.isCode ? "" : parent.modelData.text
                                                                 color: ClarityTokens.textPrimary
                                                                 font.pixelSize: ClarityTokens.fontSize_body
@@ -1684,6 +1736,7 @@ Item {
                                                                     anchors.verticalCenter: parent.verticalCenter
                                                                     anchors.leftMargin: ClarityTokens.space_s12
                                                                     anchors.rightMargin: ClarityTokens.space_s12
+                                                                    textFormat: Text.PlainText
                                                                     text: parent.parent.isCode ? parent.parent.modelData.text : ""
                                                                     color: ClarityTokens.textPrimary
                                                                     font.family: Qt.platform.os === "windows" ? "Consolas" : "monospace"
@@ -2119,9 +2172,22 @@ Item {
                 }
             }
 
-            // 4. Optional Collapsible Trailing Inspector (Contact Info / Group Info OR Rich Thread)
+            // 3b. Docked Call Stage in Col 2 (beside Col 1 Chat List, with optional Col 3 In-Call Chat)
+            CallStage {
+                id: callStageOverlay
+                objectName: "callStageOverlay"
+                visible: root.isDockedCallStage
+                SplitView.fillWidth: true
+                SplitView.minimumWidth: 420
+                SplitView.fillHeight: true
+                appController: root.appController
+                isUndocked: false
+                onOpenScreenSharePickerRequested: screenSharePicker.openPicker()
+            }
+
+            // 4. Optional Collapsible Trailing Inspector (Contact Info / Group Info OR Rich Thread OR Docked In-Call Chat)
             ChatInfoInspector {
-                visible: root.inspectorOpen && (!root.appController || root.appController.inspectorMode !== "thread")
+                visible: !root.isDockedCallStage && root.inspectorOpen && (!root.appController || root.appController.inspectorMode !== "thread")
                 SplitView.minimumWidth: ClarityTokens.layout_inspectorMinWidth
                 SplitView.preferredWidth: ClarityTokens.layout_inspectorDefaultWidth
                 SplitView.maximumWidth: ClarityTokens.layout_inspectorMaxWidth
@@ -2142,7 +2208,7 @@ Item {
 
             ThreadInspector {
                 objectName: "threadInspectorPane"
-                visible: Boolean(root.appController && root.appController.inspectorMode === "thread")
+                visible: !root.isDockedCallStage && Boolean(root.appController && root.appController.inspectorMode === "thread")
                 SplitView.minimumWidth: ClarityTokens.layout_inspectorMinWidth
                 SplitView.preferredWidth: ClarityTokens.layout_inspectorDefaultWidth
                 SplitView.maximumWidth: ClarityTokens.layout_inspectorMaxWidth
@@ -2150,16 +2216,19 @@ Item {
                 appController: root.appController
                 onOpenLightboxRequested: (items, idx) => root.openLightboxRequested(items, idx)
             }
-        }
-    }
 
-    // Full-window Calls Stage overlay (Single Call Surface via Rust resolve_call_surface)
-    CallStage {
-        id: callStageOverlay
-        objectName: "callStageOverlay"
-        anchors.fill: parent
-        appController: root.appController
-        onOpenScreenSharePickerRequested: screenSharePicker.openPicker()
+            InCallChatPane {
+                id: dockedInCallChatPane
+                objectName: "dockedInCallChatPane"
+                visible: root.isDockedCallStage && Boolean(root.appController && root.appController.callChatVisible)
+                SplitView.minimumWidth: 280
+                SplitView.preferredWidth: 340
+                SplitView.maximumWidth: 440
+                SplitView.fillHeight: true
+                appController: root.appController
+                isUndocked: false
+            }
+        }
     }
 
     // Floating top-right Incoming Call Card

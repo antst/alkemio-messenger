@@ -95,6 +95,8 @@ ApplicationWindow {
             return
         }
         window.explicitQuitRequested = true
+        callWindow.explicitQuitRequested = true
+        callWindow.close()
         settingsWindow.close()
         if (AlkemioApp) AlkemioApp.closeAllDocumentWindows()
         Qt.quit()
@@ -128,6 +130,11 @@ ApplicationWindow {
             window.show()
             window.raise()
             window.requestActivate()
+        }
+        function onFocusCallWindowRequested() {
+            callWindow.show()
+            callWindow.raise()
+            callWindow.requestActivate()
         }
         function onAppQuitRequested() {
             window.requestQuitWithGuard()
@@ -307,6 +314,12 @@ ApplicationWindow {
         onOpenSettingsRequested: (tabId) => settingsWindow.openToTab(tabId)
     }
 
+    // Undocked Pop-Out Call Window (v0.0.4: same live CallVideoHub, Col 1 CallStage + Col 2 InCallChatPane)
+    CallWindow {
+        id: callWindow
+        appController: AlkemioApp
+    }
+
     // Separate non-modal Settings Window (`Ctrl+,`, Slice 4 / WP-UI4)
     SettingsDialog {
         id: settingsWindow
@@ -403,6 +416,14 @@ ApplicationWindow {
             shellView.showVisualQaCallStageDevices()
         } else if (AlkemioInitialScene === "call-stage-share-focus") {
             shellView.showVisualQaCallStageShareFocus()
+        } else if (AlkemioInitialScene === "call-remote-share-focus") {
+            shellView.showVisualQaCallRemoteShareFocus()
+        } else if (AlkemioInitialScene === "call-grid-share-tile") {
+            shellView.showVisualQaCallGridShareTile()
+        } else if (AlkemioInitialScene === "call-docked-chat") {
+            shellView.showVisualQaCallDockedChat()
+        } else if (AlkemioInitialScene === "call-undocked-chat") {
+            shellView.showVisualQaCallUndockedChat()
         } else if (AlkemioInitialScene === "call-minimized-incoming") {
             shellView.showVisualQaCallMinimizedAndIncoming()
         } else if (AlkemioInitialScene === "inspector-rich-thread") {
@@ -495,6 +516,8 @@ ApplicationWindow {
                     onClicked: {
                         quitSavingDialog.close()
                         window.explicitQuitRequested = true
+                        callWindow.explicitQuitRequested = true
+                        callWindow.close()
                         settingsWindow.close()
                         if (AlkemioApp) AlkemioApp.closeAllDocumentWindows()
                         Qt.quit()

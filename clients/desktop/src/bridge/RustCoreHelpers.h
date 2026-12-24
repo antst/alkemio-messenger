@@ -31,7 +31,20 @@ public:
                                           std::uint32_t startByte);
 
     // Calls & Screen Share policy
+    struct CallLayoutTransitionDto {
+        CallLayoutMode layoutMode = CallLayoutMode::Grid;
+        bool hasPreShareLayout = false;
+        CallLayoutMode preShareLayout = CallLayoutMode::Grid;
+    };
+
     static CallSurfaceMode resolveCallSurface(bool hasActiveCall, bool stageExpanded);
+    static CallLayoutTransitionDto reconcileCallLayoutForScreenShare(
+        CallLayoutMode currentLayout,
+        bool hasPreShareLayout,
+        CallLayoutMode preShareLayout,
+        bool hadActiveShare,
+        bool hasActiveShare,
+        bool presenterChanged);
     static QString normalizeCallParticipantName(const QString &rawName, bool isLocal);
     static int computeCallGridColumns(int participantCount, CallLayoutMode layoutMode);
     static bool canStartCallInRoom(RoomKind roomKind, bool peerIsAi);

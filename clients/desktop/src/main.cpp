@@ -15,8 +15,10 @@
 #include <QImage>
 #include <QQmlApplicationEngine>
 #include <QQmlContext>
+#include <QQuickImageProvider>
 #include <QQuickStyle>
 #include <QQuickWindow>
+#include <QUrl>
 #include <QStandardPaths>
 #include <QTimer>
 #include <iostream>
@@ -67,6 +69,10 @@ int main(int argc, char *argv[]) {
                             scene == QLatin1String("call-stage-grid") ||
                             scene == QLatin1String("call-stage-devices") ||
                             scene == QLatin1String("call-stage-share-focus") ||
+                            scene == QLatin1String("call-remote-share-focus") ||
+                            scene == QLatin1String("call-grid-share-tile") ||
+                            scene == QLatin1String("call-docked-chat") ||
+                            scene == QLatin1String("call-undocked-chat") ||
                             scene == QLatin1String("call-minimized-incoming") ||
                             scene == QLatin1String("inspector-rich-thread") ||
                             scene == QLatin1String("composer-emoji-mentions") ||
@@ -144,11 +150,38 @@ int main(int argc, char *argv[]) {
     const bool startMinimized = cli.minimized && controller.trayAvailable();
 
     alkemio::board::registerBoardQmlTypes();
+
+    class CallVideoFrameImageProvider final : public QQuickImageProvider {
+    public:
+        explicit CallVideoFrameImageProvider(alkemio::calls::CallVideoHub *hub)
+            : QQuickImageProvider(QQuickImageProvider::Image), m_hub(hub) {}
+        QImage requestImage(const QString &id, QSize *size, const QSize &requestedSize) override {
+            if (!m_hub) return {};
+            const QString withoutQuery = id.section(QLatin1Char('?'), 0, 0);
+            const QString kind = withoutQuery.section(QLatin1Char('/'), 0, 0);
+            const QString encodedParticipant = withoutQuery.section(QLatin1Char('/'), 1);
+            const QString participantId = QUrl::fromPercentEncoding(encodedParticipant.toUtf8());
+            const bool isScreen = (kind == QLatin1String("screen"));
+            QImage img = m_hub->latestFrameImage(participantId, isScreen);
+            if (!img.isNull() && requestedSize.isValid() && !requestedSize.isEmpty()) {
+                img = img.scaled(requestedSize, Qt::KeepAspectRatio, Qt::SmoothTransformation);
+            }
+            if (size) {
+                *size = img.size();
+            }
+            return img;
+        }
+    private:
+        alkemio::calls::CallVideoHub *m_hub = nullptr;
+    };
+
     QQmlApplicationEngine engine;
     engine.addImageProvider(QStringLiteral("alkemio-media"),
                             new alkemio::bridge::MediaImageProvider(controller.backend()));
     engine.addImageProvider(QStringLiteral("alkemio-icon"),
                             new alkemio::bridge::LucideIconProvider());
+    engine.addImageProvider(QStringLiteral("alkemio-call-frame"),
+                            new CallVideoFrameImageProvider(controller.videoHub()));
     engine.rootContext()->setContextProperty(QStringLiteral("AlkemioApp"), &controller);
     engine.rootContext()->setContextProperty(QStringLiteral("AlkemioInitialScene"), scene);
     engine.rootContext()->setContextProperty(QStringLiteral("AlkemioInitialWidth"), initialWidth);
@@ -178,15 +211,18 @@ int main(int argc, char *argv[]) {
         const bool captureMemoWin = (scene == QLatin1String("memo-popout"));
         const bool captureBoardWin =
             (scene == QLatin1String("whiteboard-viewer") || scene == QLatin1String("whiteboard-edit"));
-        QTimer::singleShot(360, &app, [rootWindow, captureSettingsWin, captureMemoWin, captureBoardWin, capturePath]() {
+        const bool captureCallWin = (scene == QLatin1String("call-undocked-chat"));
+        QTimer::singleShot(360, &app, [rootWindow, captureSettingsWin, captureMemoWin, captureBoardWin, captureCallWin, capturePath]() {
             QQuickWindow *targetWindow = rootWindow;
             if (captureSettingsWin) {
                 if (auto *sw = rootWindow->findChild<QQuickWindow *>(QStringLiteral("settingsWindow"))) {
                     targetWindow = sw;
                 }
-            } else if (captureMemoWin || captureBoardWin) {
-                const QString wantName = captureBoardWin ? QStringLiteral("whiteboardWindow")
-                                                         : QStringLiteral("documentWindow");
+            } else if (captureMemoWin || captureBoardWin || captureCallWin) {
+                const QString wantName = captureCallWin
+                    ? QStringLiteral("callWindow")
+                    : (captureBoardWin ? QStringLiteral("whiteboardWindow")
+                                       : QStringLiteral("documentWindow"));
                 for (QWindow *w : QGuiApplication::topLevelWindows()) {
                     if (auto *qw = qobject_cast<QQuickWindow *>(w);
                         qw && qw->objectName() == wantName) {
