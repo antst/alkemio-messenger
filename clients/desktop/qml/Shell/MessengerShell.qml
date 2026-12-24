@@ -72,6 +72,38 @@ Item {
         }
     }
 
+    function showVisualQaSpacesSwitcher() {
+        if (root.appController) {
+            root.appController.activeNavSection = "spaces"
+            root.appController.clearSpaceLens()
+        }
+    }
+
+    function showVisualQaSpacesLensOutline() {
+        if (root.appController) {
+            root.appController.activeNavSection = "spaces"
+            root.appController.activateSpaceLens("space-coastal")
+            root.appController.openSpaceOutline()
+        }
+    }
+
+    function showVisualQaSpacesPollReview() {
+        if (root.appController) {
+            root.appController.activeNavSection = "spaces"
+            root.appController.activateSpaceLens("space-coastal")
+            root.appController.selectSpacePost("post-coastal-poll")
+            root.appController.openSpaceDiscussion("room-post-callout-comments", "Choose a pilot location", "comments")
+        }
+    }
+
+    function showVisualQaActivityBriefing() {
+        if (root.appController) {
+            root.appController.activeNavSection = "notifications"
+            root.appController.refreshNotificationsFeed(false)
+            root.appController.selectNotification("notif-3")
+        }
+    }
+
     function showVisualQaContactInfo() {
         if (root.appController) {
             root.appController.activeNavSection = "chats"
@@ -375,6 +407,30 @@ Item {
                     }
                 }
 
+                // Spaces personal switcher & lens mode (WP-M7 / ADR-0018 — zero fake unread badge)
+                Item {
+                    Layout.alignment: Qt.AlignHCenter
+                    Layout.preferredWidth: 44
+                    Layout.preferredHeight: 44
+
+                    ClarityButton {
+                        objectName: "railSpacesBtn"
+                        anchors.fill: parent
+                        variant: "icon"
+                        active: root.appController && root.appController.activeNavSection === "spaces" &&
+                                (!root.appController.activeSpaceLensId || root.appController.activeSpaceLensId.length === 0)
+                        cornerRadius: ClarityTokens.radius_r10
+                        iconSource: ClarityIcons.navSpaces
+                        accessibleLabel: ClarityStrings.spacesTitle
+                        ToolTip.visible: hovered
+                        ToolTip.text: ClarityStrings.spacesTitle
+                        onClicked: if (root.appController) {
+                            root.appController.activeNavSection = "spaces"
+                            root.appController.clearSpaceLens()
+                        }
+                    }
+                }
+
                 // Alkemio In-App Notifications Feed bell with unread badge (Slice 4 / WP-UI4)
                 Item {
                     Layout.alignment: Qt.AlignHCenter
@@ -399,6 +455,60 @@ Item {
                         anchors.rightMargin: -2
                         count: (root.appController && root.appController.notifications)
                                ? root.appController.notifications.unreadCount : 0
+                    }
+                }
+
+                // Hairline divider before locally Pinned Space Lens chips (`ADR-0018`)
+                Rectangle {
+                    visible: Boolean(root.appController && root.appController.pinnedSpaces && root.appController.pinnedSpaces.length > 0)
+                    Layout.alignment: Qt.AlignHCenter
+                    Layout.preferredWidth: 28
+                    Layout.preferredHeight: Clarity.hairline(Screen.devicePixelRatio)
+                    color: ClarityTokens.separator
+                }
+
+                // Compact locally-pinned Space Lens chips (NEVER subscribes to Matrix rooms!)
+                Repeater {
+                    model: (root.appController && root.appController.pinnedSpaces) ? root.appController.pinnedSpaces : []
+
+                    Rectangle {
+                        required property var modelData
+                        readonly property string sid: modelData.id ? String(modelData.id) : ""
+                        readonly property bool lensActive: Boolean(
+                            root.appController && root.appController.activeNavSection === "spaces" &&
+                            root.appController.activeSpaceLensId === sid)
+
+                        objectName: "railPinnedSpaceChip_" + sid
+                        Layout.alignment: Qt.AlignHCenter
+                        Layout.preferredWidth: 38
+                        Layout.preferredHeight: 38
+                        radius: ClarityTokens.radius_r10
+                        color: lensActive ? ClarityTokens.surfaceSelected
+                                          : (chipHover.hovered ? ClarityTokens.surfaceHover : "transparent")
+                        border.width: lensActive ? 1.5 : 0
+                        border.color: ClarityTokens.accent
+
+                        HoverHandler { id: chipHover }
+
+                        ClarityAvatar {
+                            anchors.centerIn: parent
+                            size: 28
+                            monogram: modelData.avatar_monogram ? String(modelData.avatar_monogram) : "S"
+                            colorIndex: modelData.avatar_color_index !== undefined ? modelData.avatar_color_index : 1
+                        }
+
+                        ToolTip.visible: chipHover.hovered
+                        ToolTip.text: modelData.display_name ? String(modelData.display_name) : ""
+
+                        MouseArea {
+                            anchors.fill: parent
+                            cursorShape: Qt.PointingHandCursor
+                            Accessible.role: Accessible.Button
+                            Accessible.name: modelData.display_name ? String(modelData.display_name) : ClarityStrings.spacesTitle
+                            onClicked: if (root.appController && sid.length > 0) {
+                                root.appController.activateSpaceLens(sid)
+                            }
+                        }
                     }
                 }
 
@@ -506,6 +616,85 @@ Item {
                 id: activityDetailCanvas
                 SplitView.fillWidth: true
                 SplitView.fillHeight: true
+                appController: root.appController
+            }
+        }
+
+        // 2-4. WP-M7 / ADR-0018 Native Spaces Lens Workbench (Switcher/Working List | Active Canvas | Attached Discussion / Outline)
+        Item {
+            id: spacesWorkbenchContainer
+            objectName: "spacesWorkbenchContainer"
+            visible: root.appController && root.appController.activeNavSection === "spaces"
+            Layout.fillWidth: true
+            Layout.fillHeight: true
+
+            SplitView {
+                id: spacesSplitView
+                anchors.fill: parent
+                orientation: Qt.Horizontal
+
+                handle: Rectangle {
+                    implicitWidth: 1
+                    color: ClarityTokens.separator
+                }
+
+                SpacesSidebarPane {
+                    id: spacesSidebarPane
+                    SplitView.minimumWidth: ClarityTokens.layout_sidebarMinWidth
+                    SplitView.preferredWidth: root.appController ? root.appController.sidebarWidth : ClarityTokens.layout_sidebarDefaultWidth
+                    SplitView.maximumWidth: ClarityTokens.layout_sidebarMaxWidth
+                    SplitView.fillHeight: true
+                    appController: root.appController
+                }
+
+                SpaceWorkCanvas {
+                    id: spaceWorkCanvas
+                    SplitView.fillWidth: true
+                    SplitView.fillHeight: true
+                    appController: root.appController
+                }
+
+                SpaceDiscussionDrawer {
+                    id: spaceDiscussionPane
+                    visible: Boolean(root.appController && root.appController.spaceDiscussionVisible)
+                    SplitView.preferredWidth: 340
+                    SplitView.minimumWidth: 280
+                    SplitView.maximumWidth: 460
+                    SplitView.fillHeight: true
+                    drawerTitle: (root.appController && root.appController.spaceDiscussionTitle)
+                                 ? root.appController.spaceDiscussionTitle : ClarityStrings.spacesDiscussion
+                    timelineModel: root.appController ? root.appController.spaceDiscussionTimeline : null
+                    highlightedMessageId: (root.appController && root.appController.spaceDiscussionHighlightedMessageId)
+                                          ? root.appController.spaceDiscussionHighlightedMessageId : ""
+                    roomId: (root.appController && root.appController.spaceDiscussionRoomId)
+                            ? root.appController.spaceDiscussionRoomId : ""
+                    authState: (root.appController && root.appController.authState) ? root.appController.authState : "ready"
+                    signalOwner: root.appController
+                    onSendMessage: function(txt) {
+                        if (root.appController) root.appController.sendSpaceDiscussionMessage(txt)
+                    }
+                    onCloseRequested: function() {
+                        if (root.appController) root.appController.closeSpaceDiscussion()
+                    }
+                }
+
+                SpaceOutlineDrawer {
+                    id: spaceOutlinePane
+                    visible: Boolean(root.appController && root.appController.spaceOutlineVisible &&
+                                     !root.appController.spaceDiscussionVisible)
+                    SplitView.preferredWidth: 340
+                    SplitView.minimumWidth: 280
+                    SplitView.maximumWidth: 440
+                    SplitView.fillHeight: true
+                    appController: root.appController
+                }
+            }
+
+            // One-time Welcome dialog overlaid on first Space visit
+            SpaceWelcomeDialog {
+                visible: Boolean(root.appController && root.appController.spaceWelcomeVisible)
+                anchors.fill: parent
+                z: 40
                 appController: root.appController
             }
         }

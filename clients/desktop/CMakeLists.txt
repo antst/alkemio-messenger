@@ -26,6 +26,7 @@ find_package(Qt6 6.8 REQUIRED COMPONENTS
     Svg
     Multimedia
 )
+find_package(Qt6 6.8 QUIET COMPONENTS WebEngineQuick)
 
 if(UNIX AND NOT APPLE)
     find_package(Qt6 6.8 REQUIRED COMPONENTS DBus)
@@ -91,6 +92,10 @@ add_library(alkemio_desktop_core STATIC
     src/bridge/MemoDocumentController.cpp
     src/bridge/WhiteboardDocumentController.h
     src/bridge/WhiteboardDocumentController.cpp
+    src/bridge/WopiOriginPolicy.h
+    src/bridge/WopiOriginPolicy.cpp
+    src/bridge/WopiDocumentController.h
+    src/bridge/WopiDocumentController.cpp
     src/board/AkdlDecoder.h
     src/board/AkdlDecoder.cpp
     src/board/WhiteboardCanvasItem.h
@@ -127,6 +132,14 @@ target_link_libraries(alkemio_desktop_core PUBLIC
     Qt6::Svg
     Qt6::Multimedia
 )
+
+if(Qt6WebEngineQuick_FOUND)
+    message(STATUS "Enabling isolated Collabora WOPI QtWebEngineQuick host")
+    target_compile_definitions(alkemio_desktop_core PUBLIC ALKEMIO_HAS_QT_WEBENGINE=1)
+    target_link_libraries(alkemio_desktop_core PUBLIC Qt6::WebEngineQuick)
+else()
+    message(STATUS "Qt6WebEngineQuick not found; building Collabora WOPI fallback host (with live attached Discussion drawer)")
+endif()
 
 if(UNIX AND NOT APPLE)
     target_link_libraries(alkemio_desktop_core PUBLIC
@@ -276,6 +289,18 @@ set_source_files_properties(
     PROPERTIES QT_QML_SINGLETON_TYPE TRUE
 )
 
+# Stage conditional WopiWebHost.qml cleanly (WebEngineQuick when present, fallback otherwise)
+if(Qt6WebEngineQuick_FOUND)
+    set(_wopi_host_src "${CMAKE_CURRENT_SOURCE_DIR}/qml/Documents/WopiWebHostWebEngine.qml")
+else()
+    set(_wopi_host_src "${CMAKE_CURRENT_SOURCE_DIR}/qml/Documents/WopiWebHostFallback.qml")
+endif()
+set(ALKEMIO_WOPI_HOST_QML "${ALKEMIO_GEN_QML_STAGE}/WopiWebHost.qml")
+configure_file("${_wopi_host_src}" "${ALKEMIO_WOPI_HOST_QML}" COPYONLY)
+set_source_files_properties("${ALKEMIO_WOPI_HOST_QML}" PROPERTIES
+    QT_RESOURCE_ALIAS "qml/Documents/WopiWebHost.qml"
+)
+
 qt_add_qml_module(alkemio_app_qml
     URI Alkemio.App
     VERSION 1.0
@@ -301,9 +326,16 @@ qt_add_qml_module(alkemio_app_qml
         qml/Settings/ProfileEditorDialog.qml
         qml/Notifications/NotificationsFeedPane.qml
         qml/Notifications/ActivityDetailPane.qml
+        qml/Spaces/SpacesSidebarPane.qml
+        qml/Spaces/SpaceWorkCanvas.qml
+        qml/Spaces/SpaceDiscussionDrawer.qml
+        qml/Spaces/SpaceOutlineDrawer.qml
+        qml/Spaces/SpaceWelcomeDialog.qml
         qml/Documents/DocumentWindow.qml
         qml/Documents/MemoEditorView.qml
         qml/Documents/WhiteboardWindow.qml
+        qml/Documents/WopiDocumentWindow.qml
+        ${ALKEMIO_WOPI_HOST_QML}
         qml/Timeline/ComposerBar.qml
         qml/Timeline/EmojiPickerPopover.qml
         qml/Timeline/HoverToolbar.qml

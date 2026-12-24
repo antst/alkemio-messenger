@@ -321,9 +321,34 @@ struct AlkemioNotificationItemDto {
     QString browserUrl;
     bool hasDocumentTarget = false;
     QString documentId;
-    QString documentKind; // "memo" | "whiteboard" (valid only when hasDocumentTarget is true)
+    QString documentKind; // "memo" | "whiteboard" | "office_text" | "office_sheet" | "office_slides" | "office_drawing"
     QString documentTitle;
     QString documentUrl;
+    QString targetRoomId;
+    QString targetMessageId;
+    QString targetSpaceId;
+    QString targetPostId;
+    QString targetRequestId;
+    QStringList requestAvailableEvents;
+};
+
+struct WopiDocumentSessionDto {
+    QString documentId;
+    QString docType; // "office_text" | "office_sheet" | "office_slides" | "office_drawing"
+    QString title;
+    QString editorUrl;
+    QString token;
+    QString expiresAt;
+    std::int64_t expiresAtMs = 0;
+    QString editDeniedReason;
+    bool canEdit = false;
+};
+
+struct RoomMessageContextPageDto {
+    QVector<TimelineItemDto> items;
+    bool targetEventFound = false;
+    QString startToken;
+    QString endToken;
 };
 
 struct DocumentCanDto {

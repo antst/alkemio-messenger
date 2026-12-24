@@ -35,6 +35,13 @@ QVariant NotificationFeedModel::data(const QModelIndex &index, int role) const {
     case DocumentKindRole: return it.documentKind;
     case DocumentTitleRole: return it.documentTitle;
     case DocumentUrlRole: return it.documentUrl;
+    case TargetRoomIdRole: return it.targetRoomId;
+    case TargetMessageIdRole: return it.targetMessageId;
+    case TargetSpaceIdRole: return it.targetSpaceId;
+    case TargetPostIdRole: return it.targetPostId;
+    case TargetRequestIdRole: return it.targetRequestId;
+    case RequestAvailableEventsRole: return it.requestAvailableEvents;
+    case SectionBucketRole: return classifyBucket(it);
     default: return {};
     }
 }
@@ -59,6 +66,13 @@ QHash<int, QByteArray> NotificationFeedModel::roleNames() const {
         {DocumentKindRole, "documentKind"},
         {DocumentTitleRole, "documentTitle"},
         {DocumentUrlRole, "documentUrl"},
+        {TargetRoomIdRole, "targetRoomId"},
+        {TargetMessageIdRole, "targetMessageId"},
+        {TargetSpaceIdRole, "targetSpaceId"},
+        {TargetPostIdRole, "targetPostId"},
+        {TargetRequestIdRole, "targetRequestId"},
+        {RequestAvailableEventsRole, "requestAvailableEvents"},
+        {SectionBucketRole, "sectionBucket"},
     };
 }
 
@@ -231,6 +245,115 @@ bool NotificationFeedModel::matchesFilter(const AlkemioNotificationItemDto &item
     return true;
 }
 
+QString NotificationFeedModel::classifyBucket(const AlkemioNotificationItemDto &item) {
+    const bool isMention = item.kind.contains(QLatin1String("mention"), Qt::CaseInsensitive) ||
+                           item.category.contains(QLatin1String("mention"), Qt::CaseInsensitive);
+    const bool isReply = item.kind.contains(QLatin1String("reply"), Qt::CaseInsensitive) ||
+                         item.kind.contains(QLatin1String("comment"), Qt::CaseInsensitive);
+    const bool isInvite = !item.targetRequestId.isEmpty() ||
+                          item.kind.contains(QLatin1String("invit"), Qt::CaseInsensitive) ||
+                          item.category.contains(QLatin1String("invit"), Qt::CaseInsensitive);
+    const bool isPoll = item.kind.contains(QLatin1String("poll"), Qt::CaseInsensitive) ||
+                        item.category.contains(QLatin1String("poll"), Qt::CaseInsensitive);
+    if (!item.isRead) {
+        if (isMention || isReply || isInvite || isPoll) {
+            return QStringLiteral("needs_you");
+        }
+        return QStringLiteral("moved");
+    }
+    if (isInvite || isPoll) {
+        return QStringLiteral("still_open");
+    }
+    return QStringLiteral("earlier");
+}
+
+QVariantMap NotificationFeedModel::itemToVariantMap(const AlkemioNotificationItemDto &it) {
+    return {
+        {QStringLiteral("entryType"), QStringLiteral("item")},
+        {QStringLiteral("notificationId"), it.id},
+        {QStringLiteral("category"), it.category},
+        {QStringLiteral("kind"), it.kind},
+        {QStringLiteral("title"), it.title},
+        {QStringLiteral("body"), it.body},
+        {QStringLiteral("actorName"), it.actorName},
+        {QStringLiteral("actorAvatarMxc"), it.actorAvatarMxc},
+        {QStringLiteral("actorAvatarMonogram"), it.actorAvatarMonogram},
+        {QStringLiteral("actorAvatarColorIndex"), it.actorAvatarColorIndex},
+        {QStringLiteral("isRead"), it.isRead},
+        {QStringLiteral("timestampText"), formatRelativeTimestamp(it.createdAtMs)},
+        {QStringLiteral("fullTimestampText"), formatFullTimestamp(it.createdAtMs)},
+        {QStringLiteral("browserUrl"), it.browserUrl},
+        {QStringLiteral("hasDocumentTarget"), it.hasDocumentTarget},
+        {QStringLiteral("documentId"), it.documentId},
+        {QStringLiteral("documentKind"), it.documentKind},
+        {QStringLiteral("documentTitle"), it.documentTitle},
+        {QStringLiteral("documentUrl"), it.documentUrl},
+        {QStringLiteral("targetRoomId"), it.targetRoomId},
+        {QStringLiteral("targetMessageId"), it.targetMessageId},
+        {QStringLiteral("targetSpaceId"), it.targetSpaceId},
+        {QStringLiteral("targetPostId"), it.targetPostId},
+        {QStringLiteral("targetRequestId"), it.targetRequestId},
+        {QStringLiteral("requestAvailableEvents"), it.requestAvailableEvents},
+        {QStringLiteral("sectionBucket"), classifyBucket(it)},
+    };
+}
+
+void NotificationFeedModel::rebuildBriefing() {
+    QVector<AlkemioNotificationItemDto> needsYou;
+    QVector<AlkemioNotificationItemDto> moved;
+    QVector<AlkemioNotificationItemDto> stillOpen;
+    QVector<AlkemioNotificationItemDto> earlier;
+    for (const auto &it : m_visibleItems) {
+        const QString bucket = classifyBucket(it);
+        if (bucket == QLatin1String("needs_you")) {
+            needsYou.append(it);
+        } else if (bucket == QLatin1String("moved")) {
+            moved.append(it);
+        } else if (bucket == QLatin1String("still_open")) {
+            stillOpen.append(it);
+        } else {
+            earlier.append(it);
+        }
+    }
+
+    QStringList queueIds;
+    queueIds.reserve(needsYou.size());
+    for (const auto &it : needsYou) {
+        queueIds.append(it.id);
+    }
+
+    QVariantList entries;
+    auto appendSection = [&entries](const QString &bucket, const QVector<AlkemioNotificationItemDto> &items) {
+        if (items.isEmpty()) {
+            return;
+        }
+        entries.append(QVariantMap{
+            {QStringLiteral("entryType"), QStringLiteral("section")},
+            {QStringLiteral("bucket"), bucket},
+            {QStringLiteral("count"), static_cast<int>(items.size())},
+        });
+        for (const auto &it : items) {
+            entries.append(itemToVariantMap(it));
+        }
+    };
+
+    appendSection(QStringLiteral("needs_you"), needsYou);
+    appendSection(QStringLiteral("moved"), moved);
+
+    if (!m_visibleItems.isEmpty() && (!needsYou.isEmpty() || !moved.isEmpty() || !stillOpen.isEmpty() || !earlier.isEmpty())) {
+        entries.append(QVariantMap{
+            {QStringLiteral("entryType"), QStringLiteral("caught_up_divider")},
+        });
+    }
+
+    appendSection(QStringLiteral("still_open"), stillOpen);
+    appendSection(QStringLiteral("earlier"), earlier);
+
+    m_briefingEntries = std::move(entries);
+    m_needsYouIds = std::move(queueIds);
+    emit briefingChanged();
+}
+
 void NotificationFeedModel::rebuildVisible() {
     beginResetModel();
     m_visibleItems.clear();
@@ -242,6 +365,7 @@ void NotificationFeedModel::rebuildVisible() {
     }
     endResetModel();
     emit countChanged();
+    rebuildBriefing();
 }
 
 QString NotificationFeedModel::formatRelativeTimestamp(std::int64_t tsMs) {

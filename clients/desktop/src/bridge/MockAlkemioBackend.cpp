@@ -5,7 +5,11 @@
 #include <QDateTime>
 #include <QDir>
 #include <QFile>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
 #include <QPointer>
+#include <QTimeZone>
 #include <QUuid>
 
 namespace alkemio::bridge {
@@ -433,6 +437,10 @@ void MockAlkemioBackend::seedDemoData() {
             .documentKind = QStringLiteral("memo"),
             .documentTitle = QStringLiteral("Climate Lab Policy Sprint"),
             .documentUrl = QStringLiteral("https://alkem.io/climate-lab/collaboration/policy-sprint"),
+            .targetRoomId = QStringLiteral("room-post-callout-comments"),
+            .targetMessageId = QStringLiteral("msg-callout-2"),
+            .targetSpaceId = QStringLiteral("space-coastal"),
+            .targetPostId = QStringLiteral("post-coastal-callout"),
         },
         AlkemioNotificationItemDto{
             .id = QStringLiteral("notif-2"),
@@ -451,19 +459,23 @@ void MockAlkemioBackend::seedDemoData() {
             .documentKind = QStringLiteral("whiteboard"),
             .documentTitle = QStringLiteral("Circular Mobility System Map"),
             .documentUrl = QStringLiteral("https://alkem.io/circular-cities/collaboration/mobility-map"),
+            .targetSpaceId = QStringLiteral("space-mobility"),
         },
         AlkemioNotificationItemDto{
             .id = QStringLiteral("notif-3"),
             .category = QStringLiteral("Invitation"),
             .kind = QStringLiteral("SPACE_INVITE"),
-            .title = QStringLiteral("Sofia Morales invited you to Open Civic Innovation"),
-            .body = QStringLiteral("Join the working group coordinating EU municipal climate pilots."),
+            .title = QStringLiteral("Sofia Morales invited you to Community Energy Grid"),
+            .body = QStringLiteral("Join the working group coordinating municipal clean-energy microgrid pilots."),
             .actorName = QStringLiteral("Sofia Morales"),
             .actorAvatarMonogram = QStringLiteral("SM"),
             .actorAvatarColorIndex = 4,
             .isRead = false,
             .createdAtMs = now - 2 * hr,
-            .browserUrl = QStringLiteral("https://alkem.io/open-civic-innovation"),
+            .browserUrl = QStringLiteral("https://alkem.io/community-energy-grid"),
+            .targetSpaceId = QStringLiteral("space-energy"),
+            .targetRequestId = QStringLiteral("req-energy-invite"),
+            .requestAvailableEvents = QStringList{QStringLiteral("accept"), QStringLiteral("decline")},
         },
         AlkemioNotificationItemDto{
             .id = QStringLiteral("notif-4"),
@@ -477,6 +489,7 @@ void MockAlkemioBackend::seedDemoData() {
             .isRead = true,
             .createdAtMs = now - 26 * hr,
             .browserUrl = QStringLiteral("https://alkem.io/alkemio/updates/clarity-milestone"),
+            .targetSpaceId = QStringLiteral("space-coastal"),
         },
     };
 
@@ -883,6 +896,788 @@ void MockAlkemioBackend::seedDemoData() {
             }
         }
     }
+
+    // ---- WP-M7: Synthetic Spaces Lens, Posts, Polls, Responses, Updates & WOPI fixtures ----
+    auto makeActor = [](const QString &id,
+                        const QString &name,
+                        const QString &handle,
+                        const QString &mono,
+                        int colorIdx) -> QVariantMap {
+        return {
+            {QStringLiteral("id"), id},
+            {QStringLiteral("display_name"), name},
+            {QStringLiteral("handle"), handle},
+            {QStringLiteral("actor_type"), QStringLiteral("user")},
+            {QStringLiteral("avatar_mxc"), QVariant()},
+            {QStringLiteral("avatar_monogram"), mono},
+            {QStringLiteral("avatar_color_index"), colorIdx},
+        };
+    };
+
+    const QVariantMap actorMaya = makeActor(QStringLiteral("actor-maya"), QStringLiteral("Maya Lin"),
+                                            QStringLiteral("mayalin"), QStringLiteral("ML"), 1);
+    const QVariantMap actorLiam = makeActor(QStringLiteral("actor-liam"), QStringLiteral("Liam Patel"),
+                                            QStringLiteral("liampatel"), QStringLiteral("LP"), 2);
+    const QVariantMap actorSofia = makeActor(QStringLiteral("actor-sofia"), QStringLiteral("Sofia Morales"),
+                                             QStringLiteral("sofiamorales"), QStringLiteral("SM"), 4);
+    const QVariantMap actorNoah = makeActor(QStringLiteral("actor-noah"), QStringLiteral("Noah Kim"),
+                                            QStringLiteral("noahkim"), QStringLiteral("NK"), 3);
+
+    const QVariantMap spaceCoastal{
+        {QStringLiteral("id"), QStringLiteral("space-coastal")},
+        {QStringLiteral("parent_id"), QVariant()},
+        {QStringLiteral("parent_title"), QVariant()},
+        {QStringLiteral("handle"), QStringLiteral("coastal")},
+        {QStringLiteral("display_name"), QStringLiteral("Coastal Resilience")},
+        {QStringLiteral("tagline"), QStringLiteral("Community-led flood adaptation & harbor pilot sites.")},
+        {QStringLiteral("url"), QStringLiteral("https://alkem.io/coastal")},
+        {QStringLiteral("kind"), QStringLiteral("space")},
+        {QStringLiteral("status"), QStringLiteral("active")},
+        {QStringLiteral("depth"), 0},
+        {QStringLiteral("audience"), QStringLiteral("registered")},
+        {QStringLiteral("member_count"), 24},
+        {QStringLiteral("current_stage_name"), QStringLiteral("Evaluate submissions")},
+        {QStringLiteral("avatar_monogram"), QStringLiteral("CR")},
+        {QStringLiteral("avatar_color_index"), 1},
+        {QStringLiteral("is_pinned_local"), true},
+        {QStringLiteral("last_participated_at_ms"), now - 12 * min},
+    };
+    const QVariantMap spaceHarbor{
+        {QStringLiteral("id"), QStringLiteral("space-coastal-harbor")},
+        {QStringLiteral("parent_id"), QStringLiteral("space-coastal")},
+        {QStringLiteral("parent_title"), QStringLiteral("Coastal Resilience")},
+        {QStringLiteral("handle"), QStringLiteral("harbor-pilot")},
+        {QStringLiteral("display_name"), QStringLiteral("Harbor Pilot")},
+        {QStringLiteral("tagline"), QStringLiteral("Field instrumentation & tidal surge sensors.")},
+        {QStringLiteral("url"), QStringLiteral("https://alkem.io/coastal/harbor-pilot")},
+        {QStringLiteral("kind"), QStringLiteral("space")},
+        {QStringLiteral("status"), QStringLiteral("active")},
+        {QStringLiteral("depth"), 1},
+        {QStringLiteral("audience"), QStringLiteral("registered")},
+        {QStringLiteral("member_count"), 9},
+        {QStringLiteral("current_stage_name"), QStringLiteral("Field testing")},
+        {QStringLiteral("avatar_monogram"), QStringLiteral("HP")},
+        {QStringLiteral("avatar_color_index"), 2},
+        {QStringLiteral("is_pinned_local"), false},
+        {QStringLiteral("last_participated_at_ms"), now - 3 * hr},
+    };
+    const QVariantMap spaceMobility{
+        {QStringLiteral("id"), QStringLiteral("space-mobility")},
+        {QStringLiteral("parent_id"), QVariant()},
+        {QStringLiteral("parent_title"), QVariant()},
+        {QStringLiteral("handle"), QStringLiteral("mobility")},
+        {QStringLiteral("display_name"), QStringLiteral("Clean Mobility Lab")},
+        {QStringLiteral("tagline"), QStringLiteral("Shared cargo-bike & micro-transit corridors.")},
+        {QStringLiteral("url"), QStringLiteral("https://alkem.io/mobility")},
+        {QStringLiteral("kind"), QStringLiteral("space")},
+        {QStringLiteral("status"), QStringLiteral("active")},
+        {QStringLiteral("depth"), 0},
+        {QStringLiteral("audience"), QStringLiteral("public")},
+        {QStringLiteral("member_count"), 18},
+        {QStringLiteral("current_stage_name"), QStringLiteral("Prototype sprint")},
+        {QStringLiteral("avatar_monogram"), QStringLiteral("CM")},
+        {QStringLiteral("avatar_color_index"), 3},
+        {QStringLiteral("is_pinned_local"), true},
+        {QStringLiteral("last_participated_at_ms"), now - 45 * min},
+    };
+    const QVariantMap spaceEnergy{
+        {QStringLiteral("id"), QStringLiteral("space-energy")},
+        {QStringLiteral("parent_id"), QVariant()},
+        {QStringLiteral("parent_title"), QVariant()},
+        {QStringLiteral("handle"), QStringLiteral("energy")},
+        {QStringLiteral("display_name"), QStringLiteral("Community Energy Grid")},
+        {QStringLiteral("tagline"), QStringLiteral("Neighborhood solar microgrid cooperatives.")},
+        {QStringLiteral("url"), QStringLiteral("https://alkem.io/energy")},
+        {QStringLiteral("kind"), QStringLiteral("space")},
+        {QStringLiteral("status"), QStringLiteral("active")},
+        {QStringLiteral("depth"), 0},
+        {QStringLiteral("audience"), QStringLiteral("registered")},
+        {QStringLiteral("member_count"), 31},
+        {QStringLiteral("current_stage_name"), QStringLiteral("Discovery")},
+        {QStringLiteral("avatar_monogram"), QStringLiteral("CE")},
+        {QStringLiteral("avatar_color_index"), 4},
+        {QStringLiteral("is_pinned_local"), false},
+        {QStringLiteral("last_participated_at_ms"), now - 24 * hr},
+    };
+
+    m_spaces = {spaceCoastal, spaceMobility, spaceHarbor, spaceEnergy};
+
+    m_spaceDetails.insert(
+        QStringLiteral("space-coastal"),
+        QVariantMap{
+            {QStringLiteral("summary"), spaceCoastal},
+            {QStringLiteral("description"),
+             QStringLiteral("Coordinating municipal coastal pilots, shared engineering criteria, and transparent funding votes across harbor districts.")},
+            {QStringLiteral("tags"), QStringList{QStringLiteral("Climate"), QStringLiteral("Adaptation"), QStringLiteral("Pilots")}},
+            {QStringLiteral("stages"),
+             QVariantList{
+                 QVariantMap{
+                     {QStringLiteral("id"), QStringLiteral("stage-coastal-1")},
+                     {QStringLiteral("name"), QStringLiteral("Collect proposals")},
+                     {QStringLiteral("description"), QStringLiteral("Gather municipal site candidates and baseline risk maps.")},
+                     {QStringLiteral("sort_order"), 0},
+                     {QStringLiteral("is_current"), false},
+                     {QStringLiteral("is_hidden"), false},
+                 },
+                 QVariantMap{
+                     {QStringLiteral("id"), QStringLiteral("stage-coastal-2")},
+                     {QStringLiteral("name"), QStringLiteral("Evaluate submissions")},
+                     {QStringLiteral("description"), QStringLiteral("Review submitted pilot locations, budgets, and select the Q3 site.")},
+                     {QStringLiteral("sort_order"), 1},
+                     {QStringLiteral("is_current"), true},
+                     {QStringLiteral("is_hidden"), false},
+                 },
+                 QVariantMap{
+                     {QStringLiteral("id"), QStringLiteral("stage-coastal-hidden")},
+                     {QStringLiteral("name"), QStringLiteral("Internal draft stage")},
+                     {QStringLiteral("description"), QStringLiteral("Hidden stage should never appear in native selector.")},
+                     {QStringLiteral("sort_order"), 2},
+                     {QStringLiteral("is_current"), false},
+                     {QStringLiteral("is_hidden"), true},
+                 },
+             }},
+            {QStringLiteral("current_stage_id"), QStringLiteral("stage-coastal-2")},
+            {QStringLiteral("subspaces"), QVariantList{spaceHarbor}},
+            {QStringLiteral("leads"), QVariantList{actorMaya, actorLiam}},
+            {QStringLiteral("host"), actorMaya},
+            {QStringLiteral("video_call_url"), QStringLiteral("https://meet.alkem.io/coastal-resilience-sync")},
+            {QStringLiteral("updates_room_id"), QStringLiteral("room-space-coastal-updates")},
+            {QStringLiteral("membership"),
+             QVariantMap{
+                 {QStringLiteral("status"), QStringLiteral("member")},
+                 {QStringLiteral("roles"), QStringList{QStringLiteral("member")}},
+                 {QStringLiteral("request_id"), QVariant()},
+                 {QStringLiteral("request_available_events"), QStringList{}},
+                 {QStringLiteral("would_join"), QVariantList{}},
+             }},
+            {QStringLiteral("can"),
+             QVariantMap{
+                 {QStringLiteral("read"), true},
+                 {QStringLiteral("update"), false},
+                 {QStringLiteral("create_post"), true},
+                 {QStringLiteral("create_event"), true},
+                 {QStringLiteral("create_document"), true},
+                 {QStringLiteral("invite"), false},
+                 {QStringLiteral("read_activity"), true},
+                 {QStringLiteral("join"), false},
+                 {QStringLiteral("apply"), false},
+             }},
+        });
+
+    m_spaceDetails.insert(
+        QStringLiteral("space-coastal-harbor"),
+        QVariantMap{
+            {QStringLiteral("summary"), spaceHarbor},
+            {QStringLiteral("description"),
+             QStringLiteral("Deploying low-power tidal level sensors and publishing open telemetry feeds.")},
+            {QStringLiteral("tags"), QStringList{QStringLiteral("Sensors"), QStringLiteral("Hydrology")}},
+            {QStringLiteral("stages"),
+             QVariantList{
+                 QVariantMap{
+                     {QStringLiteral("id"), QStringLiteral("stage-harbor-1")},
+                     {QStringLiteral("name"), QStringLiteral("Field testing")},
+                     {QStringLiteral("description"), QStringLiteral("Calibrate tide gauges along pier pilings.")},
+                     {QStringLiteral("sort_order"), 0},
+                     {QStringLiteral("is_current"), true},
+                     {QStringLiteral("is_hidden"), false},
+                 },
+             }},
+            {QStringLiteral("current_stage_id"), QStringLiteral("stage-harbor-1")},
+            {QStringLiteral("subspaces"), QVariantList{}},
+            {QStringLiteral("leads"), QVariantList{actorLiam}},
+            {QStringLiteral("host"), actorLiam},
+            {QStringLiteral("video_call_url"), QVariant()},
+            {QStringLiteral("updates_room_id"), QVariant()},
+            {QStringLiteral("membership"),
+             QVariantMap{
+                 {QStringLiteral("status"), QStringLiteral("none")},
+                 {QStringLiteral("roles"), QStringList{}},
+                 {QStringLiteral("request_id"), QVariant()},
+                 {QStringLiteral("request_available_events"), QStringList{}},
+                 {QStringLiteral("would_join"),
+                  QVariantList{
+                      QVariantMap{
+                          {QStringLiteral("display_name"), QStringLiteral("Coastal Resilience")},
+                          {QStringLiteral("url"), QStringLiteral("https://alkem.io/coastal")},
+                      },
+                  }},
+             }},
+            {QStringLiteral("can"),
+             QVariantMap{
+                 {QStringLiteral("read"), true},
+                 {QStringLiteral("join"), true},
+                 {QStringLiteral("apply"), false},
+             }},
+        });
+
+    m_spaceDetails.insert(
+        QStringLiteral("space-mobility"),
+        QVariantMap{
+            {QStringLiteral("summary"), spaceMobility},
+            {QStringLiteral("description"),
+             QStringLiteral("Designing zero-emission neighborhood logistics hubs and shared bicycle infrastructure.")},
+            {QStringLiteral("tags"), QStringList{QStringLiteral("Mobility"), QStringLiteral("Transit")}},
+            {QStringLiteral("stages"),
+             QVariantList{
+                 QVariantMap{
+                     {QStringLiteral("id"), QStringLiteral("stage-mob-1")},
+                     {QStringLiteral("name"), QStringLiteral("Prototype sprint")},
+                     {QStringLiteral("description"), QStringLiteral("Draft street corridor specs and gather resident input.")},
+                     {QStringLiteral("sort_order"), 0},
+                     {QStringLiteral("is_current"), true},
+                     {QStringLiteral("is_hidden"), false},
+                 },
+             }},
+            {QStringLiteral("current_stage_id"), QStringLiteral("stage-mob-1")},
+            {QStringLiteral("subspaces"), QVariantList{}},
+            {QStringLiteral("leads"), QVariantList{actorSofia}},
+            {QStringLiteral("host"), actorSofia},
+            {QStringLiteral("video_call_url"), QStringLiteral("https://meet.alkem.io/mobility-lab")},
+            {QStringLiteral("updates_room_id"), QVariant()},
+            {QStringLiteral("membership"),
+             QVariantMap{
+                 {QStringLiteral("status"), QStringLiteral("member")},
+                 {QStringLiteral("roles"), QStringList{QStringLiteral("member")}},
+                 {QStringLiteral("request_id"), QVariant()},
+                 {QStringLiteral("request_available_events"), QStringList{}},
+                 {QStringLiteral("would_join"), QVariantList{}},
+             }},
+            {QStringLiteral("can"),
+             QVariantMap{
+                 {QStringLiteral("read"), true},
+                 {QStringLiteral("create_post"), true},
+                 {QStringLiteral("join"), false},
+             }},
+        });
+
+    m_spaceDetails.insert(
+        QStringLiteral("space-energy"),
+        QVariantMap{
+            {QStringLiteral("summary"), spaceEnergy},
+            {QStringLiteral("description"),
+             QStringLiteral("Shared rooftop solar cooperatives and local balancing governance.")},
+            {QStringLiteral("tags"), QStringList{QStringLiteral("Energy"), QStringLiteral("Cooperatives")}},
+            {QStringLiteral("stages"), QVariantList{}},
+            {QStringLiteral("current_stage_id"), QVariant()},
+            {QStringLiteral("subspaces"), QVariantList{}},
+            {QStringLiteral("leads"), QVariantList{actorSofia}},
+            {QStringLiteral("host"), actorSofia},
+            {QStringLiteral("video_call_url"), QVariant()},
+            {QStringLiteral("updates_room_id"), QVariant()},
+            {QStringLiteral("membership"),
+             QVariantMap{
+                 {QStringLiteral("status"), QStringLiteral("invited")},
+                 {QStringLiteral("roles"), QStringList{}},
+                 {QStringLiteral("request_id"), QStringLiteral("req-energy-invite")},
+                 {QStringLiteral("request_available_events"), QStringList{QStringLiteral("accept"), QStringLiteral("decline")}},
+                 {QStringLiteral("would_join"), QVariantList{}},
+             }},
+            {QStringLiteral("can"),
+             QVariantMap{
+                 {QStringLiteral("read"), true},
+                 {QStringLiteral("join"), false},
+                 {QStringLiteral("apply"), false},
+             }},
+        });
+
+    // Mark space-coastal as already welcomed; leave space-mobility unwelcomed so one-time Welcome dialog fires!
+    m_spaceLensStates.insert(
+        QStringLiteral("space-coastal"),
+        QVariantMap{
+            {QStringLiteral("space_id"), QStringLiteral("space-coastal")},
+            {QStringLiteral("active_stage_id"), QStringLiteral("stage-coastal-2")},
+            {QStringLiteral("active_post_id"), QVariant()},
+            {QStringLiteral("active_response_id"), QVariant()},
+            {QStringLiteral("welcomed_at_ms"), now - 24 * hr},
+            {QStringLiteral("updated_at_ms"), now - 24 * hr},
+        });
+
+    // Typed Posts for `space-coastal`
+    const QVariantMap postPoll{
+        {QStringLiteral("id"), QStringLiteral("post-coastal-poll")},
+        {QStringLiteral("space_id"), QStringLiteral("space-coastal")},
+        {QStringLiteral("space_title"), QStringLiteral("Coastal Resilience")},
+        {QStringLiteral("parent_post_id"), QVariant()},
+        {QStringLiteral("stage_id"), QStringLiteral("stage-coastal-2")},
+        {QStringLiteral("stage_name"), QStringLiteral("Evaluate submissions")},
+        {QStringLiteral("handle"), QStringLiteral("choose-pilot-location")},
+        {QStringLiteral("url"), QStringLiteral("https://alkem.io/coastal/posts/choose-pilot-location")},
+        {QStringLiteral("title"), QStringLiteral("Choose a pilot location")},
+        {QStringLiteral("tagline"), QStringLiteral("Pick 1 or 2 candidate districts for Q3 tidal barrier funding.")},
+        {QStringLiteral("description"),
+         QStringLiteral("Select up to two harbor districts below and click Submit to record your vote before Friday 16:00 UTC.")},
+        {QStringLiteral("tags"), QStringList{QStringLiteral("Vote"), QStringLiteral("Q3")}},
+        {QStringLiteral("sort_order"), 0},
+        {QStringLiteral("status"), QStringLiteral("published")},
+        {QStringLiteral("content_kind"), QStringLiteral("poll")},
+        {QStringLiteral("response_kind"), QVariant()},
+        {QStringLiteral("response_count"), 0},
+        {QStringLiteral("comments_enabled"), true},
+        {QStringLiteral("author"), actorMaya},
+        {QStringLiteral("created_at_ms"), now - 5 * hr},
+        {QStringLiteral("updated_at_ms"), now - 20 * min},
+        {QStringLiteral("reaction_total"), 5},
+        {QStringLiteral("my_reaction_emoji"), QVariant()},
+        {QStringLiteral("room"),
+         QVariantMap{
+             {QStringLiteral("id"), QStringLiteral("room-post-callout-comments")},
+             {QStringLiteral("kind"), QStringLiteral("comments")},
+             {QStringLiteral("message_count"), 3},
+             {QStringLiteral("last_message_at_ms"), now - 10 * min},
+             {QStringLiteral("can_create_message"), true},
+             {QStringLiteral("can_react"), true},
+         }},
+        {QStringLiteral("can"),
+         QVariantMap{
+             {QStringLiteral("read"), true},
+             {QStringLiteral("comment"), true},
+             {QStringLiteral("react"), true},
+             {QStringLiteral("vote"), true},
+             {QStringLiteral("respond"), false},
+         }},
+        {QStringLiteral("poll"),
+         QVariantMap{
+             {QStringLiteral("question"), QStringLiteral("Which pilot districts should advance to Q3 funding?")},
+             {QStringLiteral("status"), QStringLiteral("open")},
+             {QStringLiteral("deadline_ms"), now + 24 * hr},
+             {QStringLiteral("total_votes"), 14},
+             {QStringLiteral("my_votes"), QStringList{}},
+             {QStringLiteral("allows_multiple"), true},
+             {QStringLiteral("min_choices"), 1},
+             {QStringLiteral("max_choices"), 2},
+             {QStringLiteral("options"),
+              QVariantList{
+                  QVariantMap{{QStringLiteral("id"), QStringLiteral("opt-rotterdam")}, {QStringLiteral("value"), QStringLiteral("Rotterdam South")}, {QStringLiteral("sort_order"), 0}, {QStringLiteral("votes"), 7}, {QStringLiteral("percentage"), 50}, {QStringLiteral("mine"), false}},
+                  QVariantMap{{QStringLiteral("id"), QStringLiteral("opt-zeeland")}, {QStringLiteral("value"), QStringLiteral("Zeeland Delta")}, {QStringLiteral("sort_order"), 1}, {QStringLiteral("votes"), 4}, {QStringLiteral("percentage"), 29}, {QStringLiteral("mine"), false}},
+                  QVariantMap{{QStringLiteral("id"), QStringLiteral("opt-northpier")}, {QStringLiteral("value"), QStringLiteral("North Pier")}, {QStringLiteral("sort_order"), 2}, {QStringLiteral("votes"), 3}, {QStringLiteral("percentage"), 21}, {QStringLiteral("mine"), false}},
+              }},
+         }},
+    };
+
+    const QVariantMap postCallout{
+        {QStringLiteral("id"), QStringLiteral("post-coastal-callout")},
+        {QStringLiteral("space_id"), QStringLiteral("space-coastal")},
+        {QStringLiteral("space_title"), QStringLiteral("Coastal Resilience")},
+        {QStringLiteral("parent_post_id"), QVariant()},
+        {QStringLiteral("stage_id"), QStringLiteral("stage-coastal-2")},
+        {QStringLiteral("stage_name"), QStringLiteral("Evaluate submissions")},
+        {QStringLiteral("handle"), QStringLiteral("pilot-location-proposals")},
+        {QStringLiteral("url"), QStringLiteral("https://alkem.io/coastal/posts/pilot-location-proposals")},
+        {QStringLiteral("title"), QStringLiteral("Pilot location proposals")},
+        {QStringLiteral("tagline"), QStringLiteral("Structured municipal site submissions for Review Mode.")},
+        {QStringLiteral("description"),
+         QStringLiteral("Each submission includes flood-surge baseline metrics, estimated sensor maintenance costs, and community stewardship commitments.")},
+        {QStringLiteral("tags"), QStringList{QStringLiteral("Callout"), QStringLiteral("Proposals")}},
+        {QStringLiteral("sort_order"), 1},
+        {QStringLiteral("status"), QStringLiteral("published")},
+        {QStringLiteral("content_kind"), QStringLiteral("text")},
+        {QStringLiteral("response_kind"), QStringLiteral("text")},
+        {QStringLiteral("response_count"), 3},
+        {QStringLiteral("comments_enabled"), true},
+        {QStringLiteral("author"), actorLiam},
+        {QStringLiteral("created_at_ms"), now - 8 * hr},
+        {QStringLiteral("updated_at_ms"), now - 15 * min},
+        {QStringLiteral("reaction_total"), 8},
+        {QStringLiteral("room"),
+         QVariantMap{
+             {QStringLiteral("id"), QStringLiteral("room-post-callout-comments")},
+             {QStringLiteral("kind"), QStringLiteral("comments")},
+             {QStringLiteral("message_count"), 3},
+             {QStringLiteral("last_message_at_ms"), now - 10 * min},
+             {QStringLiteral("can_create_message"), true},
+             {QStringLiteral("can_react"), true},
+         }},
+        {QStringLiteral("can"),
+         QVariantMap{
+             {QStringLiteral("read"), true},
+             {QStringLiteral("comment"), true},
+             {QStringLiteral("react"), true},
+             {QStringLiteral("respond"), true},
+             {QStringLiteral("read_all_responses"), true},
+         }},
+    };
+
+    const QVariantMap postBudgetOffice{
+        {QStringLiteral("id"), QStringLiteral("post-coastal-budget")},
+        {QStringLiteral("space_id"), QStringLiteral("space-coastal")},
+        {QStringLiteral("space_title"), QStringLiteral("Coastal Resilience")},
+        {QStringLiteral("stage_id"), QStringLiteral("stage-coastal-2")},
+        {QStringLiteral("stage_name"), QStringLiteral("Evaluate submissions")},
+        {QStringLiteral("handle"), QStringLiteral("q3-pilot-budget")},
+        {QStringLiteral("url"), QStringLiteral("https://alkem.io/coastal/posts/q3-pilot-budget")},
+        {QStringLiteral("title"), QStringLiteral("Q3 Pilot Budget.ods")},
+        {QStringLiteral("tagline"), QStringLiteral("Collabora spreadsheet comparing site costs & municipal matching grants.")},
+        {QStringLiteral("description"),
+         QStringLiteral("Opens in an isolated Collabora Office pop-out window with its attached Discussion drawer.")},
+        {QStringLiteral("tags"), QStringList{QStringLiteral("Budget"), QStringLiteral("Spreadsheet")}},
+        {QStringLiteral("sort_order"), 2},
+        {QStringLiteral("status"), QStringLiteral("published")},
+        {QStringLiteral("content_kind"), QStringLiteral("document")},
+        {QStringLiteral("response_count"), 0},
+        {QStringLiteral("comments_enabled"), true},
+        {QStringLiteral("author"), actorMaya},
+        {QStringLiteral("created_at_ms"), now - 10 * hr},
+        {QStringLiteral("updated_at_ms"), now - 30 * min},
+        {QStringLiteral("reaction_total"), 4},
+        {QStringLiteral("room"),
+         QVariantMap{
+             {QStringLiteral("id"), QStringLiteral("room-doc-office-budget")},
+             {QStringLiteral("kind"), QStringLiteral("comments")},
+             {QStringLiteral("message_count"), 2},
+             {QStringLiteral("last_message_at_ms"), now - 25 * min},
+             {QStringLiteral("can_create_message"), true},
+             {QStringLiteral("can_react"), true},
+         }},
+        {QStringLiteral("document"),
+         QVariantMap{
+             {QStringLiteral("id"), QStringLiteral("doc-office-budget")},
+             {QStringLiteral("doc_type"), QStringLiteral("office_sheet")},
+             {QStringLiteral("engine"), QStringLiteral("wopi")},
+             {QStringLiteral("title"), QStringLiteral("Q3 Pilot Budget")},
+             {QStringLiteral("url"), QStringLiteral("https://alkem.io/coastal/documents/q3-pilot-budget")},
+             {QStringLiteral("can_read"), true},
+             {QStringLiteral("can_edit"), true},
+             {QStringLiteral("updated_at_ms"), now - 30 * min},
+         }},
+        {QStringLiteral("can"), QVariantMap{{QStringLiteral("read"), true}, {QStringLiteral("comment"), true}}},
+    };
+
+    const QVariantMap postMemoDoc{
+        {QStringLiteral("id"), QStringLiteral("post-coastal-criteria")},
+        {QStringLiteral("space_id"), QStringLiteral("space-coastal")},
+        {QStringLiteral("space_title"), QStringLiteral("Coastal Resilience")},
+        {QStringLiteral("stage_id"), QStringLiteral("stage-coastal-2")},
+        {QStringLiteral("stage_name"), QStringLiteral("Evaluate submissions")},
+        {QStringLiteral("handle"), QStringLiteral("evaluation-criteria")},
+        {QStringLiteral("url"), QStringLiteral("https://alkem.io/coastal/posts/evaluation-criteria")},
+        {QStringLiteral("title"), QStringLiteral("Evaluation criteria")},
+        {QStringLiteral("tagline"), QStringLiteral("Native collaborative Memo defining scoring rubrics.")},
+        {QStringLiteral("description"), QStringLiteral("Collaborative rubric shared across municipal engineering teams.")},
+        {QStringLiteral("sort_order"), 3},
+        {QStringLiteral("status"), QStringLiteral("published")},
+        {QStringLiteral("content_kind"), QStringLiteral("document")},
+        {QStringLiteral("response_count"), 0},
+        {QStringLiteral("comments_enabled"), true},
+        {QStringLiteral("author"), actorMaya},
+        {QStringLiteral("created_at_ms"), now - 16 * hr},
+        {QStringLiteral("updated_at_ms"), now - 2 * hr},
+        {QStringLiteral("document"),
+         QVariantMap{
+             {QStringLiteral("id"), QStringLiteral("doc-memo-policy")},
+             {QStringLiteral("doc_type"), QStringLiteral("memo")},
+             {QStringLiteral("engine"), QStringLiteral("collab")},
+             {QStringLiteral("title"), QStringLiteral("Climate Lab Policy Sprint")},
+             {QStringLiteral("url"), QStringLiteral("https://alkem.io/climate-lab/collaboration/policy-sprint")},
+             {QStringLiteral("can_read"), true},
+             {QStringLiteral("can_edit"), true},
+             {QStringLiteral("updated_at_ms"), now - 2 * hr},
+         }},
+        {QStringLiteral("can"), QVariantMap{{QStringLiteral("read"), true}, {QStringLiteral("comment"), true}}},
+    };
+
+    const QVariantMap postBoardDoc{
+        {QStringLiteral("id"), QStringLiteral("post-coastal-board")},
+        {QStringLiteral("space_id"), QStringLiteral("space-coastal")},
+        {QStringLiteral("space_title"), QStringLiteral("Coastal Resilience")},
+        {QStringLiteral("stage_id"), QStringLiteral("stage-coastal-1")},
+        {QStringLiteral("stage_name"), QStringLiteral("Collect proposals")},
+        {QStringLiteral("handle"), QStringLiteral("stakeholder-map")},
+        {QStringLiteral("url"), QStringLiteral("https://alkem.io/coastal/posts/stakeholder-map")},
+        {QStringLiteral("title"), QStringLiteral("Coastal stakeholder map")},
+        {QStringLiteral("tagline"), QStringLiteral("Native Whiteboard mapping harbor agencies & community leads.")},
+        {QStringLiteral("sort_order"), 4},
+        {QStringLiteral("status"), QStringLiteral("published")},
+        {QStringLiteral("content_kind"), QStringLiteral("document")},
+        {QStringLiteral("response_count"), 0},
+        {QStringLiteral("comments_enabled"), true},
+        {QStringLiteral("author"), actorLiam},
+        {QStringLiteral("created_at_ms"), now - 20 * hr},
+        {QStringLiteral("updated_at_ms"), now - 4 * hr},
+        {QStringLiteral("document"),
+         QVariantMap{
+             {QStringLiteral("id"), QStringLiteral("doc-board-mobility")},
+             {QStringLiteral("doc_type"), QStringLiteral("whiteboard")},
+             {QStringLiteral("engine"), QStringLiteral("collab")},
+             {QStringLiteral("title"), QStringLiteral("Circular Mobility System Map")},
+             {QStringLiteral("url"), QStringLiteral("https://alkem.io/circular-cities/collaboration/mobility-map")},
+             {QStringLiteral("can_read"), true},
+             {QStringLiteral("can_edit"), true},
+             {QStringLiteral("updated_at_ms"), now - 4 * hr},
+         }},
+        {QStringLiteral("can"), QVariantMap{{QStringLiteral("read"), true}, {QStringLiteral("comment"), true}}},
+    };
+
+    const QVariantMap postEvent{
+        {QStringLiteral("id"), QStringLiteral("post-coastal-event")},
+        {QStringLiteral("space_id"), QStringLiteral("space-coastal")},
+        {QStringLiteral("space_title"), QStringLiteral("Coastal Resilience")},
+        {QStringLiteral("stage_id"), QStringLiteral("stage-coastal-2")},
+        {QStringLiteral("stage_name"), QStringLiteral("Evaluate submissions")},
+        {QStringLiteral("handle"), QStringLiteral("community-workshop")},
+        {QStringLiteral("title"), QStringLiteral("Community evaluation workshop")},
+        {QStringLiteral("tagline"), QStringLiteral("Walk through shortlisted harbor sites with hydrology engineers.")},
+        {QStringLiteral("sort_order"), 5},
+        {QStringLiteral("status"), QStringLiteral("published")},
+        {QStringLiteral("content_kind"), QStringLiteral("event")},
+        {QStringLiteral("response_count"), 0},
+        {QStringLiteral("comments_enabled"), true},
+        {QStringLiteral("author"), actorSofia},
+        {QStringLiteral("created_at_ms"), now - 14 * hr},
+        {QStringLiteral("updated_at_ms"), now - 1 * hr},
+        {QStringLiteral("event"),
+         QVariantMap{
+             {QStringLiteral("starts_at"), QStringLiteral("2026-12-27T14:00:00Z")},
+             {QStringLiteral("ends_at"), QStringLiteral("2026-12-27T15:30:00Z")},
+             {QStringLiteral("all_day"), false},
+             {QStringLiteral("timezone"), QStringLiteral("Europe/Amsterdam")},
+             {QStringLiteral("location"), QStringLiteral("Harbor Civic Hall · Room B")},
+             {QStringLiteral("event_type"), QStringLiteral("hybrid")},
+         }},
+        {QStringLiteral("can"), QVariantMap{{QStringLiteral("read"), true}, {QStringLiteral("comment"), true}}},
+    };
+
+    const QVariantMap postLink{
+        {QStringLiteral("id"), QStringLiteral("post-coastal-link")},
+        {QStringLiteral("space_id"), QStringLiteral("space-coastal")},
+        {QStringLiteral("space_title"), QStringLiteral("Coastal Resilience")},
+        {QStringLiteral("stage_id"), QStringLiteral("stage-coastal-1")},
+        {QStringLiteral("stage_name"), QStringLiteral("Collect proposals")},
+        {QStringLiteral("handle"), QStringLiteral("hydrology-open-dataset")},
+        {QStringLiteral("title"), QStringLiteral("North Sea tidal telemetry dataset")},
+        {QStringLiteral("tagline"), QStringLiteral("Public hourly water-level measurements (2018–2026).")},
+        {QStringLiteral("sort_order"), 6},
+        {QStringLiteral("status"), QStringLiteral("published")},
+        {QStringLiteral("content_kind"), QStringLiteral("cta")},
+        {QStringLiteral("response_count"), 0},
+        {QStringLiteral("comments_enabled"), false},
+        {QStringLiteral("author"), actorNoah},
+        {QStringLiteral("created_at_ms"), now - 22 * hr},
+        {QStringLiteral("updated_at_ms"), now - 6 * hr},
+        {QStringLiteral("link"),
+         QVariantMap{
+             {QStringLiteral("url"), QStringLiteral("https://data.alkem.io/north-sea-telemetry")},
+             {QStringLiteral("title"), QStringLiteral("North Sea Open Telemetry Portal")},
+             {QStringLiteral("description"), QStringLiteral("CSV and GeoJSON archives published under EUPL-1.2.")},
+         }},
+        {QStringLiteral("curated_contributors"), QVariantList{actorMaya, actorLiam}},
+        {QStringLiteral("curated_spaces"), QVariantList{spaceHarbor}},
+        {QStringLiteral("can"), QVariantMap{{QStringLiteral("read"), true}}},
+    };
+
+    m_spacePosts.insert(QStringLiteral("space-coastal"),
+                        QVariantList{postPoll, postCallout, postBudgetOffice, postMemoDoc, postBoardDoc, postEvent, postLink});
+    m_spacePosts.insert(QStringLiteral("space-mobility"), QVariantList{postBoardDoc});
+    m_spacePosts.insert(QStringLiteral("space-coastal-harbor"), QVariantList{postLink});
+    m_spacePosts.insert(QStringLiteral("space-energy"), QVariantList{});
+
+    for (const auto &list : m_spacePosts) {
+        for (const auto &v : list) {
+            const QVariantMap pm = v.toMap();
+            m_postsById.insert(pm.value(QStringLiteral("id")).toString(), pm);
+        }
+    }
+
+    // Structured Responses for Review Mode on `post-coastal-callout`
+    const QVariantList calloutResponses{
+        QVariantMap{
+            {QStringLiteral("id"), QStringLiteral("resp-coastal-1")},
+            {QStringLiteral("space_id"), QStringLiteral("space-coastal")},
+            {QStringLiteral("parent_post_id"), QStringLiteral("post-coastal-callout")},
+            {QStringLiteral("title"), QStringLiteral("Rotterdam South — Floating Breakwater")},
+            {QStringLiteral("tagline"), QStringLiteral("Modular recycled-concrete attenuation blocks with €40k pilot cap.")},
+            {QStringLiteral("description"),
+             QStringLiteral("Protects 1.2 km of residential quay wall while doubling as a community pontoon walkway. Local harbor guild confirmed volunteer maintenance for 36 months.")},
+            {QStringLiteral("content_kind"), QStringLiteral("text")},
+            {QStringLiteral("author"), actorMaya},
+            {QStringLiteral("created_at_ms"), now - 6 * hr},
+            {QStringLiteral("updated_at_ms"), now - 1 * hr},
+            {QStringLiteral("comments_enabled"), true},
+            {QStringLiteral("room"), postCallout.value(QStringLiteral("room"))},
+        },
+        QVariantMap{
+            {QStringLiteral("id"), QStringLiteral("resp-coastal-2")},
+            {QStringLiteral("space_id"), QStringLiteral("space-coastal")},
+            {QStringLiteral("parent_post_id"), QStringLiteral("post-coastal-callout")},
+            {QStringLiteral("title"), QStringLiteral("Zeeland Delta — Saltmarsh Buffer")},
+            {QStringLiteral("tagline"), QStringLiteral("Nature-based tidal wetland restoration along the western dike.")},
+            {QStringLiteral("description"),
+             QStringLiteral("Restores 14 hectares of intertidal marshland reducing storm wave energy by 45%. Co-funded with regional ecology university monitoring.")},
+            {QStringLiteral("content_kind"), QStringLiteral("text")},
+            {QStringLiteral("author"), actorLiam},
+            {QStringLiteral("created_at_ms"), now - 4 * hr},
+            {QStringLiteral("updated_at_ms"), now - 50 * min},
+            {QStringLiteral("comments_enabled"), true},
+            {QStringLiteral("room"), postCallout.value(QStringLiteral("room"))},
+        },
+        QVariantMap{
+            {QStringLiteral("id"), QStringLiteral("resp-coastal-3")},
+            {QStringLiteral("space_id"), QStringLiteral("space-coastal")},
+            {QStringLiteral("parent_post_id"), QStringLiteral("post-coastal-callout")},
+            {QStringLiteral("title"), QStringLiteral("North Pier — Early-Warning Telemetry")},
+            {QStringLiteral("tagline"), QStringLiteral("Solar LoRaWAN surge beacons connected to neighborhood alerts.")},
+            {QStringLiteral("description"),
+             QStringLiteral("Rapid 6-week deployment covering 8 vulnerable sluice gates with open MQTT feeds for municipal responders.")},
+            {QStringLiteral("content_kind"), QStringLiteral("text")},
+            {QStringLiteral("author"), actorSofia},
+            {QStringLiteral("created_at_ms"), now - 2 * hr},
+            {QStringLiteral("updated_at_ms"), now - 30 * min},
+            {QStringLiteral("comments_enabled"), true},
+            {QStringLiteral("room"), postCallout.value(QStringLiteral("room"))},
+        },
+    };
+    m_postResponses.insert(QStringLiteral("post-coastal-callout"), calloutResponses);
+    for (const auto &rv : calloutResponses) {
+        const QVariantMap rm = rv.toMap();
+        m_postsById.insert(rm.value(QStringLiteral("id")).toString(), rm);
+    }
+
+    m_spaceMembers.insert(
+        QStringLiteral("space-coastal"),
+        QVariantList{
+            QVariantMap{{QStringLiteral("id"), QStringLiteral("mem-1")}, {QStringLiteral("actor"), actorMaya}, {QStringLiteral("roles"), QStringList{QStringLiteral("lead")}}, {QStringLiteral("joined_at_ms"), now - 30 * 24 * hr}},
+            QVariantMap{{QStringLiteral("id"), QStringLiteral("mem-2")}, {QStringLiteral("actor"), actorLiam}, {QStringLiteral("roles"), QStringList{QStringLiteral("lead")}}, {QStringLiteral("joined_at_ms"), now - 28 * 24 * hr}},
+            QVariantMap{{QStringLiteral("id"), QStringLiteral("mem-3")}, {QStringLiteral("actor"), actorSofia}, {QStringLiteral("roles"), QStringList{QStringLiteral("member")}}, {QStringLiteral("joined_at_ms"), now - 14 * 24 * hr}},
+            QVariantMap{{QStringLiteral("id"), QStringLiteral("mem-4")}, {QStringLiteral("actor"), actorNoah}, {QStringLiteral("roles"), QStringList{QStringLiteral("member")}}, {QStringLiteral("joined_at_ms"), now - 7 * 24 * hr}},
+        });
+
+    m_spaceActivity.insert(
+        QStringLiteral("space-coastal"),
+        QVariantList{
+            QVariantMap{{QStringLiteral("id"), QStringLiteral("act-1")}, {QStringLiteral("kind"), QStringLiteral("poll_opened")}, {QStringLiteral("actor"), actorMaya}, {QStringLiteral("space_id"), QStringLiteral("space-coastal")}, {QStringLiteral("space_title"), QStringLiteral("Coastal Resilience")}, {QStringLiteral("subject_id"), QStringLiteral("post-coastal-poll")}, {QStringLiteral("subject_type"), QStringLiteral("post")}, {QStringLiteral("subject_title"), QStringLiteral("Choose a pilot location")}, {QStringLiteral("created_at_ms"), now - 20 * min}},
+            QVariantMap{{QStringLiteral("id"), QStringLiteral("act-2")}, {QStringLiteral("kind"), QStringLiteral("response_added")}, {QStringLiteral("actor"), actorSofia}, {QStringLiteral("space_id"), QStringLiteral("space-coastal")}, {QStringLiteral("space_title"), QStringLiteral("Coastal Resilience")}, {QStringLiteral("subject_id"), QStringLiteral("resp-coastal-3")}, {QStringLiteral("subject_type"), QStringLiteral("post")}, {QStringLiteral("subject_title"), QStringLiteral("North Pier — Early-Warning Telemetry")}, {QStringLiteral("created_at_ms"), now - 30 * min}},
+        });
+
+    m_continueWorkingItems = {
+        QVariantMap{
+            {QStringLiteral("object_id"), QStringLiteral("post-coastal-callout")},
+            {QStringLiteral("kind"), QStringLiteral("post")},
+            {QStringLiteral("title"), QStringLiteral("Pilot location proposals")},
+            {QStringLiteral("space_id"), QStringLiteral("space-coastal")},
+            {QStringLiteral("space_title"), QStringLiteral("Coastal Resilience")},
+            {QStringLiteral("is_local_draft"), false},
+            {QStringLiteral("touched_at_ms"), now - 15 * min},
+        },
+        QVariantMap{
+            {QStringLiteral("object_id"), QStringLiteral("doc-office-budget")},
+            {QStringLiteral("kind"), QStringLiteral("office_doc")},
+            {QStringLiteral("title"), QStringLiteral("Q3 Pilot Budget.ods")},
+            {QStringLiteral("space_id"), QStringLiteral("space-coastal")},
+            {QStringLiteral("space_title"), QStringLiteral("Coastal Resilience")},
+            {QStringLiteral("is_local_draft"), false},
+            {QStringLiteral("touched_at_ms"), now - 30 * min},
+        },
+        QVariantMap{
+            {QStringLiteral("object_id"), QStringLiteral("doc-memo-policy")},
+            {QStringLiteral("kind"), QStringLiteral("memo")},
+            {QStringLiteral("title"), QStringLiteral("Evaluation criteria")},
+            {QStringLiteral("space_id"), QStringLiteral("space-coastal")},
+            {QStringLiteral("space_title"), QStringLiteral("Coastal Resilience")},
+            {QStringLiteral("is_local_draft"), false},
+            {QStringLiteral("touched_at_ms"), now - 2 * hr},
+        },
+    };
+
+    // On-demand Space Updates & Post Comments rooms (strictly NEVER added to `m_rooms`!)
+    m_timelines.insert(
+        QStringLiteral("room-space-coastal-updates"),
+        QVector<TimelineItemDto>{
+            TimelineItemDto{
+                .id = QStringLiteral("msg-upd-1"),
+                .roomId = QStringLiteral("room-space-coastal-updates"),
+                .senderId = QStringLiteral("actor-maya"),
+                .senderName = QStringLiteral("Maya Lin"),
+                .senderAvatarMonogram = QStringLiteral("ML"),
+                .senderAvatarColorIndex = 1,
+                .isSelf = false,
+                .timestampMs = now - 3 * hr,
+                .bodyPlain = QStringLiteral("Evaluation stage is now open! Please review the three pilot location proposals and cast your poll vote before Friday 16:00."),
+                .sendState = SendState::Sent,
+            },
+            TimelineItemDto{
+                .id = QStringLiteral("msg-upd-2"),
+                .roomId = QStringLiteral("room-space-coastal-updates"),
+                .senderId = QStringLiteral("actor-liam"),
+                .senderName = QStringLiteral("Liam Patel"),
+                .senderAvatarMonogram = QStringLiteral("LP"),
+                .senderAvatarColorIndex = 2,
+                .isSelf = false,
+                .timestampMs = now - 40 * min,
+                .bodyPlain = QStringLiteral("Updated Q3 Pilot Budget.ods with municipal matching grants for Rotterdam South and Zeeland Delta."),
+                .sendState = SendState::Sent,
+            },
+        });
+
+    m_timelines.insert(
+        QStringLiteral("room-post-callout-comments"),
+        QVector<TimelineItemDto>{
+            TimelineItemDto{
+                .id = QStringLiteral("msg-callout-1"),
+                .roomId = QStringLiteral("room-post-callout-comments"),
+                .senderId = QStringLiteral("actor-liam"),
+                .senderName = QStringLiteral("Liam Patel"),
+                .senderAvatarMonogram = QStringLiteral("LP"),
+                .senderAvatarColorIndex = 2,
+                .isSelf = false,
+                .timestampMs = now - 2 * hr,
+                .bodyPlain = QStringLiteral("All three submissions passed initial engineering feasibility checks."),
+                .sendState = SendState::Sent,
+            },
+            TimelineItemDto{
+                .id = QStringLiteral("msg-callout-2"),
+                .roomId = QStringLiteral("room-post-callout-comments"),
+                .senderId = QStringLiteral("actor-maya"),
+                .senderName = QStringLiteral("Maya Lin"),
+                .senderAvatarMonogram = QStringLiteral("ML"),
+                .senderAvatarColorIndex = 1,
+                .isSelf = false,
+                .timestampMs = now - 15 * min,
+                .bodyPlain = QStringLiteral("> \"€40k pilot cap\"\n\nCan we confirm whether volunteer pontoon maintenance covers winter storm inspections?"),
+                .mentionsMe = true,
+                .sendState = SendState::Sent,
+            },
+            TimelineItemDto{
+                .id = QStringLiteral("msg-callout-3"),
+                .roomId = QStringLiteral("room-post-callout-comments"),
+                .senderId = QStringLiteral("actor-self"),
+                .senderName = QStringLiteral("Alex Mercer"),
+                .senderAvatarMonogram = QStringLiteral("AM"),
+                .senderAvatarColorIndex = 0,
+                .isSelf = true,
+                .timestampMs = now - 6 * min,
+                .bodyPlain = QStringLiteral("Yes — the harbor guild included quarterly winter inspections in Annex B."),
+                .sendState = SendState::Sent,
+                .isReadByPeer = true,
+            },
+        });
+
+    m_timelines.insert(
+        QStringLiteral("room-doc-office-budget"),
+        QVector<TimelineItemDto>{
+            TimelineItemDto{
+                .id = QStringLiteral("msg-budget-1"),
+                .roomId = QStringLiteral("room-doc-office-budget"),
+                .senderId = QStringLiteral("actor-maya"),
+                .senderName = QStringLiteral("Maya Lin"),
+                .senderAvatarMonogram = QStringLiteral("ML"),
+                .senderAvatarColorIndex = 1,
+                .isSelf = false,
+                .timestampMs = now - 55 * min,
+                .bodyPlain = QStringLiteral("Cell D14 now reflects the 40% municipal matching grant for Rotterdam South."),
+                .sendState = SendState::Sent,
+            },
+            TimelineItemDto{
+                .id = QStringLiteral("msg-budget-2"),
+                .roomId = QStringLiteral("room-doc-office-budget"),
+                .senderId = QStringLiteral("actor-liam"),
+                .senderName = QStringLiteral("Liam Patel"),
+                .senderAvatarMonogram = QStringLiteral("LP"),
+                .senderAvatarColorIndex = 2,
+                .isSelf = false,
+                .timestampMs = now - 18 * min,
+                .bodyPlain = QStringLiteral("Confirmed — contingency reserve stays above 12% across all three sites."),
+                .sendState = SendState::Sent,
+            },
+        });
 }
 
 void MockAlkemioBackend::restoreSession(std::function<void(BackendResult<bool>)> cb) {
@@ -3622,6 +4417,483 @@ void MockAlkemioBackend::openWhiteboard(
         m_mockBoards.insert(id, existing);
     }
     cb(BackendResult<std::shared_ptr<BoardSessionBridge>>::ok(existing));
+}
+
+// ============================================================================
+// WP-M7: Mock Spaces Lens, RoomInterest lease tracker, /context & Collabora WOPI
+// ============================================================================
+
+void MockAlkemioBackend::acquireRoomInterest(const QString &roomId,
+                                             RoomKind kind,
+                                             std::function<void(BackendResult<quint64>)> cb) {
+    if (m_nextError) {
+        auto err = *m_nextError;
+        m_nextError.reset();
+        cb(BackendResult<quint64>::err(err));
+        return;
+    }
+    const quint64 leaseId = m_nextRoomLeaseId++;
+    m_activeRoomLeases.insert(leaseId, {roomId, kind});
+    ++m_totalRoomInterestAcquires;
+    cb(BackendResult<quint64>::ok(leaseId));
+}
+
+void MockAlkemioBackend::releaseRoomInterest(quint64 leaseId,
+                                             std::function<void(BackendResult<Unit>)> cb) {
+    if (leaseId != 0 && m_activeRoomLeases.remove(leaseId) > 0) {
+        ++m_totalRoomInterestReleases;
+    }
+    cb(BackendResult<Unit>::ok(Unit{}));
+}
+
+void MockAlkemioBackend::fetchRoomMessageContext(
+    const QString &roomId,
+    const QString &eventId,
+    int limit,
+    std::function<void(BackendResult<RoomMessageContextPageDto>)> cb) {
+    if (m_nextError) {
+        auto err = *m_nextError;
+        m_nextError.reset();
+        cb(BackendResult<RoomMessageContextPageDto>::err(err));
+        return;
+    }
+    const auto allItems = m_timelines.value(roomId);
+    RoomMessageContextPageDto page;
+    page.startToken = QStringLiteral("ctx-start-%1").arg(eventId);
+    page.endToken = QStringLiteral("ctx-end-%1").arg(eventId);
+    const int capped = qMax(1, limit);
+    for (const auto &it : allItems) {
+        if (it.id == eventId) {
+            page.targetEventFound = true;
+        }
+        if (page.items.size() < capped) {
+            page.items.append(it);
+        }
+    }
+    cb(BackendResult<RoomMessageContextPageDto>::ok(std::move(page)));
+}
+
+QString MockAlkemioBackend::cachedSpacesJson() const {
+    return QString::fromUtf8(
+        QJsonDocument(QJsonArray::fromVariantList(m_spaces)).toJson(QJsonDocument::Compact));
+}
+
+void MockAlkemioBackend::listMySpacesJson(std::function<void(BackendResult<QString>)> cb) {
+    if (m_nextError) {
+        auto err = *m_nextError;
+        m_nextError.reset();
+        cb(BackendResult<QString>::err(err));
+        return;
+    }
+    cb(BackendResult<QString>::ok(cachedSpacesJson()));
+}
+
+void MockAlkemioBackend::getSpaceDetailJson(const QString &spaceId,
+                                            std::function<void(BackendResult<QString>)> cb) {
+    if (m_nextError) {
+        auto err = *m_nextError;
+        m_nextError.reset();
+        cb(BackendResult<QString>::err(err));
+        return;
+    }
+    if (!m_spaceDetails.contains(spaceId)) {
+        cb(BackendResult<QString>::err(
+            BackendError{ErrorKind::NotFound, QStringLiteral("Space not found"), 0}));
+        return;
+    }
+    QVariantMap detail = m_spaceDetails.value(spaceId);
+    // Keep pinned status in sync with m_spaces
+    for (const auto &sv : m_spaces) {
+        const QVariantMap sm = sv.toMap();
+        if (sm.value(QStringLiteral("id")).toString() == spaceId) {
+            detail.insert(QStringLiteral("summary"), sm);
+            break;
+        }
+    }
+    const QString json = QString::fromUtf8(
+        QJsonDocument(QJsonObject::fromVariantMap(detail)).toJson(QJsonDocument::Compact));
+    cb(BackendResult<QString>::ok(json));
+}
+
+void MockAlkemioBackend::listSpacePostsJson(const QString &spaceId,
+                                            const QString &stageId,
+                                            const QStringList &kinds,
+                                            const QString & /*order*/,
+                                            int first,
+                                            const QString & /*after*/,
+                                            std::function<void(BackendResult<QString>)> cb) {
+    if (m_nextError) {
+        auto err = *m_nextError;
+        m_nextError.reset();
+        cb(BackendResult<QString>::err(err));
+        return;
+    }
+    QVariantList filtered;
+    const auto posts = m_spacePosts.value(spaceId);
+    for (const auto &pv : posts) {
+        const QVariantMap pm = pv.toMap();
+        if (!stageId.isEmpty() && pm.value(QStringLiteral("stage_id")).toString() != stageId) {
+            continue;
+        }
+        if (!kinds.isEmpty() && !kinds.contains(pm.value(QStringLiteral("content_kind")).toString())) {
+            continue;
+        }
+        filtered.append(pm);
+        if (first > 0 && filtered.size() >= first) {
+            break;
+        }
+    }
+    const QVariantMap page{
+        {QStringLiteral("items"), filtered},
+        {QStringLiteral("end_cursor"), QVariant()},
+        {QStringLiteral("has_next_page"), false},
+    };
+    cb(BackendResult<QString>::ok(QString::fromUtf8(
+        QJsonDocument(QJsonObject::fromVariantMap(page)).toJson(QJsonDocument::Compact))));
+}
+
+void MockAlkemioBackend::getPostDetailJson(const QString &postId,
+                                           std::function<void(BackendResult<QString>)> cb) {
+    if (m_nextError) {
+        auto err = *m_nextError;
+        m_nextError.reset();
+        cb(BackendResult<QString>::err(err));
+        return;
+    }
+    if (!m_postsById.contains(postId)) {
+        cb(BackendResult<QString>::err(
+            BackendError{ErrorKind::NotFound, QStringLiteral("Post not found"), 0}));
+        return;
+    }
+    const QString json = QString::fromUtf8(
+        QJsonDocument(QJsonObject::fromVariantMap(m_postsById.value(postId))).toJson(QJsonDocument::Compact));
+    cb(BackendResult<QString>::ok(json));
+}
+
+void MockAlkemioBackend::listPostResponsesJson(const QString &postId,
+                                               bool /*mineOnly*/,
+                                               const QString & /*order*/,
+                                               int first,
+                                               const QString & /*after*/,
+                                               std::function<void(BackendResult<QString>)> cb) {
+    if (m_nextError) {
+        auto err = *m_nextError;
+        m_nextError.reset();
+        cb(BackendResult<QString>::err(err));
+        return;
+    }
+    QVariantList items = m_postResponses.value(postId);
+    if (first > 0 && items.size() > first) {
+        items = items.mid(0, first);
+    }
+    const QVariantMap page{
+        {QStringLiteral("items"), items},
+        {QStringLiteral("end_cursor"), QVariant()},
+        {QStringLiteral("has_next_page"), false},
+    };
+    cb(BackendResult<QString>::ok(QString::fromUtf8(
+        QJsonDocument(QJsonObject::fromVariantMap(page)).toJson(QJsonDocument::Compact))));
+}
+
+void MockAlkemioBackend::votePollJson(const QString &postId,
+                                      const QStringList &optionIds,
+                                      std::function<void(BackendResult<QString>)> cb) {
+    if (m_nextError) {
+        auto err = *m_nextError;
+        m_nextError.reset();
+        cb(BackendResult<QString>::err(err));
+        return;
+    }
+    if (!m_postsById.contains(postId)) {
+        cb(BackendResult<QString>::err(
+            BackendError{ErrorKind::NotFound, QStringLiteral("Poll post not found"), 0}));
+        return;
+    }
+    QVariantMap post = m_postsById.value(postId);
+    QVariantMap poll = post.value(QStringLiteral("poll")).toMap();
+    const int minChoices = poll.value(QStringLiteral("min_choices"), 1).toInt();
+    const int maxChoices = poll.value(QStringLiteral("max_choices"), 1).toInt();
+    const bool allowsMultiple = poll.value(QStringLiteral("allows_multiple"), false).toBool();
+    if (optionIds.size() < minChoices) {
+        cb(BackendResult<QString>::err(
+            BackendError{ErrorKind::InvalidArgument, QStringLiteral("Select at least %1 option(s)").arg(minChoices), 0}));
+        return;
+    }
+    const int effectiveMax = allowsMultiple ? (maxChoices > 0 ? maxChoices : 999) : 1;
+    if (optionIds.size() > effectiveMax) {
+        cb(BackendResult<QString>::err(
+            BackendError{ErrorKind::InvalidArgument, QStringLiteral("Select at most %1 option(s)").arg(effectiveMax), 0}));
+        return;
+    }
+
+    const QStringList prevVotes = poll.value(QStringLiteral("my_votes")).toStringList();
+    QVariantList options = poll.value(QStringLiteral("options")).toList();
+    int totalVotes = 0;
+    for (int i = 0; i < options.size(); ++i) {
+        QVariantMap opt = options.at(i).toMap();
+        const QString oid = opt.value(QStringLiteral("id")).toString();
+        int votes = opt.value(QStringLiteral("votes")).toInt();
+        if (prevVotes.contains(oid)) {
+            votes = qMax(0, votes - 1);
+        }
+        const bool selected = optionIds.contains(oid);
+        if (selected) {
+            votes += 1;
+        }
+        opt.insert(QStringLiteral("votes"), votes);
+        opt.insert(QStringLiteral("mine"), selected);
+        totalVotes += votes;
+        options[i] = opt;
+    }
+    for (int i = 0; i < options.size(); ++i) {
+        QVariantMap opt = options.at(i).toMap();
+        const int votes = opt.value(QStringLiteral("votes")).toInt();
+        const int pct = (totalVotes > 0) ? static_cast<int>((votes * 100 + totalVotes / 2) / totalVotes) : 0;
+        opt.insert(QStringLiteral("percentage"), pct);
+        options[i] = opt;
+    }
+    poll.insert(QStringLiteral("options"), options);
+    poll.insert(QStringLiteral("total_votes"), totalVotes);
+    poll.insert(QStringLiteral("my_votes"), optionIds);
+    post.insert(QStringLiteral("poll"), poll);
+    m_postsById.insert(postId, post);
+
+    const QString spaceId = post.value(QStringLiteral("space_id")).toString();
+    if (m_spacePosts.contains(spaceId)) {
+        QVariantList list = m_spacePosts.value(spaceId);
+        for (int i = 0; i < list.size(); ++i) {
+            if (list.at(i).toMap().value(QStringLiteral("id")).toString() == postId) {
+                list[i] = post;
+                break;
+            }
+        }
+        m_spacePosts.insert(spaceId, list);
+    }
+
+    const QString json = QString::fromUtf8(
+        QJsonDocument(QJsonObject::fromVariantMap(post)).toJson(QJsonDocument::Compact));
+    cb(BackendResult<QString>::ok(json));
+}
+
+void MockAlkemioBackend::listSpaceActivityJson(const QString &spaceId,
+                                               bool /*mineOnly*/,
+                                               int first,
+                                               const QString & /*after*/,
+                                               std::function<void(BackendResult<QString>)> cb) {
+    QVariantList items = m_spaceActivity.value(spaceId);
+    if (first > 0 && items.size() > first) {
+        items = items.mid(0, first);
+    }
+    const QVariantMap page{
+        {QStringLiteral("items"), items},
+        {QStringLiteral("end_cursor"), QVariant()},
+        {QStringLiteral("has_next_page"), false},
+    };
+    cb(BackendResult<QString>::ok(QString::fromUtf8(
+        QJsonDocument(QJsonObject::fromVariantMap(page)).toJson(QJsonDocument::Compact))));
+}
+
+void MockAlkemioBackend::listSpaceMembersJson(const QString &spaceId,
+                                              const QString &terms,
+                                              int first,
+                                              const QString & /*after*/,
+                                              std::function<void(BackendResult<QString>)> cb) {
+    QVariantList all = m_spaceMembers.value(spaceId);
+    QVariantList filtered;
+    const QString needle = terms.trimmed().toLower();
+    for (const auto &mv : all) {
+        const QVariantMap mm = mv.toMap();
+        const QString name = mm.value(QStringLiteral("actor")).toMap().value(QStringLiteral("display_name")).toString().toLower();
+        if (needle.isEmpty() || name.contains(needle)) {
+            filtered.append(mm);
+            if (first > 0 && filtered.size() >= first) {
+                break;
+            }
+        }
+    }
+    const QVariantMap page{
+        {QStringLiteral("items"), filtered},
+        {QStringLiteral("end_cursor"), QVariant()},
+        {QStringLiteral("has_next_page"), false},
+    };
+    cb(BackendResult<QString>::ok(QString::fromUtf8(
+        QJsonDocument(QJsonObject::fromVariantMap(page)).toJson(QJsonDocument::Compact))));
+}
+
+void MockAlkemioBackend::joinSpace(const QString &spaceId,
+                                   std::function<void(BackendResult<Unit>)> cb) {
+    if (m_nextError) {
+        auto err = *m_nextError;
+        m_nextError.reset();
+        cb(BackendResult<Unit>::err(err));
+        return;
+    }
+    if (m_spaceDetails.contains(spaceId)) {
+        QVariantMap detail = m_spaceDetails.value(spaceId);
+        QVariantMap mem = detail.value(QStringLiteral("membership")).toMap();
+        mem.insert(QStringLiteral("status"), QStringLiteral("member"));
+        mem.insert(QStringLiteral("roles"), QStringList{QStringLiteral("member")});
+        mem.insert(QStringLiteral("would_join"), QVariantList{});
+        detail.insert(QStringLiteral("membership"), mem);
+        QVariantMap can = detail.value(QStringLiteral("can")).toMap();
+        can.insert(QStringLiteral("join"), false);
+        detail.insert(QStringLiteral("can"), can);
+        m_spaceDetails.insert(spaceId, detail);
+    }
+    cb(BackendResult<Unit>::ok(Unit{}));
+}
+
+void MockAlkemioBackend::respondToMembershipRequest(
+    const QString &requestId,
+    const QString &event,
+    std::function<void(BackendResult<Unit>)> cb) {
+    if (m_nextError) {
+        auto err = *m_nextError;
+        m_nextError.reset();
+        cb(BackendResult<Unit>::err(err));
+        return;
+    }
+    m_lastMembershipResponse = {requestId, event};
+    const bool accepted = event.contains(QLatin1String("accept"), Qt::CaseInsensitive);
+    for (auto it = m_spaceDetails.begin(); it != m_spaceDetails.end(); ++it) {
+        QVariantMap detail = it.value();
+        QVariantMap mem = detail.value(QStringLiteral("membership")).toMap();
+        if (mem.value(QStringLiteral("request_id")).toString() == requestId) {
+            mem.insert(QStringLiteral("status"), accepted ? QStringLiteral("member") : QStringLiteral("none"));
+            mem.insert(QStringLiteral("request_id"), QVariant());
+            mem.insert(QStringLiteral("request_available_events"), QStringList{});
+            detail.insert(QStringLiteral("membership"), mem);
+            it.value() = detail;
+        }
+    }
+    for (auto &n : m_alkemioNotifications) {
+        if (n.targetRequestId == requestId) {
+            n.isRead = true;
+            n.targetRequestId.clear();
+            n.requestAvailableEvents.clear();
+        }
+    }
+    cb(BackendResult<Unit>::ok(Unit{}));
+}
+
+void MockAlkemioBackend::pinSpace(const QString &spaceId,
+                                  bool pinned,
+                                  std::function<void(BackendResult<Unit>)> cb) {
+    if (m_nextError) {
+        auto err = *m_nextError;
+        m_nextError.reset();
+        cb(BackendResult<Unit>::err(err));
+        return;
+    }
+    for (int i = 0; i < m_spaces.size(); ++i) {
+        QVariantMap sm = m_spaces.at(i).toMap();
+        if (sm.value(QStringLiteral("id")).toString() == spaceId) {
+            sm.insert(QStringLiteral("is_pinned_local"), pinned);
+            m_spaces[i] = sm;
+            if (m_spaceDetails.contains(spaceId)) {
+                QVariantMap detail = m_spaceDetails.value(spaceId);
+                detail.insert(QStringLiteral("summary"), sm);
+                m_spaceDetails.insert(spaceId, detail);
+            }
+            break;
+        }
+    }
+    cb(BackendResult<Unit>::ok(Unit{}));
+}
+
+void MockAlkemioBackend::recordRecentWorkItemJson(
+    const QString &itemJson,
+    std::function<void(BackendResult<Unit>)> cb) {
+    const QJsonDocument doc = QJsonDocument::fromJson(itemJson.toUtf8());
+    if (doc.isObject()) {
+        const QVariantMap item = doc.object().toVariantMap();
+        const QString oid = item.value(QStringLiteral("object_id")).toString();
+        const QString kind = item.value(QStringLiteral("kind")).toString();
+        QVariantList next;
+        next.append(item);
+        for (const auto &existing : m_continueWorkingItems) {
+            const QVariantMap em = existing.toMap();
+            if (em.value(QStringLiteral("object_id")).toString() == oid &&
+                em.value(QStringLiteral("kind")).toString() == kind) {
+                continue;
+            }
+            next.append(em);
+        }
+        m_continueWorkingItems = std::move(next);
+    }
+    cb(BackendResult<Unit>::ok(Unit{}));
+}
+
+void MockAlkemioBackend::listContinueWorkingJson(
+    int limit,
+    std::function<void(BackendResult<QString>)> cb) {
+    QVariantList items = m_continueWorkingItems;
+    if (limit > 0 && items.size() > limit) {
+        items = items.mid(0, limit);
+    }
+    cb(BackendResult<QString>::ok(QString::fromUtf8(
+        QJsonDocument(QJsonArray::fromVariantList(items)).toJson(QJsonDocument::Compact))));
+}
+
+void MockAlkemioBackend::getSpaceLensStateJson(
+    const QString &spaceId,
+    std::function<void(BackendResult<QString>)> cb) {
+    if (!m_spaceLensStates.contains(spaceId)) {
+        cb(BackendResult<QString>::ok(QStringLiteral("null")));
+        return;
+    }
+    cb(BackendResult<QString>::ok(QString::fromUtf8(
+        QJsonDocument(QJsonObject::fromVariantMap(m_spaceLensStates.value(spaceId)))
+            .toJson(QJsonDocument::Compact))));
+}
+
+void MockAlkemioBackend::setSpaceLensStateJson(
+    const QString &stateJson,
+    std::function<void(BackendResult<Unit>)> cb) {
+    const QJsonDocument doc = QJsonDocument::fromJson(stateJson.toUtf8());
+    if (doc.isObject()) {
+        const QVariantMap state = doc.object().toVariantMap();
+        const QString sid = state.value(QStringLiteral("space_id")).toString();
+        if (!sid.isEmpty()) {
+            m_spaceLensStates.insert(sid, state);
+        }
+    }
+    cb(BackendResult<Unit>::ok(Unit{}));
+}
+
+void MockAlkemioBackend::openWopiDocument(
+    const QString &documentId,
+    std::function<void(BackendResult<WopiDocumentSessionDto>)> cb) {
+    if (m_nextError) {
+        auto err = *m_nextError;
+        m_nextError.reset();
+        cb(BackendResult<WopiDocumentSessionDto>::err(err));
+        return;
+    }
+    ++m_wopiOpenCallCount;
+    const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
+    const qint64 expiresAtMs = nowMs + m_wopiExpiryOffsetMs;
+    const bool readOnly = (documentId == QLatin1String("doc-office-readonly"));
+    WopiDocumentSessionDto session;
+    session.documentId = documentId;
+    session.docType = (documentId == QLatin1String("doc-office-slides"))
+                          ? QStringLiteral("office_slides")
+                          : (documentId == QLatin1String("doc-office-text")
+                                 ? QStringLiteral("office_text")
+                                 : QStringLiteral("office_sheet"));
+    session.title = readOnly ? QStringLiteral("Municipal Grant Cap (Read Only)")
+                             : QStringLiteral("Q3 Pilot Budget");
+    session.editorUrl = QStringLiteral("https://office.alkem.io/browser/dist/cool.html?WOPISrc=https%3A%2F%2Falkem.io%2Fwopi%2Ffiles%2F%1&access_token=mock-token-%2")
+                            .arg(documentId)
+                            .arg(m_wopiOpenCallCount);
+    session.token = QStringLiteral("mock-token-%1").arg(m_wopiOpenCallCount);
+    session.expiresAt = QDateTime::fromMSecsSinceEpoch(expiresAtMs, QTimeZone::utc()).toString(Qt::ISODate);
+    session.expiresAtMs = expiresAtMs;
+    session.canEdit = !readOnly;
+    session.editDeniedReason = readOnly
+                                   ? QStringLiteral("You have view-only access to this document.")
+                                   : QString();
+    cb(BackendResult<WopiDocumentSessionDto>::ok(std::move(session)));
 }
 
 } // namespace alkemio::bridge

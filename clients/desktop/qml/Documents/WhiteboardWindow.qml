@@ -3,6 +3,7 @@ import QtQuick.Controls
 import QtQuick.Layouts
 import QtQuick.Window
 import Alkemio.Clarity
+import Alkemio.App
 import Alkemio.Board
 
 // Pop-out Native Editable Whiteboard Window (`WP-COLLAB-2b` & `WP-COLLAB-3b`, ADR-0014):
@@ -883,6 +884,33 @@ Window {
                     }
                 }
 
+                // Attached Discussion drawer toggle (ADR-0018: "a discussion never floats alone")
+                ClarityButton {
+                    objectName: "whiteboardDiscussionToggleBtn"
+                    readonly property string discRoomId:
+                        (root.appController && typeof root.appController.documentDiscussionRoomId === "function" && root.documentId.length > 0)
+                        ? root.appController.documentDiscussionRoomId(root.documentId) : ""
+                    visible: discRoomId.length > 0
+                    variant: "secondary"
+                    implicitHeight: 28
+                    active: boardDiscussionDrawer.visible
+                    iconSource: ClarityIcons.spacesDiscussion
+                    text: ClarityStrings.spacesDiscussion
+                    onClicked: {
+                        if (!root.appController) return
+                        if (boardDiscussionDrawer.drawerOpen) {
+                            boardDiscussionDrawer.drawerOpen = false
+                            root.appController.closeSpaceDiscussion()
+                        } else {
+                            boardDiscussionDrawer.drawerOpen = true
+                            root.appController.openSpaceDiscussion(
+                                discRoomId,
+                                root.docController ? root.docController.title : ClarityStrings.spacesDiscussion,
+                                "comments")
+                        }
+                    }
+                }
+
                 // Overflow `⋯` Menu
                 ClarityButton {
                     id: moreMenuBtn
@@ -1152,6 +1180,34 @@ Window {
                 topInset: (toolPalette.visible || findBarCard.visible) ? 48 : 0
                 bottomInset: minimapCard.visible ? 120 : 0
                 onBeforeCanvasPointerDown: root.commitOrCancelInlineText()
+            }
+
+            // Attached Discussion Drawer (`ADR-0018`)
+            SpaceDiscussionDrawer {
+                id: boardDiscussionDrawer
+                objectName: "whiteboardAttachedDiscussionDrawer"
+                property bool drawerOpen: false
+                readonly property string discRoomId:
+                    (root.appController && typeof root.appController.documentDiscussionRoomId === "function" && root.documentId.length > 0)
+                    ? root.appController.documentDiscussionRoomId(root.documentId) : ""
+                visible: drawerOpen && discRoomId.length > 0
+                anchors.top: parent.top
+                anchors.bottom: parent.bottom
+                anchors.right: parent.right
+                width: 340
+                z: 45
+                drawerTitle: ClarityStrings.spacesDiscussion + " · " + (root.docController ? root.docController.title : ClarityStrings.docKindWhiteboard)
+                timelineModel: root.appController ? root.appController.spaceDiscussionTimeline : null
+                roomId: discRoomId
+                authState: (root.appController && root.appController.authState) ? root.appController.authState : "ready"
+                signalOwner: root.appController
+                onSendMessage: function(txt) {
+                    if (root.appController) root.appController.sendSpaceDiscussionMessage(txt)
+                }
+                onCloseRequested: function() {
+                    drawerOpen = false
+                    if (root.appController) root.appController.closeSpaceDiscussion()
+                }
             }
 
             // 0. Floating Find on Canvas Bar (top-right below 52 px header; mirrors Memo Find bar)

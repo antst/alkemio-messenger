@@ -22,11 +22,40 @@ Rectangle {
     readonly property string effectiveUrl: hasSelection && item.effectiveUrl ? item.effectiveUrl : ""
     readonly property bool hasValidHttpUrl: Boolean(effectiveUrl && /^https?:\/\/[^\/\s]+/i.test(effectiveUrl))
     readonly property bool isRead: hasSelection ? Boolean(item.isRead) : false
+    readonly property bool isOfficeTarget: targetType === "office_text" || targetType === "office_sheet" ||
+                                           targetType === "office_slides" || targetType === "office_drawing"
+    readonly property string targetRoomId: (hasSelection && item.targetRoomId) ? String(item.targetRoomId) : ""
+    readonly property string targetMessageId: (hasSelection && item.targetMessageId) ? String(item.targetMessageId) : ""
+    readonly property string targetSpaceId: (hasSelection && item.targetSpaceId) ? String(item.targetSpaceId) : ""
+    readonly property string targetPostId: (hasSelection && item.targetPostId) ? String(item.targetPostId) : ""
+    readonly property string targetRequestId: (hasSelection && item.targetRequestId) ? String(item.targetRequestId) : ""
+    readonly property var requestEvents: (hasSelection && item.requestAvailableEvents) ? item.requestAvailableEvents : []
+    readonly property string acceptEventVerb: {
+        for (let i = 0; i < requestEvents.length; ++i) {
+            const ev = String(requestEvents[i])
+            if (ev.toLowerCase().indexOf("accept") >= 0) return ev
+        }
+        return "accept"
+    }
+    readonly property string declineEventVerb: {
+        for (let i = 0; i < requestEvents.length; ++i) {
+            const ev = String(requestEvents[i])
+            if (ev.toLowerCase().indexOf("decline") >= 0 || ev.toLowerCase().indexOf("reject") >= 0) return ev
+        }
+        return "decline"
+    }
+    readonly property bool hasCommentDeepLink: targetRoomId.length > 0 && targetMessageId.length > 0
+    readonly property int queueIndex: (appController && appController.activityQueueIndex !== undefined) ? appController.activityQueueIndex : -1
+    readonly property int queueTotal: (appController && appController.activityQueueTotal !== undefined) ? appController.activityQueueTotal : 0
 
     readonly property string kindBadgeLabel: {
         if (!hasSelection) return ""
         if (targetType === "memo") return ClarityStrings.feedKindMemo
         if (targetType === "whiteboard") return ClarityStrings.feedKindWhiteboard
+        if (targetType === "office_sheet") return ClarityStrings.officeTypeSheet
+        if (targetType === "office_slides") return ClarityStrings.officeTypeSlides
+        if (targetType === "office_drawing") return ClarityStrings.officeTypeDrawing
+        if (targetType === "office_text") return ClarityStrings.officeTypeText
         if (item.isInvitation) return ClarityStrings.feedKindInvitation
         if (item.isMention) return ClarityStrings.feedKindMention
         if (item.isSpaceUpdate) return ClarityStrings.feedKindSpace
@@ -36,6 +65,10 @@ Rectangle {
     readonly property string kindBadgeIcon: {
         if (targetType === "memo") return ClarityIcons.docMemo
         if (targetType === "whiteboard") return ClarityIcons.docWhiteboard
+        if (targetType === "office_sheet") return ClarityIcons.docOfficeSheet
+        if (targetType === "office_slides") return ClarityIcons.docOfficeSlides
+        if (targetType === "office_drawing") return ClarityIcons.docOfficeDrawing
+        if (targetType === "office_text") return ClarityIcons.docOfficeText
         if (targetType === "chat") return ClarityIcons.navChats
         if (item.isInvitation) return ClarityIcons.peopleUserPlus
         if (item.isSpaceUpdate) return ClarityIcons.navSpaces
@@ -45,6 +78,7 @@ Rectangle {
     readonly property string primaryActionLabel: {
         if (targetType === "memo") return ClarityStrings.feedOpenMemo
         if (targetType === "whiteboard") return ClarityStrings.feedOpenWhiteboard
+        if (isOfficeTarget) return ClarityStrings.officeOpenDocument
         if (targetType === "chat") return ClarityStrings.feedOpenChat
         return ClarityStrings.feedOpenInBrowserAction
     }
@@ -52,6 +86,7 @@ Rectangle {
     readonly property string primaryActionIcon: {
         if (targetType === "memo") return ClarityIcons.docMemo
         if (targetType === "whiteboard") return ClarityIcons.docWhiteboard
+        if (isOfficeTarget) return kindBadgeIcon
         if (targetType === "chat") return ClarityIcons.navChats
         return ClarityIcons.messageExternalLink
     }
@@ -122,6 +157,45 @@ Rectangle {
                 }
 
                 Item { Layout.fillWidth: true }
+
+                // Queue Reader stepper (`1 / N` + Next + Done) for Needs You items
+                RowLayout {
+                    visible: root.queueTotal > 0
+                    objectName: "activityQueueReaderBar"
+                    spacing: ClarityTokens.space_s8
+
+                    Text {
+                        objectName: "activityQueueCounterText"
+                        textFormat: Text.PlainText
+                        text: root.queueIndex >= 0
+                              ? ((root.queueIndex + 1) + " / " + root.queueTotal)
+                              : (ClarityStrings.activityNeedsYou + " (" + root.queueTotal + ")")
+                        color: ClarityTokens.textSecondary
+                        font.pixelSize: ClarityTokens.fontSize_caption
+                        font.weight: Font.Medium
+                    }
+
+                    ClarityButton {
+                        objectName: "activityQueueNextBtn"
+                        variant: "secondary"
+                        implicitHeight: 28
+                        text: ClarityStrings.activityQueueNext
+                        onClicked: if (root.appController && typeof root.appController.activityQueueNext === "function") {
+                            root.appController.activityQueueNext()
+                        }
+                    }
+
+                    ClarityButton {
+                        objectName: "activityQueueDoneBtn"
+                        visible: root.hasSelection && root.queueIndex >= 0
+                        variant: "primary"
+                        implicitHeight: 28
+                        text: ClarityStrings.activityQueueDone
+                        onClicked: if (root.appController && typeof root.appController.activityQueueDone === "function") {
+                            root.appController.activityQueueDone()
+                        }
+                    }
+                }
 
                 ClarityButton {
                     objectName: "activityHeaderClearSelectionBtn"
@@ -365,6 +439,7 @@ Rectangle {
                             Text {
                                 objectName: "activityDetailTitle"
                                 Layout.fillWidth: true
+                                textFormat: Text.PlainText
                                 text: root.item.title ? root.item.title : ""
                                 color: ClarityTokens.textPrimary
                                 font.pixelSize: ClarityTokens.fontSize_title
@@ -378,6 +453,7 @@ Rectangle {
                                 objectName: "activityDetailBody"
                                 visible: Boolean(root.item.body && root.item.body.length > 0)
                                 Layout.fillWidth: true
+                                textFormat: Text.PlainText
                                 text: root.item.body ? root.item.body : ""
                                 color: ClarityTokens.textSecondary
                                 font.pixelSize: ClarityTokens.fontSize_body
@@ -430,10 +506,53 @@ Rectangle {
                                 Layout.topMargin: ClarityTokens.space_s4
                                 spacing: ClarityTokens.space_s8
 
+                                // Inline Accept / Decline for Space Invitations (exact `request_available_events` verb)
+                                ClarityButton {
+                                    objectName: "activityDetailAcceptInviteBtn"
+                                    visible: root.targetRequestId.length > 0
+                                    variant: "primary"
+                                    implicitHeight: 38
+                                    iconSource: ClarityIcons.actionCheck
+                                    text: ClarityStrings.activityAcceptInvite
+                                    onClicked: if (root.appController && typeof root.appController.respondToSpaceInvitation === "function") {
+                                        root.appController.respondToSpaceInvitation(
+                                            root.targetRequestId, root.acceptEventVerb, root.selectedId)
+                                    }
+                                }
+
+                                ClarityButton {
+                                    objectName: "activityDetailDeclineInviteBtn"
+                                    visible: root.targetRequestId.length > 0
+                                    variant: "secondary"
+                                    implicitHeight: 38
+                                    iconSource: ClarityIcons.actionClose
+                                    text: ClarityStrings.activityDeclineInvite
+                                    onClicked: if (root.appController && typeof root.appController.respondToSpaceInvitation === "function") {
+                                        root.appController.respondToSpaceInvitation(
+                                            root.targetRequestId, root.declineEventVerb, root.selectedId)
+                                    }
+                                }
+
+                                // Exact Comment Deep-Link (`/rooms/{roomId}/context/{eventId}`)
+                                ClarityButton {
+                                    objectName: "activityDetailCommentDeepLinkBtn"
+                                    visible: root.hasCommentDeepLink
+                                    variant: "secondary"
+                                    implicitHeight: 38
+                                    iconSource: ClarityIcons.spacesDiscussion
+                                    text: ClarityStrings.spacesComments
+                                    onClicked: if (root.appController && typeof root.appController.openCommentDeepLink === "function") {
+                                        root.appController.openCommentDeepLink(
+                                            root.targetRoomId, root.targetMessageId,
+                                            root.targetSpaceId, root.targetPostId,
+                                            root.item.title ? String(root.item.title) : ClarityStrings.spacesComments)
+                                    }
+                                }
+
                                 ClarityButton {
                                     objectName: "activityDetailPrimaryBtn"
                                     visible: root.targetType !== "none"
-                                    variant: "primary"
+                                    variant: root.targetRequestId.length > 0 ? "secondary" : "primary"
                                     implicitHeight: 38
                                     iconSource: root.primaryActionIcon
                                     text: root.primaryActionLabel
@@ -446,7 +565,7 @@ Rectangle {
 
                                 ClarityButton {
                                     objectName: "activityDetailBrowserBtn"
-                                    visible: (root.targetType === "memo" || root.targetType === "whiteboard") && root.hasValidHttpUrl
+                                    visible: (root.targetType === "memo" || root.targetType === "whiteboard" || root.isOfficeTarget) && root.hasValidHttpUrl
                                     variant: "secondary"
                                     implicitHeight: 38
                                     iconSource: ClarityIcons.messageExternalLink

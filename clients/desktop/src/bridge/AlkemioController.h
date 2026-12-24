@@ -11,6 +11,7 @@
 #include "bridge/SoundPlayer.h"
 #include "bridge/TimelineModel.h"
 #include "bridge/WhiteboardDocumentController.h"
+#include "bridge/WopiDocumentController.h"
 #include "calls/CallVideoSurface.h"
 #include "calls/LocalCameraCapture.h"
 #include "platform/MediaDeviceManager.h"
@@ -152,6 +153,47 @@ class AlkemioController final : public QObject {
     Q_PROPERTY(QString toastDetails READ toastDetails NOTIFY toastChanged)
     Q_PROPERTY(bool hasToast READ hasToast NOTIFY toastChanged)
     Q_PROPERTY(QStringList topReactionEmojis READ topReactionEmojis NOTIFY topReactionEmojisChanged)
+
+    // WP-M7: Native Spaces Lens UX, Actionable Activity Queue, On-Demand RoomInterest & Return Strip
+    Q_PROPERTY(QVariantList mySpaces READ mySpaces NOTIFY spacesChanged)
+    Q_PROPERTY(QVariantList pinnedSpaces READ pinnedSpaces NOTIFY spacesChanged)
+    Q_PROPERTY(QVariantList continueWorkingItems READ continueWorkingItems NOTIFY continueWorkingChanged)
+    Q_PROPERTY(QString activeSpaceLensId READ activeSpaceLensId NOTIFY activeSpaceChanged)
+    Q_PROPERTY(QVariantMap activeSpaceDetail READ activeSpaceDetail NOTIFY activeSpaceChanged)
+    Q_PROPERTY(QString spaceScope READ spaceScope NOTIFY spaceScopeChanged)
+    Q_PROPERTY(QString activeSpaceStageId READ activeSpaceStageId NOTIFY spaceScopeChanged)
+    Q_PROPERTY(QVariantList spaceVisibleStages READ spaceVisibleStages NOTIFY activeSpaceChanged)
+    Q_PROPERTY(QVariantList spacePosts READ spacePosts NOTIFY spacePostsChanged)
+    Q_PROPERTY(QVariantList spaceMembers READ spaceMembers NOTIFY spaceMembersChanged)
+    Q_PROPERTY(QVariantList spaceActivity READ spaceActivity NOTIFY spaceActivityChanged)
+    Q_PROPERTY(QString activePostId READ activePostId NOTIFY activePostChanged)
+    Q_PROPERTY(QVariantMap activePostDetail READ activePostDetail NOTIFY activePostChanged)
+    Q_PROPERTY(bool spaceOutlineVisible READ spaceOutlineVisible WRITE setSpaceOutlineVisible NOTIFY spaceOutlineChanged)
+    Q_PROPERTY(bool spaceWelcomeVisible READ spaceWelcomeVisible NOTIFY spaceWelcomeChanged)
+    Q_PROPERTY(bool spaceReviewMode READ spaceReviewMode NOTIFY spaceReviewChanged)
+    Q_PROPERTY(QVariantList activePostResponses READ activePostResponses NOTIFY spaceReviewChanged)
+    Q_PROPERTY(QString activeResponseId READ activeResponseId NOTIFY spaceReviewChanged)
+    Q_PROPERTY(QVariantMap activeResponseDetail READ activeResponseDetail NOTIFY spaceReviewChanged)
+    Q_PROPERTY(int activeResponseIndex READ activeResponseIndex NOTIFY spaceReviewChanged)
+    Q_PROPERTY(bool spacesLoading READ spacesLoading NOTIFY spacesChanged)
+
+    Q_PROPERTY(TimelineModel *spaceUpdatesTimeline READ spaceUpdatesTimeline CONSTANT)
+    Q_PROPERTY(QString spaceUpdatesRoomId READ spaceUpdatesRoomId NOTIFY spaceUpdatesChanged)
+    Q_PROPERTY(bool spaceUpdatesConnected READ spaceUpdatesConnected NOTIFY spaceUpdatesChanged)
+
+    Q_PROPERTY(TimelineModel *spaceDiscussionTimeline READ spaceDiscussionTimeline CONSTANT)
+    Q_PROPERTY(QString spaceDiscussionRoomId READ spaceDiscussionRoomId NOTIFY spaceDiscussionChanged)
+    Q_PROPERTY(QString spaceDiscussionTitle READ spaceDiscussionTitle NOTIFY spaceDiscussionChanged)
+    Q_PROPERTY(bool spaceDiscussionVisible READ spaceDiscussionVisible NOTIFY spaceDiscussionChanged)
+    Q_PROPERTY(QString spaceDiscussionHighlightedMessageId READ spaceDiscussionHighlightedMessageId NOTIFY spaceDiscussionChanged)
+    Q_PROPERTY(QString spaceDiscussionContextStartToken READ spaceDiscussionContextStartToken NOTIFY spaceDiscussionChanged)
+    Q_PROPERTY(QString spaceDiscussionContextEndToken READ spaceDiscussionContextEndToken NOTIFY spaceDiscussionChanged)
+    Q_PROPERTY(QString spaceDiscussionDraftPrefill READ spaceDiscussionDraftPrefill NOTIFY spaceDiscussionChanged)
+
+    Q_PROPERTY(QVariantMap returnTarget READ returnTarget NOTIFY returnTargetChanged)
+    Q_PROPERTY(bool hasReturnTarget READ hasReturnTarget NOTIFY returnTargetChanged)
+    Q_PROPERTY(int activityQueueIndex READ activityQueueIndex NOTIFY selectedNotificationChanged)
+    Q_PROPERTY(int activityQueueTotal READ activityQueueTotal NOTIFY selectedNotificationChanged)
 
 public:
     static constexpr auto kDefaultServerUrl = "https://alkem.io";
@@ -460,6 +502,7 @@ public:
                                   const QString &browserUrl = QString());
     Q_INVOKABLE QObject *documentController(const QString &documentId) const;
     Q_INVOKABLE QString documentKind(const QString &documentId) const;
+    Q_INVOKABLE QString documentDiscussionRoomId(const QString &documentId) const;
     Q_INVOKABLE QStringList openDocumentIds() const;
     Q_INVOKABLE bool hasUnsavedOpenDocuments() const;
     Q_INVOKABLE void closeDocumentWindow(const QString &documentId);
@@ -479,6 +522,97 @@ public:
     Q_INVOKABLE void dismissToast();
     Q_INVOKABLE void showErrorToast(const BackendError &error);
     Q_INVOKABLE void syncNativeWindowTheme(QObject *windowObj);
+
+    // WP-M7 getters
+    QVariantList mySpaces() const { return m_mySpaces; }
+    QVariantList pinnedSpaces() const { return m_pinnedSpaces; }
+    QVariantList continueWorkingItems() const { return m_continueWorkingItems; }
+    QString activeSpaceLensId() const { return m_activeSpaceLensId; }
+    QVariantMap activeSpaceDetail() const { return m_activeSpaceDetail; }
+    QString spaceScope() const { return m_spaceScope; }
+    QString activeSpaceStageId() const { return m_activeSpaceStageId; }
+    QVariantList spaceVisibleStages() const { return m_spaceVisibleStages; }
+    QVariantList spacePosts() const { return m_spacePosts; }
+    QVariantList spaceMembers() const { return m_spaceMembers; }
+    QVariantList spaceActivity() const { return m_spaceActivity; }
+    QString activePostId() const { return m_activePostId; }
+    QVariantMap activePostDetail() const { return m_activePostDetail; }
+    bool spaceOutlineVisible() const { return m_spaceOutlineVisible; }
+    void setSpaceOutlineVisible(bool visible);
+    bool spaceWelcomeVisible() const { return m_spaceWelcomeVisible; }
+    bool spaceReviewMode() const { return m_spaceReviewMode; }
+    QVariantList activePostResponses() const { return m_activePostResponses; }
+    QString activeResponseId() const { return m_activeResponseId; }
+    QVariantMap activeResponseDetail() const { return m_activeResponseDetail; }
+    int activeResponseIndex() const;
+    bool spacesLoading() const { return m_spacesLoading; }
+    TimelineModel *spaceUpdatesTimeline() { return &m_spaceUpdatesTimeline; }
+    QString spaceUpdatesRoomId() const { return m_spaceUpdatesRoomId; }
+    bool spaceUpdatesConnected() const { return m_spaceUpdatesLease.leaseId != 0; }
+    TimelineModel *spaceDiscussionTimeline() { return &m_spaceDiscussionTimeline; }
+    QString spaceDiscussionRoomId() const { return m_spaceDiscussionRoomId; }
+    QString spaceDiscussionTitle() const { return m_spaceDiscussionTitle; }
+    bool spaceDiscussionVisible() const { return m_spaceDiscussionVisible; }
+    QString spaceDiscussionHighlightedMessageId() const { return m_spaceDiscussionHighlightedMessageId; }
+    QString spaceDiscussionContextStartToken() const { return m_spaceDiscussionContextStartToken; }
+    QString spaceDiscussionContextEndToken() const { return m_spaceDiscussionContextEndToken; }
+    QString spaceDiscussionDraftPrefill() const { return m_spaceDiscussionDraftPrefill; }
+    QVariantMap returnTarget() const { return m_returnTarget; }
+    bool hasReturnTarget() const { return !m_returnTarget.isEmpty(); }
+    int activityQueueIndex() const;
+    int activityQueueTotal() const;
+
+    // WP-M7 Q_INVOKABLE actions
+    Q_INVOKABLE void refreshSpaces();
+    Q_INVOKABLE void activateSpaceLens(const QString &spaceId);
+    Q_INVOKABLE void clearSpaceLens();
+    Q_INVOKABLE void setSpaceScope(const QString &scope);
+    Q_INVOKABLE void setSpaceStageId(const QString &stageId);
+    Q_INVOKABLE void pinSpace(const QString &spaceId, bool pinned);
+    Q_INVOKABLE void openSpaceOutline();
+    Q_INVOKABLE void closeSpaceOutline();
+    Q_INVOKABLE void dismissSpaceWelcome();
+    Q_INVOKABLE void selectSpacePost(const QString &postId);
+    Q_INVOKABLE void closeSpacePost();
+    Q_INVOKABLE void enterReviewMode(const QString &postId);
+    Q_INVOKABLE void exitReviewMode();
+    Q_INVOKABLE void selectSpaceResponse(const QString &responseId);
+    Q_INVOKABLE void stepSpaceResponse(int delta);
+    Q_INVOKABLE void submitPollVote(const QString &postId, const QStringList &optionIds);
+    Q_INVOKABLE void joinActiveSpace();
+    Q_INVOKABLE void respondToSpaceInvitation(const QString &requestId,
+                                              const QString &event,
+                                              const QString &notificationId = QString());
+    Q_INVOKABLE void openContinueWorkingItem(const QVariantMap &item);
+    Q_INVOKABLE void openSpaceDocument(const QString &documentId,
+                                       const QString &docType,
+                                       const QString &title,
+                                       const QString &webUrl = QString(),
+                                       const QString &discussionRoomId = QString());
+    Q_INVOKABLE void openWopiDocument(const QString &documentId,
+                                      const QString &docType = QStringLiteral("office_text"),
+                                      const QString &title = QString(),
+                                      const QString &webUrl = QString(),
+                                      const QString &discussionRoomId = QString());
+    Q_INVOKABLE void openSpaceDiscussion(const QString &roomId,
+                                         const QString &title,
+                                         const QString &roomKind = QStringLiteral("comments"));
+    Q_INVOKABLE void closeSpaceDiscussion();
+    Q_INVOKABLE void quoteInSpaceDiscussion(const QString &quoteText,
+                                            const QString &roomId,
+                                            const QString &title);
+    Q_INVOKABLE void sendSpaceDiscussionMessage(const QString &text);
+    Q_INVOKABLE void sendSpaceUpdatesMessage(const QString &text);
+    Q_INVOKABLE void openCommentDeepLink(const QString &roomId,
+                                         const QString &eventId,
+                                         const QString &spaceId = QString(),
+                                         const QString &postId = QString(),
+                                         const QString &title = QString());
+    Q_INVOKABLE void activityQueueNext();
+    Q_INVOKABLE void activityQueueDone();
+    Q_INVOKABLE void returnToPreviousContext();
+    Q_INVOKABLE void clearReturnTarget();
+    Q_INVOKABLE void searchSpaceMembers(const QString &terms);
 
 signals:
     void authStateChanged();
@@ -517,6 +651,26 @@ signals:
     void documentWindowClosed(const QString &documentId);
     void openDocumentIdsChanged();
 
+    // WP-M7 signals
+    void spacesChanged();
+    void continueWorkingChanged();
+    void activeSpaceChanged();
+    void spaceScopeChanged();
+    void spacePostsChanged();
+    void spaceMembersChanged();
+    void spaceActivityChanged();
+    void activePostChanged();
+    void spaceOutlineChanged();
+    void spaceWelcomeChanged();
+    void spaceReviewChanged();
+    void spaceUpdatesChanged();
+    void spaceDiscussionChanged();
+    void spaceDiscussionQuoteRequested(const QString &prefillText);
+    void spaceDiscussionSendFinished(bool ok);
+    void spaceUpdatesSendFinished(bool ok);
+    void returnTargetChanged();
+    void pollVoteFinished(const QString &postId, bool ok);
+
 private:
     void setAuthState(const QString &state);
     void maybeMarkActiveRoomRead();
@@ -538,6 +692,34 @@ private:
     static QVariantMap profileToVariantMap(const ActorProfileDto &p);
 
     void syncLiveCallSnapshot();
+
+    // WP-M7 internal helpers
+    struct RoomInterestSlot {
+        quint64 leaseId = 0;
+        quint64 gen = 0;
+        QString roomId;
+        RoomKind kind = RoomKind::Comments;
+    };
+    void loadCachedSpaces();
+    void rebuildPinnedSpaces();
+    void refreshContinueWorking();
+    void fetchActiveSpaceDetail(const QString &spaceId);
+    void fetchActiveSpacePosts();
+    void fetchActiveSpaceMembers(const QString &terms = QString());
+    void fetchActiveSpaceActivity();
+    void loadSpaceLensState(const QString &spaceId);
+    void persistSpaceLensState(std::optional<qint64> welcomedAtMs = std::nullopt);
+    void recordRecentWork(const QString &objectId,
+                          const QString &kind,
+                          const QString &title,
+                          const QString &spaceId,
+                          const QString &spaceTitle);
+    void acquireSlotInterest(RoomInterestSlot &slot, const QString &roomId, RoomKind kind);
+    void releaseSlotInterest(RoomInterestSlot &slot);
+    void syncSpaceUpdatesInterest();
+    void releaseAllRoomInterests();
+    void resetSpacesState();
+    static bool isOfficeDocKind(const QString &docKind);
     void reconcileScreenShareLayout(const QVector<CallParticipantDto> &participants,
                                     bool localIsScreenSharing);
     void refreshCallTimeline(bool fetchHistoryIfEmpty);
@@ -665,6 +847,53 @@ private:
     QThreadPool m_ioPool;
     QHash<QString, MemoDocumentController *> m_documentControllers;
     QHash<QString, WhiteboardDocumentController *> m_whiteboardControllers;
+    QHash<QString, WopiDocumentController *> m_wopiControllers;
+    QHash<QString, QString> m_documentDiscussionRoomIds;
+
+    // WP-M7 state
+    QVariantList m_mySpaces;
+    QVariantList m_pinnedSpaces;
+    QVariantList m_continueWorkingItems;
+    QString m_activeSpaceLensId;
+    QVariantMap m_activeSpaceDetail;
+    QVariantMap m_activeSpaceLensState;
+    QString m_spaceScope = QStringLiteral("all");
+    QString m_activeSpaceStageId;
+    QVariantList m_spaceVisibleStages;
+    QVariantList m_spacePosts;
+    QVariantList m_spaceMembers;
+    QVariantList m_spaceActivity;
+    QString m_activePostId;
+    QVariantMap m_activePostDetail;
+    bool m_spaceOutlineVisible = false;
+    bool m_spaceWelcomeVisible = false;
+    bool m_spaceReviewMode = false;
+    QVariantList m_activePostResponses;
+    QString m_activeResponseId;
+    QVariantMap m_activeResponseDetail;
+    bool m_spacesLoading = false;
+    std::uint64_t m_spaceDetailGen = 0;
+    std::uint64_t m_spacePostsGen = 0;
+    std::uint64_t m_spacePostDetailGen = 0;
+    std::uint64_t m_spaceResponsesGen = 0;
+    std::uint64_t m_spaceContextGen = 0;
+
+    TimelineModel m_spaceUpdatesTimeline;
+    QString m_spaceUpdatesRoomId;
+    RoomInterestSlot m_spaceUpdatesLease;
+
+    TimelineModel m_spaceDiscussionTimeline;
+    QString m_spaceDiscussionRoomId;
+    QString m_spaceDiscussionTitle;
+    bool m_spaceDiscussionVisible = false;
+    QString m_spaceDiscussionHighlightedMessageId;
+    QString m_spaceDiscussionContextStartToken;
+    QString m_spaceDiscussionContextEndToken;
+    QString m_spaceDiscussionDraftPrefill;
+    bool m_spaceDiscussionShowingContextSlice = false;
+    RoomInterestSlot m_spaceDiscussionLease;
+
+    QVariantMap m_returnTarget;
 };
 
 } // namespace alkemio::bridge

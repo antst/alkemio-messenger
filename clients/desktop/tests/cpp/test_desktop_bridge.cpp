@@ -6,6 +6,8 @@
 #include "bridge/RoomListModel.h"
 #include "bridge/TimelineModel.h"
 #include "bridge/UserFacingError.h"
+#include "bridge/WopiOriginPolicy.h"
+#include "bridge/WopiDocumentController.h"
 #include "bridge/WhiteboardDocumentController.h"
 #include "calls/CallVideoSurface.h"
 #include "platform/DesktopCliOptions.h"
@@ -4794,6 +4796,306 @@ private slots:
         flush();
         QCOMPARE(sendFinishedSpy.count(), 1);
         QCOMPARE(sendFinishedSpy.at(0).at(0).toBool(), false);
+    }
+
+    void spacesSwitcherPinsLensPersistenceAndWelcomeDialog() {
+        auto backend = std::make_unique<MockAlkemioBackend>(true);
+        auto *mock = backend.get();
+        auto platform = std::make_unique<StubPlatformShim>();
+        AlkemioController ctrl(std::move(backend), std::move(platform));
+        ctrl.setPersistLayoutEnabled(false);
+        ctrl.bootstrap();
+
+        // Instant paint from cachedSpacesJson with ZERO RoomInterest leases
+        QVERIFY(ctrl.mySpaces().size() >= 4);
+        QCOMPARE(ctrl.pinnedSpaces().size(), 2);
+        QVERIFY(!ctrl.continueWorkingItems().isEmpty());
+        QCOMPARE(mock->activeRoomInterestLeaseCount(), 0);
+
+        // Pinning a Space is strictly local — NEVER subscribes to Matrix rooms!
+        ctrl.pinSpace(QStringLiteral("space-energy"), true);
+        QCOMPARE(ctrl.pinnedSpaces().size(), 3);
+        QCOMPARE(mock->activeRoomInterestLeaseCount(), 0);
+        ctrl.pinSpace(QStringLiteral("space-energy"), false);
+        QCOMPARE(ctrl.pinnedSpaces().size(), 2);
+
+        // Activating `space-mobility` (no welcomed_at_ms yet) triggers one-time Welcome dialog
+        ctrl.activateSpaceLens(QStringLiteral("space-mobility"));
+        QCOMPARE(ctrl.activeNavSection(), QStringLiteral("spaces"));
+        QCOMPARE(ctrl.activeSpaceLensId(), QStringLiteral("space-mobility"));
+        QCOMPARE(ctrl.spaceWelcomeVisible(), true);
+        ctrl.dismissSpaceWelcome();
+        QCOMPARE(ctrl.spaceWelcomeVisible(), false);
+
+        // Re-activating `space-mobility` after dismissing Welcome NEVER re-shows it
+        ctrl.clearSpaceLens();
+        ctrl.activateSpaceLens(QStringLiteral("space-mobility"));
+        QCOMPARE(ctrl.spaceWelcomeVisible(), false);
+
+        // Activating `space-coastal` skips `is_hidden: true` stages (2 visible out of 3 raw)
+        ctrl.activateSpaceLens(QStringLiteral("space-coastal"));
+        QCOMPARE(ctrl.spaceWelcomeVisible(), false);
+        QCOMPARE(ctrl.spaceVisibleStages().size(), 2);
+        for (const auto &sv : ctrl.spaceVisibleStages()) {
+            QVERIFY(!sv.toMap().value(QStringLiteral("is_hidden")).toBool());
+        }
+
+        // Poll voting enforces min/max choices and updates votes & my_votes on explicit Submit
+        ctrl.selectSpacePost(QStringLiteral("post-coastal-poll"));
+        QSignalSpy pollSpy(&ctrl, &AlkemioController::pollVoteFinished);
+        ctrl.submitPollVote(QStringLiteral("post-coastal-poll"),
+                            {QStringLiteral("opt-rotterdam"), QStringLiteral("opt-zeeland"), QStringLiteral("opt-northpier")});
+        QCOMPARE(pollSpy.count(), 1);
+        QCOMPARE(pollSpy.at(0).at(1).toBool(), false); // rejected by max_choices = 2
+
+        ctrl.submitPollVote(QStringLiteral("post-coastal-poll"),
+                            {QStringLiteral("opt-rotterdam"), QStringLiteral("opt-zeeland")});
+        QCOMPARE(pollSpy.count(), 2);
+        QCOMPARE(pollSpy.at(1).at(1).toBool(), true);
+        const auto updatedPoll = ctrl.activePostDetail().value(QStringLiteral("poll")).toMap();
+        QCOMPARE(updatedPoll.value(QStringLiteral("my_votes")).toStringList().size(), 2);
+
+        // Review Mode steps structured Responses cleanly
+        ctrl.enterReviewMode(QStringLiteral("post-coastal-callout"));
+        QCOMPARE(ctrl.spaceReviewMode(), true);
+        QCOMPARE(ctrl.activePostResponses().size(), 3);
+        QCOMPARE(ctrl.activeResponseIndex(), 0);
+        ctrl.stepSpaceResponse(1);
+        QCOMPARE(ctrl.activeResponseIndex(), 1);
+        ctrl.exitReviewMode();
+        QCOMPARE(ctrl.spaceReviewMode(), false);
+
+        // Non-member subspace exposes `would_join` preview and `joinActiveSpace()` joins cleanly
+        ctrl.activateSpaceLens(QStringLiteral("space-coastal-harbor"));
+        const auto memBefore = ctrl.activeSpaceDetail().value(QStringLiteral("membership")).toMap();
+        QCOMPARE(memBefore.value(QStringLiteral("would_join")).toList().size(), 1);
+        ctrl.joinActiveSpace();
+        const auto memAfter = ctrl.activeSpaceDetail().value(QStringLiteral("membership")).toMap();
+        QCOMPARE(memAfter.value(QStringLiteral("status")).toString(), QStringLiteral("member"));
+        QCOMPARE(mock->activeRoomInterestLeaseCount(), 0);
+    }
+
+    void roomInterestAcquireReleaseBalanceAcrossSwitchCloseAndSignOut() {
+        auto backend = std::make_unique<MockAlkemioBackend>(true);
+        auto *mock = backend.get();
+        auto platform = std::make_unique<StubPlatformShim>();
+        AlkemioController ctrl(std::move(backend), std::move(platform));
+        ctrl.setPersistLayoutEnabled(false);
+        ctrl.bootstrap();
+
+        QCOMPARE(mock->activeRoomInterestLeaseCount(), 0);
+
+        // 1. Opening Updates scope acquires 1 lease; switching back to All releases it
+        ctrl.activateSpaceLens(QStringLiteral("space-coastal"));
+        QCOMPARE(mock->activeRoomInterestLeaseCount(), 0);
+        ctrl.setSpaceScope(QStringLiteral("updates"));
+        QCOMPARE(mock->activeRoomInterestLeaseCount(), 1);
+        QVERIFY(ctrl.spaceUpdatesTimeline()->rowCount() >= 2);
+        ctrl.setSpaceScope(QStringLiteral("all"));
+        QCOMPARE(mock->activeRoomInterestLeaseCount(), 0);
+
+        // 2. Opening Post Comments acquires 1 lease; closing releases it
+        ctrl.openSpaceDiscussion(QStringLiteral("room-post-callout-comments"),
+                                 QStringLiteral("Pilot location proposals"),
+                                 QStringLiteral("comments"));
+        QCOMPARE(mock->activeRoomInterestLeaseCount(), 1);
+        QVERIFY(ctrl.spaceDiscussionTimeline()->rowCount() >= 3);
+        ctrl.closeSpaceDiscussion();
+        QCOMPARE(mock->activeRoomInterestLeaseCount(), 0);
+
+        // 3. Switching posts releases previous discussion lease
+        ctrl.openSpaceDiscussion(QStringLiteral("room-post-callout-comments"),
+                                 QStringLiteral("Pilot location proposals"),
+                                 QStringLiteral("comments"));
+        QCOMPARE(mock->activeRoomInterestLeaseCount(), 1);
+        ctrl.selectSpacePost(QStringLiteral("post-coastal-budget"));
+        QCOMPARE(mock->activeRoomInterestLeaseCount(), 0);
+
+        // 4. Switching Space lens releases Updates + Discussion leases
+        ctrl.setSpaceScope(QStringLiteral("updates"));
+        ctrl.openSpaceDiscussion(QStringLiteral("room-doc-office-budget"), QStringLiteral("Budget"), QStringLiteral("comments"));
+        QCOMPARE(mock->activeRoomInterestLeaseCount(), 2);
+        ctrl.activateSpaceLens(QStringLiteral("space-mobility"));
+        QCOMPARE(mock->activeRoomInterestLeaseCount(), 0);
+
+        // 5. Navigating away from Spaces releases leases
+        ctrl.activateSpaceLens(QStringLiteral("space-coastal"));
+        ctrl.setSpaceScope(QStringLiteral("updates"));
+        QCOMPARE(mock->activeRoomInterestLeaseCount(), 1);
+        ctrl.setActiveNavSection(QStringLiteral("chats"));
+        QCOMPARE(mock->activeRoomInterestLeaseCount(), 0);
+
+        // 6. Sign-out releases any active leases cleanly (zero leaks!)
+        ctrl.setActiveNavSection(QStringLiteral("spaces"));
+        QCOMPARE(mock->activeRoomInterestLeaseCount(), 1);
+        ctrl.openSpaceDiscussion(QStringLiteral("room-post-callout-comments"), QStringLiteral("Comments"), QStringLiteral("comments"));
+        QCOMPARE(mock->activeRoomInterestLeaseCount(), 2);
+        ctrl.signOut();
+        QCOMPARE(mock->activeRoomInterestLeaseCount(), 0);
+        QCOMPARE(mock->totalRoomInterestAcquires(), mock->totalRoomInterestReleases());
+        QVERIFY(mock->totalRoomInterestAcquires() >= 6);
+    }
+
+    void activityBriefingQueueReaderInvitationRespondAndCommentContextDeepLink() {
+        auto backend = std::make_unique<MockAlkemioBackend>(true);
+        auto *mock = backend.get();
+        auto platform = std::make_unique<StubPlatformShim>();
+        AlkemioController ctrl(std::move(backend), std::move(platform));
+        ctrl.setPersistLayoutEnabled(false);
+        ctrl.bootstrap();
+
+        // 1. Finite Activity briefing contains Needs you, Moved, Caught-Up divider, and Earlier
+        const auto entries = ctrl.notifications()->briefingEntries();
+        bool hasNeedsYou = false;
+        bool hasMoved = false;
+        bool hasCaughtUp = false;
+        bool hasEarlier = false;
+        for (const auto &ev : entries) {
+            const auto m = ev.toMap();
+            const QString type = m.value(QStringLiteral("entryType")).toString();
+            if (type == QLatin1String("caught_up_divider")) {
+                hasCaughtUp = true;
+            } else if (type == QLatin1String("section")) {
+                const QString b = m.value(QStringLiteral("bucket")).toString();
+                if (b == QLatin1String("needs_you")) hasNeedsYou = true;
+                if (b == QLatin1String("moved")) hasMoved = true;
+                if (b == QLatin1String("earlier")) hasEarlier = true;
+            }
+        }
+        QVERIFY(hasNeedsYou);
+        QVERIFY(hasMoved);
+        QVERIFY(hasCaughtUp);
+        QVERIFY(hasEarlier);
+
+        // 2. Queue Reader steps through Needs you items & Done marks read + advances
+        QCOMPARE(ctrl.activityQueueTotal(), 2); // notif-1 (mention) & notif-3 (invite)
+        ctrl.activityQueueNext();
+        QCOMPARE(ctrl.selectedNotificationId(), QStringLiteral("notif-1"));
+        QCOMPARE(ctrl.activityQueueIndex(), 0);
+        ctrl.activityQueueNext();
+        QCOMPARE(ctrl.selectedNotificationId(), QStringLiteral("notif-3"));
+        QCOMPARE(ctrl.activityQueueIndex(), 1);
+
+        // 3. Inline Invitation Accept calls respondToMembershipRequest with exact verb
+        ctrl.respondToSpaceInvitation(QStringLiteral("req-energy-invite"),
+                                      QStringLiteral("accept"),
+                                      QStringLiteral("notif-3"));
+        QCOMPARE(mock->lastMembershipRequestResponse().first, QStringLiteral("req-energy-invite"));
+        QCOMPARE(mock->lastMembershipRequestResponse().second, QStringLiteral("accept"));
+        QCOMPARE(ctrl.activityQueueTotal(), 1);
+
+        // 4. Exact Comment Deep-Link calls `/context`, preserves start/end tokens, highlights target message, and sets Return strip
+        ctrl.setActiveNavSection(QStringLiteral("notifications"));
+        ctrl.selectNotification(QStringLiteral("notif-1"));
+        ctrl.openCommentDeepLink(QStringLiteral("room-post-callout-comments"),
+                                 QStringLiteral("msg-callout-2"),
+                                 QStringLiteral("space-coastal"),
+                                 QStringLiteral("post-coastal-callout"),
+                                 QStringLiteral("Pilot location proposals"));
+        QCOMPARE(ctrl.activeNavSection(), QStringLiteral("spaces"));
+        QCOMPARE(ctrl.spaceDiscussionVisible(), true);
+        QCOMPARE(ctrl.spaceDiscussionHighlightedMessageId(), QStringLiteral("msg-callout-2"));
+        QCOMPARE(ctrl.spaceDiscussionContextStartToken(), QStringLiteral("ctx-start-msg-callout-2"));
+        QCOMPARE(ctrl.spaceDiscussionContextEndToken(), QStringLiteral("ctx-end-msg-callout-2"));
+        QVERIFY(ctrl.spaceDiscussionTimeline()->rowCount() >= 3);
+        QCOMPARE(mock->activeRoomInterestLeaseCount(), 1);
+        QCOMPARE(ctrl.hasReturnTarget(), true);
+
+        // Returning to Activity releases the Space discussion lease cleanly
+        ctrl.returnToPreviousContext();
+        QCOMPARE(ctrl.activeNavSection(), QStringLiteral("notifications"));
+        QCOMPARE(ctrl.selectedNotificationId(), QStringLiteral("notif-1"));
+        QCOMPARE(mock->activeRoomInterestLeaseCount(), 0);
+    }
+
+    void collaboraWopiOriginAllowlistExpiryRefreshAndAttachedDiscussion() {
+        // 1. WopiOriginPolicy strict origin allowlist
+        const QUrl editorUrl(QStringLiteral("https://office.alkem.io/browser/dist/cool.html?WOPISrc=abc&access_token=secret"));
+        QVERIFY(WopiOriginPolicy::isValidEditorUrl(editorUrl));
+        QVERIFY(WopiOriginPolicy::isValidEditorUrl(QUrl(QStringLiteral("http://localhost:9980/browser/dist/cool.html"))));
+        QVERIFY(!WopiOriginPolicy::isValidEditorUrl(QUrl(QStringLiteral("http://office.alkem.io/cool.html"))));
+        QVERIFY(!WopiOriginPolicy::isValidEditorUrl(QUrl(QStringLiteral("file:///etc/passwd"))));
+        QCOMPARE(WopiOriginPolicy::originDisplayHost(editorUrl), QStringLiteral("office.alkem.io"));
+
+        QCOMPARE(WopiOriginPolicy::classifyNavigation(
+                     editorUrl, QUrl(QStringLiteral("https://office.alkem.io/browser/dist/cool.html?foo=1"))),
+                 WopiNavigationAction::AllowInWebView);
+        QCOMPARE(WopiOriginPolicy::classifyNavigation(
+                     editorUrl, QUrl(QStringLiteral("https://office.alkem.io:443/loleaflet/next"))),
+                 WopiNavigationAction::AllowInWebView);
+        QCOMPARE(WopiOriginPolicy::classifyNavigation(
+                     editorUrl, QUrl(QStringLiteral("https://office.alkem.io:8443/other"))),
+                 WopiNavigationAction::OpenExternalBrowser);
+        QCOMPARE(WopiOriginPolicy::classifyNavigation(
+                     editorUrl, QUrl(QStringLiteral("https://docs.example.org/guide"))),
+                 WopiNavigationAction::OpenExternalBrowser);
+        QCOMPARE(WopiOriginPolicy::classifyNavigation(
+                     editorUrl, QUrl(QStringLiteral("file:///etc/passwd"))),
+                 WopiNavigationAction::Block);
+        QCOMPARE(WopiOriginPolicy::classifyNavigation(
+                     editorUrl, QUrl(QStringLiteral("javascript:alert(1)"))),
+                 WopiNavigationAction::Block);
+        QCOMPARE(WopiOriginPolicy::classifyNavigation(
+                     editorUrl, QUrl(QStringLiteral("data:text/html,<script>1</script>"))),
+                 WopiNavigationAction::Block);
+        QCOMPARE(WopiOriginPolicy::classifyNavigation(
+                     editorUrl, QUrl(QStringLiteral("http://insecure.example.com/x"))),
+                 WopiNavigationAction::Block);
+
+        // Refresh delay calculation
+        QCOMPARE(WopiOriginPolicy::computeRefreshDelayMs(0, 1000), 0);
+        QCOMPARE(WopiOriginPolicy::computeRefreshDelayMs(100'000, 90'000), 5'000);
+        QCOMPARE(WopiOriginPolicy::computeRefreshDelayMs(500'000, 100'000), 340'000);
+
+        // 2. Pop-out WOPI window lifecycle, expiry reconnect timer, and attached Discussion RoomInterest
+        auto backend = std::make_unique<MockAlkemioBackend>(true);
+        auto *mock = backend.get();
+        auto platform = std::make_unique<StubPlatformShim>();
+        AlkemioController ctrl(std::move(backend), std::move(platform));
+        ctrl.setPersistLayoutEnabled(false);
+        ctrl.bootstrap();
+
+        QSignalSpy winReqSpy(&ctrl, &AlkemioController::documentWindowRequested);
+        ctrl.openWopiDocument(QStringLiteral("doc-office-budget"),
+                              QStringLiteral("office_sheet"),
+                              QStringLiteral("Q3 Pilot Budget"),
+                              QStringLiteral("https://alkem.io/coastal/documents/q3-pilot-budget"),
+                              QStringLiteral("room-doc-office-budget"));
+        QCOMPARE(winReqSpy.count(), 1);
+        QCOMPARE(ctrl.documentKind(QStringLiteral("doc-office-budget")), QStringLiteral("wopi"));
+        auto *wopi = qobject_cast<WopiDocumentController *>(ctrl.documentController(QStringLiteral("doc-office-budget")));
+        QVERIFY(wopi != nullptr);
+        QCOMPARE(wopi->canEdit(), true);
+        QCOMPARE(wopi->verifiedHost(), QStringLiteral("office.alkem.io"));
+        QCOMPARE(wopi->refreshCount(), 1);
+        QCOMPARE(wopi->isRefreshTimerActive(), true);
+        QCOMPARE(mock->activeRoomInterestLeaseCount(), 0); // Discussion starts closed -> 0 leases!
+
+        // Expiry timer automatically refreshes session via openWopiDocument
+        wopi->armRefreshTimerForTest(25);
+        QTRY_COMPARE_WITH_TIMEOUT(wopi->refreshCount(), 2, 500);
+        QCOMPARE(mock->wopiOpenCallCount(), 2);
+
+        // Opening attached Discussion acquires 1 lease, allows sending, and closing window releases lease!
+        wopi->toggleDiscussion();
+        QCOMPARE(wopi->discussionVisible(), true);
+        QCOMPARE(mock->activeRoomInterestLeaseCount(), 1);
+        const int beforeMsgs = wopi->discussionTimeline()->rowCount();
+        QVERIFY(beforeMsgs >= 2);
+        wopi->sendDiscussionMessage(QStringLiteral("Approved Q3 contingency cell!"));
+        QCOMPARE(wopi->discussionTimeline()->rowCount(), beforeMsgs + 1);
+
+        ctrl.closeDocumentWindow(QStringLiteral("doc-office-budget"));
+        QCOMPARE(mock->activeRoomInterestLeaseCount(), 0);
+        QCOMPARE(mock->totalRoomInterestAcquires(), mock->totalRoomInterestReleases());
+
+        // 3. View-only Collabora doc exposes `canEdit == false` and `editDeniedReason`
+        ctrl.openWopiDocument(QStringLiteral("doc-office-readonly"), QStringLiteral("office_sheet"));
+        auto *ro = qobject_cast<WopiDocumentController *>(ctrl.documentController(QStringLiteral("doc-office-readonly")));
+        QVERIFY(ro != nullptr);
+        QCOMPARE(ro->canEdit(), false);
+        QVERIFY(!ro->editDeniedReason().isEmpty());
+        ctrl.closeAllDocumentWindows();
     }
 };
 

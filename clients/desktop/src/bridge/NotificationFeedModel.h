@@ -17,6 +17,9 @@ class NotificationFeedModel final : public QAbstractListModel {
     Q_PROPERTY(bool hasNextPage READ hasNextPage NOTIFY pageChanged)
     Q_PROPERTY(bool loading READ loading NOTIFY loadingChanged)
     Q_PROPERTY(bool loadFailed READ loadFailed NOTIFY loadingChanged)
+    Q_PROPERTY(QVariantList briefingEntries READ briefingEntries NOTIFY briefingChanged)
+    Q_PROPERTY(QStringList needsYouIds READ needsYouIds NOTIFY briefingChanged)
+    Q_PROPERTY(int needsYouCount READ needsYouCount NOTIFY briefingChanged)
 
 public:
     enum Roles {
@@ -38,6 +41,13 @@ public:
         DocumentKindRole,
         DocumentTitleRole,
         DocumentUrlRole,
+        TargetRoomIdRole,
+        TargetMessageIdRole,
+        TargetSpaceIdRole,
+        TargetPostIdRole,
+        TargetRequestIdRole,
+        RequestAvailableEventsRole,
+        SectionBucketRole,
     };
 
     explicit NotificationFeedModel(QObject *parent = nullptr);
@@ -54,6 +64,12 @@ public:
     QString endCursor() const { return m_endCursor; }
     bool loading() const { return m_loading; }
     bool loadFailed() const { return m_loadFailed; }
+    QVariantList briefingEntries() const { return m_briefingEntries; }
+    QStringList needsYouIds() const { return m_needsYouIds; }
+    int needsYouCount() const { return static_cast<int>(m_needsYouIds.size()); }
+
+    static QString classifyBucket(const AlkemioNotificationItemDto &item);
+    static QVariantMap itemToVariantMap(const AlkemioNotificationItemDto &item);
 
     void setLoading(bool loading, bool failed = false);
     void setPage(const AlkemioNotificationsPageDto &page, bool append);
@@ -76,14 +92,18 @@ signals:
     void countChanged();
     void pageChanged();
     void loadingChanged();
+    void briefingChanged();
 
 private:
     static bool matchesFilter(const AlkemioNotificationItemDto &item, const QString &filter);
     void rebuildVisible();
+    void rebuildBriefing();
 
     QString m_filter = QStringLiteral("all");
     QVector<AlkemioNotificationItemDto> m_allItems;
     QVector<AlkemioNotificationItemDto> m_visibleItems;
+    QVariantList m_briefingEntries;
+    QStringList m_needsYouIds;
     int m_unreadCount = 0;
     QString m_endCursor;
     bool m_hasNextPage = false;

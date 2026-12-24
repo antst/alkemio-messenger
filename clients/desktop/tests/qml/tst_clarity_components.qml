@@ -2049,5 +2049,221 @@ Item {
                 mockBoardCtrl.destroy()
             }
         }
+
+        function test_wp_m7_spaces_poll_submit_review_activity_briefing_and_wopi_window() {
+            // 1. SpaceWorkCanvas: Poll enforces min_choices/max_choices + explicit Submit (NEVER auto-votes) + PlainText!
+            const mockSpaceCtrl = Qt.createQmlObject(`
+                import QtQuick 6.8
+                QtObject {
+                    property string activeSpaceLensId: "space-coastal"
+                    property string spaceScope: "all"
+                    property string activeSpaceStageId: ""
+                    property bool spaceReviewMode: false
+                    property bool spaceDiscussionVisible: false
+                    property bool hasReturnTarget: false
+                    property var returnTarget: ({})
+                    property var continueWorkingItems: []
+                    property var activePostResponses: []
+                    property int activeResponseIndex: -1
+                    property var activeResponseDetail: ({})
+                    property string spaceUpdatesRoomId: ""
+                    property var spaceUpdatesTimeline: null
+                    property int submitCount: 0
+                    property var lastSubmittedOptions: []
+                    property string lastQuotedText: ""
+                    property string lastOpenedDocId: ""
+                    property var activePostDetail: ({
+                        id: "post-poll-1",
+                        title: "<img src='https://evil.example/x.png'> Choose a pilot location",
+                        tagline: "Pick up to two districts.",
+                        description: "Click Submit to record your vote.",
+                        content_kind: "poll",
+                        response_count: 3,
+                        author: { display_name: "<b>Maya Lin</b>", avatar_monogram: "ML", avatar_color_index: 1 },
+                        room: { id: "room-poll-comments", kind: "comments", message_count: 3 },
+                        poll: {
+                            question: "Which districts?",
+                            status: "open",
+                            allows_multiple: true,
+                            min_choices: 1,
+                            max_choices: 2,
+                            total_votes: 10,
+                            my_votes: [],
+                            options: [
+                                { id: "o1", value: "Rotterdam South", votes: 5, percentage: 50, mine: false },
+                                { id: "o2", value: "Zeeland Delta", votes: 3, percentage: 30, mine: false },
+                                { id: "o3", value: "North Pier", votes: 2, percentage: 20, mine: false }
+                            ]
+                        }
+                    })
+                    signal pollVoteFinished(string postId, bool ok)
+                    signal spaceUpdatesSendFinished(bool ok)
+                    function submitPollVote(pid, opts) {
+                        submitCount += 1
+                        lastSubmittedOptions = opts
+                        pollVoteFinished(pid, true)
+                    }
+                    function enterReviewMode(pid) { spaceReviewMode = true }
+                    function quoteInSpaceDiscussion(txt, rid, title) { lastQuotedText = txt }
+                    function openSpaceDiscussion(rid, title, kind) { spaceDiscussionVisible = true }
+                    function closeSpaceDiscussion() { spaceDiscussionVisible = false }
+                    function openSpaceDocument(did, dt, title, url, rid) { lastOpenedDocId = did }
+                }
+            `, testRoot)
+            verify(mockSpaceCtrl !== null)
+
+            const canvasComp = Qt.createComponent("qrc:/qt/qml/Alkemio/App/qml/Spaces/SpaceWorkCanvas.qml")
+            compare(canvasComp.status, Component.Ready)
+            const canvas = canvasComp.createObject(testRoot, { appController: mockSpaceCtrl, width: 720, height: 640 })
+            verify(canvas !== null)
+            try {
+                waitForRendering(canvas)
+                const titleTxt = findChild(canvas, "spacePostTitleText")
+                const authorTxt = findChild(canvas, "spacePostAuthorName")
+                const submitBtn = findChild(canvas, "spacePollSubmitBtn")
+                verify(titleTxt !== null && authorTxt !== null && submitBtn !== null)
+                compare(titleTxt.textFormat, Text.PlainText)
+                compare(authorTxt.textFormat, Text.PlainText)
+
+                // Initially no option selected -> Submit disabled (min_choices = 1)
+                compare(submitBtn.enabled, false)
+                compare(mockSpaceCtrl.submitCount, 0)
+
+                // Selecting options NEVER auto-votes; enforces max_choices = 2
+                canvas.togglePollOption("o1")
+                compare(mockSpaceCtrl.submitCount, 0)
+                compare(submitBtn.enabled, true)
+                canvas.togglePollOption("o2")
+                compare(canvas.selectedPollOptionIds.length, 2)
+                canvas.togglePollOption("o3")
+                compare(canvas.selectedPollOptionIds.length, 2) // capped at max_choices = 2!
+
+                // Explicit Submit sends exact selected options
+                submitBtn.clicked()
+                compare(mockSpaceCtrl.submitCount, 1)
+                compare(mockSpaceCtrl.lastSubmittedOptions.length, 2)
+                compare(mockSpaceCtrl.lastSubmittedOptions[0], "o1")
+                compare(mockSpaceCtrl.lastSubmittedOptions[1], "o2")
+
+                // Quote in discussion button wires cleanly
+                const quoteBtn = findChild(canvas, "spaceQuoteInDiscussionBtn")
+                verify(quoteBtn !== null)
+                quoteBtn.clicked()
+                compare(mockSpaceCtrl.lastQuotedText, "Pick up to two districts.")
+            } finally {
+                canvas.destroy()
+                mockSpaceCtrl.destroy()
+            }
+
+            // 2. SpaceDiscussionDrawer: PlainText security + Quote prefill
+            const discModel = Qt.createQmlObject(`
+                import QtQuick 6.8
+                ListModel {
+                    ListElement {
+                        messageId: "dm-1"
+                        senderName: "<img src='x'> Maya"
+                        senderAvatarMxc: ""
+                        senderAvatarMonogram: "ML"
+                        senderAvatarColorIndex: 1
+                        isSelf: false
+                        timeText: "14:20"
+                        bodyPlain: "<img src='https://evil.example/p.png'> Check D14"
+                        displayBodyPlain: "<img src='https://evil.example/p.png'> Check D14"
+                        mediaFilename: ""
+                        mediaFriendlyLabel: ""
+                    }
+                }
+            `, testRoot)
+            const discComp = Qt.createComponent("qrc:/qt/qml/Alkemio/App/qml/Spaces/SpaceDiscussionDrawer.qml")
+            compare(discComp.status, Component.Ready)
+            const disc = discComp.createObject(testRoot, {
+                drawerTitle: "<b>Budget</b>",
+                timelineModel: discModel,
+                highlightedMessageId: "dm-1",
+                roomId: "room-doc-1",
+                width: 340,
+                height: 440
+            })
+            verify(disc !== null)
+            try {
+                waitForRendering(disc)
+                tryVerify(() => findChild(disc, "spaceDiscussionBodyText") !== null, 1000)
+                const dTitle = findChild(disc, "spaceDiscussionTitleText")
+                const dSender = findChild(disc, "spaceDiscussionSenderText")
+                const dBody = findChild(disc, "spaceDiscussionBodyText")
+                const dInput = findChild(disc, "spaceDiscussionInput")
+                verify(dTitle !== null && dSender !== null && dBody !== null && dInput !== null)
+                compare(dTitle.textFormat, Text.PlainText)
+                compare(dSender.textFormat, Text.PlainText)
+                compare(dBody.textFormat, Text.PlainText)
+                disc.applyQuotePrefill("> €40k pilot cap\n\n")
+                compare(dInput.text, "> €40k pilot cap\n\n")
+            } finally {
+                disc.destroy()
+                discModel.destroy()
+            }
+
+            // 3. WopiDocumentWindow: View-only badge, verified host, Reload, and toggleable attached Discussion drawer
+            const mockWopi = Qt.createQmlObject(`
+                import QtQuick 6.8
+                QtObject {
+                    property string documentId: "doc-office-readonly"
+                    property string docType: "office_sheet"
+                    property string title: "<img src='x'> Q3 Pilot Budget"
+                    property string editorUrl: "https://office.alkem.io/browser/dist/cool.html"
+                    property string verifiedHost: "office.alkem.io"
+                    property string webUrl: "https://alkem.io/coastal/documents/q3-pilot-budget"
+                    property bool canEdit: false
+                    property string editDeniedReason: "You have view-only access."
+                    property bool loading: false
+                    property string errorText: ""
+                    property bool hasDiscussion: true
+                    property bool discussionVisible: false
+                    property string discussionRoomId: "room-doc-office-budget"
+                    property var discussionTimeline: null
+                    property int reloadCalls: 0
+                    property int closeCalls: 0
+                    signal discussionSendFinished(bool ok)
+                    function reloadSession() { reloadCalls += 1 }
+                    function openInBrowser() {}
+                    function toggleDiscussion() { discussionVisible = !discussionVisible }
+                    function sendDiscussionMessage(t) { discussionSendFinished(true) }
+                    function closeSession() { closeCalls += 1 }
+                }
+            `, testRoot)
+            const wopiComp = Qt.createComponent("qrc:/qt/qml/Alkemio/App/qml/Documents/WopiDocumentWindow.qml")
+            compare(wopiComp.status, Component.Ready)
+            const wopiWin = wopiComp.createObject(testRoot, {
+                appController: mockApp,
+                docController: mockWopi,
+                documentId: "doc-office-readonly"
+            })
+            verify(wopiWin !== null)
+            try {
+                const wTitle = findChild(wopiWin.contentItem, "wopiWindowTitleText")
+                const wViewOnly = findChild(wopiWin.contentItem, "wopiViewOnlyBadge")
+                const wHost = findChild(wopiWin.contentItem, "wopiVerifiedHostBadge")
+                const wReload = findChild(wopiWin.contentItem, "wopiReloadBtn")
+                const wDiscToggle = findChild(wopiWin.contentItem, "wopiDiscussionToggleBtn")
+                const wDiscDrawer = findChild(wopiWin.contentItem, "wopiDiscussionDrawer")
+                verify(wTitle !== null && wViewOnly !== null && wHost !== null &&
+                       wReload !== null && wDiscToggle !== null && wDiscDrawer !== null)
+
+                compare(wTitle.textFormat, Text.PlainText)
+                compare(wViewOnly.visible, true)
+                compare(wHost.visible, true)
+                compare(wDiscDrawer.visible, false)
+
+                wReload.clicked()
+                compare(mockWopi.reloadCalls, 1)
+
+                wDiscToggle.clicked()
+                compare(mockWopi.discussionVisible, true)
+                compare(wDiscDrawer.visible, true)
+            } finally {
+                wopiWin.destroy()
+                mockWopi.destroy()
+            }
+        }
     }
 }

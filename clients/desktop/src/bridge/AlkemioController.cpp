@@ -12,6 +12,9 @@
 #include <QFileInfo>
 #include <QGuiApplication>
 #include <QImageReader>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
 #include <QMimeDatabase>
 #include <QPointer>
 #include <QSet>
@@ -207,6 +210,8 @@ AlkemioController::AlkemioController(std::unique_ptr<AlkemioBackend> backend,
             markNotificationRead(id);
         }
     });
+    connect(&m_notifications, &NotificationFeedModel::briefingChanged,
+            this, &AlkemioController::selectedNotificationChanged);
 
     connect(&m_rooms, &RoomListModel::badgeSummaryChanged, this, &AlkemioController::updateAppBadge);
 
@@ -283,6 +288,14 @@ AlkemioController::AlkemioController(std::unique_ptr<AlkemioBackend> backend,
                     }
                     if (m_callSession.active && roomId == m_callSession.roomId) {
                         refreshCallTimeline(/*fetchHistoryIfEmpty=*/false);
+                    }
+                    if (!m_spaceUpdatesRoomId.isEmpty() && roomId == m_spaceUpdatesRoomId &&
+                        m_spaceUpdatesLease.leaseId != 0) {
+                        m_spaceUpdatesTimeline.setItems(m_backend->cachedTimeline(roomId));
+                    }
+                    if (m_spaceDiscussionVisible && !m_spaceDiscussionRoomId.isEmpty() &&
+                        roomId == m_spaceDiscussionRoomId && !m_spaceDiscussionShowingContextSlice) {
+                        m_spaceDiscussionTimeline.setItems(m_backend->cachedTimeline(roomId));
                     }
                 });
         connect(m_backend.get(), &AlkemioBackend::membersUpdated, this,
@@ -377,6 +390,7 @@ AlkemioController::AlkemioController(std::unique_ptr<AlkemioBackend> backend,
                         m_myAvatarUploading = false;
                         m_sharedCounts = SharedContentCountsDto{};
                         closeAllDocumentWindows();
+                        resetSpacesState();
                         m_sharedContentTab.clear();
                         m_sharedContent.clear();
                         m_activeThreadMessageId.clear();
@@ -532,6 +546,8 @@ AlkemioController::~AlkemioController() {
     ++m_sessionGen;
     ++m_avatarUploadGen;
     ++m_callGen;
+    releaseAllRoomInterests();
+    closeAllDocumentWindows();
     m_videoPollTimer.stop();
     m_localCamera.stop();
     m_localCamera.waitForWorkers();
@@ -563,18 +579,31 @@ void AlkemioController::setThemePreference(const QString &pref, bool isCliOverri
 }
 
 void AlkemioController::setActiveNavSection(const QString &section) {
-    const QString normalized =
-        (section == QLatin1String("notifications")) ? QStringLiteral("notifications") : QStringLiteral("chats");
+    QString normalized = QStringLiteral("chats");
+    if (section == QLatin1String("notifications")) {
+        normalized = QStringLiteral("notifications");
+    } else if (section == QLatin1String("spaces")) {
+        normalized = QStringLiteral("spaces");
+    }
     if (normalized == m_activeNavSection) {
         return;
     }
     const bool leavingActivity = (m_activeNavSection == QLatin1String("notifications"));
+    const bool leavingSpaces = (m_activeNavSection == QLatin1String("spaces"));
     m_activeNavSection = normalized;
     if (leavingActivity) {
         // ADR-0016: Cancel pending dwell timer when leaving Activity, while preserving
         // `m_selectedNotificationId` so returning restores the exact Activity selection.
         m_activityDwellTimer.stop();
         m_dwellNotificationId.clear();
+    }
+    if (leavingSpaces) {
+        // ADR-0018 zero-bloat RoomInterest contract: release Space Updates / Discussion leases
+        // whenever the user navigates away from Spaces!
+        syncSpaceUpdatesInterest();
+        if (m_spaceDiscussionVisible) {
+            closeSpaceDiscussion();
+        }
     }
     emit activeNavSectionChanged();
     if (m_activeNavSection == QLatin1String("notifications")) {
@@ -591,6 +620,15 @@ void AlkemioController::setActiveNavSection(const QString &section) {
                 m_activityDwellTimer.start();
             }
         }
+    } else if (m_activeNavSection == QLatin1String("spaces")) {
+        if (m_callSession.active && m_callSession.stageExpanded && !m_activeCallUndocked) {
+            minimizeCallStage();
+        }
+        if (m_mySpaces.isEmpty()) {
+            loadCachedSpaces();
+            refreshSpaces();
+        }
+        syncSpaceUpdatesInterest();
     } else if (m_activeNavSection == QLatin1String("chats")) {
         maybeMarkActiveRoomRead();
         maybeMarkOpenThreadRead();
@@ -765,6 +803,9 @@ QString AlkemioController::notificationTargetType(const QString &notificationId)
         if (item->documentKind == QLatin1String("whiteboard")) {
             return QStringLiteral("whiteboard");
         }
+        if (isOfficeDocKind(item->documentKind)) {
+            return item->documentKind;
+        }
     }
     const QString effectiveUrl = !item->documentUrl.trimmed().isEmpty()
                                      ? item->documentUrl.trimmed()
@@ -831,6 +872,13 @@ QVariantMap AlkemioController::selectedNotificationMap() const {
         {QStringLiteral("documentKind"), item->documentKind},
         {QStringLiteral("documentTitle"), item->documentTitle},
         {QStringLiteral("documentUrl"), item->documentUrl},
+        {QStringLiteral("targetRoomId"), item->targetRoomId},
+        {QStringLiteral("targetMessageId"), item->targetMessageId},
+        {QStringLiteral("targetSpaceId"), item->targetSpaceId},
+        {QStringLiteral("targetPostId"), item->targetPostId},
+        {QStringLiteral("targetRequestId"), item->targetRequestId},
+        {QStringLiteral("requestAvailableEvents"), item->requestAvailableEvents},
+        {QStringLiteral("sectionBucket"), NotificationFeedModel::classifyBucket(*item)},
         {QStringLiteral("effectiveUrl"), effectiveUrl},
         {QStringLiteral("hasCopyableLink"), hasCopyableLink},
         {QStringLiteral("hasChatTarget"), hasChatTarget},
@@ -1911,6 +1959,12 @@ void AlkemioController::openNotificationItem(const QString &notificationId,
             openDocument(documentId.trimmed(), documentKind, documentTitle, effectiveUrl);
             return;
         }
+        if (isOfficeDocKind(documentKind)) {
+            const auto notif = m_notifications.notificationById(notificationId);
+            const QString discRoom = notif ? notif->targetRoomId : QString();
+            openWopiDocument(documentId.trimmed(), documentKind, documentTitle, effectiveUrl, discRoom);
+            return;
+        }
     }
     if (!effectiveUrl.isEmpty()) {
         if (forceBrowser) {
@@ -2084,6 +2138,10 @@ void AlkemioController::openDocument(const QString &documentId,
         startOpenSession();
         return;
     }
+    if (isOfficeDocKind(documentKind)) {
+        openWopiDocument(docId, documentKind, title, browserUrl, QString());
+        return;
+    }
     if (documentKind != QLatin1String("memo")) {
         if (!browserUrl.trimmed().isEmpty()) {
             openExternalUrl(browserUrl);
@@ -2138,10 +2196,16 @@ QObject *AlkemioController::documentController(const QString &documentId) const 
     if (auto *memo = m_documentControllers.value(documentId, nullptr)) {
         return memo;
     }
-    return m_whiteboardControllers.value(documentId, nullptr);
+    if (auto *board = m_whiteboardControllers.value(documentId, nullptr)) {
+        return board;
+    }
+    return m_wopiControllers.value(documentId, nullptr);
 }
 
 QString AlkemioController::documentKind(const QString &documentId) const {
+    if (m_wopiControllers.contains(documentId)) {
+        return QStringLiteral("wopi");
+    }
     if (m_whiteboardControllers.contains(documentId)) {
         return QStringLiteral("whiteboard");
     }
@@ -2151,9 +2215,14 @@ QString AlkemioController::documentKind(const QString &documentId) const {
     return {};
 }
 
+QString AlkemioController::documentDiscussionRoomId(const QString &documentId) const {
+    return m_documentDiscussionRoomIds.value(documentId);
+}
+
 QStringList AlkemioController::openDocumentIds() const {
     QStringList ids = m_documentControllers.keys();
     ids.append(m_whiteboardControllers.keys());
+    ids.append(m_wopiControllers.keys());
     return ids;
 }
 
@@ -2172,6 +2241,10 @@ bool AlkemioController::hasUnsavedOpenDocuments() const {
 }
 
 void AlkemioController::closeDocumentWindow(const QString &documentId) {
+    const QString attachedRoom = m_documentDiscussionRoomIds.take(documentId);
+    if (!attachedRoom.isEmpty() && m_spaceDiscussionVisible && m_spaceDiscussionRoomId == attachedRoom) {
+        closeSpaceDiscussion();
+    }
     if (auto *ctrl = m_documentControllers.take(documentId)) {
         ctrl->drainAndClose();
         emit documentWindowClosed(documentId);
@@ -2184,6 +2257,13 @@ void AlkemioController::closeDocumentWindow(const QString &documentId) {
         emit documentWindowClosed(documentId);
         emit openDocumentIdsChanged();
         board->deleteLater();
+        return;
+    }
+    if (auto *wopi = m_wopiControllers.take(documentId)) {
+        wopi->closeSession();
+        emit documentWindowClosed(documentId);
+        emit openDocumentIdsChanged();
+        wopi->deleteLater();
     }
 }
 
@@ -2421,6 +2501,8 @@ void AlkemioController::refreshRoomsAndSelection() {
     refreshMyProfile();
     refreshAccountPrivacySettings();
     refreshNotificationsFeed(false);
+    loadCachedSpaces();
+    refreshSpaces();
     if (m_selectedRoomId.isEmpty() && m_rooms.rowCount() > 0) {
         selectRoom(m_rooms.roomIdAt(0));
     } else {
@@ -4925,6 +5007,1257 @@ void AlkemioController::showCallErrorToast(const QString &phase, const BackendEr
                                 .arg(static_cast<int>(error.kind))
                                 .arg(effective);
     showToastInternal(QStringLiteral("Couldn't connect call: %1").arg(effective), detail);
+}
+
+// ============================================================================
+// WP-M7: Native Spaces Lens UX, Actionable Activity Queue, RoomInterest & WOPI
+// ============================================================================
+
+bool AlkemioController::isOfficeDocKind(const QString &docKind) {
+    const QString k = docKind.trimmed().toLower();
+    return k == QLatin1String("office_text") ||
+           k == QLatin1String("office_sheet") ||
+           k == QLatin1String("office_slides") ||
+           k == QLatin1String("office_drawing") ||
+           k == QLatin1String("office_doc");
+}
+
+void AlkemioController::loadCachedSpaces() {
+    if (!m_backend) {
+        return;
+    }
+    const QString json = m_backend->cachedSpacesJson();
+    const QJsonDocument doc = QJsonDocument::fromJson(json.toUtf8());
+    if (doc.isArray()) {
+        m_mySpaces = doc.array().toVariantList();
+        rebuildPinnedSpaces();
+        emit spacesChanged();
+    }
+}
+
+void AlkemioController::rebuildPinnedSpaces() {
+    QVariantList pinned;
+    for (const auto &sv : std::as_const(m_mySpaces)) {
+        const QVariantMap sm = sv.toMap();
+        if (sm.value(QStringLiteral("is_pinned_local")).toBool()) {
+            pinned.append(sm);
+        }
+    }
+    m_pinnedSpaces = std::move(pinned);
+}
+
+void AlkemioController::refreshSpaces() {
+    if (!m_backend) {
+        return;
+    }
+    loadCachedSpaces();
+    m_spacesLoading = true;
+    emit spacesChanged();
+    const std::uint64_t gen = m_sessionGen;
+    QPointer<AlkemioController> self(this);
+    m_backend->listMySpacesJson([self, gen](BackendResult<QString> res) {
+        if (!self || self->m_sessionGen != gen) {
+            return;
+        }
+        self->m_spacesLoading = false;
+        if (res.isOk()) {
+            const QJsonDocument doc = QJsonDocument::fromJson(res.value->toUtf8());
+            if (doc.isArray()) {
+                self->m_mySpaces = doc.array().toVariantList();
+                self->rebuildPinnedSpaces();
+            }
+        }
+        emit self->spacesChanged();
+    });
+    refreshContinueWorking();
+}
+
+void AlkemioController::refreshContinueWorking() {
+    if (!m_backend) {
+        return;
+    }
+    const std::uint64_t gen = m_sessionGen;
+    QPointer<AlkemioController> self(this);
+    m_backend->listContinueWorkingJson(12, [self, gen](BackendResult<QString> res) {
+        if (!self || self->m_sessionGen != gen || !res.isOk()) {
+            return;
+        }
+        const QJsonDocument doc = QJsonDocument::fromJson(res.value->toUtf8());
+        if (doc.isArray()) {
+            self->m_continueWorkingItems = doc.array().toVariantList();
+            emit self->continueWorkingChanged();
+        }
+    });
+}
+
+void AlkemioController::activateSpaceLens(const QString &spaceId) {
+    const QString sid = spaceId.trimmed();
+    if (sid.isEmpty()) {
+        clearSpaceLens();
+        return;
+    }
+    if (m_activeNavSection != QLatin1String("spaces")) {
+        setActiveNavSection(QStringLiteral("spaces"));
+    }
+    const bool switchingSpace = (m_activeSpaceLensId != sid);
+    if (switchingSpace) {
+        // Release any active Discussion / Updates leases from the previous Space cleanly!
+        closeSpaceDiscussion();
+        releaseSlotInterest(m_spaceUpdatesLease);
+        m_spaceUpdatesRoomId.clear();
+        m_spaceUpdatesTimeline.setItems({});
+        emit spaceUpdatesChanged();
+
+        m_activeSpaceLensId = sid;
+        m_activeSpaceDetail.clear();
+        m_activeSpaceLensState.clear();
+        m_spaceVisibleStages.clear();
+        m_activeSpaceStageId.clear();
+        m_spaceScope = QStringLiteral("all");
+        m_spacePosts.clear();
+        m_spaceMembers.clear();
+        m_spaceActivity.clear();
+        m_activePostId.clear();
+        m_activePostDetail.clear();
+        m_spaceOutlineVisible = false;
+        m_spaceWelcomeVisible = false;
+        m_spaceReviewMode = false;
+        m_activePostResponses.clear();
+        m_activeResponseId.clear();
+        m_activeResponseDetail.clear();
+
+        emit activeSpaceChanged();
+        emit spaceScopeChanged();
+        emit spacePostsChanged();
+        emit spaceMembersChanged();
+        emit spaceActivityChanged();
+        emit activePostChanged();
+        emit spaceOutlineChanged();
+        emit spaceWelcomeChanged();
+        emit spaceReviewChanged();
+    }
+
+    fetchActiveSpaceDetail(sid);
+    loadSpaceLensState(sid);
+    fetchActiveSpacePosts();
+    fetchActiveSpaceMembers();
+    fetchActiveSpaceActivity();
+}
+
+void AlkemioController::clearSpaceLens() {
+    closeSpaceDiscussion();
+    releaseSlotInterest(m_spaceUpdatesLease);
+    m_spaceUpdatesRoomId.clear();
+    m_spaceUpdatesTimeline.setItems({});
+    emit spaceUpdatesChanged();
+
+    m_activeSpaceLensId.clear();
+    m_activeSpaceDetail.clear();
+    m_activeSpaceLensState.clear();
+    m_spaceVisibleStages.clear();
+    m_activeSpaceStageId.clear();
+    m_spaceScope = QStringLiteral("all");
+    m_spacePosts.clear();
+    m_spaceMembers.clear();
+    m_spaceActivity.clear();
+    m_activePostId.clear();
+    m_activePostDetail.clear();
+    m_spaceOutlineVisible = false;
+    m_spaceWelcomeVisible = false;
+    m_spaceReviewMode = false;
+    m_activePostResponses.clear();
+    m_activeResponseId.clear();
+    m_activeResponseDetail.clear();
+
+    emit activeSpaceChanged();
+    emit spaceScopeChanged();
+    emit spacePostsChanged();
+    emit spaceMembersChanged();
+    emit spaceActivityChanged();
+    emit activePostChanged();
+    emit spaceOutlineChanged();
+    emit spaceWelcomeChanged();
+    emit spaceReviewChanged();
+}
+
+void AlkemioController::setSpaceScope(const QString &scope) {
+    QString normalized = QStringLiteral("all");
+    if (scope == QLatin1String("needs_you") ||
+        scope == QLatin1String("posts") ||
+        scope == QLatin1String("docs") ||
+        scope == QLatin1String("updates")) {
+        normalized = scope;
+    }
+    if (normalized == m_spaceScope) {
+        return;
+    }
+    m_spaceScope = normalized;
+    emit spaceScopeChanged();
+    syncSpaceUpdatesInterest();
+    if (m_spaceScope != QLatin1String("updates")) {
+        fetchActiveSpacePosts();
+    }
+}
+
+void AlkemioController::setSpaceStageId(const QString &stageId) {
+    const QString normalized = stageId.trimmed();
+    if (normalized == m_activeSpaceStageId) {
+        return;
+    }
+    m_activeSpaceStageId = normalized;
+    emit spaceScopeChanged();
+    persistSpaceLensState();
+    fetchActiveSpacePosts();
+}
+
+void AlkemioController::pinSpace(const QString &spaceId, bool pinned) {
+    const QString sid = spaceId.trimmed();
+    if (sid.isEmpty() || !m_backend) {
+        return;
+    }
+    // Local pin ONLY — NEVER subscribes to any Matrix room!
+    for (int i = 0; i < m_mySpaces.size(); ++i) {
+        QVariantMap sm = m_mySpaces.at(i).toMap();
+        if (sm.value(QStringLiteral("id")).toString() == sid) {
+            sm.insert(QStringLiteral("is_pinned_local"), pinned);
+            m_mySpaces[i] = sm;
+            break;
+        }
+    }
+    rebuildPinnedSpaces();
+    if (m_activeSpaceLensId == sid && !m_activeSpaceDetail.isEmpty()) {
+        QVariantMap summary = m_activeSpaceDetail.value(QStringLiteral("summary")).toMap();
+        summary.insert(QStringLiteral("is_pinned_local"), pinned);
+        m_activeSpaceDetail.insert(QStringLiteral("summary"), summary);
+        emit activeSpaceChanged();
+    }
+    emit spacesChanged();
+
+    const std::uint64_t gen = m_sessionGen;
+    QPointer<AlkemioController> self(this);
+    m_backend->pinSpace(sid, pinned, [self, gen](BackendResult<Unit> res) {
+        if (!self || self->m_sessionGen != gen) {
+            return;
+        }
+        if (!res.isOk()) {
+            self->showErrorToast(*res.error);
+            self->refreshSpaces();
+        }
+    });
+}
+
+void AlkemioController::setSpaceOutlineVisible(bool visible) {
+    if (m_spaceOutlineVisible == visible) {
+        return;
+    }
+    m_spaceOutlineVisible = visible;
+    emit spaceOutlineChanged();
+    if (m_spaceOutlineVisible && !m_activeSpaceLensId.isEmpty() && m_spaceMembers.isEmpty()) {
+        fetchActiveSpaceMembers();
+    }
+}
+
+void AlkemioController::openSpaceOutline() {
+    setSpaceOutlineVisible(true);
+}
+
+void AlkemioController::closeSpaceOutline() {
+    setSpaceOutlineVisible(false);
+}
+
+void AlkemioController::dismissSpaceWelcome() {
+    if (m_spaceWelcomeVisible) {
+        m_spaceWelcomeVisible = false;
+        emit spaceWelcomeChanged();
+    }
+    const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
+    persistSpaceLensState(nowMs);
+}
+
+void AlkemioController::selectSpacePost(const QString &postId) {
+    const QString pid = postId.trimmed();
+    if (pid.isEmpty()) {
+        closeSpacePost();
+        return;
+    }
+    if (m_spaceReviewMode) {
+        exitReviewMode();
+    }
+    if (m_spaceDiscussionVisible) {
+        closeSpaceDiscussion();
+    }
+    m_activePostId = pid;
+    // Instant local preview from cached posts list while fetching full detail
+    for (const auto &pv : std::as_const(m_spacePosts)) {
+        const QVariantMap pm = pv.toMap();
+        if (pm.value(QStringLiteral("id")).toString() == pid) {
+            m_activePostDetail = pm;
+            break;
+        }
+    }
+    emit activePostChanged();
+    persistSpaceLensState();
+
+    if (!m_backend) {
+        return;
+    }
+    const std::uint64_t gen = ++m_spacePostDetailGen;
+    const std::uint64_t sessionGen = m_sessionGen;
+    QPointer<AlkemioController> self(this);
+    m_backend->getPostDetailJson(pid, [self, gen, sessionGen, pid](BackendResult<QString> res) {
+        if (!self || self->m_sessionGen != sessionGen || gen != self->m_spacePostDetailGen || !res.isOk()) {
+            return;
+        }
+        const QJsonDocument doc = QJsonDocument::fromJson(res.value->toUtf8());
+        if (doc.isObject()) {
+            self->m_activePostDetail = doc.object().toVariantMap();
+            emit self->activePostChanged();
+            const QString title = self->m_activePostDetail.value(QStringLiteral("title")).toString();
+            const QString spaceId = self->m_activePostDetail.value(QStringLiteral("space_id")).toString();
+            const QString spaceTitle = self->m_activePostDetail.value(QStringLiteral("space_title")).toString();
+            self->recordRecentWork(pid, QStringLiteral("post"), title, spaceId, spaceTitle);
+        }
+    });
+}
+
+void AlkemioController::closeSpacePost() {
+    if (m_spaceReviewMode) {
+        exitReviewMode();
+    }
+    closeSpaceDiscussion();
+    if (!m_activePostId.isEmpty() || !m_activePostDetail.isEmpty()) {
+        m_activePostId.clear();
+        m_activePostDetail.clear();
+        emit activePostChanged();
+    }
+}
+
+void AlkemioController::enterReviewMode(const QString &postId) {
+    const QString pid = postId.trimmed().isEmpty() ? m_activePostId : postId.trimmed();
+    if (pid.isEmpty() || !m_backend) {
+        return;
+    }
+    if (m_activePostId != pid) {
+        selectSpacePost(pid);
+    }
+    m_spaceReviewMode = true;
+    m_activePostResponses.clear();
+    m_activeResponseId.clear();
+    m_activeResponseDetail.clear();
+    emit spaceReviewChanged();
+
+    const std::uint64_t gen = ++m_spaceResponsesGen;
+    const std::uint64_t sessionGen = m_sessionGen;
+    QPointer<AlkemioController> self(this);
+    m_backend->listPostResponsesJson(
+        pid, false, QStringLiteral("newest"), 50, QString(),
+        [self, gen, sessionGen](BackendResult<QString> res) {
+            if (!self || self->m_sessionGen != sessionGen || gen != self->m_spaceResponsesGen) {
+                return;
+            }
+            if (!res.isOk()) {
+                self->showErrorToast(*res.error);
+                return;
+            }
+            const QJsonDocument doc = QJsonDocument::fromJson(res.value->toUtf8());
+            if (doc.isObject()) {
+                self->m_activePostResponses = doc.object().value(QStringLiteral("items")).toArray().toVariantList();
+                if (!self->m_activePostResponses.isEmpty()) {
+                    const QVariantMap first = self->m_activePostResponses.first().toMap();
+                    self->m_activeResponseId = first.value(QStringLiteral("id")).toString();
+                    self->m_activeResponseDetail = first;
+                }
+                emit self->spaceReviewChanged();
+            }
+        });
+}
+
+void AlkemioController::exitReviewMode() {
+    if (!m_spaceReviewMode && m_activePostResponses.isEmpty()) {
+        return;
+    }
+    m_spaceReviewMode = false;
+    m_activePostResponses.clear();
+    m_activeResponseId.clear();
+    m_activeResponseDetail.clear();
+    emit spaceReviewChanged();
+}
+
+void AlkemioController::selectSpaceResponse(const QString &responseId) {
+    const QString rid = responseId.trimmed();
+    if (rid.isEmpty()) {
+        return;
+    }
+    for (const auto &rv : std::as_const(m_activePostResponses)) {
+        const QVariantMap rm = rv.toMap();
+        if (rm.value(QStringLiteral("id")).toString() == rid) {
+            m_activeResponseId = rid;
+            m_activeResponseDetail = rm;
+            emit spaceReviewChanged();
+            persistSpaceLensState();
+            return;
+        }
+    }
+}
+
+void AlkemioController::stepSpaceResponse(int delta) {
+    if (m_activePostResponses.isEmpty()) {
+        return;
+    }
+    const int cur = activeResponseIndex();
+    const int nextIdx = qBound(0, (cur < 0 ? 0 : cur) + delta, static_cast<int>(m_activePostResponses.size()) - 1);
+    const QVariantMap rm = m_activePostResponses.at(nextIdx).toMap();
+    m_activeResponseId = rm.value(QStringLiteral("id")).toString();
+    m_activeResponseDetail = rm;
+    emit spaceReviewChanged();
+    persistSpaceLensState();
+}
+
+int AlkemioController::activeResponseIndex() const {
+    if (m_activeResponseId.isEmpty()) {
+        return -1;
+    }
+    for (int i = 0; i < m_activePostResponses.size(); ++i) {
+        if (m_activePostResponses.at(i).toMap().value(QStringLiteral("id")).toString() == m_activeResponseId) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+void AlkemioController::submitPollVote(const QString &postId, const QStringList &optionIds) {
+    const QString pid = postId.trimmed();
+    if (pid.isEmpty() || optionIds.isEmpty() || !m_backend) {
+        emit pollVoteFinished(pid, false);
+        return;
+    }
+    const std::uint64_t sessionGen = m_sessionGen;
+    QPointer<AlkemioController> self(this);
+    m_backend->votePollJson(pid, optionIds, [self, sessionGen, pid](BackendResult<QString> res) {
+        if (!self || self->m_sessionGen != sessionGen) {
+            return;
+        }
+        if (!res.isOk()) {
+            self->showErrorToast(*res.error);
+            emit self->pollVoteFinished(pid, false);
+            return;
+        }
+        const QJsonDocument doc = QJsonDocument::fromJson(res.value->toUtf8());
+        if (doc.isObject()) {
+            const QVariantMap updated = doc.object().toVariantMap();
+            if (self->m_activePostId == pid) {
+                self->m_activePostDetail = updated;
+                emit self->activePostChanged();
+            }
+            for (int i = 0; i < self->m_spacePosts.size(); ++i) {
+                if (self->m_spacePosts.at(i).toMap().value(QStringLiteral("id")).toString() == pid) {
+                    self->m_spacePosts[i] = updated;
+                    emit self->spacePostsChanged();
+                    break;
+                }
+            }
+        }
+        emit self->pollVoteFinished(pid, true);
+    });
+}
+
+void AlkemioController::joinActiveSpace() {
+    if (m_activeSpaceLensId.isEmpty() || !m_backend) {
+        return;
+    }
+    const QString sid = m_activeSpaceLensId;
+    const std::uint64_t sessionGen = m_sessionGen;
+    QPointer<AlkemioController> self(this);
+    m_backend->joinSpace(sid, [self, sessionGen, sid](BackendResult<Unit> res) {
+        if (!self || self->m_sessionGen != sessionGen) {
+            return;
+        }
+        if (!res.isOk()) {
+            self->showErrorToast(*res.error);
+            return;
+        }
+        self->fetchActiveSpaceDetail(sid);
+        self->refreshSpaces();
+    });
+}
+
+void AlkemioController::respondToSpaceInvitation(const QString &requestId,
+                                                 const QString &event,
+                                                 const QString &notificationId) {
+    const QString rid = requestId.trimmed();
+    const QString ev = event.trimmed();
+    if (rid.isEmpty() || ev.isEmpty() || !m_backend) {
+        return;
+    }
+    const std::uint64_t sessionGen = m_sessionGen;
+    QPointer<AlkemioController> self(this);
+    m_backend->respondToMembershipRequest(
+        rid, ev, [self, sessionGen, notificationId](BackendResult<Unit> res) {
+            if (!self || self->m_sessionGen != sessionGen) {
+                return;
+            }
+            if (!res.isOk()) {
+                self->showErrorToast(*res.error);
+                return;
+            }
+            if (!notificationId.isEmpty()) {
+                self->markNotificationRead(notificationId);
+            }
+            self->refreshNotificationsFeed(false);
+            self->refreshSpaces();
+            if (!self->m_activeSpaceLensId.isEmpty()) {
+                self->fetchActiveSpaceDetail(self->m_activeSpaceLensId);
+            }
+        });
+}
+
+void AlkemioController::openContinueWorkingItem(const QVariantMap &item) {
+    const QString kind = item.value(QStringLiteral("kind")).toString();
+    const QString oid = item.value(QStringLiteral("object_id")).toString();
+    const QString title = item.value(QStringLiteral("title")).toString();
+    const QString spaceId = item.value(QStringLiteral("space_id")).toString();
+    if (oid.isEmpty()) {
+        return;
+    }
+    if (kind == QLatin1String("space")) {
+        activateSpaceLens(oid);
+        return;
+    }
+    if (kind == QLatin1String("memo")) {
+        openDocument(oid, QStringLiteral("memo"), title);
+        return;
+    }
+    if (kind == QLatin1String("whiteboard")) {
+        openDocument(oid, QStringLiteral("whiteboard"), title);
+        return;
+    }
+    if (kind == QLatin1String("office_doc") || isOfficeDocKind(kind)) {
+        openWopiDocument(oid, QStringLiteral("office_sheet"), title, QString(), QString());
+        return;
+    }
+    if (!spaceId.isEmpty()) {
+        activateSpaceLens(spaceId);
+    }
+    if (kind == QLatin1String("post") || kind == QLatin1String("response")) {
+        selectSpacePost(oid);
+    }
+}
+
+void AlkemioController::openSpaceDocument(const QString &documentId,
+                                          const QString &docType,
+                                          const QString &title,
+                                          const QString &webUrl,
+                                          const QString &discussionRoomId) {
+    const QString docId = documentId.trimmed();
+    const QString type = docType.trimmed().toLower();
+    if (docId.isEmpty()) {
+        if (!webUrl.trimmed().isEmpty()) {
+            openExternalUrl(webUrl);
+        }
+        return;
+    }
+    const QString spaceTitle = m_activeSpaceDetail.value(QStringLiteral("summary")).toMap()
+                                   .value(QStringLiteral("display_name")).toString();
+    if (type == QLatin1String("whiteboard")) {
+        if (!discussionRoomId.trimmed().isEmpty()) {
+            m_documentDiscussionRoomIds.insert(docId, discussionRoomId.trimmed());
+        }
+        recordRecentWork(docId, QStringLiteral("whiteboard"), title, m_activeSpaceLensId, spaceTitle);
+        openDocument(docId, QStringLiteral("whiteboard"), title, webUrl);
+        return;
+    }
+    if (type == QLatin1String("memo")) {
+        if (!discussionRoomId.trimmed().isEmpty()) {
+            m_documentDiscussionRoomIds.insert(docId, discussionRoomId.trimmed());
+        }
+        recordRecentWork(docId, QStringLiteral("memo"), title, m_activeSpaceLensId, spaceTitle);
+        openDocument(docId, QStringLiteral("memo"), title, webUrl);
+        return;
+    }
+    if (isOfficeDocKind(type)) {
+        recordRecentWork(docId, QStringLiteral("office_doc"), title, m_activeSpaceLensId, spaceTitle);
+        openWopiDocument(docId, type, title, webUrl, discussionRoomId);
+        return;
+    }
+    if (!webUrl.trimmed().isEmpty()) {
+        openExternalUrl(webUrl);
+    }
+}
+
+void AlkemioController::openWopiDocument(const QString &documentId,
+                                         const QString &docType,
+                                         const QString &title,
+                                         const QString &webUrl,
+                                         const QString &discussionRoomId) {
+    const QString docId = documentId.trimmed();
+    if (docId.isEmpty()) {
+        return;
+    }
+    if (auto *existing = m_wopiControllers.value(docId, nullptr)) {
+        existing->updateContext(title, docType, webUrl, discussionRoomId);
+        emit documentWindowRequested(docId);
+        return;
+    }
+    QPointer<AlkemioController> self(this);
+    auto *wopi = new WopiDocumentController(
+        m_backend.get(),
+        docId,
+        title,
+        docType,
+        webUrl,
+        discussionRoomId,
+        [self](const QString &url) {
+            if (self) {
+                self->openExternalUrl(url);
+            }
+        },
+        this);
+    m_wopiControllers.insert(docId, wopi);
+    emit openDocumentIdsChanged();
+    emit documentWindowRequested(docId);
+    wopi->reloadSession();
+}
+
+void AlkemioController::openSpaceDiscussion(const QString &roomId,
+                                            const QString &title,
+                                            const QString &roomKind) {
+    const QString rid = roomId.trimmed();
+    if (rid.isEmpty()) {
+        return;
+    }
+    const RoomKind kind = (roomKind == QLatin1String("updates"))
+                              ? RoomKind::Updates
+                              : (roomKind == QLatin1String("discussion") ? RoomKind::Discussion : RoomKind::Comments);
+    m_spaceDiscussionShowingContextSlice = false;
+    m_spaceDiscussionHighlightedMessageId.clear();
+    m_spaceDiscussionContextStartToken.clear();
+    m_spaceDiscussionContextEndToken.clear();
+    m_spaceDiscussionRoomId = rid;
+    m_spaceDiscussionTitle = title.isEmpty() ? QStringLiteral("Discussion") : title;
+    m_spaceDiscussionVisible = true;
+    if (m_backend) {
+        m_spaceDiscussionTimeline.setItems(m_backend->cachedTimeline(rid));
+    }
+    acquireSlotInterest(m_spaceDiscussionLease, rid, kind);
+    emit spaceDiscussionChanged();
+}
+
+void AlkemioController::closeSpaceDiscussion() {
+    ++m_spaceContextGen;
+    releaseSlotInterest(m_spaceDiscussionLease);
+    const bool hadState = m_spaceDiscussionVisible || !m_spaceDiscussionRoomId.isEmpty() ||
+                          !m_spaceDiscussionHighlightedMessageId.isEmpty();
+    m_spaceDiscussionVisible = false;
+    m_spaceDiscussionShowingContextSlice = false;
+    m_spaceDiscussionRoomId.clear();
+    m_spaceDiscussionTitle.clear();
+    m_spaceDiscussionHighlightedMessageId.clear();
+    m_spaceDiscussionContextStartToken.clear();
+    m_spaceDiscussionContextEndToken.clear();
+    m_spaceDiscussionDraftPrefill.clear();
+    m_spaceDiscussionTimeline.setItems({});
+    if (hadState) {
+        emit spaceDiscussionChanged();
+    }
+}
+
+void AlkemioController::quoteInSpaceDiscussion(const QString &quoteText,
+                                               const QString &roomId,
+                                               const QString &title) {
+    const QString cleaned = quoteText.trimmed();
+    if (cleaned.isEmpty()) {
+        return;
+    }
+    if (!m_spaceDiscussionVisible || m_spaceDiscussionRoomId != roomId.trimmed()) {
+        openSpaceDiscussion(roomId, title, QStringLiteral("comments"));
+    }
+    const QString prefill = QStringLiteral("> %1\n\n").arg(cleaned);
+    m_spaceDiscussionDraftPrefill = prefill;
+    emit spaceDiscussionChanged();
+    emit spaceDiscussionQuoteRequested(prefill);
+}
+
+void AlkemioController::sendSpaceDiscussionMessage(const QString &text) {
+    if (!m_backend || !m_spaceDiscussionVisible || m_spaceDiscussionRoomId.isEmpty()) {
+        emit spaceDiscussionSendFinished(false);
+        return;
+    }
+    const QString trimmed = text.trimmed();
+    if (trimmed.isEmpty()) {
+        emit spaceDiscussionSendFinished(false);
+        return;
+    }
+    const QString targetRoom = m_spaceDiscussionRoomId;
+    const std::uint64_t sessionGen = m_sessionGen;
+    QPointer<AlkemioController> self(this);
+    m_backend->sendTextMessage(
+        targetRoom, trimmed, QString(),
+        [self, sessionGen, targetRoom](BackendResult<TimelineItemDto> res) {
+            if (!self) {
+                return;
+            }
+            if (sessionGen != self->m_sessionGen || !res.isOk()) {
+                if (res.error) {
+                    self->showErrorToast(*res.error);
+                }
+                emit self->spaceDiscussionSendFinished(false);
+                return;
+            }
+            self->m_spaceDiscussionShowingContextSlice = false;
+            if (self->m_spaceDiscussionVisible && self->m_spaceDiscussionRoomId == targetRoom && self->m_backend) {
+                self->m_spaceDiscussionTimeline.setItems(self->m_backend->cachedTimeline(targetRoom));
+            }
+            emit self->spaceDiscussionSendFinished(true);
+        });
+}
+
+void AlkemioController::sendSpaceUpdatesMessage(const QString &text) {
+    if (!m_backend || m_spaceUpdatesRoomId.isEmpty()) {
+        emit spaceUpdatesSendFinished(false);
+        return;
+    }
+    const QString trimmed = text.trimmed();
+    if (trimmed.isEmpty()) {
+        emit spaceUpdatesSendFinished(false);
+        return;
+    }
+    const QString targetRoom = m_spaceUpdatesRoomId;
+    const std::uint64_t sessionGen = m_sessionGen;
+    QPointer<AlkemioController> self(this);
+    m_backend->sendTextMessage(
+        targetRoom, trimmed, QString(),
+        [self, sessionGen, targetRoom](BackendResult<TimelineItemDto> res) {
+            if (!self) {
+                return;
+            }
+            if (sessionGen != self->m_sessionGen || !res.isOk()) {
+                if (res.error) {
+                    self->showErrorToast(*res.error);
+                }
+                emit self->spaceUpdatesSendFinished(false);
+                return;
+            }
+            if (self->m_spaceUpdatesRoomId == targetRoom && self->m_backend) {
+                self->m_spaceUpdatesTimeline.setItems(self->m_backend->cachedTimeline(targetRoom));
+            }
+            emit self->spaceUpdatesSendFinished(true);
+        });
+}
+
+void AlkemioController::openCommentDeepLink(const QString &roomId,
+                                            const QString &eventId,
+                                            const QString &spaceId,
+                                            const QString &postId,
+                                            const QString &title) {
+    const QString rid = roomId.trimmed();
+    const QString eid = eventId.trimmed();
+    if (rid.isEmpty() || !m_backend) {
+        return;
+    }
+    // Capture a Return strip target when jumping from Activity or Chats into a Space comment thread
+    if (m_activeNavSection == QLatin1String("notifications")) {
+        m_returnTarget = {
+            {QStringLiteral("title"), QStringLiteral("Activity")},
+            {QStringLiteral("navSection"), QStringLiteral("notifications")},
+            {QStringLiteral("notificationId"), m_selectedNotificationId},
+        };
+        emit returnTargetChanged();
+    } else if (m_activeNavSection == QLatin1String("chats") && !m_selectedRoomId.isEmpty()) {
+        m_returnTarget = {
+            {QStringLiteral("title"), selectedRoomTitle()},
+            {QStringLiteral("navSection"), QStringLiteral("chats")},
+            {QStringLiteral("roomId"), m_selectedRoomId},
+        };
+        emit returnTargetChanged();
+    }
+
+    if (!spaceId.trimmed().isEmpty()) {
+        activateSpaceLens(spaceId.trimmed());
+    } else if (m_activeNavSection != QLatin1String("spaces")) {
+        setActiveNavSection(QStringLiteral("spaces"));
+    }
+    if (!postId.trimmed().isEmpty()) {
+        selectSpacePost(postId.trimmed());
+    }
+
+    m_spaceDiscussionRoomId = rid;
+    m_spaceDiscussionTitle = title.isEmpty() ? QStringLiteral("Comments") : title;
+    m_spaceDiscussionVisible = true;
+    m_spaceDiscussionHighlightedMessageId = eid;
+    m_spaceDiscussionShowingContextSlice = !eid.isEmpty();
+    acquireSlotInterest(m_spaceDiscussionLease, rid, RoomKind::Comments);
+    emit spaceDiscussionChanged();
+
+    if (eid.isEmpty()) {
+        m_spaceDiscussionTimeline.setItems(m_backend->cachedTimeline(rid));
+        return;
+    }
+
+    const std::uint64_t ctxGen = ++m_spaceContextGen;
+    const std::uint64_t sessionGen = m_sessionGen;
+    QPointer<AlkemioController> self(this);
+    m_backend->fetchRoomMessageContext(
+        rid, eid, 20, [self, ctxGen, sessionGen, rid, eid](BackendResult<RoomMessageContextPageDto> res) {
+            if (!self || self->m_sessionGen != sessionGen || ctxGen != self->m_spaceContextGen) {
+                return;
+            }
+            if (!res.isOk()) {
+                self->showErrorToast(*res.error);
+                if (self->m_backend) {
+                    self->m_spaceDiscussionTimeline.setItems(self->m_backend->cachedTimeline(rid));
+                }
+                return;
+            }
+            self->m_spaceDiscussionContextStartToken = res.value->startToken;
+            self->m_spaceDiscussionContextEndToken = res.value->endToken;
+            self->m_spaceDiscussionHighlightedMessageId = eid;
+            self->m_spaceDiscussionTimeline.setItems(res.value->items);
+            emit self->spaceDiscussionChanged();
+        });
+}
+
+int AlkemioController::activityQueueIndex() const {
+    const QStringList queue = m_notifications.needsYouIds();
+    if (queue.isEmpty() || m_selectedNotificationId.isEmpty()) {
+        return -1;
+    }
+    return queue.indexOf(m_selectedNotificationId);
+}
+
+int AlkemioController::activityQueueTotal() const {
+    return m_notifications.needsYouCount();
+}
+
+void AlkemioController::activityQueueNext() {
+    const QStringList queue = m_notifications.needsYouIds();
+    if (queue.isEmpty()) {
+        clearNotificationSelection();
+        return;
+    }
+    const int idx = queue.indexOf(m_selectedNotificationId);
+    if (idx < 0) {
+        selectNotification(queue.first());
+        return;
+    }
+    if (idx + 1 < queue.size()) {
+        selectNotification(queue.at(idx + 1));
+    } else {
+        selectNotification(queue.first());
+    }
+}
+
+void AlkemioController::activityQueueDone() {
+    const QString currentId = m_selectedNotificationId;
+    if (currentId.isEmpty()) {
+        return;
+    }
+    const QStringList queueBefore = m_notifications.needsYouIds();
+    const int idx = queueBefore.indexOf(currentId);
+    QString nextId;
+    if (idx >= 0 && idx + 1 < queueBefore.size()) {
+        nextId = queueBefore.at(idx + 1);
+    } else if (queueBefore.size() > 1 && idx > 0) {
+        nextId = queueBefore.first();
+    }
+    markNotificationRead(currentId);
+    if (!nextId.isEmpty() && nextId != currentId) {
+        selectNotification(nextId);
+    } else {
+        clearNotificationSelection();
+    }
+}
+
+void AlkemioController::returnToPreviousContext() {
+    if (m_returnTarget.isEmpty()) {
+        return;
+    }
+    const QVariantMap target = m_returnTarget;
+    clearReturnTarget();
+    const QString nav = target.value(QStringLiteral("navSection")).toString();
+    if (nav == QLatin1String("notifications")) {
+        setActiveNavSection(QStringLiteral("notifications"));
+        const QString nid = target.value(QStringLiteral("notificationId")).toString();
+        if (!nid.isEmpty()) {
+            selectNotification(nid);
+        }
+    } else if (nav == QLatin1String("chats")) {
+        setActiveNavSection(QStringLiteral("chats"));
+        const QString rid = target.value(QStringLiteral("roomId")).toString();
+        if (!rid.isEmpty()) {
+            selectRoom(rid);
+        }
+    }
+}
+
+void AlkemioController::clearReturnTarget() {
+    if (!m_returnTarget.isEmpty()) {
+        m_returnTarget.clear();
+        emit returnTargetChanged();
+    }
+}
+
+void AlkemioController::searchSpaceMembers(const QString &terms) {
+    fetchActiveSpaceMembers(terms);
+}
+
+void AlkemioController::fetchActiveSpaceDetail(const QString &spaceId) {
+    if (!m_backend || spaceId.isEmpty()) {
+        return;
+    }
+    const std::uint64_t gen = ++m_spaceDetailGen;
+    const std::uint64_t sessionGen = m_sessionGen;
+    QPointer<AlkemioController> self(this);
+    m_backend->getSpaceDetailJson(spaceId, [self, gen, sessionGen, spaceId](BackendResult<QString> res) {
+        if (!self || self->m_sessionGen != sessionGen || gen != self->m_spaceDetailGen) {
+            return;
+        }
+        if (!res.isOk()) {
+            self->showErrorToast(*res.error);
+            return;
+        }
+        const QJsonDocument doc = QJsonDocument::fromJson(res.value->toUtf8());
+        if (!doc.isObject()) {
+            return;
+        }
+        self->m_activeSpaceDetail = doc.object().toVariantMap();
+        // Filter out `is_hidden` stages (ADR-0018: skip hidden stages in native selector & outline)
+        QVariantList visibleStages;
+        const QVariantList rawStages = self->m_activeSpaceDetail.value(QStringLiteral("stages")).toList();
+        for (const auto &sv : rawStages) {
+            const QVariantMap sm = sv.toMap();
+            if (!sm.value(QStringLiteral("is_hidden")).toBool()) {
+                visibleStages.append(sm);
+            }
+        }
+        self->m_spaceVisibleStages = std::move(visibleStages);
+        self->m_spaceUpdatesRoomId = self->m_activeSpaceDetail.value(QStringLiteral("updates_room_id")).toString();
+        emit self->activeSpaceChanged();
+        emit self->spaceUpdatesChanged();
+        self->syncSpaceUpdatesInterest();
+
+        const QString title = self->m_activeSpaceDetail.value(QStringLiteral("summary")).toMap()
+                                  .value(QStringLiteral("display_name")).toString();
+        self->recordRecentWork(spaceId, QStringLiteral("space"), title, spaceId, title);
+    });
+}
+
+void AlkemioController::fetchActiveSpacePosts() {
+    if (!m_backend || m_activeSpaceLensId.isEmpty()) {
+        return;
+    }
+    QStringList kinds;
+    if (m_spaceScope == QLatin1String("docs")) {
+        kinds = {QStringLiteral("document")};
+    } else if (m_spaceScope == QLatin1String("posts")) {
+        kinds = {QStringLiteral("text"), QStringLiteral("poll"), QStringLiteral("event"),
+                 QStringLiteral("cta"), QStringLiteral("gallery"), QStringLiteral("contributors"),
+                 QStringLiteral("spaces")};
+    } else if (m_spaceScope == QLatin1String("needs_you")) {
+        kinds = {QStringLiteral("poll"), QStringLiteral("text")};
+    }
+    const std::uint64_t gen = ++m_spacePostsGen;
+    const std::uint64_t sessionGen = m_sessionGen;
+    const QString scope = m_spaceScope;
+    QPointer<AlkemioController> self(this);
+    m_backend->listSpacePostsJson(
+        m_activeSpaceLensId, m_activeSpaceStageId, kinds, QStringLiteral("manual"), 50, QString(),
+        [self, gen, sessionGen, scope](BackendResult<QString> res) {
+            if (!self || self->m_sessionGen != sessionGen || gen != self->m_spacePostsGen || !res.isOk()) {
+                return;
+            }
+            const QJsonDocument doc = QJsonDocument::fromJson(res.value->toUtf8());
+            if (!doc.isObject()) {
+                return;
+            }
+            QVariantList items = doc.object().value(QStringLiteral("items")).toArray().toVariantList();
+            if (scope == QLatin1String("needs_you")) {
+                QVariantList actionable;
+                for (const auto &pv : items) {
+                    const QVariantMap pm = pv.toMap();
+                    const QString ck = pm.value(QStringLiteral("content_kind")).toString();
+                    const bool openPoll = (ck == QLatin1String("poll")) &&
+                                          (pm.value(QStringLiteral("poll")).toMap().value(QStringLiteral("status")).toString() == QLatin1String("open")) &&
+                                          pm.value(QStringLiteral("poll")).toMap().value(QStringLiteral("my_votes")).toList().isEmpty();
+                    const bool activeCallout = pm.value(QStringLiteral("response_count")).toInt() > 0;
+                    if (openPoll || activeCallout) {
+                        actionable.append(pm);
+                    }
+                }
+                items = std::move(actionable);
+            }
+            self->m_spacePosts = std::move(items);
+            emit self->spacePostsChanged();
+            // Auto-select first post when none is selected so desktop workbench never feels blank
+            if (self->m_activePostId.isEmpty() && !self->m_spacePosts.isEmpty() &&
+                self->m_spaceScope != QLatin1String("updates")) {
+                const QString firstId = self->m_spacePosts.first().toMap().value(QStringLiteral("id")).toString();
+                if (!firstId.isEmpty()) {
+                    self->selectSpacePost(firstId);
+                }
+            }
+        });
+}
+
+void AlkemioController::fetchActiveSpaceMembers(const QString &terms) {
+    if (!m_backend || m_activeSpaceLensId.isEmpty()) {
+        return;
+    }
+    const std::uint64_t sessionGen = m_sessionGen;
+    const QString sid = m_activeSpaceLensId;
+    QPointer<AlkemioController> self(this);
+    m_backend->listSpaceMembersJson(
+        sid, terms, 50, QString(), [self, sessionGen, sid](BackendResult<QString> res) {
+            if (!self || self->m_sessionGen != sessionGen || self->m_activeSpaceLensId != sid || !res.isOk()) {
+                return;
+            }
+            const QJsonDocument doc = QJsonDocument::fromJson(res.value->toUtf8());
+            if (doc.isObject()) {
+                self->m_spaceMembers = doc.object().value(QStringLiteral("items")).toArray().toVariantList();
+                emit self->spaceMembersChanged();
+            }
+        });
+}
+
+void AlkemioController::fetchActiveSpaceActivity() {
+    if (!m_backend || m_activeSpaceLensId.isEmpty()) {
+        return;
+    }
+    const std::uint64_t sessionGen = m_sessionGen;
+    const QString sid = m_activeSpaceLensId;
+    QPointer<AlkemioController> self(this);
+    m_backend->listSpaceActivityJson(
+        sid, false, 20, QString(), [self, sessionGen, sid](BackendResult<QString> res) {
+            if (!self || self->m_sessionGen != sessionGen || self->m_activeSpaceLensId != sid || !res.isOk()) {
+                return;
+            }
+            const QJsonDocument doc = QJsonDocument::fromJson(res.value->toUtf8());
+            if (doc.isObject()) {
+                self->m_spaceActivity = doc.object().value(QStringLiteral("items")).toArray().toVariantList();
+                emit self->spaceActivityChanged();
+            }
+        });
+}
+
+void AlkemioController::loadSpaceLensState(const QString &spaceId) {
+    if (!m_backend || spaceId.isEmpty()) {
+        return;
+    }
+    const std::uint64_t sessionGen = m_sessionGen;
+    QPointer<AlkemioController> self(this);
+    m_backend->getSpaceLensStateJson(spaceId, [self, sessionGen, spaceId](BackendResult<QString> res) {
+        if (!self || self->m_sessionGen != sessionGen || self->m_activeSpaceLensId != spaceId || !res.isOk()) {
+            return;
+        }
+        const QJsonDocument doc = QJsonDocument::fromJson(res.value->toUtf8());
+        if (doc.isObject()) {
+            self->m_activeSpaceLensState = doc.object().toVariantMap();
+            const bool hasWelcome = !self->m_activeSpaceLensState.value(QStringLiteral("welcomed_at_ms")).isNull() &&
+                                    self->m_activeSpaceLensState.value(QStringLiteral("welcomed_at_ms")).toLongLong() > 0;
+            self->m_spaceWelcomeVisible = !hasWelcome;
+            emit self->spaceWelcomeChanged();
+            const QString savedStage = self->m_activeSpaceLensState.value(QStringLiteral("active_stage_id")).toString();
+            if (!savedStage.isEmpty() && self->m_activeSpaceStageId.isEmpty()) {
+                self->m_activeSpaceStageId = savedStage;
+                emit self->spaceScopeChanged();
+                self->fetchActiveSpacePosts();
+            }
+        } else {
+            // Absent SpaceLensState -> show one-time Welcome dialog!
+            self->m_activeSpaceLensState = QVariantMap{{QStringLiteral("space_id"), spaceId}};
+            self->m_spaceWelcomeVisible = true;
+            emit self->spaceWelcomeChanged();
+        }
+    });
+}
+
+void AlkemioController::persistSpaceLensState(std::optional<qint64> welcomedAtMs) {
+    if (!m_backend || m_activeSpaceLensId.isEmpty()) {
+        return;
+    }
+    QVariantMap state = m_activeSpaceLensState;
+    state.insert(QStringLiteral("space_id"), m_activeSpaceLensId);
+    state.insert(QStringLiteral("active_stage_id"),
+                 m_activeSpaceStageId.isEmpty() ? QVariant() : QVariant(m_activeSpaceStageId));
+    state.insert(QStringLiteral("active_post_id"),
+                 m_activePostId.isEmpty() ? QVariant() : QVariant(m_activePostId));
+    state.insert(QStringLiteral("active_response_id"),
+                 m_activeResponseId.isEmpty() ? QVariant() : QVariant(m_activeResponseId));
+    if (welcomedAtMs.has_value()) {
+        state.insert(QStringLiteral("welcomed_at_ms"), *welcomedAtMs);
+    }
+    state.insert(QStringLiteral("updated_at_ms"), QDateTime::currentMSecsSinceEpoch());
+    m_activeSpaceLensState = state;
+
+    const QString json = QString::fromUtf8(
+        QJsonDocument(QJsonObject::fromVariantMap(state)).toJson(QJsonDocument::Compact));
+    m_backend->setSpaceLensStateJson(json, [](BackendResult<Unit>) {});
+}
+
+void AlkemioController::recordRecentWork(const QString &objectId,
+                                         const QString &kind,
+                                         const QString &title,
+                                         const QString &spaceId,
+                                         const QString &spaceTitle) {
+    if (!m_backend || objectId.isEmpty() || title.trimmed().isEmpty()) {
+        return;
+    }
+    const QVariantMap item{
+        {QStringLiteral("object_id"), objectId},
+        {QStringLiteral("kind"), kind},
+        {QStringLiteral("title"), title},
+        {QStringLiteral("space_id"), spaceId.isEmpty() ? QVariant() : QVariant(spaceId)},
+        {QStringLiteral("space_title"), spaceTitle.isEmpty() ? QVariant() : QVariant(spaceTitle)},
+        {QStringLiteral("is_local_draft"), false},
+        {QStringLiteral("touched_at_ms"), QDateTime::currentMSecsSinceEpoch()},
+    };
+    const QString json = QString::fromUtf8(
+        QJsonDocument(QJsonObject::fromVariantMap(item)).toJson(QJsonDocument::Compact));
+    QPointer<AlkemioController> self(this);
+    m_backend->recordRecentWorkItemJson(json, [self](BackendResult<Unit> res) {
+        if (self && res.isOk()) {
+            self->refreshContinueWorking();
+        }
+    });
+}
+
+void AlkemioController::acquireSlotInterest(RoomInterestSlot &slot, const QString &roomId, RoomKind kind) {
+    if (!m_backend || roomId.isEmpty()) {
+        return;
+    }
+    if (slot.leaseId != 0 && slot.roomId == roomId && slot.kind == kind) {
+        return;
+    }
+    releaseSlotInterest(slot);
+    const quint64 gen = ++slot.gen;
+    slot.roomId = roomId;
+    slot.kind = kind;
+    const std::uint64_t sessionGen = m_sessionGen;
+    const bool isUpdatesSlot = (&slot == &m_spaceUpdatesLease);
+    QPointer<AlkemioController> self(this);
+    QPointer<AlkemioBackend> backendPtr(m_backend.get());
+    m_backend->acquireRoomInterest(
+        roomId, kind,
+        [self, backendPtr, isUpdatesSlot, gen, sessionGen, roomId](BackendResult<quint64> res) {
+            if (!res.isOk() || !res.value || *res.value == 0) {
+                return;
+            }
+            const quint64 leaseId = *res.value;
+            if (!self || self->m_sessionGen != sessionGen) {
+                if (backendPtr) {
+                    backendPtr->releaseRoomInterest(leaseId, [](BackendResult<Unit>) {});
+                }
+                return;
+            }
+            RoomInterestSlot &targetSlot = isUpdatesSlot ? self->m_spaceUpdatesLease : self->m_spaceDiscussionLease;
+            if (targetSlot.gen != gen || targetSlot.roomId != roomId) {
+                if (backendPtr) {
+                    backendPtr->releaseRoomInterest(leaseId, [](BackendResult<Unit>) {});
+                }
+                return;
+            }
+            targetSlot.leaseId = leaseId;
+            if (isUpdatesSlot) {
+                if (self->m_backend) {
+                    self->m_spaceUpdatesTimeline.setItems(self->m_backend->cachedTimeline(roomId));
+                }
+                emit self->spaceUpdatesChanged();
+            } else if (!self->m_spaceDiscussionShowingContextSlice && self->m_backend) {
+                self->m_spaceDiscussionTimeline.setItems(self->m_backend->cachedTimeline(roomId));
+            }
+        });
+}
+
+void AlkemioController::releaseSlotInterest(RoomInterestSlot &slot) {
+    ++slot.gen;
+    slot.roomId.clear();
+    if (slot.leaseId != 0 && m_backend) {
+        const quint64 leaseId = slot.leaseId;
+        slot.leaseId = 0;
+        m_backend->releaseRoomInterest(leaseId, [](BackendResult<Unit>) {});
+    } else {
+        slot.leaseId = 0;
+    }
+}
+
+void AlkemioController::syncSpaceUpdatesInterest() {
+    const bool wantUpdates = (m_activeNavSection == QLatin1String("spaces")) &&
+                             !m_activeSpaceLensId.isEmpty() &&
+                             (m_spaceScope == QLatin1String("updates")) &&
+                             !m_spaceUpdatesRoomId.isEmpty();
+    if (wantUpdates) {
+        if (m_backend) {
+            m_spaceUpdatesTimeline.setItems(m_backend->cachedTimeline(m_spaceUpdatesRoomId));
+        }
+        acquireSlotInterest(m_spaceUpdatesLease, m_spaceUpdatesRoomId, RoomKind::Updates);
+    } else {
+        const bool wasConnected = (m_spaceUpdatesLease.leaseId != 0);
+        releaseSlotInterest(m_spaceUpdatesLease);
+        if (wasConnected) {
+            emit spaceUpdatesChanged();
+        }
+    }
+}
+
+void AlkemioController::releaseAllRoomInterests() {
+    releaseSlotInterest(m_spaceUpdatesLease);
+    releaseSlotInterest(m_spaceDiscussionLease);
+}
+
+void AlkemioController::resetSpacesState() {
+    ++m_spaceDetailGen;
+    ++m_spacePostsGen;
+    ++m_spacePostDetailGen;
+    ++m_spaceResponsesGen;
+    ++m_spaceContextGen;
+    releaseAllRoomInterests();
+    m_mySpaces.clear();
+    m_pinnedSpaces.clear();
+    m_continueWorkingItems.clear();
+    m_activeSpaceLensId.clear();
+    m_activeSpaceDetail.clear();
+    m_activeSpaceLensState.clear();
+    m_spaceScope = QStringLiteral("all");
+    m_activeSpaceStageId.clear();
+    m_spaceVisibleStages.clear();
+    m_spacePosts.clear();
+    m_spaceMembers.clear();
+    m_spaceActivity.clear();
+    m_activePostId.clear();
+    m_activePostDetail.clear();
+    m_spaceOutlineVisible = false;
+    m_spaceWelcomeVisible = false;
+    m_spaceReviewMode = false;
+    m_activePostResponses.clear();
+    m_activeResponseId.clear();
+    m_activeResponseDetail.clear();
+    m_spacesLoading = false;
+    m_spaceUpdatesRoomId.clear();
+    m_spaceUpdatesTimeline.setItems({});
+    m_spaceDiscussionRoomId.clear();
+    m_spaceDiscussionTitle.clear();
+    m_spaceDiscussionVisible = false;
+    m_spaceDiscussionHighlightedMessageId.clear();
+    m_spaceDiscussionContextStartToken.clear();
+    m_spaceDiscussionContextEndToken.clear();
+    m_spaceDiscussionDraftPrefill.clear();
+    m_spaceDiscussionShowingContextSlice = false;
+    m_spaceDiscussionTimeline.setItems({});
+    m_returnTarget.clear();
+
+    emit spacesChanged();
+    emit continueWorkingChanged();
+    emit activeSpaceChanged();
+    emit spaceScopeChanged();
+    emit spacePostsChanged();
+    emit spaceMembersChanged();
+    emit spaceActivityChanged();
+    emit activePostChanged();
+    emit spaceOutlineChanged();
+    emit spaceWelcomeChanged();
+    emit spaceReviewChanged();
+    emit spaceUpdatesChanged();
+    emit spaceDiscussionChanged();
+    emit returnTargetChanged();
 }
 
 } // namespace alkemio::bridge
